@@ -1796,11 +1796,14 @@ class Player {
 
   /**
    * What the runtime does once a gate ran after the app started: makes
-   * what it registered visible to the running engines.
+   * what it registered visible to the running engines. It enters the
+   * engine through `call`, like every entry that pumps: the batch it
+   * applies may move the focus, and the focus listener's own `call` then
+   * waits until this one returns instead of entering the engine inside it.
    */
   afterGate(gate) {
     if (typeof this.wasm.nsh_after_gate !== "function") return;
-    this.withStrings([gate], (p, l) => this.wasm.nsh_after_gate(p, l));
+    this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));
   }
 
   // Tests ---------------------------------------------------------------
