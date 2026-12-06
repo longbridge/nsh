@@ -149,7 +149,12 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   port wrote its own.
 - Imported source directories and theme files outside the entry directory are watched too, using the last
   successful bundle's dependencies. The gallery and website demos share `examples/nsh-gallery-ui`; saving one of
-  its components or its theme rebuilds the app as saving a file inside the app does.
+  its components or its theme rebuilds the app as saving a file inside the app does. After a successful build,
+  `DevSession` filters file events against the bundle's recorded `watch_files` (plus app configuration `nsh.json` /
+  `nsh.lock` and `locales/` files, canonicalizing missing paths from their nearest existing ancestor so deletions of
+  imported files still rebuild) so unrelated scripts or test fixtures in the same directory do not reload the app.
+  After a build failure, filtering widens back to directory-level source matching so creating a missing imported
+  file recovers automatically.
 - Bytecode version negotiation: the client reports `BYTECODE_VERSION` in its handshake; on a mismatch the server sends JS source instead
   (an empty version, the web host's, asks for source without a warning).
 - Limits: hosts run the app on its own, without limits, unless `--limits` asks for an embedding app's
