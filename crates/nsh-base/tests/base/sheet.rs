@@ -1909,3 +1909,114 @@ fn a_sheets_backdrop_is_hidden_from_assistive_technologies() {
         "unnamed views that take presses: {unnamed:?}"
     );
 }
+
+/// A sheet open from the start that the app closes 50 ms later, inside its
+/// rise, writing what it heard (#4611).
+#[component]
+fn EarlyClosingScreen() -> impl IntoElement {
+    let open = signal(true);
+    let heard = signal(String::from("heard:"));
+    let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    set_timeout(std::time::Duration::from_millis(50), move || {
+        open.set(false)
+    });
+    view().child(text(move || heard.get())).child(
+        sheet()
+            .open(move || Some(open.get()))
+            .on_open(move || hear("open"))
+            .on_close(move || hear("close"))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+#[test]
+fn a_sheet_closed_during_its_rise_still_opens_and_closes() {
+    let mut app = start::<EarlyClosingScreen>();
+    app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:heard: open close").unwrap();
+}
+
+/// A toggle that writes what its sheet's lifecycle said.
+#[component]
+fn HeardScreen() -> impl IntoElement {
+    let open = signal(false);
+    let heard = signal(String::from("heard:"));
+    let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    view()
+        .child(text(move || heard.get()))
+        .child(
+            view()
+                .test_id("toggle")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || open.set(!open.get_untracked())),
+        )
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .on_open(move || hear("open"))
+                .on_close(move || hear("close"))
+                .child(view().h(px(200.0)).child(text("Sheet body"))),
+        )
+}
+
+#[test]
+fn a_sheet_opened_and_closed_reports_each_once() {
+    let mut app = start::<HeardScreen>();
+    app.press("id:toggle").unwrap();
+    app.wait_for("text:heard: open").unwrap();
+    app.press("id:toggle").unwrap();
+    app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:heard: open close").unwrap();
+}
+
+thread_local! {
+    /// When [`ReopeningScreen`]'s sheet closes and opens again, in ms.
+    static REOPEN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A sheet open from the start that the app closes and opens again on its
+/// way out, writing what it heard.
+#[component]
+fn ReopeningScreen() -> impl IntoElement {
+    use std::time::Duration;
+    let (close, reopen) = REOPEN.with(|r| r.get());
+    let open = signal(true);
+    let heard = signal(String::from("heard:"));
+    let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    set_timeout(Duration::from_millis(close), move || open.set(false));
+    set_timeout(Duration::from_millis(reopen), move || open.set(true));
+    view().child(text(move || heard.get())).child(
+        sheet()
+            .open(move || Some(open.get()))
+            .on_open(move || hear("open"))
+            .on_close(move || hear("close"))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// What [`ReopeningScreen`] heard once its sheet is back in.
+fn assert_reopened_once(close: u64, reopen: u64) {
+    REOPEN.with(|r| r.set((close, reopen)));
+    let mut app = start::<ReopeningScreen>();
+    std::thread::sleep(std::time::Duration::from_millis(reopen + 900));
+    while app
+        .next_batch(std::time::Duration::from_millis(50))
+        .is_some()
+    {}
+    assert!(app.shows("Sheet body"), "it is back in");
+    // Exactly this text: no close, no second open.
+    app.wait_for("text:heard: open").unwrap();
+}
+
+#[test]
+fn a_settled_sheet_reopened_on_its_way_out_does_not_close() {
+    assert_reopened_once(600, 650);
+}
+
+#[test]
+fn a_sheet_reopened_during_its_rise_after_closing_opens_once() {
+    assert_reopened_once(50, 80);
+}
