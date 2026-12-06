@@ -308,6 +308,8 @@ where
         row: Rc::new(move |item, index| row(item, index).into_elements()),
         state: RefCell::new(Vec::new()),
         lazy: Cell::new(false),
+        asked: Rc::default(),
+        asks: Cell::new(None),
         distinct: Cell::new(true),
         next: Cell::new(0),
     })))
@@ -335,6 +337,10 @@ struct Rows<T: 'static, K> {
     state: RefCell<Vec<Row<T, K>>>,
     /// New rows past the first [`EAGER_ROWS`] start as placeholders.
     lazy: Cell<bool>,
+    /// The ids of the placeholder rows the core asked for, made at the
+    /// next update, which `asks` (read by the binding) brings on.
+    asked: Rc<RefCell<Vec<u64>>>,
+    asks: Cell<Option<Signal<u32>>>,
     /// Whether the rows' keys are known to differ from each other: a row
     /// whose key comes in its place again is then the row of that key,
     /// found without a map of them all ([`Rows::update`]).
@@ -345,6 +351,10 @@ struct Rows<T: 'static, K> {
 
 struct Row<T: 'static, K> {
     key: K,
+    /// Its id (its elements' keys).
+    id: u64,
+    /// Only a placeholder stands for it so far.
+    pending: bool,
     item: Signal<T>,
     index: Signal<usize>,
     owner: Owner,
@@ -390,34 +400,36 @@ fn show_row(
         .collect()
 }
 
-/// A row made once the core asks for it: until then a placeholder view
-/// sized like the rows made beside it (`ElKind::RowPlaceholder`). Made
-/// under the row's owner.
+/// A placeholder for row `id`, made once the core asks for it: a view sized
+/// like the rows made beside it (`ElKind::RowPlaceholder`), of a key of its
+/// own so that the row's elements replace it. No region per row: the
+/// [`each`] makes the row in its next update.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn lazy_row<T: Clone + 'static>(
-    row: RowFn<T>,
-    item: ReadSignal<T>,
-    index: ReadSignal<usize>,
-) -> Vec<AnyElement> {
-    let shown = signal(false);
-    let owner = Owner::current();
+fn placeholder_row(
+    out: &mut Vec<RegionElement>,
+    id: u64,
+    owner: Owner,
+    asked: &Rc<RefCell<Vec<u64>>>,
+    asks: Option<Signal<u32>>,
+) -> Box<[SharedString]> {
+    let asked = asked.clone();
     let ask: Rc<dyn Fn()> = Rc::new(move || {
-        if owner.is_live() {
-            shown.set(true);
+        if let Some(asks) = asks
+            && asks.is_live()
+        {
+            asked.borrow_mut().push(id);
+            asks.update(|n| *n = n.wrapping_add(1));
         }
     });
-    let read = shown.read_only();
-    vec![region(Region::If {
-        when: Reactive::Bound(Rc::new(move || read.get())),
-        then: Rc::new(move || row(item, index)),
-        otherwise: Some(Rc::new(move || {
-            let mut node = ElNode::new(Tag::View);
-            // Keyed: the row's own views never take its node.
-            node.key = Some(SharedString::from("\u{2}placeholder"));
-            node.kind = ElKind::RowPlaceholder(ask.clone());
-            vec![AnyElement(node)]
-        })),
-    })]
+    let key: SharedString = format!("\u{1}{id}p").into();
+    let mut node = ElNode::new(Tag::View);
+    node.key = Some(key.clone());
+    node.kind = ElKind::RowPlaceholder(ask);
+    out.push(RegionElement::Made {
+        owner,
+        element: Box::new(node),
+    });
+    Box::new([key])
 }
 
 /// Writes `value` to `signal` unless it holds an equal one, which a write
@@ -431,6 +443,8 @@ fn follow<V: PartialEq + 'static>(signal: Signal<V>, value: V) {
 impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows for Rows<T, K> {
     fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool) {
         self.lazy.set(lazy);
+        let asks = lazy.then(|| signal(0u32));
+        self.asks.set(asks);
         // The rows go with the region's owner.
         let rows = self.clone();
         cleanup(move || {
@@ -439,6 +453,9 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
             }
         });
         super::reactive::render_effect(move || {
+            if let Some(asks) = asks {
+                asks.get();
+            }
             let items = self.items.get();
             let out = untracked(|| self.update(items));
             show(out);
@@ -456,6 +473,9 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
     /// item is equal. Only from the first place whose key is another are
     /// the rows left looked up by key.
     fn update(&self, items: Vec<T>) -> Vec<RegionElement> {
+        // The placeholder rows the core asked for, made below.
+        let mut asked: Vec<u64> = std::mem::take(&mut *self.asked.borrow_mut());
+        asked.sort_unstable();
         let mut old = self.state.take().into_iter();
         let mut rows = Vec::with_capacity(items.len());
         let mut out = Vec::with_capacity(items.len());
@@ -476,8 +496,7 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                 let Some(row) = old.next() else { break };
                 // (Its index is its place already.)
                 follow(row.item, item);
-                keep_row(&mut out, &row.elements);
-                rows.push(row);
+                rows.push(self.keep(row, &asked, &mut out));
             }
         }
         // Where the rows made are, as many as are compared with the others.
@@ -495,29 +514,34 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                     Some(row) => {
                         follow(row.item, item);
                         follow(row.index, index);
-                        keep_row(&mut out, &row.elements);
-                        rows.push(row);
+                        rows.push(self.keep(row, &asked, &mut out));
                     }
                     None => {
                         let id = self.next.get();
                         self.next.set(id + 1);
-                        let lazy = self.lazy.get() && index >= EAGER_ROWS;
+                        let pending = self.lazy.get() && index >= EAGER_ROWS;
                         let (owner, (item, index, elements)) = create_root(|| {
                             let item = signal(item);
                             let index = signal(index);
-                            let elements = if lazy {
-                                lazy_row(self.row.clone(), item.read_only(), index.read_only())
+                            let elements = if pending {
+                                Vec::new()
                             } else {
                                 (self.row)(item.read_only(), index.read_only())
                             };
                             (item, index, elements)
                         });
-                        let elements = show_row(&mut out, id, owner, elements);
+                        let elements = if pending {
+                            placeholder_row(&mut out, id, owner, &self.asked, self.asks.get())
+                        } else {
+                            show_row(&mut out, id, owner, elements)
+                        };
                         if made.len() <= MADE_COMPARED {
                             made.push(rows.len());
                         }
                         rows.push(Row {
                             key,
+                            id,
+                            pending,
                             item,
                             index,
                             owner,
@@ -547,5 +571,18 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
         );
         self.state.replace(rows);
         out
+    }
+
+    /// Keeps `row` in `out`, its row made now if the core asked for it.
+    fn keep(&self, mut row: Row<T, K>, asked: &[u64], out: &mut Vec<RegionElement>) -> Row<T, K> {
+        if row.pending && asked.binary_search(&row.id).is_ok() {
+            row.pending = false;
+            let (item, index) = (row.item.read_only(), row.index.read_only());
+            let elements = row.owner.run(|| (self.row)(item, index));
+            row.elements = show_row(out, row.id, row.owner, elements);
+        } else {
+            keep_row(out, &row.elements);
+        }
+        row
     }
 }
