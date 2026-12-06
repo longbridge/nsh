@@ -3042,7 +3042,10 @@ class Player {
     const host = parent._layer ?? parent;
     // Appended children stay under a border drawn over them.
     const last = host._borderOver && host._border?.parentNode === host ? host._border : null;
+    const wasOff = this.keysOff(child);
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
+    // Into or out of a disabled view: its stops follow (`keysOff`).
+    if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
     if (this.leftPlaying?.size) this.videosBack(child);
     this.showHosted(child);
     this.readingChanged(host);
@@ -3589,7 +3592,7 @@ class Player {
    */
   linkStops(el) {
     const p = el._props;
-    const reach = this.seenByKeys(el) && !p?.disabled && !p?.hidden;
+    const reach = this.seenByKeys(el) && !this.keysOff(el) && !p?.hidden;
     for (const link of el._links ?? []) {
       const stop = reach && link.stop && PRESS_EVENTS.some((e) => link.events.has(e));
       link.parts?.forEach((part, i) => {
@@ -3790,6 +3793,7 @@ class Player {
     el = this.retag(el, elementTag(props));
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
+    const wasOff = !!el._props?.disabled;
     el._props = props;
     // A shown overlay's place in the Tab order (`overlayTab`).
     el._tabAfter = props.tabAfter ?? null;
@@ -3816,7 +3820,9 @@ class Player {
       else el.style.removeProperty("--nsh-slop");
     }
     this.updateFocusable(el);
+    if (el._field) this.fieldStop(el);
     if (el._links) this.linkStops(el);
+    if (wasOff !== !!props.disabled) this.keysOffChanged(el);
     this.updateTouchAction(el);
   }
 
@@ -3904,18 +3910,20 @@ class Player {
    * decides: pressables (Enter and Space press them) unless `focusable`
    * false, and any `focusable` view, pressable or not (its keys reach it
    * through the app's keymap); never disabled ones, those hidden from
-   * assistive technologies or those with no area (`seenByKeys`). An input's
+   * assistive technologies or those with no area (`seenByKeys`), nor any
+   * in a disabled view (`keysOff`). An input's
    * view is none, `focusable` or pressable: its field is its one stop
    * (`fieldStop`), as on the desktops. */
   updateFocusable(el) {
     const p = el._props;
     const seen = this.seenByKeys(el);
-    const focusable = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !p?.disabled && !p?.hidden && seen;
+    const off = this.keysOff(el);
+    const focusable = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !off && !p?.hidden && seen;
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
     // element Tab reaches without a `tabindex` (a link, `web={{ element }}`)
     // keeps none while it has no area.
-    else if (el._a11yFocus || (!seen && el.matches?.(NATIVE_STOPS))) el.tabIndex = -1;
+    else if (el._a11yFocus || ((!seen || off) && el.matches?.(NATIVE_STOPS))) el.tabIndex = -1;
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
@@ -3953,14 +3961,38 @@ class Player {
     return !f || (f[2] > 0 && f[3] > 0);
   }
 
+  /** Whether view `el` or a view it is in is disabled: the keyboard passes
+   * over all of a disabled view, Tab and `focus()` alike, as the core's Tab
+   * order (`tab_neighbor`), Linux and a browser's disabled `fieldset` do. */
+  keysOff(el) {
+    for (let v = el; v && v !== this.root; v = v.parentElement) {
+      if (v._props?.disabled) return true;
+    }
+    return false;
+  }
+
+  /** The keyboard's stops in view `el`'s subtree, after `el` became
+   * disabled or enabled, or `el` itself too (`self`) after it moved in or
+   * out of a disabled view (`keysOff`): each takes its place in Tab again,
+   * and one holding the focus gives it up. */
+  keysOffChanged(el, self = false) {
+    for (const v of self ? [el, ...el.querySelectorAll("*")] : el.querySelectorAll("*")) {
+      if (v._id == null) continue;
+      if (v._pressable || v._props?.focusable || v._a11yFocus || v.matches(NATIVE_STOPS)) this.updateFocusable(v);
+      if (v._field) this.fieldStop(v);
+      if (v._links) this.linkStops(v);
+    }
+  }
+
   /** Input `el`'s field is a Tab stop while its view and its content box
-   * have an area (`seenByKeys`); one that hides with the focus in it gives
-   * the focus up, as a hidden Tab stop does. */
+   * have an area (`seenByKeys`) and neither it nor a view it is in is
+   * disabled (`keysOff`); one that hides or is disabled with the focus in
+   * it gives the focus up, as a hidden Tab stop does. */
   fieldStop(el) {
     const field = el._field;
     if (!field) return;
     const c = el._content;
-    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0));
+    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0)) && !this.keysOff(el);
     if (seen) field.removeAttribute("tabindex");
     else field.tabIndex = -1;
     if (!seen && document.activeElement === field) field.blur();
@@ -8408,6 +8440,7 @@ class Player {
     switch (name) {
       case "focus":
         if (el?._field) {
+          if (this.keysOff(el)) break;
           el._field.focus();
           this.pressFocus = el._field;
         } else if (el) this.focusPressable(el);
