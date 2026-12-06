@@ -301,6 +301,9 @@ impl State {
                     used.live += w * h;
                 }
             }
+            if self.atlases.get(&key).is_some_and(|used| used.live == 0) {
+                self.atlases.remove(&key);
+            }
         }
     }
 }
@@ -360,9 +363,18 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         return Rasters::default();
     }
     // A text the batch changes is painted again or drawn on the main
-    // thread: it leaves its atlas either way.
-    for id in texts.keys() {
-        state.leave(*id);
+    // thread: it leaves its atlas either way. One sent again as it was
+    // keeps showing its place (`super::damage` finds nothing to draw).
+    for (id, i) in &texts {
+        let same = matches!(&batch.items[*i], MountItem::Text { text, layout, content, .. }
+        if state.homes.get(id).is_some_and(|home| {
+            Arc::ptr_eq(&home.text, text)
+                && Arc::ptr_eq(&home.layout.0, &layout.0)
+                && home.content == *content
+        }));
+        if !same || resized.contains(id) {
+            state.leave(*id);
+        }
     }
     state.batches += 1;
     let moves = state.moves();
