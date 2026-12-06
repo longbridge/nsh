@@ -257,6 +257,7 @@ const app = await open("./App.tsx", {
     "GET https://api.example.com/todos/*": { status: 404 },
     "GET https://api.example.com/sync": { error: "offline" },
     "GET https://api.example.com/slow": { body: "done", delay: 2000 },
+    "GET https://api.example.com/events": { body: "data: 1\n\n", parts: [{ body: "data: 2\n\n", delay: 5000 }], open: true },
   },
 });
 await app.press("Add");
@@ -299,6 +300,8 @@ fn adds_a_todo_on_the_server() {
 | `body` | 空 | 字符串，或者作为 JSON 发送的值（`headers` 未指定时带上 `content-type: application/json`）。 |
 | `error` | 无 | 请求改为以这条消息失败，就像设备离线时那样。 |
 | `delay` | 0 | 响应需要的时间，单位为毫秒；步骤不会等它，`waitFor` 会。在手动时钟上，时钟走过这段时间后响应才到达。 |
+| `parts` | 无 | 响应体后续的各部分，每部分是 `{ body, delay }`：一个字符串，在前一部分（先是 `body`）之后 `delay` 毫秒发送，和 `delay` 一样按应用的时钟计时。应用把每部分读作响应体流的一个分块，所以测试可以把一行或一条消息拆到两个部分里。带 `error` 的响应不发送任何部分。 |
+| `open` | `false` | 最后一部分之后响应体不结束：响应保持打开，直到应用中止请求，或测试结束、应用关闭。步骤不会等它。 |
 
 路由的函数接收请求（`method`、`url`、`headers`，以及文字形式的 `body`），在测试文件中运行，所以可以统计请求次数，或者根据
 测试准备好的数据作答。函数抛出异常时，请求失败，发出该请求的步骤也随之失败。`app.requests()` 以同样的形式按顺序列出应用发出的请求。
@@ -590,7 +593,7 @@ nsh test tests/form.test.tsx --target macos   # 只运行一个文件
 窗口按视口大小打开（除非 `open` 指定，否则为 390 × 844），并且不会超出屏幕（在 macOS 上，`setViewport` 改变大小后窗口也不会超出屏幕；比屏幕还大时，左上角留在屏幕内）；在 iOS 和 Android 上，应用以设备的尺寸占满屏幕。在 macOS、Windows、GPUI 和 Linux 上，应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里，步骤的点击、按键和快捷键直接发给这些窗口（`--foreground` 让它们成为当前活跃的应用）。应用以目标平台运行（`platform.os`）。
 手动 `clock` 和 headless 时一样：`app.clock.runFor`、
 `fastForward` 和 `setSystemTime` 立即推进应用的时间（计时器、每隔一帧的 `requestAnimationFrame`、`Date`），`app.wait(ms)`、`waitFor` 和 `waitUntil` 也会推进它；
-平台每显示一帧，时钟前进一帧（1/60 秒），所以应用在动画时时间照常流逝。平台自身的动画和路由的 `delay` 按真实时间进行。应用的请求和 headless
+平台每显示一帧，时钟前进一帧（1/60 秒），所以应用在动画时时间照常流逝。平台自身的动画、路由的 `delay` 及其 `parts` 的延迟按真实时间进行。应用的请求和 headless
 时一样交给测试：由 `network` 路由应答，没有路由匹配的请求会失败，`"live"` 则放行到 host 的真实网络；`app.requests()` 列出全部请求。
 使用 `"live"` 时，socket 和 WebSocket 在 host 的网络上连接，否则和 headless 时一样被拒绝。
 `storage` 在应用启动时就已写入应用存储，`app.storage()` 从应用中读取。`open` 给出的 `locale`、`localeSettings` 列出的语言与地区设置、`reducedMotion` 和 `safeArea`（包括取默认值时）不随平台上报的值变化，给出的 `colorScheme` 会切换系统外观（`"light"` 也一样），没有给出的则沿用平台自己的；

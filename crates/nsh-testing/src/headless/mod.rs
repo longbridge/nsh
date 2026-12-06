@@ -1867,6 +1867,7 @@ impl Headless {
             }
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
+            let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
             let idle = self.flush(end);
             self.drain();
             // An animation that ended in the drain was reported after the
@@ -1887,11 +1888,17 @@ impl Headless {
                 }
                 return true;
             }
-            // The stub network's answers all wait for the clock to move:
-            // waiting in real time brings none of them.
+            // The stub network's answers all wait for the clock to move, or
+            // are held open: waiting in real time brings none of them.
             if self.host.calls_in_flight() == 0
-                && self.stub.as_ref().is_some_and(|(a, _)| a.only_on_clock())
+                && let Some((awaited, _)) = &self.stub
+                && awaited.none_in_real_time()
             {
+                // A route function's answer that came after the flush waits
+                // on the engine's queue: the next flush runs it.
+                if Some(awaited.answered()) != routes_answered {
+                    continue;
+                }
                 return true;
             }
             // What comes from elsewhere comes in real time.
@@ -4053,6 +4060,54 @@ mod tests {
         // the move.
         app.run_for(Duration::from_millis(400)).unwrap();
         assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
+    }
+
+    /// A response that sends its body and stays open.
+    fn held_open() -> StubResponse {
+        StubResponse {
+            body: b"first".to_vec(),
+            parts: vec![(Duration::from_millis(100), b"second".to_vec())],
+            open: true,
+            ..StubResponse::default()
+        }
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_does_not_wait_for_a_response_held_open() {
+        const STEPS: u32 = 20;
+        let mut app = fetcher_on_stub(StubRoute::Response(held_open()));
+        app.press("Go").unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        let started = Instant::now();
+        for _ in 0..STEPS {
+            app.press("Noop").unwrap();
+        }
+        // Its parts came; waiting in real time brings nothing more, so no
+        // step waits for a quiet window.
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn a_response_held_open_closes_with_its_app() {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([("GET https://api.test/x".to_owned(), held_open())])
+                .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        app.press("Go").unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        // Its parts came, and only the open response is owed.
+        assert!(network.awaited.none_in_real_time());
+        drop(app);
+        assert!(!network.awaited.none_in_real_time());
     }
 
     /// An avatar that falls back to initials when its picture fails, and a

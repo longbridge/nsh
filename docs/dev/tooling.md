@@ -452,7 +452,10 @@ time, and no step or wait waits for them, as a browser's test runner does not wa
 (`MountSink::report`: an exception that escaped a callback, a bundle that did not load, a stopped VM; an asset's
 failure is the log's only). The model keeps inputs' text and edit count as platforms do: a value JS sets for fewer
 edits than were typed is dropped. `headless::StubNetwork` (routes by `"<METHOD> <URL>"`, `*` matching any text, others
-fail: a `StubResponse`, which may fail the request with `error` or come after `delay`, or a `StubHandler` that answers
+fail: a `StubResponse`, which may fail the request with `error`, come after `delay`, send its body in `parts`
+(each a `clock.at` on the network's clock, counted in `Awaited::on_clock`) and stay `open` (counted in
+`Awaited::held` until its task is cancelled or dropped with the app, so a step on a manual clock does not wait for
+it), or a `StubHandler` that answers
 through a `StubReply` whenever it likes) and `headless::MemoryStorage` (entries given up front) stand in for the
 device's services; `RecordingNetwork` keeps the requests a network gets. On a manual clock (`EngineConfig::clock`,
 `architecture.md` "Time") the driver moves the app's time: the engine's frame requests set a flag instead of waking a

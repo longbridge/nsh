@@ -285,6 +285,7 @@ const app = await open("./App.tsx", {
     "GET https://api.example.com/todos/*": { status: 404 },
     "GET https://api.example.com/sync": { error: "offline" },
     "GET https://api.example.com/slow": { body: "done", delay: 2000 },
+    "GET https://api.example.com/events": { body: "data: 1\n\n", parts: [{ body: "data: 2\n\n", delay: 5000 }], open: true },
   },
 });
 await app.press("Add");
@@ -327,6 +328,8 @@ fn adds_a_todo_on_the_server() {
 | `body` | empty | A string, or a value sent as JSON (with `content-type: application/json` unless `headers` name one). |
 | `error` | none | The request fails with this message instead, as when the device is offline. |
 | `delay` | 0 | How long the response takes, in milliseconds; a step does not wait for it, `waitFor` does. On a manual clock, it comes once the clock passes it. |
+| `parts` | none | Later parts of the body, each `{ body, delay }`: a string sent `delay` milliseconds after the part before it (`body` first), on the app's clock as `delay` is. The app reads each part as a chunk of the response's body stream, so a test can split a line or a message across two parts. A response with `error` sends none. |
+| `open` | `false` | The body does not end after its last part: the response stays open until the app aborts the request, or the test ends and the app closes. A step does not wait for it. |
 
 A route's function gets the request (`method`, `url`, `headers`, `body` as text) and runs in the test file, so it can
 count requests or answer from what the test set up. A function that throws fails the request and the step that made
@@ -678,7 +681,7 @@ become the active app). The app runs as the target's platform (`platform.os`). A
 it does headless: `app.clock.runFor`, `fastForward` and `setSystemTime` move the app's time at once (timers,
 `requestAnimationFrame` a frame apart, `Date`), `app.wait(ms)`, `waitFor` and `waitUntil` move it too, and each frame
 the platform shows moves it a frame (1/60 s), so the app's time passes while it animates. The platform's own animations, and a route's
-`delay`, take real time. The app's requests come to the test as they do headless: `network` routes answer them,
+`delay` and its `parts`' delays, take real time. The app's requests come to the test as they do headless: `network` routes answer them,
 a request no route matches fails, and `"live"` lets them through to the host's network; `app.requests()` lists them
 all. Sockets and WebSockets connect on the host's network with `"live"`, and are refused as headless otherwise. `storage` is in the app's storage when it starts, and `app.storage()` reads it from the app. `locale`,
 the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), hold whatever the platform reports,
