@@ -453,6 +453,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         // Its subtree left the window, maybe before its node is deleted:
         // the surface shows as it is (moved, it takes it back when attached).

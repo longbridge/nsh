@@ -189,6 +189,21 @@ const first=hint('first hint'),second=hint('second hint');const shown=signal(fir
 prop(trigger,'tooltip',()=>shown());
 append(root,trigger);return root;});
 ''')
+        (root / "values.js").write_text('''import {mount,signal} from 'nsh';
+import {element,prop,bindProp,append,text} from 'nsh:rt';
+mount(()=>{const root=element('view');
+const control=(props,says)=>{const v=element('view');prop(v,'focusable',true);prop(v,'style',{width:160,height:24});
+for(const [k,x] of Object.entries(props)) prop(v,k,x);
+if(says!=null){const words=element('text');append(words,text(says));append(v,words);}append(root,v);return v;};
+// A date picker whose trigger doesn't show the date, a select's that shows its choice, and a slider.
+const picked=signal('2026/03/04');window.clearDate=()=>picked.set(null);
+const picker=control({role:'combobox',accessibilityLabel:'Due'},'Pick a date');
+bindProp(picker,'accessibilityValue',()=>picked()?{text:picked()}:undefined);
+control({role:'combobox',accessibilityLabel:'Size',accessibilityValue:{text:'Large'}},'Large');
+control({role:'combobox',accessibilityLabel:'Hinted',accessibilityHint:'Opens a calendar',accessibilityValue:{text:'2026/07/08'}},'Pick another date');
+control({role:'adjustable',accessibilityLabel:'Volume',accessibilityValue:{min:0,max:100,now:40,text:'40 percent'}});
+return root;});
+''')
         (root / "touch.js").write_text('''import {mount} from 'nsh';
 import {element,prop} from 'nsh:rt';
 const fields=({pointerType,pressure,tiltX,tiltY})=>[pointerType,pressure,tiltX,tiltY];
@@ -387,6 +402,56 @@ async def check_tooltip_function(page):
     seen["second"] = await hover("second hint")
     await page.mouse.move(1000, 700)
     assert seen == {"first": ["first hint"], "second": ["second hint"]}, seen
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
+async def check_value_descriptions(page):
+    """A combo box's value is read as its description where its content doesn't show it, never twice; a range
+    widget's stays its aria-value*."""
+    await page.evaluate("errors.length=0; player.options.onError=e=>errors.push(e); player.runModule('./values.js')")
+    await page.locator("[aria-label=Volume]").wait_for(state="attached")
+    cdp = await page.context.new_cdp_session(page)
+
+    async def read():
+        nodes = (await cdp.send("Accessibility.getFullAXTree"))["nodes"]
+        value = lambda prop: (prop or {}).get("value") or None
+        seen = {}
+        for name in ["Due", "Size", "Hinted", "Volume"]:
+            node = next((n for n in nodes if not n.get("ignored") and value(n.get("name")) == name), None)
+            seen[name] = node and {key: value(node.get(key)) for key in ["role", "description", "value"]}
+        seen["aria-value*"] = await page.evaluate('''() => [...document.querySelectorAll('[aria-label]')]
+          .filter(e => [...e.attributes].some(a => a.name.startsWith('aria-value')))
+          .map(e => e.getAttribute('aria-label'))''')
+        return seen
+
+    seen = {"picked": await read()}
+    node = await page.evaluate("document.querySelector('[aria-label=Due]').getAttribute('aria-describedby')")
+    await page.evaluate("document.querySelector('iframe').contentWindow.clearDate()")
+    try:
+        await page.wait_for_function("!document.querySelector('[aria-label=Due]').hasAttribute('aria-describedby')", timeout=3000)
+    except TimeoutError:
+        pass
+    seen["cleared"] = await read()
+    seen["Due's node left"] = await page.evaluate("id => !!id && !!document.getElementById(id)", node)
+    # Chromium reads a combo box's content as its value.
+    assert seen == {
+        "picked": {
+            "Due": {"role": "combobox", "description": "2026/03/04", "value": "Pick a date"},
+            "Size": {"role": "combobox", "description": None, "value": "Large"},
+            "Hinted": {"role": "combobox", "description": "2026/07/08, Opens a calendar", "value": "Pick another date"},
+            "Volume": {"role": "slider", "description": None, "value": 40},
+            "aria-value*": ["Volume"],
+        },
+        "cleared": {
+            "Due": {"role": "combobox", "description": None, "value": "Pick a date"},
+            "Size": {"role": "combobox", "description": None, "value": "Large"},
+            "Hinted": {"role": "combobox", "description": "2026/07/08, Opens a calendar", "value": "Pick another date"},
+            "Volume": {"role": "slider", "description": None, "value": 40},
+            "aria-value*": ["Volume"],
+        },
+        "Due's node left": False,
+    }, seen
     assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
     await page.evaluate("player.stop()")
 
@@ -872,6 +937,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                             ("state-styles", check_other_states),
                             ("tooltip", check_tooltip_function),
                             ("scroll-content", check_scroll_content),
+                            ("value-descriptions", check_value_descriptions),
                         ]]
                     passed = [await run_case(browser, url, directory, *case) for case in cases]
                     summary.update(passed=sum(passed), total=len(passed), status="passed" if all(passed) else "failed")
