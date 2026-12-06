@@ -1053,8 +1053,10 @@ mod tests {
         assert_eq!(words(60), 1 << 16); // product 1.0
         let text = String::from_utf16_lossy(
             &info
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect::<Vec<_>>(),
         );
         // A string's value follows its key after the padding to 32 bits.
