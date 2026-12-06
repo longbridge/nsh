@@ -16,7 +16,6 @@ workspace = true
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
 rustc-hash.workspace = true
-slab.workspace = true
 taffy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -127,6 +126,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+slab.workspace = true
 # The tests compile shaders.
 nsh-core = { path = ".", features = ["shader"] }
 # The tests use `futures_util` directly.

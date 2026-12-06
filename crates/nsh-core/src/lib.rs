@@ -9,6 +9,7 @@
 //! on the engine thread, between the JS host and the platform backend.
 
 mod byte_size;
+mod chunked_slab;
 pub use byte_size::ByteSize;
 pub mod access;
 pub mod actions;

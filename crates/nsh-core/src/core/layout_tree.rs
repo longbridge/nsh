@@ -52,7 +52,6 @@
 
 use std::rc::Rc;
 
-use slab::Slab;
 use taffy::{
     AvailableSpace, BlockContext, Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
     FlexDirection, FlexWrap, Layout, LayoutBlockContainer, LayoutContainingBlock,
@@ -63,6 +62,7 @@ use taffy::{
 };
 
 use super::terminal_layout::{self, Grid, Role};
+use crate::chunked_slab::Slab;
 
 /// A node: its style, place in the tree, cache and layout, and what
 /// measures it when it is a leaf.
