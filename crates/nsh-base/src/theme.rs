@@ -26,7 +26,7 @@
 use std::sync::{Arc, LazyLock};
 
 use nsh_core::{
-    Color, JsonValue,
+    JsonValue,
     color::Hsla,
     element::{AdaptiveColor, FONT_MONO, FONT_SANS, SharedString, Tokens},
     geometry::{Points, px},
@@ -414,8 +414,9 @@ fn font_family(value: &str) -> Option<&str> {
 /// Laid over the app's tokens ([`Tokens::over`]), the overrides go over
 /// its theme as written, and what derives from them follows, as CSS custom
 /// properties cascade: the app's `ring: var(--primary)` is the overrides'
-/// `primary` when they set one, and a color they name (`var(--brand)`)
-/// and do not set is the app's. Read alone, such a color is the default
+/// `primary` when they set one, a color they name (`var(--brand)`) and do
+/// not set is the app's, and one they give only in `dark` keeps the app's
+/// light color. Read alone, what they leave to the app is the default
 /// theme's, or none when the default has no such color.
 pub fn theme_overrides(json: &str) -> Result<Tokens, ThemeError> {
     let mut tokens = Tokens::default();
@@ -470,8 +471,9 @@ fn apply_onto(
 /// draws with a token. A value written as a color that is none is left
 /// out, and one that is no color where the other appearance has a color
 /// gives way to that color; both are listed in `ignored`. A color naming
-/// others keeps how it was written ([`Tokens::set_color_source`]), so it
-/// follows them when tokens are laid over or under these.
+/// others, or an override's given in `dark` only, keeps how it was written
+/// ([`Tokens::set_color_source`]), so it follows the tokens laid over or
+/// under these, per appearance.
 fn apply_css_vars(
     tokens: &mut Tokens,
     base: &Tokens,
@@ -533,8 +535,12 @@ fn apply_css_vars(
             }
         };
         // An override's `var()` naming a color `base` does not have may
-        // name the app's: it is worked out when laid over them.
-        let reported = |v: &str| layer == Layer::Theme || !v.contains("var(");
+        // name the app's: it is worked out when laid over them. One naming
+        // a number (`var(--radius)`) is no color anywhere.
+        let deferred = |v: &str| {
+            layer == Layer::Overrides && v.contains("var(") && !names_a_non_color(v, base)
+        };
+        let reported = |v: &str| !deferred(v);
         match (light, dark) {
             (Some(l), Some(d)) => tokens.set_color(name, AdaptiveColor { light: l, dark: d }),
             (Some(c), None) | (None, Some(c)) => {
@@ -569,18 +575,30 @@ fn apply_css_vars(
             }
         }
         let (light_value, dark_value) = (light_vars.get(name), dark_vars.get(name));
-        if [light_value, dark_value]
-            .into_iter()
-            .flatten()
-            .any(|v| v.contains("var(") && written_as_color(v))
-        {
-            // Given only in `dark`, the light color is the one under it.
-            let light_value = light_value
-                .cloned()
-                .or_else(|| light.map(|c| format!("#{:08x}", Color::from(c).0)));
-            tokens.set_color_source(name, light_value.as_deref(), dark_value.map(String::as_str));
+        let given = [light_value, dark_value].into_iter().flatten();
+        let mut derived = given.filter(|v| v.contains("var(") && written_as_color(v));
+        let colored = light.is_some() || dark.is_some();
+        // Given in `dark` only, an override's light color is the app's.
+        let dark_only = layer == Layer::Overrides && light_value.is_none() && colored;
+        if derived.any(|v| colored || deferred(v)) || dark_only {
+            tokens.set_color_source(
+                name,
+                light_value.map(String::as_str),
+                dark_value.map(String::as_str),
+            );
         }
     }
+}
+
+/// Whether CSS value `value` names a token of `base` that is no color (a
+/// number, a font family).
+fn names_a_non_color(value: &str, base: &Tokens) -> bool {
+    let mut found = false;
+    let _ = nsh_core::element::resolve_color_vars("", value, |var| {
+        found |= base.color(var).is_none() && base.get(var).is_some();
+        Ok(Some(Hsla::default()))
+    });
+    found
 }
 
 /// The color `name` is in `vars` (of one appearance), with the colors it
@@ -612,6 +630,8 @@ fn resolve_color(
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::Color;
+
     use super::*;
 
     fn hex(c: Hsla) -> u32 {
@@ -972,5 +992,53 @@ mod tests {
         .unwrap();
         assert!(ignored.is_empty(), "{ignored:?}");
         assert_eq!(tokens.color("accent"), None);
+    }
+
+    /// An override given in `dark` only keeps the app's light color, as
+    /// CSS's `.dark { }` does: plain, named by the app's derivations, or
+    /// itself a `var()`.
+    #[test]
+    fn a_dark_only_override_keeps_the_apps_light() {
+        let app = Theme::from_json(
+            r##"{ "cssVars": {
+                "light": { "primary": "#0000ff", "ring": "var(--primary)",
+                           "success": "#00aa00", "brand": "#00ff00" },
+                "dark": { "primary": "#000088", "success": "#008800", "brand": "#008800" }
+            } }"##,
+        )
+        .unwrap()
+        .into_tokens();
+        let over = |json: &str| {
+            let tokens = theme_overrides(json).unwrap().over(&app);
+            move |name: &str| {
+                let c = tokens.color(name).unwrap();
+                (hex(c.light), hex(c.dark))
+            }
+        };
+        // Plain: a default theme's token and one only the app has.
+        let rgb =
+            over(r##"{ "cssVars": { "dark": { "primary": "#ff0000", "success": "#0000ff" } } }"##);
+        assert_eq!(rgb("primary"), (0x0000ff, 0xff0000));
+        assert_eq!(rgb("ring"), (0x0000ff, 0xff0000));
+        assert_eq!(rgb("success"), (0x00aa00, 0x0000ff));
+        // A `var()`: the light is the app's `var(--primary)`.
+        let rgb = over(r##"{ "cssVars": { "dark": { "ring": "var(--brand)" } } }"##);
+        assert_eq!(rgb("ring"), (0x0000ff, 0x008800));
+        // ... which follows a light override.
+        let rgb = over(
+            r##"{ "cssVars": { "light": { "primary": "#ff0000" }, "dark": { "ring": "var(--brand)" } } }"##,
+        );
+        assert_eq!(rgb("ring"), (0xff0000, 0x008800));
+        // Overrides naming a number keep no color source.
+        let mut tokens = Tokens::default();
+        let ignored = apply_onto(
+            &mut tokens,
+            &DEFAULT_TOKENS,
+            r##"{ "cssVars": { "light": { "radius-card": "var(--radius)" } } }"##,
+            Layer::Overrides,
+        )
+        .unwrap();
+        assert_eq!(ignored, ["`radius-card`: var(--radius) is no color"]);
+        assert!(tokens.is_empty());
     }
 }

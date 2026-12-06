@@ -30,20 +30,42 @@ pub const FONT_MONO: &str = "font-mono";
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Tokens {
     colors: FxHashMap<Box<str>, AdaptiveColor>,
-    /// The colors written with others (`var(--primary)`), as written:
-    /// laid over or under other tokens, they are worked out again from
-    /// the result ([`Tokens::over`]), as CSS custom properties cascade.
+    /// The colors written with others (`var(--primary)`) or in one
+    /// appearance only, as written: laid over or under other tokens, they
+    /// are worked out again from the result ([`Tokens::over`]), as CSS
+    /// custom properties cascade.
     sources: FxHashMap<Box<str>, ColorSource>,
     numbers: FxHashMap<Box<str>, f32>,
     fonts: FxHashMap<Box<str>, Arc<str>>,
 }
 
-/// How a color written with others was written, per appearance (`None`:
-/// as no color there; the other appearance's color is both's).
+/// How a color was written, per appearance.
 #[derive(Debug, Clone, PartialEq)]
 struct ColorSource {
-    light: Option<Arc<str>>,
-    dark: Option<Arc<str>>,
+    light: Written,
+    dark: Written,
+}
+
+/// What a color is in one appearance.
+#[derive(Debug, Clone, PartialEq)]
+enum Written {
+    /// A CSS value (one that is no color, `12px`, gives way to the other
+    /// appearance's color).
+    Value(Arc<str>),
+    /// Not written in this appearance: the color the tokens under have
+    /// there (a `dark`-only override keeps the app's light color).
+    Under,
+}
+
+impl Written {
+    fn of(value: Option<&str>) -> Self {
+        value.map_or(Self::Under, |v| Self::Value(v.into()))
+    }
+}
+
+/// `color` as CSS writes it.
+fn css_hex(color: Hsla) -> Arc<str> {
+    format!("#{:08x}", Color::from(color).0).into()
 }
 
 /// A token's value.
@@ -124,17 +146,18 @@ impl Tokens {
     }
 
     /// Keeps how the color named `name` was written in each appearance
-    /// when it names others (`var(--primary)`; `None`: as no color there),
-    /// after [`Tokens::set_color`] set what it is now: tokens laid over or
-    /// under these work it out again ([`Tokens::over`]). For the UI sets
-    /// that read theme files.
+    /// when it names others (`var(--primary)`) or is written in one
+    /// appearance only (`None`: not written there, the tokens under it
+    /// decide), after [`Tokens::set_color`] set what it is now: tokens
+    /// laid over or under these work it out again ([`Tokens::over`]). For
+    /// the UI sets that read theme files.
     #[doc(hidden)]
     pub fn set_color_source(&mut self, name: &str, light: Option<&str>, dark: Option<&str>) {
         self.sources.insert(
             name.into(),
             ColorSource {
-                light: light.map(Arc::from),
-                dark: dark.map(Arc::from),
+                light: Written::of(light),
+                dark: Written::of(dark),
             },
         );
     }
@@ -198,17 +221,30 @@ impl Tokens {
     /// either written with others (`var(--primary)`) are worked out again
     /// from the result, as CSS custom properties cascade: `base`'s
     /// `ring: var(--primary)` is `self`'s `primary` when `self` sets one,
-    /// and `self`'s `var(--brand)` names `base`'s `brand`. One that names
-    /// no color there (or itself) keeps the color it had.
+    /// and `self`'s `var(--brand)` names `base`'s `brand`. An appearance
+    /// `self` did not write (a `dark`-only override) is `base`'s. One that
+    /// names no color there, or names itself through others, keeps the
+    /// color it had.
     pub fn over(&self, base: &Tokens) -> Tokens {
         let mut out = base.clone();
-        for name in self.colors.keys() {
-            out.sources.remove(name);
+        if !out.sources.is_empty() {
+            for name in self.colors.keys() {
+                out.sources.remove(name);
+            }
         }
         out.colors
             .extend(self.colors.iter().map(|(k, c)| (k.clone(), *c)));
-        out.sources
-            .extend(self.sources.iter().map(|(k, s)| (k.clone(), s.clone())));
+        for (name, source) in &self.sources {
+            let under = |written: &Written, dark: bool| match written {
+                Written::Under => base.written(name, dark),
+                value => value.clone(),
+            };
+            let source = ColorSource {
+                light: under(&source.light, false),
+                dark: under(&source.dark, true),
+            };
+            out.sources.insert(name.clone(), source);
+        }
         out.numbers
             .extend(self.numbers.iter().map(|(k, n)| (k.clone(), *n)));
         out.fonts
@@ -217,14 +253,31 @@ impl Tokens {
         out
     }
 
-    /// Works out each color written with others from the tokens now.
+    /// How the color named `name` is written in one appearance, for tokens
+    /// laid over these: as written here, else what it is here.
+    fn written(&self, name: &str, dark: bool) -> Written {
+        let source = self.sources.get(name);
+        match source.map(|s| if dark { &s.dark } else { &s.light }) {
+            Some(Written::Value(value)) => Written::Value(value.clone()),
+            _ => match self.colors.get(name) {
+                Some(c) => Written::Value(css_hex(if dark { c.dark } else { c.light })),
+                None => Written::Under,
+            },
+        }
+    }
+
+    /// Works out each color written with others from the tokens now. The
+    /// colors naming themselves through others keep theirs, and what names
+    /// them reads those, so the result does not depend on the order the
+    /// colors are visited in.
     fn resolve_sources(&mut self) {
         if self.sources.is_empty() {
             return;
         }
+        let cyclic = self.cyclic_sources();
         let mut resolved = FxHashMap::default();
         for name in self.sources.keys() {
-            self.resolve_source(name, &mut resolved, &mut FxHashSet::default());
+            self.resolve_source(name, &cyclic, &mut resolved);
         }
         for (name, color) in resolved {
             if let Some(color) = color {
@@ -233,42 +286,97 @@ impl Tokens {
         }
     }
 
+    /// The colors with a source that name themselves through others'
+    /// sources, in either appearance.
+    fn cyclic_sources(&self) -> FxHashSet<Box<str>> {
+        let named: FxHashMap<&str, Vec<String>> = self
+            .sources
+            .iter()
+            .map(|(name, source)| {
+                let mut names = Vec::new();
+                for written in [&source.light, &source.dark] {
+                    if let Written::Value(value) = written {
+                        // Only the names matter: each `var()` reads as a color.
+                        let _ = resolve_color_vars(name, value, |var| {
+                            if self.sources.contains_key(var) {
+                                names.push(var.to_owned());
+                            }
+                            Ok(Some(Hsla::default()))
+                        });
+                    }
+                }
+                (&**name, names)
+            })
+            .collect();
+        let reaches_itself = |start: &str| {
+            let mut seen = FxHashSet::default();
+            let mut stack: Vec<&str> = named[start].iter().map(String::as_str).collect();
+            while let Some(name) = stack.pop() {
+                if name == start {
+                    return true;
+                }
+                if seen.insert(name) {
+                    stack.extend(named[name].iter().map(String::as_str));
+                }
+            }
+            false
+        };
+        named
+            .keys()
+            .filter(|name| reaches_itself(name))
+            .map(|name| (*name).into())
+            .collect()
+    }
+
     /// The color named `name`, worked out from how it was written if it
-    /// names others (each once: `resolved`). One naming itself through
-    /// others (`seen`) names no color.
+    /// has a source and names no color that names it back (`cyclic`: those
+    /// keep what they are). Each once: `resolved`.
     fn resolve_source(
         &self,
         name: &str,
+        cyclic: &FxHashSet<Box<str>>,
         resolved: &mut FxHashMap<Box<str>, Option<AdaptiveColor>>,
-        seen: &mut FxHashSet<Box<str>>,
     ) -> Option<AdaptiveColor> {
         if let Some(color) = resolved.get(name) {
             return *color;
         }
+        let now = self.colors.get(name).copied();
         let Some(source) = self.sources.get(name) else {
-            return self.colors.get(name).copied();
+            return now;
         };
-        if !seen.insert(name.into()) {
-            return None;
+        if cyclic.contains(name) {
+            return now;
         }
-        let mut appearance = |value: Option<&str>, dark: bool| {
-            resolve_color_vars(name, value?, |var| {
-                let color = self.resolve_source(var, resolved, seen);
-                Ok(color.map(|c| if dark { c.dark } else { c.light }))
-            })
-            .ok()
-            .flatten()
-        };
-        let light = appearance(source.light.as_deref(), false);
-        let dark = appearance(source.dark.as_deref(), true);
-        seen.remove(name);
+        let light = self.resolve_written(name, &source.light, false, cyclic, resolved);
+        let dark = self.resolve_written(name, &source.dark, true, cyclic, resolved);
         let color = match (light, dark) {
             (Some(light), Some(dark)) => Some(AdaptiveColor { light, dark }),
+            // As in a theme file: a color in one appearance only is both's.
             (Some(color), None) | (None, Some(color)) => Some(color.into()),
-            (None, None) => self.colors.get(name).copied(),
+            (None, None) => now,
         };
         resolved.insert(name.into(), color);
         color
+    }
+
+    /// The color `written` is in one appearance of the color named `name`.
+    fn resolve_written(
+        &self,
+        name: &str,
+        written: &Written,
+        dark: bool,
+        cyclic: &FxHashSet<Box<str>>,
+        resolved: &mut FxHashMap<Box<str>, Option<AdaptiveColor>>,
+    ) -> Option<Hsla> {
+        let pick = |c: AdaptiveColor| if dark { c.dark } else { c.light };
+        match written {
+            Written::Under => self.colors.get(name).copied().map(pick),
+            Written::Value(value) => resolve_color_vars(name, value, |var| {
+                Ok(self.resolve_source(var, cyclic, resolved).map(pick))
+            })
+            .ok()
+            .flatten(),
+        }
     }
 }
 
@@ -444,10 +552,9 @@ mod tests {
     }
 
     #[test]
-    fn a_color_naming_nothing_or_itself_keeps_what_it_had() {
+    fn a_color_naming_nothing_keeps_what_it_had() {
         let mut base = Tokens::default();
-        derived(&mut base, "a", rgb(0x111111).into(), "var(--b)", "var(--b)");
-        base.set_color("b", rgb(0x111111).into());
+        base.set_color("p", rgb(0x111111).into());
         derived(
             &mut base,
             "lost",
@@ -463,16 +570,12 @@ mod tests {
             "var(--gone, #444444)",
         );
         // One appearance only: that color is both's.
-        derived(&mut base, "half", rgb(0x555555).into(), "var(--b)", "12px");
+        derived(&mut base, "half", rgb(0x555555).into(), "var(--p)", "12px");
         let mut top = Tokens::default();
-        // `b` names `a`, which names `b`.
-        top.set_color_source("b", Some("var(--a)"), Some("var(--a)"));
         top.set_color("c", rgb(0x666666).into());
         let tokens = top.over(&base);
         assert_eq!(tokens.color("lost"), Some(rgb(0x222222).into()));
         assert_eq!(tokens.color("fallback"), Some(rgb(0x444444).into()));
-        assert_eq!(tokens.color("a"), Some(rgb(0x111111).into()));
-        assert_eq!(tokens.color("b"), Some(rgb(0x111111).into()));
         assert_eq!(tokens.color("half"), Some(rgb(0x111111).into()));
         assert_eq!(tokens.color("c"), Some(rgb(0x666666).into()));
         // `resolve_color_vars`' errors.
@@ -480,5 +583,111 @@ mod tests {
         assert!(resolve_color_vars("x", "var(--a", none).is_err());
         assert!(resolve_color_vars("x", "var(a)", none).is_err());
         assert_eq!(resolve_color_vars("x", "var(--a)", none), Ok(None));
+    }
+
+    /// Colors naming each other across layers (the app's
+    /// `ring: var(--primary)`, the host's `primary: var(--ring)`) keep the
+    /// colors they had, whichever the walk meets first, and what names
+    /// them reads those.
+    #[test]
+    fn colors_naming_each_other_across_layers_keep_theirs() {
+        let mut base = Tokens::default();
+        derived(
+            &mut base,
+            "ring",
+            rgb(0x111111).into(),
+            "var(--primary)",
+            "var(--primary)",
+        );
+        base.set_color("primary", rgb(0x222222).into());
+        derived(
+            &mut base,
+            "edge",
+            rgb(0x333333).into(),
+            "var(--ring)",
+            "var(--ring)",
+        );
+        let mut top = Tokens::default();
+        top.set_color("primary", rgb(0x444444).into());
+        top.set_color_source("primary", Some("var(--ring)"), Some("var(--ring)"));
+        top.set_color_source("focus", Some("var(--primary)"), Some("var(--primary)"));
+        let tokens = top.over(&base);
+        assert_eq!(tokens.color("ring"), Some(rgb(0x111111).into()));
+        assert_eq!(tokens.color("primary"), Some(rgb(0x444444).into()));
+        assert_eq!(tokens.color("edge"), Some(rgb(0x111111).into()));
+        assert_eq!(tokens.color("focus"), Some(rgb(0x444444).into()));
+        // The same cycle the other way round: each still keeps its own.
+        let mut base = Tokens::default();
+        derived(
+            &mut base,
+            "primary",
+            rgb(0x222222).into(),
+            "var(--ring)",
+            "var(--ring)",
+        );
+        base.set_color("ring", rgb(0x111111).into());
+        let mut top = Tokens::default();
+        top.set_color("ring", rgb(0x444444).into());
+        top.set_color_source("ring", Some("var(--primary)"), Some("var(--primary)"));
+        let tokens = top.over(&base);
+        assert_eq!(tokens.color("primary"), Some(rgb(0x222222).into()));
+        assert_eq!(tokens.color("ring"), Some(rgb(0x444444).into()));
+        assert_eq!(tokens.cyclic_sources().len(), 2);
+    }
+
+    /// An appearance a layer does not write is the one under it, as
+    /// written there: a `dark`-only override keeps the light color the
+    /// tokens under it have, derived ones included.
+    #[test]
+    fn an_appearance_not_written_is_the_one_under() {
+        let mut base = Tokens::default();
+        base.set_color("primary", AdaptiveColor::rgb(0x0000ff, 0x000088));
+        derived(
+            &mut base,
+            "ring",
+            AdaptiveColor::rgb(0x0000ff, 0x000088),
+            "var(--primary)",
+            "var(--primary)",
+        );
+        base.set_color("brand", AdaptiveColor::rgb(0x00ff00, 0x008800));
+        // Plain, given in `dark` only; the provisional light is another
+        // layer's (the default theme's) and gives way.
+        let mut top = Tokens::default();
+        top.set_color("primary", AdaptiveColor::rgb(0x999999, 0xff0000));
+        top.set_color_source("primary", None, Some("#ff0000"));
+        let tokens = top.over(&base);
+        assert_eq!(
+            tokens.color("primary"),
+            Some(AdaptiveColor::rgb(0x0000ff, 0xff0000))
+        );
+        assert_eq!(
+            tokens.color("ring"),
+            Some(AdaptiveColor::rgb(0x0000ff, 0xff0000))
+        );
+        // A `var()` in `dark` only: the light is the base's derivation,
+        // which follows a light override.
+        let mut top = Tokens::default();
+        top.set_color("primary", rgb(0xff00ff).into());
+        top.set_color_source("ring", None, Some("var(--brand)"));
+        let tokens = top.over(&base);
+        assert_eq!(
+            tokens.color("ring"),
+            Some(AdaptiveColor::rgb(0xff00ff, 0x008800))
+        );
+        // Laid under others, it stays per appearance.
+        let mut light = Tokens::default();
+        light.set_color("brand", rgb(0x123456).into());
+        assert_eq!(
+            light.over(&tokens).color("ring"),
+            Some(AdaptiveColor::rgb(0xff00ff, 0x123456))
+        );
+        // Nothing under: the color it had there.
+        let mut alone = Tokens::default();
+        alone.set_color("x", AdaptiveColor::rgb(0x999999, 0xff0000));
+        alone.set_color_source("x", None, Some("#ff0000"));
+        assert_eq!(
+            alone.over(&Tokens::default()).color("x"),
+            Some(AdaptiveColor::rgb(0x999999, 0xff0000))
+        );
     }
 }
