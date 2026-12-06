@@ -1001,9 +1001,11 @@ impl StyleRefinement {
     }
 
     pub(crate) fn push(&mut self, decl: Declaration) {
-        // Elements take several declarations: no regrowth for the first.
+        // Room for a few declarations, what most elements take. A style lives as
+        // long as its element, so a larger first reserve is kept unused by
+        // every short one (a text label in a long list).
         if self.entries.capacity() == 0 {
-            self.entries.reserve(8);
+            self.entries.reserve(4);
         }
         self.entries.push((Variant::default(), decl));
     }
