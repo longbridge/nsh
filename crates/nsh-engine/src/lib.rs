@@ -1694,9 +1694,9 @@ enum Message {
     /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
     Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
-    /// engine is idle and when the next timer is due
-    /// ([`EngineControl::flush_until_due`]).
-    Flush(Box<dyn FnOnce(bool, Option<Instant>) + Send>),
+    /// engine is idle, when the next timer is due and whether it is
+    /// reading a bundled file ([`EngineControl::flush_until_due`]).
+    Flush(Box<dyn FnOnce(bool, Option<Instant>, bool) + Send>),
     /// Calls back with the core's work so far
     /// ([`EngineControl::work_counts`]).
     WorkCounts(Box<dyn FnOnce(nsh_core::WorkCounts) + Send>),
@@ -2064,16 +2064,20 @@ impl EngineControl {
     /// elsewhere. A headless driver on a manual clock settles a step with
     /// it, instead of waiting for the batches to stop for a while.
     pub fn flush(&self, done: impl FnOnce(bool) + Send + 'static) {
-        self.flush_until_due(move |idle, _| done(idle));
+        self.flush_until_due(move |idle, _, _| done(idle));
     }
 
     /// [`EngineControl::flush`], also telling when the next thing the
     /// engine runs by itself is due (a timer, a held-back event, a state
     /// timer): `None` when nothing is scheduled. A headless driver on the
     /// system's clock settles a step with it: idle with nothing due soon
-    /// means no batch is coming, without waiting to see none come.
+    /// means no batch is coming, without waiting to see none come. Its
+    /// arguments are `(idle, due, reading)`: `reading` tells whether the
+    /// engine is reading a bundled file (`fetch("asset:/…")`), work that
+    /// ends by itself, which a driver on a manual clock waits for rather
+    /// than calling the app done.
     #[doc(hidden)]
-    pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>) + Send + 'static) {
+    pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>, bool) + Send + 'static) {
         let _ = self.tx.send(Message::Flush(Box::new(done)));
     }
 
@@ -3221,7 +3225,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                     .into_iter()
                     .flatten()
                     .min();
-                done(running && self.idle(rx), due);
+                let idle = running && self.idle(rx);
+                done(idle, due, !idle && self.state.net.reading());
                 running
             }
             // A test's clock on a real platform: the display's frame moves it
@@ -3782,14 +3787,26 @@ struct Inflight {
     followed: Option<access::Followed>,
     /// The `asset:/` URL a download of a bundled file answers at
     /// ([`asset_response_url`]): a status other than a success fails it, as
-    /// a file the host does not have does.
+    /// a file the host does not have does. The download is a request to
+    /// the network ([`Assets::url`]), unlike a read (`reading`).
     asset: Option<String>,
+    /// Whether this is the engine's own read of a bundled file
+    /// ([`Net::asset`], on the blocking pool): it ends by itself, without
+    /// the network or the clock. A download that replaces it is not.
+    reading: bool,
 }
 
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
         self.inflight.is_empty()
+    }
+
+    /// Whether a bundled file is being read. A file the host serves at a
+    /// URL instead ([`Assets::url`]) is downloaded by a request of its own,
+    /// which waits for the network.
+    fn reading(&self) -> bool {
+        self.inflight.values().any(|i| i.reading)
     }
 
     /// Hands what JS and the components' tasks asked of their requests to
@@ -3893,6 +3910,7 @@ impl Net {
                 hop,
                 followed,
                 asset: None,
+                reading: false,
             },
         );
     }
@@ -3913,6 +3931,7 @@ impl Net {
                 hop,
                 followed: None,
                 asset: None,
+                reading: true,
             },
         );
         // Failed here, before any host reads the file or serves it
@@ -4024,7 +4043,10 @@ impl Net {
         hop: u64,
         event: FetchEvent,
     ) -> Option<Result<FetchEvent, access::Refused>> {
-        if self.network.is_none() {
+        // With no network stack, a request that never started (`start`
+        // fails it at once) has no entry; a bundled file's read has one,
+        // which its end removes below.
+        if self.network.is_none() && !self.inflight.contains_key(&id) {
             return Some(Ok(event));
         }
         let inflight = self.inflight.get_mut(&id).filter(|i| i.hop == hop)?;
