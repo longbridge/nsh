@@ -1207,8 +1207,8 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, RETRIES, Rasters,
-        State, prerender,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, MOVE_AGE, POOL, Place, Pool, QUIET, RETRIES,
+        Raster, Rasters, State, prerender, surface_key,
     };
 
     /// What the probe layer paints.
@@ -1512,6 +1512,74 @@ mod tests {
                 assert!(apart, "places overlap");
             }
         }
+    }
+
+    /// The texts that stay in an atlas whose others went are painted again
+    /// together, once the atlas has been left alone for `MOVE_AGE` batches,
+    /// including one the batches keep sending unchanged; the old atlas is
+    /// then theirs to let go of.
+    #[test]
+    fn texts_that_stay_in_a_sparse_atlas_move_to_a_new_one() {
+        let engine = CoreTextEngine::default();
+        let scale: CGFloat = 2.0;
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        for id in 100..160 {
+            let (item, size) = text_item(&engine, id);
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(Point::default(), size),
+            });
+            items.push(item.clone());
+            texts.push(item);
+        }
+        let mut state = State::default();
+        let mut first = prerender(&MountBatch { items }, scale, &mut state);
+        let take = |rasters: &mut Rasters, item: &MountItem| {
+            let MountItem::Text {
+                id, text, layout, ..
+            } = item
+            else {
+                unreachable!()
+            };
+            rasters.take(*id, text, layout)
+        };
+        // Two stay, shown by their layers; the rest are deleted.
+        let kept: Vec<Raster> = texts[..2]
+            .iter()
+            .map(|item| take(&mut first, item).expect("a raster"))
+            .collect();
+        drop(first);
+        let old = surface_key(&kept[0].surface);
+        assert_eq!(old, surface_key(&kept[1].surface), "one atlas");
+        let deletes = (102..160).map(|id| MountItem::Delete { id }).collect();
+        let mut moved = prerender(&MountBatch { items: deletes }, scale, &mut state).take_moved();
+        // A label ticks elsewhere; the first text is sent again as it was.
+        for _ in 1..MOVE_AGE {
+            assert!(moved.is_empty(), "too early");
+            let items = vec![texts[0].clone()];
+            moved = prerender(&MountBatch { items }, scale, &mut state).take_moved();
+        }
+        let mut ids: Vec<nsh_core::NodeId> = moved.iter().map(|(id, _, _)| *id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![100, 101]);
+        for (id, raster, from) in &moved {
+            assert_eq!(*from, old);
+            assert_ne!(surface_key(&raster.surface), old, "a new surface");
+            let item = &texts[(*id - 100) as usize];
+            let MountItem::Text { text, layout, .. } = item else {
+                unreachable!()
+            };
+            assert!(raster.shows(text, layout));
+        }
+        // Moved once: the new atlas holds only them.
+        let items = vec![texts[0].clone()];
+        assert!(
+            prerender(&MountBatch { items }, scale, &mut state)
+                .take_moved()
+                .is_empty()
+        );
+        drop(kept);
     }
 
     /// The `place` of `surface` holds `expected`: coverage exactly, colors
