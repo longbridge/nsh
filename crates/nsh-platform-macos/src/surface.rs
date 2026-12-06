@@ -1527,8 +1527,10 @@ impl Surface {
     /// Applies the batches that waited for this frame, in order, until
     /// `budget` is spent (at least one): the rest wait for the next frame,
     /// so one frame's main-thread work stays bounded when the engine sent
-    /// several. A batch is the state of one commit and is applied whole.
-    /// Whether any was.
+    /// several. A batch is the state of one commit and is applied whole,
+    /// and so is one whose texts a later batch paints again
+    /// ([`crate::text::Rasters::fold`]): it skipped them, so that batch
+    /// comes in the same frame. Whether any was.
     fn apply_queued(self: &Rc<Self>, budget: std::time::Duration) -> bool {
         if self.queued.borrow().is_empty() {
             return false;
@@ -1536,10 +1538,14 @@ impl Surface {
         let monitor = self.perf.borrow().clone();
         let start = Instant::now();
         let mut applied = false;
-        while !applied || start.elapsed() < budget {
+        let mut owed = false;
+        while !applied || owed || start.elapsed() < budget {
             let Some(message) = self.queued.borrow_mut().pop_front() else {
                 break;
             };
+            if let Message::Batch(_, _, rasters) = &message {
+                owed = rasters.has_superseded();
+            }
             applied |= self.handle(message, monitor.as_deref());
         }
         if applied {

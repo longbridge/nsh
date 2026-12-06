@@ -131,13 +131,23 @@ impl Rasters {
         self.1.contains(&id)
     }
 
+    /// Whether a later queued batch paints some of this batch's texts
+    /// again: that one must be applied in the same frame, or this batch's
+    /// other changes would show without its texts.
+    pub(crate) fn has_superseded(&self) -> bool {
+        !self.1.is_empty()
+    }
+
     /// This batch is queued behind `earlier` (the batches waiting before
     /// it, newest first): each of its rasters supersedes the one an earlier
     /// batch holds for the same view, which is dropped (with it, once all
     /// its texts are, that batch's atlas). A main thread that falls behind
     /// a ticking page then holds one picture per text, not one atlas per
-    /// queued batch. Each view's raster stays in at most one queued batch,
-    /// so the search stops at the first that holds it.
+    /// queued batch. The batches in between skip the view's text too: one
+    /// that only recolors it (no raster) would otherwise redraw it whole
+    /// on the main thread, against the older picture still shown. Each
+    /// view's raster stays in at most one queued batch, so the search
+    /// stops at the first that holds it.
     pub(crate) fn fold<'a>(&self, earlier: impl IntoIterator<Item = &'a mut Rasters>) {
         let mut left: Vec<NodeId> = self.0.keys().copied().collect();
         for rasters in earlier {
@@ -145,11 +155,8 @@ impl Rasters {
                 break;
             }
             left.retain(|id| {
-                if rasters.0.remove(id).is_none() {
-                    return true;
-                }
                 rasters.1.insert(*id);
-                false
+                rasters.0.remove(id).is_none()
             });
         }
     }
@@ -1856,8 +1863,11 @@ mod tests {
         let third = batch(&[1, 3]);
         third.fold([&mut second, &mut first]);
         assert!(first.0.is_empty() && first.superseded(1));
-        // The second batch's picture of 2 is still the newest.
+        // The second batch's picture of 2 is still the newest; it skips 1
+        // and 3 too, which the third paints again.
         assert!(second.0.contains_key(&2) && !second.superseded(2));
+        assert!(second.superseded(1) && second.superseded(3));
+        assert!(!third.has_superseded());
         assert!(third.0.contains_key(&1) && third.0.contains_key(&3));
         // Nothing of the first batch holds its atlas any more.
         assert!(atlas.retain_count() < held);
