@@ -242,9 +242,10 @@ define_class!(
         /// inserted as `pasteBehavior` says, within `maxLength`.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
-            if pasting(self.as_ref(), self.ivars()) {
-                if self.ivars().max_length.get().is_some() {
-                    paste_text(self.as_ref(), &objc2_ui_kit::UIPasteboard::generalPasteboard());
+            let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+            if pasting_from(self.as_ref(), self.ivars(), &board) {
+                if pastes_own_text(self.ivars(), &board) {
+                    paste_text(self.as_ref(), self.ivars(), &board);
                 } else {
                     // SAFETY: calling the superclass implementation.
                     let _: () = unsafe { msg_send![super(self), paste: sender] };
@@ -532,9 +533,10 @@ define_class!(
         /// inserted as `pasteBehavior` says, within `maxLength`.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
-            if pasting(self.as_ref(), self.ivars()) {
-                if self.ivars().max_length.get().is_some() {
-                    paste_text(self.as_ref(), &objc2_ui_kit::UIPasteboard::generalPasteboard());
+            let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+            if pasting_from(self.as_ref(), self.ivars(), &board) {
+                if pastes_own_text(self.ivars(), &board) {
+                    paste_text(self.as_ref(), self.ivars(), &board);
                 } else {
                     // SAFETY: calling the superclass implementation.
                     let _: () = unsafe { msg_send![super(self), paste: sender] };
@@ -681,19 +683,9 @@ define_class!(
     }
 );
 
-/// A paste into input `view`: reports what the general pasteboard holds
-/// (`onPaste`) if the app listens; whether the input then inserts its text
-/// (the superclass's `paste:`). The pasteboard is read only here, on the
-/// user's paste.
-fn pasting(view: &UIView, ivars: &InputIvars) -> bool {
-    pasting_from(
-        view,
-        ivars,
-        &objc2_ui_kit::UIPasteboard::generalPasteboard(),
-    )
-}
-
-/// [`pasting`] from `board`.
+/// A paste into input `view` from `board`: reports what it holds
+/// (`onPaste`) if the app listens; whether the input then inserts its text.
+/// The pasteboard is read only here, on the user's paste.
 fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
     if ivars.paste_listens.get() {
         let paste = crate::system::pasted(board, ivars.paste_max_size.get());
@@ -701,6 +693,16 @@ fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPaste
     }
     // SAFETY: a plain getter (no paste notice).
     ivars.paste_inserts.get() && unsafe { board.hasStrings() }
+}
+
+/// Whether a paste from `board` inserts its text itself ([`paste_text`])
+/// rather than as the superclass's `paste:` does: within `maxLength`, and
+/// while the app listens to pastes and `board` holds a text file, whose text
+/// the superclass would insert though `onPaste` reported it as a file
+/// ([`crate::system::pasted_text`]).
+fn pastes_own_text(ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
+    ivars.max_length.get().is_some()
+        || ivars.paste_listens.get() && crate::system::holds_text_files(board)
 }
 
 /// A test's paste (`nsh test --target ios`): `content` on a pasteboard of
@@ -734,7 +736,7 @@ pub(crate) fn test_paste(
         set_items(&board, content);
     }
     if pasting_from(view, ivars, &board) {
-        paste_text(view, &board);
+        paste_text(view, ivars, &board);
     }
     // SAFETY: a plain getter; the test's pasteboard is not used again.
     objc2_ui_kit::UIPasteboard::removePasteboardWithName(&*unsafe { board.name() });
@@ -852,13 +854,20 @@ fn set_providers(board: &objc2_ui_kit::UIPasteboard, content: &nsh_core::PasteEv
         unsafe { msg_send![board, setItemProviders: &*NSArray::from_retained_slice(&providers)] };
 }
 
-/// Pastes `board`'s text into input `view`, cut to what `maxLength` leaves
-/// room for between user-perceived characters ([`clip_chars`]), as a
-/// browser's `maxlength`. Not UIKit's `paste:`: a paste of it the delegate
-/// refuses leaves an undo step that crashes the app.
-fn paste_text(view: &UIView, board: &objc2_ui_kit::UIPasteboard) {
-    // SAFETY: a plain getter, read on the user's paste.
-    let (Some(text), Some((start, end))) = (unsafe { board.string() }, selection(view)) else {
+/// Pastes `board`'s text into input `view` (while the app listens to
+/// pastes, without its text files', which `onPaste` reported as files),
+/// cut to what `maxLength` leaves room for between user-perceived
+/// characters ([`clip_chars`]), as a browser's `maxlength`. Not UIKit's
+/// `paste:`: a paste of it the delegate refuses leaves an undo step that
+/// crashes the app.
+fn paste_text(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) {
+    let text = if ivars.paste_listens.get() {
+        crate::system::pasted_text(board)
+    } else {
+        // SAFETY: a plain getter, read on the user's paste.
+        unsafe { board.string() }
+    };
+    let (Some(text), Some((start, end))) = (text, selection(view)) else {
         return;
     };
     let range = NSRange::new(start as usize, (end - start) as usize);

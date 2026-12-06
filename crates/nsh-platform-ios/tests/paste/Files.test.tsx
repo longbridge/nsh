@@ -26,3 +26,17 @@ test("a pasted image over pasteMaxSize reaches onPaste unread", async () => {
   await app.paste("id:limited", { files: ["examples/gallery/logo@2x.png"] });
   await app.waitFor("text:limited:read no files unread image.png image/png 8608");
 });
+
+// A text file copied in Files is a file too, though its type is text: it
+// reaches `onPaste` with its name, type and bytes, and its content is not
+// inserted as text. Text pasted beside it is.
+test("a pasted text file reaches onPaste as a file, not as text", async () => {
+  const app = await open("./App.tsx");
+  await app.paste("id:field", { files: ["crates/nsh-platform-ios/tests/paste/notes.csv"] });
+  await app.waitFor("text:pasted:notes.csv text/csv 19");
+  await app.paste("id:inserting", {
+    text: "see the table",
+    files: ["crates/nsh-platform-ios/tests/paste/notes.csv"],
+  });
+  await app.waitFor("text:inserting:notes.csv text/csv 19 value:see the table");
+});
