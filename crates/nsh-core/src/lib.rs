@@ -115,6 +115,10 @@ extern crate self as nsh_core;
 pub use serde_json::Value as JsonValue;
 #[doc(hidden)]
 pub use text::ApproxPrepared;
+/// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
+/// of its own.
+#[doc(hidden)]
+pub use text::woff;
 
 pub use crate::{
     app_dirs::{cache_dir, data_dir},

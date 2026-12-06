@@ -7230,12 +7230,9 @@ impl<M: TextEngine> Core<M> {
                 );
                 self.components.fetch_requests.push((id, *request));
             }
-            Action::RegisterFont(data, answer) => {
-                // The family is the answer: a font without one is refused.
-                let family = crate::text::font_family(&data)
-                    .and_then(|family| self.register_font(&data).map(|()| family));
-                answer.borrow_mut().deliver(family);
-            }
+            // The family is the answer, now or once the WOFF decoder is
+            // there: a font without one is refused.
+            Action::RegisterFont(data, answer) => self.register_font_answering(&data, answer),
             Action::PickImages(request, answer) => {
                 if !self.access.allows_picker() {
                     answer.borrow_mut().deliver(Vec::new());

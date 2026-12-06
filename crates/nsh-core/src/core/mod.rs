@@ -71,6 +71,25 @@ use crate::{
 /// id -> key indirection on hot paths.
 type Key = u32;
 
+/// A font file registered while the WOFF decoder loads
+/// ([`Core::register_font`]).
+struct WaitingFont {
+    data: Vec<u8>,
+    /// What its registration gives once it is registered or refused.
+    then: ThenFont,
+}
+
+/// What a font that waited for the WOFF decoder gives once it is
+/// registered or refused: what its registration would have given then.
+enum ThenFont {
+    /// The answer of `register_font` (`registerFont`): its family name, or
+    /// why it was refused.
+    Answer(crate::element::AnswerSlot<Result<String, String>>),
+    /// What the caller of [`Core::register_font_or_report`] does with the
+    /// error it would have been returned.
+    Report(Box<dyn FnOnce(String)>),
+}
+
 /// A raw text run with no node of its own ([`Core::runs`]).
 struct Run {
     text: String,
@@ -1842,6 +1861,10 @@ pub struct Core<M: TextEngine> {
     /// The advance of each font's `0` (CSS's `ch`), by family, size,
     /// weight and italic.
     zero_advances: rustc_hash::FxHashMap<(Option<crate::style::FontFamily>, u32, u16, bool), f32>,
+    /// Font files registered while the WOFF decoder loads
+    /// ([`crate::text::woff`]), in order, each with the answer of the
+    /// `register_font` that waits for it: registered once it is there.
+    waiting_fonts: Vec<WaitingFont>,
     /// Nodes with lengths in `ch` styled since the last commit, perhaps
     /// before the views around them (and their fonts) were in place
     /// ([`Core::sync_ch`]).
@@ -2147,6 +2170,7 @@ impl<M: TextEngine> Core<M> {
             passed_hovers: Default::default(),
             fixed_changed: Vec::new(),
             zero_advances: Default::default(),
+            waiting_fonts: Vec::new(),
             ch_styled: Vec::new(),
             ch_readers: 0,
             color_changed: Vec::new(),
@@ -2974,17 +2998,107 @@ impl<M: TextEngine> Core<M> {
 
     /// Registers a custom font (TrueType, OpenType, WOFF or WOFF2 data) with
     /// the text engine. Text measured before is measured again.
+    ///
+    /// A web runtime may load its WOFF decoder when a font first needs it:
+    /// such a font, and any registered after it until then, is registered
+    /// once the decoder is there ([`Core::fonts_changed`]), and its error is
+    /// logged then. A caller that reports the error uses
+    /// [`Core::register_font_or_report`].
     pub fn register_font(&mut self, data: &[u8]) -> Result<(), String> {
+        self.register_font_or_report(data, |err| log::error!("font failed: {err}"))
+    }
+
+    /// [`Core::register_font`] for a caller that reports its error. `Ok`
+    /// means registered, or queued for the WOFF decoder: a queued font that
+    /// then fails is not returned an error but gives `report` the one it
+    /// would have been returned, later, so that the caller reports it as
+    /// one that fails at once. `report` is never called for a font that
+    /// registers now or returns `Err`.
+    #[doc(hidden)]
+    pub fn register_font_or_report(
+        &mut self,
+        data: &[u8],
+        report: impl FnOnce(String) + 'static,
+    ) -> Result<(), String> {
+        if self.queue_for_woff(data, move || ThenFont::Report(Box::new(report))) {
+            return Ok(());
+        }
+        self.register_font_now(data)
+    }
+
+    /// Queues font file `data` until the WOFF decoder is there, with what
+    /// `then` makes, when it needs the decoder (asking the platform for it)
+    /// or fonts queued before it wait: fonts register in the order they
+    /// came. Whether it queued it; otherwise the font registers now.
+    fn queue_for_woff(&mut self, data: &[u8], then: impl FnOnce() -> ThenFont) -> bool {
+        if !crate::text::woff::request_if_missing(data) && self.waiting_fonts.is_empty() {
+            return false;
+        }
+        self.waiting_fonts.push(WaitingFont {
+            data: data.to_vec(),
+            then: then(),
+        });
+        true
+    }
+
+    /// Registers font file `data` with the text engine as it is.
+    fn register_font_now(&mut self, data: &[u8]) -> Result<(), String> {
         self.text_engine
             .register_font(&crate::text::font_data(data)?)?;
         self.fonts_changed();
         Ok(())
     }
 
+    /// Registers font file `data` for `registerFont`, which `answer` answers
+    /// with its family name (a font without one is refused): now, or once
+    /// the WOFF decoder is there ([`Core::queue_for_woff`]).
+    pub(crate) fn register_font_answering(
+        &mut self,
+        data: &[u8],
+        answer: crate::element::AnswerSlot<Result<String, String>>,
+    ) {
+        if self.queue_for_woff(data, || ThenFont::Answer(answer.clone())) {
+            return;
+        }
+        let family = self.register_font_family(data);
+        answer.borrow_mut().deliver(family);
+    }
+
+    /// Registers font file `data` and gives its family name: a font without
+    /// one is refused.
+    fn register_font_family(&mut self, data: &[u8]) -> Result<String, String> {
+        crate::text::font_family(data)
+            .and_then(|family| self.register_font_now(data).map(|()| family))
+    }
+
+    /// Registers the fonts that waited for the WOFF decoder, in order, once
+    /// the platform answered for it: with the decoder, or refused when it
+    /// did not load. A font queued again meanwhile asked for it anew: they
+    /// all wait for that answer.
+    fn register_waiting_fonts(&mut self) {
+        if self.waiting_fonts.is_empty() || crate::text::woff::loading() {
+            return;
+        }
+        for font in std::mem::take(&mut self.waiting_fonts) {
+            match font.then {
+                ThenFont::Answer(answer) => {
+                    let family = self.register_font_family(&font.data);
+                    answer.borrow_mut().deliver(family);
+                }
+                ThenFont::Report(report) => {
+                    if let Err(err) = self.register_font_now(&font.data) {
+                        report(err);
+                    }
+                }
+            }
+        }
+    }
+
     /// The text engine's fonts changed (a font the platform loads
-    /// asynchronously became usable): text measured before is measured
-    /// again.
+    /// asynchronously became usable, or the WOFF decoder fonts waited for):
+    /// text measured before is measured again.
     pub fn fonts_changed(&mut self) {
+        self.register_waiting_fonts();
         self.zero_advances.clear();
         self.ch_changed(self.root);
         self.measure_cache.clear();

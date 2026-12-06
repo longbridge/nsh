@@ -2819,6 +2819,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         let runtime = config.runtime.clone().unwrap_or_else(shared_runtime);
         #[cfg(not(target_arch = "wasm32"))]
         core.set_task_runtime(runtime.clone());
+        // Where the fonts below report a failure that comes after the WOFF
+        // decoder they waited for.
+        let late_fonts = LateFontErrors::default();
         // A Rust app's theme and fonts come with its root (a JS app's from
         // its bundle).
         if let App::Rust(root) = &config.app {
@@ -2832,7 +2835,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                 core.set_translations(translations.clone());
             }
             for font in root.fonts() {
-                if let Err(err) = core.register_font(font) {
+                let report = late_fonts.reporter(|err| LateFontError::App {
+                    message: format!("font failed: {err}"),
+                    package: None,
+                });
+                if let Err(err) = core.register_font_or_report(font, report) {
                     log::error!("font failed: {err}");
                     sink.report(&AppError::new(
                         AppErrorKind::Asset,
@@ -2851,20 +2858,28 @@ impl<M: TextEngine + 'static> Driver<M> {
             .filter(|(targets, _)| targets.is_empty() || targets.contains(&os))
             .map(|(_, file)| file)
             .filter(|file| file.kind == nsh_core::element::AssetKind::Font);
+        let package = match &config.app {
+            App::Js(bundle) => bundle.package.clone(),
+            App::Rust(_) => None,
+        };
         for font in fonts {
+            let uri = font.uri;
+            let late = package.clone();
+            let report = late_fonts.reporter(move |err| LateFontError::App {
+                message: format!("font failed: {uri}: {err}"),
+                package: late,
+            });
             let result = match config.assets.as_deref() {
                 Some(assets) => assets.read(font.uri),
                 None => Err("this host cannot load assets".to_owned()),
             }
-            .and_then(|data| core.register_font(&data));
+            .and_then(|data| core.register_font_or_report(&data, report));
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
-                let package = match &config.app {
-                    App::Js(bundle) => bundle.package.clone(),
-                    App::Rust(_) => None,
-                };
-                sink.report(&AppError::new(AppErrorKind::Asset, &message).with_package(package));
+                sink.report(
+                    &AppError::new(AppErrorKind::Asset, &message).with_package(package.clone()),
+                );
             }
         }
         // A task woken on any thread wakes the loop, and so does a JS call
@@ -2906,6 +2921,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let js_tokens = core.tokens().clone();
         let state = State {
             core,
+            late_fonts,
             published_content_height: None,
             js_tokens,
             frame_requested: false,
@@ -3565,8 +3581,45 @@ struct ScrollEvent {
     pending: bool,
 }
 
+/// Fonts the engine registered for the app that waited for a web runtime's
+/// WOFF decoder and then failed (`Core::register_font_or_report`): reported
+/// as a font that fails at once is, in the next turn
+/// ([`State::report_late_fonts`]).
+#[derive(Clone, Default)]
+struct LateFontErrors(Rc<std::cell::RefCell<Vec<LateFontError>>>);
+
+/// How [`LateFontErrors`] reports a font that failed.
+enum LateFontError {
+    /// A Rust app's or a UI set's font: an error of the app, as it is.
+    App {
+        message: String,
+        package: Option<Arc<PackageInfo>>,
+    },
+    /// A font JS imported (`uri: error`): reported by the script.
+    Script(String),
+}
+
+impl LateFontErrors {
+    /// What gives a failure to these, as `make` makes it.
+    fn reporter(
+        &self,
+        make: impl FnOnce(String) -> LateFontError + 'static,
+    ) -> impl FnOnce(String) + 'static {
+        let errors = self.clone();
+        move |err| errors.0.borrow_mut().push(make(err))
+    }
+
+    /// The failures given since the last call.
+    fn take(&self) -> Vec<LateFontError> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
 struct State<M: TextEngine> {
     core: Core<M>,
+    /// Fonts registered for the app that waited for the WOFF decoder and
+    /// then failed, to report ([`State::report_late_fonts`]).
+    late_fonts: LateFontErrors,
     published_content_height: Option<Points>,
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
@@ -4252,6 +4305,28 @@ impl<M: TextEngine> State<M> {
         }
     }
 
+    /// Reports the fonts that waited for the WOFF decoder and then failed
+    /// ([`LateFontErrors`]) as those that fail at once are.
+    fn report_late_fonts(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
+        for error in self.late_fonts.take() {
+            match (error, script) {
+                (LateFontError::Script(message), Some(script)) => {
+                    script.report(sink, AppErrorKind::Asset, "font failed", &message);
+                }
+                (LateFontError::Script(message), None) => {
+                    let message = format!("font failed: {message}");
+                    log::error!("{message}");
+                    sink.report(&AppError::new(AppErrorKind::Asset, &message));
+                }
+                (LateFontError::App { message, package }, _) => {
+                    log::error!("{message}");
+                    let error = AppError::new(AppErrorKind::Asset, &message);
+                    sink.report(&error.with_package(package));
+                }
+            }
+        }
+    }
+
     /// Registers fonts imported by JS. Blocking: text using them must not be
     /// measured with a fallback font first.
     fn load_fonts(
@@ -4260,15 +4335,20 @@ impl<M: TextEngine> State<M> {
         assets: Option<&dyn Assets>,
         sink: &dyn MountSink,
     ) {
+        self.report_late_fonts(script, sink);
         let Some(script) = script else { return };
         let mut fonts = Vec::new();
         script.take_fonts(&mut fonts);
         for uri in fonts {
+            let late = uri.clone();
+            let report = self
+                .late_fonts
+                .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
             let result = match assets {
                 Some(assets) => assets.read(&uri),
                 None => Err("this host cannot load assets".to_owned()),
             }
-            .and_then(|data| self.core.register_font(&data));
+            .and_then(|data| self.core.register_font_or_report(&data, report));
             if let Err(err) = result {
                 script.report(
                     sink,

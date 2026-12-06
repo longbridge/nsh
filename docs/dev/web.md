@@ -268,6 +268,9 @@ or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the f
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
 component (the website's, the development host's) serves every app.
 
+The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
+the first time a font needs it; every other runtime, native or wasm32, links it.
+
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
 modules are the same bytes, and names, for every app on one runtime. The gates the entry needs (`GatePlan::main`)
@@ -1066,6 +1069,7 @@ fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which c
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
+A WOFF font may wait for the decoder; the first frame waits for it as for a face.
 
 ## Scroll views: pull to refresh and zooming
 
