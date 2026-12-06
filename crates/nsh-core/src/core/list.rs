@@ -745,17 +745,14 @@ impl ListState {
         }
         self.items_changed = true;
         self.pin = None;
+        if diff.is_lazy() {
+            self.reorder_sparse(diff);
+            return;
+        }
         // Where each row went, once: the anchor and the cells read it.
         let indices = diff.new_indices();
-        let anchor = self.visible_anchor().and_then(|(cut, _)| {
-            let (first, _) = self.reading_anchor()?;
-            let top = self.natural_offset();
-            let bottom = top + self.viewport;
-            (first..self.count)
-                .take_while(|&i| self.item_at(i) < bottom)
-                .chain(cut..first)
-                .find_map(|i| Some((diff.stayed(&indices, i)?, self.item_at(i) - top)))
-        });
+        let at = |i: u32| indices.get(i as usize).copied().flatten();
+        let anchor = self.reorder_anchor(diff, at);
         let natural_before = self.natural_offset();
         let mut sizes = Vec::with_capacity(diff.new_len as usize);
         diff.for_each_source(|from, len| {
@@ -770,7 +767,83 @@ impl ListState {
         });
         self.sizes = sizes;
         self.count = diff.new_len;
-        self.follow_items(|i| indices.get(i as usize).copied().flatten());
+        self.follow_items(at);
+        self.kept.sort_unstable();
+        self.rebuild_offsets();
+        self.after_items_changed(anchor, natural_before);
+    }
+
+    /// The first visible item that kept its order, and where it starts in
+    /// the viewport ([`Self::reorder`]); `at` gives an old row's new index.
+    fn reorder_anchor(
+        &self,
+        diff: &ListDiff,
+        at: impl Fn(u32) -> Option<u32>,
+    ) -> Option<(u32, f32)> {
+        self.visible_anchor().and_then(|(cut, _)| {
+            let (first, _) = self.reading_anchor()?;
+            let top = self.natural_offset();
+            let bottom = top + self.viewport;
+            (first..self.count)
+                .take_while(|&i| self.item_at(i) < bottom)
+                .chain(cut..first)
+                .find_map(|i| Some((diff.stayed(&at, i)?, self.item_at(i) - top)))
+        })
+    }
+
+    /// [`Self::reorder`] by a diff whose rows are not paired yet: only the
+    /// rows with state here (a measured size, a cell, kept rendered, the
+    /// rows the anchor asks about) need to know where they went; every
+    /// other row is unmeasured and has no cell, as a new row is, so it
+    /// starts as one wherever it went.
+    fn reorder_sparse(&mut self, diff: &ListDiff) {
+        let mut olds: Vec<u32> = self
+            .sizes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_nan())
+            .map(|(i, _)| i as u32)
+            .collect();
+        olds.extend_from_slice(&self.kept);
+        for s in &self.slots {
+            olds.extend(
+                [s.placed, s.index, s.requested, s.rendered]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        // The rows the anchor asks about, and their neighbors.
+        if let Some((cut, _)) = self.visible_anchor()
+            && let Some((first, _)) = self.reading_anchor()
+        {
+            let top = self.natural_offset();
+            let bottom = top + self.viewport;
+            for i in (first..self.count)
+                .take_while(|&i| self.item_at(i) < bottom)
+                .chain(cut..first)
+            {
+                olds.extend(
+                    [i.wrapping_sub(1), i, i + 1]
+                        .into_iter()
+                        .filter(|&i| i < self.count),
+                );
+            }
+        }
+        olds.sort_unstable();
+        olds.dedup();
+        let news = diff.new_indices_of(&olds);
+        let at = |i: u32| olds.binary_search(&i).ok().and_then(|n| news[n]);
+        let anchor = self.reorder_anchor(diff, at);
+        let natural_before = self.natural_offset();
+        let mut sizes = vec![f32::NAN; diff.new_len as usize];
+        for (&i, &to) in olds.iter().zip(&news) {
+            if let (Some(&size), Some(to)) = (self.sizes.get(i as usize), to) {
+                sizes[to as usize] = size;
+            }
+        }
+        self.sizes = sizes;
+        self.count = diff.new_len;
+        self.follow_items(at);
         self.kept.sort_unstable();
         self.rebuild_offsets();
         self.after_items_changed(anchor, natural_before);
