@@ -2697,6 +2697,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
         }
         surface.chrome.tracking_app_popup.set(awaited);
+        let drawn = crate::menu_draw::draw(menu, hwnd, crate::system::dark(surface));
         let chosen = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD
@@ -2712,6 +2713,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         surface.chrome.tracking_app_popup.set(false);
         drop(loads);
         let _ = DestroyMenu(menu);
+        drop(drawn);
         chosen.0 as usize
     };
     drop(bitmaps);

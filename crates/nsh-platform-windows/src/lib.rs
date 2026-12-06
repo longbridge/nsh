@@ -50,6 +50,7 @@ mod keyboard;
 mod keymap;
 mod linking;
 mod login_item;
+mod menu_draw;
 mod mount;
 mod native;
 mod navigation;
