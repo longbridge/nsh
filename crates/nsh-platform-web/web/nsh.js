@@ -7167,6 +7167,7 @@ class Player {
     // each had when the player last wrote it or was on it (what
     // `takeOverEntry` checks the entry under against).
     this.historyIndex = 0;
+    this.heldIndex = -1;
     this.historyDepths = [0];
     this.historyUrls = [location.href];
     history.replaceState(this.historyState(0), "");
@@ -7205,6 +7206,7 @@ class Player {
     this.historyDepths = [0];
     this.historyUrls.length = 1;
     this.historyDepth = 0;
+    this.heldIndex = -1;
     if (!index) return;
     this.ignoredPops++;
     history.go(-index);
@@ -7405,6 +7407,7 @@ class Player {
   syncHistory() {
     const depth = this.backDepth();
     const have = this.historyDepth;
+    if (depth > have && this.heldIndex === this.historyIndex && this.holdsBack()) this.liftHeldEntry();
     for (let i = have + 1; i <= depth; i++) this.pushEntry(i);
     if (depth < have && this.takeOverEntry(depth)) {
       // The address is on the entry the page that went had (`takeOverEntry`).
@@ -7443,6 +7446,29 @@ class Player {
       }
     }
     if (!this.ignoredPops) this.syncTitle();
+    // The entry the app's own back entry (`holdsBack`) is, the current one.
+    this.heldIndex = this.holdsBack() ? this.historyIndex : -1;
+  }
+
+  /**
+   * Pages or dialogs come while the app's own back entry (`holdsBack`) is
+   * the current one: they take its place and it moves above them, so that
+   * it stays the top entry and the one under it is the page shown when it
+   * goes (a menu that opened a page, still listening while it fades out).
+   * The turn's address goes on it now, and so on the entries pushed after
+   * it; written on the top one only, the app's entry going would go back
+   * to the address before the page.
+   */
+  liftHeldEntry() {
+    const url = this.pageUrl;
+    if (url == null || url === location.href) return;
+    try {
+      // Absolute: `setPageUrl` resolved it.
+      history.replaceState(history.state, "", url);
+      this.historyUrls[this.historyIndex] = url;
+    } catch (error) {
+      this.showError(`UrlScheme.setUrl(${JSON.stringify(url)}): ${error?.message ?? error}`);
+    }
   }
 
   /**

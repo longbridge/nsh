@@ -5547,6 +5547,38 @@ test("a back the app does not take lets the browser go on, and the entry waits u
   assert.deepEqual(calls.splice(0), [["push", 1, 1]], "listening again holds an entry");
 });
 
+test("a page that comes while the app hears the back button keeps its entry when the app stops listening later", (t) => {
+  // A menu listening to `onCancel` opens a page from an item, and stops
+  // listening a turn later, once it has faded out.
+  const { player, calls, user, listen, entries, at } = backListenerPlayer(t, () => {});
+  let pages = 0;
+  player.backDepth = () => pages + (player.holdsBack() ? 1 : 0);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  pages = 1;
+  player.setPageUrl("https://a.test/browse", true);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 1, 1, "https://a.test/browse"],
+    ["push", 2, 2],
+    ["replace", 2, 2, "https://a.test/browse"],
+  ], "the page takes the app's entry, which moves above it");
+  listen(false);
+  assert.deepEqual(calls.splice(0), [
+    ["go", -1],
+    ["event", "onUrlScheme", { url: "https://a.test/browse", page: true, quiet: true }],
+  ], "back over the app's entry only, onto the page's");
+  assert.equal(player.historyDepth, 1);
+  // The browser's back pops the page; its forward gives the app the page's
+  // address again.
+  player.back = () => (pages--, true);
+  user(-1);
+  assert.equal(pages, 0);
+  assert.equal(entries()[at()].url, "https://a.test/inbox");
+  calls.splice(0);
+  user(1);
+  assert.deepEqual(calls[0], ["event", "onUrlScheme", { url: "https://a.test/browse", page: true }]);
+});
+
 test("a new run drops a push waiting for its turn", (t) => {
   const { player, calls } = historyPlayer(t);
   player.syncHistorySoon = () => {};
