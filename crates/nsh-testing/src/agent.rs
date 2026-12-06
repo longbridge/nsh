@@ -476,6 +476,19 @@ pub struct Activity {
     pub since_last: Option<Duration>,
 }
 
+/// Waits until `engine` ran what was sent to it before this call (an
+/// event, an answer) and submitted the batches it made, `timeout` at most:
+/// messages reach the engine in order, so its flush answers after them.
+/// False when the timeout ran out (the engine is busy, or stopped).
+#[cfg(not(target_arch = "wasm32"))]
+fn engine_flushed(engine: &nsh_engine::EngineControl, timeout: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.flush(move |_| {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
+}
+
 /// The app as an [`Agent`] sees it: the host's [`Model`] (the agent runs on
 /// the host), or one asked about through the host ([`RemoteScene`]: the
 /// web, whose agent runs in `nsh`).
@@ -493,6 +506,12 @@ pub trait Scene: Send + Sync {
             }
         }
     }
+    /// Waits until the engine handled everything sent to it so far (the
+    /// events the step's input made) and submitted the batches that made,
+    /// `timeout` at most. A scene without the engine at hand (the web's,
+    /// asked through the host) returns at once, leaving the step to the
+    /// quiet window.
+    fn engine_caught_up(&self, _timeout: Duration) {}
     /// The app's errors since the last time, taken.
     fn take_errors(&self) -> Result<Vec<String>, String>;
     /// The semantic text of a composite input, when its native field is a sink.
@@ -662,6 +681,23 @@ impl Scene for Model {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
         })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn engine_caught_up(&self, timeout: Duration) {
+        let engine = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|setup| setup.engine.clone());
+        if let Some(engine) = engine
+            && !engine_flushed(&engine, timeout)
+        {
+            log::info!(
+                "test agent: the engine was still busy after {} ms; the step waits for its batches to stop",
+                timeout.as_millis()
+            );
+        }
     }
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
         let state = self.lock();
@@ -2981,6 +3017,14 @@ impl Agent {
     /// fails if it threw meanwhile.
     fn settled(&self) -> Result<(), String> {
         self.clear_quiet();
+        // The input the step gave the app was sent to the engine, but the
+        // engine may take longer than the quiet window to handle it (JS of
+        // a debug build on a busy machine): a window that starts before it
+        // is done ends the step before its batch came. The window starts
+        // once the engine handled what was sent and submitted its batches;
+        // what is left is the platform applying them, and what the app
+        // does by itself after.
+        self.scene.engine_caught_up(SETTLE);
         let start = Instant::now();
         // When an animation last ran or a window last waited to show: what
         // it ends with (a screen popped once it slid out, what a window
@@ -4214,6 +4258,8 @@ mod tests {
         inner: Arc<Model>,
         waits: std::sync::atomic::AtomicUsize,
         manual_clock: bool,
+        /// The app's engine, as a host's model has it once it started.
+        engine: Option<EngineControl>,
     }
 
     impl CountingScene {
@@ -4222,7 +4268,13 @@ mod tests {
                 inner,
                 waits: std::sync::atomic::AtomicUsize::new(0),
                 manual_clock,
+                engine: None,
             }
+        }
+
+        fn with_engine(mut self, engine: EngineControl) -> Self {
+            self.engine = Some(engine);
+            self
         }
 
         fn take_waits(&self) -> usize {
@@ -4233,6 +4285,11 @@ mod tests {
     impl Scene for CountingScene {
         fn activity(&self) -> Result<Activity, String> {
             self.inner.activity()
+        }
+        fn engine_caught_up(&self, timeout: Duration) {
+            if let Some(engine) = &self.engine {
+                engine_flushed(engine, timeout);
+            }
         }
         fn wait_for_batch(&self, seen: u64, timeout: Duration) {
             self.waits
@@ -4566,6 +4623,61 @@ mod tests {
             Ok(())
         }
         fn quit(&self) {}
+    }
+
+    /// [`Tally`], whose press takes the app longer than the quiet window
+    /// to handle: JS of a debug build on a busy machine.
+    #[component]
+    fn SlowTally() -> impl IntoElement {
+        let count = signal(0_u32);
+        view()
+            .child(text(move || format!("Count: {}", count.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        std::thread::sleep(QUIET * 3);
+                        count.update(|c| *c += 1);
+                    })
+                    .child(text("Add")),
+            )
+    }
+
+    #[test]
+    fn a_step_ends_once_the_engine_handled_its_input() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<SlowTally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let scene =
+            Arc::new(CountingScene::new(model.clone(), false).with_engine(engine.control()));
+        let agent = Agent::new(
+            scene,
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        // Nothing comes back for longer than the quiet window after the
+        // press: the step still ends with what the press made.
+        assert_eq!(
+            agent.take(TestStep::Press {
+                selector: "Add".into(),
+            }),
+            ok
+        );
+        assert_eq!(
+            agent.take(TestStep::Texts),
+            StepOutcome::Done {
+                value: serde_json::json!(["Count: 1", "Add"])
+            }
+        );
+        drop(engine);
     }
 
     #[test]
