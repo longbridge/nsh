@@ -1295,7 +1295,7 @@ frame text:Locked 18 1 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 28 2 47 17
+frame text:Locked 28 1 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1330,11 +1330,11 @@ prop id:plans accessibilityLabel Plan
 prop id:basic role radio
 prop id:basic accessibilityState selected=true checked=true
 style id:basic backgroundColor #00ff00ff
-frame text:Basic 38 2 39 17
+frame text:Basic 38 2 39 16
 prop id:pro role radio
 prop id:pro accessibilityState checked=false
 nostyle id:pro backgroundColor
-frame text:Pro 28 2 24 17
+frame text:Pro 28 2 24 16
 listens id:pro onPress
 # The group is one stop of the keyboard focus: the checked radio.
 prop id:basic focusable true
@@ -1346,9 +1346,9 @@ expect Changes: 1
 expect Plan: pro
 prop id:pro accessibilityState selected=true checked=true
 style id:pro backgroundColor #00ff00ff
-frame text:Pro 38 2 24 17
+frame text:Pro 38 2 24 16
 prop id:basic accessibilityState checked=false
-frame text:Basic 28 2 39 17
+frame text:Basic 28 2 39 16
 # The stop follows the checked radio.
 prop id:pro focusable true
 prop id:basic focusable false
@@ -1360,10 +1360,10 @@ expect Plan: pro
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:team accessibilityLabel Team plan
 prop id:team accessibilityState disabled=true checked=false
-frame text:Team 18 2 31 17
+frame text:Team 18 2 31 16
 tap id:enable
 prop id:team accessibilityState checked=false
-frame text:Team 28 2 31 17
+frame text:Team 28 2 31 16
 tap label:Team plan
 expect Changes: 2
 expect Plan: team
@@ -1395,11 +1395,11 @@ prop id:sections accessibilityLabel Sections
 prop id:overview role tab
 prop id:overview accessibilityState selected=true
 style id:overview backgroundColor #00ff00ff
-frame text:Overview 38 2 62 17
+frame text:Overview 38 2 62 16
 prop id:activity role tab
 prop id:activity accessibilityState {}
 nostyle id:activity backgroundColor
-frame text:Activity 28 2 62 17
+frame text:Activity 28 2 62 16
 listens id:activity onPress
 # A description, read after the tab's name; a tab without one has none.
 prop id:activity accessibilityDescription Updates every minute
@@ -1418,9 +1418,9 @@ expect Presses: 1
 expect Showing: activity
 prop id:activity accessibilityState selected=true
 style id:activity backgroundColor #00ff00ff
-frame text:Activity 38 2 62 17
+frame text:Activity 38 2 62 16
 prop id:overview accessibilityState {}
-frame text:Overview 28 2 62 17
+frame text:Overview 28 2 62 16
 # The stop follows the selection, and so does the indicator: Activity is
 # 4 below Overview.
 prop id:activity focusable true
@@ -1434,10 +1434,10 @@ expect Showing: activity
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:billing accessibilityLabel Billing section
 prop id:billing accessibilityState disabled=true
-frame text:Billing 18 2 54 17
+frame text:Billing 18 2 54 16
 tap id:enable
 prop id:billing accessibilityState {}
-frame text:Billing 28 2 54 17
+frame text:Billing 28 2 54 16
 tap label:Billing section
 expect Presses: 3
 expect Showing: billing
@@ -1499,9 +1499,9 @@ prop id:marks role toolbar
 prop id:bold role button
 prop id:italic role button
 style id:italic backgroundColor #00ff00ff
-frame text:Italic 38 2 47 17
+frame text:Italic 38 2 47 16
 nostyle id:bold backgroundColor
-frame text:Bold 28 2 31 17
+frame text:Bold 28 2 31 16
 listens id:bold onPress
 # The group is one stop of the keyboard focus: the pressed toggle.
 prop id:italic focusable true
@@ -1512,12 +1512,12 @@ tap text:Bold
 expect Changes: 1
 expect Marks: bold,italic
 style id:bold backgroundColor #00ff00ff
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 tap id:italic
 expect Changes: 2
 expect Marks: bold
 nostyle id:italic backgroundColor
-frame text:Italic 28 2 47 17
+frame text:Italic 28 2 47 16
 # The stop follows the first pressed toggle.
 prop id:bold focusable true
 prop id:italic focusable false
@@ -1542,9 +1542,9 @@ expect Favorite: false
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:underline accessibilityLabel Underline text
 prop id:underline accessibilityState disabled=true
-frame text:Underline 18 2 70 17
+frame text:Underline 18 2 70 16
 tap id:enable
-frame text:Underline 28 2 70 17
+frame text:Underline 28 2 70 16
 tap label:Underline text
 expect Changes: 3
 expect Marks: bold,underline
@@ -1553,11 +1553,11 @@ expect Marks: bold,underline
 # whose `group-aria-pressed:` comes later among Tailwind's variants and
 # wins (30 wide), as in a browser.
 tap id:lock
-frame text:Bold 38 2 31 17
-frame text:Italic 18 2 47 17
+frame text:Bold 38 2 31 16
+frame text:Italic 18 2 47 16
 prop id:bold focusable false
 tap id:lock
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 # `hitSlop`: presses count this far outside the toggle, one number for
 # every side or the sides named, following a signal; none without it.
 prop id:pin hitSlop top=12 right=12 bottom=12 left=12
@@ -3950,9 +3950,9 @@ drawing id:dual-area lineTo 150 35.875
 drawing id:dual-rule moveTo 50 100
 drawing id:dual-rule lineTo 50 71.5
 drawing id:dual-dots arc 50 71.5 3 0 6.283
-frame parent:text:b12 50 72 0 0
+frame parent:text:b12 50 71 0 0
 drawing id:dual-grid moveTo 0 52.5
-frame parent:text:y2-label 50 53 0 0
+frame parent:text:y2-label 50 52 0 0
 frame parent:parent:parent:text:y2-r40 200 -95 0 200
 # Automatic domains aligned in two steps of each: y 0 to 200, y2 10 to
 # 30; the right axis ticks every step, the grid d3's ticks of 0 to 200.
