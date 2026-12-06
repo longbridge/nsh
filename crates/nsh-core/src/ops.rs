@@ -3296,7 +3296,8 @@ pub enum Command {
     /// own text selection (`RichEditor`'s on touch screens, and on a right
     /// click on the desktops). UIKit's `UIEditMenuInteraction` on iOS, a
     /// floating `ActionMode` on Android, a popover menu at `bounds` on
-    /// Linux; platforms without such a menu ignore it. It offers `actions`, in the
+    /// Linux, an `NSMenu` at `bounds`' origin on macOS; platforms without
+    /// such a menu ignore it. It offers `actions`, in the
     /// platform's order: Paste pastes into the input as the user's paste
     /// does (`onPaste`), the others are reported as
     /// [`EventKind::EditAction`]. The menu closes when an action is chosen.

@@ -1807,6 +1807,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Records `menu` as the context menu tracking now (`None` once it
+/// closed), for the test agent ([`choose_open_menu`]).
+#[cfg(feature = "dev")]
+pub(crate) fn set_open_menu(menu: Option<Retained<NSMenu>>) {
+    OPEN_MENU.with(|open| *open.borrow_mut() = menu);
+}
+
 /// Chooses the item of the open context menu at the end of `path` (the
 /// labels of the submenus on the way, then its own), as a click on it
 /// does, and closes the menu (`nsh test --target macos`).

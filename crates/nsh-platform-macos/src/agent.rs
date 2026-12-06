@@ -538,6 +538,13 @@ impl Native for MacNative {
             .unwrap_or_else(|| Err("the window is gone".to_owned()))
     }
 
+    fn system_menu_open(&self) -> bool {
+        // An input's edit menu (`Command::OpenEditMenu`): an `NSMenu` the
+        // app's model does not hold.
+        self.on_main(|_, _| crate::edit_menu::is_open())
+            .unwrap_or(false)
+    }
+
     fn close_menu(&self) -> Result<(), String> {
         self.on_main(|_, _| crate::chrome::close_open_menu())
             .unwrap_or_else(|| Err("the window is gone".to_owned()))
