@@ -319,11 +319,12 @@
   Win32; GPUI's takes `cx` as well; the iOS `AppView`'s too), Swift `NshAppView.setThemeOverrides(_:)` (C `nsh_app_set_theme_overrides`), Java
   `NshView.setThemeOverrides`. The value is a theme file in the format of `nsh.json`'s `"theme"` (shadcn's `cssVars`:
   `theme`, `light` and `dark` sections, values as CSS writes them; `components.md` "The theme"); it is parsed on the
-  calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets (a `var()` it names and
-  does not set is the default theme's), and a file that does not parse is an error (Swift throws `NshError`, Java an
-  `IllegalArgumentException`, C returns it) that changes nothing. The tokens go to the engine as host tokens
-  (`EngineControl::set_tokens`, `Core::set_host_tokens`): they win over the app's tokens of the same names in both
-  appearances, the app's others stay (`Tokens::over`), and classes naming the changed tokens (`bg-primary`,
+  calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets, and a file that does not
+  parse is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes nothing.
+  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the
+  app's theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the
+  same names in both appearances, the app's colors derived from them (`ring: var(--primary)`) follow them, a
+  `var()` they name and do not set is the app's token, the app's others stay, and classes naming the changed tokens (`bg-primary`,
   `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each platform keeps
   them on its surface and starts every engine with them (`Engine::start_with`), so they are in the first frame of
   every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its own theme back. A
