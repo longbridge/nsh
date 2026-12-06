@@ -465,6 +465,123 @@ fn blocks(rv: Rv, parent: u64) -> AnyElement {
     )
 }
 
+/// A `details` block: its title line (a triangle that opens and closes it,
+/// then the title), and its content while open.
+fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoElement {
+    let open = move || crate::rich_editor::details::is_open(item.get().node.attrs());
+    let title = move || {
+        item.get()
+            .node
+            .attrs()
+            .get(crate::rich_editor::details::TITLE)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let press_rv = rv.clone();
+    let press_item = item;
+    let long_rv = rv.clone();
+    let long_item = item;
+    let list_rv = rv.clone();
+    let (marker_rv, title_rv) = (rv.clone(), rv.clone());
+    // Three boxes sit between the block's box and its content: this one
+    // (the block's padding, which a headless run has none of), the title
+    // line's, and the content's. The blocks' frames are in the last, so
+    // the inset is all three.
+    let root_at = signal(Point::<Points>::default());
+    let line_at = signal(Point::<Points>::default());
+    let content_at = signal(Point::<Points>::default());
+    let inset_rv = rv.clone();
+    let sync: Rc<dyn Fn()> = Rc::new(move || {
+        let (root, line, content) = (root_at.get(), line_at.get(), content_at.get());
+        eprintln!(
+            "DETAILS id={id} root={:?} line={:?} content={:?}",
+            root, line, content
+        );
+        inset_rv.set_inset(
+            id,
+            Point::new(root.x + line.x + content.x, root.y + line.y + content.y),
+        );
+    });
+    let (sync_root, sync_line, sync_content) = (sync.clone(), sync.clone(), sync);
+    view()
+        .flex_col()
+        .on_layout(move |b: &Bounds<Points>| {
+            root_at.set(b.origin);
+            sync_root();
+        })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .role(AccessibilityRole::Button)
+                .label(title)
+                .on(EventKind::Press, move |_: &EventPayload| {
+                    if let Some(pos) = press_rv.block_pos(press_item.get_untracked().id) {
+                        press_rv.toggle_details(pos);
+                    }
+                })
+                // A press opens or closes it; a long press asks for a new
+                // title, which the app types (the title is an attribute).
+                .on(EventKind::LongPress, move |_: &EventPayload| {
+                    let it = long_item.get_untracked();
+                    if let Some(pos) = long_rv.block_pos(it.id) {
+                        let title = it
+                            .node
+                            .attrs()
+                            .get(crate::rich_editor::details::TITLE)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        long_rv.cx.emit(super::RichEditorEvent::DetailsTitle(
+                            super::RichEditorDetailsTitle {
+                                pos: pos as u32,
+                                title,
+                            },
+                        ));
+                    }
+                })
+                .child(dynamic(move || {
+                    part(
+                        text(if open() { "\u{25be}" } else { "\u{25b8}" })
+                            .flex_none()
+                            .text_color(move || theme().muted_foreground),
+                        &marker_rv,
+                        Part::DetailsMarker,
+                    )
+                    .into_element()
+                }))
+                .child(dynamic(move || {
+                    part(
+                        text(title())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                        &title_rv,
+                        Part::DetailsTitle,
+                    )
+                    .into_element()
+                })),
+        )
+        .child({
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .on_layout(move |b: &Bounds<Points>| {
+                    line_at.set(b.origin);
+                    sync_line();
+                })
+                .child(
+                    view()
+                        .on_layout(move |b: &Bounds<Points>| {
+                            content_at.set(b.origin);
+                            sync_content();
+                        })
+                        .child(dynamic(move || open().then(|| blocks(list_rv.clone(), id)))),
+                )
+        })
+}
+
 /// Documents with more top-level blocks than this mount only those near
 /// the viewport (the code `Editor` and `List` do the same); shorter ones
 /// mount every block.
@@ -713,6 +830,8 @@ enum Kind {
     Image,
     Atom,
     Container,
+    /// A `details` block: its title line, then its content while open.
+    Details,
 }
 
 /// A block: its node's part, and its content.
@@ -722,6 +841,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let kind = match rv.node_view(first.node.ty().name()) {
         Some(v) => Kind::View(v),
         None if first.node.is_textblock() => Kind::Text,
+        None if render_kind(&first.node) == Some("details") => Kind::Details,
         None if (first.node.is_leaf() || first.node.is_atom())
             && render_kind(&first.node) == Some("image") =>
         {
@@ -848,6 +968,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             Some(crate::terminal::quoted(blocks(rv.clone(), id)).into_element())
         }
         Kind::Container => Some(blocks(rv.clone(), id).into_element()),
+        Kind::Details => Some(details_block(rv.clone(), item, id).into_element()),
     };
     // A task item is a row: its checkbox, then its content (Tiptap's
     // `<label><input></label><div>`), so the checkbox is inside the item
@@ -2706,6 +2827,44 @@ impl Rv {
         drop(geo);
         self.refresh_block_selection_rects(id);
         self.layout_rev.update(|r| *r += 1);
+    }
+
+    /// Opens or closes the `details` node at `pos`.
+    fn toggle_details(&self, pos: usize) {
+        if !self.editable() {
+            return;
+        }
+        let state = self.session.state();
+        let Some(node) = state.doc().node_at(pos) else {
+            return;
+        };
+        let open = crate::rich_editor::details::is_open(node.attrs());
+        let mut tr = state.tr();
+        if tr
+            .set_node_attribute(pos, crate::rich_editor::details::OPEN, Value::Bool(!open))
+            .is_err()
+        {
+            return;
+        }
+        // Closing it takes the caret with it when the caret is inside: a
+        // caret in content that is not drawn has nowhere to show.
+        if open {
+            let end = pos + node.node_size();
+            let selection = tr.selection();
+            // The block after it, not the place after it: a place at the
+            // node's end resolves back into the content the caret left.
+            if selection.from() > pos
+                && selection.to() < end
+                && tr.doc().node_at(end).is_some()
+                && let Ok(there) = tr.doc().resolve(end + 1)
+            {
+                tr.set_selection(crate::rich_editor::state::Selection::near(&there, 1));
+            }
+        }
+        tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
+        if let Err(e) = self.session.dispatch(tr) {
+            log::warn!("RichEditor: a transaction was refused: {e}");
+        }
     }
 
     /// Sets the `checked` attribute of the task item at `pos`.

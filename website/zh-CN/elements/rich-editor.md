@@ -481,6 +481,28 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // 移动时 dragTo(point)
 - `pageNodeRect(pos)` 和 `posAtPageCoords(point)` 用页面点作答，与 `Overlay` 的 `anchor` 和指针事件的坐标相同，所以手柄可以作为跟随块的浮层放在编辑器的边距里。
 - `dragBlock(pos, point)`、`dragTo(point)` 和 `endDrag()` 随指针移动一个块：落点线跟着指针，放下是一步撤销。点一下还要打开菜单的手柄，在指针移动之后才认领指针（`onMoveShouldSetResponder`），点按仍走 `onPress`；`Button` 自己处理按压，不会把拖动交给响应器。
 
+## 折叠
+
+`Details` 提供一个可折叠的块：一行标题，内容收起时不画（`<details><summary>`，像 Notion 的折叠块）。它不在 `StarterKit` 里，要自己加：
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent, setNodeAttribute } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { title: "更多", open: true },
+  content: [{ type: "paragraph", content: [{ type: "text", text: "里" }] }],
+}));
+```
+
+节点的两个属性是 `title`（标题，`""`）和 `open`（是否展开，`true`），用 `setNodeAttribute` 改。编辑器画三角和标题，按一下开合；收起时内容整块不画。
+
+标题不是可以在原地编辑的块：有内容的节点还不能有自己的视图（`addNodeView` 只收原子节点），所以标题由应用设置，比如在一个对话框里问一句再写回去。
+
+三角和标题分别是 `detailsMarker` 与 `detailsTitle` 两个部件，`classes` 和 `styles` 改它们的外观。收起时内容整块不画，光标若在里面会移到它后面的块；`details` 后面没有块时做不到（会留在里面），所以文档末尾的折叠后面最好留一个段落，`TrailingNode` 会替应用留着。
+
 ## 表格
 
 `TableKit` 提供 Tiptap 的表格：`RichTable`（Tiptap 的 `Table`）、`RichTableRow`、`RichTableHeader` 和 `RichTableCell`。它与 `StarterKit` 一起添加：

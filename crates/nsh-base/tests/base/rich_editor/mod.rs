@@ -9,6 +9,7 @@ mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod details;
 mod edit_cost;
 mod extensions;
 mod layout_hits;
@@ -98,6 +99,7 @@ fn schema() -> Schema {
     tag.atom = true;
     spec.nodes.push(("tag".into(), tag));
     spec.nodes.push(mention_node("mention", "@"));
+    spec.nodes.push(nsh_base::rich_editor::details::details());
     Schema::new(spec).unwrap()
 }
 
