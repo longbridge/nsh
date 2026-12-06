@@ -907,19 +907,25 @@ impl Headless {
     }
 
     /// [`Headless::flush`], also with when the engine's next timer is due
-    /// ([`EngineControl::flush_until_due`]).
-    fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>) {
+    /// and whether it is at work of its own: reading a bundled file
+    /// ([`EngineControl::flush_until_due`]), or not done by `deadline`.
+    fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>, bool) {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.engine.control().flush_until_due(move |idle, due| {
-            let _ = tx.send((idle, due));
-        });
+        self.engine
+            .control()
+            .flush_until_due(move |idle, due, reading| {
+                let _ = tx.send((idle, due, reading));
+            });
         match rx.recv_deadline(deadline) {
             Ok(answer) => answer,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None),
+            // Still running what it was sent: work of its own, which a
+            // manual clock's wait doesn't take for quiet (its limit ends
+            // the wait).
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None, true),
             // A gone engine sends nothing more.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.await_stop();
-                (true, None)
+                (true, None, false)
             }
         }
     }
@@ -1848,9 +1854,11 @@ impl Headless {
     /// it): false if the limit ended it. Idle is asked, not waited for:
     /// the engine ran everything sent to it and due now, its batches came
     /// and were applied, it wants no frame and no native animation that
-    /// ends by itself runs. While a request is in flight (its answer comes
-    /// from elsewhere) or work keeps coming, it waits for the batches to
-    /// stop for [`QUIET`], as on the system's clock.
+    /// ends by itself runs. While the engine reads a bundled file, which
+    /// ends by itself in real time, it waits for the read, `limit` at most.
+    /// While a request is in flight (its answer comes from elsewhere) or
+    /// work keeps coming, it waits for the batches to stop for [`QUIET`],
+    /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         let clock_end = self.clock.now() + limit;
@@ -1869,7 +1877,7 @@ impl Headless {
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
-            let idle = self.flush(end);
+            let (idle, _, own_work) = self.flush_until_due(end);
             self.drain();
             // An animation that ended in the drain was reported after the
             // engine said it was idle: the next flush runs what its end
@@ -1888,6 +1896,15 @@ impl Headless {
                     continue;
                 }
                 return true;
+            }
+            // A bundled file being read (or a flush not answered yet) ends
+            // by itself, and what it sets off may draw nothing: the engine
+            // is asked again a frame on.
+            if own_work {
+                match self.pump((Instant::now() + FRAME).min(end)) {
+                    Pumped::Batch | Pumped::Timeout => continue,
+                    Pumped::Error | Pumped::Exited => return true,
+                }
             }
             // The stub network's answers all wait for the clock to move, or
             // are held open: waiting in real time brings none of them.
@@ -1959,7 +1976,7 @@ impl Headless {
             }
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
-            let (idle, due) = self.flush_until_due(end);
+            let (idle, due, _) = self.flush_until_due(end);
             self.drain();
             if self.applied != applied || !self.errors.is_empty() {
                 last = Instant::now();
@@ -4159,6 +4176,123 @@ mod tests {
         assert!(app.shows("logo failed: false"));
         app.press("Switch").unwrap();
         app.wait_for("text:logo failed: true").unwrap();
+    }
+
+    /// A press that, 10 ms later, reads the bundled `asset:/data.txt` and
+    /// shows it (the timer lets the press's step end before the read
+    /// starts), and one that fetches `https://api.test/x`.
+    #[component]
+    fn Reader() -> impl IntoElement {
+        let file = signal(String::from("unread"));
+        view()
+            .child(text(move || format!("File: {}", file.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            timer(Duration::from_millis(10)).await;
+                            let read = nsh_core::element::fetch("asset:/data.txt").await;
+                            file.set(read.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Read")),
+            )
+            .child(
+                view()
+                    .on_press(|| {
+                        spawn(async {
+                            let _ = nsh_core::element::fetch("https://api.test/x").await;
+                        });
+                    })
+                    .child(text("Go")),
+            )
+    }
+
+    /// Bundled files whose `data.txt` reads `loaded` once the sender paired
+    /// with the receiver sends, and fails once that sender is dropped.
+    struct HeldAssets(crossbeam_channel::Receiver<()>);
+
+    impl nsh_engine::Assets for HeldAssets {
+        fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+            if !uri.ends_with("data.txt") {
+                return Err(format!("{uri}: no such file"));
+            }
+            self.0.recv().map_err(|_| "never read".to_owned())?;
+            Ok(b"loaded".to_vec())
+        }
+    }
+
+    /// `Reader` on a manual clock with its `data.txt` held, with no
+    /// network stack or with one whose answers to `https://api.test/x` come
+    /// a minute later on the clock; and the sender that lets the file be
+    /// read. Bind them as `(app, release)`: `release` drops first, so a
+    /// failing test ends the read it holds.
+    fn reader_with_held_file(network: bool) -> (Headless, crossbeam_channel::Sender<()>) {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let (release, held) = crossbeam_channel::bounded(1);
+        let mut config = EngineConfig::new(crate::windowed_root::<Reader>());
+        config.clock = clock.clone();
+        config.assets = Some(Arc::new(HeldAssets(held)));
+        let stub = network.then(|| {
+            Arc::new(
+                StubNetwork::new([(
+                    "GET https://api.test/x".to_owned(),
+                    StubResponse {
+                        delay: Duration::from_secs(60),
+                        ..StubResponse::default()
+                    },
+                )])
+                .with_clock(clock),
+            )
+        });
+        config.network = stub
+            .clone()
+            .map(|stub| stub as Arc<dyn nsh_engine::Network>);
+        let mut app = Headless::start(config).unwrap();
+        if let Some(stub) = &stub {
+            app.watch_stub(stub);
+        }
+        app.first_render().unwrap();
+        (app, release)
+    }
+
+    /// Starts `Reader`'s read of its file (held until `release` lets it),
+    /// checks that a step's wait does not call the app done meanwhile,
+    /// then lets the file be read: the wait ends with it shown.
+    fn wait_for_held_read(app: &mut Headless, release: &crossbeam_channel::Sender<()>) {
+        app.press("Read").unwrap();
+        app.elapse(Duration::from_millis(10));
+        assert!(
+            !app.idle_on_manual_clock(Duration::from_millis(500)),
+            "a wait called the app done while it read a file: {:?}",
+            app.screen().texts()
+        );
+        assert!(app.shows("File: unread"), "{:?}", app.screen().texts());
+        release.send(()).unwrap();
+        assert!(app.idle_on_manual_clock(SETTLE));
+        assert!(app.shows("File: loaded"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_waits_for_a_bundled_file_being_read() {
+        let (mut app, release) = reader_with_held_file(true);
+        wait_for_held_read(&mut app, &release);
+    }
+
+    #[test]
+    fn a_bundled_file_read_with_no_network_stack_ends() {
+        let (mut app, release) = reader_with_held_file(false);
+        wait_for_held_read(&mut app, &release);
+        // The read is over: the engine waits on nothing.
+        assert!(app.flush(Instant::now() + SETTLE));
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_response_due_on_the_clock_does_not_end_a_read() {
+        let (mut app, release) = reader_with_held_file(true);
+        // A request whose answer waits for the clock stays open throughout.
+        app.press("Go").unwrap();
+        wait_for_held_read(&mut app, &release);
     }
 
     /// Opens a page or a help address and shows whether it opened.

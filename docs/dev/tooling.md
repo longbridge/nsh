@@ -480,9 +480,13 @@ responses back as the clock's alarms. A step settles without waiting for quiet (
 queues more (a task's wake, a response answered at once), then answer, after the batches of what ran, whether it is
 idle (nothing left queued or due now, no request in flight); the step returns once that answer is idle, the batches
 applied brought none, and no frame is wanted. While a request is in flight (its answer comes from another thread: a
-handler, the test's JS) or work keeps coming, it waits for 100 ms of quiet as on the system's clock. Work the app hands
-to other threads that has not woken the engine yet (file I/O, a task awaiting a thread) is not waited for: `waitFor`
-waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock a frame at a time
+handler, the test's JS) or work keeps coming, it waits for 100 ms of quiet as on the system's clock. A bundled file
+the engine is reading (`fetch("asset:/…")`, read on the blocking pool; the flush's answer says so, `Net::reading`)
+ends by itself in real time: the step waits for it, by the 2 s settle limit at most, and neither the quiet window nor
+a stub network whose answers all wait for the clock or are held open ends the step before it lands. Work the app
+hands to other threads that has not woken the engine yet (the app's own file I/O, a task awaiting a thread) is not
+waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock
+a frame at a time
 (`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
 bring (such as a route's JS function) 1 ms of real time to arrive. Once the clock has moved by the timeout, it waits
 for the rest of that real-time deadline for work from outside the app. The 2 s settle limits stay, `waitFor` timeouts
