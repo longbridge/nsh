@@ -575,12 +575,14 @@ Things that were found the hard way. Read the section of the area you change bef
   hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
   its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
   square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
-- **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
-  and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
-  `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
-  gallery's index on a Pixel 10 Pro). `StackBox` keeps drawing the screen a pop reveals at alpha 0 while it is
-  `INVISIBLE` (which still keeps it out of touches, accessibility and focus), and `Decor.setVisible` does not
-  invalidate (#519).
+- **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
+  drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
+  calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
+  hardware layers (`slideLayer`) during push/pop transitions. Settled non-top screens are set to `GONE` instead of
+  being drawn at alpha 0 in `StackBox.dispatchDraw`: forcing `drawChild` on a large covered screen (e.g. a
+  multi-hundred-card home list underneath a pushed detail screen) makes HWUI walk and sync the covered screen on
+  every frame the top screen scrolls or animates, trading steady-state smoothness on the active screen for a
+  one-time record cost on pop.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
