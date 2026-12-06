@@ -15032,10 +15032,20 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
 /// input measures like a text block holding its text or placeholder) their
 /// text, images their image, native components the size they report.
+/// The empty text every text leaf starts with, shared: a nested run of
+/// text is a text leaf that never gets content of its own, and an empty
+/// text per leaf would stay allocated for each.
+fn empty_text() -> Arc<AttributedText> {
+    thread_local! {
+        static EMPTY: Arc<AttributedText> = Arc::default();
+    }
+    EMPTY.with(Arc::clone)
+}
+
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
         Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
-            Arc::default(),
+            empty_text(),
         )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),

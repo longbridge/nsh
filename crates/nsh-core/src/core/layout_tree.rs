@@ -79,6 +79,10 @@ struct LayoutNode<C> {
     /// What only a terminal's layout keeps of it ([`Terminal`]): boxed,
     /// as off a terminal no node has one.
     terminal: Option<Box<Terminal>>,
+    /// In a terminal a control has no border and some nodes are left out
+    /// ([`LayoutTree::set_role`]). Kept inline: every text has one off a
+    /// terminal too.
+    role: Role,
     parent: Option<NodeId>,
     /// The list a cell is a row of: a cell is laid out apart, a root
     /// ([`LayoutTree::set_host`]).
@@ -119,9 +123,6 @@ struct LayoutNode<C> {
 /// terminal's layout.
 #[derive(Default)]
 struct Terminal {
-    /// In a terminal a control has no border and some nodes are left out
-    /// ([`LayoutTree::set_role`]).
-    role: Role,
     /// In a terminal, the border and padding its last full layout gave it
     /// ([`terminal_layout::Insets`]).
     insets: terminal_layout::Insets,
@@ -143,6 +144,7 @@ impl<C> LayoutNode<C> {
             reads_parent: reads_parent(&style),
             style,
             terminal: None,
+            role: Role::default(),
             parent: None,
             host: None,
             children: Vec::new(),
@@ -162,9 +164,7 @@ impl<C> LayoutNode<C> {
     }
 
     fn role(&self) -> Role {
-        self.terminal
-            .as_ref()
-            .map_or_else(Role::default, |t| t.role)
+        self.role
     }
 
     fn insets(&self) -> terminal_layout::Insets {
@@ -337,7 +337,7 @@ impl<C> LayoutTree<C> {
         if n.role() == role {
             return false;
         }
-        n.terminal().role = role;
+        n.role = role;
         if self.grid.is_none() {
             return false;
         }
