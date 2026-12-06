@@ -143,6 +143,8 @@ mod title_bar;
 #[cfg(target_os = "macos")]
 mod tray_access;
 #[cfg(target_os = "macos")]
+mod tray_menu_update;
+#[cfg(target_os = "macos")]
 mod tray_owner;
 #[cfg(target_os = "macos")]
 mod unbound_animation;
@@ -238,6 +240,9 @@ fn main() {
             } else if std::env::var_os("NSH_TRAY_ACCESS_CHECK_ONLY").is_some() {
                 window_press::run();
                 tray_access::run();
+            } else if std::env::var_os("NSH_TRAY_MENU_UPDATE_CHECK_ONLY").is_some() {
+                window_press::run();
+                tray_menu_update::run();
             } else if std::env::var_os("NSH_MULTI_VIEW_CHECK_ONLY").is_some() {
                 multi_view::run();
             } else if std::env::var_os("NSH_MOUNT_CHECK_ONLY").is_some() {
@@ -393,6 +398,7 @@ fn main() {
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();
+                tray_menu_update::run();
                 window_blur::run();
                 window_frames::run();
                 window_layout::run();
