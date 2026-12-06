@@ -668,12 +668,20 @@ mod imp {
                             .is_some_and(|f| f == &widget || f.is_ancestor(&widget))
                 });
                 drop(s);
+                // An unmapped child culls nothing, and needs no new
+                // allocation as the area moves. A mapped one's area snaps to
+                // half a viewport, so a scroll re-culls its subtree only
+                // every half viewport ([`near_viewport`]).
                 let shown = viewport
-                    .filter(|_| !transformed)
-                    .map(|[vx, vy, w, h]| [vx - x, vy - y, w, h]);
+                    .filter(|_| !transformed && near)
+                    .map(|[vx, vy, w, h]| [snap_half(vx - x, w), snap_half(vy - y, h), w, h]);
                 // GTK skips a child's allocation when only its position
-                // changed; one whose shown area moved re-culls its children.
-                if view.imp().shown.replace(shown) != shown && widget.first_child().is_some() {
+                // changed; one whose shown area moved re-culls its children,
+                // as does the one with the focus in it.
+                let holds_focus = focus.as_ref().is_some_and(|f| f.is_ancestor(&widget));
+                if (view.imp().shown.replace(shown) != shown || holds_focus)
+                    && widget.first_child().is_some()
+                {
                     widget.queue_allocate();
                 }
                 if widget.is_child_visible() != near {
@@ -725,6 +733,9 @@ mod imp {
 /// `viewport` is within one viewport of it on every side: the children kept
 /// mapped. The margin keeps the next rows mapped for Tab and the first
 /// frames of a scroll before the next allocation.
+///
+/// The area's origin may be snapped down by up to half a viewport
+/// ([`snap_half`]), so the far side reaches two and a half viewports.
 fn near_viewport(
     [vx, vy, w, h]: [f32; 4],
     x: f32,
@@ -732,9 +743,30 @@ fn near_viewport(
     size: nsh_core::geometry::Size<Points>,
 ) -> bool {
     x + size.width.0 >= vx - w
-        && x <= vx + 2.0 * w
+        && x <= vx + 2.5 * w
         && y + size.height.0 >= vy - h
-        && y <= vy + 2.0 * h
+        && y <= vy + 2.5 * h
+}
+
+/// `at` snapped down to a multiple of half of `extent`.
+fn snap_half(at: f32, extent: f32) -> f32 {
+    let step = extent / 2.0;
+    if step > 0.0 { (at / step).floor() * step } else { at }
+}
+
+/// Maps the views around `widget` that culling unmapped, up to `root`:
+/// the focus moving into a far row ([`crate::scroll`]) keeps it mapped.
+pub(crate) fn uncull(widget: &gtk::Widget, root: &gtk::Widget) {
+    let mut at = widget.parent();
+    while let Some(w) = at {
+        if &w == root {
+            break;
+        }
+        if !w.is_child_visible() && w.is::<NshView>() {
+            w.set_child_visible(true);
+        }
+        at = w.parent();
+    }
 }
 
 glib::wrapper! {
@@ -1006,7 +1038,7 @@ mod tests {
             column.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(6000.0)));
             column.insert_before(&scroll, None::<&gtk::Widget>);
             let mut cells = Vec::new();
-            for (id, y) in [(4, 0.0), (6, 250.0), (8, 5000.0)] {
+            for (id, y) in [(4, 0.0), (6, 300.0), (8, 5000.0)] {
                 let cell = NshView::new(id, ViewKind::View);
                 cell.state_mut().frame = bounds(point(px(0.0), px(y)), size(px(100.0), px(40.0)));
                 cell.insert_before(&column, None::<&gtk::Widget>);
@@ -1022,6 +1054,11 @@ mod tests {
             scroll.queue_allocate();
             scroll.allocate(100, 100, -1, None);
             assert_eq!(mapped(&cells), [false, false, true]);
+            // The focus moving into a far row maps it again.
+            let text = gtk::Text::new();
+            text.insert_before(&cells[0], None::<&gtk::Widget>);
+            super::uncull(text.upcast_ref(), scroll.upcast_ref());
+            assert!(cells[0].is_child_visible());
         });
     }
 
@@ -1031,7 +1068,7 @@ mod tests {
             let scroll = NshView::new(2, ViewKind::Scroll);
             scroll.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
             let mut cells = Vec::new();
-            for (id, y) in [(4, 0.0), (6, 250.0), (8, 5000.0)] {
+            for (id, y) in [(4, 0.0), (6, 300.0), (8, 5000.0)] {
                 let cell = NshView::new(id, ViewKind::View);
                 cell.state_mut().frame = bounds(point(px(0.0), px(y)), size(px(100.0), px(40.0)));
                 cell.insert_before(&scroll, None::<&gtk::Widget>);

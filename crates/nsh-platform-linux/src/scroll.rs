@@ -594,6 +594,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
     if focus == root || !focus.is_ancestor(root) {
         return;
     }
+    crate::view::uncull(focus, root);
     let Some(target) = nearest_view(focus) else {
         return;
     };
