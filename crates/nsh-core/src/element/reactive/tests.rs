@@ -1,6 +1,9 @@
 //! Signals, memos, effects and owners on a Rust runtime.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use super::*;
 
@@ -137,6 +140,39 @@ fn a_stored_value_of_a_disposed_owner_is_skipped_by_try_with() {
     assert_eq!(list.try_with(|l| l.len()), Some(2));
     owner.dispose();
     assert_eq!(list.try_with(|l| l.len()), None, "it went with its owner");
+}
+
+#[test]
+fn a_computation_disposed_while_it_runs_stops_quietly() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let owner_cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let ran = Rc::new(Cell::new(false));
+    let (set_owner, still_ran) = (owner_cell.clone(), ran.clone());
+    let (owner, trigger) = create_root(move || {
+        let trigger = signal(0);
+        let gone = computed(move || trigger.get() + 1);
+        let (set_owner, still_ran) = (set_owner.clone(), still_ran.clone());
+        computed(move || {
+            let n = trigger.get();
+            if n == 1 {
+                // The list letting a row go while one of its memos runs.
+                set_owner.get().expect("the owner").dispose();
+                // A sibling of the running memo went with it.
+                gone.get();
+                still_ran.set(true);
+            }
+            n
+        });
+        trigger
+    });
+    owner_cell.set(Some(owner));
+    trigger.set(1);
+    assert!(!ran.get(), "the run stopped once its owner was disposed");
+    assert!(
+        runtime.take_failures().is_empty(),
+        "a run let go by its own read is no failure"
+    );
 }
 
 #[test]

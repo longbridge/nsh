@@ -146,7 +146,24 @@ thread_local! {
         reason = "it is const; clippy misreads Android's expansion"
     )]
     static CURRENT: Cell<*mut r::Graph<Rust>> = const { Cell::new(std::ptr::null_mut()) };
+    /// The computations running on this thread, innermost last, with
+    /// their generations ([`r::Host::call`]).
+    static RUNNING: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
+
+/// Whether the innermost running computation was disposed while it ran
+/// (its slot freed or reused, or its node disposed).
+fn running_was_let_go() -> bool {
+    let Some((id, generation)) = RUNNING.with_borrow(|r| r.last().copied()) else {
+        return false;
+    };
+    let graph = graph();
+    !graph.live(id, generation, u32::MAX) || graph.disposed(id)
+}
+
+/// Unwinds a computation that was disposed while it ran ([`Handle::expect`]):
+/// its result is no one's, so it stops quietly rather than as a failure.
+struct DisposedRun;
 
 // SAFETY: the graph is the one entered on this thread; the graph's
 // functions and the handles here take only short borrows of it.
@@ -201,8 +218,25 @@ unsafe impl r::Host for Rust {
     fn free_equals(self, _: Compare) {}
 
     fn call(self, f: &Func, prev: Value) -> Option<Value> {
-        match std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev))) {
+        // `run_computation` entered the computation as the owner.
+        let running = {
+            // SAFETY: a short borrow.
+            let graph = unsafe { self.graph() };
+            let id = graph.owner();
+            (id < DISPOSED).then(|| (id, graph.generation(id)))
+        };
+        if let Some(running) = running {
+            RUNNING.with_borrow_mut(|r| r.push(running));
+        }
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev)));
+        if running.is_some() {
+            RUNNING.with_borrow_mut(|r| r.pop());
+        }
+        match result {
             Ok(value) => Some(value),
+            // The run was let go: `run_computation` discards whatever it
+            // returns.
+            Err(panic) if panic.is::<DisposedRun>() => None,
             Err(panic) => {
                 let message = super::component::panic_message(panic);
                 // SAFETY: a short borrow.
@@ -369,6 +403,12 @@ impl Handle {
     /// The node, or a panic naming where the handle was made.
     #[track_caller]
     fn expect(self, what: &str) -> u32 {
+        // A read in a computation that a read before it disposed (a list
+        // letting the row go while one of the row's memos catches up):
+        // its sibling handles are gone with it. The run stops, unseen.
+        if !self.live() && running_was_let_go() {
+            std::panic::resume_unwind(Box::new(DisposedRun));
+        }
         assert!(
             self.live(),
             "{what} read or written after its owner was disposed"
