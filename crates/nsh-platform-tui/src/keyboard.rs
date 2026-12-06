@@ -891,6 +891,7 @@ impl Keyboard {
 
     /// Whether one of the app's bindings would take `stroke` (fire it or
     /// hear it), without firing it.
+    #[cfg(feature = "dev")]
     pub(crate) fn binds(&self, tree: &Mounter, stroke: Keystroke, command_key: bool) -> bool {
         !matches!(self.find(tree, stroke, false, command_key), KeyMatch::None)
     }
