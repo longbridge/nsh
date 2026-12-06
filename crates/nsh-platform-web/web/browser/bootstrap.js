@@ -5260,6 +5260,7 @@
 						"children",
 						"style",
 						"class",
+						"role",
 						"backdropStyle",
 						"backdropClass",
 						"backdropTestID",
@@ -5270,6 +5271,7 @@
 						"onCancel",
 						"onOpenChange"
 					]));
+					rt.bindProp(node, "role", () => props.role ?? "dialog");
 					const hasBackdrop = () => props.backdropClass != null || props.backdropStyle != null;
 					const slide = hasBackdrop() && (props.animation == null || props.animation === "slide") && props.style?.translate == null && !environment.api.reduceMotion();
 					if (slide) rt.prop(node, "animation", "fade");
