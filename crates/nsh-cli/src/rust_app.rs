@@ -2698,14 +2698,37 @@ fn bin_name(packages: &[&str], what: &str) -> String {
 }
 
 /// Writes `path` when its contents differ (Cargo rebuilds on changes).
-fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
+///
+/// The contents go to a file beside `path` first, then renamed over it:
+/// another `nsh` building the same app, or the Cargo it runs, reads the
+/// former file or the new one, never one cut short.
+pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
     if fs::read_to_string(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, contents).with_context(|| format!("write {}", path.display()))
+    let partial = partial_path(path);
+    let written = fs::write(&partial, contents).and_then(|()| fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written.with_context(|| format!("write {}", path.display()))
+}
+
+/// How the files [`write`] renames into place end.
+pub(crate) const PARTIAL: &str = ".partial";
+
+/// Where [`write`] puts `path`'s new contents: in its directory, so the
+/// rename stays on one file system, under a name of this process and
+/// call, so two writers never share one, ending in [`PARTIAL`] so no
+/// tool reads it as a source (`.rs`, `.toml`, `.d.ts`).
+fn partial_path(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}-{n}{PARTIAL}", std::process::id()))
 }
 
 /// Writes the `build.rs` of the generated package at `dir`: the crates'
@@ -5598,7 +5621,7 @@ mod tests {
         process::Command,
     };
 
-    use super::{AppCrate, BuiltOnce, Link, Nsh, RootConfig, RustApp, binary_stamp};
+    use super::{AppCrate, BuiltOnce, Link, Nsh, RootConfig, RustApp, binary_stamp, write};
 
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
@@ -6255,6 +6278,52 @@ mod tests {
         assert_eq!(written.lines().nth(1), Some("# key: "), "{written}");
         assert!(!written.contains("dependencies"), "{written}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `write` leaves a file whose contents are the same alone (Cargo
+    /// rebuilds on a newer manifest), and replaces one whose contents
+    /// changed with a new file renamed over it, leaving nothing beside it:
+    /// a reader opens the former file or the new one, never one being
+    /// written.
+    #[test]
+    fn write_renames_changed_contents_into_place() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("hack/Cargo.toml");
+        write(&path, "[package]\nname = \"one\"\n").unwrap();
+        let first = fs::metadata(&path).unwrap();
+
+        write(&path, "[package]\nname = \"one\"\n").unwrap();
+        let same = fs::metadata(&path).unwrap();
+        assert_eq!(same.modified().unwrap(), first.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(same.ino(), first.ino());
+        }
+
+        // A reader that opened the former file keeps reading it whole.
+        #[cfg(unix)]
+        let mut former = fs::File::open(&path).unwrap();
+        write(&path, "[package]\nname = \"two\"\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[package]\nname = \"two\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::{io::Read as _, os::unix::fs::MetadataExt as _};
+            assert_ne!(fs::metadata(&path).unwrap().ino(), first.ino());
+            let mut text = String::new();
+            former.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "[package]\nname = \"one\"\n");
+        }
+        let names: Vec<_> = fs::read_dir(dir.join("hack"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Cargo.toml"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The hack is named after the app's crates: when they change, one
