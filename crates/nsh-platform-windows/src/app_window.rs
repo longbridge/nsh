@@ -197,20 +197,23 @@ pub(crate) fn full_screen_target(surface: &Surface, host: HWND) -> Option<HWND> 
 
 /// Whether F11 may take `hwnd` to full screen: an enabled, shown top-level
 /// window the app lets be resized and maximized (not a dialog, a panel or
-/// a popup, nor a window a modal one disabled). One already in full screen
-/// may always go back.
+/// a popup, unless the app made it maximizable, nor a window a modal one
+/// disabled). One already in full screen and still shown may always go
+/// back.
 fn full_screen_eligible(hwnd: HWND) -> bool {
-    if crate::window::is_full_screen(hwnd) {
-        return true;
-    }
     // SAFETY: plain queries; a window that is gone is neither.
     let shown = unsafe {
         IsWindowEnabled(hwnd).as_bool()
             && IsWindowVisible(hwnd).as_bool()
             && !IsIconic(hwnd).as_bool()
     };
-    shown
-        && crate::window_state::top_level(hwnd)
+    if !shown {
+        return false;
+    }
+    if crate::window::is_full_screen(hwnd) {
+        return true;
+    }
+    crate::window_state::top_level(hwnd)
         && crate::window::shell(hwnd).is_none_or(|shell| {
             let attrs = shell.attrs();
             attrs.resizable && attrs.maximizable && attrs.focusable
@@ -2055,8 +2058,8 @@ mod tests {
         let in_dialog = {
             let _input = enter(surface, 9).unwrap();
             let target = full_screen_target(surface, host);
-            crate::input::key(surface, f11());
-            (target, full(&all))
+            // Unhandled: it goes on to the app.
+            (target, crate::input::key(surface, f11()), full(&all))
         };
         close_all(surface);
         // SAFETY: test app host window.
@@ -2065,7 +2068,7 @@ mod tests {
         assert_eq!(main_out, (true, vec![false; 4]));
         assert_eq!(other_in, (true, vec![false, true, false, false]));
         assert_eq!(other_out, (true, vec![false; 4]));
-        assert_eq!(in_dialog, (None, vec![false; 4]));
+        assert_eq!(in_dialog, (None, false, vec![false; 4]));
     }
 
     #[test]
