@@ -339,6 +339,15 @@ define_class!(
             }
         }
 
+        /// UIKit's focus engine passes over an input inside a `disabled`
+        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        #[unsafe(method(canBecomeFocused))]
+        fn can_become_focused(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
+            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+        }
+
         #[unsafe(method(didMoveToWindow))]
         fn did_move_to_window(&self) {
             // SAFETY: UIView's `didMoveToWindow`, on the main thread.
@@ -652,6 +661,15 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        /// UIKit's focus engine passes over an input inside a `disabled`
+        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        #[unsafe(method(canBecomeFocused))]
+        fn can_become_focused(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
+            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         #[unsafe(method(didMoveToWindow))]

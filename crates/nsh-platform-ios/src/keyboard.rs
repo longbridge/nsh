@@ -854,6 +854,9 @@ fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
     let scope = target
         .focus_scope(view)
         .unwrap_or_else(|| Retained::into_super(window));
+    if disables_subtree(&scope) {
+        return false;
+    }
     let mut stops = Vec::new();
     collect_stops(&scope, &mut stops);
     if stops.is_empty() {
@@ -917,10 +920,11 @@ fn has_responder(view: &UIView) -> bool {
 }
 
 /// The focus stops of `scope` in the native view tree's order: inputs that
-/// edit and visible `focusable` views.
+/// edit and visible `focusable` views. A disabled view takes its whole
+/// subtree out ([`disables_subtree`]).
 fn collect_stops(view: &UIView, stops: &mut Vec<Retained<UIView>>) {
     for sub in view.subviews() {
-        if sub.isHidden() || sub.alpha() <= 0.01 {
+        if sub.isHidden() || sub.alpha() <= 0.01 || disables_subtree(&sub) {
             continue;
         }
         if is_stop(&sub) && visible(&sub) {
@@ -939,6 +943,29 @@ pub(crate) fn stop_inside(touch: &UITouch, view: &UIView) -> bool {
             return false;
         }
         if is_stop(&v) {
+            return true;
+        }
+        current = v.superview();
+    }
+    false
+}
+
+/// Whether `view` is a `disabled` view: Tab and UIKit's focus engine pass
+/// over it and everything in it, the native inputs too, as the headless
+/// runner, the core's Tab walk, the GTK host and a browser's disabled
+/// `fieldset` do. `ref.focus()` moves the first responder directly and is
+/// not affected.
+fn disables_subtree(view: &UIView) -> bool {
+    view.downcast_ref::<NshView>()
+        .is_some_and(NshView::accessibility_disabled)
+}
+
+/// Whether a `disabled` ancestor of `view` ([`disables_subtree`]) takes it
+/// out of Tab and UIKit's focus engine.
+pub(crate) fn in_disabled_subtree(view: &UIView) -> bool {
+    let mut current = view.superview();
+    while let Some(v) = current {
+        if disables_subtree(&v) {
             return true;
         }
         current = v.superview();
