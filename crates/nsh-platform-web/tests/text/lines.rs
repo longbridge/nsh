@@ -206,8 +206,37 @@ fn break_opportunities() {
     assert!(!breaks_between(&a("foo("), &a("中")));
     assert!(breaks_between(&space, &a("。")));
     assert!(!breaks_between(&a("中"), &space));
-    assert!(breaks_between(&object, &a("。")));
-    assert!(breaks_between(&a("「"), &object));
+    assert!(breaks_between(&object, &a("文")));
+    assert!(breaks_between(&a("文"), &object));
+    assert!(breaks_between(&object, &object));
+    // Around attachments the line start and end rules hold as around text.
+    assert!(!breaks_between(&object, &a("。")));
+    assert!(!breaks_between(&object, &a("；")));
+    assert!(!breaks_between(&object, &a(",")));
+    assert!(!breaks_between(&a("「"), &object));
+    assert!(!breaks_between(&a("("), &object));
+    assert!(!breaks_between(&object, &a("\u{2060}")));
+    assert!(!breaks_between(&a("\u{a0}"), &object));
+}
+
+/// Punctuation after an inline attachment (a formula in a sentence) moves to
+/// the next line with it rather than starting that line alone.
+#[test]
+fn punctuation_after_an_attachment_does_not_start_a_line() {
+    // Where each line starts, in pieces (an attachment draws no text).
+    let starts = |text: &str| -> Vec<usize> {
+        fill(&atoms(text), Some(40.0))
+            .iter()
+            .map(|line| line.start)
+            .collect()
+    };
+    // "取值为" and the attachment (piece 3) fill the 40 wide line; "；"
+    // would start the next one, so the attachment goes down with it.
+    assert_eq!(starts("取值为\u{fffc}；再"), [0, 3]);
+    // An opening bracket before an attachment does not end a line either.
+    assert_eq!(starts("取值为（\u{fffc}）"), [0, 3]);
+    // With nothing held on, the line breaks right after the attachment.
+    assert_eq!(starts("取值为\u{fffc}再"), [0, 4]);
 }
 
 /// No-break spaces and word joiners hold on both sides where the text is
