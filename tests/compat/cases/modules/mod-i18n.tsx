@@ -1,9 +1,10 @@
 // A case of the API's test suite (docs/dev/compatibility.md):
 // `nsh/i18n` with this app's `locales/app.yml`: `t` in the language shown,
 // its arguments and fallback, `setLocale` and its reset, `addTranslations`
-// merging locales and keys at run time, and the number data of the languages
+// merging locales and keys at run time, the number data of the languages
 // nsh.json `locales` lists (German, and Persian in its own digits; not
-// French). Its script checks each.
+// French), and a currency's fraction digits (the forint has none). Its
+// script checks each.
 import { Text, View, locale } from "nsh";
 import { addTranslations, availableLocales, setLocale, t } from "nsh/i18n";
 
@@ -25,6 +26,12 @@ function App() {
         {`PersianMonth: ${new Intl.DateTimeFormat("fa", { month: "long" }).format(
           new Date(Date.UTC(2026, 9, 16)),
         )}`}
+      </Text>
+      <Text>
+        {`Forint: ${(1234.5).toLocaleString("en-US", {
+          style: "currency",
+          currency: "HUF",
+        })}`}
       </Text>
       <View testID="chinese" onPress={() => setLocale("zh-CN")}>
         <Text>Chinese</Text>

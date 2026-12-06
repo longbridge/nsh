@@ -114,12 +114,16 @@ impl Format {
     };
 }
 
-/// The fraction digits of a currency (ISO 4217).
+/// The fraction digits of a currency (ISO 4217): two unless listed, as
+/// CLDR 49 has them, which is what browsers format with (`IQD` has none
+/// where ISO 4217 gives three). Codes ISO 4217 has withdrawn are left out.
 pub(crate) fn currency_digits(code: &str) -> u8 {
     match code {
         "JPY" | "KRW" | "VND" | "CLP" | "ISK" | "UGX" | "PYG" | "XAF" | "XOF" | "RWF" | "KMF"
-        | "GNF" | "DJF" | "VUV" => 0,
-        "BHD" | "KWD" | "OMR" | "JOD" | "IQD" | "LYD" | "TND" => 3,
+        | "GNF" | "DJF" | "VUV" | "AFN" | "ALL" | "BIF" | "COP" | "HUF" | "IDR" | "IQD" | "IRR"
+        | "KPW" | "LAK" | "LBP" | "MGA" | "MMK" | "SOS" | "SYP" | "UYI" | "XPF" | "YER" => 0,
+        "BHD" | "KWD" | "OMR" | "JOD" | "LYD" | "TND" => 3,
+        "CLF" | "UYW" => 4,
         _ => 2,
     }
 }
@@ -745,6 +749,22 @@ mod tests {
         format
     }
 
+    /// The `currency` style as the constructor resolves it without a digit
+    /// option: rounded to the currency's default digits.
+    fn money(code: &str, display: CurrencyDisplay) -> Format {
+        with(|f| {
+            f.style = Style::Currency {
+                code: code.to_owned(),
+                display,
+            };
+            let digits = currency_digits(code);
+            f.rounding = Rounding::Fraction {
+                min: digits,
+                max: digits,
+            };
+        })
+    }
+
     #[test]
     fn decimals_group_and_round_like_browsers() {
         let d = Format::DEFAULT;
@@ -798,24 +818,19 @@ mod tests {
             f.rounding = Rounding::Fraction { min: 0, max: 0 };
         });
         assert_eq!(fmt("fa-IR", -0.12, &percent), "\u{200e}\u{2212}۱۲\u{66a}");
-        let money = with(|f| {
-            f.style = Style::Currency {
-                code: "USD".to_owned(),
-                display: CurrencyDisplay::Symbol,
-            };
-            f.rounding = Rounding::Fraction { min: 2, max: 2 };
-        });
-        assert_eq!(fmt("fa-IR", 1234.5, &money), "\u{200e}$۱٬۲۳۴٫۵۰");
-        // The zero fraction digits are set by hand: `currency_digits` gives
-        // the rial two, where ICU gives none.
-        let rial = with(|f| {
-            f.style = Style::Currency {
-                code: "IRR".to_owned(),
-                display: CurrencyDisplay::Symbol,
-            };
-            f.rounding = Rounding::Fraction { min: 0, max: 0 };
-        });
-        assert_eq!(fmt("fa-IR", 1234.5, &rial), "\u{200e}ریال\u{a0}۱٬۲۳۵");
+        // The rial and the afghani have no fraction digits.
+        assert_eq!(
+            fmt("fa-IR", 1234.5, &money("USD", CurrencyDisplay::Symbol)),
+            "\u{200e}$۱٬۲۳۴٫۵۰"
+        );
+        assert_eq!(
+            fmt("fa-IR", 1234.5, &money("IRR", CurrencyDisplay::Symbol)),
+            "\u{200e}ریال\u{a0}۱٬۲۳۵"
+        );
+        assert_eq!(
+            fmt("fa-AF", 1234.5, &money("AFN", CurrencyDisplay::Symbol)),
+            "؋\u{a0}۱٬۲۳۵"
+        );
         let compact = with(|f| f.notation = Notation::Compact { long: false });
         assert_eq!(fmt("fa-IR", 1500000.0, &compact), "۱٫۵\u{a0}میلیون");
         assert_eq!(fmt("fa-IR", 2500.0, &compact), "۲٫۵\u{a0}هزار");
@@ -946,19 +961,6 @@ mod tests {
         assert_eq!(fmt("en-US", 0.256, &percent), "26%");
         assert_eq!(fmt("de-DE", 0.256, &percent), "26\u{a0}%");
         assert_eq!(fmt("fr-FR", -0.5, &percent), "-50\u{202f}%");
-        let money = |code: &str, display| {
-            with(|f| {
-                f.style = Style::Currency {
-                    code: code.to_owned(),
-                    display,
-                };
-                let digits = currency_digits(code);
-                f.rounding = Rounding::Fraction {
-                    min: digits,
-                    max: digits,
-                };
-            })
-        };
         let usd = money("USD", CurrencyDisplay::Symbol);
         assert_eq!(fmt("en-US", 1234.5, &usd), "$1,234.50");
         assert_eq!(fmt("en-US", -3.0, &usd), "-$3.00");
@@ -1010,6 +1012,52 @@ mod tests {
         assert_eq!(
             fmt("en-US", 30.0, &unit("percent", UnitDisplay::Short)),
             "30%"
+        );
+    }
+
+    /// A currency's default digits are CLDR's, as browsers format them
+    /// (Node 26, ICU 78.3): the codes whose digits are not two, and where
+    /// CLDR differs from ISO 4217's minor units (`IQD`).
+    #[test]
+    fn currencies_default_to_cldr_digits() {
+        for (code, expected) in [
+            // Four.
+            ("CLF", "CLF\u{a0}1,234.5000"),
+            ("UYW", "UYW\u{a0}1,234.5000"),
+            // Three.
+            ("KWD", "KWD\u{a0}1,234.500"),
+            // Two: CLDR's default.
+            ("USD", "$1,234.50"),
+            // None. HUF's two cash digits (in fives) are not formatted.
+            ("JPY", "¥1,235"),
+            ("AFN", "AFN\u{a0}1,235"),
+            ("ALL", "ALL\u{a0}1,235"),
+            ("BIF", "BIF\u{a0}1,235"),
+            ("COP", "COP\u{a0}1,235"),
+            ("HUF", "HUF\u{a0}1,235"),
+            ("IDR", "IDR\u{a0}1,235"),
+            ("IQD", "IQD\u{a0}1,235"),
+            ("IRR", "IRR\u{a0}1,235"),
+            ("KPW", "KPW\u{a0}1,235"),
+            ("LAK", "LAK\u{a0}1,235"),
+            ("LBP", "LBP\u{a0}1,235"),
+            ("MGA", "MGA\u{a0}1,235"),
+            ("MMK", "MMK\u{a0}1,235"),
+            ("SOS", "SOS\u{a0}1,235"),
+            ("SYP", "SYP\u{a0}1,235"),
+            ("UYI", "UYI\u{a0}1,235"),
+            ("YER", "YER\u{a0}1,235"),
+        ] {
+            assert_eq!(
+                fmt("en-US", 1234.5, &money(code, CurrencyDisplay::Symbol)),
+                expected,
+                "{code}"
+            );
+        }
+        // `CFPF`, XPF's symbol in CLDR, is not this formatter's: by its code.
+        assert_eq!(
+            fmt("en-US", 1234.5, &money("XPF", CurrencyDisplay::Code)),
+            "XPF\u{a0}1,235"
         );
     }
 

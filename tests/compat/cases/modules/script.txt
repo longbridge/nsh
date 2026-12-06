@@ -65,7 +65,8 @@ covers [nsh] Clipboard
 tap id:case-mod-i18n
 # en-US shows English; a missing key reads as its locale and key; German
 # formats with the data nsh.json lists, Persian in its own digits, French
-# (not listed) as English.
+# (not listed) as English; a currency rounds to the digits CLDR gives it
+# (none for the forint; the space before its number is a no-break space).
 expect Shown: en-US
 expect Hello: Hello
 expect Greet: Hello, Ada!
@@ -77,6 +78,7 @@ expect Locales: en zh zh-CN
 expect German: 1.234,5
 expect Persian: ۱٬۲۳۴٫۵
 expect PersianMonth: اکتبر
+expect Forint: HUF 1,235
 expect French: 1,234.5
 tap id:chinese
 expect Shown: zh-CN
