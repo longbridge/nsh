@@ -53,7 +53,7 @@
 use std::rc::Rc;
 
 use taffy::{
-    AvailableSpace, BlockContext, Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
+    AvailableSpace, BlockContext, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
     FlexDirection, FlexWrap, Layout, LayoutBlockContainer, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
     NodeId, RequestedAxis, RunMode, Size, SizingMode, Style, TraversePartialTree, TraverseTree,
@@ -61,6 +61,7 @@ use taffy::{
     compute_hidden_layout, compute_oof_layout, compute_root_layout,
 };
 
+use super::layout_cache::LayoutCache;
 use super::terminal_layout::{self, Grid, Role};
 use crate::chunked_slab::Slab;
 
@@ -75,23 +76,15 @@ struct LayoutNode<C> {
     /// ([`reads_parent`]): its cached layouts are keyed by those it reads
     /// only.
     reads_parent: Size<bool>,
-    /// What the core knows of it that its style does not say: in a
-    /// terminal a control has no border and some nodes are left out
-    /// ([`LayoutTree::set_role`]).
-    role: Role,
-    /// In a terminal, the border and padding its last full layout gave it
-    /// ([`terminal_layout::Insets`]).
-    insets: terminal_layout::Insets,
-    /// In a terminal, whether its last full layout laid it out as its
-    /// accessibility label (an icon button whose icon is left out), and
-    /// how.
-    labelled: terminal_layout::Labelled,
+    /// What only a terminal's layout keeps of it ([`Terminal`]): boxed,
+    /// as off a terminal no node has one.
+    terminal: Option<Box<Terminal>>,
     parent: Option<NodeId>,
     /// The list a cell is a row of: a cell is laid out apart, a root
     /// ([`LayoutTree::set_host`]).
     host: Option<NodeId>,
     children: Vec<NodeId>,
-    cache: Cache,
+    cache: LayoutCache,
     unrounded: Layout,
     detailed: DetailedLayoutInfo,
     /// What measures a leaf: boxed, as only leaves have one and it is
@@ -122,6 +115,22 @@ struct LayoutNode<C> {
     measured: Option<Vec<(LayoutInput, LayoutOutput)>>,
 }
 
+/// What the core knows of a node that its style does not say, for a
+/// terminal's layout.
+#[derive(Default)]
+struct Terminal {
+    /// In a terminal a control has no border and some nodes are left out
+    /// ([`LayoutTree::set_role`]).
+    role: Role,
+    /// In a terminal, the border and padding its last full layout gave it
+    /// ([`terminal_layout::Insets`]).
+    insets: terminal_layout::Insets,
+    /// In a terminal, whether its last full layout laid it out as its
+    /// accessibility label (an icon button whose icon is left out), and
+    /// how.
+    labelled: terminal_layout::Labelled,
+}
+
 /// How many answers of a leaf [`LayoutNode::measured`] keeps: a layout asks
 /// a few (its sizes under a measuring pass and the final one); more come of
 /// many layouts at other sizes (a window resized), and are not worth
@@ -133,13 +142,11 @@ impl<C> LayoutNode<C> {
         LayoutNode {
             reads_parent: reads_parent(&style),
             style,
-            role: Role::default(),
-            insets: terminal_layout::Insets::default(),
-            labelled: terminal_layout::Labelled::No,
+            terminal: None,
             parent: None,
             host: None,
             children: Vec::new(),
-            cache: Cache::new(),
+            cache: LayoutCache::new(),
             unrounded: Layout::new(),
             stale: true,
             detailed: DetailedLayoutInfo::None,
@@ -152,6 +159,22 @@ impl<C> LayoutNode<C> {
             boxed: false,
             measured: Some(Vec::new()),
         }
+    }
+
+    fn role(&self) -> Role {
+        self.terminal
+            .as_ref()
+            .map_or_else(Role::default, |t| t.role)
+    }
+
+    fn insets(&self) -> terminal_layout::Insets {
+        self.terminal
+            .as_ref()
+            .map_or_else(Default::default, |t| t.insets)
+    }
+
+    fn terminal(&mut self) -> &mut Terminal {
+        self.terminal.get_or_insert_with(Default::default)
     }
 
     /// Clears its cached layouts, and so what they were computed from.
@@ -264,7 +287,10 @@ impl<C> LayoutTree<C> {
     /// icon is left out), and how; `No` off a terminal.
     pub(crate) fn labelled(&self, node: NodeId) -> terminal_layout::Labelled {
         if self.grid.is_some() {
-            self.nodes[key(node)].labelled
+            self.nodes[key(node)]
+                .terminal
+                .as_ref()
+                .map_or(terminal_layout::Labelled::No, |t| t.labelled)
         } else {
             terminal_layout::Labelled::No
         }
@@ -298,9 +324,9 @@ impl<C> LayoutTree<C> {
         let own = n.unrounded;
         let parent = n.parent.map(|p| {
             let p = &self.nodes[key(p)];
-            (p.insets, p.unrounded.size.width)
+            (p.insets(), p.unrounded.size.width)
         });
-        terminal_layout::list_bar_room(n.role, own, parent, horizontal, grid)
+        terminal_layout::list_bar_room(n.role(), own, parent, horizontal, grid)
     }
 
     /// What the core knows of `node` (`Core::grid_role`): in a terminal a
@@ -308,10 +334,10 @@ impl<C> LayoutTree<C> {
     /// Returns whether its layout changed.
     pub(crate) fn set_role(&mut self, node: NodeId, role: Role) -> bool {
         let n = &mut self.nodes[key(node)];
-        if n.role == role {
+        if n.role() == role {
             return false;
         }
-        n.role = role;
+        n.terminal().role = role;
         if self.grid.is_none() {
             return false;
         }
@@ -348,7 +374,7 @@ impl<C> LayoutTree<C> {
     pub(crate) fn displays_none(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
         n.style.display == Display::None
-            || (self.grid.is_some() && terminal_layout::left_out(&n.style, n.role.left_out))
+            || (self.grid.is_some() && terminal_layout::left_out(&n.style, n.role().left_out))
     }
 
     /// `node`'s style.
@@ -797,7 +823,7 @@ impl<C> LayoutTree<C> {
         // computed with the other style is kept nowhere.
         let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         let own = std::mem::replace(&mut n.style, Rc::new(style));
-        let cache = std::mem::replace(&mut n.cache, Cache::new());
+        let cache = std::mem::replace(&mut n.cache, LayoutCache::new());
         let measured = n.measured.take();
         let mut view = View {
             tree: self,
@@ -1133,7 +1159,7 @@ where
     }
 
     fn role(&self, node: NodeId) -> Role {
-        self.node(node).role
+        self.node(node).role()
     }
 
     fn child_count(&self, node: NodeId) -> usize {
@@ -1169,15 +1195,21 @@ where
     }
 
     fn insets(&self, node: NodeId) -> terminal_layout::Insets {
-        self.node(node).insets
+        self.node(node).insets()
     }
 
     fn set_insets(&mut self, node: NodeId, insets: terminal_layout::Insets) {
-        self.tree.nodes[key(node)].insets = insets;
+        let n = &mut self.tree.nodes[key(node)];
+        if n.insets() != insets {
+            n.terminal().insets = insets;
+        }
     }
 
     fn set_labelled(&mut self, node: NodeId, labelled: terminal_layout::Labelled) {
-        self.tree.nodes[key(node)].labelled = labelled;
+        let n = &mut self.tree.nodes[key(node)];
+        if n.terminal.is_some() || labelled != terminal_layout::Labelled::No {
+            n.terminal().labelled = labelled;
+        }
     }
 
     fn set_framed(&mut self, framed: bool) {
@@ -1191,7 +1223,7 @@ where
     fn backdrop(&self, node: NodeId) -> Option<crate::Color> {
         let mut at = self.tree.parent(node);
         while let Some(n) = at {
-            let fill = self.tree.nodes[key(n)].role.fill;
+            let fill = self.tree.nodes[key(n)].role().fill;
             if fill.0 & 0xff == 0xff {
                 return Some(fill);
             }
