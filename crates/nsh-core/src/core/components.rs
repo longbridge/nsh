@@ -5793,7 +5793,9 @@ impl<M: TextEngine> Core<M> {
                 let (count, keys) = rows();
                 let from = last.borrow().clone();
                 let diff = match (&from, &keys) {
-                    (Some(old), Some(new)) => ListDiff::new(old, new).map(Rc::new),
+                    (Some(old), Some(new)) => {
+                        ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new)
+                    }
                     _ => None,
                 };
                 last.replace(keys.clone());
@@ -5856,7 +5858,7 @@ impl<M: TextEngine> Core<M> {
             // A diff the binding made from these same keys is the one to send.
             let diff = match made {
                 Some(made) if Rc::ptr_eq(&made.from, old) => made.diff,
-                _ => ListDiff::new(old, new).map(Rc::new),
+                _ => ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new),
             };
             if let Some(diff) = diff {
                 let _ = self.apply_op(Op::SetProp {
