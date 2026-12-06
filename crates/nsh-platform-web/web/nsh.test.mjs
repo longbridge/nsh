@@ -8366,3 +8366,34 @@ test("one Ctrl + wheel notch pinches a view by one step in every browser", (t) =
   // A touchpad pinch sends small pixel deltas, which keep their rate.
   close(scale(-10, 0), Math.exp(0.1), "a touchpad pinch step");
 });
+
+test("a value is aria-value* on a range widget only", () => {
+  const { player } = fakePlayer();
+  const element = (props) => {
+    const attrs = new Map();
+    return {
+      attrs,
+      _props: props,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  // A date picker's trigger: a combo box with the picked date as its value text.
+  const picker = element({ role: "combobox", label: "When", value: [null, null, null, "Mar 4, 2026"] });
+  player.updateAria(picker);
+  assert.equal(picker.attrs.get("role"), "combobox");
+  assert.equal(picker.attrs.get("aria-label"), "When");
+  for (const name of ["aria-valuetext", "aria-valuenow", "aria-valuemin", "aria-valuemax"]) {
+    assert.equal(picker.attrs.has(name), false, name);
+  }
+  // A slider keeps every aria-value*.
+  const slider = element({ role: "adjustable", label: "Volume", value: [0, 100, 40, "40 percent"] });
+  player.updateAria(slider);
+  assert.equal(slider.attrs.get("role"), "slider");
+  assert.equal(slider.attrs.get("aria-label"), "Volume");
+  assert.equal(slider.attrs.get("aria-valuenow"), "40");
+  assert.equal(slider.attrs.get("aria-valuemin"), "0");
+  assert.equal(slider.attrs.get("aria-valuemax"), "100");
+  assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+});
