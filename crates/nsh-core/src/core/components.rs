@@ -3218,10 +3218,19 @@ impl<M: TextEngine> Core<M> {
     /// The owner of the nearest component above `host` in the tree (where
     /// its view places its children, its view's, or a list cell's row),
     /// else none; with that component's view's owner, which what JS made
-    /// there goes with (none for a row).
+    /// there goes with (none for a row). In a render's holder: the view of
+    /// the component whose render it is, for both.
     fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
+            // What JS renders for a component's render prop is that
+            // component's: its holder moves between the placeholders the
+            // component's view makes (a dock's panel going to another
+            // group), so what is made in it goes with the component, not
+            // with the view of the placeholder it shows in now.
+            if let Some(owner) = self.render_holder_owner(self.nodes[k as usize].id) {
+                return (owner, owner);
+            }
             let parent = self.nodes[k as usize].parent;
             if parent == NO_KEY {
                 break;
@@ -3256,6 +3265,16 @@ impl<M: TextEngine> Core<M> {
         }
         let detached = crate::element::Owner::detached();
         (detached, detached)
+    }
+
+    /// For a render's holder: the view owner of the component whose
+    /// render it holds, while it lives.
+    fn render_holder_owner(&self, id: NodeId) -> Option<crate::element::Owner> {
+        let host = self.components.renders.holder_host(id)?;
+        match &self.components.instances.get(&host)?.inner {
+            Inner::Component(inner) => inner.owner().filter(|o| o.is_live()),
+            _ => None,
+        }
     }
 
     /// The owner a component JS made in a window JS opened renders under
