@@ -797,23 +797,47 @@ function classSheet(id) {
 const RUNTIME_SHEET = Symbol.for("nsh.runtimeSheet");
 
 
+/** The `font` a run style's CSS starts with (`font:…;`, as the engine
+ * writes it): the CSS font the engine measured the run in, by which
+ * `metrics` keeps its ascent. Family names are in double quotes (`\`
+ * escaping) and may hold a `;`. Null for none. */
+function cssFont(text) {
+  if (!text?.startsWith("font:")) return null;
+  let quoted = false;
+  for (let i = 5; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (quoted) {
+      if (c === 92) i++;
+      else if (c === 34) quoted = false;
+    } else if (c === 34) {
+      quoted = true;
+    } else if (c === 59) {
+      return text.slice(5, i).trim() || null;
+    }
+  }
+  return text.slice(5).trim() || null;
+}
+
+/** The CSS font of run style class `name`; null for none. Read from the
+ * class's text, not its rule: the browser writes a rule's `font` its own
+ * way (with the run's line height in it, `400` left out, or empty beside
+ * `font-variant-numeric`), which is not the font the engine measured. */
+function runFont(name) {
+  return name ? cssFont(CLASSES.texts.get(name)) : null;
+}
+
 /** Adds (or, for a view's own rule, replaces) class `name` with `text`.
  * The class is doubled: it wins over the runtime's rules of a class and a
  * pseudo-class (`.nsh-v:focus`), as inline styles did. */
-/** The CSS font of run style class `name` (its `font` and the longhands a
- * `font` shorthand cannot say, as `font-variant-numeric`, leave its
- * `font` empty); null for none. */
-function runFont(name) {
-  const style = name && CLASSES.rules.get(name)?.style;
-  if (!style?.fontFamily) return null;
-  return style.font || `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-}
-
 function defineClass(name, text, replace, weight = 2) {
   const rule = CLASSES.rules.get(name);
   if (rule) {
-    if (replace) rule.style.cssText = text;
-    else if (CLASSES.texts.get(name) !== text) console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
+    if (replace) {
+      rule.style.cssText = text;
+      CLASSES.texts.set(name, text);
+    } else if (CLASSES.texts.get(name) !== text) {
+      console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
+    }
     return;
   }
   const sheet = classSheet(replace ? "nsh-own" : "nsh-classes");
@@ -2072,48 +2096,73 @@ class Player {
   metrics(font) {
     let m = this.metricsCache.get(font);
     if (!m) {
-      this.measure.font = font;
-      const t = this.measure.measureText("Hg");
-      const x = this.measure.measureText("x");
-      // Ascent and descent as the DOM draws a run (`.nsh-run`: absolutely
-      // placed, `font` shorthand, so `line-height: normal`): where its
-      // baseline falls in its box. Canvas rounds its font box to whole
-      // pixels (Chrome), each font its own way, which put runs of two fonts
-      // on one line up to a pixel and a half apart on a phone.
-      const dom = this.domMetrics(font);
-      m = dom
-        ? [dom[0], dom[1], x.actualBoundingBoxAscent ?? 0]
-        : [t.fontBoundingBoxAscent ?? 0, t.fontBoundingBoxDescent ?? 0, x.actualBoundingBoxAscent ?? 0];
+      m = this.fontMetrics(font, this.domMetrics(font));
       this.metricsCache.set(font, m);
     }
     return m;
   }
 
+  /** `[ascent, descent, x-height]` of `font`, the ascent and descent as
+   * the DOM lays a run out (`dom`, from `domMetrics`), or canvas's
+   * without them. */
+  fontMetrics(font, dom) {
+    this.measure.font = font;
+    const x = this.measure.measureText("x");
+    // Ascent and descent as the DOM draws a run (`.nsh-run`: absolutely
+    // placed, `font` shorthand, so `line-height: normal`): where its
+    // baseline falls in its box. Canvas rounds its font box to whole
+    // pixels (Chrome), each font its own way, which put runs of two fonts
+    // on one line up to a pixel and a half apart on a phone.
+    if (dom) return [dom[0], dom[1], x.actualBoundingBoxAscent ?? 0];
+    const t = this.measure.measureText("Hg");
+    return [t.fontBoundingBoxAscent ?? 0, t.fontBoundingBoxDescent ?? 0, x.actualBoundingBoxAscent ?? 0];
+  }
+
   /** `[ascent, descent]` of a run in `font` as the DOM lays it out, or
    * null without a document to measure in. */
   domMetrics(font) {
+    const [height, ascent] = this.probeRuns([[font, 0]])?.[0] ?? [];
+    return height > 0 ? [ascent, height - ascent] : null;
+  }
+
+  /**
+   * Lays out a probe run (`.nsh-run`, "Hg") for each `[font, height]` of
+   * `lines`, in `font` with `line-height` `height` (0: the font's own,
+   * `normal`), all in one layout, and gives each one's `[height, baseline]`:
+   * its box's height and how far below its top its baseline is. Null
+   * without a document to measure in. The probes are contained: laying
+   * them out lays out nothing else of a page laid out already.
+   */
+  probeRuns(lines) {
     if (typeof document === "undefined" || !document.body) return null;
-    let probe = this.metricsProbe;
-    if (!probe || !probe.box.isConnected) {
-      const box = document.createElement("div");
+    let box = this.metricsProbe;
+    if (!box?.isConnected) {
+      box = this.metricsProbe = document.createElement("div");
       box.setAttribute("aria-hidden", "true");
-      box.style.cssText = "position:absolute;left:-10000px;top:0;visibility:hidden;pointer-events:none";
+      box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
+        + "visibility:hidden;pointer-events:none;contain:strict";
+      document.body.append(box);
+    }
+    const runs = lines.map(([font, height]) => {
       const run = document.createElement("span");
       run.className = "nsh-run";
       run.style.cssText = "left:0;top:0";
-      run.textContent = "Hg";
+      // `font` sets the line height too: the height after it.
+      run.style.font = font;
+      if (height) run.style.lineHeight = `${height}px`;
       const mark = document.createElement("i");
       mark.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
-      run.append(mark);
+      run.append("Hg", mark);
       box.append(run);
-      document.body.append(box);
-      probe = this.metricsProbe = { box, run, mark };
-    }
-    probe.run.style.font = font;
-    const top = probe.run.getBoundingClientRect();
-    const ascent = probe.mark.getBoundingClientRect().top - top.top;
-    if (!(top.height > 0)) return null;
-    return [ascent, top.height - ascent];
+      return run;
+    });
+    // Reads only: the first lays the probes out, the others read that layout.
+    const measured = runs.map((run) => {
+      const top = run.getBoundingClientRect();
+      return [top.height, run.lastChild.getBoundingClientRect().top - top.top];
+    });
+    for (const run of runs) run.remove();
+    return measured;
   }
 
   /**
@@ -2121,21 +2170,75 @@ class Player {
    * (points) has its baseline, as the DOM lays it out (half-leading around
    * the font's own ascent and descent, snapped as the browser snaps it);
    * null without a document to measure in. Kept per font and height:
-   * texts have few of either.
+   * texts have few of either. A batch measures those of its runs before it
+   * changes the page (`measureBatchBaselines`); this measures one it did not.
    */
   lineBaseline(font, height) {
     const key = `${height}|${font}`;
+    if (!this.lineBaselines?.has(key)) this.measureLineBaselines([[font, height]]);
+    return this.lineBaselines.get(key);
+  }
+
+  /**
+   * Measures the baselines (`lineBaseline`) of `lines`, `[font, height]`
+   * pairs, in one probe layout, beside a run in each font at its own
+   * height: a font that lays out at no height has none, and `metrics`
+   * keeps its ascent and descent (as `domMetrics` measures them).
+   */
+  measureLineBaselines(lines) {
     const cache = (this.lineBaselines ??= new Map());
-    if (cache.has(key)) return cache.get(key);
-    let baseline = null;
-    if (this.domMetrics(font)) {
-      const { run, mark } = this.metricsProbe;
-      run.style.lineHeight = `${height}px`;
-      baseline = mark.getBoundingClientRect().top - run.getBoundingClientRect().top;
-      run.style.lineHeight = "";
+    const fonts = [...new Set(lines.map(([font]) => font))];
+    const measured = this.probeRuns([...fonts.map((font) => [font, 0]), ...lines]);
+    const laidOut = new Set();
+    fonts.forEach((font, i) => {
+      const [height, ascent] = measured?.[i] ?? [];
+      if (!(height > 0)) return;
+      laidOut.add(font);
+      if (!this.metricsCache.has(font)) this.metricsCache.set(font, this.fontMetrics(font, [ascent, height - ascent]));
+    });
+    lines.forEach(([font, height], i) => {
+      cache.set(`${height}|${font}`, laidOut.has(font) ? measured[fonts.length + i][1] : null);
+    });
+  }
+
+  /**
+   * Measures the baselines of the runs batch `batch` places in lines of
+   * their own height (`placeRun`) that are not known yet, all at once and
+   * before it changes the page: measured as each run is placed, every new
+   * font and height would lay out again all the page the batch had
+   * changed so far.
+   */
+  measureBatchBaselines(batch) {
+    if (typeof document === "undefined" || !document.body) return;
+    let defined = null;
+    let lines = null;
+    // Style class -> its font, read once per batch.
+    const fonts = new Map();
+    for (const item of batch) {
+      if (item[0] === "css") {
+        // The batch defines a text's run styles before the text (`op_css`).
+        const name = this.styleClass(item[1]);
+        (defined ??= new Map()).set(name, item[2]);
+        fonts.delete(name);
+        continue;
+      }
+      if (item[0] !== "t" || !item[6]) continue;
+      const styles = item[7];
+      for (const run of item[6]) {
+        const height = run[7];
+        const name = height && this.styleClass(styles?.[run[3]]);
+        if (!name) continue;
+        let font = fonts.get(name);
+        if (font === undefined) {
+          font = cssFont(defined?.get(name) ?? CLASSES.texts.get(name));
+          fonts.set(name, font);
+        }
+        if (!font) continue;
+        const key = `${height}|${font}`;
+        if (!this.lineBaselines?.has(key)) (lines ??= new Map()).set(key, [font, height]);
+      }
     }
-    cache.set(key, baseline);
-    return baseline;
+    if (lines) this.measureLineBaselines([...lines.values()]);
   }
 
   /**
@@ -2818,6 +2921,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
     // for the text JS had, not for what the user typed since).
