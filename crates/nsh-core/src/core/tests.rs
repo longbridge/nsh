@@ -67375,3 +67375,86 @@ fn a_woff_request_made_again_before_the_refusal_is_handled_keeps_the_fonts_waiti
     assert_eq!(fonts.borrow().len(), 2);
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }
+
+/// One line 22.75 points tall, as a label with `lineHeight: 22.75`.
+struct FractionalLineEngine;
+
+impl TextEngine for FractionalLineEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+        size_pt(10.0, 22.75)
+    }
+
+    fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+#[test]
+fn stacked_labels_with_a_fractional_line_height_end_where_views_do() {
+    // Ten labels with a 22.75 point line height beside ten 22.75 point
+    // Views: each label's height was rounded up to a device pixel, so the
+    // column of labels ended 0.25 point (1x) to 0.33 point (1.5x) a label
+    // lower (#4717). Both columns now snap once, at their edges.
+    for ratio in [1.0, 1.25, 1.5, 2.0, 2.625] {
+        let mut c = Core::new(FractionalLineEngine, size_pt(320.0, 480.0));
+        at_ratio(&mut c, ratio);
+        let mut ops = vec![];
+        let column = |ops: &mut Vec<Op>, id: NodeId| {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            });
+        };
+        column(&mut ops, 2);
+        column(&mut ops, 3);
+        ops.push(style_op(
+            ROOT_ID,
+            &[("flexDirection", StyleValue::Str("row"))],
+        ));
+        for i in 0..11u32 {
+            let (text, node, label) = (100 + i, 200 + i, 300 + i);
+            ops.push(Op::Create {
+                id: text,
+                tag: Tag::Text,
+            });
+            ops.push(Op::CreateText {
+                id: label,
+                text: "A".into(),
+            });
+            ops.push(Op::Insert {
+                parent: text,
+                child: label,
+                before: None,
+            });
+            ops.push(Op::Insert {
+                parent: 2,
+                child: text,
+                before: None,
+            });
+            ops.push(Op::Create {
+                id: node,
+                tag: Tag::View,
+            });
+            ops.push(style_op(node, &[("height", StyleValue::Number(22.75))]));
+            ops.push(Op::Insert {
+                parent: 3,
+                child: node,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let text_end = frame_of(&batch, 110).expect("text").origin.y.0;
+        let view_end = frame_of(&batch, 210).expect("view").origin.y.0;
+        assert!(
+            (text_end - view_end).abs() < 1.0 / ratio + 1.0e-3,
+            "at {ratio}: text {text_end}, view {view_end}"
+        );
+    }
+}
