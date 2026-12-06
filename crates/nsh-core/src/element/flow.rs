@@ -86,7 +86,10 @@ fn run_owner() -> Owner {
 impl Region {
     /// Makes the region a binding under the current owner: `show` gets its
     /// elements now and each time they change.
-    pub(crate) fn bind(&self, show: Rc<dyn Fn(Vec<RegionElement>)>) {
+    /// `lazy`: an [`each`]'s rows past its first [`EAGER_ROWS`] wait as
+    /// placeholders until the core asks for them (it culls scroll views'
+    /// content).
+    pub(crate) fn bind(&self, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool) {
         match self {
             Region::Dynamic(f) => {
                 let f = f.clone();
@@ -125,7 +128,7 @@ impl Region {
                     show(elements);
                 });
             }
-            Region::Each(rows) => rows.clone().bind(show),
+            Region::Each(rows) => rows.clone().bind(show, lazy),
             Region::Catch { view, fallback } => {
                 let (view, fallback) = (view.clone(), fallback.clone());
                 let failed = signal_with(None::<super::ComponentError>, SignalEquals::Never);
@@ -302,8 +305,9 @@ where
     region(Region::Each(Rc::new(Rows {
         items: items.into_reactive(),
         key: Box::new(key),
-        row: Box::new(move |item, index| row(item, index).into_elements()),
+        row: Rc::new(move |item, index| row(item, index).into_elements()),
         state: RefCell::new(Vec::new()),
+        lazy: Cell::new(false),
         distinct: Cell::new(true),
         next: Cell::new(0),
     })))
@@ -312,11 +316,16 @@ where
 /// The rows of an [`Each`], with their type erased.
 pub(crate) trait EachRows {
     /// Binds the rows (see [`Region::bind`]).
-    fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>);
+    fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool);
 }
 
+/// How many rows an [`each`] makes as it is made wherever they are, when its
+/// rows are lazy: a short one is never lazy, and a long one's first rows
+/// need no request (as TSX's `<Each>`).
+const EAGER_ROWS: usize = 32;
+
 /// What makes a row's elements from its item and index.
-type RowFn<T> = Box<dyn Fn(ReadSignal<T>, ReadSignal<usize>) -> Vec<AnyElement>>;
+type RowFn<T> = Rc<dyn Fn(ReadSignal<T>, ReadSignal<usize>) -> Vec<AnyElement>>;
 
 struct Rows<T: 'static, K> {
     items: Reactive<Vec<T>>,
@@ -324,6 +333,8 @@ struct Rows<T: 'static, K> {
     row: RowFn<T>,
     /// The live rows, in order.
     state: RefCell<Vec<Row<T, K>>>,
+    /// New rows past the first [`EAGER_ROWS`] start as placeholders.
+    lazy: Cell<bool>,
     /// Whether the rows' keys are known to differ from each other: a row
     /// whose key comes in its place again is then the row of that key,
     /// found without a map of them all ([`Rows::update`]).
@@ -379,6 +390,36 @@ fn show_row(
         .collect()
 }
 
+/// A row made once the core asks for it: until then a placeholder view
+/// sized like the rows made beside it (`ElKind::RowPlaceholder`). Made
+/// under the row's owner.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn lazy_row<T: Clone + 'static>(
+    row: RowFn<T>,
+    item: ReadSignal<T>,
+    index: ReadSignal<usize>,
+) -> Vec<AnyElement> {
+    let shown = signal(false);
+    let owner = Owner::current();
+    let ask: Rc<dyn Fn()> = Rc::new(move || {
+        if owner.is_live() {
+            shown.set(true);
+        }
+    });
+    let read = shown.read_only();
+    vec![region(Region::If {
+        when: Reactive::Bound(Rc::new(move || read.get())),
+        then: Rc::new(move || row(item, index)),
+        otherwise: Some(Rc::new(move || {
+            let mut node = ElNode::new(Tag::View);
+            // Keyed: the row's own views never take its node.
+            node.key = Some(SharedString::from("\u{2}placeholder"));
+            node.kind = ElKind::RowPlaceholder(ask.clone());
+            vec![AnyElement(node)]
+        })),
+    })]
+}
+
 /// Writes `value` to `signal` unless it holds an equal one, which a write
 /// would only compare and drop: a row that stays is mostly as it was.
 fn follow<V: PartialEq + 'static>(signal: Signal<V>, value: V) {
@@ -388,7 +429,8 @@ fn follow<V: PartialEq + 'static>(signal: Signal<V>, value: V) {
 }
 
 impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows for Rows<T, K> {
-    fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>) {
+    fn bind(self: Rc<Self>, show: Rc<dyn Fn(Vec<RegionElement>)>, lazy: bool) {
+        self.lazy.set(lazy);
         // The rows go with the region's owner.
         let rows = self.clone();
         cleanup(move || {
@@ -459,10 +501,15 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                     None => {
                         let id = self.next.get();
                         self.next.set(id + 1);
+                        let lazy = self.lazy.get() && index >= EAGER_ROWS;
                         let (owner, (item, index, elements)) = create_root(|| {
                             let item = signal(item);
                             let index = signal(index);
-                            let elements = (self.row)(item.read_only(), index.read_only());
+                            let elements = if lazy {
+                                lazy_row(self.row.clone(), item.read_only(), index.read_only())
+                            } else {
+                                (self.row)(item.read_only(), index.read_only())
+                            };
                             (item, index, elements)
                         });
                         let elements = show_row(&mut out, id, owner, elements);

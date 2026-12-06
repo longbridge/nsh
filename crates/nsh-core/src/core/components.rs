@@ -1238,6 +1238,9 @@ pub(super) struct Components {
     /// Their views' regions, by id.
     pub(super) regions: FxHashMap<u32, super::views::RegionState>,
     pub(super) next_region: u32,
+    /// Scroll views whose children are being expanded, around what binds
+    /// a region now (`Core::bind_region`).
+    pub(super) in_scroll: u32,
     /// The JS calls Rust posts (the engine's queue, shared with the
     /// script): a call posted during a synchronous call from JS waits for
     /// its op ([`RustCall::Post`]).
@@ -1364,6 +1367,7 @@ impl Default for Components {
             patches: super::views::Patches::default(),
             regions: FxHashMap::default(),
             next_region: 1,
+            in_scroll: 0,
             posts: Posts::default(),
             renders: Default::default(),
             app_classes: FxHashMap::default(),
@@ -4657,7 +4661,13 @@ impl<M: TextEngine> Core<M> {
                 out.push(e);
             }
             kind => {
-                el.kind = kind;
+                let row = match kind {
+                    ElKind::RowPlaceholder(row) => Some(row),
+                    kind => {
+                        el.kind = kind;
+                        None
+                    }
+                };
                 let part = match &el.kind {
                     ElKind::Component(c) => Part::Component(c.name),
                     ElKind::VirtualList(_) => Part::VirtualList,
@@ -4683,11 +4693,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 };
                 let prev = at.and_then(|j| old[j].take());
+                let made = prev.is_none();
                 let e = if wrapper {
                     self.reconcile_wrapper(prev, el, host, inst)
                 } else {
                     self.reconcile_node(prev, el, part, host, inst)
                 };
+                if let Some(row) = row
+                    && made
+                {
+                    self.row_placeholder(e.id, row);
+                }
                 out.push(e);
             }
         }
@@ -5605,7 +5621,12 @@ impl<M: TextEngine> Core<M> {
         }
         let events = self.apply_handlers(host, id, &el, old_events, EventMask::default(), inst);
         let new_children = std::mem::take(&mut el.children);
+        // What a scroll view holds is placed in it after it is expanded:
+        // its `each`s know from this that culling makes their rows.
+        let scroll = el.tag == Tag::Scroll;
+        self.components.in_scroll += u32::from(scroll);
         let children = self.reconcile_children(id, old_children, new_children, host, inst);
+        self.components.in_scroll -= u32::from(scroll);
         let list = match virtual_list {
             Some(list) => {
                 let config = list.config;
