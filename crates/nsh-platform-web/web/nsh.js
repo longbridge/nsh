@@ -120,6 +120,10 @@ const ARIA_ROLES = {
   dropdownlist: "combobox",
 };
 
+/** The roles ARIA allows `aria-valuenow`, `aria-valuetext`, `aria-valuemin`
+ * and `aria-valuemax` on (ARIA 1.2, range widgets). */
+const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter"]);
+
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
   const next = value == null || value === false ? null : String(value);
@@ -2252,6 +2256,8 @@ class Player {
     const root = this.root;
     root.textContent = "";
     root.append(this.live);
+    for (const el of [...(this.valued ?? [])]) this.dropValue(el);
+    if (this.values) root.append(this.values);
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
@@ -2866,7 +2872,8 @@ class Player {
    * `aria-controls`, `aria-describedby`) point at them by DOM id, after
    * the batch made them: a row may be made after the field naming it. A
    * view named that is not there yet is looked for again after the next
-   * batch. */
+   * batch. A value its content doesn't say describes it too, after the
+   * app's description (`valueNode`). */
   linkRelations() {
     const pending = this.relating;
     this.relating = null;
@@ -2882,15 +2889,83 @@ class Player {
       ]) {
         if (focused !== el) el.removeAttribute(name);
         const target = id == null ? null : this.view(id);
-        if (!target) {
-          focused.removeAttribute(name);
-          if (id != null) (this.relating ??= new Set()).add(el);
-          continue;
-        }
-        if (!target.id) target.id = this.domId(id);
-        focused.setAttribute(name, target.id);
+        if (target && !target.id) target.id = this.domId(id);
+        if (id != null && !target) (this.relating ??= new Set()).add(el);
+        const ids = [target?.id, name === "aria-describedby" && this.valueNode(el)?.id].filter(Boolean);
+        if (ids.length) focused.setAttribute(name, ids.join(" "));
+        else focused.removeAttribute(name);
       }
     }
+  }
+
+  /** The hidden node holding view `el`'s value, which describes it: the
+   * value of a role that takes no `aria-value*` (`updateAria`), while its
+   * content doesn't say it. Hidden, it is read only through the
+   * description, never a second time as text of the page. Its hint
+   * follows the value there: a description from `aria-describedby`
+   * replaces `aria-description`. */
+  valueNode(el) {
+    // An input's field holds its value (its props may come before it).
+    if (el._field) this.dropValue(el);
+    let node = el._valueNode;
+    if (el._value == null || this.saysValue(el)) {
+      node?.remove();
+      el._valueNode = null;
+      return null;
+    }
+    if (!node) {
+      node = el._valueNode = document.createElement("div");
+      node.id = `${this.domId(el._id)}-value`;
+    }
+    if (!this.values) {
+      this.values = document.createElement("div");
+      this.values.hidden = true;
+    }
+    if (this.values.parentNode !== this.root) this.root.append(this.values);
+    if (node.parentNode !== this.values) this.values.append(node);
+    const text = el._props?.hint ? `${el._value}, ${el._props.hint}` : el._value;
+    if (node.textContent !== text) node.textContent = text;
+    return node;
+  }
+
+  /** Whether view `el` says its value where a screen reader reads it:
+   * its name, or its content (a combo box's value, or the name of a view
+   * with no label of its own), holds the value's words in any spacing
+   * and punctuation (a select's chosen titles, one per chip). Texts on
+   * their way out don't count. */
+  saysValue(el) {
+    const words = (text) => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
+    const value = words(el._value);
+    if (value === "  ") return false;
+    const label = el.getAttribute("aria-label");
+    const read = [label ?? ""];
+    if (label == null || el.getAttribute("role") === "combobox") {
+      const gone = (view) => {
+        for (let e = view; e && e !== el; e = e.parentNode) if (e._dying || e._removing || e._leftWith) return true;
+        return false;
+      };
+      for (const view of [el, ...el.querySelectorAll("*")]) if (view._textLabel && !gone(view)) read.push(view._textLabel);
+    }
+    return words(read.join(" ")).includes(value);
+  }
+
+  /** Text in view `el` came, changed or went: the views around it whose
+   * value describes them look again at whether their content says it
+   * (`valueNode`), after the batch. */
+  contentChanged(el) {
+    if (!this.valued?.size) return;
+    for (let view = el; view && view !== this.root; view = view.parentNode) {
+      if (view._value != null) (this.relating ??= new Set()).add(view);
+    }
+  }
+
+  /** View `el`'s value no longer describes it (it is gone). */
+  dropValue(el) {
+    if (el._value == null) return;
+    el._value = null;
+    this.valued.delete(el);
+    el._valueNode?.remove();
+    el._valueNode = null;
   }
 
   /** `el` was placed or added in `parent`: when that is a scroll view's
@@ -3046,6 +3121,7 @@ class Player {
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
     // Into or out of a disabled view: its stops follow (`keysOff`).
     if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
+    this.contentChanged(child);
     if (this.leftPlaying?.size) this.videosBack(child);
     this.showHosted(child);
     this.readingChanged(host);
@@ -3100,6 +3176,7 @@ class Player {
       this.dismiss(el);
       return;
     }
+    this.contentChanged(el);
     const parent = el.parentNode;
     const focused = el.contains(document.activeElement);
     this.detach(el, parent);
@@ -3157,6 +3234,8 @@ class Player {
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
     this.dropComponent(el);
+    this.dropValue(el);
+    this.contentChanged(el);
     if (el._video) {
       this.leftPlaying?.delete(el);
       // A removed media element keeps playing until it is collected.
@@ -3416,6 +3495,7 @@ class Player {
       if (el._field) this.fieldAria(el, el._field);
       else el.setAttribute("aria-label", el._textLabel);
     }
+    this.contentChanged(el);
   }
 
   /**
@@ -3842,6 +3922,7 @@ class Player {
     for (const { name, value } of el.attributes) if (name !== "style") next.setAttribute(name, value);
     if (el.style.cssText) next.style.cssText = el.style.cssText;
     for (const key of Object.keys(el)) next[key] = el[key];
+    if (this.valued?.delete(el)) this.valued.add(next);
     next.append(...el.childNodes);
     el.replaceWith(next);
     this.views.set(el._id, next);
@@ -3895,16 +3976,29 @@ class Player {
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
-    set("aria-valuemin", min);
-    set("aria-valuemax", max);
-    set("aria-valuenow", now);
-    set("aria-valuetext", text);
+    // On a range widget only: ARIA refuses `aria-value*` on any other role.
+    const range = RANGE_ROLES.has(role);
+    set("aria-valuemin", range ? min : null);
+    set("aria-valuemax", range ? max : null);
+    set("aria-valuenow", range ? now : null);
+    set("aria-valuetext", range ? text : null);
+    // Any other role's value (a combo box's, a button's) describes it
+    // (`valueNode`); an input's field holds its own.
+    const value = range || el._field ? null : (text ?? now);
+    if (value != null && value !== "") {
+      el._value = String(value);
+      (this.valued ??= new Set()).add(el);
+    } else if (el._value != null) {
+      el._value = null;
+      this.valued.delete(el);
+    }
     set("aria-live", p.live);
     set("aria-hidden", p.hidden && "true");
     set("aria-orientation", p.orientation);
-    if (p.activeDescendant != null || p.controls != null || p.describedBy != null || el._related) {
+    const related = p.activeDescendant != null || p.controls != null || p.describedBy != null || el._value != null;
+    if (related || el._related) {
       // Linked once the batch is applied (`linkRelations`).
-      el._related = p.activeDescendant != null || p.controls != null || p.describedBy != null;
+      el._related = related;
       (this.relating ??= new Set()).add(el);
     }
   }
@@ -8225,7 +8319,7 @@ class Player {
   scopeFocus() {
     const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     for (const child of this.root.children) {
-      if (child === this.live || child.classList.contains("nsh-error")) continue;
+      if (child === this.live || child === this.values || child.classList.contains("nsh-error")) continue;
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
   }
