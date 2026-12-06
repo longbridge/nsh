@@ -50,8 +50,8 @@ use crate::{
         transform::drop_point,
     },
     sink_text::{
-        SinkEdit, common_prefix, deleted_text, exact_deletion, is_replacement, sink_edit,
-        utf16_to_byte,
+        SinkEdit, common_prefix, composed_beyond, deleted_text, exact_deletion, is_replacement,
+        sink_edit, utf16_to_byte,
     },
 };
 
@@ -241,6 +241,9 @@ struct Sink {
     /// The sink's text last reported while composing, taken when the
     /// composition ends.
     held: Option<String>,
+    /// The composition's text as the platform last reported it, which
+    /// may begin with text the document holds (`composed_beyond`).
+    composed: String,
     /// The sink's edit is being applied on iOS: the keys it makes leave the
     /// sink as the platform holds it, checked once they ran.
     editing: bool,
@@ -1146,6 +1149,8 @@ impl Rv {
             sink.held = Some(text.to_owned());
             drop(sink);
             self.sink_value.set(text.to_owned());
+            // The composition is reported before the text holding it.
+            self.show_composition();
             return;
         }
         self.sink_edited(text);
@@ -1581,18 +1586,36 @@ impl Rv {
                 sink.composition = Some(id);
             }
             sink.composing = composing;
+            sink.composed = if composing {
+                text.to_owned()
+            } else {
+                String::new()
+            };
             (if composing { None } else { sink.held.take() }, changed)
         };
         self.session.set_composing(composing);
         if let Some(held) = held {
             self.sink_edited(&held);
         }
-        self.composition
-            .set((composing && !text.is_empty()).then(|| text.to_owned()));
+        self.show_composition();
         // Observers can unmount the editor, so publish the transition only
         // after its sink and composition state have reached their final values.
         if changed {
             self.cx.emit(RichEditorEvent::CompositionChange(composing));
+        }
+    }
+
+    /// Draws the composition at the caret: what of it the document does not
+    /// hold yet ([`composed_beyond`]).
+    fn show_composition(&self) {
+        let shown = {
+            let sink = self.sink.borrow();
+            let held = sink.held.as_deref().unwrap_or(&sink.text);
+            let shown = composed_beyond(&sink.text, held, &sink.composed);
+            (sink.composing && !shown.is_empty()).then(|| shown.to_owned())
+        };
+        if self.composition.with_untracked(|now| *now != shown) {
+            self.composition.set(shown);
         }
     }
 
