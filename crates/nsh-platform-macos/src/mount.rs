@@ -112,6 +112,9 @@ impl Mounter {
         // show it since (a move, a batch) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
         if view.is_stale() {
+            // Its picture is drawn again when it shows: an unshown raster
+            // would only retain its atlas until then.
+            crate::text::drop_raster(view);
             return;
         }
         // A batch's texts change by the hundred (a table's quotes): each
@@ -181,6 +184,7 @@ impl Mounter {
         for (view, damage, shown) in decided {
             // Put off by an earlier change of the same batch.
             if view.is_stale() {
+                crate::text::drop_raster(&view);
                 continue;
             }
             self.draw_or_wait(&view, damage, shown);

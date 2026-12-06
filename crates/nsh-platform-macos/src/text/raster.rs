@@ -1021,18 +1021,24 @@ pub(crate) const UNIT: CGRect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, sync::Arc, time::Duration};
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::{Arc, Mutex, MutexGuard},
+        time::Duration,
+    };
 
     use nsh_core::{
-        AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ResolvedTextStyle,
-        Size, TextEngine,
+        AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
+        ResolvedTextStyle, Size, TextEngine, ViewKind, ViewStyle, platform::Environment,
     };
-    use objc2::{ClassType, define_class, msg_send, rc::Retained};
+    use objc2::{ClassType, MainThreadMarker, define_class, msg_send, rc::Retained};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
-        CGBitmapContextGetBitmapInfo, CGBitmapContextGetBitsPerPixel,
+        CGBitmapContextCreate, CGBitmapContextGetBitmapInfo, CGBitmapContextGetBitsPerPixel,
         CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
-        CGBitmapContextGetWidth, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
+        CGBitmapContextGetWidth, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
+        kCGColorSpaceSRGB,
     };
     use objc2_io_surface::{IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
@@ -1795,5 +1801,364 @@ mod tests {
         assert!(std::ptr::eq(&*again, ptr));
         pool.batch(ms(2100), |delay| due.push(delay));
         assert_eq!(due, [QUIET, Duration::from_millis(400), QUIET]);
+    }
+
+    /// The detached AppKit hierarchies of these tests, one at a time: no
+    /// window or application ever joins them, and no two tests touch AppKit's
+    /// class/object state at once.
+    fn detached_views_lock() -> MutexGuard<'static, ()> {
+        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
+        DETACHED_VIEWS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A surface with a root that visibility passes treat as shown, without
+    /// opening a window. The view hierarchy never leaves the test thread.
+    fn mounted_surface() -> Rc<crate::surface::Surface> {
+        // SAFETY: the marker is used only for a detached hierarchy: the test
+        // opens no window, starts no application or event monitor, and keeps
+        // every view on this thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        surface.root.set_test_top_shown(true);
+        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 200.0));
+        surface.root.ns().setFrame(frame);
+        surface.root.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
+        surface
+    }
+
+    /// Applies `batch` with `rasters` as `Surface::apply_batch` does, then
+    /// runs the visibility pass that follows a drained batch.
+    fn apply_rasters(surface: &Rc<crate::surface::Surface>, batch: &MountBatch, rasters: Rasters) {
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.rasters = rasters;
+            mounter.begin_batch(&batch.items);
+            for item in &batch.items {
+                mounter.apply(surface, item);
+            }
+            mounter.end_batch(surface);
+        }
+        surface.revisit();
+    }
+
+    fn submit(surface: &Rc<crate::surface::Surface>, batch: &MountBatch, state: &mut State) {
+        let rasters = prerender(batch, 2.0, state);
+        apply_rasters(surface, batch, rasters);
+    }
+
+    fn frame_item(id: u32, x: f32, y: f32, width: f32, height: f32) -> MountItem {
+        MountItem::Frame {
+            id,
+            frame: Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(width), Points(height)),
+            ),
+        }
+    }
+
+    fn create_and_insert(id: u32, x: f32, y: f32, width: f32, height: f32) -> [MountItem; 3] {
+        [
+            MountItem::Create {
+                id,
+                kind: ViewKind::Text,
+            },
+            frame_item(id, x, y, width, height),
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+        ]
+    }
+
+    /// A text item whose ink starts `x` points into its view, so a redrawn
+    /// replacement is distinguishable from the one it replaces by position.
+    fn positioned_text_item(engine: &CoreTextEngine, id: u32, label: &str, x: f32) -> MountItem {
+        let mut text = AttributedText::default();
+        text.push(
+            label,
+            ResolvedTextStyle {
+                font_size: Points(15.0),
+                line_height: Points(20.0),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, Some(Points(72.0)));
+        let layout = engine.layout(&prepared, size);
+        MountItem::Text {
+            id,
+            text,
+            layout,
+            content: Bounds::new(Point::new(Points(x), Points(1.0)), size),
+        }
+    }
+
+    fn hidden_item(id: u32, hidden: bool) -> MountItem {
+        let mut style = Box::<ViewStyle>::default();
+        style.hidden = hidden;
+        MountItem::ViewStyle { id, style }
+    }
+
+    fn mounted_view(surface: &crate::surface::Surface, id: u32) -> crate::view::NshView {
+        surface
+            .mounter
+            .borrow()
+            .views
+            .get(&id)
+            .expect("a mounted view")
+            .clone()
+    }
+
+    /// Whether the view still holds a raster it has not shown. The raster is
+    /// put back: `Cell` has no read-only inspection, and no drawing reenters
+    /// this test helper while it is taken.
+    fn has_pending_raster(view: &crate::view::NshView) -> bool {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return false;
+        };
+        let raster = drawn.raster.take();
+        let has = raster.is_some();
+        drawn.raster.set(raster);
+        has
+    }
+
+    fn layer_contents(layer: &CALayer) -> Option<*const IOSurfaceRef> {
+        // SAFETY: only the object identity is read.
+        unsafe { layer.contents() }.map(|object| Retained::as_ptr(&object).cast())
+    }
+
+    /// `layer` rendered into a one-point-per-pixel bitmap (x positions are
+    /// therefore the view's points); alpha is coverage, whatever the color.
+    fn layer_pixels(layer: &CALayer) -> Pixels {
+        let size = layer.bounds().size;
+        let (w, h) = (
+            size.width.ceil().max(1.0) as usize,
+            size.height.ceil().max(1.0) as usize,
+        );
+        // SAFETY: a constant of CoreGraphics.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+        // SAFETY: the context owns its buffer; `w` × `h` 'BGRA' pixels.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )
+        }
+        .expect("a bitmap context");
+        layer.renderInContext(&context);
+        read_bitmap(&context)
+    }
+
+    fn alpha_before(pixels: &Pixels, end: usize) -> bool {
+        (0..pixels.h)
+            .any(|y| (0..end.min(pixels.w)).any(|x| pixels.rgba[(y * pixels.w + x) * 4 + 3] != 0))
+    }
+
+    fn alpha_from(pixels: &Pixels, start: usize) -> bool {
+        (0..pixels.h).any(|y| {
+            (start.min(pixels.w)..pixels.w).any(|x| pixels.rgba[(y * pixels.w + x) * 4 + 3] != 0)
+        })
+    }
+
+    fn shared_atlas(rasters: &Rasters, a: u32, b: u32) -> *const IOSurfaceRef {
+        let a = &rasters.0.get(&a).expect("the first raster").surface;
+        let b = &rasters.0.get(&b).expect("the second raster").surface;
+        assert!(std::ptr::eq(&**a, &**b), "the texts share an atlas");
+        &**a as *const IOSurfaceRef
+    }
+
+    /// A hidden text already marked stale keeps its new text and layout but
+    /// must not keep the atlas its unshown raster pins. Its visible sibling
+    /// in the same batch shows that atlas normally, and showing the text
+    /// again draws the latest content on the first frame.
+    #[test]
+    fn an_already_stale_hidden_text_drops_its_new_raster() {
+        let _guard = detached_views_lock();
+        const HIDDEN: u32 = 701;
+        const SIBLING: u32 = 702;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        items.extend(create_and_insert(HIDDEN, 0.0, 0.0, 180.0, 32.0));
+        items.extend(create_and_insert(SIBLING, 0.0, 44.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, HIDDEN, "old left", 4.0));
+        items.push(positioned_text_item(&engine, SIBLING, "old beside", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let hidden = mounted_view(&surface, HIDDEN);
+        let sibling = mounted_view(&surface, SIBLING);
+        let hidden_layer = hidden.shown_layer().expect("a text layer");
+        let sibling_layer = sibling.shown_layer().expect("a text layer");
+        let old_contents = layer_contents(&hidden_layer).expect("the old raster is shown");
+        let old_pixels = layer_pixels(&hidden_layer);
+        assert!(
+            alpha_before(&old_pixels, 70),
+            "the old text starts at the left"
+        );
+        assert!(
+            !alpha_from(&old_pixels, 90),
+            "nothing of it starts at the right"
+        );
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![hidden_item(HIDDEN, true)],
+            },
+            &mut state,
+        );
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![positioned_text_item(&engine, HIDDEN, "first update", 4.0)],
+            },
+            &mut state,
+        );
+        assert!(hidden.is_stale(), "the hidden text waits to be drawn again");
+        assert!(!has_pending_raster(&hidden));
+        assert_eq!(layer_contents(&hidden_layer), Some(old_contents));
+
+        let batch = MountBatch {
+            items: vec![
+                positioned_text_item(&engine, HIDDEN, "latest right", 96.0),
+                positioned_text_item(&engine, SIBLING, "new beside", 96.0),
+            ],
+        };
+        let rasters = prerender(&batch, 2.0, &mut state);
+        assert_eq!(rasters.0.len(), 2);
+        let atlas = shared_atlas(&rasters, HIDDEN, SIBLING);
+        apply_rasters(&surface, &batch, rasters);
+
+        assert!(
+            !has_pending_raster(&hidden),
+            "the stale hidden text keeps no unshown atlas raster"
+        );
+        assert!(hidden.is_stale(), "it still waits to be drawn again");
+        assert_eq!(
+            layer_contents(&hidden_layer),
+            Some(old_contents),
+            "the old contents stay until the text shows again"
+        );
+        assert_eq!(
+            layer_contents(&sibling_layer),
+            Some(atlas),
+            "the visible sibling shows the shared atlas"
+        );
+        let sibling_pixels = layer_pixels(&sibling_layer);
+        assert!(
+            alpha_from(&sibling_pixels, 90),
+            "the visible sibling is not blank"
+        );
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![hidden_item(HIDDEN, false)],
+            },
+            &mut state,
+        );
+        assert!(!hidden.is_stale(), "the re-shown text was revisited");
+        hidden_layer.displayIfNeeded();
+        let shown = layer_pixels(&hidden_layer);
+        assert!(
+            !alpha_before(&shown, 70),
+            "the first frame no longer shows the old left text"
+        );
+        assert!(
+            alpha_from(&shown, 90),
+            "the first frame shows the latest text at the right"
+        );
+    }
+
+    /// A text can become stale after its item was applied in the same batch
+    /// (here a resize of its already-cut content layer marks it), then be
+    /// hidden before the batch ends. The end-of-batch stale skip must drop
+    /// its unshown raster too.
+    #[test]
+    fn a_text_staled_later_in_its_batch_drops_its_pending_raster() {
+        let _guard = detached_views_lock();
+        const HIDDEN: u32 = 711;
+        const SIBLING: u32 = 712;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        // Shorter than its text's content box: once drawn, `cut` is set, so a
+        // resize marks the view stale instead of keeping the layer as-is.
+        items.extend(create_and_insert(HIDDEN, 0.0, 0.0, 180.0, 12.0));
+        items.extend(create_and_insert(SIBLING, 0.0, 44.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, HIDDEN, "old left", 4.0));
+        items.push(positioned_text_item(&engine, SIBLING, "old beside", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let hidden = mounted_view(&surface, HIDDEN);
+        let sibling = mounted_view(&surface, SIBLING);
+        let hidden_layer = hidden.shown_layer().expect("a text layer");
+        let sibling_layer = sibling.shown_layer().expect("a text layer");
+        assert!(
+            hidden
+                .state()
+                .text
+                .as_ref()
+                .is_some_and(|text| text.cut.get())
+        );
+
+        let batch = MountBatch {
+            items: vec![
+                positioned_text_item(&engine, HIDDEN, "latest right", 96.0),
+                frame_item(HIDDEN, 0.0, 0.0, 180.0, 18.0),
+                hidden_item(HIDDEN, true),
+                positioned_text_item(&engine, SIBLING, "new beside", 96.0),
+            ],
+        };
+        let rasters = prerender(&batch, 2.0, &mut state);
+        assert_eq!(rasters.0.len(), 2);
+        let atlas = shared_atlas(&rasters, HIDDEN, SIBLING);
+        apply_rasters(&surface, &batch, rasters);
+
+        assert!(
+            hidden.is_stale(),
+            "the same-batch resize and hide left it stale"
+        );
+        assert!(
+            !has_pending_raster(&hidden),
+            "the end-of-batch stale skip drops the unshown raster"
+        );
+        assert_eq!(
+            layer_contents(&sibling_layer),
+            Some(atlas),
+            "the visible sibling shows the shared atlas"
+        );
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![hidden_item(HIDDEN, false)],
+            },
+            &mut state,
+        );
+        assert!(!hidden.is_stale(), "the re-shown text was revisited");
+        hidden_layer.displayIfNeeded();
+        let shown = layer_pixels(&hidden_layer);
+        assert!(
+            !alpha_before(&shown, 70),
+            "the first frame no longer shows the old left text"
+        );
+        assert!(
+            alpha_from(&shown, 90),
+            "the first frame shows the latest text at the right"
+        );
     }
 }
