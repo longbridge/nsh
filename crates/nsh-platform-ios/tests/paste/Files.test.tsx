@@ -40,3 +40,29 @@ test("a pasted text file reaches onPaste as a file, not as text", async () => {
   });
   await app.waitFor("text:inserting:notes.csv text/csv 19 value:see the table");
 });
+
+// Images pasted together reach `onPaste` as their bytes were copied, one
+// file an image: a GIF stays a GIF, and an image that does not decode
+// (here text named `.png`) still arrives, for the app to say it cannot
+// open it. Reading them through `UIImage` dropped the second and turned
+// the first into a PNG.
+test("pasted images reach onPaste as copied, an undecodable one too", async () => {
+  const app = await open("./App.tsx");
+  await app.paste("id:field", {
+    files: ["crates/nsh-platform-ios/tests/paste/broken.png", "examples/gallery/bounce.gif"],
+  });
+  await app.waitFor("text:pasted:image.png image/png 25, image.gif image/gif 7709");
+});
+
+// An image copied in Files with a document keeps the name its item
+// provider suggests.
+test("a pasted image keeps the name its item suggests", async () => {
+  const app = await open("./App.tsx");
+  await app.paste("id:field", {
+    files: [
+      "crates/nsh-platform-ios/tests/paste/broken.png",
+      "crates/nsh-platform-ios/tests/paste/report.pdf",
+    ],
+  });
+  await app.waitFor("text:pasted:broken.png image/png 25, report.pdf application/pdf 77");
+});
