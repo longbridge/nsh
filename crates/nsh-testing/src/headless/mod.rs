@@ -4067,6 +4067,96 @@ mod tests {
         assert!(took < QUIET * STEPS / 2, "{took:?}");
     }
 
+    /// A press that fetches `https://api.test/slow`, and one that fetches
+    /// `https://api.test/fast` and counts its answers.
+    #[component]
+    fn SlowAndFast() -> impl IntoElement {
+        let fast = signal(0u32);
+        view()
+            .child(text(move || format!("Fast: {}", fast.get())))
+            .child(
+                view()
+                    .on_press(|| {
+                        spawn(async {
+                            let _ = nsh_core::element::fetch("https://api.test/slow").await;
+                        });
+                    })
+                    .child(text("Slow")),
+            )
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            if nsh_core::element::fetch("https://api.test/fast")
+                                .await
+                                .is_ok()
+                            {
+                                fast.update(|n| *n += 1);
+                            }
+                        });
+                    })
+                    .child(text("Fast")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_runs_a_route_function_answer_that_lands_beside_its_flush() {
+        const STEPS: u32 = 100;
+        let tries = AtomicUsize::new(0);
+        let handler: StubHandler = Arc::new(move |_request, reply: StubReply| {
+            // Answered from another thread after 0 to 90 µs of real
+            // time. The race is between that thread and the step's
+            // flush, so only a real delay can put an answer inside the
+            // flush or just after it; stepping through the range lands
+            // some of the answers there.
+            let spin = tries.fetch_add(1, Ordering::SeqCst) % 10;
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_micros(10 * spin as u64);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                reply.send(StubResponse::default());
+            });
+        });
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([
+                (
+                    "GET https://api.test/slow".to_owned(),
+                    StubRoute::Response(StubResponse {
+                        delay: Duration::from_secs(60),
+                        ..StubResponse::default()
+                    }),
+                ),
+                (
+                    "GET https://api.test/fast".to_owned(),
+                    StubRoute::Handler(handler),
+                ),
+            ])
+            .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<SlowAndFast>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        // Its answer waits on the clock for the whole test.
+        app.press("Slow").unwrap();
+        let mut early = Vec::new();
+        for step in 1..=STEPS {
+            app.press("Fast").unwrap();
+            if !app.shows(&format!("Fast: {step}")) {
+                early.push(step);
+                app.wait_for(&format!("Fast: {step}")).unwrap();
+            }
+        }
+        assert!(
+            early.is_empty(),
+            "steps that ended before their answer ran: {early:?}"
+        );
+    }
+
     /// A press that waits 100 ms, fetches `https://api.test/x`, then shows
     /// "followed" 200 ms after the answer.
     #[component]
