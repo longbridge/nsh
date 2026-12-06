@@ -351,6 +351,10 @@ mod imp {
         /// Called with the new size when GTK resizes the view (the root:
         /// the window's content area).
         pub(crate) resized: RefCell<Option<Resized>>,
+        /// The part of it a scroll view above shows, in its own points
+        /// (x, y, width, height), set by its parent before each allocation;
+        /// `None` outside scroll views or under a transform.
+        pub(crate) shown: std::cell::Cell<Option<[f32; 4]>>,
         /// The phase of the margin text adds to the damage
         /// ([`ViewState::draw_overhang`]), and whether it changed since
         /// the last snapshot ([`NshView::changed`]). A cell: GTK's signals
@@ -367,6 +371,7 @@ mod imp {
             NshView {
                 state: RefCell::new(ViewState::new(0, ViewKind::View)),
                 resized: RefCell::new(None),
+                shown: Default::default(),
                 damage: Default::default(),
                 reader_focus: Default::default(),
             }
@@ -604,7 +609,14 @@ mod imp {
             // A scroll view's child views far outside its viewport stay
             // created but unmapped, so GTK's picking, state propagation and
             // style validation skip them ([`near_viewport`]).
-            let viewport = state.scroll.is_some().then_some(state.frame.size);
+            // The shown area passes down the tree, so rows inside a scroll
+            // view's content column are culled too.
+            let viewport = if state.scroll.is_some() {
+                let size = state.frame.size;
+                Some([0.0, 0.0, size.width.0, size.height.0])
+            } else {
+                self.shown.get()
+            };
             drop(state);
             // Unmapping takes the window's focus away, so the child with
             // the focus in it stays mapped however far it scrolls.
@@ -647,14 +659,23 @@ mod imp {
                 }
                 let y = f.origin.y.0 - sy + s.shift.1;
                 let t = placement(x, y, s.transform(), scale);
+                let transformed = s.transform().is_some();
                 let near = viewport.is_none_or(|v| {
-                    s.transform().is_some()
+                    transformed
                         || near_viewport(v, x, y, f.size)
                         || focus
                             .as_ref()
                             .is_some_and(|f| f == &widget || f.is_ancestor(&widget))
                 });
                 drop(s);
+                let shown = viewport
+                    .filter(|_| !transformed)
+                    .map(|[vx, vy, w, h]| [vx - x, vy - y, w, h]);
+                // GTK skips a child's allocation when only its position
+                // changed; one whose shown area moved re-culls its children.
+                if view.imp().shown.replace(shown) != shown && widget.first_child().is_some() {
+                    widget.queue_allocate();
+                }
                 if widget.is_child_visible() != near {
                     widget.set_child_visible(near);
                 }
@@ -705,13 +726,15 @@ mod imp {
 /// mapped. The margin keeps the next rows mapped for Tab and the first
 /// frames of a scroll before the next allocation.
 fn near_viewport(
-    viewport: nsh_core::geometry::Size<Points>,
+    [vx, vy, w, h]: [f32; 4],
     x: f32,
     y: f32,
     size: nsh_core::geometry::Size<Points>,
 ) -> bool {
-    let (w, h) = (viewport.width.0, viewport.height.0);
-    x + size.width.0 >= -w && x <= 2.0 * w && y + size.height.0 >= -h && y <= 2.0 * h
+    x + size.width.0 >= vx - w
+        && x <= vx + 2.0 * w
+        && y + size.height.0 >= vy - h
+        && y <= vy + 2.0 * h
 }
 
 glib::wrapper! {
@@ -972,6 +995,36 @@ mod tests {
     /// A scroll view's children far outside its viewport stay attached
     /// and read, but unmapped: GTK neither picks nor restyles them. They
     /// map again once a scroll brings them near.
+    /// Rows inside a scroll view's content column are culled too, and
+    /// follow scrolling.
+    #[test]
+    fn far_rows_in_scroll_content_column_are_unmapped() {
+        crate::gtk_test::run(|| {
+            let scroll = NshView::new(2, ViewKind::Scroll);
+            scroll.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
+            let column = NshView::new(3, ViewKind::View);
+            column.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(6000.0)));
+            column.insert_before(&scroll, None::<&gtk::Widget>);
+            let mut cells = Vec::new();
+            for (id, y) in [(4, 0.0), (6, 250.0), (8, 5000.0)] {
+                let cell = NshView::new(id, ViewKind::View);
+                cell.state_mut().frame = bounds(point(px(0.0), px(y)), size(px(100.0), px(40.0)));
+                cell.insert_before(&column, None::<&gtk::Widget>);
+                cells.push(cell);
+            }
+            scroll.allocate(100, 100, -1, None);
+            let mapped = |cells: &[NshView]| -> Vec<bool> {
+                cells.iter().map(|c| c.is_child_visible()).collect()
+            };
+            assert!(column.is_child_visible());
+            assert_eq!(mapped(&cells), [true, false, false]);
+            scroll.state_mut().scroll.as_mut().expect("scroll").y = px(4950.0);
+            scroll.queue_allocate();
+            scroll.allocate(100, 100, -1, None);
+            assert_eq!(mapped(&cells), [false, false, true]);
+        });
+    }
+
     #[test]
     fn far_scroll_content_is_unmapped_but_kept() {
         crate::gtk_test::run(|| {
