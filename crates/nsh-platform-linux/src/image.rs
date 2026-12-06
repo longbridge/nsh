@@ -766,7 +766,7 @@ fn step(view: &NshView, serial: u64) {
 
 /// Sets up an image view.
 pub(crate) fn create(view: &NshView) {
-    view.state_mut().image = Some(ImageState::default());
+    view.state_mut().image = Some(Box::default());
 }
 
 /// The size `view` shows its image at: its box in device pixels, fitted by
@@ -794,7 +794,7 @@ pub(crate) fn set(
 ) {
     {
         let mut s = view.state_mut();
-        let image = s.image.get_or_insert_with(ImageState::default);
+        let image = s.image.get_or_insert_with(Box::default);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
         image.mode = mode;

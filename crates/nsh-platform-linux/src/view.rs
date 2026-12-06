@@ -53,6 +53,10 @@ pub(crate) struct Native {
 }
 
 /// Everything the mounter set on one view.
+///
+/// Every view has one, and a long unculled list has tens of thousands of
+/// views, so state only some kinds use (scroll, image, canvas, shader) is
+/// boxed: inline, those took 2.6 KB of each view's 3 KB.
 pub(crate) struct ViewState {
     /// Node id.
     pub(crate) id: NodeId,
@@ -77,18 +81,18 @@ pub(crate) struct ViewState {
     /// Extra opacity (press feedback, screen and modal transitions).
     pub(crate) fade: f32,
     /// Scroll state (scroll views).
-    pub(crate) scroll: Option<ScrollState>,
+    pub(crate) scroll: Option<Box<ScrollState>>,
     /// Text content (text views).
     pub(crate) text: Option<crate::text::DrawnText>,
     /// The part of its selectable view's selection its text draws (UTF-16,
     /// `start < end`; [`crate::selectable_view`]).
     pub(crate) area_selection: Option<(u32, u32)>,
     /// Image content (image views).
-    pub(crate) image: Option<crate::image::ImageState>,
+    pub(crate) image: Option<Box<crate::image::ImageState>>,
     /// Canvas content.
-    pub(crate) canvas: Option<crate::canvas::CanvasState>,
+    pub(crate) canvas: Option<Box<crate::canvas::CanvasState>>,
     /// What a shader draws under the children ([`crate::shader`]).
-    pub(crate) shader: Option<crate::shader::ShaderState>,
+    pub(crate) shader: Option<Box<crate::shader::ShaderState>>,
     /// What a GPU view's renderer drew ([`crate::gpu`]).
     pub(crate) gpu: Option<crate::gpu::GpuState>,
     /// Text field (input views).
@@ -104,6 +108,9 @@ pub(crate) struct ViewState {
     pub(crate) access: crate::access::Applied,
 }
 
+// Keeps the per-view state small (see `ViewState`).
+const _: () = assert!(std::mem::size_of::<ViewState>() <= 640);
+
 impl ViewState {
     fn new(id: NodeId, kind: ViewKind) -> Self {
         ViewState {
@@ -118,7 +125,7 @@ impl ViewState {
             states: 0,
             shift: (0.0, 0.0),
             fade: 1.0,
-            scroll: matches!(kind, ViewKind::Scroll).then(ScrollState::default),
+            scroll: matches!(kind, ViewKind::Scroll).then(Box::default),
             text: None,
             area_selection: None,
             image: None,
