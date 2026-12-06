@@ -11,10 +11,11 @@ mod src {
 }
 use src::text;
 
-/// What `canvas_width` in `src/text.rs` asks for.
+/// What `canvas_width` and `canvas_extent` in `src/text.rs` ask for.
 mod canvas {
-    pub(crate) fn font(_: &nsh_core::canvas::CanvasFont) -> String {
-        "16px sans-serif".to_owned()
+    pub(crate) fn font(font: &nsh_core::canvas::CanvasFont) -> String {
+        let family = font.family.as_deref().unwrap_or("sans-serif");
+        format!("{}px {family}", font.size.0)
     }
 }
 
@@ -27,8 +28,13 @@ mod ffi {
     pub(crate) fn measure_numeric_text(font: &str, _numeric: &str, text: &str) -> f32 {
         measure_text(font, text)
     }
-    pub(crate) fn font_metrics(_font: &str) -> (f32, f32) {
-        (12.0, 4.0)
+    pub(crate) fn font_metrics(font: &str) -> (f32, f32) {
+        // A face the browser has no metrics for yet answers zeros.
+        if font.contains("unloaded") {
+            (0.0, 0.0)
+        } else {
+            (12.0, 4.0)
+        }
     }
     pub(crate) fn font_x_height(_font: &str) -> f32 {
         8.0
@@ -55,7 +61,9 @@ mod ffi {
     }
 }
 
+mod canvas_font;
 mod clamp;
 mod edits;
 mod line_box;
 mod register_font;
+mod style_runs;

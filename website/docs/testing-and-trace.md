@@ -123,6 +123,12 @@ test fails when it throws, when the promise it returns rejects, and after its ti
 `cargo test --release` on its crates, build its headless runner and development hosts optimized (`--release`), and
 minify and strip debug info from the app bundles under test.
 
+### Test coverage
+
+Run `nsh test --coverage` to write `.nsh/coverage/lcov.info` in the app directory. The report counts
+only lines and functions in eligible modules that the tests or the apps they open actually load.
+Coverage works only in headless tests. See [coverage options and exclusions](./cli.md#coverage).
+
 ### Grouping tests and setting them up
 
 `describe`, the hooks and the variants of `test` work as Jest's:
@@ -285,6 +291,7 @@ const app = await open("./App.tsx", {
     "GET https://api.example.com/todos/*": { status: 404 },
     "GET https://api.example.com/sync": { error: "offline" },
     "GET https://api.example.com/slow": { body: "done", delay: 2000 },
+    "GET https://api.example.com/events": { body: "data: 1\n\n", parts: [{ body: "data: 2\n\n", delay: 5000 }], open: true },
   },
 });
 await app.press("Add");
@@ -327,6 +334,8 @@ fn adds_a_todo_on_the_server() {
 | `body` | empty | A string, or a value sent as JSON (with `content-type: application/json` unless `headers` name one). |
 | `error` | none | The request fails with this message instead, as when the device is offline. |
 | `delay` | 0 | How long the response takes, in milliseconds; a step does not wait for it, `waitFor` does. On a manual clock, it comes once the clock passes it. |
+| `parts` | none | Later parts of the body, each `{ body, delay }`: a string sent `delay` milliseconds after the part before it (`body` first), on the app's clock as `delay` is. The app reads each part as a chunk of the response's body stream, so a test can split a line or a message across two parts. A response with `error` sends none. |
+| `open` | `false` | The body does not end after its last part: the response stays open until the app aborts the request, or the test ends and the app closes. A step does not wait for it. |
 
 A route's function gets the request (`method`, `url`, `headers`, `body` as text) and runs in the test file, so it can
 count requests or answer from what the test set up. A function that throws fails the request and the step that made
@@ -377,11 +386,22 @@ are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_s
 
 | Step | Description |
 |---|---|
-| `await app.clock.runFor(ms)` | Moves the clock by `ms` milliseconds, one display frame at a time. Timers, `requestAnimationFrame`, native animations and delayed responses run as they come due, in order, each at its time. Resolves once the app is quiet. |
+| `await app.clock.runFor(ms)` | Moves the clock by `ms` milliseconds, one display frame at a time. Timers, `requestAnimationFrame`, native animations and delayed responses run as they come due, in order, each at its time. A route function's answer to a request made on the way is waited for, so it runs at the time it was asked. Resolves once the app is quiet. |
 | `await app.clock.fastForward(ms)` | Moves the clock by `ms` milliseconds at once, as a device waking from sleep does: the timers due meanwhile run once each. |
 | `app.clock.setSystemTime(time)` | Sets the wall time (`Date.now()`, `new Date()`) to a `Date` or milliseconds, moving no timer. |
 | `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless only for now. |
 | `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. |
+
+In a test, `performance.now()` reads the same clock as the app while an app the test opened runs on one (the newest
+such app): the milliseconds it moved since the app started, unrounded, the value the app's own `performance.now()`
+gives, as `tokio::time::Instant::now()` reads a paused runtime's time. Read it as the tests run, not at the test file's
+top level: the test's `performance.now()` is put in place after the top level runs, so a file that keeps `performance`
+or `performance.now` there (`const now = performance.now`) still reads the system's clock. `Date` and
+`performance.timeOrigin` in the test stay the system's. So after `pause()`,
+`await app.clock.runFor(500 - performance.now())` reaches 500 ms after the app opened. Headless only for now: with
+`--target`, `performance.now()` throws `ERR_NSH_TEST_UNSUPPORTED` while such an app is open. In
+Rust, keep a clone of the `Clock` given to `EngineConfig::clock` (`config.clock = clock.clone()`): take
+`let opened = clock.now();` before `Headless::start`, and `clock.now() - opened` is how far it moved.
 
 `Date`, `performance.now()` and `Intl`'s default date follow the clock. Steps finish what is running without waiting
 for it: while the app asks for frames or a native animation runs, frames come one after another, each a frame's time
@@ -497,9 +517,10 @@ manual clock, also 2 s of the app's time), so what it changed is on
 screen when the next line runs; use `waitFor` for what comes later (a response, a timer). On a manual clock a step
 does not wait for those 100 ms: it resolves as soon as the app has run everything the step and the clock's time made
 due (timers due now, promises, a stubbed response answered at once) and wants no frame, unless a request is still in
-flight, so tests on a manual clock run without pauses between their steps. What another thread answers (an
-`nsh/host` call, a file read, a Rust task's work on a thread) arrives after the step resolves: `waitFor` what it
-shows. An animation that loops
+flight, so tests on a manual clock run without pauses between their steps. A bundled file the app is reading
+(`fetch("asset:/…")`) is waited for, 2 s at most. What another thread answers (an `nsh/host` call, the app's own
+file I/O, a Rust task's work on a thread) arrives after the step resolves: `waitFor` what it shows.
+An animation that loops
 forever, such as a loading spinner, keeps running in the background while steps and `waitFor` go on, as an infinite
 CSS animation does in a browser's tests. A step rejects, failing the test, when nothing matches its selector (the error lists the texts on
 screen), when the app threw an exception meanwhile, and when the app asked for what only a real platform answers.
@@ -514,7 +535,7 @@ a test matches the code:
 | `ERR_NSH_TEST_COVERED` | Another view is drawn over the one `press` names and would take a finger there (an overlay over a button, a bar over a row scrolled under it, a selection's edit menu over a view). |
 | `ETIMEDOUT` | `waitFor` or `waitUntil` ran out of time, or the app rendered nothing after `open`. |
 | `ERR_NSH_TEST_NO_BACK` | `back()` found nothing to go back from. |
-| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`. The message names it. Also `forward()` off `--target web`. |
+| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
 
 ```tsx
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
@@ -678,7 +699,7 @@ become the active app). The app runs as the target's platform (`platform.os`). A
 it does headless: `app.clock.runFor`, `fastForward` and `setSystemTime` move the app's time at once (timers,
 `requestAnimationFrame` a frame apart, `Date`), `app.wait(ms)`, `waitFor` and `waitUntil` move it too, and each frame
 the platform shows moves it a frame (1/60 s), so the app's time passes while it animates. The platform's own animations, and a route's
-`delay`, take real time. The app's requests come to the test as they do headless: `network` routes answer them,
+`delay` and its `parts`' delays, take real time. The app's requests come to the test as they do headless: `network` routes answer them,
 a request no route matches fails, and `"live"` lets them through to the host's network; `app.requests()` lists them
 all. Sockets and WebSockets connect on the host's network with `"live"`, and are refused as headless otherwise. `storage` is in the app's storage when it starts, and `app.storage()` reads it from the app. `locale`,
 the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), hold whatever the platform reports,

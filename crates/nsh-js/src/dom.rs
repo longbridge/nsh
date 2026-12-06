@@ -486,6 +486,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         ),
     ),
     (
+        "commitComposition",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Inputs: ends the input method's composition as the user's commit would: what it composed stays, and a `value` set while the user composed applies now rather than at an end the user may never reach. A chat's send button calls it with the empty value it sets. Nothing happens when no composition is in progress."
+        ),
+    ),
+    (
         "command",
         2,
         decl!("(name: string, args?: unknown): void"),
@@ -3623,6 +3631,26 @@ unsafe extern "C" fn provider_run(
         if qjs::JS_IsException(children) {
             return children;
         }
+        // A function among the children gets a memo of its own, made once
+        // here, as an error boundary's children do: the memo below then
+        // runs again for the child whose value changed, reading the
+        // others' kept values, and never calls a sibling's function again
+        // (which would make what it makes anew).
+        let children = if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            let memo = item_memo(cx, children);
+            if qjs::JS_IsException(memo) {
+                return memo;
+            }
+            memo
+        } else {
+            match memoize_run(cx, children) {
+                Some(memos) => {
+                    qjs::JS_FreeValue(cx, children);
+                    memos
+                }
+                None => children,
+            }
+        };
         let mut fdata = [children];
         let func = qjs::JS_NewCFunctionData(cx, Some(children_run), 0, 0, 1, fdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, children);
@@ -5357,6 +5385,73 @@ mod tests {
         assert_eq!(reported(&host), [r#"["light","dark","dark"]"#]);
     }
 
+    /// A provider's child is made once: a sibling that changes (a condition
+    /// beside it, as a Dialog's children through its insets provider) does
+    /// not call the child's function again, which would make it anew.
+    #[test]
+    fn a_providers_child_is_not_made_again_when_a_sibling_changes() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const on = signal(false);
+            const made = [];
+            globalThis.toggle = () => on.update((v) => !v);
+            globalThis.count = () => report(made);
+            const Child = () => {{ made.push(Theme()); return null; }};
+            mount(() => component(Theme.Provider, {{
+                value: "dark",
+                get children() {{ return [() => (on() ? "on" : "off"), () => component(Child, {{}})]; }},
+            }}));
+            "#
+        ))
+        .unwrap();
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); count()")
+            .unwrap();
+        let texts = reported(&host);
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some(r#"["dark"]"#),
+            "{texts:?}"
+        );
+    }
+
+    /// So is a child in what a function among the children gives: each
+    /// function in it gets a memo of its own too.
+    #[test]
+    fn a_providers_child_in_a_functions_result_is_not_made_again() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const on = signal(false);
+            const made = [];
+            globalThis.toggle = () => on.update((v) => !v);
+            globalThis.count = () => report(made);
+            const Child = () => {{ made.push(Theme()); return null; }};
+            mount(() => component(Theme.Provider, {{
+                value: "dark",
+                get children() {{
+                    return () => [() => (on() ? "on" : "off"), () => component(Child, {{}})];
+                }},
+            }}));
+            "#
+        ))
+        .unwrap();
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); count()")
+            .unwrap();
+        let texts = reported(&host);
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some(r#"["dark"]"#),
+            "{texts:?}"
+        );
+    }
+
     #[test]
     fn evaluate_rejects_wrong_arguments_and_receivers() {
         let host = Host::new().unwrap();
@@ -5391,6 +5486,7 @@ mod tests {
             i.focus();
             i.setSelection(2);
             i.insertText("pasted");
+            i.commitComposition();
             // A view that takes presses: the platforms move the keyboard
             // focus to it, as Tab does.
             const v = element("view");
@@ -5415,6 +5511,7 @@ mod tests {
                 "Command { id: 4, command: Focus }",
                 "Command { id: 4, command: SetSelection { start: 2, end: 2 } }",
                 "Command { id: 4, command: InsertText(\"pasted\") }",
+                "Command { id: 4, command: CommitComposition }",
                 "Command { id: 6, command: Focus }",
                 "Command { id: 6, command: Blur }",
                 "Command { id: 6, command: LayoutAnimation(LayoutAnimation { create: None, update: Some(LayoutTransition { curve: Bezier([0.3, 0.0, 0.0, 1.0]), property: Opacity, duration_ms: 200.0, delay_ms: 0.0 }), delete: None }) }",

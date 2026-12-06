@@ -128,7 +128,7 @@
         "text": [["month", " "], ["day", ", "], ["year", ""]]
       }
     },
-    "AU": {"dates": {"hour12": true}},
+    "AU": {"numbers": {"exponential": "e"}, "dates": {"hour12": true}},
     "NZ": {"dates": {"hour12": true}},
     "IN": {"numbers": {"indian": true}, "dates": {"hour12": true}},
     "ZA": {"numbers": {"group": " ", "decimal": ","}}

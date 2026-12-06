@@ -817,6 +817,11 @@ impl Mounter {
                     crate::text_input::insert_text(view, text);
                 }
             }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
+                }
+            }
             Command::ScrollTo { y, animated, .. }
                 if view.is_some_and(|v| v.kind() == ViewKind::Input) =>
             {

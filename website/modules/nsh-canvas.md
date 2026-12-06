@@ -205,7 +205,7 @@ strokeText(text: string, x: CanvasNumber, y: CanvasNumber, maxWidth?: number): v
 measureText(text: string): TextMetrics; // { width: number, fontBoundingBoxAscent: number, fontBoundingBoxDescent: number }
 ```
 
-`measureText` is synchronous: it measures with the platform's text engine and the current `font`. It reports `width`. It also reports the font's extent above and below the baseline on that line in points, `fontBoundingBoxAscent` and `fontBoundingBoxDescent`. In a browser only `width` is reported.
+`measureText` is synchronous: it measures with the platform's text engine and the current `font`. It reports `width`. It also reports the font's extent above and below the baseline on that line in points, `fontBoundingBoxAscent` and `fontBoundingBoxDescent`. In a browser both extents come from the font's own metrics rather than from laying out the text, so glyphs drawn from a fallback font do not change them.
 
 ```ts
 cx.font = "11px system-ui";

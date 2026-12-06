@@ -1516,6 +1516,167 @@ fn DeferredOrderedList() -> impl IntoElement {
         )
 }
 
+const BREAK_LIST_ITEMS: usize = 128;
+const BREAK_LIST_ITEM: usize = 100;
+const BREAK_LIST_START: u32 = 7;
+
+fn break_list_document(ordered: bool) -> nsh_base::text_view::Document {
+    use nsh_base::text_view::{Block, Document, Inline, ListItem};
+
+    let items = (0..BREAK_LIST_ITEMS)
+        .map(|i| {
+            let content = if i == BREAK_LIST_ITEM {
+                vec![
+                    Inline::text(format!("alpha {i}")),
+                    Inline::Break,
+                    Inline::text(format!("beta {i}")),
+                ]
+            } else {
+                vec![Inline::text(format!("entry {i}"))]
+            };
+            ListItem::new(vec![Block::paragraph(content)])
+        })
+        .collect();
+    Document::new(vec![Block::List {
+        ordered,
+        start: BREAK_LIST_START,
+        loose: false,
+        items,
+    }])
+}
+
+fn break_list_copy(ordered: bool) -> String {
+    (0..BREAK_LIST_ITEMS)
+        .map(|i| {
+            let marker = if ordered {
+                format!("{}.", BREAK_LIST_START + i as u32)
+            } else {
+                "•".to_owned()
+            };
+            let text = if i == BREAK_LIST_ITEM {
+                format!("alpha {i}\nbeta {i}")
+            } else {
+                format!("entry {i}")
+            };
+            format!("{marker} {text}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn break_list_app(ordered: bool, full_rows: bool) -> AnyElement {
+    let area = element_ref();
+    let mut content = text_view()
+        .document(break_list_document(ordered))
+        .selectable(true);
+    if full_rows {
+        // Any non-default classes disable the deferred representation; this
+        // one does not change what selection copies.
+        content = content.classes(TextViewClasses {
+            paragraph: Some("text-left".into()),
+            ..Default::default()
+        });
+    }
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text("Select all")
+                .label("Select all")
+                .on_press(move || area.select_all()),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        drop(set_clipboard_text(e.text.to_string()));
+                    })
+                    .child(content),
+            ),
+        )
+        .into_element()
+}
+
+#[component]
+fn DeferredOrderedBreakList() -> impl IntoElement {
+    break_list_app(true, false)
+}
+
+#[component]
+fn FullOrderedBreakList() -> impl IntoElement {
+    break_list_app(true, true)
+}
+
+#[component]
+fn DeferredUnorderedBreakList() -> impl IntoElement {
+    break_list_app(false, false)
+}
+
+#[component]
+fn FullUnorderedBreakList() -> impl IntoElement {
+    break_list_app(false, true)
+}
+
+fn copied_break_list<C: nsh_core::element::Component>(ordered: bool, deferred: bool) -> String
+where
+    C::Props: Default,
+{
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<C>());
+    config.viewport = Size::new(px(500.0), px(350.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("entry 0").unwrap();
+    // A run before the hard break is still deferred: its marker is embedded
+    // in the item's single text rather than mounted as a row's marker text.
+    let embedded = if ordered {
+        format!("{}. entry 60", BREAK_LIST_START + 60)
+    } else {
+        "• entry 60".to_owned()
+    };
+    if deferred {
+        assert!(
+            app.screen().texts().iter().any(|t| t == &embedded),
+            "no deferred run text {embedded:?}; texts: {:?}",
+            app.screen().texts()
+        );
+    }
+    app.press("Select all").unwrap();
+    app.screen()
+        .clipboard()
+        .expect("selecting all writes the copy text")
+        .to_owned()
+}
+
+fn deferred_break_list_copy_matches_full_rows<CDeferred, CFull>(ordered: bool)
+where
+    CDeferred: nsh_core::element::Component,
+    CDeferred::Props: Default,
+    CFull: nsh_core::element::Component,
+    CFull::Props: Default,
+{
+    let expected = break_list_copy(ordered);
+    let full = copied_break_list::<CFull>(ordered, false);
+    assert_eq!(full, expected, "full rows copy");
+    let deferred = copied_break_list::<CDeferred>(ordered, true);
+    assert_eq!(deferred, full, "deferred and full copies differ");
+    assert_eq!(deferred, expected, "deferred copy");
+}
+
+#[test]
+fn deferred_ordered_list_with_a_hard_break_copies_like_full_rows() {
+    deferred_break_list_copy_matches_full_rows::<DeferredOrderedBreakList, FullOrderedBreakList>(
+        true,
+    );
+}
+
+#[test]
+fn deferred_unordered_list_with_a_hard_break_copies_like_full_rows() {
+    deferred_break_list_copy_matches_full_rows::<DeferredUnorderedBreakList, FullUnorderedBreakList>(
+        false,
+    );
+}
+
 #[component]
 fn ShortList() -> impl IntoElement {
     let markdown = (0..95)
@@ -2558,4 +2719,38 @@ fn text_view_selection_change_forwards_dragging_state() {
         !final_dragging,
         "expected dragging=false after release, got {events:?}"
     );
+}
+
+/// Tasks of every combination of states, nested two deep under checked
+/// and unchecked parents.
+#[component]
+fn NestedTasks() -> impl IntoElement {
+    text_view().markdown(
+        "- [x] Done parent\n  - [ ] Open child\n    - [x] Done grandchild\n      - [ ] Open great\n  - [x] Done child\n  - Plain child\n- [ ] Open parent\n  - [x] Done under open\n  - [ ] Open under open",
+    )
+}
+
+#[test]
+fn a_checked_tasks_style_stays_on_its_own_text() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<NestedTasks>(),
+    ))
+    .unwrap();
+    app.wait_for("Open under open").unwrap();
+    let style = |text: &str| app.screen().span_style(&format!("text:{text}")).unwrap();
+    let open = style("Open parent");
+    let done = style("Done parent");
+    assert!(done.decoration.line_through);
+    assert!(!open.decoration.line_through);
+    assert_ne!(done.color, open.color);
+    for text in ["Open child", "Open great", "Plain child", "Open under open"] {
+        let s = style(text);
+        assert!(!s.decoration.line_through, "{text} is struck through");
+        assert_eq!(s.color, open.color, "{text} is muted");
+    }
+    for text in ["Done grandchild", "Done child", "Done under open"] {
+        let s = style(text);
+        assert!(s.decoration.line_through, "{text} is not struck through");
+        assert_eq!(s.color, done.color, "{text} is not muted");
+    }
 }

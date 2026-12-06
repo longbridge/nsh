@@ -205,6 +205,7 @@ fn message_bar() -> impl IntoElement {
 | `modifiers` | 本次转换之后仍按住的修饰键。 |
 | `repeat` | 按住键产生的自动重复。 |
 | `defaultPrevented` | 已挂载的 `captureKeys` 策略决定了本次转换：平台不执行原生默认行为，也不产生文本。它是本次转换的决定，可观察性同 DOM 的 `defaultPrevented`，并不是监听函数可以投出的否决票。 |
+| `timestamp` | 按键按下或抬起的时间，单位为毫秒，起点任意：是平台记录这次转换的时间，而不是监听函数运行的时间。`up.timestamp - down.timestamp` 就是按键按住的时长，不受事件晚到 JS 的影响，因此在繁忙的设备上也能分清轻按和长按（例如遥控器的确认键短按选择、按住打开选项）。它与平台触摸事件使用同一时钟（`TouchPoint` 的 `timestamp`）。终端、GPUI 和合成输入不记录时间：这时它是宿主收到按键的时间，此前的延迟仍包含在内。 |
 
 在 Linux 上，常用的媒体键、音量键和浏览器键使用 UI Events 定义的名称，例如 `"MediaPlayPause"`、`"AudioVolumeUp"` 和 `"BrowserBack"`。
 

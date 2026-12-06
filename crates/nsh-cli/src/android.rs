@@ -1610,9 +1610,7 @@ fn debug_keystore() -> anyhow::Result<PathBuf> {
 
 fn resize_png(src: &Path, dest: &Path, size: u32) -> anyhow::Result<()> {
     let image = image::open(src).with_context(|| format!("read {}", src.display()))?;
-    image
-        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
-        .save(dest)?;
+    crate::icon_resize::resize_exact(&image, size, size).save(dest)?;
     Ok(())
 }
 

@@ -542,9 +542,9 @@ fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
 /// A batch is applied: the keyboard focus leaves a stop, or a field (an
 /// input's, a hosted view) in a view of ours, that it hid
 /// ([`NshView::seen_by_keys`]: `display: none` or `visibility: hidden`
-/// around it), for the root of its window, as it leaves a screen that
-/// hides. AppKit keeps a hidden view focused, and the keys would still act
-/// on what the user cannot see.
+/// around it) or disabled a view around, for the root of its window, as it
+/// leaves a screen that hides. AppKit keeps a hidden view focused, and the
+/// keys would still act on what the user cannot see.
 pub(crate) fn release_hidden_focus(surface: &Surface) {
     for root in std::iter::once(surface.root.clone()).chain(crate::window::roots(surface)) {
         let Some(window) = root.ns().window() else {
@@ -637,10 +637,15 @@ fn cursor_of(cursor: Cursor) -> Option<Cursor> {
 /// The AppKit cursor of `cursor` (AppKit has no public wait, progress or
 /// help cursors: those show the arrow).
 fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
-    // Zoom and diagonal resize cursors need macOS 15. They are class
+    // Zoom and frame resize cursors need macOS 15. They are class
     // methods: the metaclass answers for them (the class itself answers
     // for its instances' methods).
     let supported = |sel| NSCursor::class().metaclass().responds_to(sel);
+    if let Some((position, directions)) = frame_resize(cursor)
+        && supported(sel!(frameResizeCursorFromPosition:inDirections:))
+    {
+        return NSCursor::frameResizeCursorFromPosition_inDirections(position, directions);
+    }
     match cursor {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
@@ -650,29 +655,57 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
         Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
         Cursor::ZoomIn if supported(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
         Cursor::ZoomOut if supported(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
-        // Their replacements are macOS 15's.
+        // The dividers' cursors (arrows on both sides of a bar); their
+        // replacements are macOS 15's. Before macOS 15 the edges' cursors
+        // fall back to them, or to the single arrows.
         #[allow(deprecated)]
-        Cursor::ColResize => NSCursor::resizeLeftRightCursor(),
+        Cursor::ColResize | Cursor::EwResize => NSCursor::resizeLeftRightCursor(),
         #[allow(deprecated)]
-        Cursor::RowResize => NSCursor::resizeUpDownCursor(),
-        Cursor::NwseResize | Cursor::NeswResize
-            if supported(sel!(frameResizeCursorFromPosition:inDirections:)) =>
-        {
-            let position = if cursor == Cursor::NwseResize {
-                NSCursorFrameResizePosition::TopLeft
-            } else {
-                NSCursorFrameResizePosition::TopRight
-            };
-            NSCursor::frameResizeCursorFromPosition_inDirections(
-                position,
-                NSCursorFrameResizeDirections::All,
-            )
-        }
+        Cursor::RowResize | Cursor::NsResize => NSCursor::resizeUpDownCursor(),
+        #[allow(deprecated)]
+        Cursor::NResize => NSCursor::resizeUpCursor(),
+        #[allow(deprecated)]
+        Cursor::SResize => NSCursor::resizeDownCursor(),
+        #[allow(deprecated)]
+        Cursor::EResize => NSCursor::resizeRightCursor(),
+        #[allow(deprecated)]
+        Cursor::WResize => NSCursor::resizeLeftCursor(),
         // macOS 14 keeps the move cursor used before diagonal axes were distinct.
-        Cursor::NwseResize | Cursor::NeswResize => NSCursor::openHandCursor(),
+        Cursor::NwseResize
+        | Cursor::NeswResize
+        | Cursor::NeResize
+        | Cursor::NwResize
+        | Cursor::SeResize
+        | Cursor::SwResize => NSCursor::openHandCursor(),
         Cursor::None => invisible_cursor(),
         _ => NSCursor::arrowCursor(),
     }
+}
+
+/// The macOS 15 frame resize cursor of an edge or corner resize `cursor`:
+/// the edge or corner it moves and whether it goes both ways (CSS's
+/// `ew-resize`) or only outward (`e-resize`). The dividers' `col-resize`
+/// and `row-resize` keep their barred cursors.
+fn frame_resize(
+    cursor: Cursor,
+) -> Option<(NSCursorFrameResizePosition, NSCursorFrameResizeDirections)> {
+    use NSCursorFrameResizeDirections as D;
+    use NSCursorFrameResizePosition as P;
+    Some(match cursor {
+        Cursor::EwResize => (P::Right, D::All),
+        Cursor::NsResize => (P::Top, D::All),
+        Cursor::NwseResize => (P::TopLeft, D::All),
+        Cursor::NeswResize => (P::TopRight, D::All),
+        Cursor::NResize => (P::Top, D::Outward),
+        Cursor::EResize => (P::Right, D::Outward),
+        Cursor::SResize => (P::Bottom, D::Outward),
+        Cursor::WResize => (P::Left, D::Outward),
+        Cursor::NeResize => (P::TopRight, D::Outward),
+        Cursor::NwResize => (P::TopLeft, D::Outward),
+        Cursor::SeResize => (P::BottomRight, D::Outward),
+        Cursor::SwResize => (P::BottomLeft, D::Outward),
+        _ => return None,
+    })
 }
 
 /// A cursor that shows nothing (`cursor: none`).
@@ -1158,7 +1191,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         x,
         y,
     };
-    let time = event.timestamp() * 1000.0;
+    let time = event_time(event);
     let input = &surface.input;
     // Every button's press and release puts the mouse there, the secondary
     // ones' too: a menu the app opens on a right click without a place
@@ -1897,8 +1930,9 @@ fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit>
         .rev()
         .find(|n| {
             n.above
-                .as_deref()
-                .is_some_and(|a| std::ptr::eq(a, overlay.ns()))
+                .as_ref()
+                .and_then(|a| a.load())
+                .is_some_and(|a| std::ptr::eq(&*a, overlay.ns()))
                 && native_contains(n, p)
         })
         .map(|n| n.view.clone())?;
@@ -2758,8 +2792,8 @@ pub(crate) fn resized_frame(
 /// The cursor over a `windowResize` view.
 fn resize_cursor(edge: ResizeEdge) -> Cursor {
     match edge {
-        ResizeEdge::Left | ResizeEdge::Right => Cursor::ColResize,
-        ResizeEdge::Top | ResizeEdge::Bottom => Cursor::RowResize,
+        ResizeEdge::Left | ResizeEdge::Right => Cursor::EwResize,
+        ResizeEdge::Top | ResizeEdge::Bottom => Cursor::NsResize,
         ResizeEdge::TopLeft | ResizeEdge::BottomRight => Cursor::NwseResize,
         ResizeEdge::TopRight | ResizeEdge::BottomLeft => Cursor::NeswResize,
     }
@@ -3119,6 +3153,12 @@ fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
     if let Some(mut press) = p.press.take() {
         press_out(surface, &mut press, false, (p.x, p.y));
     }
+}
+
+/// When `event` happened, in milliseconds since startup: the time of the
+/// touches and keys an event reports, so the two can be compared.
+pub(crate) fn event_time(event: &NSEvent) -> f64 {
+    event.timestamp() * 1000.0
 }
 
 /// The modifier keys of AppKit's `flags`.
@@ -4074,7 +4114,7 @@ fn embedded(root: &objc2_app_kit::NSView) -> bool {
 /// gesture, its glide, or wheel steps latched to a view.
 pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
     let input = &surface.input;
-    let time = event.timestamp() * 1000.0;
+    let time = event_time(event);
     let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
     input.wheel.borrow().is_some()
         || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
@@ -4106,7 +4146,7 @@ pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
         root.ns()
             .convertPoint_fromView(ns_event.locationInWindow(), None)
     });
-    let time = ns_event.timestamp() * 1000.0;
+    let time = event_time(ns_event);
     gesture_event(
         surface,
         NSEventPhase::Began,

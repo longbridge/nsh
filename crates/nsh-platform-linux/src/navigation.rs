@@ -1441,6 +1441,13 @@ pub(crate) fn key_pressed_in(
     };
     if back
         && key == gdk::Key::Escape
+        && crate::text_input::cancel_composition_in(&crate::window::host_root(surface, window))
+    {
+        return true;
+    }
+    if back
+        && key == gdk::Key::Escape
+        && !crate::window::closes_on_escape(surface, window)
         && let Some(root) = focused_field_in(&crate::window::host_root(surface, window))
     {
         root.set_focus(None::<&gtk::Widget>);
