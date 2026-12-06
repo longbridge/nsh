@@ -124,11 +124,19 @@ fn requested(cx: Ctx, locales: Raw) -> R<Vec<String>> {
                 &format!("Incorrect locale information provided: {tag}"),
             ));
         };
-        // A numbering system the tag asks for stays in the canonical tag,
-        // as browsers keep it in `getCanonicalLocales` and `supportedLocalesOf`.
-        let canonical = match locale::numbering_keyword(&tag) {
-            Some(system) => format!("{}-u-nu-{}", t.as_str(), system.to_ascii_lowercase()),
-            None => t.as_str().to_owned(),
+        // A calendar this formats and a numbering system the tag asks for
+        // stay in the canonical tag (keywords in order), as browsers keep
+        // them in `getCanonicalLocales` and `supportedLocalesOf`.
+        let calendar = locale::unicode_keyword(&tag, "ca")
+            .and_then(locale::Calendar::named)
+            .map(|c| format!("ca-{}", c.name()));
+        let system =
+            locale::numbering_keyword(&tag).map(|s| format!("nu-{}", s.to_ascii_lowercase()));
+        let keywords: Vec<String> = calendar.into_iter().chain(system).collect();
+        let canonical = if keywords.is_empty() {
+            t.as_str().to_owned()
+        } else {
+            format!("{}-u-{}", t.as_str(), keywords.join("-"))
         };
         if !out.contains(&canonical) {
             out.push(canonical);
@@ -1075,6 +1083,7 @@ fn date_format(
         _ => None,
     };
     const NUMS: &[&str] = &["2-digit", "numeric"];
+    let calendar = calendar_option(cx, &o)?;
     let hour12 = bool_option(cx, &o, "hour12")?;
     let hour_cycle = string_option(cx, &o, "hourCycle", &["h11", "h12", "h23", "h24"])?;
     let zone = zone_option(cx, &o)?;
@@ -1145,6 +1154,8 @@ fn date_format(
         fraction,
         hour_cycle,
         zone_name,
+        calendar,
+        date_style: None,
     };
     let any_field = weekday.is_some()
         || year.is_some()
@@ -1185,9 +1196,38 @@ fn date_format(
     Ok((f, zone, None))
 }
 
+/// The `calendar` option: one of the calendars this formats, `None` for
+/// another (the language's then, as browsers do with one they lack). A
+/// value that is not a calendar's name (`ca` keyword's `type`) throws.
+fn calendar_option(cx: Ctx, o: &Option<V>) -> R<Option<locale::Calendar>> {
+    let v = get(cx, o, "calendar")?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    let s = js::to_string(cx, v.raw())?;
+    let a_type = !s.is_empty()
+        && s.split('-').all(|part| {
+            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if !a_type {
+        return Err(js::range_error(cx, &format!("Invalid calendar : {s}")));
+    }
+    Ok(locale::Calendar::named(&s))
+}
+
+/// The calendar `f` writes in, for `locale`: the `calendar` option, else
+/// the tag's `-u-ca-`, where the language can write it, else its own.
+fn calendar(f: &mut date::Format, locale: &Locale) {
+    f.calendar = Some(locale::Calendar::resolve(
+        f.calendar.or(locale.calendar),
+        &locale.dates,
+    ));
+}
+
 /// The fields of `dateStyle` / `timeStyle` for a locale.
 fn styled(f: &mut date::Format, (date_style, time_style): Styles, locale: &Locale) {
     use date::{Month, Num, Text};
+    f.date_style = (!date_style.is_empty()).then_some(date_style);
     match date_style {
         "short" => {
             f.year = Some(if locale.dates.short_year_2digit {
@@ -1353,6 +1393,7 @@ native!(
         if let Some(styles) = styles {
             styled(&mut format, styles, &locale);
         }
+        calendar(&mut format, &locale);
         instance(cx, this, Class::DateTimeFormat, DateTimeFormat { locale, format, zone, styles, bound: None })
     }
 );
@@ -1389,7 +1430,7 @@ native!(
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
         set("locale", text(&locale.name)?)?;
-        set("calendar", text("gregory")?)?;
+        set("calendar", text(f.calendar.unwrap_or(locale.dates.calendar).name())?)?;
         set(
             "numberingSystem",
             text(locale.numbers.numbering.system.as_str())?,
@@ -1499,6 +1540,7 @@ fn date_to_locale(cx: Ctx, this: Raw, args: js::Args<'_>, defaults: Defaults) ->
     if let Some(styles) = styles {
         styled(&mut format, styles, &locale);
     }
+    calendar(&mut format, &locale);
     let parts = format_date(cx, &locale, &format, zone, ms)?;
     js::string(cx, &join(&parts))
 }
