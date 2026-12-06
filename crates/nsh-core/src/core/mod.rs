@@ -1963,6 +1963,9 @@ pub struct Core<M: TextEngine> {
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
     position_parents: Vec<Key>,
+    /// Views whose `onContextMenu` yields to one around them
+    /// ([`Prop::ContextMenuFallback`]).
+    context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
     needs_layout: bool,
     /// Parsed classes and the theme.
     tailwind: Tailwind,
@@ -2248,6 +2251,7 @@ impl<M: TextEngine> Core<M> {
             inheriting: Vec::new(),
             queue: Vec::new(),
             position_parents: Vec::new(),
+            context_menu_fallbacks: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: rustc_hash::FxHashMap::default(),
@@ -6944,6 +6948,15 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::PassPosition(pass) => {
                 self.set_pass_position(key, pass);
+                return Ok(());
+            }
+            Prop::ContextMenuFallback(fallback) => {
+                let id = self.nodes[key as usize].id;
+                if fallback {
+                    self.context_menu_fallbacks.insert(id);
+                } else {
+                    self.context_menu_fallbacks.remove(&id);
+                }
                 return Ok(());
             }
             Prop::FollowTransition(transition) => {
