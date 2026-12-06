@@ -6,6 +6,7 @@
     "indian": false,
     "minus": "-",
     "percent": "%",
+    "percentBefore": true,
     "currencyBefore": true,
     "currencySpace": "",
     "compactShort": [[3, " B"], [6, " Mn"], [9, " Mr"], [12, " Tn"]],

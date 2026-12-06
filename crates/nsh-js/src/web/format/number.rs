@@ -587,10 +587,20 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
         }
         Style::Percent => {
             sign(&mut parts);
-            parts.append(&mut body);
-            push_spaced(&mut parts, "percentSign", &numbers.percent);
+            if numbers.percent_before {
+                push_spaced(&mut parts, "percentSign", &numbers.percent);
+                parts.append(&mut body);
+            } else {
+                parts.append(&mut body);
+                push_spaced(&mut parts, "percentSign", &numbers.percent);
+            }
         }
         Style::Currency { code, display } => {
+            if let Some(separator) = &numbers.currency_group {
+                for part in body.iter_mut().filter(|p| p.kind == "group") {
+                    part.value.clone_from(separator);
+                }
+            }
             let symbol = currency_symbol(code, *display, lang, region);
             let letters = symbol.chars().last().is_some_and(char::is_alphabetic);
             sign(&mut parts);
@@ -808,7 +818,7 @@ mod tests {
         assert_eq!(fmt("es-ES", 1234.5, &d), "1234,5");
         assert_eq!(fmt("es-ES", 12345.5, &d), "12.345,5");
         assert_eq!(fmt("en-IN", 12345678.0, &d), "1,23,45,678");
-        assert_eq!(fmt("de-CH", 1234.5, &d), "1’234.5");
+        assert_eq!(fmt("de-CH", 1234.5, &d), "1'234.5");
         assert_eq!(fmt("en-US", f64::NAN, &d), "NaN");
         assert_eq!(fmt("en-US", f64::NEG_INFINITY, &d), "-∞");
         let two = with(|f| f.rounding = Rounding::Fraction { min: 2, max: 2 });
@@ -1191,7 +1201,7 @@ mod tests {
         });
         assert_eq!(fmt("en-US", 0.256, &percent), "26%");
         assert_eq!(fmt("de-DE", 0.256, &percent), "26\u{a0}%");
-        assert_eq!(fmt("fr-FR", -0.5, &percent), "-50\u{202f}%");
+        assert_eq!(fmt("fr-FR", -0.5, &percent), "-50\u{a0}%");
         let usd = money("USD", CurrencyDisplay::Symbol);
         assert_eq!(fmt("en-US", 1234.5, &usd), "$1,234.50");
         assert_eq!(fmt("en-US", -3.0, &usd), "-$3.00");
@@ -1357,6 +1367,65 @@ mod tests {
         assert_eq!(fmt("en-US", 9.9999, &scientific), "1E1");
         let engineering = with(|f| f.notation = Notation::Engineering);
         assert_eq!(fmt("en-US", 123456.0, &engineering), "123.456E3");
+    }
+
+    /// The rows of #4645: each language's default output, as Node 26
+    /// (ICU 78.3, CLDR 48, which CLDR 49 agrees with) writes it.
+    #[test]
+    fn defaults_follow_cldr_49() {
+        let percent = with(|f| {
+            f.style = Style::Percent;
+            f.rounding = Rounding::Fraction { min: 0, max: 0 };
+        });
+        let always = with(|f| {
+            *f = percent.clone();
+            f.sign = SignDisplay::Always;
+        });
+        let scientific = with(|f| f.notation = Notation::Scientific);
+        let d = Format::DEFAULT;
+        let euro = money("EUR", CurrencyDisplay::Symbol);
+        let franc = money("CHF", CurrencyDisplay::Symbol);
+        for (tag, x, f, expected) in [
+            // Percent sign: position and spacing.
+            ("tr", 0.5, &percent, "%50"),
+            ("tr-TR", -0.5, &percent, "-%50"),
+            ("tr", 0.5, &always, "+%50"),
+            // `arab` takes root's pattern; `arabext` keeps Turkish's.
+            ("tr-u-nu-arab", 0.5, &percent, "٥٠٪\u{61c}"),
+            ("tr-u-nu-arabext", 0.5, &percent, "٪۵۰"),
+            ("fr", 0.5, &percent, "50\u{a0}%"),
+            ("fr-FR", 1234.5, &percent, "123\u{202f}450\u{a0}%"),
+            ("de-CH", 0.5, &percent, "50%"),
+            ("fr-CH", 0.5, &percent, "50%"),
+            ("es-MX", 0.5, &percent, "50%"),
+            ("es-US", 0.5, &percent, "50%"),
+            ("es-419", 0.5, &percent, "50%"),
+            // Scientific notation.
+            ("sv", 12345.0, &scientific, "1,235×10^4"),
+            ("sv-SE", -0.00012, &scientific, "\u{2212}1,2×10^\u{2212}4"),
+            ("en-AU", 12345.0, &scientific, "1.235e4"),
+            // NaN.
+            ("ru", f64::NAN, &d, "не число"),
+            ("ru-RU", f64::NAN, &d, "не число"),
+            ("zh-TW", f64::NAN, &d, "非數值"),
+            ("zh-HK", f64::NAN, &d, "非數值"),
+            ("zh-MO", f64::NAN, &d, "非數值"),
+            ("zh-Hant", f64::NAN, &d, "非數值"),
+            ("zh-CN", f64::NAN, &d, "NaN"),
+            // Grouping separators.
+            ("it", 1234.5, &d, "1234,5"),
+            ("it-IT", 12345.5, &d, "12.345,5"),
+            ("de-CH", 1234.5, &d, "1'234.5"),
+            ("fr-CH", 1234.5, &d, "1'234,5"),
+            ("it-CH", 1234.5, &d, "1234.5"),
+            ("it-CH", 12345.5, &d, "12'345.5"),
+            ("de-CH", 1234.5, &franc, "CHF\u{a0}1'234.50"),
+            ("de-AT", 1234.5, &d, "1\u{a0}234,5"),
+            ("de-AT", 1234.5, &euro, "€\u{a0}1.234,50"),
+            ("de-AT", -1234567.5, &euro, "-€\u{a0}1.234.567,50"),
+        ] {
+            assert_eq!(fmt(tag, x, f), expected, "{tag} {x}");
+        }
     }
 
     #[test]

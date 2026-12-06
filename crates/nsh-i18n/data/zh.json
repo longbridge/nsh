@@ -88,7 +88,7 @@
   },
   "regions": {
     "TW": {
-      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},
+      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]], "nan": "非數值"},
       "numberingSystems": {"arab": {"minus": "-", "currencyBefore": false, "currencySpace": " "}, "arabext": {"plus": "+‎"}},
       "dates": {
         "names": {
@@ -102,7 +102,7 @@
       }
     },
     "HK": {
-      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},
+      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]], "nan": "非數值"},
       "numberingSystems": {"arab": {"minus": "-", "currencyBefore": false, "currencySpace": " "}, "arabext": {"plus": "+‎"}},
       "dates": {
         "names": {
@@ -116,7 +116,7 @@
       }
     },
     "MO": {
-      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},
+      "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]], "nan": "非數值"},
       "numberingSystems": {"arab": {"minus": "-", "currencyBefore": false, "currencySpace": " "}, "arabext": {"plus": "+‎"}},
       "dates": {
         "names": {

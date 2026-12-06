@@ -11,7 +11,7 @@
 //! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
 //! of `numbers` and `dates` that differ there, each replacing the
 //! language's. Every field is present but `plus`, `nan`, `exponential`,
-//! `currencyMark` and `digits` with `numberingSystem`, which a language
+//! `percentBefore`, `currencyGroup`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits.
 //!
@@ -54,8 +54,13 @@ pub(crate) struct Numbers {
     /// Before a positive number a sign asks to show (`+`).
     #[serde(default = "plus")]
     pub(crate) plus: String,
-    /// After the number (`12%`, `12 %`).
+    /// After the number (`12%`, `12 %`), or before it where
+    /// `percentBefore` says so (Turkish `%12`).
     pub(crate) percent: String,
+    /// The percent sign before the number, after its sign (`-%50`), where
+    /// CLDR's percent pattern starts with it (`%#,##0`).
+    #[serde(default)]
+    pub(crate) percent_before: bool,
     /// `NaN`, in the language's words where it has them.
     #[serde(default = "not_a_number")]
     pub(crate) nan: String,
@@ -66,6 +71,11 @@ pub(crate) struct Numbers {
     pub(crate) currency_before: bool,
     /// Between the currency and the number.
     pub(crate) currency_space: String,
+    /// The grouping separator of a currency amount, where CLDR gives one
+    /// of its own (`currencyGroup`, Austria's `€ 1.234,50` beside its
+    /// `1 234,5`); `group` where there is none.
+    #[serde(default)]
+    pub(crate) currency_group: Option<String>,
     /// Before a currency written first, where CLDR's currency pattern
     /// starts with a left-to-right mark (U+200E) keeping the currency on
     /// the number's side in right-to-left text (Persian's pattern starts
@@ -523,6 +533,8 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
             "currencyBefore": false,
             "currencySpace": "\u{a0}",
             "currencyMark": "",
+            "currencyGroup": null,
+            "percentBefore": false,
         }),
         "arabext" => serde_json::json!({
             "decimal": "٫",
@@ -534,6 +546,7 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .map_or_else(|| "٪".to_owned(), |percent| percent.replace('%', "٪")),
             "exponential": "×۱۰^",
+            "currencyGroup": null,
         }),
         _ => return None,
     })
@@ -936,7 +949,7 @@ mod tests {
     fn regions_override_their_language() {
         let mut languages = all_languages();
         let de = |languages: &mut Languages, tag: &str| languages.resolve(&[tag.to_owned()], "en");
-        assert_eq!(de(&mut languages, "de-CH").numbers.group, "’");
+        assert_eq!(de(&mut languages, "de-CH").numbers.group, "'");
         assert_eq!(de(&mut languages, "de-DE").numbers.group, ".");
         let tw = languages.resolve(&["zh-TW".to_owned()], "en");
         assert!(tw.dates.hour12 && !tw.dates.pad_hour24);
