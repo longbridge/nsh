@@ -26,7 +26,7 @@
 use std::sync::{Arc, LazyLock};
 
 use nsh_core::{
-    JsonValue,
+    Color, JsonValue,
     color::Hsla,
     element::{AdaptiveColor, FONT_MONO, FONT_SANS, SharedString, Tokens},
     geometry::{Points, px},
@@ -581,11 +581,17 @@ fn apply_css_vars(
         // Given in `dark` only, an override's light color is the app's.
         let dark_only = layer == Layer::Overrides && light_value.is_none() && colored;
         if derived.any(|v| colored || deferred(v)) || dark_only {
-            tokens.set_color_source(
-                name,
-                light_value.map(String::as_str),
-                dark_value.map(String::as_str),
-            );
+            // Not written in `light`: an override leaves it to the tokens
+            // it is laid over; a whole theme has what is under it now (the
+            // default's), which stays its own over others' tokens.
+            let light_value = match (light_value, layer) {
+                (Some(value), _) => Some(value.clone()),
+                (None, Layer::Overrides) => None,
+                (None, Layer::Theme) => tokens
+                    .color(name)
+                    .map(|c| format!("#{:08x}", Color::from(c.light).0)),
+            };
+            tokens.set_color_source(name, light_value.as_deref(), dark_value.map(String::as_str));
         }
     }
 }
@@ -630,8 +636,6 @@ fn resolve_color(
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::Color;
-
     use super::*;
 
     fn hex(c: Hsla) -> u32 {
@@ -1040,5 +1044,37 @@ mod tests {
         .unwrap();
         assert_eq!(ignored, ["`radius-card`: var(--radius) is no color"]);
         assert!(tokens.is_empty());
+    }
+
+    /// A whole theme's color given in `dark` only keeps its light (the
+    /// default's) over an app's tokens: a GPUI host's theme
+    /// (`set_theme_json`), laid over the app's like overrides are.
+    #[test]
+    fn a_whole_themes_dark_only_color_keeps_its_light_over_an_app() {
+        let host = Theme::from_json(
+            r##"{ "cssVars": { "light": { "brand": "#00ff00" }, "dark": { "ring": "var(--brand)" } } }"##,
+        )
+        .unwrap();
+        let default_ring = Theme::default().ring;
+        assert_eq!(hex(host.ring.light), hex(default_ring.light));
+        let app = Theme::from_json(
+            r##"{ "cssVars": { "light": { "ring": "#0000ff" }, "dark": { "ring": "#000088" } } }"##,
+        )
+        .unwrap()
+        .into_tokens();
+        let ring = host.tokens().over(&app).color("ring").unwrap();
+        assert_eq!(hex(ring.light), hex(default_ring.light));
+        assert_eq!(hex(ring.dark), 0x00ff00);
+        // Overrides over it, and the result over the app (GPUI's
+        // `Surface::host_tokens`, then the core): the same.
+        let overrides =
+            theme_overrides(r##"{ "cssVars": { "light": { "muted": "#123456" } } }"##).unwrap();
+        let ring = overrides
+            .over(host.tokens())
+            .over(&app)
+            .color("ring")
+            .unwrap();
+        assert_eq!(hex(ring.light), hex(default_ring.light));
+        assert_eq!(hex(ring.dark), 0x00ff00);
     }
 }
