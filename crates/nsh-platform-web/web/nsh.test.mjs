@@ -8397,3 +8397,255 @@ test("a value is aria-value* on a range widget only", () => {
   assert.equal(slider.attrs.get("aria-valuemax"), "100");
   assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
 });
+
+/** A player and a fake DOM for a value that describes its view: views with
+ * children, text views and the hidden nodes the player makes. */
+function describingPlayer() {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  const views = new Map();
+  player.view = (id) => views.get(id);
+  const made = [];
+  const node = (extra = {}) => {
+    const attrs = new Map();
+    const el = {
+      attrs,
+      id: "",
+      children: [],
+      parentNode: null,
+      style: {},
+      classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      hasAttribute: (name) => attrs.has(name),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+      querySelectorAll: () => el.children.flatMap((c) => [c, ...c.querySelectorAll("*")]),
+      contains: (other) => other === el || el.querySelectorAll("*").includes(other),
+      append(child) {
+        child.parentNode?.children.splice(child.parentNode.children.indexOf(child), 1);
+        child.parentNode = el;
+        el.children.push(child);
+      },
+      insertBefore(child) {
+        el.append(child);
+      },
+      remove() {
+        el.parentNode?.children.splice(el.parentNode.children.indexOf(el), 1);
+        el.parentNode = null;
+      },
+      ...extra,
+    };
+    return el;
+  };
+  player.root = node();
+  // The hidden nodes holding values, in the player's root.
+  const valueNodes = () => made.filter((n) => n.id.endsWith("-value"));
+  const shown = (n) => n.parentNode?.parentNode === player.root;
+  // A text view `id` in `parent`, saying `says`.
+  const text = (parent, id, says) => {
+    const words = node({ _id: id, _events: new Set() });
+    views.set(id, words);
+    parent.append(words);
+    player.updateRuns = () => true;
+    player.op_t(["t", id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], false, null]);
+    return words;
+  };
+  // View `id` with `props`, holding a text view that says `says`.
+  const view = (id, props, says) => {
+    const el = node({ _id: id, _props: props, _events: new Set() });
+    views.set(id, el);
+    if (says != null) text(el, id + 1, says);
+    return el;
+  };
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const n = node();
+      made.push(n);
+      return n;
+    },
+  };
+  const restore = () => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  };
+  // What the batch ends with (`apply`).
+  const settle = () => player.relating?.size && player.linkRelations();
+  const description = (el) =>
+    (el.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .filter(Boolean)
+      .map((id) => [...views.values(), ...valueNodes().filter(shown)].find((n) => n.id === id)?.textContent ?? `missing ${id}`);
+  return { player, views, valueNodes, shown, text, view, settle, description, restore };
+}
+
+test("a combo box's value is its description, not aria-value*, while its content doesn't say it", () => {
+  const { player, valueNodes, shown, view, settle, description, restore } = describingPlayer();
+  try {
+    // A date picker whose trigger says "Pick a date", with 2026/03/04 picked.
+    const picker = view(2, { role: "combobox", label: "Due", value: [null, null, null, "2026/03/04"] }, "Pick a date");
+    player.updateAria(picker);
+    settle();
+    for (const name of ["aria-valuetext", "aria-valuenow", "aria-valuemin", "aria-valuemax"]) {
+      assert.equal(picker.attrs.has(name), false, name);
+    }
+    assert.equal(picker.attrs.get("aria-label"), "Due", "the app's name stays");
+    assert.deepEqual(description(picker), ["2026/03/04"]);
+    assert.equal(valueNodes().length, 1);
+    assert.equal(player.values.hidden, true, "read through the description only");
+    // Another date: the same node says it.
+    picker._props = { ...picker._props, value: [null, null, null, "2026/03/05"] };
+    player.updateAria(picker);
+    settle();
+    assert.deepEqual(description(picker), ["2026/03/05"]);
+    assert.equal(valueNodes().length, 1);
+    // Its hint follows the value: the description replaces aria-description.
+    picker._props = { ...picker._props, hint: "Opens a calendar" };
+    player.updateAria(picker);
+    settle();
+    assert.deepEqual(description(picker), ["2026/03/05, Opens a calendar"]);
+    // Cleared: no description, and the node is gone.
+    picker._props = { role: "combobox", label: "Due" };
+    player.updateAria(picker);
+    settle();
+    assert.equal(picker.attrs.has("aria-describedby"), false);
+    assert.equal(shown(valueNodes()[0]), false);
+    assert.equal(player.valued.size, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("a trigger whose content says its value has no description, so the value is read once", () => {
+  const { player, views, valueNodes, shown, text, view, settle, description, restore } = describingPlayer();
+  try {
+    // A select's trigger saying its chosen title.
+    const select = view(2, { role: "combobox", label: "Size", value: [null, null, null, "Large"] }, "Large");
+    player.updateAria(select);
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().length, 0);
+    // Its text says something else: the value describes it, after the batch.
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Choose a size", 0, 0]], [], false, null]);
+    settle();
+    assert.deepEqual(description(select), ["Large"]);
+    // A word that holds the value's is not the value.
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Enlarge", 0, 0]], [], false, null]);
+    settle();
+    assert.deepEqual(description(select), ["Large"]);
+    // Two titles, one chip each, in other spacing and punctuation: said.
+    select._props = { ...select._props, value: [null, null, null, "Large, Tall"] };
+    player.updateAria(select);
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Large", 0, 0]], [], false, null]);
+    text(select, 9, "Tall");
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    assert.equal(shown(valueNodes()[0]), false);
+    // A chip goes: the value describes it again.
+    Object.assign(player, { removals: [] });
+    player.op_r(["r", 9]);
+    settle();
+    assert.deepEqual(description(select), ["Large, Tall"]);
+    // Back, then inside a view animating out: it doesn't count either.
+    const chip = view(11, {});
+    chip.append(views.get(9));
+    views.get(9)._removing = false; // its removal finished (`finishRemovals`)
+    player.op_i(["i", 2, 11, null]);
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    chip._dying = true;
+    player.contentChanged(chip);
+    settle();
+    assert.deepEqual(description(select), ["Large, Tall"]);
+    // A button's content is not read beside a label of its own: its value describes it.
+    const button = view(4, { role: "button", label: "Color", value: [null, null, null, "Red"] }, "Red");
+    player.updateAria(button);
+    settle();
+    assert.deepEqual(description(button), ["Red"]);
+    // Without one, its content names it.
+    button._props = { role: "button", value: [null, null, null, "Red"] };
+    player.updateAria(button);
+    settle();
+    assert.equal(button.attrs.has("aria-label"), false);
+    assert.equal(button.attrs.has("aria-describedby"), false);
+    // A text with a value, named by what it says, says it.
+    const words = text(view(12, {}), 13, "Red");
+    words._props = { role: "button", value: [null, null, null, "Red"] };
+    player.updateAria(words);
+    settle();
+    assert.equal(words.attrs.get("aria-label"), "Red");
+    assert.equal(words.attrs.has("aria-describedby"), false);
+  } finally {
+    restore();
+  }
+});
+
+test("a value's description follows the app's, and goes with its view", () => {
+  const { player, views, valueNodes, shown, view, settle, description, restore } = describingPlayer();
+  try {
+    const picker = view(2, { role: "combobox", label: "Due", describedBy: 6, value: [null, null, null, "2026/03/04"] }, "Pick a date");
+    player.updateAria(picker);
+    settle();
+    // The app's line is made later: the value describes it meanwhile.
+    assert.deepEqual(description(picker), ["2026/03/04"]);
+    const line = view(6, {});
+    line.textContent = "Due before the trip";
+    settle();
+    assert.equal(picker.attrs.get("aria-describedby"), "nsh-p1-v6 nsh-p1-v2-value");
+    assert.deepEqual(description(picker), ["Due before the trip", "2026/03/04"]);
+    // No value: the app's line alone.
+    picker._props = { role: "combobox", label: "Due", describedBy: 6 };
+    player.updateAria(picker);
+    settle();
+    assert.equal(picker.attrs.get("aria-describedby"), "nsh-p1-v6");
+    assert.equal(shown(valueNodes()[0]), false);
+    // A view deleted with a value takes its node along.
+    picker._props = { role: "combobox", label: "Due", value: [null, null, null, "2026/03/06"] };
+    player.updateAria(picker);
+    settle();
+    assert.equal(valueNodes().filter(shown).length, 1);
+    Object.assign(player, { views, mouseTracked: new Set(), wheelTracked: new Set() });
+    player.detach = () => {};
+    player.screenGone = () => {};
+    player.dropComponent = () => {};
+    player.op_d(["d", 2]);
+    assert.equal(valueNodes().filter(shown).length, 0);
+    assert.equal(player.valued.size, 0);
+    assert.equal(views.has(2), false);
+  } finally {
+    restore();
+  }
+});
+
+test("a range widget keeps aria-value* and no description; an input's field holds its value", () => {
+  const { player, valueNodes, shown, view, settle, restore } = describingPlayer();
+  try {
+    const slider = view(2, { role: "adjustable", label: "Volume", value: [0, 100, 40, "40 percent"] });
+    player.updateAria(slider);
+    settle();
+    assert.equal(slider.attrs.get("role"), "slider");
+    assert.equal(slider.attrs.get("aria-valuenow"), "40");
+    assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+    assert.equal(slider.attrs.has("aria-describedby"), false);
+    const field = view(4, {});
+    field.tagName = "INPUT";
+    const input = view(6, { role: "combobox", label: "Tags", value: [null, null, null, "Red"] });
+    input._field = field;
+    player.updateAria(input);
+    settle();
+    assert.equal(field.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().length, 0);
+    // Its props came before its field: the field takes no description.
+    const late = view(8, { role: "combobox", label: "Tags", value: [null, null, null, "Blue"] });
+    player.updateAria(late);
+    settle();
+    assert.equal(valueNodes().filter(shown).length, 1);
+    late._field = view(10, {});
+    player.fieldAria(late, late._field);
+    settle();
+    assert.equal(late._field.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().filter(shown).length, 0);
+  } finally {
+    restore();
+  }
+});
