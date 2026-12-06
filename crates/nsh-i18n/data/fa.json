@@ -17,6 +17,10 @@
     "compactShort": [[3, " هزار"], [6, " میلیون"], [9, " میلیارد"], [12, " تریلیون"]],
     "compactLong": [[3, " هزار"], [6, " میلیون"], [9, " میلیارد"], [12, " هزارمیلیارد"]]
   },
+  "numberingSystems": {
+    "latn": {"decimal": ".", "group": ",", "percent": "%", "exponential": "E", "currencySpace": " "},
+    "arab": {"percent": "٪", "exponential": "E", "currencyBefore": true, "currencySpace": "", "currencyMark": "‎"}
+  },
   "dates": {
     "hour12": false,
     "padHour24": false,

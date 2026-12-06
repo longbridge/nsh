@@ -19,8 +19,12 @@
 //! (`nsh:rt`'s `i18n`, [`add_languages`]). A locale without data resolves
 //! to the next requested one, then the device's (`Environment::locale`),
 //! then `en-US`. A language's data may say it writes numbers with digits
-//! of its own (Persian's `arabext`). `resolvedOptions().numberingSystem`
-//! names them. Local time is
+//! of its own (Persian's `arabext`), and a tag's numbering system
+//! (`fa-u-nu-latn`, `en-US-u-nu-arab`) is honored where CLDR has its
+//! digits: numbers and dates are written with them and with the symbols
+//! the language has for that system, as browsers do (`locale.rs`).
+//! `resolvedOptions().numberingSystem` names the system and `locale` the
+//! tag with it. Local time is
 //! `Date`'s, and is named as the zone it is computed in: as the C library
 //! computing it reads that zone (`TZ`, `/etc/localtime`; the browser's on
 //! the web), or where that is out of its sight (Windows, Android) as the
@@ -45,8 +49,8 @@
 //! `Intl.Locale`; named time
 //! zones the app does not ship, long zone names of languages other than
 //! English;
-//! calendars other than the Gregorian, a numbering system other than the
-//! language's own (`fa-u-nu-latn` still writes Persian digits),
+//! calendars other than the Gregorian, `NumberFormat`'s `numberingSystem`
+//! option (the tag's extension is honored),
 //! `currencySign: "accounting"` (written as `standard`) and currency names
 //! (written as codes). The constructors need `new`.
 
@@ -54,6 +58,7 @@ mod date;
 mod list;
 mod locale;
 mod number;
+mod numbering;
 mod relative;
 mod zone;
 
@@ -113,17 +118,20 @@ fn requested(cx: Ctx, locales: Raw) -> R<Vec<String>> {
     };
     let mut out = Vec::with_capacity(tags.len());
     for tag in tags {
-        match nsh_core::platform::Locale::parse(&tag) {
-            Some(t) if !out.iter().any(|o: &String| o == t.as_str()) => {
-                out.push(t.as_str().to_owned())
-            }
-            Some(_) => {}
-            None => {
-                return Err(js::range_error(
-                    cx,
-                    &format!("Incorrect locale information provided: {tag}"),
-                ));
-            }
+        let Some(t) = nsh_core::platform::Locale::parse(&tag) else {
+            return Err(js::range_error(
+                cx,
+                &format!("Incorrect locale information provided: {tag}"),
+            ));
+        };
+        // A numbering system the tag asks for stays in the canonical tag,
+        // as browsers keep it in `getCanonicalLocales` and `supportedLocalesOf`.
+        let canonical = match locale::numbering_keyword(&tag) {
+            Some(system) => format!("{}-u-nu-{}", t.as_str(), system.to_ascii_lowercase()),
+            None => t.as_str().to_owned(),
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
         }
     }
     Ok(out)
@@ -488,7 +496,7 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
+        set("locale", text(&locale.name)?)?;
         set(
             "numberingSystem",
             text(locale.numbers.numbering.system.as_str())?,
@@ -839,7 +847,7 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
+        set("locale", text(&locale.name)?)?;
         set("style", text(format.style.name())?)?;
         set("numeric", text(format.numeric.name())?)?;
         set(
@@ -1380,7 +1388,7 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
+        set("locale", text(&locale.name)?)?;
         set("calendar", text("gregory")?)?;
         set(
             "numberingSystem",

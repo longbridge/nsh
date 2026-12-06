@@ -15,19 +15,29 @@
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits.
 //!
+//! A file may also hold `numberingSystems`: by numbering system the
+//! fields of `numbers` that differ when a tag asks for it
+//! (`fa-u-nu-latn`, [`numbering_keyword`]), the way `regions` holds a
+//! region's; a region may hold them too. A system is one CLDR has the
+//! digits of and states none of its own: they are CLDR's, by its name.
+//! [`Languages::resolve`] writes another system with the language's Latin
+//! symbols, then CLDR root's for it ([`root`]), then the language's for
+//! it, then its region's, as browsers do.
+//!
 //! A language that writes numbers with digits of its own says so in
 //! `numbers`: `numberingSystem`, their name as `resolvedOptions()` reports
 //! it, and `digits`, the ten of them. [`Numbers::write_digits`] applies
-//! them in one pass where formatted parts leave `number::format` and
-//! `date::format`. A language without them writes Latin digits and pays
-//! one comparison.
+//! them in one pass where number parts leave `number::format`;
+//! [`Numbers::in_digits`] writes a date's fields, whose names keep their
+//! own digits. A language without them writes Latin digits and pays one
+//! comparison.
 
 use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Part, relative::Relative};
+use super::{Part, numbering, relative::Relative};
 
 /// What a language (and its region) formats numbers with.
 #[derive(Clone, Debug, Deserialize)]
@@ -66,8 +76,9 @@ pub(crate) struct Numbers {
     pub(crate) compact_short: Vec<(u8, String)>,
     /// `compactDisplay: "long"` (the short ones where there are none).
     pub(crate) compact_long: Vec<(u8, String)>,
-    /// The digits numbers are written with. A file's `numbers` states
-    /// them with `digits` and `numberingSystem`, which [`read`] resolves.
+    /// The digits numbers are written with: the language's own, which its
+    /// `numbers` states with `digits` and `numberingSystem`, or the ones
+    /// the tag asks for ([`numbering_keyword`]); [`read`] resolves them.
     #[serde(skip)]
     pub(crate) numbering: Numbering,
 }
@@ -127,6 +138,14 @@ impl Numbering {
             )),
         }
     }
+
+    /// The numbering system a tag asks for ([`super::numbering`]).
+    fn of((system, digits): numbering::System) -> Self {
+        Self {
+            system: system.to_owned(),
+            digits,
+        }
+    }
 }
 
 impl Numbers {
@@ -135,8 +154,30 @@ impl Numbers {
         self.numbering.digits != LATIN
     }
 
+    /// `text` with its digits in the numbering system.
+    fn digits_of(&self, text: String) -> String {
+        text.chars()
+            .map(|c| match c.to_digit(10) {
+                Some(d) => self.numbering.digits[d as usize],
+                None => c,
+            })
+            .collect()
+    }
+
+    /// `text` with its digits in the numbering system: a date's field or a
+    /// zone's offset. The names in a date are the language's as they are,
+    /// a Korean month keeping the `1` of `1월` under `-u-nu-fullwide`, as
+    /// browsers write them. A language with Latin digits is given back
+    /// its text.
+    pub(crate) fn in_digits(&self, text: String) -> String {
+        if !self.own_digits() || !text.bytes().any(|b| b.is_ascii_digit()) {
+            return text;
+        }
+        self.digits_of(text)
+    }
+
     /// `parts` with every digit written in the numbering system: the pass
-    /// a language with digits of its own pays, once, where formatted parts
+    /// a language with digits of its own pays, once, where number parts
     /// leave their formatter. One with Latin digits is given back as it is.
     pub(crate) fn write_digits(&self, parts: &mut [Part]) {
         if !self.own_digits() {
@@ -144,14 +185,7 @@ impl Numbers {
         }
         for part in parts {
             if part.value.bytes().any(|b| b.is_ascii_digit()) {
-                part.value = part
-                    .value
-                    .chars()
-                    .map(|c| match c.to_digit(10) {
-                        Some(d) => self.numbering.digits[d as usize],
-                        None => c,
-                    })
-                    .collect();
+                part.value = self.digits_of(std::mem::take(&mut part.value));
             }
         }
     }
@@ -188,7 +222,11 @@ pub(crate) struct Dates {
     pub(crate) date_time_sep: String,
     /// `None`: English's ([`english_names`]).
     pub(crate) names: Option<Names>,
-    /// Chinese, Japanese and Korean: months are numbers with a unit.
+    /// Chinese, Japanese and Korean: a date keeps its last field's unit
+    /// (`16일`), and a month with a name is its number and the unit after
+    /// it (`10月`) where the language has no month names. Korean's are
+    /// that number and `월` (`1월`), a name that keeps its digits under
+    /// another numbering system.
     pub(crate) cjk: bool,
 }
 
@@ -243,6 +281,9 @@ pub(crate) struct Joint {
 pub(crate) struct Locale {
     /// As requested, without extensions (`de-AT`).
     pub(crate) tag: nsh_core::platform::Locale,
+    /// The tag `resolvedOptions()` reports: [`Self::tag`], ending with the
+    /// numbering system it honored (`de-AT-u-nu-arab`).
+    pub(crate) name: Rc<str>,
     pub(crate) numbers: Rc<Numbers>,
     pub(crate) dates: Rc<Dates>,
     pub(crate) lists: Rc<Lists>,
@@ -267,8 +308,9 @@ pub(crate) fn english_names() -> &'static Names {
 pub(crate) struct Languages {
     /// By language (`de`), as the app's bundle carries it.
     data: HashMap<String, Value>,
-    /// Resolved locales by tag: `toLocaleString` resolves on every call.
-    cache: HashMap<nsh_core::platform::Locale, Locale>,
+    /// Resolved locales by tag and numbering system: `toLocaleString`
+    /// resolves on every call.
+    cache: HashMap<(nsh_core::platform::Locale, Option<&'static str>), Locale>,
 }
 
 impl Languages {
@@ -287,9 +329,28 @@ impl Languages {
                 .and_then(Value::as_object)
                 .map(|r| r.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default();
+            // The language and each of its regions, with every numbering
+            // system they state: what does not read is left out.
             let invalid = std::iter::once(String::new())
                 .chain(regions)
-                .find_map(|region| read(&value, &region).err().map(|e| (region, e)));
+                .find_map(|at| {
+                    let region = value.get("regions").and_then(|r| r.get(at.as_str()));
+                    let listed = [systems(Some(&value)), systems(region)]
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>();
+                    let listed = match listed {
+                        Ok(listed) => listed.into_iter().flatten().collect::<Vec<_>>(),
+                        Err(e) => return Some((at, e)),
+                    };
+                    let with_systems = listed
+                        .iter()
+                        .filter_map(|(system, _)| numbering::system(system))
+                        .map(|system| read(&value, &at, Some(system)));
+                    std::iter::once(read(&value, &at, None))
+                        .chain(with_systems)
+                        .find_map(Result::err)
+                        .map(|e| (at, e))
+                });
             match invalid {
                 Some((region, e)) => {
                     let at = if region.is_empty() {
@@ -315,58 +376,205 @@ impl Languages {
 
     /// The first of `requested` with data, else `default` (the device's),
     /// else `en-US`. Tags are canonicalized (`en_us` → `en-US`) and lose
-    /// their extensions.
+    /// their extensions but a numbering system ([`numbering_keyword`]),
+    /// which the locale then writes and its name ends with
+    /// (`fa-u-nu-latn`). One CLDR has no digits for (`roman`, or a
+    /// misspelt name) is ignored, as browsers do.
     pub(crate) fn resolve(&mut self, requested: &[String], default: &str) -> Locale {
-        let tag = requested
+        let (tag, system) = requested
             .iter()
-            .filter_map(|t| nsh_core::platform::Locale::parse(t))
-            .find(|t| self.supported(t.as_str()))
+            .filter_map(|t| {
+                Some((
+                    nsh_core::platform::Locale::parse(t)?,
+                    numbering_keyword(t).and_then(numbering::system),
+                ))
+            })
+            .find(|(t, _)| self.supported(t.as_str()))
             .or_else(|| {
-                nsh_core::platform::Locale::parse(default).filter(|t| self.supported(t.as_str()))
+                nsh_core::platform::Locale::parse(default)
+                    .filter(|t| self.supported(t.as_str()))
+                    .map(|t| (t, None))
             })
             .unwrap_or_default();
-        if let Some(locale) = self.cache.get(&tag) {
+        let key = (tag, system.map(|(name, _)| name));
+        if let Some(locale) = self.cache.get(&key) {
             return locale.clone();
         }
         let (lang, region) = (language(tag.as_str()), region(tag.as_str()));
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates, lists, relative) = read(value, &region)
-            .or_else(|_| read(english(), &region))
+        let (numbers, dates, lists, relative) = read(value, &region, system)
+            .or_else(|_| read(english(), &region, None))
             .expect("English data");
+        let name: Rc<str> = match system {
+            Some((name, _)) => format!("{}-u-nu-{name}", tag.as_str()).into(),
+            None => tag.as_str().into(),
+        };
         let locale = Locale {
             tag,
+            name,
             numbers: Rc::new(numbers),
             dates: Rc::new(dates),
             lists: Rc::new(lists),
             relative: Rc::new(relative),
         };
-        self.cache.insert(tag, locale.clone());
+        self.cache.insert(key, locale.clone());
         locale
     }
 }
 
+/// The numbering system a tag's Unicode extension asks for
+/// (`fa-u-nu-latn`, `fa-U-NU-LATN`: `LATN`), as the tag writes it: the
+/// one value of its `nu` keyword. `None` for a tag without the keyword,
+/// for a value that is not three to eight letters and digits, and where the
+/// keyword has several values, of which browsers honor none.
+pub(crate) fn numbering_keyword(tag: &str) -> Option<&str> {
+    // Whether the tag is in its Unicode extension, and the keyword read there.
+    let (mut in_unicode, mut key) = (false, "");
+    let mut value = None;
+    for subtag in tag.split('-') {
+        match subtag.len() {
+            // An extension's singleton; the private-use one ends the keywords.
+            1 => {
+                if subtag.eq_ignore_ascii_case("x") {
+                    break;
+                }
+                in_unicode = subtag.eq_ignore_ascii_case("u");
+                key = "";
+            }
+            2 => key = subtag,
+            _ if in_unicode && key.eq_ignore_ascii_case("nu") => {
+                let a_value = (3..=8).contains(&subtag.len())
+                    && subtag.bytes().all(|b| b.is_ascii_alphanumeric());
+                if value.is_some() || !a_value {
+                    return None;
+                }
+                value = Some(subtag);
+            }
+            _ => {}
+        }
+    }
+    value
+}
+
+/// A language's or one of its regions' `numberingSystems`: each
+/// numbering system CLDR has the digits of, as it writes its name, with
+/// an object of the `numbers` fields that differ under it. Not `digits`
+/// or `numberingSystem`: the digits of a numbering system are CLDR's,
+/// by its name.
+fn systems(data: Option<&Value>) -> Result<Vec<(&str, &Value)>, serde_json::Error> {
+    use serde::de::Error as _;
+    let Some(systems) = data.and_then(|d| d.get("numberingSystems")) else {
+        return Ok(Vec::new());
+    };
+    let Value::Object(systems) = systems else {
+        return Err(serde_json::Error::custom(
+            "numberingSystems: an object by numbering system",
+        ));
+    };
+    systems
+        .iter()
+        .map(|(system, fields)| {
+            let known = numbering::system(system).is_some_and(|(name, _)| name == system);
+            if !known || !fields.is_object() {
+                return Err(serde_json::Error::custom(format!(
+                    "numberingSystems: `{system}` is not a numbering system CLDR has the digits of, as it writes its name, with an object of the numbers fields"
+                )));
+            }
+            if let Some(own) = ["digits", "numberingSystem"]
+                .into_iter()
+                .find(|field| fields.get(field).is_some())
+            {
+                return Err(serde_json::Error::custom(format!(
+                    "numberingSystems: `{system}` states `{own}`: the digits of a numbering system are CLDR's, by its name"
+                )));
+            }
+            Ok((system.as_str(), fields))
+        })
+        .collect()
+}
+
+/// `over`'s fields over `base`'s, where both are objects: each of
+/// `over`'s replaces the field of the same name.
+fn overlay(base: &mut Value, over: Option<&Value>) {
+    if let (Some(base), Some(Value::Object(fields))) = (base.as_object_mut(), over) {
+        for (field, value) in fields {
+            base.insert(field.clone(), value.clone());
+        }
+    }
+}
+
+/// CLDR root's `numbers` for a numbering system a tag asks for and the
+/// language has no fields of its own for: `arab` and `arabext`, the
+/// only ones whose symbols differ from `latn`'s there, which every
+/// language therefore formats with. `arab` writes the currency after the
+/// number; `arabext` keeps the language's patterns, so its percent sign
+/// takes the place of the language's, spacing included.
+fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
+    Some(match system {
+        "arab" => serde_json::json!({
+            "decimal": "٫",
+            "group": "٬",
+            "minus": "\u{61c}-",
+            "plus": "\u{61c}+",
+            "percent": "٪\u{61c}",
+            "exponential": "اس",
+            "currencyBefore": false,
+            "currencySpace": "\u{a0}",
+            "currencyMark": "",
+        }),
+        "arabext" => serde_json::json!({
+            "decimal": "٫",
+            "group": "٬",
+            "minus": "\u{200e}-\u{200e}",
+            "plus": "\u{200e}+\u{200e}",
+            "percent": numbers
+                .get("percent")
+                .and_then(Value::as_str)
+                .map_or_else(|| "٪".to_owned(), |percent| percent.replace('%', "٪")),
+            "exponential": "×۱۰^",
+        }),
+        _ => return None,
+    })
+}
+
 /// `data`'s numbers, dates, lists and relative time patterns in `region`:
 /// the language's, with the region's fields over the numbers and dates.
+/// With `system`, a numbering system the tag asks for other than the
+/// language's own, numbers are written with its digits and symbols in the
+/// order browsers resolve them: the language's Latin ones (a language whose
+/// own digits are not Latin states them as `numberingSystems.latn`), CLDR
+/// root's for the system, then the language's own for it, then its region's,
+/// each under `numberingSystems`.
 fn read(
     data: &Value,
     region: &str,
+    system: Option<numbering::System>,
 ) -> Result<(Numbers, Dates, Lists, Relative), serde_json::Error> {
     let over = data.get("regions").and_then(|r| r.get(region));
     let merged = |key: &str| {
         let mut base = data.get(key).cloned().unwrap_or(Value::Null);
-        if let (Some(base), Some(Value::Object(fields))) =
-            (base.as_object_mut(), over.and_then(|o| o.get(key)))
-        {
-            for (field, value) in fields {
-                base.insert(field.clone(), value.clone());
-            }
-        }
+        overlay(&mut base, over.and_then(|o| o.get(key)));
         base
     };
-    let numbers_value = merged("numbers");
-    let numbering = Numbering::read(&numbers_value)?;
+    let mut numbers_value = merged("numbers");
+    let mut numbering = Numbering::read(&numbers_value)?;
+    if let Some(system) = system.filter(|(name, _)| numbering.system != *name) {
+        let own = data.get("numberingSystems");
+        overlay(&mut numbers_value, own.and_then(|s| s.get("latn")));
+        let root = root(system, &numbers_value);
+        overlay(&mut numbers_value, root.as_ref());
+        overlay(&mut numbers_value, own.and_then(|s| s.get(system.0)));
+        // A region's fields for the system come last, as Chinese as written
+        // in Taiwan signs differently from `zh`.
+        overlay(
+            &mut numbers_value,
+            over.and_then(|o| o.get("numberingSystems"))
+                .and_then(|s| s.get(system.0)),
+        );
+        numbering = Numbering::of(system);
+    }
     let mut numbers = Numbers::deserialize(numbers_value)?;
     numbers.numbering = numbering;
     if numbers.compact_long.is_empty() {
@@ -440,6 +648,225 @@ mod tests {
             "en-US"
         );
         assert!(resolve(&tags(&["zh-Hant"]), "en").dates.hour12);
+    }
+
+    #[test]
+    fn the_numbering_keyword_is_read_as_browsers_read_it() {
+        let keyword = |tag: &str| numbering_keyword(tag).map(str::to_owned);
+        assert_eq!(keyword("fa-u-nu-latn").as_deref(), Some("latn"));
+        assert_eq!(keyword("fa-U-NU-LATN").as_deref(), Some("LATN"));
+        assert_eq!(keyword("fa-IR-u-nu-arabext").as_deref(), Some("arabext"));
+        assert_eq!(keyword("fa-u-ca-gregory-nu-latn").as_deref(), Some("latn"));
+        assert_eq!(keyword("fa-u-aa-nu-latn").as_deref(), Some("latn"));
+        assert_eq!(keyword("fa-a-xxx-u-nu-latn").as_deref(), Some("latn"));
+        assert_eq!(keyword("fa-u-nu-latn-x-abc").as_deref(), Some("latn"));
+        // A `t` extension's language tag has keywords of its own; V8 honors
+        // a numbering system there.
+        assert_eq!(keyword("fa-t-en-u-nu-latn").as_deref(), Some("latn"));
+        // Several values honor none of them; private use ends the keywords;
+        // another extension is not the Unicode one, as a keyword's missing
+        // or malformed value is not one.
+        for tag in [
+            "fa",
+            "fa-IR",
+            "fa-u-nu-latn-arab",
+            "fa-u-nu-roman-nu-latn",
+            "fa-x-u-nu-latn",
+            "fa-u-ca-islamic",
+            "fa-a-nu-latn",
+            "fa-u-nu-",
+            "fa-u-nu-l1",
+            "fa_u_nu_latn",
+            "fa-u-nu-la!n",
+            "fa-u-nu-abcdefghi",
+        ] {
+            assert_eq!(keyword(tag), None, "{tag}");
+        }
+    }
+
+    /// A tag's numbering system resolves with its locale: the locale's
+    /// name ends with it, and one without digits is ignored.
+    #[test]
+    fn a_tags_numbering_system_resolves_with_the_locale() {
+        let at = |tag: &str| resolve(&[tag.to_owned()], "en-US");
+        let fa = at("fa-u-nu-latn");
+        assert_eq!(fa.tag.as_str(), "fa");
+        assert_eq!(fa.name.as_ref(), "fa-u-nu-latn");
+        assert_eq!(fa.numbers.numbering.system, "latn");
+        assert_eq!(fa.numbers.numbering.digits, LATIN);
+        // Persian's Latin symbols, as its `numberingSystems.latn` states them.
+        assert_eq!(fa.numbers.decimal, ".");
+        assert_eq!(fa.numbers.group, ",");
+        assert_eq!(fa.numbers.percent, "%");
+        assert_eq!(fa.numbers.exponential, "E");
+        assert_eq!(fa.numbers.currency_space, "\u{a0}");
+        // Dari keeps its currency without a mark.
+        assert_eq!(at("fa-AF-u-nu-latn").numbers.currency_mark, "");
+        // The system reads in any case, and the name is the canonical tag's.
+        assert_eq!(at("FA-u-nu-LATN").name.as_ref(), "fa-u-nu-latn");
+        assert_eq!(at("fa-IR-u-nu-arabext").name.as_ref(), "fa-IR-u-nu-arabext");
+        // The language's own system: its data as it is.
+        let own = at("fa-u-nu-arabext");
+        assert_eq!(own.numbers.decimal, "٫");
+        assert_eq!(own.numbers.numbering.system, "arabext");
+        for tag in [
+            "fa-u-nu-latn-arab",
+            "fa-x-u-nu-latn",
+            "fa-u-nu-roman",
+            "fa-u-nu-bogus",
+            "fa-u-nu-",
+        ] {
+            let locale = at(tag);
+            assert_eq!(locale.name.as_ref(), "fa", "{tag}");
+            assert_eq!(locale.numbers.numbering.system, "arabext", "{tag}");
+        }
+        // Other keywords, and extensions before the Unicode one, are skipped.
+        assert_eq!(at("fa-u-aa-nu-latn").name.as_ref(), "fa-u-nu-latn");
+        assert_eq!(at("fa-a-xxx-u-nu-latn").name.as_ref(), "fa-u-nu-latn");
+        // The first tag with data gives the system.
+        let tags = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resolve(&tags(&["xx-u-nu-arab", "fa-u-nu-latn"]), "en-US")
+                .name
+                .as_ref(),
+            "fa-u-nu-latn"
+        );
+        assert_eq!(
+            resolve(&tags(&["xx-u-nu-arab", "fa"]), "en-US")
+                .name
+                .as_ref(),
+            "fa"
+        );
+        // Resolved again, it is the same locale.
+        let mut languages = all_languages();
+        let tag = "fa-u-nu-latn".to_owned();
+        let first = languages.resolve(std::slice::from_ref(&tag), "en-US");
+        let again = languages.resolve(&[tag], "en-US");
+        assert!(Rc::ptr_eq(&first.numbers, &again.numbers));
+        assert!(Rc::ptr_eq(&first.name, &again.name));
+    }
+
+    /// A system the language has no symbols of its own for takes CLDR
+    /// root's (`arab`, `arabext`) over its Latin ones; what it states
+    /// under `numberingSystems` comes last.
+    #[test]
+    fn a_numbering_system_takes_root_and_the_languages_own_symbols() {
+        let numbers = |tag: &str| resolve(&[tag.to_owned()], "en-US").numbers;
+        // `arab`: root's separators, signs, percent sign and exponent, and
+        // the currency after the number.
+        let en = numbers("en-US-u-nu-arab");
+        assert_eq!(
+            (
+                en.decimal.as_str(),
+                en.group.as_str(),
+                en.percent.as_str(),
+                en.exponential.as_str()
+            ),
+            ("٫", "٬", "٪\u{61c}", "اس")
+        );
+        assert_eq!(
+            (en.minus.as_str(), en.plus.as_str()),
+            ("\u{61c}-", "\u{61c}+")
+        );
+        assert!(!en.currency_before);
+        assert_eq!(
+            (en.currency_space.as_str(), en.currency_mark.as_str()),
+            ("\u{a0}", "")
+        );
+        // The language's own grouping and NaN stay.
+        assert_eq!(en.min_grouping, 1);
+        assert_eq!(numbers("fa-u-nu-arab").nan, "ناعدد");
+        // `arabext`: root's signs and exponent, its percent sign where the
+        // language's was, and the language's patterns.
+        let de = numbers("de-DE-u-nu-arabext");
+        assert_eq!((de.decimal.as_str(), de.group.as_str()), ("٫", "٬"));
+        assert_eq!(
+            (de.minus.as_str(), de.plus.as_str()),
+            ("\u{200e}-\u{200e}", "\u{200e}+\u{200e}")
+        );
+        assert_eq!(de.percent, "\u{a0}٪");
+        assert_eq!(de.exponential, "×۱۰^");
+        assert!(!de.currency_before);
+        // Any other system keeps the language's symbols.
+        let beng = numbers("de-DE-u-nu-beng");
+        assert_eq!(
+            (
+                beng.decimal.as_str(),
+                beng.group.as_str(),
+                beng.minus.as_str()
+            ),
+            (",", ".", "-")
+        );
+        assert_eq!(beng.percent, "\u{a0}%");
+        assert_eq!(numbers("fa-u-nu-beng").decimal, ".");
+        // What languages state under `numberingSystems`.
+        assert!(numbers("zh-u-nu-arab").currency_before);
+        assert_eq!(numbers("nl-u-nu-arab").percent, "\u{a0}٪\u{61c}");
+        let fr = numbers("fr-u-nu-arab");
+        assert_eq!(
+            (fr.plus.as_str(), fr.minus.as_str()),
+            ("\u{200f}+", "\u{61c}-")
+        );
+        assert_eq!(numbers("ko-u-nu-arab").minus, "\u{200f}-");
+        let sv = numbers("sv-u-nu-arab");
+        assert_eq!(
+            (
+                sv.decimal.as_str(),
+                sv.group.as_str(),
+                sv.minus.as_str(),
+                sv.exponential.as_str()
+            ),
+            ("٫", "\u{a0}", "\u{61c}\u{2212}", "×۱۰^")
+        );
+        let sv = numbers("sv-u-nu-arabext");
+        assert_eq!(
+            (sv.decimal.as_str(), sv.group.as_str(), sv.minus.as_str()),
+            (",", "\u{a0}", "\u{200e}\u{2212}\u{200e}")
+        );
+        // Persian with `arab`: its percent sign, its exponent and its currency.
+        let fa = numbers("fa-u-nu-arab");
+        assert_eq!(
+            (
+                fa.percent.as_str(),
+                fa.exponential.as_str(),
+                fa.currency_before,
+                fa.currency_space.as_str(),
+                fa.currency_mark.as_str()
+            ),
+            ("٪", "E", true, "", "\u{200e}")
+        );
+        // Chinese as written in Taiwan states its own signs, and does not
+        // take the language's currency before the number.
+        let tw = numbers("zh-TW-u-nu-arab");
+        assert_eq!(tw.minus, "-");
+        assert!(!tw.currency_before);
+        assert_eq!(tw.currency_space, "\u{a0}");
+        assert_eq!(numbers("zh-TW-u-nu-arabext").plus, "+\u{200e}");
+        assert_eq!(numbers("zh-Hant-HK-u-nu-arab").minus, "-");
+        assert_eq!(numbers("zh-CN-u-nu-arabext").plus, "\u{200e}+\u{200e}");
+    }
+
+    #[test]
+    fn numbering_systems_are_known_systems_with_numbers_fields() {
+        for systems in [
+            serde_json::json!({ "arbext": { "decimal": "." } }),
+            serde_json::json!({ "roman": { "decimal": "." } }),
+            serde_json::json!({ "LATN": { "decimal": "." } }),
+            serde_json::json!({ "latn": "0123456789" }),
+            serde_json::json!({ "latn": { "digits": 12 } }),
+            serde_json::json!({ "arab": { "numberingSystem": "arab" } }),
+            serde_json::json!("latn"),
+            // A region's, too.
+            serde_json::json!({ "regions": { "CH": { "numberingSystems": "latn" } } }),
+        ] {
+            let mut languages = Languages::default();
+            let mut data = english().clone();
+            data["numberingSystems"] = systems.clone();
+            let mut map = serde_json::Map::new();
+            map.insert("xx".into(), data);
+            languages.add(map);
+            assert!(!languages.supported("xx"), "{systems}");
+        }
     }
 
     #[test]
