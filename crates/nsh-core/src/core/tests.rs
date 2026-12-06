@@ -28124,6 +28124,36 @@ mod views {
         )))
     }
 
+    /// 100 rows in a zoomable scroll view, which culls nothing.
+    #[component]
+    fn ZoomedRows() -> impl IntoElement {
+        let items = signal((0..100u32).collect::<Vec<_>>());
+        scroll()
+            .h(px(100.0))
+            .zoom_range(1.0, 3.0)
+            .child(view().child(each(
+                items,
+                |n| *n,
+                |item, _| {
+                    let n = item.get_untracked();
+                    MADE_ROWS.with(|m| m.borrow_mut().push(n));
+                    view().h(px(20.0)).child(text(format!("row {n}")))
+                },
+            )))
+    }
+
+    #[test]
+    fn each_in_a_scroll_view_that_culls_nothing_makes_every_row() {
+        MADE_ROWS.with(|m| m.borrow_mut().clear());
+        let mut c = core();
+        c.mount_root(&Root::new::<ZoomedRows>(|| ()));
+        c.commit();
+        let mut made = MADE_ROWS.with(|m| m.borrow().clone());
+        made.sort_unstable();
+        assert_eq!(made, (0..100).collect::<Vec<_>>());
+        assert!(!c.has_due_answers());
+    }
+
     #[test]
     fn each_in_a_scroll_view_makes_rows_as_they_come_near() {
         MADE_ROWS.with(|m| m.borrow_mut().clear());

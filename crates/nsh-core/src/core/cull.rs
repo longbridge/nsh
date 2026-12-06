@@ -860,10 +860,13 @@ impl<M: TextEngine> Core<M> {
     /// View `id`, new, stands in for a row of a Rust `each` that `row`
     /// makes (`ElKind::RowPlaceholder`).
     pub(super) fn row_placeholder(&mut self, id: crate::NodeId, row: std::rc::Rc<dyn Fn()>) {
-        let Ok(key) = self.key(id) else { return };
-        self.placeholder(key);
-        if self.nodes[key as usize].placeholder {
-            self.rust_rows.insert(id, row);
+        match self.key(id) {
+            Ok(key) if self.nodes[key as usize].kind == Kind::View => {
+                self.placeholder(key);
+                self.rust_rows.insert(id, row);
+            }
+            // Not a view that can wait: its row is made now.
+            _ => self.rust_asked.push(row),
         }
     }
 
