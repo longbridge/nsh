@@ -261,10 +261,13 @@ fn content(rv: Rv) -> impl IntoElement {
         }
     })
     // A right click opens the edit menu at the pointer (the desktops).
+    // An app's own menu around the editor (a `ContextMenu`, an
+    // `onContextMenu`) takes it first.
     .when(desktop, |v| {
-        v.on_context_menu(move |e: &ContextMenuEvent| {
-            secondary.secondary_press(e.position, e.page_position)
-        })
+        v.__context_menu_fallback(true)
+            .on_context_menu(move |e: &ContextMenuEvent| {
+                secondary.secondary_press(e.position, e.page_position)
+            })
     })
     .on(EventKind::Press, move |p: &EventPayload| {
         if desktop {

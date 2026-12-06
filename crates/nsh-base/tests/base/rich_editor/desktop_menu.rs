@@ -78,3 +78,48 @@ fn a_read_only_editor_s_menu_copies_and_selects_all() {
     app.right_click(&format!("text:{LINE}")).unwrap();
     assert_eq!(labels(&app), ["Copy"]);
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct WrappedProps {
+    session: Option<EditorSession>,
+}
+
+/// An editor in a view with the app's own `onContextMenu`: it counts the
+/// right clicks it hears.
+#[component]
+fn Wrapped(props: WrappedProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let heard = signal(0);
+    view()
+        .child(
+            view()
+                .on_context_menu(move |_: &ContextMenuEvent| heard.set(heard.get() + 1))
+                .child(
+                    view()
+                        .w(px(600.0))
+                        .h(px(400.0))
+                        .child(rich_editor().editor(session).size_full()),
+                ),
+        )
+        .child(text(move || format!("App menu {}", heard.get())))
+}
+
+#[test]
+fn an_app_s_menu_around_the_editor_takes_the_right_click() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Wrapped>(move || {
+            WrappedProps {
+                session: Some(session(paragraphs(&[LINE]))),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:App menu 0").unwrap();
+    app.right_click(&format!("text:{LINE}")).unwrap();
+    see(&mut app, "App menu 1");
+    // The app's listener heard it: the editor opened no menu of its own.
+    assert!(app.menu().is_none());
+}
