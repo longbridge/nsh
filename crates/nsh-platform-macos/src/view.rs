@@ -4278,6 +4278,14 @@ impl NshView {
     /// around it is `visibility: hidden`. `display: none` (an empty frame
     /// on each view it holds) hides no NSView, so AppKit's key view loop
     /// still holds them.
+    ///
+    /// A disabled view around it takes it out too, the fields in it
+    /// included: a disabled view's subtree is no stop of Tab, as in the
+    /// headless runner, the GTK host and a browser's disabled `fieldset`,
+    /// and a focus inside leaves it as it is disabled
+    /// ([`crate::input::release_hidden_focus`]). The view's own `disabled`
+    /// is left to its caller (a stop's [`nsh_core::ViewProps::focus_stop`],
+    /// an input's field).
     pub(crate) fn seen_by_keys(&self) -> bool {
         let size = self.state().frame.size;
         if size.width <= Points(0.0) || size.height <= Points(0.0) {
@@ -4285,8 +4293,14 @@ impl NshView {
         }
         let mut at = Some(self.clone());
         while let Some(view) = at {
-            if view.state().style.hidden || view.state().modal_exiting {
-                return false;
+            {
+                let state = view.state();
+                if state.style.hidden
+                    || state.modal_exiting
+                    || (state.props.accessibility.state.disabled && view != *self)
+                {
+                    return false;
+                }
             }
             at = view.parent_view();
         }

@@ -29,6 +29,8 @@ mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
 #[cfg(target_os = "macos")]
+mod disabled_region_tab;
+#[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
 mod embedded_scroll;
@@ -278,6 +280,8 @@ fn main() {
                 input_line_height::run();
             } else if std::env::var_os("NSH_INPUT_TAB_STOPS_CHECK_ONLY").is_some() {
                 input_tab_stops::run();
+            } else if std::env::var_os("NSH_DISABLED_REGION_TAB_CHECK_ONLY").is_some() {
+                disabled_region_tab::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -399,6 +403,7 @@ fn main() {
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
+                disabled_region_tab::run();
                 input_clip::run();
                 image_filter_transition::run();
                 image_natural_size::run();
