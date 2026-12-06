@@ -829,6 +829,27 @@ const CONTINUOUS_REACH = 1.528;
 /** The `superellipse()` that at that reach passes where a circle of radius 1 does on the diagonal. */
 const CONTINUOUS_SUPERELLIPSE = 1.7;
 
+/** The largest SVG (in UTF-16 units) shown from a `data:` URL, an icon's
+ * size; a larger one is a blob URL, kept out of the CSS rules (never
+ * removed) a tint's mask is written in. */
+const SVG_DATA_URL_MAX = 4 * 1024;
+
+/** A browser URL for in-memory image `data` (an SVG's text, or bytes) of
+ * media type `type`. A small SVG is a `data:` URL: the browser draws one in
+ * the frame that first shows it, where a `blob:` URL (even one already
+ * decoded) paints a frame or two later (#4578). Others are blob URLs. */
+function inlineUrl(data, type) {
+  if (typeof data === "string" && type === "image/svg+xml" && data.length <= SVG_DATA_URL_MAX) {
+    return `data:image/svg+xml,${encodeURIComponent(data)}`;
+  }
+  return URL.createObjectURL(new Blob([data], { type }));
+}
+
+/** Frees `url`, made by `inlineUrl`: a `data:` URL holds nothing to free. */
+function revokeInlineUrl(url) {
+  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
 /** The class of CSS text `text` (as the engine names them), defined when
  * new; `weight` repeats it in the selector, over the views' style classes. */
 function cssClass(text, weight = 2) {
@@ -1404,11 +1425,11 @@ class Player {
     // Views removed by the batch being applied (`finishRemovals`).
     this.removals = [];
     this.images = new Map();
-    // Browser blob URLs of the in-memory images (`data:` URIs, blobs) the
-    // views show, by the source's URI (`image_bytes`).
+    // Browser URLs of the in-memory images (`data:` URIs, blobs) the views
+    // show, by the source's URI (`image_bytes`): see `inlineUrl`.
     this.inlineImages = new Map();
     // `svg()`s drawn in their text color: the SVG's text by its address
-    // (a promise while it loads), and its blob URL by address and color
+    // (a promise while it loads), and its URL by address and color
     // (`svgInColor`).
     this.svgTexts = new Map();
     this.coloredSvgs = new Map();
@@ -1510,23 +1531,21 @@ class Player {
         image_bytes: (up, ul, dp, dl) => {
           const uri = this.str(up, ul);
           const old = this.inlineImages.get(uri);
-          if (old) URL.revokeObjectURL(old);
           // The key names the media type (`data:<type>;nsh-key=…`): browsers
           // draw an SVG blob only with its type.
           const type = uri.startsWith("data:") ? uri.slice(5, uri.indexOf(";")) : "";
-          const blob = URL.createObjectURL(new Blob([this.bytes(dp, dl).slice()], { type }));
-          if (old) this.forgetColoredSvgs(old);
-          this.inlineImages.set(uri, blob);
-          if (type === "image/svg+xml") this.svgTexts.set(blob, new TextDecoder().decode(this.bytes(dp, dl)));
+          const bytes = this.bytes(dp, dl);
+          const text = type === "image/svg+xml" ? new TextDecoder().decode(bytes) : null;
+          const url = inlineUrl(text ?? bytes.slice(), type);
+          this.inlineImages.set(uri, url);
+          if (old && old !== url) this.forgetInlineUrl(old);
+          if (text !== null) this.svgTexts.set(url, text);
         },
         release_image: (p, l) => {
           const uri = this.str(p, l);
           const url = this.inlineImages.get(uri);
-          if (url) {
-            URL.revokeObjectURL(url);
-            this.forgetColoredSvgs(url);
-          }
           this.inlineImages.delete(uri);
+          if (url) this.forgetInlineUrl(url);
         },
         submit: (p, l) => {
           const batch = JSON.parse(this.str(p, l));
@@ -4141,7 +4160,8 @@ class Player {
    * then faded out over `fadeDuration`), `blurRadius` (a CSS blur) and
    * `objectPosition` (CSS's, empty for the center).
    * Any URL the browser loads works: `asset:/` and http(s); `data:` URIs and
-   * `blob:` URLs arrive as bytes (`image_bytes`) and show as browser blob URLs.
+   * `blob:` URLs arrive as bytes (`image_bytes`) and show from browser URLs
+   * (`inlineUrl`).
    */
   op_img([, id, uri, mode, placeholder, blur, fade, position, color]) {
     const el = this.view(id);
@@ -4219,7 +4239,7 @@ class Player {
     this.applyTint(el);
   }
 
-  /** `src`, an SVG, with its `currentColor` painted `color`: its blob URL,
+  /** `src`, an SVG, with its `currentColor` painted `color`: its URL,
    * or a promise while its text loads. An SVG without `currentColor`, or
    * one that does not load as text, is `src` itself. */
   svgInColor(src, color) {
@@ -4238,7 +4258,7 @@ class Player {
     }
     const make = (text) => {
       const url = /currentcolor/i.test(text)
-        ? URL.createObjectURL(new Blob([text.replace(/currentcolor/gi, color)], { type: "image/svg+xml" }))
+        ? inlineUrl(text.replace(/currentcolor/gi, color), "image/svg+xml")
         : src;
       this.coloredSvgs.set(key, url);
       return url;
@@ -4250,13 +4270,22 @@ class Player {
     });
   }
 
+  /** Frees in-memory image URL `url`, no longer a source's, with its
+   * colored copies: unless another source has the same `data:` URL (the
+   * same SVG). */
+  forgetInlineUrl(url) {
+    for (const other of this.inlineImages.values()) if (other === url) return;
+    revokeInlineUrl(url);
+    this.forgetColoredSvgs(url);
+  }
+
   /** Drops the colored copies of in-memory SVG `blob`, released. */
   forgetColoredSvgs(blob) {
     this.svgTexts.delete(blob);
     const prefix = `${blob}\n`;
     for (const [key, url] of this.coloredSvgs) {
       if (!key.startsWith(prefix)) continue;
-      if (url !== blob) URL.revokeObjectURL(url);
+      if (url !== blob) revokeInlineUrl(url);
       this.coloredSvgs.delete(key);
     }
   }
