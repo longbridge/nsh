@@ -933,26 +933,16 @@ public class NshView extends FrameLayout {
         if (handle == 0) return;
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
-            int barsTop, barsRight, barsBottom, barsLeft, keyboardBottom = 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                barsTop = bars.top;
-                barsRight = bars.right;
-                barsBottom = bars.bottom;
-                barsLeft = bars.left;
-                keyboardBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
-            } else {
-                barsTop = insets.getSystemWindowInsetTop();
-                barsRight = insets.getSystemWindowInsetRight();
-                barsBottom = insets.getSystemWindowInsetBottom();
-                barsLeft = insets.getSystemWindowInsetLeft();
-            }
+            int[] bars = SafeInsets.from(insets);
+            int keyboardBottom = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                    : 0;
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
-            top = Math.max(0, barsTop - gapTop);
-            right = Math.max(0, barsRight - gapRight);
-            bottom = Math.max(0, barsBottom - gapBottom);
-            left = Math.max(0, barsLeft - gapLeft);
+            top = Math.max(0, bars[0] - gapTop);
+            right = Math.max(0, bars[1] - gapRight);
+            bottom = Math.max(0, bars[2] - gapBottom);
+            left = Math.max(0, bars[3] - gapLeft);
             // How far the keyboard reaches into the view (like UIKit: the
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
@@ -1551,25 +1541,13 @@ public class NshView extends FrameLayout {
      * them, without the host's additional insets.
      */
     private int[] barsInView(WindowInsets insets) {
-        int top, right, bottom, left;
-        if (Build.VERSION.SDK_INT >= 30) {
-            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            top = bars.top;
-            right = bars.right;
-            bottom = bars.bottom;
-            left = bars.left;
-        } else {
-            top = insets.getSystemWindowInsetTop();
-            right = insets.getSystemWindowInsetRight();
-            bottom = insets.getSystemWindowInsetBottom();
-            left = insets.getSystemWindowInsetLeft();
-        }
+        int[] bars = SafeInsets.from(insets);
         int[] gaps = gaps();
         return new int[] {
-            Math.max(0, top - gaps[1]),
-            Math.max(0, right - gaps[2]),
-            Math.max(0, bottom - gaps[3]),
-            Math.max(0, left - gaps[0]),
+            Math.max(0, bars[0] - gaps[1]),
+            Math.max(0, bars[1] - gaps[2]),
+            Math.max(0, bars[2] - gaps[3]),
+            Math.max(0, bars[3] - gaps[0]),
         };
     }
 
