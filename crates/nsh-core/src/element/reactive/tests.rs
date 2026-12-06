@@ -176,6 +176,24 @@ fn a_computation_disposed_while_it_runs_stops_quietly() {
 }
 
 #[test]
+fn a_live_run_reading_a_disposed_node_is_still_a_failure() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (gone_owner, gone) = create_root(|| signal(0));
+    gone_owner.dispose();
+    let (_, ()) = create_root(|| {
+        computed(move || gone.get());
+    });
+    let failures = runtime.take_failures();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].1.contains("after its owner was disposed"),
+        "{}",
+        failures[0].1
+    );
+}
+
+#[test]
 #[should_panic(expected = "after its owner was disposed")]
 fn reading_a_disposed_signal_panics() {
     let runtime = Runtime::default();
