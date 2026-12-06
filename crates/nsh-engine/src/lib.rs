@@ -4911,6 +4911,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     return true;
                 }
             }
+            // A built-in menu yields to the app's around it, to a JS
+            // listener as to a Rust one.
+            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.

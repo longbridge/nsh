@@ -6348,6 +6348,26 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// The node an event on `id` goes to, and its payload: a context menu
+    /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
+    /// goes to the app's listener around it, a JS handler as a Rust one
+    /// (the engine hands JS the events no component took, on the node it
+    /// names). Any other event stays.
+    pub fn event_target(
+        &self,
+        id: NodeId,
+        kind: EventKind,
+        payload: EventPayload,
+    ) -> (NodeId, EventPayload) {
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = &payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return (outer, EventPayload::ContextMenu(event));
+        }
+        (id, payload)
+    }
+
     /// Whether node `id` has a listener for `event` (a JS handler or a Rust
     /// component's), as the platform sees it mounted. The engine skips
     /// nodes without one when it fans a key notification out.
