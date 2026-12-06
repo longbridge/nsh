@@ -71,6 +71,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return id;
     }
 
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
     /** Attachments are placed by the core (`Box.place`). */
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {}

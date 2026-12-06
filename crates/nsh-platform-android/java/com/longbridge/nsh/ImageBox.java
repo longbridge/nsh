@@ -78,9 +78,17 @@ final class ImageBox extends View implements Node {
         setBackground(decor);
     }
 
+    Mounter mounter;
+
     @Override
     public int nodeId() {
         return id;
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        if (mounter != null) mounter.keyframeVisibility(id, isVisible);
     }
 
     @Override

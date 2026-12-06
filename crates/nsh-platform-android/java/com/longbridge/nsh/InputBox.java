@@ -1225,4 +1225,10 @@ final class InputBox extends FrameLayout implements Node {
     public int nodeId() {
         return id;
     }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
 }
