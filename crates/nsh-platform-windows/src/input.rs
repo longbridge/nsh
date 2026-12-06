@@ -1817,7 +1817,7 @@ fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
         let field = view.state().kind == ViewKind::Input;
         // A field in a `display: none` view has no area, as a custom stop
         // there has none (`keyboard::has_area`).
-        ((field && crate::keyboard::has_area(view)) || crate::keyboard::is_stop(view))
+        (field && crate::keyboard::has_area(view)) || crate::keyboard::is_stop(view)
     }));
 }
 
