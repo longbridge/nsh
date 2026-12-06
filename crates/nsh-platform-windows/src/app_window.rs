@@ -180,6 +180,46 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
 }
 
+/// The window F11 takes to full screen or back: the one the key went to
+/// (the window of the surface's input root, or the main window `host` for
+/// the surface's own root), if it can ([`full_screen_eligible`]). Never
+/// another window: F11 in a dialog toggles neither its parent nor a
+/// sibling.
+pub(crate) fn full_screen_target(surface: &Surface, host: HWND) -> Option<HWND> {
+    let id = surface.input_root().id();
+    let hwnd = if id == ROOT_ID {
+        host
+    } else {
+        hwnd_of(surface, id)?
+    };
+    full_screen_eligible(hwnd).then_some(hwnd)
+}
+
+/// Whether F11 may take `hwnd` to full screen: an enabled, shown top-level
+/// window the app lets be resized and maximized (not a dialog, a panel or
+/// a popup, unless the app made it maximizable, nor a window a modal one
+/// disabled). One already in full screen and still shown may always go
+/// back.
+fn full_screen_eligible(hwnd: HWND) -> bool {
+    // SAFETY: plain queries; a window that is gone is neither.
+    let shown = unsafe {
+        IsWindowEnabled(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    };
+    if !shown {
+        return false;
+    }
+    if crate::window::is_full_screen(hwnd) {
+        return true;
+    }
+    crate::window_state::top_level(hwnd)
+        && crate::window::shell(hwnd).is_none_or(|shell| {
+            let attrs = shell.attrs();
+            attrs.resizable && attrs.maximizable && attrs.focusable
+        })
+}
+
 /// Every native window the app currently has open on `surface`.
 pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()
@@ -1972,6 +2012,67 @@ mod tests {
         hwnd_of(surface, id).unwrap()
     }
 
+    /// F11 toggles the window the key went to, and only it: the main
+    /// window while another of the app's is open, that other window, and
+    /// in a dialog nothing (the key goes on to the app), not the dialog's
+    /// disabled parent nor a sibling.
+    #[test]
+    fn f11_toggles_the_window_the_key_went_to() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        crate::app::install_shortcuts(&app);
+        let surface = app.surface();
+        let host = app.hwnd();
+        let other = open_test_window(surface, 7, None);
+        let parent = open_test_window(surface, 8, None);
+        let dialog = open_test_window(surface, 9, Some(8));
+        for hwnd in [host, other, parent, dialog] {
+            // SAFETY: the test's own windows.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let f11 = || crate::input::KeyEvent {
+            vk: 0x7A,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let full = |hwnds: &[HWND]| -> Vec<bool> {
+            hwnds
+                .iter()
+                .map(|&h| crate::window::is_full_screen(h))
+                .collect()
+        };
+        let all = [host, other, parent, dialog];
+        // In the main window (the surface's own root).
+        let main_in = (crate::input::key(surface, f11()), full(&all));
+        let main_out = (crate::input::key(surface, f11()), full(&all));
+        // In another of the app's windows.
+        let (other_in, other_out) = {
+            let _input = enter(surface, 7).unwrap();
+            let other_in = (crate::input::key(surface, f11()), full(&all));
+            (other_in, (crate::input::key(surface, f11()), full(&all)))
+        };
+        // In a dialog, which cannot go full screen.
+        let in_dialog = {
+            let _input = enter(surface, 9).unwrap();
+            let target = full_screen_target(surface, host);
+            // Unhandled: it goes on to the app.
+            (target, crate::input::key(surface, f11()), full(&all))
+        };
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(host) };
+        assert_eq!(main_in, (true, vec![true, false, false, false]));
+        assert_eq!(main_out, (true, vec![false; 4]));
+        assert_eq!(other_in, (true, vec![false, true, false, false]));
+        assert_eq!(other_out, (true, vec![false; 4]));
+        assert_eq!(in_dialog, (None, false, vec![false; 4]));
+    }
+
     #[test]
     fn removing_a_modal_window_reenables_its_parent() {
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
@@ -2877,6 +2978,7 @@ mod tests {
     #[test]
     fn window_frame_releases_swap_borrow_before_items_placed() {
         use std::rc::Weak;
+
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 
         struct ProbeHosted {
