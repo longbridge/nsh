@@ -124,12 +124,7 @@ impl WebTextEngine {
         if let Some(&m) = self.metrics.borrow().get(font) {
             return m;
         }
-        let (ascent, descent) = ffi::font_metrics(font);
-        let m = if ascent > 0.0 {
-            (ascent, descent)
-        } else {
-            (size * 0.93, size * 0.24)
-        };
+        let m = line_extents(font, size);
         self.metrics.borrow_mut().insert(font.clone(), m);
         m
     }
@@ -1300,16 +1295,31 @@ impl TextEngine for WebTextEngine {
         let lines = &lines[..shown];
         let mut width = lines.iter().fold(0.0f32, |w, l| w.max(l.width + l.indent));
         // A clamp's last line inside its paragraph holds the rest of it,
-        // cut at the box (`layout`).
+        // cut at the box (`layout`). One that ends its paragraph (lines
+        // follow after a break, the only way lines end without a width)
+        // is whole, but `layout` still ends it with an ellipsis: the box
+        // has room for it, or the ellipsis would cut into the line's own
+        // words.
         if shown < broken.lines.len()
             && prepared.ellipsize != EllipsizeMode::Clip
-            && let (Some(max), Some(last)) = (max_width, lines.last())
-            && broken
-                .atoms(prepared)
-                .get(last.end)
-                .is_some_and(|a| a.kind != AtomKind::Newline)
+            && let Some(last) = lines.last()
         {
-            width = max;
+            let atoms = broken.atoms(prepared);
+            if let Some(max) = max_width
+                && atoms
+                    .get(last.end)
+                    .is_some_and(|a| a.kind != AtomKind::Newline)
+            {
+                width = max;
+            } else {
+                let style = last
+                    .end
+                    .checked_sub(1)
+                    .and_then(|i| atoms.get(i))
+                    .map_or(0, |a| a.style);
+                let ellipsis = self.run_width(&prepared.styles[style as usize], "…");
+                width = width.max(last.width + last.indent + ellipsis);
+            }
         }
         let height: f32 = lines.iter().map(|l| l.height).sum();
         let width = match max_width {
@@ -1702,6 +1712,24 @@ pub(crate) fn canvas_width(font: &nsh_core::canvas::CanvasFont, text: &str) -> f
     match css::font_variant_numeric(font.variant) {
         Some(numeric) => ffi::measure_numeric_text(&css, &numeric, text),
         None => ffi::measure_text(&css, text),
+    }
+}
+
+/// Canvas `measureText`'s font box: the ascent and descent of `font`'s line,
+/// as text lays it out.
+#[cfg(feature = "browser-core")]
+pub(crate) fn canvas_extent(font: &nsh_core::canvas::CanvasFont) -> (f32, f32) {
+    line_extents(&crate::canvas::font(font), font.size.0)
+}
+
+/// The ascent and descent of a line in the CSS `font` of `size`: the
+/// browser's, or a share of the size while it has none (the face not loaded).
+fn line_extents(font: &str, size: f32) -> (f32, f32) {
+    let (ascent, descent) = ffi::font_metrics(font);
+    if ascent > 0.0 {
+        (ascent, descent)
+    } else {
+        (size * 0.93, size * 0.24)
     }
 }
 

@@ -157,6 +157,10 @@ const REFRESH_SPACE = 56;
  * `input::PAN_SLOP`): less than the browsers' own, so the move that
  * decides comes before they start scrolling. */
 const PAN_SLOP = 6;
+/** One Ctrl + wheel notch's scale and size in points (`ZOOM_STEP` and
+ * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
+const ZOOM_STEP = 1.1;
+const ZOOM_NOTCH = 48;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
  * edge a press grabs (points), and how long a shown bar stays (ms). */
 const BAR_THICK = 4;
@@ -690,6 +694,12 @@ function clipChars(text, max) {
   return text.slice(0, end);
 }
 
+/** Selects `field`'s text. An email field has no ranges, and throws on one: all of it, or nothing. */
+function setFieldSelection(field, start, end) {
+  if (field.type !== "email") field.setSelectionRange(start, end);
+  else if (start === 0 && end === field.value.length) field.select();
+}
+
 /**
  * The key of a key event as `nsh_key` takes it (-1: none): the character
  * it types without modifiers, or, when Shift or Option change it or the
@@ -818,6 +828,27 @@ const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape"
 const CONTINUOUS_REACH = 1.528;
 /** The `superellipse()` that at that reach passes where a circle of radius 1 does on the diagonal. */
 const CONTINUOUS_SUPERELLIPSE = 1.7;
+
+/** The largest SVG (in UTF-16 units) shown from a `data:` URL, an icon's
+ * size; a larger one is a blob URL, kept out of the CSS rules (never
+ * removed) a tint's mask is written in. */
+const SVG_DATA_URL_MAX = 4 * 1024;
+
+/** A browser URL for in-memory image `data` (an SVG's text, or bytes) of
+ * media type `type`. A small SVG is a `data:` URL: the browser draws one in
+ * the frame that first shows it, where a `blob:` URL (even one already
+ * decoded) paints a frame or two later (#4578). Others are blob URLs. */
+function inlineUrl(data, type) {
+  if (typeof data === "string" && type === "image/svg+xml" && data.length <= SVG_DATA_URL_MAX) {
+    return `data:image/svg+xml,${encodeURIComponent(data)}`;
+  }
+  return URL.createObjectURL(new Blob([data], { type }));
+}
+
+/** Frees `url`, made by `inlineUrl`: a `data:` URL holds nothing to free. */
+function revokeInlineUrl(url) {
+  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
 
 /** The class of CSS text `text` (as the engine names them), defined when
  * new; `weight` repeats it in the selector, over the views' style classes. */
@@ -1394,11 +1425,11 @@ class Player {
     // Views removed by the batch being applied (`finishRemovals`).
     this.removals = [];
     this.images = new Map();
-    // Browser blob URLs of the in-memory images (`data:` URIs, blobs) the
-    // views show, by the source's URI (`image_bytes`).
+    // Browser URLs of the in-memory images (`data:` URIs, blobs) the views
+    // show, by the source's URI (`image_bytes`): see `inlineUrl`.
     this.inlineImages = new Map();
     // `svg()`s drawn in their text color: the SVG's text by its address
-    // (a promise while it loads), and its blob URL by address and color
+    // (a promise while it loads), and its URL by address and color
     // (`svgInColor`).
     this.svgTexts = new Map();
     this.coloredSvgs = new Map();
@@ -1478,11 +1509,11 @@ class Player {
         measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
         text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
-          const input = new Uint32Array(this.wasm.memory.buffer, rp, count * 2);
+          const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
           const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges);
           // DOM layout cannot grow wasm memory, so this view stays valid.
-          const output = new Float32Array(this.wasm.memory.buffer, op, count * 2);
+          const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
         },
         font_ascent: (fp, fl) => this.metrics(this.str(fp, fl))[0],
@@ -1500,23 +1531,21 @@ class Player {
         image_bytes: (up, ul, dp, dl) => {
           const uri = this.str(up, ul);
           const old = this.inlineImages.get(uri);
-          if (old) URL.revokeObjectURL(old);
           // The key names the media type (`data:<type>;nsh-key=…`): browsers
           // draw an SVG blob only with its type.
           const type = uri.startsWith("data:") ? uri.slice(5, uri.indexOf(";")) : "";
-          const blob = URL.createObjectURL(new Blob([this.bytes(dp, dl).slice()], { type }));
-          if (old) this.forgetColoredSvgs(old);
-          this.inlineImages.set(uri, blob);
-          if (type === "image/svg+xml") this.svgTexts.set(blob, new TextDecoder().decode(this.bytes(dp, dl)));
+          const bytes = this.bytes(dp, dl);
+          const text = type === "image/svg+xml" ? new TextDecoder().decode(bytes) : null;
+          const url = inlineUrl(text ?? bytes.slice(), type);
+          this.inlineImages.set(uri, url);
+          if (old && old !== url) this.forgetInlineUrl(old);
+          if (text !== null) this.svgTexts.set(url, text);
         },
         release_image: (p, l) => {
           const uri = this.str(p, l);
           const url = this.inlineImages.get(uri);
-          if (url) {
-            URL.revokeObjectURL(url);
-            this.forgetColoredSvgs(url);
-          }
           this.inlineImages.delete(uri);
+          if (url) this.forgetInlineUrl(url);
         },
         submit: (p, l) => {
           const batch = JSON.parse(this.str(p, l));
@@ -1921,11 +1950,11 @@ class Player {
   // Memory --------------------------------------------------------------
 
   str(ptr, len) {
-    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr, len));
+    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
 
   bytes(ptr, len) {
-    return new Uint8Array(this.wasm.memory.buffer, ptr, len);
+    return new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0);
   }
 
   /**
@@ -1993,7 +2022,7 @@ class Player {
     const passed = strings.map((s) => {
       const data = typeof s === "string" ? encoder.encode(s) : s;
       const ptr = this.wasm.nsh_alloc(data.length);
-      new Uint8Array(this.wasm.memory.buffer, ptr, data.length).set(data);
+      new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, data.length).set(data);
       return [ptr, data.length];
     });
     try {
@@ -2008,7 +2037,7 @@ class Player {
    * this way, as the one copy in WebAssembly. */
   give(bytes) {
     const ptr = this.wasm.nsh_alloc(bytes.length);
-    new Uint8Array(this.wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, bytes.length).set(bytes);
     return ptr;
   }
 
@@ -2026,8 +2055,8 @@ class Player {
         files[i] = null;
         const ptr = this.give(bytes);
         // After `give`: growing the memory detaches the views made before.
-        const view = new DataView(this.wasm.memory.buffer, table, size);
-        view.setUint32(i * 8, ptr, true);
+        const view = new DataView(this.wasm.memory.buffer, table >>> 0, size);
+        view.setUint32(i * 8, ptr >>> 0, true);
         view.setUint32(i * 8 + 4, bytes.length, true);
       }
       return f(table, files.length);
@@ -2219,6 +2248,7 @@ class Player {
       this.syncTitleSoon();
     }
     this.app = (this.app ?? 0) + 1;
+    this.notifications?.clear();
     const root = this.root;
     root.textContent = "";
     root.append(this.live);
@@ -2285,25 +2315,34 @@ class Player {
    * first: a side module, or an export of a module published whole.
    */
   async loadData(name) {
-    // A part of nsh/base a Rust app made a component of by name, or the
-    // shaders of a Rust app (`feature:shader`): its side module, or its
-    // gate in a module published whole; then the engine makes or draws
-    // what waited for it. Nothing comes back on failure: the component or
-    // shader keeps showing nothing, and the next one asks again.
+    // A part of nsh/base a Rust app made a component of by name, the
+    // shaders of a Rust app (`feature:shader`) or the WOFF decoder a font
+    // needs (`feature:woff`): its side module, or its gate in a module
+    // published whole; then the engine makes or draws what waited for it.
+    // Nothing comes back on failure: the component or shader keeps showing
+    // nothing, and the next one asks again; the fonts that waited are
+    // refused, unless a font asked for the decoder again meanwhile (they
+    // then wait for that load).
     const lazy = /^(part|feature):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
       const after = () => this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));
-      try {
-        if (this.options.sides?.[gate]) await this.loadSide(gate, this.options.sides);
-        else this.wasm[gate]?.();
-        after();
-      } catch (err) {
-        console.warn("[nsh]", `${err.message ?? err} (${gate})`);
-        // The runtime asks for a feature once at a time: it may ask again.
-        if (lazy[1] === "feature") after();
-      }
-      return;
+      const load = (async () => {
+        try {
+          if (this.options.sides?.[gate]) await this.loadSide(gate, this.options.sides);
+          else this.wasm[gate]?.();
+          after();
+        } catch (err) {
+          console.warn("[nsh]", `${err.message ?? err} (${gate})`);
+          // The runtime asks for a feature once at a time: it may ask again.
+          if (lazy[1] === "feature") after();
+        }
+      })();
+      // Fonts registered as the app starts wait for the decoder: like a
+      // face that loads, it holds the first frame back (`fontLoading`),
+      // and so do the faces registered once it is there.
+      if (gate === "nsh_feature_woff") this.fontLoading(load);
+      return load;
     }
     const url = this.data?.[name] ?? new URL(`nsh-${name}.bin`, import.meta.url);
     let bytes = null;
@@ -2369,7 +2408,10 @@ class Player {
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
     for (const layer of this.frameLayers ?? []) layer.remove();
     this.frameLayers?.clear();
-    if (this.viewportDialogs) this.dialogs = [];
+    // The next app starts with no alert of the replaced one's, inside the
+    // container or over the window: the engine that asked is gone, so none
+    // gets `onDialog`.
+    this.dialogs = [];
     this.viewportObserver?.disconnect();
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
@@ -2785,6 +2827,11 @@ class Player {
     if (this.readingHosts?.size) this.orderReading();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
+    if (this.focusing?.size) {
+      const focusing = this.focusing;
+      this.focusing = null;
+      for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
+    }
     if (this.autoFocusing?.size) this.focusAppeared();
   }
 
@@ -2995,7 +3042,10 @@ class Player {
     const host = parent._layer ?? parent;
     // Appended children stay under a border drawn over them.
     const last = host._borderOver && host._border?.parentNode === host ? host._border : null;
+    const wasOff = this.keysOff(child);
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
+    // Into or out of a disabled view: its stops follow (`keysOff`).
+    if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
     if (this.leftPlaying?.size) this.videosBack(child);
     this.showHosted(child);
     this.readingChanged(host);
@@ -3154,7 +3204,10 @@ class Player {
     const emptied = el._kind === "stack" && el._frame && !(el._frame[2] > 0 && el._frame[3] > 0) !== !(w > 0 && h > 0);
     const seen = this.seenByKeys(el);
     el._frame = [x, y, w, h];
-    if (resized && el._kind === "scroll") this.scrollFits(el);
+    if (resized && el._kind === "scroll") {
+      this.scrollFits(el);
+      this.snapMarkers(el);
+    }
     // No size: nothing of its own shows (`.nsh-empty`).
     el.classList.toggle("nsh-empty", !(w > 0 && h > 0));
     if (emptied) this.syncHistorySoon();
@@ -3539,7 +3592,7 @@ class Player {
    */
   linkStops(el) {
     const p = el._props;
-    const reach = this.seenByKeys(el) && !p?.disabled && !p?.hidden;
+    const reach = this.seenByKeys(el) && !this.keysOff(el) && !p?.hidden;
     for (const link of el._links ?? []) {
       const stop = reach && link.stop && PRESS_EVENTS.some((e) => link.events.has(e));
       link.parts?.forEach((part, i) => {
@@ -3626,7 +3679,14 @@ class Player {
   op_e([, id, events]) {
     const el = this.view(id);
     if (!el) return;
+    const listened = el === this.root && el._events?.has("onBackPress");
     el._events = new Set(events);
+    if (el === this.root && listened !== el._events.has("onBackPress")) {
+      // The app started or stopped hearing the back button: its entry
+      // (`holdsBack`) comes or goes.
+      if (!listened) this.backLetGo = false;
+      this.syncHistorySoon();
+    }
     if (el._events.has("onMouseMove")) this.mouseTracked.add(id);
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
@@ -3733,6 +3793,7 @@ class Player {
     el = this.retag(el, elementTag(props));
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
+    const wasOff = !!el._props?.disabled;
     el._props = props;
     // A shown overlay's place in the Tab order (`overlayTab`).
     el._tabAfter = props.tabAfter ?? null;
@@ -3759,7 +3820,9 @@ class Player {
       else el.style.removeProperty("--nsh-slop");
     }
     this.updateFocusable(el);
+    if (el._field) this.fieldStop(el);
     if (el._links) this.linkStops(el);
+    if (wasOff !== !!props.disabled) this.keysOffChanged(el);
     this.updateTouchAction(el);
   }
 
@@ -3789,6 +3852,7 @@ class Player {
     if (el._hoverListeners) this.installHover(next);
     if (el._focusListeners) this.installFocus(next);
     if (el._linkHoverListeners) this.installLinkHover(next);
+    if (el._linkFocusListeners) this.installLinkFocus(next);
     if (tag === "a") next.draggable = false;
     return next;
   }
@@ -3846,18 +3910,23 @@ class Player {
    * decides: pressables (Enter and Space press them) unless `focusable`
    * false, and any `focusable` view, pressable or not (its keys reach it
    * through the app's keymap); never disabled ones, those hidden from
-   * assistive technologies or those with no area (`seenByKeys`). An input's
+   * assistive technologies or those with no area (`seenByKeys`), nor any
+   * in a disabled view (`keysOff`). An input's
    * view is none, `focusable` or pressable: its field is its one stop
    * (`fieldStop`), as on the desktops. */
   updateFocusable(el) {
     const p = el._props;
     const seen = this.seenByKeys(el);
-    const focusable = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !p?.disabled && !p?.hidden && seen;
+    // The walk up (`keysOff`) only for a view that could be a stop.
+    const stop = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !p?.hidden && seen;
+    const native = !el._a11yFocus && el.matches?.(NATIVE_STOPS);
+    const off = (stop || (native && seen)) && this.keysOff(el);
+    const focusable = stop && !off;
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
     // element Tab reaches without a `tabindex` (a link, `web={{ element }}`)
-    // keeps none while it has no area.
-    else if (el._a11yFocus || (!seen && el.matches?.(NATIVE_STOPS))) el.tabIndex = -1;
+    // keeps none while it has no area or is in a disabled view.
+    else if (el._a11yFocus || (native && (!seen || off))) el.tabIndex = -1;
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
@@ -3895,14 +3964,38 @@ class Player {
     return !f || (f[2] > 0 && f[3] > 0);
   }
 
+  /** Whether view `el` or a view it is in is disabled: the keyboard passes
+   * over all of a disabled view, Tab and `focus()` alike, as the core's Tab
+   * order (`tab_neighbor`), Linux and a browser's disabled `fieldset` do. */
+  keysOff(el) {
+    for (let v = el; v && v !== this.root; v = v.parentElement) {
+      if (v._props?.disabled) return true;
+    }
+    return false;
+  }
+
+  /** The keyboard's stops in view `el`'s subtree, after `el` became
+   * disabled or enabled, or `el` itself too (`self`) after it moved in or
+   * out of a disabled view (`keysOff`): each takes its place in Tab again,
+   * and one holding the focus gives it up. */
+  keysOffChanged(el, self = false) {
+    for (const v of self ? [el, ...el.querySelectorAll("*")] : el.querySelectorAll("*")) {
+      if (v._id == null) continue;
+      if (v._pressable || v._props?.focusable || v._a11yFocus || v.matches(NATIVE_STOPS)) this.updateFocusable(v);
+      if (v._field) this.fieldStop(v);
+      if (v._links) this.linkStops(v);
+    }
+  }
+
   /** Input `el`'s field is a Tab stop while its view and its content box
-   * have an area (`seenByKeys`); one that hides with the focus in it gives
-   * the focus up, as a hidden Tab stop does. */
+   * have an area (`seenByKeys`) and neither it nor a view it is in is
+   * disabled (`keysOff`); one that hides or is disabled with the focus in
+   * it gives the focus up, as a hidden Tab stop does. */
   fieldStop(el) {
     const field = el._field;
     if (!field) return;
     const c = el._content;
-    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0));
+    const seen = this.seenByKeys(el) && (!c || (c[2] > 0 && c[3] > 0)) && !this.keysOff(el);
     if (seen) field.removeAttribute("tabindex");
     else field.tabIndex = -1;
     if (!seen && document.activeElement === field) field.blur();
@@ -3945,6 +4038,13 @@ class Player {
    * click; one a click focused becomes keyboard focused. */
   focusPressable(el) {
     if (el.tabIndex !== 0) return;
+    if (el.isConnected === false || el._leftWith) {
+      // A reused popup item may still be detached or leaving with its old
+      // popup when its focus command runs. Focus it after the batch puts it
+      // back and finishes removals; the browser ignores or undoes it now.
+      (this.focusing ??= new Set()).add(el);
+      return;
+    }
     if (document.activeElement === el) {
       if (!el._keyFocus) this.keyFocus(el);
       return;
@@ -4104,7 +4204,8 @@ class Player {
    * then faded out over `fadeDuration`), `blurRadius` (a CSS blur) and
    * `objectPosition` (CSS's, empty for the center).
    * Any URL the browser loads works: `asset:/` and http(s); `data:` URIs and
-   * `blob:` URLs arrive as bytes (`image_bytes`) and show as browser blob URLs.
+   * `blob:` URLs arrive as bytes (`image_bytes`) and show from browser URLs
+   * (`inlineUrl`).
    */
   op_img([, id, uri, mode, placeholder, blur, fade, position, color]) {
     const el = this.view(id);
@@ -4156,12 +4257,19 @@ class Player {
     } else {
       el._srcKey = null;
     }
-    if (el._src === src) return;
+    if (el._src === src) {
+      this.applyTint(el);
+      return;
+    }
     el._src = src;
     el._failed = false;
-    if (el._ph) el._ph.classList.remove("nsh-hidden");
+    if (el._ph) {
+      clearTimeout(el._phTimer);
+      el._ph.classList.remove("nsh-hidden");
+    }
     if (!src) {
       img.removeAttribute("src");
+      this.applyTint(el);
       return;
     }
     // After the batch: its events may come after its props.
@@ -4175,7 +4283,7 @@ class Player {
     this.applyTint(el);
   }
 
-  /** `src`, an SVG, with its `currentColor` painted `color`: its blob URL,
+  /** `src`, an SVG, with its `currentColor` painted `color`: its URL,
    * or a promise while its text loads. An SVG without `currentColor`, or
    * one that does not load as text, is `src` itself. */
   svgInColor(src, color) {
@@ -4184,12 +4292,17 @@ class Player {
     if (done) return done;
     let text = this.svgTexts.get(src);
     if (text === undefined) {
-      text = fetch(src).then((r) => (r.ok ? r.text() : "")).catch(() => "");
+      // A failed download is no text and is not kept; forget it after this
+      // task, though, or `op_img`'s ask as it settles would fetch again.
+      const forget = () => setTimeout(() => this.forgetColoredSvgs(src));
+      text = fetch(src)
+        .then((r) => (r.ok ? r.text() : (forget(), "")))
+        .catch(() => (forget(), ""));
       this.svgTexts.set(src, text);
     }
     const make = (text) => {
       const url = /currentcolor/i.test(text)
-        ? URL.createObjectURL(new Blob([text.replace(/currentcolor/gi, color)], { type: "image/svg+xml" }))
+        ? inlineUrl(text.replace(/currentcolor/gi, color), "image/svg+xml")
         : src;
       this.coloredSvgs.set(key, url);
       return url;
@@ -4201,13 +4314,22 @@ class Player {
     });
   }
 
+  /** Frees in-memory image URL `url`, no longer a source's, with its
+   * colored copies: unless another source has the same `data:` URL (the
+   * same SVG). */
+  forgetInlineUrl(url) {
+    for (const other of this.inlineImages.values()) if (other === url) return;
+    revokeInlineUrl(url);
+    this.forgetColoredSvgs(url);
+  }
+
   /** Drops the colored copies of in-memory SVG `blob`, released. */
   forgetColoredSvgs(blob) {
     this.svgTexts.delete(blob);
     const prefix = `${blob}\n`;
     for (const [key, url] of this.coloredSvgs) {
       if (!key.startsWith(prefix)) continue;
-      if (url !== blob) URL.revokeObjectURL(url);
+      if (url !== blob) revokeInlineUrl(url);
       this.coloredSvgs.delete(key);
     }
   }
@@ -5930,6 +6052,32 @@ class Player {
     }
   }
 
+  /** Safari's touchpad pinches (gesture events) on a view with `pinch`
+   * values: `nsh_transform_gesture` from the start to the end. iOS Safari
+   * sends these for two-finger touches too, which the touch path already
+   * pinches (`startTwoFinger`). */
+  gesturePinch(e, phase) {
+    let p = this.gesturePinchState;
+    if (phase === 0) {
+      this.gesturePinchState = p = null;
+      if (this.gesture) return;
+      for (const q of this.pointers.values()) if (q.pointerType === "touch") return;
+      const view = this.viewOf(e.target);
+      const el = view && this.ancestors(view).find((v) => v._gestures?.pinch);
+      if (!el) return;
+      p = this.gesturePinchState = { el, scale: e.scale ?? 1 };
+    }
+    if (!p) return;
+    if (!p.el.isConnected) {
+      this.gesturePinchState = null;
+      return;
+    }
+    e.preventDefault();
+    p.scale = e.scale ?? p.scale;
+    this.call((w) => w.nsh_transform_gesture(p.el._id, 0, phase, p.scale));
+    if (phase === 2) this.gesturePinchState = null;
+  }
+
   // Pull to refresh (vertical scroll views with `onRefresh`, and
   // `refreshing`): dragged past the top, the content moves down over a
   // spinner; released far enough, it refreshes and keeps room for the
@@ -6114,6 +6262,13 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._ops = ops;
+    // An image whose download failed is asked for again when the app draws
+    // it again, not on every frame an animated value redraws the canvas.
+    for (const [name, uri] of ops) {
+      if (name !== "drawImage") continue;
+      const src = this.asset(uri);
+      if (this.images.get(src)?.failed) this.images.delete(src);
+    }
     this.drawSoon(el);
   }
 
@@ -6373,11 +6528,20 @@ class Player {
         entry.ready = true;
         for (const w of entry.waiting) this.drawSoon(w);
       };
+      // A failed download is not tried again by the draws that follow (an
+      // animated canvas draws every frame): it stays failed until a new
+      // drawing (`op_cv`) forgets it, and the next draw asks again.
+      img.onerror = () => {
+        entry.failed = true;
+        entry.waiting.clear();
+      };
       this.setImageSource(img, uri, src);
       this.images.set(src, entry);
     }
-    if (!entry.ready) entry.waiting.add(el);
-    return entry.ready ? entry.img : null;
+    if (entry.ready) return entry.img;
+    if (entry.failed) return null;
+    entry.waiting.add(el);
+    return null;
   }
 
   // Gestures
@@ -6398,20 +6562,37 @@ class Player {
     if (!el) return;
     let field = el._field;
     const tag = config.multiline ? "TEXTAREA" : "INPUT";
+    // The field the new kind replaces, if any: the text and the edit count
+    // are the user's (the core sends a value only when it changes), and the
+    // selection and the focus move with them, as on iOS and macOS.
+    let restoreFocus = false;
+    let restoreSelection = null;
     if (!field || field.tagName !== tag) {
-      field?.remove();
+      const old = field;
+      const value = old ? old.value : "";
+      const known = old ? old._known : "";
+      const count = old ? old._count : 0;
+      // An email field has no selection range (`selectionStart` is null).
+      const range = old && old.type !== "email" ? [old.selectionStart, old.selectionEnd] : null;
+      const focused = !!old && document.activeElement === old;
+      old?.remove();
       field = document.createElement(tag);
       field.className = "nsh-field";
-      field._count = 0;
+      field.value = value;
+      field._count = count;
       // The text last reported or set: an `input` event that leaves it
       // (a composition's end in Safari, after the text it committed was
       // reported) reports nothing.
-      field._known = "";
+      field._known = known;
       this.wireInput(el, field);
       el._field = field;
       el.append(field);
       if (el._content) this.placeContent(el);
       else this.fieldStop(el);
+      if (focused) {
+        restoreFocus = true;
+        restoreSelection = range;
+      }
     }
     swapClass(field, "_class", this.styleClass(css));
     this.fieldAria(el, field);
@@ -6453,6 +6634,17 @@ class Player {
       el._autoFocused = true;
       // Focused once the batch has put it in the page (`focusAppeared`).
       (this.autoFocusing ??= new Set()).add(el);
+    }
+    // Focused and placed after its type and `_config` are set: its focus
+    // listener selects all for `selectTextOnFocus`, and the user's selection
+    // goes back after that. `_selectOnUp` is cleared so a later mouseup does
+    // not select all again.
+    if (restoreFocus) {
+      field.focus();
+      if (restoreSelection?.[0] != null && field.type !== "email") {
+        setFieldSelection(field, restoreSelection[0], restoreSelection[1]);
+      }
+      field._selectOnUp = false;
     }
   }
 
@@ -6527,20 +6719,22 @@ class Player {
       field._selectOnUp = false;
       if (field.selectionStart !== field.selectionEnd) return;
       e.preventDefault();
-      field.setSelectionRange(0, field.value.length);
+      setFieldSelection(field, 0, field.value.length);
       this.selectionChanged(el, field);
     });
     field.addEventListener("focus", () => {
+      if (field._refocusing) return;
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
-        field.setSelectionRange(0, field.value.length);
+        setFieldSelection(field, 0, field.value.length);
         field._selectOnUp = true;
         this.selectionChanged(el, field);
       }
       this.fieldPressed(field);
     });
     field.addEventListener("blur", () => {
+      if (field._refocusing) return;
       field._selectOnUp = false;
       this.setState(el, FOCUSED, false);
       this.event(el._id, "onBlur");
@@ -6679,20 +6873,20 @@ class Player {
     // A file manager's files are local paths the page cannot read: their
     // `file:` URLs, when the browser lists them.
     const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
-    Promise.all(read.map((f) => f.arrayBuffer())).then((buffers) => {
+    Promise.all(read.map((f) => f.arrayBuffer().catch(() => null))).then((buffers) => {
       const json = JSON.stringify({
         text,
         html,
-        files: files.map((f) => {
+        files: files.flatMap((f) => {
           const i = read.indexOf(f);
           const name = f.name || "image.png";
-          return i < 0
-            ? { name, type: f.type, size: f.size, read: false }
-            : { name, type: f.type, size: buffers[i].byteLength };
+          if (i < 0) return { name, type: f.type, size: f.size, read: false };
+          // Unreadable (a folder): left out, as from a drop.
+          return buffers[i] ? { name, type: f.type, size: buffers[i].byteLength } : [];
         }),
         uris,
       });
-      const bytes = buffers.map((b) => new Uint8Array(b));
+      const bytes = buffers.filter(Boolean).map((b) => new Uint8Array(b));
       buffers.length = 0;
       this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(bytes, (fp, fl) => this.wasm.nsh_paste(el._id, jp, jl, fp, fl))));
     });
@@ -6749,7 +6943,8 @@ class Player {
   }
 
   op_iv([, id, text, count]) {
-    const field = this.view(id)?._field;
+    const el = this.view(id);
+    const field = el?._field;
     if (!field) return;
     if (count < field._count) {
       (this.staleValues ??= new Set()).add(id);
@@ -6761,9 +6956,20 @@ class Player {
     }
     field._known = text;
     if (field.value !== text) {
+      const end = field.selectionEnd;
+      const atEnd = end === field.value.length;
       // The app's value is never cut to `maxLength`, as on every platform
       // (the browser's `maxlength` limits only the user's edits).
       field.value = text;
+      // Keep the caret as core and the native platforms do, at the end if it was there.
+      if (document.activeElement === field && field.selectionStart != null) {
+        let caret = atEnd ? text.length : Math.min(end, text.length);
+        if (caret > 0 && caret < text.length &&
+            text.charCodeAt(caret - 1) >= 0xd800 && text.charCodeAt(caret - 1) <= 0xdbff &&
+            text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
+        field.setSelectionRange(caret, caret);
+        this.selectionChanged(el, field);
+      }
       this.fieldLimit(field);
     }
   }
@@ -7036,6 +7242,7 @@ class Player {
     // each had when the player last wrote it or was on it (what
     // `takeOverEntry` checks the entry under against).
     this.historyIndex = 0;
+    this.heldIndex = -1;
     this.historyDepths = [0];
     this.historyUrls = [location.href];
     history.replaceState(this.historyState(0), "");
@@ -7074,6 +7281,7 @@ class Player {
     this.historyDepths = [0];
     this.historyUrls.length = 1;
     this.historyDepth = 0;
+    this.heldIndex = -1;
     if (!index) return;
     this.ignoredPops++;
     history.go(-index);
@@ -7240,7 +7448,22 @@ class Player {
         depth += Math.max(0, this.screensOf(el).length - 1);
       }
     }
-    return depth;
+    return depth + (this.holdsBack() ? 1 : 0);
+  }
+
+  /**
+   * Whether the app hears the back button itself: the root's `onBackPress`
+   * (a back listener of the app's, or an overlay listening to `onCancel`).
+   * It then has one entry of its own, above those of its pages and dialogs,
+   * so that the browser's back reaches it as Android's back button does
+   * while the app listens, instead of leaving the page or the address under
+   * it. A back none of its listeners took and nothing went back from
+   * (`Command::Back` with nothing to go back) lets the browser go on
+   * (`letBackGo`): the entry is not held again until the app stops
+   * listening and listens again.
+   */
+  holdsBack() {
+    return !this.backLetGo && !!this.root?._events?.has("onBackPress");
   }
 
   /** Writes the turn's entries a task later, once all of it reached the
@@ -7259,6 +7482,7 @@ class Player {
   syncHistory() {
     const depth = this.backDepth();
     const have = this.historyDepth;
+    if (depth > have && this.heldIndex === this.historyIndex && this.holdsBack()) this.liftHeldEntry();
     for (let i = have + 1; i <= depth; i++) this.pushEntry(i);
     if (depth < have && this.takeOverEntry(depth)) {
       // The address is on the entry the page that went had (`takeOverEntry`).
@@ -7297,6 +7521,29 @@ class Player {
       }
     }
     if (!this.ignoredPops) this.syncTitle();
+    // The entry the app's own back entry (`holdsBack`) is, the current one.
+    this.heldIndex = this.holdsBack() ? this.historyIndex : -1;
+  }
+
+  /**
+   * Pages or dialogs come while the app's own back entry (`holdsBack`) is
+   * the current one: they take its place and it moves above them, so that
+   * it stays the top entry and the one under it is the page shown when it
+   * goes (a menu that opened a page, still listening while it fades out).
+   * The turn's address goes on it now, and so on the entries pushed after
+   * it; written on the top one only, the app's entry going would go back
+   * to the address before the page.
+   */
+  liftHeldEntry() {
+    const url = this.pageUrl;
+    if (url == null || url === location.href) return;
+    try {
+      // Absolute: `setPageUrl` resolved it.
+      history.replaceState(history.state, "", url);
+      this.historyUrls[this.historyIndex] = url;
+    } catch (error) {
+      this.showError(`UrlScheme.setUrl(${JSON.stringify(url)}): ${error?.message ?? error}`);
+    }
   }
 
   /**
@@ -7424,7 +7671,25 @@ class Player {
       // does not let go back gets its entry again.
       this.historyDepth = at;
       let popped = 0;
-      while (at + popped < have && this.back()) popped++;
+      // The core answers a back press in the call that reports it: a
+      // `Command::Back` with nothing to go back (`defaultBack`) comes while
+      // it is asked.
+      this.backAsked = true;
+      try {
+        while (at + popped < have && this.back()) popped++;
+      } finally {
+        this.backAsked = false;
+      }
+      if (this.backUntaken) {
+        // None of the app's listeners took the back of its own entry and
+        // nothing went back (Android would leave the app): the browser goes
+        // on from the entry under it, as without the entry.
+        this.backUntaken = false;
+        this.backLetGo = true;
+        this.syncHistorySoon();
+        setTimeout(() => history.back(), 0);
+        return;
+      }
       const kept = at + popped < have;
       // The app kept its page: its entry keeps the address it showed (an
       // app's `onChange` sets the address of a page it went back to part of
@@ -8085,10 +8350,22 @@ class Player {
         video.load();
       }
     }
-    el._progressInterval = progressInterval > 0 ? progressInterval : 250;
+    const nextProgressInterval = progressInterval > 0 ? progressInterval : 250;
+    if (nextProgressInterval !== el._progressInterval && el._progressTimer) {
+      clearInterval(el._progressTimer);
+      el._progressTimer = setInterval(el._progress, nextProgressInterval);
+    }
+    el._progressInterval = nextProgressInterval;
     video.muted = muted;
     video.volume = Math.min(1, Math.max(0, volume));
-    video.playbackRate = rate;
+    try {
+      video.playbackRate = rate;
+    } catch {
+      if (!el._rateWarned) {
+        el._rateWarned = true;
+        console.warn(`[nsh] the browser refused the video's playback rate of ${rate}`);
+      }
+    }
     video.loop = repeat;
     video.controls = controls;
     video.className = `nsh-fill nsh-fit-${fit}`;
@@ -8115,11 +8392,14 @@ class Player {
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
     const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
-    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: video.duration || 0 });
+    // JSON has no Infinity: a live stream's duration is one.
+    const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
+    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
     const stopProgress = () => {
       clearInterval(el._progressTimer);
       el._progressTimer = 0;
     };
+    el._progress = progress;
     let buffering = false;
     const buffer = (on) => {
       if (buffering === on) return;
@@ -8130,7 +8410,7 @@ class Player {
       if (video.getAttribute("src")) emit("onLoadStart");
     });
     video.addEventListener("loadedmetadata", () =>
-      emit("onLoad", { duration: video.duration || 0, width: video.videoWidth, height: video.videoHeight }));
+      emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
     video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
     video.addEventListener("playing", () => {
       buffer(false);
@@ -8165,6 +8445,7 @@ class Player {
     switch (name) {
       case "focus":
         if (el?._field) {
+          if (this.keysOff(el)) break;
           el._field.focus();
           this.pressFocus = el._field;
         } else if (el) this.focusPressable(el);
@@ -8197,7 +8478,7 @@ class Player {
         break;
       }
       case "setSelection":
-        if (!this.staleValues?.has(id)) el?._field?.setSelectionRange(args[0], args[1]);
+        if (!this.staleValues?.has(id) && el?._field) setFieldSelection(el._field, args[0], args[1]);
         break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
@@ -8209,10 +8490,40 @@ class Player {
           console.warn("insertText: an input method is composing; nothing inserted");
           break;
         }
+        if (field.readOnly) {
+          console.warn("insertText: the input is read-only; nothing inserted");
+          break;
+        }
         if (document.activeElement !== field) field.focus();
         if (!document.execCommand("insertText", false, args[0])) {
           field.setRangeText(args[0], field.selectionStart, field.selectionEnd, "end");
           field.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        break;
+      }
+      case "commitComposition": {
+        const field = el?._field;
+        if (!field?._composing) break;
+        // The text being composed is in the field's value already. A value
+        // held for the composition's end replaces it now: setting a field's
+        // value ends its composition.
+        const pending = field._pending;
+        if (pending) {
+          field._pending = null;
+          field._composing = false;
+          this.op_iv([, id, ...pending]);
+          this.compositionChanged(el, field, "");
+          break;
+        }
+        // No API ends a composition but leaving the field, where the input
+        // method commits it (`compositionend`): the field takes the focus
+        // back at once, and the app hears neither.
+        field._refocusing = true;
+        try {
+          field.blur();
+          field.focus();
+        } finally {
+          field._refocusing = false;
         }
         break;
       }
@@ -8320,7 +8631,7 @@ class Player {
         break;
       }
       case "imageInfo": this.imageInfo(args[0], args[1]); break;
-      case "back": this.defaultBack(); break;
+      case "back": if (!this.defaultBack() && this.backAsked) this.backUntaken = true; break;
       case "setAppUrl": this.setPageUrl(args[0]); break;
       case "pushAppUrl": this.setPageUrl(args[0], true); break;
       case "quitOnRequest": this.askBeforeLeaving(!args[0]); break;
@@ -8441,7 +8752,15 @@ class Player {
   announce(text) {
     // Cleared first: the same text again is announced again.
     this.live.textContent = "";
-    setTimeout(() => { this.live.textContent = text; }, 50);
+    if (this.announcements) {
+      this.announcements.push(text);
+      return;
+    }
+    this.announcements = [text];
+    setTimeout(() => {
+      this.live.textContent = this.announcements.join("\n");
+      this.announcements = null;
+    }, 50);
   }
 
   /** Whether the keyboard focus is in a text field, other than `el`, that
@@ -8534,12 +8853,15 @@ class Player {
   // environment's `screenColor` reports). The color packed as 0xRRGGBBAA;
   // none when the user pressed Escape.
   async pickScreenColor(request) {
+    const app = this.app;
     let color;
     try {
       const { sRGBHex } = await new EyeDropper().open();
       color = parseInt(sRGBHex.slice(1, 7), 16) * 256 + 255;
     } catch {}
-    this.event(ROOT_ID, "onScreenColor", color === undefined ? { id: request } : { id: request, color });
+    if (app === this.app) {
+      this.event(ROOT_ID, "onScreenColor", color === undefined ? { id: request } : { id: request, color });
+    }
   }
 
   // Audio (`Sound`, `AudioPlayer`) -----------------------------------------
@@ -8559,7 +8881,7 @@ class Player {
     return (this.audio ??= { ctx: null, sounds: new Map(), voices: [], players: new Map(), unlock: null });
   }
 
-  /** The context, made on first use; resumed by the page's first gesture. */
+  /** The context, made on first use; resumed by the page's gestures. */
   audioContext() {
     const audio = this.audioState();
     if (audio.ctx) return audio.ctx;
@@ -8573,11 +8895,19 @@ class Player {
       }, () => {});
     };
     const release = () => {
-      for (const type of types) window.removeEventListener(type, unlock, true);
+      for (const type of types) window.removeEventListener(type, unlock, { capture: true });
       audio.unlock = null;
     };
-    for (const type of types) window.addEventListener(type, unlock, { capture: true, passive: true });
-    audio.unlock = release;
+    const listen = () => {
+      for (const type of types) window.addEventListener(type, unlock, { capture: true, passive: true });
+      audio.unlock = release;
+    };
+    listen();
+    // Safari interrupts a running context for a call, Siri or a locked screen,
+    // and does not always resume it: the next gesture does.
+    ctx.addEventListener("statechange", () => {
+      if (ctx.state !== "running" && ctx.state !== "closed" && this.audio === audio) listen();
+    });
     return ctx;
   }
 
@@ -8699,7 +9029,7 @@ class Player {
   playerOpen(id, src, settings) {
     const audio = this.audioState();
     audio.players.get(id) && this.playerClose(id);
-    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, timer: 0, closed: false });
+    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, stopped: false, timer: 0, closed: false });
   }
 
   playerEmit(player, event, fields) {
@@ -8744,11 +9074,15 @@ class Player {
       buffer(false);
       this.playerStopTimer(player);
       player.timer = setInterval(() => this.playerProgress(player), 250);
+      // Media keys, headsets and lock screens can resume the element too.
+      if (player.stopped) this.playerEmit(player, "playing");
+      player.stopped = false;
     });
     el.addEventListener("waiting", () => buffer(true));
     el.addEventListener("canplay", () => buffer(false));
     el.addEventListener("pause", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       // The end pauses the element too: `ended` is what that reports.
       if (el.ended) return;
       this.playerProgress(player);
@@ -8756,6 +9090,7 @@ class Player {
     });
     el.addEventListener("ended", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       this.playerProgress(player);
       this.playerEmit(player, "ended");
     });
@@ -8796,11 +9131,14 @@ class Player {
     player.failed = false;
     const el = this.playerElement(player);
     if (el.ended) el.currentTime = 0;
+    player.stopped = false;
     el.play().then(() => {
       this.playerEmit(player, "playing");
     }, (err) => {
       // A `pause()` or a new load interrupts a pending `play()`: not a failure.
       if (err?.name === "AbortError") return;
+      // A failed load sets the element's `error`: its `error` event reports it.
+      if (el.error) return;
       this.playerFail(
         player,
         err?.name === "NotAllowedError" ? "not-allowed" : err?.name === "NotSupportedError" ? "not-supported" : "failed",
@@ -8864,6 +9202,7 @@ class Player {
   // values. A browser refuses a prompt the user did not cause by answering
   // `default` or `denied`.
   async notificationPermission(request, ask) {
+    const app = this.app;
     let permission = window.Notification.permission;
     if (ask && permission === "default") {
       try {
@@ -8872,12 +9211,13 @@ class Player {
         console.warn(`[nsh] notifications: ${err}`);
       }
     }
-    this.event(ROOT_ID, "onNotification", { id: request, permission });
+    if (app === this.app) this.event(ROOT_ID, "onNotification", { id: request, permission });
   }
 
   // `Notifications.show`: replaces the one of the same id (`tag`). Android's
   // browsers have the class but throw: only a service worker shows there.
   showNotification(request, id, title, body, silent) {
+    const app = this.app;
     let shown = false;
     if (window.Notification.permission === "granted") {
       try {
@@ -8885,7 +9225,7 @@ class Player {
         notification.onclick = () => {
           window.focus();
           notification.close();
-          this.event(ROOT_ID, "onNotification", { pressed: id });
+          if (app === this.app) this.event(ROOT_ID, "onNotification", { pressed: id });
         };
         (this.notifications ??= new Map()).set(id, notification);
         shown = true;
@@ -8921,6 +9261,7 @@ class Player {
   }
 
   async readClipboard(request, hasOnly) {
+    const app = this.app;
     let text = "";
     try {
       text = (await navigator.clipboard?.readText()) ?? "";
@@ -8929,7 +9270,7 @@ class Player {
     }
     const payload = { id: request, has: text.length > 0 };
     if (!hasOnly && text) payload.text = text;
-    this.event(ROOT_ID, "onClipboard", payload);
+    if (app === this.app) this.event(ROOT_ID, "onClipboard", payload);
   }
 
   /**
@@ -9001,7 +9342,7 @@ class Player {
       const picked = [];
       for (const file of files.slice(0, limit)) {
         try {
-          picked.push(await this.preparePicked(file, maxDimension, quality));
+          picked.push(await this.preparePicked(file, maxDimension, quality, current));
         } catch {
           // Unreadable: left out.
         }
@@ -9085,7 +9426,7 @@ class Player {
     return [this.give(bytes), bytes.length];
   }
 
-  async preparePicked(file, maxDimension, quality) {
+  async preparePicked(file, maxDimension, quality, current) {
     const type = file.type.toLowerCase();
     let bitmap = null;
     try {
@@ -9098,8 +9439,10 @@ class Player {
     const longer = Math.max(width, height);
     const scale = maxDimension > 0 && longer > maxDimension;
     const requality = quality >= 0 && type === "image/jpeg";
+    // Follows `PickRequest::needs_encoding`: a foreign image becomes a JPEG in the compatible format.
+    const convert = !current && !["image/jpeg", "image/png", "image/gif", "image/webp"].includes(type);
     const keep = { name: file.name, type, lastModified: file.lastModified, width, height };
-    if (!bitmap || !(scale || requality)) {
+    if (!bitmap || !(scale || requality || convert)) {
       bitmap?.close();
       return { ...keep, bytes: new Uint8Array(await file.arrayBuffer()) };
     }
@@ -9111,8 +9454,7 @@ class Player {
     bitmap.close();
     const png = type === "image/png" && scale;
     const out = await canvas.convertToBlob(png ? { type: "image/png" } : { type: "image/jpeg", quality: quality >= 0 ? quality : 0.9 });
-    const name = file.name.replace(/\.[^.]*$/, "") + (png ? ".png" : ".jpg");
-    return { ...keep, name, type: out.type, width: w, height: h, bytes: new Uint8Array(await out.arrayBuffer()) };
+    return { ...keep, type: out.type, width: w, height: h, bytes: new Uint8Array(await out.arrayBuffer()) };
   }
 
   /** `Clipboard.readImage` / `hasImage`: the first image item, as a `data:` URI with its size. */
@@ -9267,7 +9609,7 @@ class Player {
         return {};
       }
       let item;
-      try {item = await locate(request.path);} catch(e) {if(request.op === "exists" && e.name === "NotFoundError") return {kind:"exists",value:false}; throw e;}
+      try {item = await locate(request.path);} catch(e) {if(request.op === "exists" && (e.name === "NotFoundError" || e.name === "TypeMismatchError")) return {kind:"exists",value:false}; throw e;}
       const {handle,parent} = item;
       const isDir = handle.kind === "directory";
       switch(request.op) {
@@ -9596,7 +9938,15 @@ class Player {
           b.textContent = title;
           head.append(b);
         }
-        if (message) head.append(message);
+        if (message) {
+          const span = document.createElement("span");
+          span.textContent = message;
+          if (title) {
+            span.setAttribute("id", `${this.classPrefix}dialog-${dialogId}`);
+            box.setAttribute("aria-describedby", span.getAttribute("id"));
+          }
+          head.append(span);
+        }
         options.append(head);
       }
       list.forEach((_, i) => {
@@ -9623,6 +9973,10 @@ class Player {
       if (message) {
         const p = document.createElement("p");
         p.textContent = message;
+        if (title) {
+          p.setAttribute("id", `${this.classPrefix}dialog-${dialogId}`);
+          box.setAttribute("aria-describedby", p.getAttribute("id"));
+        }
         box.append(p);
       }
       if (input !== null) {
@@ -9807,6 +10161,12 @@ class Player {
     return el && el._id !== undefined ? el : null;
   }
 
+  /** Whether `target` is an element inside a registered native component. */
+  inComponent(target) {
+    const view = this.viewOf(target);
+    return view !== target && !!view?._component;
+  }
+
   ancestors(el) {
     const out = [];
     for (let e = el; e && e !== this.root.parentNode; e = e.parentNode) if (e._id !== undefined) out.push(e);
@@ -9930,6 +10290,7 @@ class Player {
         this._selectionDrag = null;
         this.areaSelectionChanged();
       }
+      if (this.keyPress) this.keyPressEnd(false);
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
@@ -9947,9 +10308,12 @@ class Player {
     });
     root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     // Safari's touchpad pinches (it sends no ctrl+wheel).
-    root.addEventListener("gesturestart", (e) => this.pinchEvent(e, 0) || this.gestureZoom(e, 0));
-    root.addEventListener("gesturechange", (e) => this.pinchEvent(e, 1) || (this.gesture && this.gestureZoom(e, 1)));
-    root.addEventListener("gestureend", (e) => this.pinchEvent(e, 2) || (this.gesture && this.gestureZoom(e, 2)));
+    root.addEventListener("gesturestart", (e) =>
+      this.pinchEvent(e, 0) || this.gestureZoom(e, 0) || this.gesturePinch(e, 0));
+    root.addEventListener("gesturechange", (e) =>
+      this.pinchEvent(e, 1) || (this.gesture && this.gestureZoom(e, 1)) || this.gesturePinch(e, 1));
+    root.addEventListener("gestureend", (e) =>
+      this.pinchEvent(e, 2) || (this.gesture && this.gestureZoom(e, 2)) || this.gesturePinch(e, 2));
     root.addEventListener("pointermove", (e) => {
       this.mouseMoved(e);
       if (e.pointerType !== "mouse") return;
@@ -10028,7 +10392,8 @@ class Player {
   /** Whether the browser handles presses at `target` itself: fields,
    * selectable text, hosted pages and videos. */
   editable(target) {
-    return !!target?.closest?.(".nsh-field, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
+    if (this.inComponent(target)) return true;
+    return !!target?.closest?.(".nsh-field, .nsh-dialog-input, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
   }
 
   /** Whether `target` is in a selectable view outside its texts, where a
@@ -10131,13 +10496,16 @@ class Player {
     const key = typeof e.key === "string" && e.key !== "" ? e.key : "Unidentified";
     const code = typeof e.code === "string" ? e.code : "";
     const modifiers = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    // When the browser saw the key, on `performance.now()`'s clock, as the
+    // touches' time.
+    const time = typeof e.timeStamp === "number" ? e.timeStamp : performance.now();
     let captured = false;
     // The event's entry into the engine returns the pump delay, as every
     // entry does; the capture answer of that transition comes separately.
     this.call(() => {
       const delay = this.withStrings([key, code], (kp, kl, cp, cl) =>
         this.wasm.nsh_key_event(view._id, down ? 1 : 0, stroke, kp, kl, cp, cl,
-          modifiers, e.repeat ? 1 : 0));
+          modifiers, e.repeat ? 1 : 0, time));
       captured = this.wasm.nsh_key_captured?.() > 0;
       return delay;
     });
@@ -10209,7 +10577,8 @@ class Player {
     const path = e.composedPath();
     const focus = path.includes(this.root) ? path[0] : document.activeElement;
     const inRoot = path.includes(this.root) || (focus && this.root.contains(focus));
-    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, [contenteditable], iframe"));
+    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe")
+      || (this.inComponent(focus) && focus.matches("input, textarea, select")));
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     // The control the focus is on, which Return and Space press (a stop
     // that takes no presses, a `focusable` chart, hears them through the
@@ -10291,7 +10660,7 @@ class Player {
       if (this.contextMenu(e, true)) return;
     }
     if (this.selectionKey(e)) return;
-    const backKey = e.key === "BrowserBack" || (e.altKey && !APPLE && e.key === "ArrowLeft") || (e.metaKey && APPLE && e.key === "[");
+    const backKey = e.key === "BrowserBack" || (e.altKey && !APPLE && e.key === "ArrowLeft") || (e.metaKey && APPLE && e.key === "[") || (e.metaKey && APPLE && e.key === "ArrowLeft" && !e.altKey && !e.ctrlKey && !e.shiftKey);
     if ((e.key === "Escape" && plain) || backKey) {
       // With history the browser goes back itself on its keys (`popState`).
       if (backKey && this.history) return;
@@ -10752,8 +11121,10 @@ class Player {
     const [kind, amount] = { ArrowUp: [0, -40], ArrowLeft: [0, -40], ArrowDown: [0, 40], ArrowRight: [0, 40],
       PageUp: [1, -1], PageDown: [1, 1], " ": [1, e.shiftKey ? -1 : 1], Home: [2, 0], End: [3, 0] }[k];
     const d = [amount, amount * page, -pos, max - pos][kind];
-    if (el._snapPoints) this.snapStep(el, Math.sign(d));
-    else this.scrollSmoothly(el, h ? d : 0, h ? 0 : d, true);
+    if (el._snapPoints) {
+      if (kind === 2 || kind === 3) this.snapTo(el, el._snapPoints[kind === 2 ? 0 : el._snapPoints.length - 1]);
+      else this.snapStep(el, Math.sign(d));
+    } else this.scrollSmoothly(el, h ? d : 0, h ? 0 : d, true);
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it.
     this.call((w) => w.nsh_key_scroll(el._id, kind, amount));
@@ -11044,10 +11415,23 @@ class Player {
     return true;
   }
 
+  /** Stops a zoomable view's pan glide where it is, as a touch, a pinch or
+   * a scroll command takes it over: its end runs once, as if its momentum
+   * had run out. */
+  stopPanGlide(el) {
+    const a = el._panGlide;
+    if (!a) return;
+    cancelAnimationFrame(a.frame);
+    a.end();
+  }
+
   /** `ScrollTo` and `ScrollToEnd` of the core: puts `el` at (`x`, `y`),
    * animating it over `SCROLL_MS` when `animated`. */
   scrollCommand(el, x, y, animated) {
     el._applied++;
+    // A command takes over the view's pan momentum, as the native
+    // backends interrupt theirs.
+    this.stopPanGlide(el);
     if (!animated) {
       this.endScrollAnimation(el, false);
       this.stopGlide(el, x, y);
@@ -11171,7 +11555,12 @@ class Player {
       t = this.wheelPinchState = { el, scale: 1, timer: 0 };
       this.call((w) => w.nsh_transform_gesture(el._id, 0, 0, 1));
     }
-    t.scale *= Math.exp(-e.deltaY / 100);
+    t.scale *=
+      e.deltaMode === 1
+        ? Math.pow(ZOOM_STEP, -((e.deltaY * 16) / ZOOM_NOTCH))
+        : e.deltaMode === 2 || Math.abs(e.deltaY) >= 50
+          ? Math.pow(ZOOM_STEP, -Math.sign(e.deltaY))
+          : Math.exp(-e.deltaY / 100);
     this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 1, t.scale));
     clearTimeout(t.timer);
     t.timer = setTimeout(() => {
@@ -11573,6 +11962,10 @@ class Player {
       mode: null,
     };
     this.pointers.set(e.pointerId, p);
+    // A touch on a view still gliding stops it, as a decelerating scroll
+    // view stops under the finger on iOS and Android.
+    if (p.scroll) this.stopPanGlide(p.scroll);
+    if (p.zoom && p.zoom !== p.scroll) this.stopPanGlide(p.zoom);
     if (p.touchPath.length) this.touchEvent(0, e.pointerId);
     if (this.pointers.size === 2) this.startTwoFinger();
     if (p.press) this.pressIn(p);
@@ -11996,7 +12389,12 @@ class Player {
     let v = Math.abs(vy) > 80 ? vy / 1000 : 0;
     let last = performance.now();
     const momentum = v !== 0 || w !== 0;
+    let over = false;
+    let pan = null;
     const end = () => {
+      if (over) return;
+      over = true;
+      if (s._panGlide === pan) s._panGlide = null;
       this.drive(s, -1);
       this.snapMarkers(s);
       if (momentum) this.scrollEvent(s, "onMomentumEnd");
@@ -12014,11 +12412,11 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      s._panGlide = 0;
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) s._panGlide = requestAnimationFrame(step);
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) pan.frame = requestAnimationFrame(step);
       else end();
     };
-    s._panGlide = requestAnimationFrame(step);
+    pan = { frame: requestAnimationFrame(step), end };
+    s._panGlide = pan;
   }
 
   startTwoFinger() {
@@ -12056,6 +12454,7 @@ class Player {
   startPinchZoom(el, a, b) {
     for (const p of [a, b]) this.pressOut(p, false);
     this.stopZoom(el);
+    this.stopPanGlide(el);
     const [left, top] = this.corner(el, a.layer);
     const fx = (a.x + b.x) / 2 - left;
     const fy = (a.y + b.y) / 2 - top;

@@ -200,7 +200,6 @@ impl System {
         self
     }
 
-    /// Uses the host virtual filesystem.
     /// Sets what `nsh/updater` runs on.
     pub fn with_updater(mut self, updater: Option<Arc<dyn crate::runtime::UpdaterHost>>) -> Self {
         self.updater = updater;

@@ -8373,6 +8373,80 @@ fn screens_fill_their_stack_below_the_header() {
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 320.0, 480.0)));
 }
 
+/// Only UIKit draws a large title, and its scroll views inset themselves
+/// under it: on iOS the content starts at the top. Android has no large
+/// title, so its content stays below the opaque bar, as without one.
+#[test]
+fn a_large_title_lays_content_under_the_header_only_on_ios() {
+    for (os, top) in [
+        (crate::platform::Os::Ios, 0.0),
+        (crate::platform::Os::Android, 64.0),
+    ] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_safe_area(crate::EdgeInsets {
+            top: px(20.0),
+            ..Default::default()
+        });
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Stack,
+                },
+                style_op(2, &[("flex", StyleValue::Number(1.0))]),
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Screen,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::Screen(crate::ScreenProp::HeaderLargeTitle(true)),
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                style_op(4, &[("flex", StyleValue::Number(1.0))]),
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 1,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 4),
+            Some(rect(0.0, top, 320.0, 480.0 - top)),
+            "{os:?}"
+        );
+        // A header the platform measured counts on Android as without a
+        // large title.
+        c.set_screen_header(3, Some(px(60.0)));
+        let frame = c.commit().and_then(|batch| frame_of(&batch, 4));
+        if top == 0.0 {
+            assert_eq!(frame, None, "{os:?}");
+        } else {
+            assert_eq!(frame, Some(rect(0.0, 60.0, 320.0, 420.0)), "{os:?}");
+        }
+    }
+}
+
 /// Without a native header, a screen's `header` slot is as wide as the
 /// screen whatever it holds: a long one-line title shrinks instead of
 /// pushing the header, and the button after it, past the window's edge.
@@ -10415,6 +10489,19 @@ fn the_apps_appearance_wins_over_the_systems() {
     assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
     appearance(&mut c, Appearance::System);
     assert_eq!(background(&c.commit().unwrap()), Some(Color(0x0000_00ff)));
+}
+
+#[test]
+fn platform_variants_restyle_when_the_platform_changes() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "bg-white ios:bg-black");
+    let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
+    assert_eq!(background(&c.commit().unwrap()), Some(Color(0x0000_00ff)));
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        platform: crate::tailwind::Platform::Other,
+        ..Default::default()
+    });
+    assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
 }
 
 #[test]
@@ -14347,6 +14434,281 @@ fn texts_inside_attachments_take_the_color_of_the_text_around() {
         style_of(&batch, 10).map(|s| s.color),
         Some(Color(0xffff_00ff))
     );
+}
+
+#[test]
+fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
+    // A text and an input built while out of the tree (a component's
+    // children wait for its view to be made, a slot's content for its
+    // target) and placed later under a view styling its text: built again
+    // with what that view passes on, as CSS's cascade follows a node moved;
+    // so are a text and an input moved from one view to another, and ones
+    // removed and put back under a view passing nothing. Put back where they
+    // take the same, they are not sent again.
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("color", StyleValue::Str("#ff0000")),
+                    ("fontSize", StyleValue::Number(20.0)),
+                    ("textAlign", StyleValue::Str("center")),
+                ],
+            ),
+            insert(ROOT_ID, 2),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("color", StyleValue::Str("#0000ff"))]),
+            insert(ROOT_ID, 3),
+            // A view holding the text, out of the tree.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 11,
+                text: "late".into(),
+            },
+            insert(10, 11),
+            insert(4, 10),
+            Op::Create {
+                id: 12,
+                tag: Tag::Input,
+            },
+            insert(4, 12),
+        ],
+    );
+    c.commit();
+    let mounted = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id: 10, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    };
+    let input = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Input { id: 12, config } => Some(config.style),
+            _ => None,
+        })
+    };
+    c.apply(insert(2, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    let text = mounted(&batch).expect("the text mounted");
+    assert_eq!(text.spans[0].style.color, Color(0xff00_00ff));
+    assert_eq!(text.spans[0].style.font_size, Points(20.0));
+    assert_eq!(text.align, TextAlign::Center);
+    let style = input(&batch).expect("the input mounted");
+    assert_eq!(style.color, Color(0xff00_00ff));
+    assert_eq!(style.font_size, Points(20.0));
+    c.apply(insert(3, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    let text = mounted(&batch).expect("the text mounted again");
+    assert_eq!(text.spans[0].style.color, Color(0x0000_ffff));
+    assert_eq!(text.align, TextAlign::Auto);
+    let style = input(&batch).expect("the input mounted again");
+    assert_eq!(style.color, Color(0x0000_ffff));
+    // Out of the tree for a commit, as a closed `Collapsible`'s content.
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 4,
+    })
+    .unwrap();
+    c.commit();
+    c.apply(insert(ROOT_ID, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    let text = mounted(&batch).expect("the text mounted once more");
+    assert_eq!(text.spans[0].style.color, Color(0x0000_00ff));
+    let style = input(&batch).expect("the input mounted once more");
+    assert_eq!(style.color, Color(0x0000_00ff));
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 4,
+    })
+    .unwrap();
+    c.commit();
+    c.apply(insert(ROOT_ID, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    assert!(mounted(&batch).is_none());
+    assert!(input(&batch).is_none());
+}
+
+#[test]
+fn a_view_made_where_a_released_one_was_passes_on_only_its_own() {
+    // A view setting nothing, made with the key of a released view that set
+    // a color: the text put under it takes nothing of the released one's.
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("color", StyleValue::Str("#ff0000"))]),
+            insert(ROOT_ID, 2),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "a".into(),
+            },
+            insert(3, 4),
+            insert(2, 3),
+        ],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            insert(ROOT_ID, 5),
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "b".into(),
+            },
+            insert(6, 7),
+            insert(5, 6),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Text { id: 6, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the text mounted");
+    assert_eq!(text.spans[0].style.color, Color(0x0000_00ff));
+}
+
+#[test]
+fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
+    // A canvas filling with its view's `fill` and an svg drawn in
+    // `currentColor`, moved from one view to another: drawn again with the
+    // fill and the color the new view passes on, and not again under a view
+    // that passes on the same ones (a drawing reads no font).
+    use crate::{
+        SvgPaint,
+        canvas::{CanvasOp, Drawing, Paint, ViewPaint},
+    };
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut ops = Vec::new();
+    for (id, color, size) in [
+        (2, "#ff0000", 14.0),
+        (3, "#0000ff", 14.0),
+        (6, "#0000ff", 30.0),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(
+                id,
+                &[
+                    ("color", StyleValue::Str(color)),
+                    ("fill", StyleValue::Str(color)),
+                    ("fontSize", StyleValue::Number(size)),
+                ],
+            ),
+            insert(ROOT_ID, id),
+        ]);
+    }
+    ops.extend([
+        Op::Create {
+            id: 4,
+            tag: Tag::Canvas,
+        },
+        Op::Draw {
+            id: 4,
+            drawing: Box::new(Drawing {
+                ops: vec![CanvasOp::FillStyle(Paint::Color(Color::TRANSPARENT))],
+                view_paints: vec![(0, ViewPaint::Fill(SvgPaint::None))],
+                ..Default::default()
+            }),
+        },
+        insert(2, 4),
+        Op::Create {
+            id: 5,
+            tag: Tag::Image,
+        },
+        Op::SetProp {
+            id: 5,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/icon.svg".into(),
+                ..Default::default()
+            })),
+        },
+        Op::SetProp {
+            id: 5,
+            prop: Prop::Image(ImageProp::SvgCurrentColor(true)),
+        },
+        insert(2, 5),
+    ]);
+    apply(&mut c, ops);
+    let fill = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Canvas { id: 4, drawing } => Some(drawing.ops[0].clone()),
+            _ => None,
+        })
+    };
+    let current = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Image { id: 5, options, .. } => options.current_color,
+            _ => None,
+        })
+    };
+    let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+    let batch = c.commit().unwrap();
+    assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(red))));
+    assert_eq!(current(&batch), Some(red));
+    apply(&mut c, vec![insert(3, 4), insert(3, 5)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(blue))));
+    assert_eq!(current(&batch), Some(blue));
+    apply(&mut c, vec![insert(6, 4), insert(6, 5)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(fill(&batch), None);
+    assert_eq!(current(&batch), None);
 }
 
 #[test]
@@ -31849,6 +32211,7 @@ mod views {
         let insets = |c: &Core<FakeEngine>, id| {
             let key = c.key(id).unwrap();
             c.nodes[key as usize]
+                .rare()
                 .insets
                 .as_deref()
                 .copied()
@@ -36002,6 +36365,138 @@ mod rust_menus {
             c,
             DesktopCommand::SetMenu(_) | DesktopCommand::PopupMenu { .. }
         )));
+    }
+
+    /// A row whose press shows a context menu, under the row's owner, and
+    /// a press that removes the row or brings it back. The menu's answer is
+    /// awaited under the component's owner, which outlives the row.
+    #[component]
+    fn RowMenu() -> impl IntoElement {
+        let row = signal(true);
+        let log = signal(String::from("ready"));
+        let owner = crate::element::Owner::current();
+        view()
+            .child(text(move || log.get()))
+            .child(text("Toggle row").on_press(move |_: &PressEvent| row.update(|r| *r = !*r)))
+            .child(crate::element::when(row, move || {
+                text("Row").on_press(move |_: &PressEvent| {
+                    let closed = crate::element::desktop::popup_menu(vec![
+                        MenuItem::new("Open").on_select(move || log.set("open".into())),
+                    ]);
+                    owner.run(|| {
+                        spawn(async move {
+                            closed.await;
+                            log.set("closed".into());
+                        })
+                    });
+                })
+            }))
+    }
+
+    fn text_id(batch: &MountBatch, label: &str) -> NodeId {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text {label:?}"))
+    }
+
+    fn closes_popup(batch: &MountBatch) -> bool {
+        batch
+            .items
+            .iter()
+            .filter_map(desktop)
+            .any(|c| matches!(c, DesktopCommand::ClosePopupMenu))
+    }
+
+    /// Runs the core's tasks until `label` shows.
+    fn wait_for_text(c: &mut Core<FakeEngine>, label: &str) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut shown = Vec::new();
+        while !shown.iter().any(|t: &String| t == label) {
+            assert!(std::time::Instant::now() < end, "no {label:?}: {shown:?}");
+            c.run_component_tasks();
+            if let Some(batch) = c.commit() {
+                shown.extend(texts_of(&batch));
+            }
+        }
+    }
+
+    /// The owner that showed a context menu goes while it is open: the
+    /// platform is told to close it and its answer settles, and its items
+    /// no longer run (#4484). A menu closed before its owner goes is left
+    /// alone.
+    #[test]
+    fn a_context_menu_closes_when_the_owner_that_showed_it_goes() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<RowMenu>());
+        let batch = c.commit().unwrap();
+        let toggle = text_id(&batch, "Toggle row");
+        let row = text_id(&batch, "Row");
+
+        assert!(c.component_event(row, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let open = batch
+            .items
+            .iter()
+            .filter_map(desktop)
+            .find_map(|c| match c {
+                DesktopCommand::PopupMenu { items, .. } => match &items[0] {
+                    Item::Action(a) => Some(a.id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the context menu");
+        assert!(!closes_popup(&batch));
+
+        // The row goes while its menu is open: the menu closes.
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(closes_popup(&batch), "the menu is closed with its row");
+        wait_for_text(&mut c, "closed");
+        // A choice that was on its way does nothing; the platform's own
+        // report of the close finds the answer settled.
+        assert!(menu_event(
+            &mut c,
+            vec![("id", PayloadValue::Number(f64::from(open)))]
+        ));
+        assert!(!menu_event(
+            &mut c,
+            vec![
+                ("id", PayloadValue::Number(0.0)),
+                ("closed", PayloadValue::Bool(true)),
+            ],
+        ));
+        c.run_component_tasks();
+        if let Some(batch) = c.commit() {
+            assert!(!texts_of(&batch).contains(&"open".to_owned()));
+        }
+
+        // The row comes back and shows its menu, which the user dismisses;
+        // the row going later asks the platform for nothing.
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let row = text_id(&batch, "Row");
+        assert!(c.component_event(row, EventKind::Press, &EventPayload::None));
+        assert!(c.commit().is_some());
+        assert!(!menu_event(
+            &mut c,
+            vec![
+                ("id", PayloadValue::Number(0.0)),
+                ("closed", PayloadValue::Bool(true)),
+            ],
+        ));
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(!closes_popup(&batch), "a closed menu is not closed again");
     }
 
     /// A tray with a menu and a click, and a global shortcut, from Rust.
@@ -48460,6 +48955,7 @@ fn a_links_href_reaches_the_spans_a_fitted_text_draws() {
 fn env_applied(c: &Core<FakeEngine>, id: NodeId) -> [EdgeInsets; 2] {
     let key = c.key(id).unwrap();
     c.nodes[key as usize]
+        .rare()
         .env
         .as_deref()
         .map(|(_, applied)| *applied)
@@ -55606,7 +56102,22 @@ mod audio {
                     });
                     "load".to_owned()
                 }
-                AudioCommand::LoadUrl { url, .. } => format!("load {url}"),
+                AudioCommand::LoadUrl {
+                    url,
+                    max_bytes,
+                    max_duration,
+                    ..
+                } => {
+                    assert_eq!(*max_bytes, crate::audio::MAX_SOUND_BYTES);
+                    assert_eq!(*max_duration, crate::audio::MAX_SOUND_DURATION);
+                    let d = self.decodes.lock().unwrap();
+                    events.send(AudioEvent::Loaded {
+                        duration: d.duration,
+                        bytes: d.bytes,
+                        truncated: d.truncated,
+                    });
+                    format!("load {url}")
+                }
                 AudioCommand::Play { volume, rate, .. } => format!("play {volume} {rate}"),
                 AudioCommand::Stop { .. } => "stop".into(),
                 AudioCommand::Unload { .. } => "unload".into(),
@@ -55707,6 +56218,22 @@ mod audio {
                 Ok(_) => "loaded".into(),
                 Err(failure) => format!("{} {:?}", failure.error.as_str(), failure.permission),
             });
+        });
+        text(move || shown.get())
+    }
+
+    /// Loads an Android MediaStore item twice and plays it.
+    #[component]
+    fn MediaClick() -> impl IntoElement {
+        let shown = signal(String::new());
+        spawn(async move {
+            const ITEM: &str = "content://media/external/audio/media/7";
+            let a = load_sound(ITEM).await;
+            let b = load_sound(ITEM).await;
+            if let (Ok(a), Ok(_)) = (&a, &b) {
+                a.play(1.0, 1.0);
+            }
+            shown.set(format!("{} {}", failed(a), failed(b)));
         });
         text(move || shown.get())
     }
@@ -55886,6 +56413,47 @@ mod audio {
             "not-allowed Some(\"audio\")"
         );
         c.set_image_context(crate::image::loader::Context::default());
+        assert_eq!(audio.log(), Vec::<String>::new());
+    }
+
+    /// A MediaStore item (`content://media/…`) is read by the platform
+    /// (Android's provider), once, and only where `mediaLibrary` grants it.
+    #[test]
+    fn a_media_store_sound_is_loaded_by_the_platform() {
+        let audio = FakeAudio::new();
+        let mut c = core();
+        c.set_audio(Some(audio.clone()));
+        let access = |caps: serde_json::Value| {
+            Arc::new(crate::access::Access {
+                declared: crate::access::Capabilities::from_json(&caps).unwrap(),
+                granted: None,
+            })
+        };
+        let granted = access(serde_json::json!({ "audio": true, "mediaLibrary": true }));
+        c.set_access(granted.clone());
+        c.set_image_context(crate::image::loader::Context {
+            access: granted,
+            ..Default::default()
+        });
+        assert_eq!(shown_after::<MediaClick>(&mut c), "loaded 400 loaded 400");
+        settle(&mut c);
+        assert_eq!(
+            audio.log()[..2],
+            ["load content://media/external/audio/media/7", "play 1 1"]
+        );
+
+        // Without `mediaLibrary` the core refuses it before the platform
+        // sees it.
+        let audio = FakeAudio::new();
+        let mut c = core();
+        c.set_audio(Some(audio.clone()));
+        let refused = access(serde_json::json!({ "audio": true }));
+        c.set_access(refused.clone());
+        c.set_image_context(crate::image::loader::Context {
+            access: refused,
+            ..Default::default()
+        });
+        assert_eq!(shown_after::<MediaClick>(&mut c), "not-allowed not-allowed");
         assert_eq!(audio.log(), Vec::<String>::new());
     }
 
@@ -62489,6 +63057,69 @@ fn an_overlay_leaves_escape_to_focused_content_that_captures_it() {
 }
 
 #[test]
+fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
+    // A popup closing over another (its exit running) is still shown, but
+    // Escape and back go to the one under it; with both closing, nothing
+    // takes them.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    add(&mut c, 6, Tag::Overlay, 4, &[]);
+    let anchored = |id| {
+        overlay_prop(
+            id,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )
+    };
+    let cancels = |id| Op::Listen {
+        id,
+        event: EventKind::Cancel,
+        enabled: true,
+    };
+    apply(
+        &mut c,
+        vec![anchored(4), cancels(4), anchored(6), cancels(6)],
+    );
+    let escape_bound = |c: &mut Core<FakeEngine>| -> Option<bool> {
+        let batch = c.commit()?;
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Keymap(k) => {
+                Some(k.bindings().iter().any(|b| b.id == overlay::ESCAPE_BINDING))
+            }
+            _ => None,
+        })
+    };
+    let closing = |id, closing| overlay_prop(id, crate::OverlayProp::Closing(closing));
+    assert_eq!(escape_bound(&mut c), Some(true));
+    js_events(&mut c);
+    assert!(c.overlay_cancel());
+    assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
+
+    apply(&mut c, vec![closing(6, true)]);
+    assert!(c.overlay_cancel());
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(4, EventKind::Cancel, EventPayload::None))
+            && !events.iter().any(|e| e.0 == 6),
+        "the one under it: {events:?}"
+    );
+
+    apply(&mut c, vec![closing(4, true)]);
+    assert_eq!(
+        escape_bound(&mut c),
+        Some(false),
+        "both leaving: no binding"
+    );
+    assert!(!c.overlay_cancel(), "nor back");
+
+    apply(&mut c, vec![closing(6, false)]);
+    assert_eq!(escape_bound(&mut c), Some(true), "taken back");
+    js_events(&mut c);
+    assert!(c.overlay_cancel());
+    assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
+}
+
+#[test]
 fn a_focus_outside_the_overlay_does_not_take_its_escape() {
     use crate::{KeyCapture, keymap::Keystroke, tailwind::state::FOCUSED};
     let mut c = core();
@@ -62617,11 +63248,11 @@ mod resolved_style_cache {
             (
                 &n.view_style,
                 &n.text_style,
-                &n.paint,
+                &n.rare().paint,
                 &n.class_props,
                 &layout,
                 &n.base_layout,
-                &n.sticky,
+                &n.rare().sticky,
             ),
             (
                 n.wants_fixed,
@@ -62629,11 +63260,11 @@ mod resolved_style_cache {
                 n.has_logical,
                 n.z_index,
                 n.vertical_align,
-                n.resting_fill,
+                n.rare().resting_fill,
                 n.frame,
                 n.direction,
-                n.object_fit,
-                n.child_perspective,
+                n.rare().object_fit,
+                n.rare().child_perspective,
             )
         ))
     }
@@ -62931,7 +63562,7 @@ mod resolved_style_cache {
         assert_cores_match(&mut cached, &mut uncached, &ids);
         // Verify hovered shared card `10` keeps its resting background in `resting_fill`.
         let k10 = cached.key(10).unwrap();
-        assert!(cached.nodes[k10 as usize].resting_fill.is_some());
+        assert!(cached.nodes[k10 as usize].rare().resting_fill.is_some());
 
         // Switch back off terminal and update tokens + Tailwind theme.
         let env_off = crate::element::Environment::default();
@@ -64380,11 +65011,12 @@ fn a_view_in_a_drawn_header_is_measured_from_the_window() {
 
 #[test]
 fn locale_change_rebuilds_and_remeasures_existing_text_and_inputs() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::{cell::RefCell, rc::Rc};
 
-    use crate::element::Environment;
-    use crate::platform::{Languages, Locale, LocaleSettings};
+    use crate::{
+        element::Environment,
+        platform::{Languages, Locale, LocaleSettings},
+    };
 
     type PreparedLog = Rc<RefCell<Vec<(String, Option<Locale>)>>>;
 
@@ -65652,4 +66284,1094 @@ fn a_shared_bounds_old_view_shows_until_the_move_settles() {
     let items = play_fading(&mut tree, &batch);
     assert_eq!(deletes(&items), vec![20, 21], "{:?}", batch.items);
     assert_eq!(c.next_task_timer(), None);
+}
+
+#[test]
+fn own_list_explicit_scroll_to_preserves_negative_offset_for_native_insets() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(10),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    // Explicit native ScrollTo offsets (such as UIKit adjustedContentInset
+    // negative top offsets) must pass through intact to the platform.
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::ScrollTo {
+                x: Points::ZERO,
+                y: Points(-60.0),
+                animated: false,
+            },
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let sent: Vec<f32> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo { y, .. },
+            } => Some(y.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![-60.0]);
+}
+
+#[test]
+fn splice_anchor_keeps_surviving_cell_measured_position_stable_across_apply_and_commit() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(Points(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(40),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    c.set_scroll_offset(2, point(px(0.0), px(200.0)), 0);
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    let mut cell_id = 100u32;
+    let mut tracked_cell = None;
+    let mut ops = Vec::new();
+    for bind in binds {
+        for (slot, index) in bind.binds {
+            ops.push(Op::Create {
+                id: cell_id,
+                tag: Tag::Cell,
+            });
+            ops.push(Op::SetProp {
+                id: cell_id,
+                prop: Prop::Slot(CellSlot::Item(slot)),
+            });
+            ops.push(style_op(cell_id, &[("height", StyleValue::Number(50.0))]));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: cell_id,
+                before: None,
+            });
+            ops.push(Op::SetProp {
+                id: cell_id,
+                prop: Prop::CellIndex(index),
+            });
+            if index == 5 {
+                tracked_cell = Some(cell_id);
+            }
+            cell_id += 1;
+        }
+    }
+    apply(&mut c, ops);
+    c.commit();
+    let cell = tracked_cell.expect("item 5 mounted");
+
+    // Item 5 is at y = 250 in content coords with scroll_y = 200 -> page y = 50.
+    let before = c.measure(cell).unwrap().page.y.0;
+    assert_eq!(before, 50.0);
+
+    // Prepend 2 items above the viewport: between apply(ListDiff) and commit(),
+    // cell frames have not shifted yet so measure() must stay at 50.0.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::ListDiff(Rc::new(crate::list_diff::ListDiff::splice(40, 0, 0, 2))),
+        }],
+    );
+    assert_eq!(
+        c.measure(cell).unwrap().page.y.0,
+        before,
+        "pre-commit measure must not shift before update_list moves cell frames"
+    );
+
+    // After commit (before platform acks ScrollBy(+100)), cell moved +100 and
+    // replay_shown moved +100, so measure() still stays at 50.0.
+    c.commit();
+    assert_eq!(
+        c.measure(cell).unwrap().page.y.0,
+        before,
+        "post-commit measure before platform ack must stay anchored"
+    );
+}
+
+#[test]
+fn outer_scroll_pending_survives_dependent_swap_and_prunes_on_ack() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Count(30),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    // Ask the parent-viewport list to scroll its outer ScrollView so pending is populated.
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 4,
+            command: Command::ScrollToIndex {
+                index: 15,
+                animated: false,
+                view_position: crate::geometry::Percentage(0.0),
+                view_offset: Points::ZERO,
+            },
+        }],
+    );
+    c.commit();
+    let key2 = *c.slots.get(2).unwrap();
+    let issued = c.nodes[key2 as usize].scroll.as_ref().unwrap().issued;
+    assert!(
+        !c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty(),
+        "outer scroll 2 should have pending entry after ScrollToIndex"
+    );
+
+    // Swapping out the last dependent list for a replacement list inside the same
+    // ScrollView must preserve the in-flight ScrollTo so the replacement virtualizes
+    // against the pending target instead of jumping back to 0.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::Count(30),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(
+        !c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty(),
+        "swapping dependent list must preserve in-flight ScrollTo in pending"
+    );
+    let key5 = *c.slots.get(5).unwrap();
+    assert!(
+        c.nodes[key5 as usize].list.as_ref().unwrap().offset >= 500.0,
+        "replacement list should virtualize against preserved in-flight ScrollTo target"
+    );
+
+    // Detaching the last dependent list leaves pending until the platform acks it;
+    // once set_scroll_offset reports `applied == issued`, pending is pruned even with
+    // zero dependents so stale entries cannot linger.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 5,
+        }],
+    );
+    c.commit();
+    assert!(
+        c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .dependents
+            .is_empty()
+    );
+    c.set_scroll_offset(2, point(px(0.0), px(600.0)), issued);
+    assert!(
+        c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty(),
+        "acking set_scroll_offset after last dependent detaches must prune scroll.pending"
+    );
+}
+
+#[test]
+fn outer_scroll_mount_order_matches_issued_sequence_with_combined_to_and_by() {
+    // 1. Plain ScrollView with a parent-viewport list: when both an instant/animated
+    //    ScrollTo and a negative splice ScrollBy land in the same commit, mount order
+    //    always matches issued sequence numbers and plain ScrollView targets clamp.
+    let setup = |animated: bool, to_y: f32| {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        // Scroll down so removing items at index 0 triggers a negative reading anchor.
+        c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+        c.commit();
+
+        // Issue a scroll-to first, then shrink items above the viewport in the same commit
+        // (via ask_outer ordering: to first, then by < 0).
+        let key2 = *c.slots.get(2).unwrap();
+        c.ask_outer(key2, Some((to_y, animated)), 0.0);
+        c.ask_outer(key2, None, -120.0);
+        // Also shrink list 4 so ScrollContent shrinks in the same batch.
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 4,
+                prop: Prop::ListDiff(Rc::new(crate::list_diff::ListDiff::splice(30, 0, 3, 0))),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        (c, key2, batch)
+    };
+
+    // 1a. Instant ScrollTo(40.0) + negative by (-120.0) with no inset clamps to 0.0
+    // consistently across Asked::shown, mounted Command::ScrollTo, pending replay, and measure().
+    let (mut c_inst, key2_inst, batch_inst) = {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+        c.commit();
+        let key2 = *c.slots.get(2).unwrap();
+        c.ask_outer(key2, Some((40.0, false)), 0.0);
+        c.ask_outer(key2, None, -120.0);
+        let pre_commit_y = c.measure(4).unwrap().page.y.0;
+        assert_eq!(
+            pre_commit_y, 0.0,
+            "pre-commit Asked::shown must clamp 40 - 120 to 0.0 (child at content y=0 measures at 0.0)"
+        );
+        let batch = c.commit().unwrap();
+        let post_commit_y = c.measure(4).unwrap().page.y.0;
+        assert_eq!(
+            post_commit_y, 0.0,
+            "post-commit pending replay must match mounted clamped offset 0.0"
+        );
+        (c, key2, batch)
+    };
+    let inst_items: Vec<_> = batch_inst
+        .items
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                MountItem::ScrollBy { id: 2, .. }
+                    | MountItem::Command {
+                        id: 2,
+                        command: Command::ScrollTo { .. }
+                    }
+            )
+        })
+        .collect();
+    assert_eq!(inst_items.len(), 1, "instant to absorbs by: {inst_items:?}");
+    assert!(
+        matches!(
+            inst_items[0],
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    y,
+                    animated: false,
+                    ..
+                }
+            } if y.0 == 0.0
+        ),
+        "expected clamped ScrollTo(0.0): {inst_items:?}"
+    );
+    assert_eq!(
+        c_inst.nodes[key2_inst as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending,
+        vec![(
+            1,
+            list::PendingScroll::To {
+                offset: 0.0,
+                animated: false,
+            }
+        )]
+    );
+    let _ = &mut c_inst;
+
+    // 1b. Outer ScrollView with declared 30pt leading inset: a parent-viewport list
+    // starting at 0 issuing ScrollTo(-30.0) resolves and mounts -30.0 (not 0.0) and
+    // measures child 4 at page y = 30.0.
+    {
+        let mut c = core();
+        let insets = crate::geometry::Edges {
+            top: px(30.0),
+            right: Points::ZERO,
+            bottom: Points::ZERO,
+            left: Points::ZERO,
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Scroll(crate::ops::ScrollProp::ContentInset(insets)),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Command {
+                id: 4,
+                command: Command::ScrollTo {
+                    x: Points::ZERO,
+                    y: Points(-30.0),
+                    animated: false,
+                },
+            }],
+        );
+        let batch = c.commit().unwrap();
+        let sent: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Command {
+                    id: 2,
+                    command:
+                        Command::ScrollTo {
+                            y, animated: false, ..
+                        },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![-30.0],
+            "outer leading inset must allow list-generated ScrollTo(-30.0)"
+        );
+        let key2 = *c.slots.get(2).unwrap();
+        assert_eq!(
+            c.nodes[key2 as usize].scroll.as_ref().unwrap().pending,
+            vec![(
+                1,
+                list::PendingScroll::To {
+                    offset: -30.0,
+                    animated: false,
+                }
+            )]
+        );
+        assert_eq!(
+            c.measure(4).unwrap().page.y.0,
+            30.0,
+            "child at content y=0 with outer scroll offset -30.0 must measure at page y=30.0"
+        );
+    }
+
+    // Animated ScrollTo(500.0) + negative by emits ScrollBy BEFORE ScrollContent and
+    // animated ScrollTo AFTER ScrollBy, matching pending sequence [By, To(animated: true)].
+    let (c_anim, key2_anim, batch_anim) = setup(true, 500.0);
+    let scroll_by_pos = batch_anim
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::ScrollBy { id: 2, dy, .. } if dy.0 < 0.0))
+        .expect("animated case emits ScrollBy");
+    let scroll_to_pos = batch_anim
+        .items
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { animated: true, .. }
+                }
+            )
+        })
+        .expect("animated case emits animated ScrollTo");
+    assert!(
+        scroll_by_pos < scroll_to_pos,
+        "ScrollBy ({scroll_by_pos}) must precede animated ScrollTo ({scroll_to_pos})"
+    );
+    let pending = &c_anim.nodes[key2_anim as usize]
+        .scroll
+        .as_ref()
+        .unwrap()
+        .pending;
+    assert_eq!(pending.len(), 2, "expected [By, To], got {pending:?}");
+    assert!(matches!(pending[0], (1, list::PendingScroll::By(dy)) if dy < 0.0));
+    assert!(matches!(
+        pending[1],
+        (2, list::PendingScroll::To { animated: true, .. })
+    ));
+
+    // 1c. Outer List (instead of plain ScrollView): instant ScrollTo(40.0) + negative
+    //     by (-120.0) with no inset clamps BOTH the mounted ScrollTo AND own.offset /
+    //     measured reading position to 0.0 before any native ack.
+    {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+        c.commit();
+        let key2 = *c.slots.get(2).unwrap();
+        c.ask_outer(key2, Some((40.0, false)), 0.0);
+        c.ask_outer(key2, None, -120.0);
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().offset,
+            0.0,
+            "outer list logical offset must clamp 40 - 120 to 0.0 immediately"
+        );
+        let batch = c.commit().unwrap();
+        let sent: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Command {
+                    id: 2,
+                    command:
+                        Command::ScrollTo {
+                            y, animated: false, ..
+                        },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![0.0]);
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().offset,
+            0.0,
+            "outer list logical offset after commit (pre-ack) must stay 0.0"
+        );
+        let pos = c.list_scroll_position(2).unwrap();
+        assert_eq!(
+            (pos.index, pos.offset.0),
+            (0, 0.0),
+            "outer list list_scroll_position before native ack must be (0, 0.0)"
+        );
+    }
+
+    // 1d. Outer List (200pt) hosting one cell with a ListViewport::Parent inner list:
+    //     truncating the inner list from 30*40 (1200pt) to 10*40 (400pt) and requesting
+    //     instant ScrollTo(800) in the same commit must reconcile BOTH the mounted command
+    //     and pre-ack reading position / logical offset to the shrunk max (200.0).
+    {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(1),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        let mut binds = Vec::new();
+        c.take_list_binds(&mut binds);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 50,
+                    tag: Tag::Cell,
+                },
+                Op::SetProp {
+                    id: 50,
+                    prop: Prop::Slot(CellSlot::Item(0)),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 50,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 50,
+                    child: 4,
+                    before: None,
+                },
+                Op::SetProp {
+                    id: 50,
+                    prop: Prop::CellIndex(0),
+                },
+            ],
+        );
+        c.commit();
+
+        // Same commit: truncate inner list from 30 -> 10 rows (shrinking outer max 1000 -> 200)
+        // and request instant ScrollTo(800) on the inner list.
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(10),
+                },
+                Op::Command {
+                    id: 4,
+                    command: Command::ScrollTo {
+                        x: Points::ZERO,
+                        y: Points(800.0),
+                        animated: false,
+                    },
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let sent: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Command {
+                    id: 2,
+                    command:
+                        Command::ScrollTo {
+                            y, animated: false, ..
+                        },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![200.0],
+            "outer List ScrollTo must clamp against shrunk inner-list bounds (200.0)"
+        );
+        let key2 = *c.slots.get(2).unwrap();
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().offset,
+            200.0,
+            "outer List logical offset must reconcile to 200.0 before native ack"
+        );
+        let pos = c.list_scroll_position(2).unwrap();
+        assert_eq!(
+            (pos.index, pos.offset.0),
+            (0, 200.0),
+            "outer List reading position must match mounted 200.0 before native ack"
+        );
+    }
+
+    // 2. Outer List with a nested ListViewport::Parent list: when outer List emits
+    //    Command::ScrollTo in the same commit that the nested list shrinks (asking
+    //    ScrollBy < 0), send_outer_scrolls must NOT insert ScrollBy before ScrollTo.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 50,
+                tag: Tag::Cell,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::Slot(CellSlot::Item(0)),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 50,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Count(40),
+            },
+            Op::Insert {
+                parent: 50,
+                child: 4,
+                before: None,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::CellIndex(0),
+            },
+        ],
+    );
+    c.commit();
+    // Scroll outer list down to 400 so inner list shrink above viewport asks negative ScrollBy.
+    c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+    c.commit();
+
+    // Same commit: outer list gets Command::ScrollTo while inner list shrinks above viewport.
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    x: Points::ZERO,
+                    y: Points(300.0),
+                    animated: false,
+                },
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListDiff(Rc::new(crate::list_diff::ListDiff::splice(40, 0, 3, 0))),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let scroll_to_idx = batch
+        .items
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { .. }
+                }
+            )
+        })
+        .expect("outer list ScrollTo emitted");
+    if let Some(scroll_by_idx) = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::ScrollBy { id: 2, .. }))
+    {
+        assert!(
+            scroll_to_idx < scroll_by_idx,
+            "nested ScrollBy ({scroll_by_idx}) overtook outer Command::ScrollTo ({scroll_to_idx}): {:?}",
+            batch.items
+        );
+    }
+}
+
+/// The font data a [`FontEngine`] was given to register, in order.
+type RegisteredFonts = std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>;
+
+/// A text engine that keeps the font data it is given to register.
+#[derive(Clone, Default)]
+struct FontEngine {
+    fonts: RegisteredFonts,
+}
+
+impl TextEngine for FontEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+        size_pt(10.0, 20.0)
+    }
+
+    fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+        TextLayout(std::sync::Arc::new(()))
+    }
+
+    fn register_font(&self, data: &[u8]) -> Result<(), String> {
+        self.fonts.borrow_mut().push(data.to_vec());
+        Ok(())
+    }
+}
+
+const PACIFICO_TTF: &[u8] =
+    include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
+const PACIFICO_WOFF2: &[u8] =
+    include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2");
+
+thread_local! {
+    /// How often the core asked this thread's platform for the WOFF decoder.
+    static WOFF_REQUESTS: Cell<u32> = const { Cell::new(0) };
+}
+
+fn request_woff() {
+    WOFF_REQUESTS.with(|r| r.set(r.get() + 1));
+}
+
+/// A core whose runtime has no WOFF decoder until it asks for it, as a web
+/// runtime published without the decoder's gate; the fonts it registers.
+fn core_without_woff_decoder() -> (Core<FontEngine>, RegisteredFonts) {
+    crate::text::woff::reset_for_test(None, Some(request_woff));
+    WOFF_REQUESTS.with(|r| r.set(0));
+    let engine = FontEngine::default();
+    let fonts = engine.fonts.clone();
+    (Core::new(engine, size_pt(320.0, 480.0)), fonts)
+}
+
+/// What `answer` resolved to, if it did.
+fn answer_now<T>(answer: &mut crate::element::Answer<T>) -> Option<T> {
+    use std::{future::Future as _, pin::Pin, task::Context};
+    match Pin::new(answer).poll(&mut Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(value) => Some(value),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// `register_font(data)` in a task of `c`'s, as `registerFont` asks for it
+/// (`Action::RegisterFont`, applied as the core runs its tasks).
+fn register_font_answer(
+    c: &mut Core<FontEngine>,
+    data: &[u8],
+) -> crate::element::Answer<Result<String, String>> {
+    let answer = {
+        let _entered = c.components.runtime.enter();
+        crate::element::register_font(data)
+    };
+    c.run_component_tasks();
+    answer
+}
+
+#[test]
+fn a_woff2_font_waits_for_the_decoder_and_registers_in_order_once_it_is_there() {
+    let (mut c, fonts) = core_without_woff_decoder();
+    c.register_font(PACIFICO_WOFF2).expect("waits");
+    // A font registered after it waits behind it, and the decoder is asked
+    // for once.
+    c.register_font(PACIFICO_TTF).expect("waits");
+    assert!(fonts.borrow().is_empty());
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 1);
+    // Another face finishing its load changes nothing while the decoder
+    // loads.
+    c.fonts_changed();
+    assert!(fonts.borrow().is_empty());
+
+    crate::text::woff::set_decoder(crate::text::woff::decode);
+    assert!(crate::text::woff::take_request());
+    c.fonts_changed();
+    let decoded = crate::text::woff::decode(PACIFICO_WOFF2).expect("decodes");
+    assert_eq!(*fonts.borrow(), [decoded, PACIFICO_TTF.to_vec()]);
+    // From now on a WOFF2 font registers at once.
+    c.register_font(PACIFICO_WOFF2).expect("registered");
+    assert_eq!(fonts.borrow().len(), 3);
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 1);
+    crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
+}
+
+#[test]
+fn register_font_answers_a_woff2_font_and_a_truetype_one_behind_it_once_the_decoder_is_there() {
+    let (mut c, fonts) = core_without_woff_decoder();
+    let mut woff2 = register_font_answer(&mut c, PACIFICO_WOFF2);
+    // A TrueType font registered while it waits waits behind it, not to
+    // be registered before it.
+    let mut ttf = register_font_answer(&mut c, PACIFICO_TTF);
+    assert_eq!(answer_now(&mut woff2), None);
+    assert_eq!(answer_now(&mut ttf), None);
+    assert!(fonts.borrow().is_empty());
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 1);
+
+    // The side module's gate ran: the page answers twice (as it loads the
+    // module, then as `loadData` ends), and only the first ends a request.
+    crate::text::woff::set_decoder(crate::text::woff::decode);
+    assert!(crate::text::woff::take_request());
+    assert!(!crate::text::woff::take_request());
+    c.fonts_changed();
+    assert_eq!(answer_now(&mut woff2), Some(Ok("Pacifico".to_owned())));
+    assert_eq!(answer_now(&mut ttf), Some(Ok("Pacifico".to_owned())));
+    let decoded = crate::text::woff::decode(PACIFICO_WOFF2).expect("decodes");
+    assert_eq!(*fonts.borrow(), [decoded, PACIFICO_TTF.to_vec()]);
+    // A font registered now is answered at once.
+    let mut later = register_font_answer(&mut c, PACIFICO_WOFF2);
+    assert_eq!(answer_now(&mut later), Some(Ok("Pacifico".to_owned())));
+    crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
+}
+
+#[test]
+fn woff_fonts_that_waited_for_a_decoder_that_did_not_load_are_refused_and_the_next_asks_again() {
+    let (mut c, fonts) = core_without_woff_decoder();
+    let mut answer = register_font_answer(&mut c, PACIFICO_WOFF2);
+    // A caller that reports its errors is given the error it would have
+    // been returned.
+    let reported = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let to = reported.clone();
+    c.register_font_or_report(PACIFICO_WOFF2, move |err| to.borrow_mut().push(err))
+        .expect("waits");
+    assert_eq!(answer_now(&mut answer), None);
+    // The page answered without running the gate.
+    assert!(crate::text::woff::take_request());
+    c.fonts_changed();
+    let refused = answer_now(&mut answer).expect("answered");
+    assert!(refused.expect_err("refused").contains("WOFF decoder"));
+    assert_eq!(reported.borrow().len(), 1);
+    assert!(reported.borrow()[0].contains("WOFF decoder"));
+    assert!(fonts.borrow().is_empty());
+    // A TrueType font needs no decoder; the next WOFF2 font asks again.
+    c.register_font(PACIFICO_TTF).expect("registered");
+    assert_eq!(fonts.borrow().len(), 1);
+    c.register_font(PACIFICO_WOFF2).expect("waits");
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 2);
+    crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
+}
+
+#[test]
+fn a_woff_request_made_again_before_the_refusal_is_handled_keeps_the_fonts_waiting() {
+    let (mut c, fonts) = core_without_woff_decoder();
+    c.register_font(PACIFICO_WOFF2).expect("waits");
+    // The page answered without the decoder, and another WOFF2 font asked
+    // again before the core handled the answer: both wait for the second.
+    assert!(crate::text::woff::take_request());
+    c.register_font(PACIFICO_WOFF2).expect("waits");
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 2);
+    c.fonts_changed();
+    assert!(fonts.borrow().is_empty());
+    crate::text::woff::set_decoder(crate::text::woff::decode);
+    assert!(crate::text::woff::take_request());
+    c.fonts_changed();
+    assert_eq!(fonts.borrow().len(), 2);
+    crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }

@@ -2869,7 +2869,7 @@ impl<M: TextEngine> Core<M> {
         let app_style = self
             .key(host)
             .ok()
-            .map(|k| self.nodes[k as usize].inline_style.clone())
+            .map(|k| self.nodes[k as usize].rare().inline_style.clone())
             .filter(|p| !p.is_empty());
         // A component is made where it is: its lifetime is that run's, and
         // so is its context until a view places it (`adopt`).
@@ -3716,7 +3716,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text,
             attrs: el.attrs,
-            style: el.style,
+            style: el.style.shrunk(),
             classes,
             events,
             list,
@@ -5321,7 +5321,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text: None,
             attrs: el.attrs,
-            style: el.style,
+            style: el.style.shrunk(),
             classes,
             events,
             list: None,
@@ -5573,7 +5573,7 @@ impl<M: TextEngine> Core<M> {
                 key: el.key,
                 text: None,
                 attrs: kept_attrs,
-                style: el.style,
+                style: el.style.shrunk(),
                 classes: (None, None),
                 events: EventMask::default(),
                 list: None,
@@ -5620,7 +5620,7 @@ impl<M: TextEngine> Core<M> {
             key: el.key,
             text,
             attrs: el.attrs,
-            style: el.style,
+            style: el.style.shrunk(),
             classes,
             events,
             list,
@@ -5793,7 +5793,9 @@ impl<M: TextEngine> Core<M> {
                 let (count, keys) = rows();
                 let from = last.borrow().clone();
                 let diff = match (&from, &keys) {
-                    (Some(old), Some(new)) => ListDiff::new(old, new).map(Rc::new),
+                    (Some(old), Some(new)) => {
+                        ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new)
+                    }
                     _ => None,
                 };
                 last.replace(keys.clone());
@@ -5856,7 +5858,7 @@ impl<M: TextEngine> Core<M> {
             // A diff the binding made from these same keys is the one to send.
             let diff = match made {
                 Some(made) if Rc::ptr_eq(&made.from, old) => made.diff,
-                _ => ListDiff::new(old, new).map(Rc::new),
+                _ => ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new),
             };
             if let Some(diff) = diff {
                 let _ = self.apply_op(Op::SetProp {
@@ -7230,12 +7232,9 @@ impl<M: TextEngine> Core<M> {
                 );
                 self.components.fetch_requests.push((id, *request));
             }
-            Action::RegisterFont(data, answer) => {
-                // The family is the answer: a font without one is refused.
-                let family = crate::text::font_family(&data)
-                    .and_then(|family| self.register_font(&data).map(|()| family));
-                answer.borrow_mut().deliver(family);
-            }
+            // The family is the answer, now or once the WOFF decoder is
+            // there: a font without one is refused.
+            Action::RegisterFont(data, answer) => self.register_font_answering(&data, answer),
             Action::PickImages(request, answer) => {
                 if !self.access.allows_picker() {
                     answer.borrow_mut().deliver(Vec::new());
@@ -8733,7 +8732,7 @@ impl<M: TextEngine> Core<M> {
         let mut key = key;
         loop {
             let node = &self.nodes[key as usize];
-            if node.clears_keyboard {
+            if node.rare().clears_keyboard {
                 return true;
             }
             if node.parent == NO_KEY {
@@ -8821,7 +8820,7 @@ impl<M: TextEngine> Core<M> {
         let mut keyboard_moved = false;
         for &id in &ids {
             let node = self.key(id).ok().and_then(|key| {
-                let env = self.nodes[key as usize].env.as_deref().copied()?;
+                let env = self.nodes[key as usize].rare().env.as_deref().copied()?;
                 Some((key, env))
             });
             let Some((key, (env, applied))) = node else {

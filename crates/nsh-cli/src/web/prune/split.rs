@@ -1267,4 +1267,63 @@ mod tests {
             );
         }
     }
+
+    /// The main module of a blank app's runtime (only `nsh/base`'s core
+    /// part's gate) without the WOFF decoder's gate, with it as a side
+    /// module, and with it linked: the decoder (and brotli's dictionary)
+    /// goes with its gate.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_the_woff_decoder_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let exports = super::super::exports(&wasm).unwrap();
+        let woff = "nsh_feature_woff";
+        assert!(exports.iter().any(|e| e == woff), "the runtime has no {woff}");
+        let main: Vec<&str> = exports
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !crate::web::is_gate(n) || *n == "nsh_part_core")
+            .collect();
+        let brotli = |bytes: &[u8]| {
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 11,
+                lgwin: 24,
+                size_hint: bytes.len(),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            brotli::BrotliCompress(&mut &bytes[..], &mut out, &params).unwrap();
+            out.len()
+        };
+        let without = super::split(&wasm, &main, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main, &[woff], false).unwrap();
+        let mut with_woff = main.clone();
+        with_woff.push(woff);
+        let linked = super::split(&wasm, &with_woff, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(woff))
+            .expect("the decoder's side module");
+        println!(
+            "main without the decoder {} (brotli {}), with it as a side module {} (brotli {}), \
+             with it linked {} (brotli {}); the side module {} (brotli {})",
+            without.main.len(),
+            brotli(&without.main),
+            lazy.main.len(),
+            brotli(&lazy.main),
+            linked.main.len(),
+            brotli(&linked.main),
+            side.bytes.len(),
+            brotli(&side.bytes),
+        );
+        // brotli's dictionary alone is 122 KB; the main module only gains
+        // the exports the side module imports.
+        assert!(linked.main.len() > without.main.len() + 120_000);
+        assert!(linked.main.len() > lazy.main.len() + 120_000);
+    }
 }

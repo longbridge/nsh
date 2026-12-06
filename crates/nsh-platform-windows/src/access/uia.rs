@@ -34,7 +34,11 @@ use windows::{
 };
 
 use super::{Control, Exposed, Part, part, toggled};
-use crate::{geom::Mat4, surface::Surface, view::NshView};
+use crate::{
+    geom::Mat4,
+    surface::Surface,
+    view::{NshView, ViewState},
+};
 
 // --- VARIANTs --------------------------------------------------------------
 
@@ -828,6 +832,37 @@ fn percent(offset: f32, max: f32) -> f64 {
     }
 }
 
+/// Whether an element with view state `s` exposes UIA pattern `pattern`.
+fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
+    let a = &s.props.accessibility;
+    let Part::Element(control) = part(s) else {
+        return false;
+    };
+    match pattern {
+        UIA_InvokePatternId => {
+            // Checkable menu items keep Invoke beside Toggle, per Microsoft's
+            // MenuItem control-type guidance, so UIA clients and the
+            // LegacyIAccessible bridge can invoke every enabled item.
+            (toggled(a).is_none() || control == Control::MenuItem)
+                && (s.events.contains(nsh_core::EventKind::Press)
+                    || a.actions.iter().any(|x| &*x.name == "activate"))
+        }
+        UIA_TogglePatternId => toggled(a).is_some(),
+        UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),
+        UIA_SelectionItemPatternId => {
+            a.state.selected
+                || matches!(
+                    control,
+                    Control::TabItem | Control::RadioButton | Control::ListItem | Control::TreeItem
+                )
+        }
+        UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
+        UIA_ValuePatternId => s.kind == ViewKind::Input,
+        UIA_ScrollPatternId => s.scroll.is_some(),
+        _ => false,
+    }
+}
+
 impl IRawElementProviderSimple_Impl for Element_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
@@ -835,36 +870,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let t = self.target()?;
-        let supported = {
-            let s = t.view.state();
-            let a = &s.props.accessibility;
-            let Part::Element(control) = part(&s) else {
-                return none();
-            };
-            match pattern {
-                UIA_InvokePatternId => {
-                    toggled(a).is_none()
-                        && (s.events.contains(nsh_core::EventKind::Press)
-                            || a.actions.iter().any(|x| &*x.name == "activate"))
-                }
-                UIA_TogglePatternId => toggled(a).is_some(),
-                UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),
-                UIA_SelectionItemPatternId => {
-                    a.state.selected
-                        || matches!(
-                            control,
-                            Control::TabItem
-                                | Control::RadioButton
-                                | Control::ListItem
-                                | Control::TreeItem
-                        )
-                }
-                UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
-                UIA_ValuePatternId => s.kind == ViewKind::Input,
-                UIA_ScrollPatternId => s.scroll.is_some(),
-                _ => false,
-            }
-        };
+        let supported = supports_pattern(&t.view.state(), pattern);
         if supported {
             Ok(self.to_object().to_interface())
         } else {
@@ -1650,6 +1656,139 @@ mod tests {
         assert_eq!(percent(0.0, 0.0), UIA_ScrollPatternNoScroll);
         assert_eq!(view_size(100.0, 400.0), 25.0);
         assert_eq!(view_size(100.0, 0.0), 100.0);
+    }
+
+    /// Checkable menu items expose both Invoke and Toggle when activatable,
+    /// while checkboxes, switches and toggle buttons keep Toggle alone.
+    #[test]
+    fn checkable_menu_items_expose_invoke_and_toggle() {
+        use nsh_core::{
+            Accessibility, AccessibilityActionDef, AccessibilityRole as Role, AccessibilityState,
+            EventKind, ViewProps,
+        };
+
+        let make = |a: Accessibility, press: bool| {
+            let v = NshView::new(2, ViewKind::View);
+            {
+                let mut s = v.state_mut();
+                *s.props = ViewProps {
+                    accessibility: a,
+                    ..Default::default()
+                };
+                if press {
+                    s.events.set(EventKind::Press, true);
+                }
+            }
+            v
+        };
+
+        for (role, checked) in [
+            (Role::MenuItemCheckbox, Checked::False),
+            (Role::MenuItemRadio, Checked::True),
+        ] {
+            let v = make(
+                Accessibility {
+                    role,
+                    state: AccessibilityState {
+                        checked: Some(checked),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                true,
+            );
+            assert!(
+                supports_pattern(&v.state(), UIA_InvokePatternId),
+                "{role:?}"
+            );
+            assert!(
+                supports_pattern(&v.state(), UIA_TogglePatternId),
+                "{role:?}"
+            );
+        }
+
+        let by_action = make(
+            Accessibility {
+                role: Role::MenuItemCheckbox,
+                state: AccessibilityState {
+                    checked: Some(Checked::False),
+                    ..Default::default()
+                },
+                actions: vec![AccessibilityActionDef {
+                    name: "activate".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(supports_pattern(&by_action.state(), UIA_InvokePatternId));
+        assert!(supports_pattern(&by_action.state(), UIA_TogglePatternId));
+
+        let inactive = make(
+            Accessibility {
+                role: Role::MenuItemCheckbox,
+                state: AccessibilityState {
+                    checked: Some(Checked::False),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!supports_pattern(&inactive.state(), UIA_InvokePatternId));
+        assert!(supports_pattern(&inactive.state(), UIA_TogglePatternId));
+
+        let plain = make(
+            Accessibility {
+                role: Role::Menuitem,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(supports_pattern(&plain.state(), UIA_InvokePatternId));
+        assert!(!supports_pattern(&plain.state(), UIA_TogglePatternId));
+
+        for (role, state) in [
+            (
+                Role::Checkbox,
+                AccessibilityState {
+                    checked: Some(Checked::False),
+                    ..Default::default()
+                },
+            ),
+            (
+                Role::Switch,
+                AccessibilityState {
+                    checked: Some(Checked::True),
+                    ..Default::default()
+                },
+            ),
+            (
+                Role::Button,
+                AccessibilityState {
+                    pressed: Some(Checked::True),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let v = make(
+                Accessibility {
+                    role,
+                    state,
+                    ..Default::default()
+                },
+                true,
+            );
+            assert!(
+                !supports_pattern(&v.state(), UIA_InvokePatternId),
+                "{role:?}"
+            );
+            assert!(
+                supports_pattern(&v.state(), UIA_TogglePatternId),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]

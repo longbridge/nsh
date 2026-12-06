@@ -1044,7 +1044,7 @@ fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
 /// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
 /// `MediaPlayer` opens it through the provider (#4075). Other providers'
 /// `content://` URIs stay refused: they can be another app's files.
-fn is_media_store(uri: &str) -> bool {
+pub(crate) fn is_media_store(uri: &str) -> bool {
     starts_with_ignoring_case(uri, "content://media/")
 }
 

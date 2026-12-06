@@ -533,7 +533,7 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if s.hidden {
         css.push_str("visibility:hidden;");
     }
-    let cursor = kebab(&format!("{:?}", s.cursor));
+    let cursor = s.cursor.name();
     if cursor != "auto" {
         let _ = write!(css, "cursor:{cursor};");
     }
@@ -1605,6 +1605,9 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         }
         Command::InsertText(text) => {
             out.item("cmd").num(id).str("insertText").str(text).end();
+        }
+        Command::CommitComposition => {
+            out.item("cmd").num(id).str("commitComposition").end();
         }
         Command::Dialog(d) => {
             out.item("cmd").num(id).str("dialog").num(d.id);

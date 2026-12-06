@@ -177,6 +177,23 @@ pub(crate) extern "C" fn nsh_browser_test_touch_events() -> u32 {
     Value::array(events).unwrap().into_raw()
 }
 
+/// A key's payload carries the native JS host's fields, `timestamp`
+/// included.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_key_event() -> u32 {
+    use nsh_core::{EventPayload, KeyEvent};
+
+    use super::{bindings::Bindings, events};
+    let host = Bindings::new();
+    let mut event = KeyEvent::default();
+    event.key = "Enter".into();
+    event.code = "Enter".into();
+    event.timestamp = 1234.5;
+    events::payload(&host, &EventPayload::Key(event))
+        .unwrap()
+        .into_raw()
+}
+
 /// A video's `onLoad` keeps the `{ duration, size }` of the native JS host.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_browser_test_video_load_event() -> u32 {

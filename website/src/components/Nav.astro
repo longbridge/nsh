@@ -204,7 +204,7 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
       try {
         found = (await fetch(link.href, { method: 'HEAD' })).ok;
       } catch {}
-      location.href = found ? link.href : (link.dataset.versionHome ?? link.href);
+      location.href = found ? link.href + location.hash : (link.dataset.versionHome ?? link.href);
     });
   }
   const burger = document.getElementById('nav-burger');

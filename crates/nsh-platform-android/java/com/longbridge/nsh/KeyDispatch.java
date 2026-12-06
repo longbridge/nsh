@@ -285,14 +285,14 @@ final class KeyDispatch {
             // rules, not what its down happened to do.
             boolean raw = node > 0 && mounter.keyListens(node, fallback);
             boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
-            return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan, node,
-                    prevented, raw);
+            return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan,
+                    e.getEventTime(), node, prevented, raw);
         }
         boolean raw = node > 0 && mounter.keyListens(node, fallback);
         boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
         return Native.keyDown(mounter.handle(), code, unicode, text, meta, scan,
-                e.getRepeatCount() > 0, editing, node, fallback, mounter.control(node),
-                prevented, raw);
+                e.getEventTime(), e.getRepeatCount() > 0, editing, node, fallback,
+                mounter.control(node), prevented, raw);
     }
 
     /** Plain Tab or Shift+Tab: the app's focus traversal, not Ctrl/Alt/Meta + Tab. */

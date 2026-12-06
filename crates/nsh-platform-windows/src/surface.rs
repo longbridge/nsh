@@ -270,6 +270,8 @@ pub(crate) struct Surface {
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
+    /// The last key's time ([`Surface::event_time`]): keys never go back.
+    key_time: Cell<f64>,
     epoch: std::time::Instant,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
@@ -390,6 +392,7 @@ impl Surface {
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
             now: Cell::new(0.0),
+            key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
@@ -599,6 +602,27 @@ impl Surface {
     /// Seconds since the surface was made (the animation clock).
     pub(crate) fn clock(&self) -> f64 {
         self.epoch.elapsed().as_secs_f64()
+    }
+
+    /// When a key message posted at `time` (`GetMessageTime`,
+    /// `GetTickCount`'s milliseconds; `None` for input the backend made,
+    /// timed now) happened, in milliseconds on [`Self::clock`], the clock of
+    /// the touches' timestamps. The tick count is 32 bits and wraps after
+    /// 49.7 days, so only its distance back from now is used, never its
+    /// value. It is as precise as the system tick (about 16 ms), and never
+    /// earlier than the key before: a release read just across a tick from
+    /// its press would otherwise be timed before it.
+    pub(crate) fn event_time(&self, time: Option<u32>) -> f64 {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        let now = self.clock() * 1000.0;
+        let at = match time {
+            // SAFETY: a plain query.
+            Some(time) => now - message_age(unsafe { GetTickCount() }, time),
+            None => now,
+        };
+        let at = at.max(self.key_time.get());
+        self.key_time.set(at);
+        at
     }
 
     /// Measures the surface's frames and commits from now on; one
@@ -1178,7 +1202,9 @@ impl Surface {
         self.base.borrow().is_some()
             && crate::window::shell(self.hwnd()).is_none_or(|shell| {
                 let attrs = shell.attrs();
-                attrs.transparent || attrs.backdrop != nsh_core::desktop::Backdrop::None
+                attrs.transparent
+                    || crate::shell::system_backdrop(attrs.backdrop)
+                        != nsh_core::desktop::Backdrop::None
             })
     }
 
@@ -1980,6 +2006,14 @@ mod damage_tests {
     }
 }
 
+/// How long ago, in milliseconds, a message posted at tick `time` was
+/// when the tick count reads `ticks`: their distance across a wrap of the
+/// 32-bit count, and never in the future (a message's time is taken
+/// before it is handled; a tick read in between is the only way back).
+fn message_age(ticks: u32, time: u32) -> f64 {
+    f64::from((ticks.wrapping_sub(time) as i32).max(0))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1995,6 +2029,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_message_age_counts_across_the_tick_wrap() {
+        assert_eq!(message_age(1_000, 990), 10.0);
+        // The tick count started over after 49.7 days.
+        assert_eq!(message_age(5, u32::MAX - 4), 10.0);
+        // A message stamped a tick after the count was read is not weeks old.
+        assert_eq!(message_age(1_000, 1_002), 0.0);
+    }
+
+    /// A key message's time lands on the clock the touches use
+    /// (`Surface::clock`), back by its age.
+    #[test]
+    fn a_key_message_is_timed_on_the_touches_clock() {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        let surface = Surface::new(Environment::default());
+        let before = surface.clock() * 1000.0;
+        // SAFETY: a plain query.
+        let posted = unsafe { GetTickCount() }.wrapping_sub(500);
+        let at = surface.event_time(Some(posted));
+        let after = surface.clock() * 1000.0;
+        // The tick count moves by its resolution (about 16 ms).
+        assert!(
+            at >= before - 500.0 - 20.0 && at <= after - 500.0 + 20.0,
+            "{before} {at} {after}"
+        );
+        // A key made by the backend is timed now.
+        let now = surface.event_time(None);
+        assert!(now >= after && now <= surface.clock() * 1000.0);
+        // A key posted before it is not timed before it.
+        assert_eq!(surface.event_time(Some(posted)), now);
+    }
 
     /// Dispatches what this thread's queue holds, as a modal loop does
     /// (`ShellExecuteW`'s, a COM call's to another process).
@@ -4150,5 +4216,96 @@ mod tests {
             surface.views.get(502).is_none(),
             "deferred stop must clear mounted views once nav borrow drops"
         );
+    }
+
+    #[test]
+    fn hiding_window_drops_cached_image_bitmaps_and_repaints_on_restore() {
+        use nsh_core::{Point, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        std::thread::spawn(|| {
+            if crate::gfx::get().is_err() {
+                return;
+            }
+            let surface = Surface::new(Environment::default());
+            let window = TestWindow(
+                crate::window::create(&surface, "NSH image bitmap trim", (160, 120), None, false)
+                    .unwrap(),
+            );
+            let hwnd = window.0;
+            pump();
+
+            let (w, h) = surface.size();
+            let img = NshView::new(2, ViewKind::Image);
+            img.insert_before(&surface.root, None);
+            {
+                let mut s = img.state_mut();
+                s.frame = Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(w), Points(h)),
+                );
+                s.image = Some(crate::image::ImageState::loaded_for_test(64, 64.0));
+            }
+
+            // Show and paint -> uploads the 64x64 image GPU bitmap into `BITMAPS`.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            pump();
+            surface.invalidate();
+            surface.paint();
+            assert!(surface.swap.borrow().is_some());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (1, 64 * 64 * 4),
+                "painting an image view must cache its GPU bitmap"
+            );
+
+            // Hide -> releases swap chain, trims gfx, and must drop cached image GPU bitmaps
+            // while keeping the decoded CPU picture on the image view.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            pump();
+            assert!(surface.swap.borrow().is_none());
+            assert!(crate::gfx::is_trimmed());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (0, 0),
+                "hiding last paintable window must drop cached image GPU BITMAPS"
+            );
+            assert!(
+                img.state()
+                    .image
+                    .as_ref()
+                    .is_some_and(crate::image::ImageState::has_picture_for_test),
+                "hiding window must preserve decoded CPU picture on the view"
+            );
+
+            // Show again -> message loop repaints and lazily recreates the GPU bitmap.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            assert!(
+                pump_until(std::time::Duration::from_secs(2), || {
+                    surface.swap.borrow().is_some()
+                }),
+                "restoring hidden window must repaint its swap chain"
+            );
+            assert!(!crate::gfx::is_trimmed());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (1, 64 * 64 * 4),
+                "restoring hidden window must lazily recreate the cached image GPU bitmap"
+            );
+
+            drop(window);
+            drop(surface);
+        })
+        .join()
+        .expect("isolated surface image trim thread panicked");
     }
 }

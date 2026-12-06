@@ -600,13 +600,16 @@ fn checksum(bytes: &[u8]) -> String {
     format!("sha256-{hex}")
 }
 
-/// `git` with `args`, in `dir`; its trimmed output.
+/// `git` with `args`, in `dir`; its trimmed output. Commits it makes are
+/// kept unsigned, so fixtures and nshm plumbing don't pick up the user's
+/// signing configuration (a locked signing helper fails headless runs).
 pub(crate) fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }
     let out = cmd
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
