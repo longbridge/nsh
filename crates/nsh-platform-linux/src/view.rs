@@ -601,7 +601,16 @@ mod imp {
                 .is_some_and(|s| s.mirrored)
                 .then_some(state.frame.size.width.0);
             let natives: Vec<Native> = state.natives.clone();
+            // A scroll view's child views far outside its viewport stay
+            // created but unmapped, so GTK's picking, state propagation and
+            // style validation skip them ([`near_viewport`]).
+            let viewport = state.scroll.is_some().then_some(state.frame.size);
             drop(state);
+            // Unmapping takes the window's focus away, so the child with
+            // the focus in it stays mapped however far it scrolls.
+            let focus = viewport
+                .and_then(|_| self.obj().root())
+                .and_then(|root| root.focus());
             let scale = surface_scale(&*self.obj());
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
@@ -636,8 +645,19 @@ mod imp {
                 if let Some(w) = mirror {
                     x = w - x - f.size.width.0;
                 }
-                let t = placement(x, f.origin.y.0 - sy + s.shift.1, s.transform(), scale);
+                let y = f.origin.y.0 - sy + s.shift.1;
+                let t = placement(x, y, s.transform(), scale);
+                let near = viewport.is_none_or(|v| {
+                    s.transform().is_some()
+                        || near_viewport(v, x, y, f.size)
+                        || focus
+                            .as_ref()
+                            .is_some_and(|f| f == &widget || f.is_ancestor(&widget))
+                });
                 drop(s);
+                if widget.is_child_visible() != near {
+                    widget.set_child_visible(near);
+                }
                 widget.measure(gtk::Orientation::Horizontal, -1);
                 widget.allocate(
                     f.size.width.0.ceil().max(0.0) as i32,
@@ -678,6 +698,20 @@ mod imp {
                 && s.style.clip_path().is_none_or(|c| c.contains(s.frame.size, at))
         }
     }
+}
+
+/// Whether a child of `size` at (`x`, `y`) in a scroll view's viewport of
+/// `viewport` is within one viewport of it on every side: the children kept
+/// mapped. The margin keeps the next rows mapped for Tab and the first
+/// frames of a scroll before the next allocation.
+fn near_viewport(
+    viewport: nsh_core::geometry::Size<Points>,
+    x: f32,
+    y: f32,
+    size: nsh_core::geometry::Size<Points>,
+) -> bool {
+    let (w, h) = (viewport.width.0, viewport.height.0);
+    x + size.width.0 >= -w && x <= 2.0 * w && y + size.height.0 >= -h && y <= 2.0 * h
 }
 
 glib::wrapper! {
@@ -932,6 +966,43 @@ mod tests {
                 };
                 assert_eq!(read(&list), expected, "{kind:?} {screen_order:?}");
             }
+        });
+    }
+
+    /// A scroll view's children far outside its viewport stay attached
+    /// and read, but unmapped: GTK neither picks nor restyles them. They
+    /// map again once a scroll brings them near.
+    #[test]
+    fn far_scroll_content_is_unmapped_but_kept() {
+        crate::gtk_test::run(|| {
+            let scroll = NshView::new(2, ViewKind::Scroll);
+            scroll.state_mut().frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(100.0)));
+            let mut cells = Vec::new();
+            for (id, y) in [(4, 0.0), (6, 250.0), (8, 5000.0)] {
+                let cell = NshView::new(id, ViewKind::View);
+                cell.state_mut().frame = bounds(point(px(0.0), px(y)), size(px(100.0), px(40.0)));
+                cell.insert_before(&scroll, None::<&gtk::Widget>);
+                cells.push(cell);
+            }
+            scroll.allocate(100, 100, -1, None);
+            let mapped = |cells: &[NshView]| -> Vec<bool> {
+                cells.iter().map(|c| c.is_child_visible()).collect()
+            };
+            assert_eq!(mapped(&cells), [true, false, false]);
+            // Still in the tree screen readers walk.
+            let mut ids = Vec::new();
+            let mut at = scroll.first_accessible_child();
+            while let Some(next) = at {
+                let cell = next.downcast::<NshView>().expect("a view");
+                ids.push(cell.id());
+                at = cell.next_accessible_sibling();
+            }
+            assert_eq!(ids, [4, 6, 8]);
+            scroll.state_mut().scroll.as_mut().expect("scroll").y = px(4950.0);
+            // As a scroll does ([`crate::scroll`]).
+            scroll.queue_allocate();
+            scroll.allocate(100, 100, -1, None);
+            assert_eq!(mapped(&cells), [false, false, true]);
         });
     }
 
