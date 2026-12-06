@@ -508,8 +508,7 @@ fn drawn(mut view: Retained<UIView>) -> Retained<UIView> {
             && layer.borderWidth() == 0.0
             && layer.shadowOpacity() == 0.0
             && layer.opacity() == 1.0
-            // SAFETY: a value read from the layer on the main thread.
-            && unsafe { objc2_quartz_core::CATransform3DIsIdentity(layer.transform()) }
+            && layer.transform().is_identity()
             && layer
                 .backgroundColor()
                 .is_none_or(|c| objc2_core_graphics::CGColor::alpha(Some(&c)) == 0.0);

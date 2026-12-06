@@ -2194,8 +2194,9 @@ mod truncated_tail {
 
 #[cfg(test)]
 mod cjk_locale_shaping {
-    use super::*;
     use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
+
+    use super::*;
 
     fn rasterize_line(tag: &str, sample: &str) -> Vec<u8> {
         let engine = CoreTextEngine::default();
