@@ -371,7 +371,7 @@ impl NshContextMenu {
         }
         let host = interaction.view()?;
         let (_, wrapper) = self.host()?;
-        let trigger = trigger_at(&host, &wrapper, location)?;
+        let trigger = drawn(trigger_at(&host, &wrapper, location)?);
         ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
         let mtm = self.mtm();
         let opening = Rc::new(Opening::default());
@@ -480,6 +480,43 @@ fn trigger_at(host: &UIView, wrapper: &UIView, location: CGPoint) -> Option<Reta
     })
 }
 
+/// What `view` draws: through the views that draw nothing of their own
+/// and only hold one subview filling them, as the holder a TSX slot's
+/// element is put in does. The lift and its outline then follow the app's
+/// element, its corners included, not a plain rectangle around it.
+fn drawn(mut view: Retained<UIView>) -> Retained<UIView> {
+    loop {
+        let subviews = view.subviews();
+        let ([only], layer) = (&subviews.to_vec()[..], view.layer()) else {
+            return view;
+        };
+        // SAFETY: a snapshot of the sublayers, read on the main thread.
+        let sublayers = unsafe { layer.sublayers() }.map_or(0, |s| s.count());
+        let plain = sublayers == 1
+            && layer.contents().is_none()
+            && layer.mask().is_none()
+            && layer.cornerRadius() == 0.0
+            && layer.borderWidth() == 0.0
+            && layer.shadowOpacity() == 0.0
+            && layer
+                .backgroundColor()
+                .is_none_or(|c| objc2_core_graphics::CGColor::alpha(Some(&c)) == 0.0);
+        if !plain || only.isHidden() || !fills(only.frame(), view.bounds()) {
+            return view;
+        }
+        view = only.clone();
+    }
+}
+
+/// Whether `frame` covers `bounds` (to a hundredth of a point).
+fn fills(frame: objc2_core_foundation::CGRect, bounds: objc2_core_foundation::CGRect) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    near(frame.origin.x, bounds.origin.x)
+        && near(frame.origin.y, bounds.origin.y)
+        && near(frame.size.width, bounds.size.width)
+        && near(frame.size.height, bounds.size.height)
+}
+
 fn contains(frame: objc2_core_foundation::CGRect, p: CGPoint) -> bool {
     p.x >= frame.origin.x
         && p.y >= frame.origin.y
@@ -554,7 +591,7 @@ pub(crate) fn factory() -> ComponentFactory {
 mod tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::{Ending, contains};
+    use super::{Ending, contains, fills};
 
     #[test]
     fn no_menu_opens_until_every_dismissal_finished() {
@@ -581,5 +618,20 @@ mod tests {
         assert!(contains(frame, CGPoint::new(109.0, 59.0)));
         assert!(!contains(frame, CGPoint::new(110.0, 30.0)));
         assert!(!contains(frame, CGPoint::new(50.0, 19.0)));
+    }
+
+    #[test]
+    fn only_a_child_covering_the_whole_box_fills_it() {
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 40.0));
+        assert!(fills(bounds, bounds));
+        assert!(fills(
+            CGRect::new(CGPoint::new(0.001, 0.0), CGSize::new(99.999, 40.0)),
+            bounds
+        ));
+        // A margin around the app's element: the holder is what is lifted.
+        assert!(!fills(
+            CGRect::new(CGPoint::new(4.0, 4.0), CGSize::new(92.0, 32.0)),
+            bounds
+        ));
     }
 }
