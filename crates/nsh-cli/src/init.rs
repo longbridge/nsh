@@ -425,15 +425,14 @@ fn write_types_of(dir: &Path, app: &Path) {
         .map(|(path, contents)| (types.join(path), contents.as_str()))
         .chain([(dir.join(TSCONFIG_BASE), nsh_bundler::TSCONFIG_BASE)]);
     for (path, contents) in files {
-        if fs::read(&path).is_ok_and(|old| old == contents.as_bytes()) {
-            continue;
-        }
-        let written = path
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&path, contents));
-        if let Err(err) = written {
-            ui::warn(format!("cannot write {}: {err}", ui::path(&path)));
+        // Renamed into place when changed: an editor or another `nsh`
+        // checking the app never reads a declaration cut short.
+        if let Err(err) = crate::rust_app::write(&path, contents) {
+            ui::warn(format!(
+                "cannot write {}: {}",
+                ui::path(&path),
+                err.root_cause()
+            ));
             return;
         }
     }
@@ -520,6 +519,16 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
         if path.is_dir() {
             remove_stale(types, &path, definitions);
             let _ = fs::remove_dir(&path);
+        } else if path.to_string_lossy().ends_with(crate::rust_app::PARTIAL) {
+            // Another `nsh` writing this file renames it into place in a
+            // moment; one this old was left by an `nsh` stopped before that.
+            let abandoned = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED));
+            if abandoned {
+                let _ = fs::remove_file(&path);
+            }
         } else if let Ok(relative) = path.strip_prefix(types) {
             let relative = relative.to_string_lossy().replace('\\', "/");
             if !definitions.iter().any(|(p, _)| *p == relative) {
@@ -528,6 +537,10 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
         }
     }
 }
+
+/// How old a file being written in `.nsh/types` is when [`remove_stale`]
+/// takes its writer for stopped: renaming one into place takes moments.
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// [`write_types`] for the app whose entry is `entry`.
 pub(crate) fn write_types_for(entry: &Path) {
@@ -856,6 +869,40 @@ mod tests {
             "{generated}"
         );
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A declaration nsh no longer generates is removed; one another `nsh`
+    /// is writing now (not yet renamed into place) is left to it, and one
+    /// left by an `nsh` stopped before its rename goes.
+    #[test]
+    fn stale_declarations_go_and_files_being_written_stay() {
+        let dir = directory("stale");
+        let types = dir.join(".nsh/types");
+        fs::create_dir_all(types.join("nsh")).unwrap();
+        let kept = types.join("nsh/kept.d.ts");
+        let stale = types.join("nsh/moved.d.ts");
+        let partial = types.join(format!(".kept.d.ts.1-0{}", crate::rust_app::PARTIAL));
+        let abandoned = types.join(format!("nsh/.kept.d.ts.2-0{}", crate::rust_app::PARTIAL));
+        for path in [&kept, &stale, &partial, &abandoned] {
+            fs::write(path, "").unwrap();
+        }
+        let old = std::time::SystemTime::now() - ABANDONED - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&abandoned)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        remove_stale(
+            &types,
+            &types,
+            &[("nsh/kept.d.ts".to_owned(), String::new())],
+        );
+        assert!(kept.exists());
+        assert!(!stale.exists());
+        assert!(partial.exists());
+        assert!(!abandoned.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
