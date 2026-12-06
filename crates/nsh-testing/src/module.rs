@@ -2464,7 +2464,7 @@ impl App {
     /// place of what it composed, without changing its value
     /// (`onCompositionChange`); the input is laid out with it. An empty
     /// `text` ends the composition with nothing committed: end it so before
-    /// the next step on the input. Headless and on macOS for now.
+    /// the next step on the input. Headless, on macOS, iOS and Android for now.
     pub async fn compose(
         this: Instance<Self>,
         selector: String,

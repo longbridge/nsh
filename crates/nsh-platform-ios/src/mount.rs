@@ -2307,6 +2307,17 @@ impl Mounter {
             }
             return;
         }
+        if let Command::CommitComposition = command {
+            if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot_mut(id)
+                && let Some(change) = input.commit_composition()
+            {
+                self.composition_changed(id, change);
+            }
+            return;
+        }
         // A selection JS set with a value the input dropped as stale.
         if matches!(command, Command::SetSelection { .. }) && self.stale_values.contains(&id) {
             return;
@@ -2592,9 +2603,21 @@ impl Mounter {
     /// (`None`: no composition). A composition that starts or changes is
     /// reported before the `onChangeText` of the text holding it, and one
     /// that ends after the `onChangeText` of the text it committed, as
-    /// browsers order them.
+    /// browsers order them. A callback that finds the text the engine
+    /// knows is no edit: UIKit makes them as marked text is unmarked (the
+    /// text it commits was reported with it), and counting one would leave
+    /// a value JS wrote for the composition's end stale.
     pub(crate) fn input_edited(&mut self, id: NodeId, text: String, marked: Option<String>) {
-        if marked.is_some() {
+        let known = match self.slot(id) {
+            Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) => input.known == text,
+            _ => false,
+        };
+        if known {
+            self.input_composition(id, text, marked);
+        } else if marked.is_some() {
             if let Some(Slot {
                 native: Native::Input(input),
                 ..

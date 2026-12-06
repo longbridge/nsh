@@ -486,6 +486,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         ),
     ),
     (
+        "commitComposition",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Inputs: ends the input method's composition as the user's commit would: what it composed stays, and a `value` set while the user composed applies now rather than at an end the user may never reach. A chat's send button calls it with the empty value it sets. Nothing happens when no composition is in progress."
+        ),
+    ),
+    (
         "command",
         2,
         decl!("(name: string, args?: unknown): void"),
@@ -5478,6 +5486,7 @@ mod tests {
             i.focus();
             i.setSelection(2);
             i.insertText("pasted");
+            i.commitComposition();
             // A view that takes presses: the platforms move the keyboard
             // focus to it, as Tab does.
             const v = element("view");
@@ -5502,6 +5511,7 @@ mod tests {
                 "Command { id: 4, command: Focus }",
                 "Command { id: 4, command: SetSelection { start: 2, end: 2 } }",
                 "Command { id: 4, command: InsertText(\"pasted\") }",
+                "Command { id: 4, command: CommitComposition }",
                 "Command { id: 6, command: Focus }",
                 "Command { id: 6, command: Blur }",
                 "Command { id: 6, command: LayoutAnimation(LayoutAnimation { create: None, update: Some(LayoutTransition { curve: Bezier([0.3, 0.0, 0.0, 1.0]), property: Opacity, duration_ms: 200.0, delay_ms: 0.0 }), delete: None }) }",

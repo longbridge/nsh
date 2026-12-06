@@ -369,6 +369,15 @@ impl ElementRef {
         self.send(Command::InsertText(text.into()));
     }
 
+    /// Ends the input method's composition in an input as the user's
+    /// commit would ([`Command::CommitComposition`]): what it composed
+    /// stays, and a value set during the composition applies now. A chat's
+    /// send button calls it, so the empty value it sets after sending is
+    /// not held for a composition the user never ends.
+    pub fn commit_composition(&self) {
+        self.send(Command::CommitComposition);
+    }
+
     /// Opens the system's edit menu over `bounds` (in the root view) on a
     /// focused input, offering `actions` ([`Command::OpenEditMenu`]): a
     /// chosen action comes back as [`super::EventKind::EditAction`], a

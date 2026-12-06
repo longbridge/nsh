@@ -3065,6 +3065,15 @@ pub enum Command {
     /// `pasteBehavior` `"report"`, the app inserts a paste it allowed or
     /// rewrote this way.
     InsertText(String),
+    /// End the input method's composition in an input, as the user's
+    /// commit would: what it composed stays in the text (`onChangeText`
+    /// reports it where the platform kept it out of the text), then a
+    /// value JS wrote during the composition applies, as at any
+    /// composition's end. Platforms that keep the composition out of the
+    /// text (Linux, Windows) let such a value replace what was composed
+    /// rather than commit it first: committing would be a newer edit that
+    /// drops the value as stale. Nothing happens without a composition.
+    CommitComposition,
     /// Have the screen reader read a message (on the root).
     Announce(String),
     /// Turn the performance monitor on or off (on the root;

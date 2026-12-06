@@ -1996,6 +1996,31 @@ fn update_ime(surface: &Surface) {
     }
 }
 
+/// `Command::CommitComposition`: the IME finishes what it composes, as when
+/// the field loses the focus, and the end applies a value JS wrote during
+/// the composition. With such a value it drops it instead (`CPS_CANCEL`) and
+/// the value replaces it: the commit would be a newer edit, which leaves the
+/// value stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if !input.is_composing() {
+        return;
+    }
+    let Some(surface) = surface_of(view) else {
+        return;
+    };
+    let action = if input.pending.borrow().is_some() {
+        CPS_CANCEL
+    } else {
+        CPS_COMPLETE
+    };
+    notify_composition(&surface, action);
+    process(&surface, view, &input);
+    view.changed();
+}
+
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
 /// composes.
 fn notify_composition(surface: &Surface, action: NOTIFY_IME_INDEX) {

@@ -1460,6 +1460,10 @@ impl Headless {
                 } => self.insert_text(*id, text),
                 MountItem::Command {
                     id,
+                    command: Command::CommitComposition,
+                } => self.commit_composition(*id),
+                MountItem::Command {
+                    id,
                     command: Command::ClearSelection,
                 } => self.clear_selection_in(*id),
                 MountItem::Command {
@@ -2914,6 +2918,30 @@ impl Headless {
         self.report_edit(id, payload);
     }
 
+    /// `commitComposition`: what input `id` composes goes into its text as
+    /// the user's commit (one `onChange`), then the composition ends. A
+    /// value the app set while it composed stays instead, as the platforms
+    /// apply such a value at the composition's end, in place of what was
+    /// composed.
+    fn commit_composition(&mut self, id: NodeId) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        let Some(composed) = input.composition.clone() else {
+            return;
+        };
+        if !input.valued_while_composing {
+            input.text.push_str(&composed);
+            input.count += 1;
+            let payload = EventPayload::Text {
+                text: input.text.clone(),
+                count: input.count,
+            };
+            self.report_edit(id, payload);
+        }
+        self.set_composition(id, None);
+    }
+
     /// The step `submit(<selector>)`: the return key in the input
     /// `selector` names, as its `submitBehavior` says: `onSubmit`
     /// (and the focus leaves it, by default in a single line), or a line
@@ -2962,6 +2990,7 @@ impl Headless {
             ),
         ]);
         input.composition = marked;
+        input.valued_while_composing = false;
         self.engine.control().input_composing(id, shown);
         self.send(id, EventKind::CompositionChange, payload);
     }

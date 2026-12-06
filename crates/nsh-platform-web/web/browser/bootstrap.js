@@ -3432,6 +3432,7 @@
 			"injectJavaScript",
 			"postMessage",
 			"insertText",
+			"commitComposition",
 			"sendInput",
 			"load",
 			"seek"

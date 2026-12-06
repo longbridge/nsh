@@ -743,6 +743,37 @@ pub(crate) fn test_paste(
     Ok(())
 }
 
+/// A test's input method (`nsh test --target ios`): composes `text` in the
+/// focused input as one does, marked text at the caret in place of what it
+/// composed (UITextInput's `setMarkedText:selectedRange:`), reported as the
+/// keyboard's edits are; an empty `text` ends the composition with nothing
+/// committed.
+#[cfg(feature = "dev")]
+pub(crate) fn test_compose(window: &objc2_ui_kit::UIWindow, text: &str) -> Result<(), String> {
+    let responder = crate::synth::first_responder(window).ok_or("no input has the focus")?;
+    let view: &UIView = if let Some(field) = responder.downcast_ref::<Field>() {
+        field.as_ref()
+    } else if let Some(area) = responder.downcast_ref::<Area>() {
+        area.as_ref()
+    } else {
+        return Err("no input of the app has the focus".into());
+    };
+    let marked = NSString::from_str(text);
+    // SAFETY: UITextField and UITextView adopt UITextInput, on the main
+    // thread, with a selection inside the marked text.
+    unsafe {
+        let _: () = msg_send![
+            view,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0)
+        ];
+        if text.is_empty() {
+            let _: () = msg_send![view, unmarkText];
+        }
+    }
+    Ok(())
+}
+
 /// The input of the app that has the keyboard focus, if one has it
 /// (`nsh test --target ios`): typing or a paste into it needs no tap, which
 /// would move its caret or, on a word, select it.
@@ -1490,6 +1521,37 @@ impl Input {
                 let _: () = msg_send![view, replaceRange: &*selected, withText: &*text];
             }
         }
+    }
+
+    /// `commitComposition`: ends the input method's composition. A value
+    /// JS wrote during it, based on every edit, is set now: setting the
+    /// text ends the marked text and the keyboard's session, and the
+    /// composition's end is returned to report. Otherwise the marked text
+    /// stays as text (UITextInput's `unmarkText`): UIKit reports it with a
+    /// change callback of its own after this turn, which ends the
+    /// composition (`Mounter::input_edited`). A value set before that
+    /// callback would be overwritten by the text UIKit puts back. A value
+    /// not based on every edit (a keyboard edit came after it) stays held
+    /// for that end, which decides on it as on any other.
+    pub(crate) fn commit_composition(&mut self) -> Option<(bool, String)> {
+        let marked = marked_text(self.editor_view()).is_some();
+        if !marked && self.composition.is_none() {
+            return None;
+        }
+        let (edits, current) = (self.count, self.text() == self.known);
+        if let Some((text, _)) = self
+            .pending
+            .take_if(|(_, count)| current && *count == edits)
+        {
+            self.composition = None;
+            self.set_text(&text);
+            return Some((false, String::new()));
+        }
+        if marked {
+            // SAFETY: UITextField and UITextView adopt UITextInput.
+            let _: () = unsafe { msg_send![self.editor_view(), unmarkText] };
+        }
+        None
     }
 
     /// The view that edits (first responder).
@@ -2390,6 +2452,72 @@ mod tests {
         take_owed_focus(field.as_ref());
         assert!(!field.isFirstResponder());
         assert!(field.ivars().focus_when_shown.get());
+    }
+
+    /// `commitComposition` with a value JS wrote while the field had an
+    /// edit not reported yet: the value is not set then, and stays held for
+    /// the composition's end, which applies it if JS saw every edit by then
+    /// rather than losing it.
+    #[test]
+    fn a_value_commit_composition_cannot_set_waits_for_the_compositions_end() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the test above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Never dropped, even by a failed assertion: dropping the mounter's
+        // cell waits for the main thread, which no test runs.
+        let target = std::mem::ManuallyDrop::new(EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        ));
+        let mut input = super::Input::new(mtm, 1, &target);
+        let Editor::Line(field) = &input.editor else {
+            unreachable!("a new input has a single line");
+        };
+        let field = field.clone();
+
+        // "hi ok" reported (one edit), "ok" composing; JS empties it.
+        input.set_text("hi ok");
+        input.count = 1;
+        assert_eq!(input.compose(Some("ok".into())), Some((true, "ok".into())));
+        assert!(!input.set_value("", 1));
+
+        // A change UIKit has not reported yet: the value is not set over it.
+        field.setText(Some(&NSString::from_str("hi okx")));
+        assert_eq!(input.commit_composition(), None);
+        assert_eq!(input.text(), "hi okx");
+
+        // The change is gone again before its callback, and the end finds
+        // the text JS knows: the held value applies there.
+        field.setText(Some(&NSString::from_str("hi ok")));
+        assert_eq!(input.compose(None), Some((false, String::new())));
+        assert_eq!(input.text(), "");
+        assert_eq!(input.known, "");
     }
 
     #[cfg(feature = "js")]

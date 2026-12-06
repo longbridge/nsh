@@ -1976,6 +1976,53 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     );
 }
 
+/// `Command::CommitComposition`: GTK resets the input method, as it does
+/// when the focus leaves or the text changes under it, and the input method
+/// ends its preedit there (`preedit_changed`), committing it or dropping it
+/// as on a blur. A value JS wrote during the composition replaces what was
+/// composed now rather than at that end: a commit coming then would be a
+/// newer edit, and the value would be dropped as stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    if input.composition.borrow().is_none() {
+        return;
+    }
+    let held = input.held.borrow_mut().take();
+    // Not borrowed while GTK resets: the input method's signals come back here.
+    let editor = input.editor.borrow().clone();
+    let widget: &gtk::Widget = match &editor {
+        Editor::Line(t) => t.upcast_ref(),
+        Editor::Area { view, .. } => view.upcast_ref(),
+    };
+    if let Some(im) = im_context(widget) {
+        im.reset();
+    }
+    if let Some((text, count)) = held
+        && count >= input.count.get()
+    {
+        input.replace_text(&text);
+    }
+}
+
+/// The input method context of an editor (`gtk::Text`, `gtk::TextView`).
+/// GTK keeps it private and hands it to the editor's own key controller
+/// (`gtk_event_controller_key_set_im_context`) while it is editable. It is
+/// reset here rather than through `gtk_text_view_reset_im_context`, which
+/// `gtk::Text` has no public counterpart of, and which resets only after
+/// a key the input method took (`im-update`), not a composition that
+/// reached the editor without one.
+fn im_context(editor: &gtk::Widget) -> Option<gtk::IMContext> {
+    let controllers = editor.observe_controllers();
+    (0..controllers.n_items()).find_map(|i| {
+        controllers
+            .item(i)
+            .and_downcast::<gtk::EventControllerKey>()?
+            .im_context()
+    })
+}
+
 /// `Command::InsertText`: `text` in place of the selection, as the user's
 /// edit, through the editors' own keybinding signals, so GTK records it in
 /// the undo history (`gtk_editable_insert_text` from outside an edit would
@@ -2280,6 +2327,30 @@ mod tests {
             window.destroy();
             assert!(shown, "the caret shows before composing");
             assert!(hidden, "the caret hides while composing");
+        });
+    }
+
+    /// `commit_composition` resets the input method each editor composes
+    /// through: its preedit reaches the editor's `preedit-changed`.
+    #[test]
+    fn editors_give_their_input_method() {
+        crate::gtk_test::run(|| {
+            let line = gtk::Text::new();
+            let area = gtk::TextView::new();
+            let heard = Rc::new(Cell::new(0));
+            let h = heard.clone();
+            line.connect_preedit_changed(move |_, _| h.set(h.get() + 1));
+            let h = heard.clone();
+            area.connect_preedit_changed(move |_, _| h.set(h.get() + 10));
+            for editor in [line.upcast_ref::<gtk::Widget>(), area.upcast_ref()] {
+                im_context(editor)
+                    .expect("an input method")
+                    .emit_by_name::<()>("preedit-changed", &[]);
+            }
+            assert_eq!(heard.get(), 11);
+            // A read-only line has none to compose through.
+            line.set_editable(false);
+            assert!(im_context(line.upcast_ref()).is_none());
         });
     }
 

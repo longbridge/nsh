@@ -5119,6 +5119,33 @@ fn commit_marked(view: &NSTextView) {
     unsafe { view.insertText_replacementRange(&composed, range) };
 }
 
+/// `commitComposition`: the marked text stays in place as text (it is in
+/// the text JS was told of already) and the input method's session ends,
+/// so the end applies a value JS wrote during the composition. Unlike
+/// [`commit_marked`] it inserts nothing: an edit would leave that value
+/// stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let Some(editor) = input
+        .editor
+        .borrow()
+        .editing()
+        .and_then(|e| e.downcast::<NSTextView>().ok())
+    else {
+        return;
+    };
+    if !editor.hasMarkedText() {
+        return;
+    }
+    if let Some(context) = editor.inputContext() {
+        context.discardMarkedText();
+    }
+    editor.unmarkText();
+    input.cx.composition_changed();
+}
+
 /// Ends editing and gives the keyboard focus to the root `window` shows.
 /// The window takes it first: the root refuses it while a field edits
 /// during a click (`input::down` decides where a click leaves it).
