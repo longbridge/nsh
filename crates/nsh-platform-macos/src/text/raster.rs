@@ -1014,6 +1014,8 @@ const MOVES: usize = 32;
 /// A text layer showing its place of an atlas.
 struct Shown {
     layer: objc2::rc::Weak<CALayer>,
+    /// The layer's address, to tell a note made again for it.
+    ptr: usize,
     place: Place,
     /// The layer's `contentsRect` for it: a layer that shows another
     /// place of the same atlas since (the atlas reused by a later batch)
@@ -1056,6 +1058,7 @@ fn shown(layer: &CALayer, atlas: &IOSurfaceRef, place: Place) {
         entry.last = now;
         entry.shown.push(Shown {
             layer: objc2::rc::Weak::new(layer),
+            ptr: layer as *const CALayer as usize,
             place,
             rect: layer.contentsRect(),
         });
@@ -1150,11 +1153,18 @@ fn sweep(now: Instant) -> (bool, Moves) {
     }
     SHOWN.with_borrow_mut(|map| {
         map.retain(|&key, atlas| {
-            atlas.shown.retain(|s| {
-                s.layer
-                    .load()
-                    .is_some_and(|l| showing(&l, key).is_some() && l.contentsRect() == s.rect)
-            });
+            // The latest note of each layer, if it still shows its place.
+            let mut seen = FxHashSet::default();
+            for i in (0..atlas.shown.len()).rev() {
+                let s = &atlas.shown[i];
+                let keep = seen.insert(s.ptr)
+                    && s.layer
+                        .load()
+                        .is_some_and(|l| showing(&l, key).is_some() && l.contentsRect() == s.rect);
+                if !keep {
+                    atlas.shown.swap_remove(i);
+                }
+            }
             if atlas.shown.is_empty() {
                 return false;
             }
@@ -1207,13 +1217,17 @@ fn copy(moves: &mut Moves) {
 fn swap(moves: Moves) {
     crate::surface::quiet(|| {
         for m in &moves.0 {
-            let Some(own) = &m.own else {
-                continue;
-            };
             let key = Retained::as_ptr(&m.atlas) as usize;
             if showing(&m.layer, key).is_none() || m.layer.contentsRect() != m.rect {
                 continue;
             }
+            let Some(own) = &m.own else {
+                // Not copied: still shown from the atlas, noted again.
+                let atlas = Retained::as_ptr(&m.atlas).cast::<IOSurfaceRef>();
+                // SAFETY: the layer shows it, an IOSurface set by `show`.
+                shown(&m.layer, unsafe { &*atlas }, m.place);
+                continue;
+            };
             let ptr = &**own as *const IOSurfaceRef as *mut objc2::runtime::AnyObject;
             // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
             // toll-free bridged); retained for the layer.
@@ -1782,6 +1796,27 @@ mod tests {
         out
     }
 
+    /// A batch packed into one 2048 × 192 atlas at 1×: two 1000 × 150
+    /// texts on the first shelf, six 100 × 20 on the second (a height no
+    /// other test's atlas has, so tests running at once do not share it).
+    fn sparse_batch(engine: &CoreTextEngine) -> MountBatch {
+        let mut items = Vec::new();
+        for id in 2_000..2_008 {
+            let (w, h) = if id < 2_002 {
+                (1_000.0, 150.0)
+            } else {
+                (100.0, 20.0)
+            };
+            let (item, _) = text_item(engine, id);
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(Point::default(), Size::new(Points(w), Points(h))),
+            });
+            items.push(item);
+        }
+        MountBatch { items }
+    }
+
     /// A content layer showing `raster`, as a text view's would.
     fn layer_showing(raster: &super::Raster) -> Retained<CALayer> {
         let layer = CALayer::new();
@@ -1809,10 +1844,14 @@ mod tests {
     #[test]
     fn a_text_left_alone_in_its_atlas_moves_out_with_its_pixels() {
         let engine = CoreTextEngine::default();
-        let batch = narrow_wide_shelves_batch(&engine);
+        let batch = sparse_batch(&engine);
         let mut rasters = prerender(&batch, 1.0, &mut State::default());
-        let raster = rasters.0.remove(&1_004).expect("a short text's raster");
+        let raster = rasters.0.remove(&2_004).expect("a short text's raster");
         let place = raster.place.expect("in an atlas");
+        assert_eq!(
+            (raster.surface.width(), raster.surface.height()),
+            (ATLAS_WIDTH, 192)
+        );
         let atlas = &*raster.surface as *const IOSurfaceRef as usize;
         let painted = pixels_at(&raster.surface, place);
         let layer = layer_showing(&raster);
@@ -1839,10 +1878,10 @@ mod tests {
     #[test]
     fn an_atlas_its_texts_still_fill_stays() {
         let engine = CoreTextEngine::default();
-        let batch = narrow_wide_shelves_batch(&engine);
+        let batch = sparse_batch(&engine);
         let mut rasters = prerender(&batch, 1.0, &mut State::default());
-        // A, B and C cover about half of the 2048 × 256 atlas.
-        let layers: Vec<_> = [1_000, 1_001, 1_002]
+        // The two long texts cover most of the 2048 × 192 atlas.
+        let layers: Vec<_> = [2_000, 2_001]
             .into_iter()
             .map(|id| layer_showing(&rasters.0.remove(&id).expect("a raster")))
             .collect();
@@ -1860,9 +1899,9 @@ mod tests {
     #[test]
     fn a_text_just_shown_waits_for_its_batch_to_settle() {
         let engine = CoreTextEngine::default();
-        let batch = narrow_wide_shelves_batch(&engine);
+        let batch = sparse_batch(&engine);
         let mut rasters = prerender(&batch, 1.0, &mut State::default());
-        let layer = layer_showing(&rasters.0.remove(&1_005).expect("a raster"));
+        let layer = layer_showing(&rasters.0.remove(&2_005).expect("a raster"));
         let atlas = contents_of(&layer);
         drop(rasters);
 
