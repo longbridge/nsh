@@ -2710,11 +2710,34 @@ pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
         fs::create_dir_all(dir)?;
     }
     let partial = partial_path(path);
-    let written = fs::write(&partial, contents).and_then(|()| fs::rename(&partial, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&partial);
+    let renamed = fs::write(&partial, contents).and_then(|()| fs::rename(&partial, path));
+    put_in_place(renamed, &partial, path, contents)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// Settles [`write`]'s `partial` once written and renamed over `path`:
+/// when that failed, `partial` is removed, and a refusal for permission
+/// (on Windows, a rename onto `path` held open without delete sharing,
+/// by an editor or a scanner) writes `contents` in place instead, as
+/// `write` did before it renamed.
+fn put_in_place(
+    renamed: std::io::Result<()>,
+    partial: &Path,
+    path: &Path,
+    contents: &str,
+) -> std::io::Result<()> {
+    let Err(err) = renamed else {
+        return Ok(());
+    };
+    let _ = fs::remove_file(partial);
+    // ERROR_SHARING_VIOLATION has no `ErrorKind` of its own.
+    let held_open = err.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && err.raw_os_error() == Some(32));
+    if held_open {
+        fs::write(path, contents)
+    } else {
+        Err(err)
     }
-    written.with_context(|| format!("write {}", path.display()))
 }
 
 /// How the files [`write`] renames into place end.
@@ -6323,6 +6346,35 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["Cargo.toml"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rename refused for permission (on Windows, the file held open
+    /// without delete sharing) writes the contents in place, as before
+    /// `write` renamed; any other failure stays an error. Either way the
+    /// partial file is removed.
+    #[test]
+    fn write_in_place_when_the_rename_is_refused() {
+        use std::io::{Error, ErrorKind};
+        let dir = std::env::temp_dir().join(format!("nsh-rust-in-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Cargo.toml");
+        let partial = dir.join(".Cargo.toml.1-0.partial");
+        fs::write(&path, "old").unwrap();
+
+        fs::write(&partial, "new").unwrap();
+        let refused = Err(Error::from(ErrorKind::PermissionDenied));
+        super::put_in_place(refused, &partial, &path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!partial.exists());
+
+        fs::write(&partial, "newer").unwrap();
+        let failed = Err(Error::from(ErrorKind::NotFound));
+        let err = super::put_in_place(failed, &partial, &path, "newer").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!partial.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

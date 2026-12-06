@@ -520,7 +520,15 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
             remove_stale(types, &path, definitions);
             let _ = fs::remove_dir(&path);
         } else if path.to_string_lossy().ends_with(crate::rust_app::PARTIAL) {
-            // Another `nsh` writing this file now: it renames it into place.
+            // Another `nsh` writing this file renames it into place in a
+            // moment; one this old was left by an `nsh` stopped before that.
+            let abandoned = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED));
+            if abandoned {
+                let _ = fs::remove_file(&path);
+            }
         } else if let Ok(relative) = path.strip_prefix(types) {
             let relative = relative.to_string_lossy().replace('\\', "/");
             if !definitions.iter().any(|(p, _)| *p == relative) {
@@ -529,6 +537,10 @@ fn remove_stale(types: &Path, dir: &Path, definitions: &[(String, String)]) {
         }
     }
 }
+
+/// How old a file being written in `.nsh/types` is when [`remove_stale`]
+/// takes its writer for stopped: renaming one into place takes moments.
+const ABANDONED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// [`write_types`] for the app whose entry is `entry`.
 pub(crate) fn write_types_for(entry: &Path) {
@@ -861,7 +873,8 @@ mod tests {
     }
 
     /// A declaration nsh no longer generates is removed; one another `nsh`
-    /// is writing now (not yet renamed into place) is left to it.
+    /// is writing now (not yet renamed into place) is left to it, and one
+    /// left by an `nsh` stopped before its rename goes.
     #[test]
     fn stale_declarations_go_and_files_being_written_stay() {
         let dir = directory("stale");
@@ -870,9 +883,17 @@ mod tests {
         let kept = types.join("nsh/kept.d.ts");
         let stale = types.join("nsh/moved.d.ts");
         let partial = types.join(format!(".kept.d.ts.1-0{}", crate::rust_app::PARTIAL));
-        for path in [&kept, &stale, &partial] {
+        let abandoned = types.join(format!("nsh/.kept.d.ts.2-0{}", crate::rust_app::PARTIAL));
+        for path in [&kept, &stale, &partial, &abandoned] {
             fs::write(path, "").unwrap();
         }
+        let old = std::time::SystemTime::now() - ABANDONED - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&abandoned)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         remove_stale(
             &types,
             &types,
@@ -881,6 +902,7 @@ mod tests {
         assert!(kept.exists());
         assert!(!stale.exists());
         assert!(partial.exists());
+        assert!(!abandoned.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
