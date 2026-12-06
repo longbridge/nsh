@@ -312,6 +312,29 @@ pub extern "C" fn nsh_feature_math() {
     nsh_base::text_view::install_math();
 }
 
+/// Links the decoder of WOFF and WOFF2 fonts (`wuff`, with brotli's
+/// dictionary). The page calls it, as every gate the module exports; a
+/// runtime published for an app keeps it in the main module when the app's
+/// first screen registers such a font, in a side module the page loads for
+/// the first one otherwise, or leaves it out ([`request_woff`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_woff() {
+    // `black_box`: as in `nsh_feature_shader`, without it LTO calls the one
+    // function the slot ever holds directly and keeps the decoder in a main
+    // module published without the gate.
+    nsh_core::woff::set_decoder(std::hint::black_box(
+        nsh_core::woff::decode as nsh_core::woff::Decode,
+    ));
+}
+
+/// Asks the page for the WOFF decoder, which a font needs and this runtime
+/// was published without: it loads the gate's side module (or runs the gate
+/// a module published whole has), then [`nsh_after_gate`]. Fonts registered
+/// until then wait in the core.
+fn request_woff() {
+    ffi::load_data("feature:woff");
+}
+
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
 /// (the core and the parts split from it), so the larger parts' code stays
 /// out of the module. A Rust app's runtime (`rust-parts`) has none.
@@ -817,6 +840,8 @@ fn init() {
         }));
         // What this module leaves out (the syntaxes) comes from the page.
         nsh_core::runtime_data::set_loader(ffi::load_data);
+        // The WOFF decoder, when a font needs it and the gate has not run.
+        nsh_core::woff::set_requester(request_woff);
         // The parts of `nsh/base` a Rust app makes components of by name.
         #[cfg(feature = "rust-parts")]
         nsh_core::set_part_requester(request_part);
@@ -950,7 +975,8 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 /// and its JavaScript host serve the UI sets as they are now to what is
 /// mounted and imported from then on. `gate` names it (for the log only);
 /// the standard modules and the shader compiler need nothing more, as
-/// their calls read what the gate set. Returns the delay (ms) until
+/// their calls read what the gate set; fonts that waited for the WOFF
+/// decoder are registered then. Returns the delay (ms) until
 /// [`nsh_pump`] is due, or -1.
 ///
 /// # Safety
@@ -960,6 +986,14 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
     // SAFETY: guaranteed by the caller.
     let gate = unsafe { string(ptr, len) };
+    // The fonts that waited for the WOFF decoder (`request_woff`): the core
+    // registers them now, or refuses them when the decoder did not load.
+    if gate == "nsh_feature_woff" {
+        if nsh_core::woff::answered() {
+            return send(|app| app.control.fonts_changed());
+        }
+        return pump();
+    }
     // A Rust app's shaders that waited for their gate (`shader::note`).
     #[cfg(feature = "rust-parts")]
     if gate == "nsh_feature_shader" {

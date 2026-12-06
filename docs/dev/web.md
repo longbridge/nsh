@@ -268,6 +268,11 @@ or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the f
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
 component (the website's, the development host's) serves every app.
 
+The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`, gate `nsh_feature_woff`) is linked the same way: into the
+main module when the app's first screen reads such a font it ships, beside the chunk that first imports one, as a
+side module the runtime asks for with the first font that needs it when the app may register fonts while it runs
+(`registerFont`, its own UI sets), and not at all otherwise (`GatePlan::place_woff`). Native runtimes always link it.
+
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
 modules are the same bytes, and names, for every app on one runtime. The gates the entry needs (`GatePlan::main`)
@@ -1066,6 +1071,9 @@ fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which c
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
+A WOFF or WOFF2 font that comes before the runtime has its decoder waits in the core (`Core::register_font`) while the
+page loads it (`feature:woff`); fonts register in the order they came once it is there, and that load holds the first
+frame back as a face does.
 
 ## Scroll views: pull to refresh and zooming
 

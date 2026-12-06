@@ -7231,9 +7231,14 @@ impl<M: TextEngine> Core<M> {
                 self.components.fetch_requests.push((id, *request));
             }
             Action::RegisterFont(data, answer) => {
+                // A WOFF font that waits for the decoder is answered when it
+                // is registered ([`Core::register_font`]).
+                if self.font_waits(&data) {
+                    self.wait_for_decoder(data, answer);
+                    return;
+                }
                 // The family is the answer: a font without one is refused.
-                let family = crate::text::font_family(&data)
-                    .and_then(|family| self.register_font(&data).map(|()| family));
+                let family = self.register_font_family(&data);
                 answer.borrow_mut().deliver(family);
             }
             Action::PickImages(request, answer) => {

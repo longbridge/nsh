@@ -1473,6 +1473,72 @@ test("a face registered while another loads keeps the app hidden until both have
   clearTimeout(player.fontTimer);
 });
 
+test("the WOFF decoder a starting app's font asks for holds the first frame until the font's face loads", async () => {
+  const { player } = fakePlayer({ sides: { nsh_feature_woff: { url: "woff.wasm", gate: "nsh_feature_woff", needs: [], onDemand: true } } });
+  const classes = new Set();
+  player.root = {
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+  };
+  player.metricsCache = new Map();
+  let side;
+  player.loadSide = (name) => {
+    assert.equal(name, "nsh_feature_woff");
+    return new Promise((resolve) => (side = resolve));
+  };
+  let face;
+  const after = [];
+  let loaded = 0;
+  player.call = (f) => f({
+    // The core registers the font that waited: its face starts loading.
+    nsh_after_gate: (p, l) => {
+      after.push(player.str(p, l));
+      face = Promise.withResolvers();
+      player.fontLoading(face.promise);
+    },
+    nsh_fonts_loaded: () => loaded++,
+  });
+  player.starting = true;
+  const load = player.loadData("feature:woff");
+  player.starting = false;
+  assert.ok(classes.has("nsh-hidden"));
+  side({});
+  await load;
+  assert.deepEqual(after, ["nsh_feature_woff"]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(loaded, 0);
+  assert.ok(classes.has("nsh-hidden"), "hidden while the face loads");
+  face.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(loaded, 1);
+  assert.ok(!classes.has("nsh-hidden"));
+  clearTimeout(player.fontTimer);
+});
+
+test("a WOFF decoder that does not load is answered, so the fonts that waited are refused", async () => {
+  const { player } = fakePlayer({ sides: { nsh_feature_woff: { url: "woff.wasm", gate: "nsh_feature_woff", needs: [], onDemand: true } } });
+  player.loadSide = async () => {
+    throw new Error("woff.wasm: HTTP 500");
+  };
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)), nsh_fonts_loaded() {} });
+  player.metricsCache = new Map();
+  player.root = { classList: { add() {}, remove() {}, contains: () => false } };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await player.loadData("feature:woff");
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual(after, ["nsh_feature_woff"]);
+  await new Promise((r) => setTimeout(r, 0));
+  clearTimeout(player.fontTimer);
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];
