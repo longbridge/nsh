@@ -355,7 +355,7 @@ fn autosaves() {
 
 测试打开的应用运行在手动时钟上时，测试里的 `performance.now()` 读取的是和应用相同的时钟（有多个这样的应用时，取最新打开的那个）：
 即应用启动后时钟推进的毫秒数，不取整，与应用自己的 `performance.now()` 相同，就像 `tokio::time::Instant::now()` 读取暂停后的运行时时间一样。
-请在测试运行时读取它，而不是在测试文件的顶层读取。测试里的 `Date` 和 `performance.timeOrigin` 仍是系统时间。
+请在测试运行时读取它，而不是在测试文件的顶层读取：测试里的 `performance.now()` 在顶层代码运行之后才设置好，所以在顶层保存了 `performance` 或 `performance.now` 的文件（`const now = performance.now`）读取的仍是系统时间。测试里的 `Date` 和 `performance.timeOrigin` 仍是系统时间。
 所以在 `pause()` 之后，`await app.clock.runFor(500 - performance.now())` 会到达应用打开后的 500 毫秒。
 目前仅支持无头运行：使用 `--target` 时，只要这样的应用还开着，`performance.now()` 就会抛出 `ERR_NSH_TEST_UNSUPPORTED`。
 在 Rust 中，保留交给 `EngineConfig::clock` 的 `Clock` 的一个克隆（`config.clock = clock.clone()`）：在 `Headless::start` 之前取 `let opened = clock.now();`，

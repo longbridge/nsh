@@ -389,7 +389,9 @@ are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_s
 In a test, `performance.now()` reads the same clock as the app while an app the test opened runs on one (the newest
 such app): the milliseconds it moved since the app started, unrounded, the value the app's own `performance.now()`
 gives, as `tokio::time::Instant::now()` reads a paused runtime's time. Read it as the tests run, not at the test file's
-top level. `Date` and `performance.timeOrigin` in the test stay the system's. So after `pause()`,
+top level: the test's `performance.now()` is put in place after the top level runs, so a file that keeps `performance`
+or `performance.now` there (`const now = performance.now`) still reads the system's clock. `Date` and
+`performance.timeOrigin` in the test stay the system's. So after `pause()`,
 `await app.clock.runFor(500 - performance.now())` reaches 500 ms after the app opened. Headless only for now: with
 `--target`, `performance.now()` throws `ERR_NSH_TEST_UNSUPPORTED` while such an app is open. In
 Rust, keep a clone of the `Clock` given to `EngineConfig::clock` (`config.clock = clock.clone()`): take
