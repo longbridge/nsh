@@ -124,12 +124,7 @@ impl WebTextEngine {
         if let Some(&m) = self.metrics.borrow().get(font) {
             return m;
         }
-        let (ascent, descent) = ffi::font_metrics(font);
-        let m = if ascent > 0.0 {
-            (ascent, descent)
-        } else {
-            (size * 0.93, size * 0.24)
-        };
+        let m = line_extents(font, size);
         self.metrics.borrow_mut().insert(font.clone(), m);
         m
     }
@@ -1717,6 +1712,24 @@ pub(crate) fn canvas_width(font: &nsh_core::canvas::CanvasFont, text: &str) -> f
     match css::font_variant_numeric(font.variant) {
         Some(numeric) => ffi::measure_numeric_text(&css, &numeric, text),
         None => ffi::measure_text(&css, text),
+    }
+}
+
+/// Canvas `measureText`'s font box: the ascent and descent of `font`'s line,
+/// as text lays it out.
+#[cfg(feature = "browser-core")]
+pub(crate) fn canvas_extent(font: &nsh_core::canvas::CanvasFont) -> (f32, f32) {
+    line_extents(&crate::canvas::font(font), font.size.0)
+}
+
+/// The ascent and descent of a line in the CSS `font` of `size`: the
+/// browser's, or a share of the size while it has none (the face not loaded).
+fn line_extents(font: &str, size: f32) -> (f32, f32) {
+    let (ascent, descent) = ffi::font_metrics(font);
+    if ascent > 0.0 {
+        (ascent, descent)
+    } else {
+        (size * 0.93, size * 0.24)
     }
 }
 

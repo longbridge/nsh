@@ -563,6 +563,20 @@ fn escape_leaves_a_focused_field_before_closing_its_dialog() {
 }
 
 #[test]
+fn a_dialogs_children_are_built_once_whatever_a_sibling_shows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/modal-children");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn the_keys_choose_an_item_in_a_menu_the_pointer_opened() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

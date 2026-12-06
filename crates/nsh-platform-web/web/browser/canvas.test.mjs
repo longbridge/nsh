@@ -45,3 +45,22 @@ test("a number is measured as the text it is drawn as", () => {
 test("a string is measured as it is", () => {
   assert.equal(browserContext().measureText("hello").width, 5);
 });
+
+test("measureText gives the font's line box as well as the width", () => {
+  const calls = [];
+  const invoke = (op, args) => {
+    calls.push(op);
+    if (op === 600) return { path: [], context: [], properties: [{ name: "font", initial: "10px sans-serif" }, { name: "fontVariantNumeric", initial: "normal" }] };
+    if (op === 603) return 120;
+    if (op === 606) { assert.equal(args[0], "64px serif"); return [59.5, 15.4]; }
+    throw new Error(`op ${op}`);
+  };
+  const { OffscreenCanvas } = createCanvas(invoke, {}, {}, () => true, () => {});
+  const g = new OffscreenCanvas(1, 1).getContext("2d");
+  g.font = "64px serif";
+  const m = g.measureText("Sample text");
+  assert.equal(m.width, 120);
+  assert.equal(calls.includes(606), false, "measured only when read");
+  assert.equal(m.fontBoundingBoxAscent, 59.5);
+  assert.equal(m.fontBoundingBoxDescent, 15.4);
+});

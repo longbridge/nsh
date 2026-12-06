@@ -1477,6 +1477,14 @@ impl Overlay {
         self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
     }
 
+    /// Internal (components): while `closing` (a popup on its way out),
+    /// [`Self::on_cancel`] hears no Escape or back: they go to what is
+    /// under it, as if it were gone.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
     /// [`super::on_back_press`]). A dialog shown above it takes them first:
