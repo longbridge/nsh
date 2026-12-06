@@ -13157,10 +13157,16 @@ impl<M: TextEngine> Core<M> {
         // In its parent's viewport, the cells start inside the list's
         // border and padding.
         let inset = outer.map_or((0.0, 0.0), |o| o.inset);
+        // A cell of the components' own lists bound just now to another
+        // row is rendered and placed in the next round of this commit, in
+        // this batch: it is not hidden and moved away first, to show again
+        // before the batch goes (a sort moves every row in the window).
+        let binds_now = !list.paced;
         let unbound: Vec<Key> = list
             .slots
             .iter()
             .filter(|s| s.ready().is_none() && s.cell != u32::MAX)
+            .filter(|s| !(binds_now && s.index.is_some() && s.requested == s.index))
             .map(|s| s.cell)
             .collect();
         let changed = std::mem::take(

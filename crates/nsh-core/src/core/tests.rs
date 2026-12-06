@@ -21605,6 +21605,48 @@ mod components {
         assert_eq!(failures, Vec::<String>::new());
     }
 
+    /// A sort moves every row in the window away with its cell: the cells
+    /// show the rows that come in, bound and placed in the same batch,
+    /// without being hidden and moved out of sight first.
+    #[test]
+    fn sorted_keyed_rows_rebind_their_cells_without_hiding_them() {
+        CHANGING_ROWS.set(1000);
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<ChangingRows>(|| ()));
+        let batch = c.commit().unwrap();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("a button");
+        while c.commit().is_some() {}
+        ROWS_CHANGE.set(Some(|r: &mut Vec<String>| r.reverse()));
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().expect("a batch");
+        assert!(c.commit().is_none(), "settled in one batch");
+        CHANGING_ROWS.set(100);
+        let restyled = batch
+            .items
+            .iter()
+            .filter(|i| matches!(i, MountItem::ViewStyle { .. } | MountItem::ViewProps { .. }))
+            .count();
+        assert_eq!(restyled, 0, "{:?}", batch.items);
+        let drawn = batch
+            .items
+            .iter()
+            .filter(|i| matches!(i, MountItem::Text { .. }))
+            .count();
+        assert!(drawn > 0, "the rows that came in are drawn");
+        let shown = texts_shown(&c);
+        for row in ["r999", "r998", "r990"] {
+            assert!(shown.contains(&row), "{row} does not show: {shown:?}");
+        }
+        assert!(rows_shown_twice(&c).is_empty());
+    }
+
     thread_local! {
         /// Every value the id memo of a `KeyedIdRows` cell took: the cell's
         /// number and the id.
