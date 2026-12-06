@@ -67136,10 +67136,13 @@ fn outer_scroll_mount_order_matches_issued_sequence_with_combined_to_and_by() {
     }
 }
 
+/// The font data a [`FontEngine`] was given to register, in order.
+type RegisteredFonts = std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>;
+
 /// A text engine that keeps the font data it is given to register.
 #[derive(Clone, Default)]
 struct FontEngine {
-    fonts: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    fonts: RegisteredFonts,
 }
 
 impl TextEngine for FontEngine {
@@ -67177,10 +67180,7 @@ fn request_woff() {
 
 /// A core whose runtime has no WOFF decoder until it asks for it, as a web
 /// runtime published without the decoder's gate; the fonts it registers.
-fn core_without_woff_decoder() -> (
-    Core<FontEngine>,
-    std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
-) {
+fn core_without_woff_decoder() -> (Core<FontEngine>, RegisteredFonts) {
     crate::text::woff::reset_for_test(None, Some(request_woff));
     WOFF_REQUESTS.with(|r| r.set(0));
     let engine = FontEngine::default();
