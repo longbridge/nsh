@@ -1007,9 +1007,13 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// is left sparse.
 const SPARSE: usize = 4;
 
-/// At most this many texts move out of their atlases in one sweep: each
-/// becomes a picture of its own, which the commit pays for (about 15µs).
-const MOVES: usize = 32;
+/// An atlas showing more texts than this is not left sparse: they stay.
+const SPARSE_TEXTS: usize = 32;
+
+/// At most this many texts move out of their atlases in one sweep, the
+/// rest a second later: each becomes a picture of its own, which the main
+/// thread's commit pays for (0.1-0.2 ms each, measured).
+const MOVES: usize = 8;
 
 /// A text layer showing its place of an atlas.
 struct Shown {
@@ -1173,16 +1177,18 @@ fn sweep(now: Instant) -> (bool, Moves) {
                 return true;
             }
             let used: usize = atlas.shown.iter().map(|s| s.place.2 * s.place.3).sum();
-            if used * SPARSE >= atlas.area || atlas.shown.len() > MOVES {
+            if used * SPARSE >= atlas.area || atlas.shown.len() > SPARSE_TEXTS {
                 // Still in use: looked at again once one of its texts lets
                 // go of it ([`left_atlas`]).
                 return true;
             }
-            if moves.0.len() + atlas.shown.len() > MOVES {
+            let budget = MOVES - moves.0.len();
+            if budget == 0 {
                 again = true;
                 return true;
             }
-            for s in &atlas.shown {
+            let take = budget.min(atlas.shown.len());
+            for s in atlas.shown.drain(..take) {
                 if let Some(layer) = s.layer.load()
                     && let Some(contents) = showing(&layer, key)
                 {
@@ -1195,7 +1201,9 @@ fn sweep(now: Instant) -> (bool, Moves) {
                     });
                 }
             }
-            false
+            // The rest move out with the next sweep's.
+            again |= !atlas.shown.is_empty();
+            !atlas.shown.is_empty()
         });
     });
     (again, moves)
