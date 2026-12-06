@@ -431,11 +431,12 @@ reads the same (31–33 frames a second, a p95 of 14.9–15.8 ms, 53–54% CPU).
 Read again on the MacBook Pro (Apple M3, its 120 Hz display awake and unlocked, released 0.8.1 and the `v0.8.1`
 gallery), Stocks draws 116–119 of 120 frames a second at a p95 of 6.7–6.8 ms, 2% of the frames over one refresh, and
 67–71% CPU, the main thread spending 2.9 ms a frame in ticks; Canvas draws 111–119 at 3.8–5.0 ms and 12–17%,
-Animations 119 at 1.0–2.8 ms and 14–18%. The 36–38 frames on the Mac mini came from its locked screen. The same machine
-ran released 0.8.0 (whose gallery has the same Stocks page) in turns with 0.8.1, both reading 6.8–9.0 ms and 67–73% in
-the quieter rounds, so 0.8.1 did not make Stocks slower. The machine was busy with other work while it measured (a
-load of 10–16 on 8 cores, more than 100 in the last rounds), so these numbers are upper bounds; that Stocks takes about
-twice the time and CPU of the earlier MacBook Pro numbers is not explained by 0.8.1 and has to be read on an idle machine.
+Animations 119 at 1.0–2.8 ms and 14–18%. The 36–38 frames on the Mac mini most likely came from its locked screen. The same machine ran released 0.8.0
+(whose gallery has the same Stocks page) in turns with 0.8.1: in the quieter rounds 0.8.0 read 6.8–6.9 ms at 67–73% and
+0.8.1 9.0 ms at 73%, against 6.7–6.8 ms for 0.8.1's first run above, and in the busier rounds both read 8.3–36 ms. The
+machine was busy with other work while it measured (a load of 10–16 on 8 cores, more than 100 in the last rounds), so
+these differences are within its noise and no clear regression of 0.8.1 shows; the numbers are upper bounds. Why Stocks
+takes about twice the time and CPU of the earlier MacBook Pro numbers has to be read on an idle machine.
 
 ### Every page
 
@@ -791,8 +792,9 @@ than 250 on its 8 cores), so the CPU and frame times are upper bounds.
 *FPS* is the rate while something moves, as above (one frame per median gap between drawn frames): at the simulator's
 60, every frame comes one refresh after the last. A page with nothing moving draws no frame and uses 1–2% CPU at rest;
 its row is left out. The Command page is not in the tour (`label:Command` matches two views) and the phone's index has
-no Keyboard page. Switch, Tabs, Terminal, TextView, Toast, Toggle, Toolbar, Tooltip, Sound, URL scheme, Windows, Tray, Global shortcut, Standard APIs have no readings: the tour stopped on the SplitView page (going back from it did not reach the index), and the runs that tried them again lost the simulator's development host before the first of them. The Notifications page has no scrolling reading: the host stopped taking steps while it scrolled. The process holds 96 MB on the gallery's home page; it grows to 229 MB over 24 pages
-(images cached on purpose, the editors' documents).
+no Keyboard page. The tour ran in three parts (Tree to Standard APIs, Text to Input, Link to Tooltip). Switch, Tabs, Terminal, TextView, Toast, Toggle, Toolbar, Tooltip, Sound, URL scheme, Windows, Tray, Global shortcut, Standard APIs have no readings: the tour stopped on the SplitView page (going back from it did not reach the index), and the runs that tried them again lost the simulator's development host before the first of them. The Notifications page has no scrolling reading: the host stopped taking steps while it scrolled. The process holds 96 MB on the gallery's home page; it grows to 229 MB over the 24 pages of
+the part from Text to Input (images cached on purpose, the editors' documents). DataTable draws 30 frames a second: its frames follow its
+29–30 commits a second.
 
 On an iPhone 17 Pro (ProMotion, 120 Hz), with the development host and one demo on the screen, the animated pages
 draw every refresh:

@@ -359,7 +359,7 @@ gallery 运行在 1200 × 800 的窗口里，所有读数都由 `examples/galler
 
 Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7–3.7 ms，CPU 33–36%；这里显示每秒 52 次刷新，它只画 36–38 帧，主线程每帧在 tick 上花 8.0–8.7 ms（其中 2.5 ms 在重放 canvas），GPU 一列为 0%。gallery 的第一页显示同类实时数据，读数相同（每秒 31–33 帧，帧 p95 14.9–15.8 ms，CPU 53–54%）。
 
-在 MacBook Pro（Apple M3，内置 120 Hz 屏亮着且未锁屏，发布版 0.8.1 和 `v0.8.1` gallery）上重测：Stocks 每秒画 116–119 帧（共 120），帧 p95 6.7–6.8 ms，2% 的帧超过一次刷新，CPU 67–71%，主线程每帧在 tick 上花 2.9 ms；Canvas 每秒 111–119 帧，3.8–5.0 ms，12–17%；Animations 每秒 119 帧，1.0–2.8 ms，14–18%。Mac mini 上的 36–38 帧来自锁屏。同一台机器上把发布版 0.8.0（其 gallery 的 Stocks 页与 0.8.1 相同）和 0.8.1 交替运行，较安静的几轮两者都是 6.8–9.0 ms、67–73%，所以 0.8.1 没有让 Stocks 变慢。测量时这台机器同时在跑其他工作（8 核负载 10–16，最后几轮超过 100），这些数字只能看作上限；Stocks 的耗时和 CPU 约为此前 MacBook Pro 数据的两倍，原因不在 0.8.1，需要在空闲的机器上再测。
+在 MacBook Pro（Apple M3，内置 120 Hz 屏亮着且未锁屏，发布版 0.8.1 和 `v0.8.1` gallery）上重测：Stocks 每秒画 116–119 帧（共 120），帧 p95 6.7–6.8 ms，2% 的帧超过一次刷新，CPU 67–71%，主线程每帧在 tick 上花 2.9 ms；Canvas 每秒 111–119 帧，3.8–5.0 ms，12–17%；Animations 每秒 119 帧，1.0–2.8 ms，14–18%。Mac mini 上的 36–38 帧多半来自锁屏。同一台机器上把发布版 0.8.0（其 gallery 的 Stocks 页与 0.8.1 相同）和 0.8.1 交替运行：较安静的几轮里 0.8.0 是 6.8–6.9 ms、67–73%，0.8.1 是 9.0 ms、73%，而上面 0.8.1 的第一次运行是 6.7–6.8 ms；较忙的几轮两者都是 8.3–36 ms。测量时这台机器同时在跑其他工作（8 核负载 10–16，最后几轮超过 100），这些差别在噪声范围内，看不出 0.8.1 有明确的回退；这些数字只能看作上限。Stocks 的耗时和 CPU 约为此前 MacBook Pro 数据的两倍，原因需要在空闲的机器上再测。
 
 ### 每个页面
 
@@ -677,7 +677,7 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 </div>
 
 *FPS* 与上面一样是有东西在动时的速率（以相邻帧间隔的中位数换算）：达到模拟器的 60 时，每一帧都在上一帧之后的下一次刷新到来。没有任何东西在动的页面不绘制帧，
-静止时 CPU 为 1–2%，表中不列。Command 页不在浏览流程里（`label:Command` 匹配到两个视图），手机的首页没有 Keyboard 页。Switch、Tabs、Terminal、TextView、Toast、Toggle、Toolbar、Tooltip、Sound、URL scheme、Windows、Tray、Global shortcut、Standard APIs 没有读数：测试在 SplitView 页返回时没有回到首页而停住，Notifications 页滚动时宿主不再执行步骤，所以它也没有滚动读数；之后补测这些页面的几次运行都在开始前失去了模拟器里的开发宿主。进程在 gallery 首页占用 96 MB，浏览 24 个页面后增长到 229 MB（有意缓存的图片、编辑器的文档）。
+静止时 CPU 为 1–2%，表中不列。Command 页不在浏览流程里（`label:Command` 匹配到两个视图），手机的首页没有 Keyboard 页。浏览流程分三段运行（Tree 到 Standard APIs、Text 到 Input、Link 到 Tooltip）。Switch、Tabs、Terminal、TextView、Toast、Toggle、Toolbar、Tooltip、Sound、URL scheme、Windows、Tray、Global shortcut、Standard APIs 没有读数：测试在 SplitView 页返回时没有回到首页而停住，Notifications 页滚动时宿主不再执行步骤，所以它也没有滚动读数；之后补测这些页面的几次运行都在开始前失去了模拟器里的开发宿主。进程在 gallery 首页占用 96 MB，在 Text 到 Input 这一段的 24 个页面后增长到 229 MB（有意缓存的图片、编辑器的文档）。DataTable 每秒画 30 帧：它的帧跟随每秒 29–30 次 commit。
 
 在 iPhone 17 Pro（ProMotion，120 Hz）上，以开发宿主单独运行一个 demo，动画页面每次刷新都绘制一帧：
 
