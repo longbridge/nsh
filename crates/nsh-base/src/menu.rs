@@ -1697,7 +1697,9 @@ fn as_sheet() -> bool {
     }
     // An Android tablet follows the iPad by its window's width (Material's
     // menus stay at their anchor), and so does a touch tablet's browser:
-    // the page cannot reliably tell an iPad from another tablet.
+    // the page cannot reliably tell an iPad from another tablet. Android's
+    // idiom follows the window's smallest width and may change after its
+    // size: both are read reactively, so either one rebuilds the menu.
     let pad = idiom() == Idiom::Pad
         && ((os() == Os::Ios && !is_catalyst()) || os() == Os::Android || os() == Os::Web);
     !(pad && horizontal_size_class() == SizeClass::Regular)

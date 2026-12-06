@@ -342,3 +342,24 @@ fn resizing_an_android_tablets_window_across_600_points_switches_the_presentatio
     open_file(&mut app);
     app.wait_for("Side: Some(Bottom)").unwrap();
 }
+
+#[test]
+fn an_android_window_widening_past_600_points_follows_its_idiom_arriving_after_its_size() {
+    // A freeform window 459 points wide is a phone to Android (its smallest
+    // width is under 600 points) and compact.
+    let mut app = start(Os::Android, Idiom::Phone, None);
+    app.set_viewport(Size::new(px(459.0), px(800.0))).unwrap();
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "compact phone window: the sheet");
+    // Widened while open: the new size comes first, the configuration's
+    // `pad` after it. The open menu turns into the popup.
+    app.set_viewport(Size::new(px(1150.0), px(700.0))).unwrap();
+    app.set_environment("pad idiom", |e| e.idiom = Idiom::Pad)
+        .unwrap();
+    app.wait_for("Side: Some(Bottom)").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("New", GONE).unwrap();
+    // And opens as the popup again.
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+}
