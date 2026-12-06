@@ -925,6 +925,13 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if !node.is_overlay()
+            && node
+                .layout
+                .is_some_and(|l| self.layout.style(l).display == taffy::Display::None)
+        {
+            style.hidden = true;
+        }
         if self.focus_ring_clipped(key, &style) {
             super::focus_ring::draw_inside(&mut style);
         }
