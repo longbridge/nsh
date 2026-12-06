@@ -1197,12 +1197,19 @@ pub(crate) fn open_edit_menu(
     let root = event_root(surface);
     let popover = gtk::PopoverMenu::from_model(Some(&model));
     popover.insert_action_group("edit-menu", Some(&group));
-    popover.set_parent(&root);
+    // On the input itself, so the focus goes back to it as the menu closes.
+    popover.set_parent(view);
     crate::key_focus::observe_popovers(surface, popover.upcast_ref());
     popover.set_has_arrow(false);
     popover.set_halign(gtk::Align::Start);
     popover.set_position(gtk::PositionType::Bottom);
-    let (x, y) = (bounds.origin.x.0, bounds.origin.y.0);
+    let p = root
+        .compute_point(
+            view,
+            &graphene::Point::new(bounds.origin.x.0, bounds.origin.y.0),
+        )
+        .unwrap_or_else(|| graphene::Point::new(bounds.origin.x.0, bounds.origin.y.0));
+    let (x, y) = (p.x(), p.y());
     let (w, h) = (bounds.size.width.0.max(1.0), bounds.size.height.0.max(1.0));
     popover.set_pointing_to(Some(&gdk::Rectangle::new(
         x as i32, y as i32, w as i32, h as i32,
@@ -1219,6 +1226,17 @@ pub(crate) fn open_edit_menu(
     });
     INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
     popover.popup();
+}
+
+/// Whether `focus` (a window's focus widget) is in the edit menu an input
+/// opened: GTK makes the menu's item the window's focus widget, which is
+/// not the input losing the focus (a `GtkText` treats its own menu so too).
+pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
+    INPUT_EDIT_MENU.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|menu| focus.is_ancestor(menu))
+    })
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`).
