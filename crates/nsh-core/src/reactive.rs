@@ -31,7 +31,7 @@ pub const DISPOSED: u32 = u32::MAX - 2;
 /// Whether `owner` names a node (not [`NONE`], [`UNOWNED`] or
 /// [`DISPOSED`]).
 #[inline]
-fn is_node(owner: u32) -> bool {
+pub(crate) fn is_node(owner: u32) -> bool {
     owner < DISPOSED
 }
 
