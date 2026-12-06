@@ -150,6 +150,7 @@ pub(crate) fn common_prefix(a: &str, b: &str) -> usize {
 /// over "notes" in "Release notes") marks text the document already
 /// shows, which drawn whole after the caret reads twice ("notesnotes").
 /// The document takes the composition's change when it ends, from `held`.
+#[cfg(any(feature = "rich-editor", test))]
 pub(crate) fn composed_beyond<'a>(set: &str, held: &str, composed: &'a str) -> &'a str {
     let Some(start) = held.len().checked_sub(composed.len()) else {
         return composed;
