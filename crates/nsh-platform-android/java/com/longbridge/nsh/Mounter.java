@@ -1974,6 +1974,7 @@ final class Mounter {
         int keyParent = b.getInt();
         if (keyParent >= 0) keyParents.put(id, keyParent);
         else keyParents.delete(id);
+        boolean sheetScrollHandoff = b.getInt() != 0;
         if (v == null) return;
         if (v instanceof TextBox) ((TextBox) v).continuesText = continuesText;
         SelectableView area = selectableViews.get(id);
@@ -1995,6 +1996,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;

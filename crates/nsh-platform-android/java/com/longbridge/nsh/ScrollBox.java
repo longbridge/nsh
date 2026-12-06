@@ -502,6 +502,10 @@ final class ScrollBox extends FrameLayout implements Node {
     private final class VScroll extends ScrollView {
         /** Its flings ({@link Glide}). */
         final Glide glide;
+        /** The sheet around the scroll that took this down, if it shares the drag. */
+        private Box sheet;
+        private float sheetDownX, sheetDownY, sheetStartY, sheetDragY, sheetVelocity;
+        private boolean sheetScrollStarted, sheetMoved, sheetTookTail;
 
         VScroll(Context context) {
             super(context);
@@ -514,37 +518,125 @@ final class ScrollBox extends FrameLayout implements Node {
             super.requestDisallowInterceptTouchEvent(disallow);
         }
 
+        private Box findSheet() {
+            for (ViewParent p = ScrollBox.this.getParent(); p instanceof View; p = p.getParent()) {
+                if (p instanceof ScrollBox) break;
+                if (p instanceof Box && ((Box) p).sharesSheetScroll()) return (Box) p;
+            }
+            return null;
+        }
+
+        private void startSheetTouch(MotionEvent e) {
+            sheet = enabled && !jsBlocked && !gateBlocked ? findSheet() : null;
+            sheetDownX = e.getRawX();
+            sheetDownY = e.getRawY();
+            sheetScrollStarted = sheetMoved = sheetTookTail = false;
+            sheetVelocity = 0;
+        }
+
+        private void endSheetTouch(boolean cancelled) {
+            Box panel = sheet;
+            sheet = null;
+            if (sheetMoved && panel != null && panel.isAttachedToWindow()) {
+                mounter.pan(panel.nodeId(), cancelled ? 3 : 2, 0, sheetDragY / mounter.density,
+                        0, sheetVelocity, panel, sheetDownX, sheetDownY);
+            }
+        }
+
         @Override
         public boolean dispatchTouchEvent(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) startSheetTouch(e);
             // A touch ends a glide, as it ends the platform's fling, and is a drag rather than a tap on what is under
             // it: the platform decides that from its own scroller, which a zero fling sets running (as `stop`)
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && glide.running()) {
+            if (action == MotionEvent.ACTION_DOWN && glide.running()) {
                 glide.stop();
                 super.fling(0);
             }
-            if (!claim(this, e)) return super.dispatchTouchEvent(e);
+            if (!claim(this, e)) {
+                boolean handled = super.dispatchTouchEvent(e);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    endSheetTouch(action == MotionEvent.ACTION_CANCEL);
+                }
+                return handled;
+            }
             // Handed over: the platform scroll view would start its own drag on this move and ask the
             // views around not to intercept again, so it ends its touch here.
             MotionEvent cancel = MotionEvent.obtain(e);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
             super.dispatchTouchEvent(cancel);
             cancel.recycle();
+            endSheetTouch(true);
             return false;
         }
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
-            return enabled && !jsBlocked && !gateBlocked && super.onInterceptTouchEvent(e);
+            boolean intercept = enabled && !jsBlocked && !gateBlocked && super.onInterceptTouchEvent(e);
+            if (sheet != null && intercept) sheetScrollStarted = true;
+            return intercept;
         }
 
         @SuppressLint("ClickableViewAccessibility")
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (!enabled || jsBlocked || gateBlocked) return false;
+            // When the scroll itself took DOWN, Android skips interception on MOVE. Start its
+            // drag past slop before pre-scroll can consume a whole delta on the sheet's behalf.
+            if (sheet != null && owning && !sheetScrollStarted && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                sheetScrollStarted = super.onInterceptTouchEvent(e);
+            }
             boolean up = beforeTouch(e);
             boolean handled = super.onTouchEvent(e);
             if (up) released();
             return handled;
+        }
+
+        @Override
+        public boolean dispatchNestedPreScroll(int dx, int dy, int[] consumed, int[] offsetInWindow) {
+            Box panel = sheet;
+            if (panel != null && offsetInWindow != null) offsetInWindow[0] = offsetInWindow[1] = 0;
+            if (panel == null || !owning || dy == 0 || consumed == null || !panel.sharesSheetScroll()) {
+                return super.dispatchNestedPreScroll(dx, dy, consumed, offsetInWindow);
+            }
+            float before = panel.getTranslationY();
+            // Up expands the panel first. Down spends the scroll offset first, even if one MOVE
+            // crosses the top; the rest of that same delta belongs to the panel.
+            int take = dy > 0 ? Math.min(dy, Math.max(0, Math.round(before)))
+                    : Math.min(0, dy + Math.max(0, getScrollY()));
+            sheetTookTail = take != 0 && (dy < 0 || take == dy);
+            if (take == 0) return super.dispatchNestedPreScroll(dx, dy, consumed, offsetInWindow);
+
+            if (offsetInWindow != null) getLocationInWindow(offsetInWindow);
+            int x = offsetInWindow == null ? 0 : offsetInWindow[0];
+            int y = offsetInWindow == null ? 0 : offsetInWindow[1];
+            if (!sheetMoved) sheetStartY = before;
+            sheetDragY = Math.max(0, Math.min(panel.getHeight(), before - take)) - sheetStartY;
+            mounter.pan(panel.nodeId(), sheetMoved ? 1 : 0, 0, sheetDragY / mounter.density,
+                    0, 0, panel, sheetDownX, sheetDownY);
+            sheetMoved = true;
+            consumed[0] = 0;
+            // The sheet's graph can clamp at the smallest detent. Spend only its visible motion.
+            int moved = Math.round(before - panel.getTranslationY());
+            consumed[1] = take > 0 ? Math.max(0, Math.min(take, moved)) : Math.min(0, Math.max(take, moved));
+            if (offsetInWindow != null) {
+                // ScrollView uses the offset to keep its motion and velocity in window coordinates.
+                getLocationInWindow(offsetInWindow);
+                offsetInWindow[0] -= x;
+                offsetInWindow[1] -= y;
+            }
+            return true;
+        }
+
+        @Override
+        public boolean dispatchNestedPreFling(float velocityX, float velocityY) {
+            if (sheet != null && sheetMoved && sheetTookTail && sheet.sharesSheetScroll()) {
+                // This is the finger's release velocity, for the existing pan settle. No scroll
+                // fling starts here, and a scroll's own glide never drives the panel.
+                sheetVelocity = -velocityY / mounter.density;
+                return true;
+            }
+            return super.dispatchNestedPreFling(velocityX, velocityY);
         }
 
         @Override
@@ -702,6 +794,7 @@ final class ScrollBox extends FrameLayout implements Node {
     private boolean claim(View scroller, MotionEvent e) {
         ViewParent parent = scroller.getParent();
         if (parent == null) return false;
+        VScroll vertical = scroller instanceof VScroll ? (VScroll) scroller : null;
         if (yielded) {
             int a = e.getActionMasked();
             if (a == MotionEvent.ACTION_DOWN) yielded = false;
@@ -722,6 +815,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 if (claiming) parent.requestDisallowInterceptTouchEvent(true);
                 break;
             case MotionEvent.ACTION_MOVE:
+                boolean sharesSheet = vertical != null && vertical.sheet != null && vertical.sheet.sharesSheetScroll();
                 if (owning) {
                     // Holding the drag: at the edge it moves towards, the rest of the drag goes to
                     // the views around (a pager's next page), as ZScroll does.
@@ -731,7 +825,7 @@ final class ScrollBox extends FrameLayout implements Node {
                     float along = horizontal ? mx : my;
                     boolean more = horizontal ? scroller.canScrollHorizontally(along < 0 ? 1 : -1)
                             : scroller.canScrollVertically(along < 0 ? 1 : -1);
-                    if (along != 0 && !more && aroundTakes(mx, my)) {
+                    if (!sharesSheet && along != 0 && !more && aroundTakes(mx, my)) {
                         owning = false;
                         parent.requestDisallowInterceptTouchEvent(false);
                         yielded = true;
@@ -747,6 +841,10 @@ final class ScrollBox extends FrameLayout implements Node {
                 // An inner scroll view claimed this touch on its down: it decides, and ending the touch
                 // here would cancel it under the finger (a horizontal pager in a vertical list).
                 if (childClaimed) break;
+                if (vertical != null && Math.abs(dy) <= Math.abs(dx)) {
+                    vertical.sheet = null;
+                    sharesSheet = false;
+                }
                 // A pan of a view the touch went to takes a drag this view has no content to move for (a card
                 // stack in a vertical list): it starts on this move, so ending the touch here would cancel it
                 // before it could. It goes before the scroll views around, as one that takes no user input still
@@ -765,7 +863,7 @@ final class ScrollBox extends FrameLayout implements Node {
                     }
                     break;
                 }
-                if (!scrolls(dx, dy) && aroundTakes(dx, dy)) {
+                if (!sharesSheet && !scrolls(dx, dy) && aroundTakes(dx, dy)) {
                     parent.requestDisallowInterceptTouchEvent(false);
                     yielded = true;
                     return true;

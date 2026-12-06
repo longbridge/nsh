@@ -1648,6 +1648,7 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // `key_parent` (Mounter.java `keyParents`): a portaled view's logical
     // keyboard ancestor; -1 leaves the native/mounted parent.
     e.int(p.key_parent.map_or(-1, |parent| parent as i32));
+    e.bool(p.sheet_scroll_handoff);
 }
 
 /// `Mounter.java` `viewProps`: the focused view's `captureKeys` policy, as
@@ -2424,9 +2425,9 @@ mod tests {
             .map(|chunk| i32::from_le_bytes(*chunk))
             .collect();
         // The tail `Mounter.java` reads: mode, count, (key, modifiers)*,
-        // `focusable` (-1 unset), then `key_parent` (-1 none).
+        // `focusable` (-1 unset), `key_parent` (-1 none), then `sheet_scroll_handoff`.
         assert_eq!(
-            &ints[ints.len() - 8..],
+            &ints[ints.len() - 9..],
             &[
                 2,
                 2,
@@ -2435,7 +2436,8 @@ mod tests {
                 crate::keymap::capture_key(Key::Left),
                 4,
                 -1,
-                -1
+                -1,
+                0,
             ]
         );
 
@@ -2460,8 +2462,8 @@ mod tests {
                 .iter()
                 .map(|chunk| i32::from_le_bytes(*chunk))
                 .collect();
-            assert_eq!(ints[ints.len() - 2], expected);
-            assert_eq!(ints[ints.len() - 1], -1);
+            assert_eq!(ints[ints.len() - 3], expected);
+            assert_eq!(ints[ints.len() - 2], -1);
         }
 
         let props = ViewProps {
@@ -2484,7 +2486,26 @@ mod tests {
             .iter()
             .map(|chunk| i32::from_le_bytes(*chunk))
             .collect();
-        assert_eq!(ints[ints.len() - 1], 7);
+        assert_eq!(ints[ints.len() - 2], 7);
+    }
+
+    #[test]
+    fn view_props_encode_only_the_sheet_opt_in_for_android_scroll_handoff() {
+        for (pan_scroll_handoff, sheet_scroll_handoff, expected) in
+            [(true, false, 0), (false, true, 1)]
+        {
+            let props = ViewProps {
+                pan_scroll_handoff,
+                sheet_scroll_handoff,
+                ..ViewProps::default()
+            };
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            assert_eq!(
+                encoded.bytes.as_chunks::<4>().0.last(),
+                Some(&i32::to_le_bytes(expected)),
+            );
+        }
     }
 
     #[test]
