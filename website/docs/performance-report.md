@@ -768,6 +768,20 @@ than 250 on its 8 cores), so the CPU and frame times are upper bounds.
 | Sheet, scrolling | Scroll | 60 | 0.3 ms | 0% | 11% |
 | Slider, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
 | SplitView, scrolling | Scroll | 60 | 0.2 ms | 1% | 11% |
+| Switch, scrolling | Scroll | 60 | 0.2 ms | 0% | 7% |
+| Tabs, scrolling | Scroll | 60 | 0.1 ms | 0% | 6% |
+| Terminal, scrolling | Scroll | 60 | 0.1 ms | 1% | 7% |
+| TextView, scrolling | Scroll | 60 | 0.1 ms | 0% | 6% |
+| Toast, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
+| Toggle, scrolling | Scroll | 60 | 0.3 ms | 0% | 10% |
+| Toolbar, scrolling | Scroll | 60 | 0.2 ms | 0% | 11% |
+| Tooltip, scrolling | Scroll | 60 | 0.2 ms | 0% | 7% |
+| Standard APIs, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Sound, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| URL scheme, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Windows, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Tray, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Global shortcut, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
 | Tree, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
 | Stocks | Moves at rest | 60 | 0.3 ms | 0% | 21% |
 | Stocks, scrolling | Scroll | 60 | 0.3 ms | 0% | 22% |
@@ -792,7 +806,7 @@ than 250 on its 8 cores), so the CPU and frame times are upper bounds.
 *FPS* is the rate while something moves, as above (one frame per median gap between drawn frames): at the simulator's
 60, every frame comes one refresh after the last. A page with nothing moving draws no frame and uses 1–2% CPU at rest;
 its row is left out. The Command page is not in the tour (`label:Command` matches two views) and the phone's index has
-no Keyboard page. The tour ran in three parts (Tree to Standard APIs, Text to Input, Link to Tooltip). Switch, Tabs, Terminal, TextView, Toast, Toggle, Toolbar, Tooltip, Sound, URL scheme, Windows, Tray, Global shortcut, Standard APIs have no readings: the tour stopped on the SplitView page (going back from it did not reach the index), and the runs that tried them again lost the simulator's development host before the first of them. The Notifications page has no scrolling reading: the host stopped taking steps while it scrolled. The process holds 96 MB on the gallery's home page; it grows to 229 MB over the 24 pages of
+no Keyboard page. The tour ran in five parts, each opening the gallery anew (Tree to Notifications, Text to Input, Link to SplitView, Switch to TextView, Toast to Global shortcut); a part ended when the simulator's development host dropped its connection, and the next one went on from the page after. The local `perf.py` steps back to the index after launch and scrolls the index until a page's row shows before pressing it. The Notifications page has no scrolling reading: the host stopped taking steps while it scrolled. The process holds 90–96 MB on the gallery's home page; it grows to 229 MB over the 24 pages of
 the part from Text to Input (images cached on purpose, the editors' documents). DataTable draws 30 frames a second: its frames follow its
 29–30 commits a second.
 

@@ -655,6 +655,20 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 | Sheet，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 11% |
 | Slider，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 10% |
 | SplitView，滚动中 | 滚动 | 60 | 0.2 ms | 1% | 11% |
+| Switch，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 7% |
+| Tabs，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 6% |
+| Terminal，滚动中 | 滚动 | 60 | 0.1 ms | 1% | 7% |
+| TextView，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 6% |
+| Toast，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 9% |
+| Toggle，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 10% |
+| Toolbar，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 11% |
+| Tooltip，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 7% |
+| Standard APIs，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| Sound，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| URL scheme，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Windows，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Tray，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Global shortcut，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
 | Tree，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 9% |
 | Stocks | 静止时也在动 | 60 | 0.3 ms | 0% | 21% |
 | Stocks，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 22% |
@@ -677,7 +691,7 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 </div>
 
 *FPS* 与上面一样是有东西在动时的速率（以相邻帧间隔的中位数换算）：达到模拟器的 60 时，每一帧都在上一帧之后的下一次刷新到来。没有任何东西在动的页面不绘制帧，
-静止时 CPU 为 1–2%，表中不列。Command 页不在浏览流程里（`label:Command` 匹配到两个视图），手机的首页没有 Keyboard 页。浏览流程分三段运行（Tree 到 Standard APIs、Text 到 Input、Link 到 Tooltip）。Switch、Tabs、Terminal、TextView、Toast、Toggle、Toolbar、Tooltip、Sound、URL scheme、Windows、Tray、Global shortcut、Standard APIs 没有读数：测试在 SplitView 页返回时没有回到首页而停住，Notifications 页滚动时宿主不再执行步骤，所以它也没有滚动读数；之后补测这些页面的几次运行都在开始前失去了模拟器里的开发宿主。进程在 gallery 首页占用 96 MB，在 Text 到 Input 这一段的 24 个页面后增长到 229 MB（有意缓存的图片、编辑器的文档）。DataTable 每秒画 30 帧：它的帧跟随每秒 29–30 次 commit。
+静止时 CPU 为 1–2%，表中不列。Command 页不在浏览流程里（`label:Command` 匹配到两个视图），手机的首页没有 Keyboard 页。浏览流程分五段运行，每段重新打开 gallery（Tree 到 Notifications、Text 到 Input、Link 到 SplitView、Switch 到 TextView、Toast 到 Global shortcut）；模拟器里的开发宿主断开连接时一段就结束，下一段从后面的页面接着测。本地的 `perf.py` 在启动后先回到首页，并滚动首页直到页面的入口出现再点击。Notifications 页滚动时宿主不再执行步骤，所以它没有滚动读数。进程在 gallery 首页占用 90–96 MB，在 Text 到 Input 这一段的 24 个页面后增长到 229 MB（有意缓存的图片、编辑器的文档）。DataTable 每秒画 30 帧：它的帧跟随每秒 29–30 次 commit。
 
 在 iPhone 17 Pro（ProMotion，120 Hz）上，以开发宿主单独运行一个 demo，动画页面每次刷新都绘制一帧：
 
