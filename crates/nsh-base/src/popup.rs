@@ -566,6 +566,9 @@ pub(crate) struct SheetMotion {
     panel: Stored<Option<Size<Points>>>,
     /// Going: it leaves the view once its motion ends.
     closing: Stored<bool>,
+    /// Tracked: it started to go and is not yet gone or settled again, so
+    /// a sheet closed during its rise is there for its lifecycle too.
+    leaving: Signal<bool>,
     /// The panel stays mounted while closed ([`Self::keeping_panel`]).
     kept: Stored<bool>,
     /// Stale animation ends and fallback timers cannot finish a newer motion.
@@ -599,6 +602,7 @@ impl SheetMotion {
             entering: stored(false),
             panel: stored(None),
             closing: stored(false),
+            leaving: signal(false),
             kept: stored(false),
             generation: stored(0),
         };
@@ -659,19 +663,23 @@ impl SheetMotion {
             if reduce_motion() {
                 self.settled.set(false);
                 self.shown.set(false);
+                self.leaving.set(false);
                 return;
             }
-            // Going before it stops being settled: it is there until gone.
+            // Going before it stops being settled: it is there until gone,
+            // also when it had not settled yet (still rising).
             self.closing.replace(true);
+            self.leaving.set(true);
             self.settled.set(false);
             if !self.hold_drag.get() {
                 self.drag_y.timing(0.0, SHEET_OUT_MS, Easing::EaseIn);
             }
             let end = self.fade.timing(0.0, SHEET_OUT_MS, Easing::EaseIn);
-            let (shown, closing) = (self.shown, self.closing);
+            let (shown, closing, leaving) = (self.shown, self.closing, self.leaving);
             let gone = move || {
                 if self.generation.get() == generation && closing.replace(false) {
                     shown.set(false);
+                    leaving.set(false);
                 }
             };
             // Gone when the motion ends, or is stopped: the platform runs it
@@ -690,9 +698,9 @@ impl SheetMotion {
     }
 
     /// Whether it is there for its lifecycle (tracked): from when it came
-    /// in until it is gone.
+    /// in, or started to go before it did, until it is gone.
     pub(crate) fn there(self) -> bool {
-        self.settled.get() || (self.shown.get() && self.closing.with(|c| *c))
+        self.settled.get() || (self.shown.get() && self.leaving.get())
     }
 
     fn set_away(self, size: Size<Points>) {
@@ -728,14 +736,17 @@ impl SheetMotion {
             self.drag_y.set(rest);
             self.fade.set(1.0);
             self.settled.set(true);
+            self.leaving.set(false);
             return;
         }
         self.drag_y.timing(rest, SHEET_IN_MS, Easing::EaseOut);
         let end = self.fade.timing(1.0, SHEET_IN_MS, Easing::EaseOut);
-        let (settled, closing) = (self.settled, self.closing);
+        let (settled, closing, leaving) = (self.settled, self.closing, self.leaving);
         let settle = move || {
             if self.generation.get() == generation && !closing.with(|c| *c) {
+                // Back in after it went part way: there throughout.
                 settled.set(true);
+                leaving.set(false);
             }
         };
         // There when the motion ends or is stopped, or at the latest after

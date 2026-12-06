@@ -1909,3 +1909,125 @@ fn a_sheets_backdrop_is_hidden_from_assistive_technologies() {
         "unnamed views that take presses: {unnamed:?}"
     );
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct HeardProps {
+    /// Open from the start.
+    open: bool,
+    /// When the app closes it by itself, in ms.
+    close_at: Option<u64>,
+    /// When the app opens it again by itself, in ms.
+    reopen_at: Option<u64>,
+}
+
+/// A toggle and a sheet holding `Sheet body`, writing what the sheet's
+/// lifecycle said.
+#[component]
+fn HeardScreen(props: HeardProps) -> impl IntoElement {
+    use std::time::Duration;
+    let open = signal(props.open);
+    let heard = signal(String::from("heard:"));
+    let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    if let Some(ms) = props.close_at {
+        set_timeout(Duration::from_millis(ms), move || open.set(false));
+    }
+    if let Some(ms) = props.reopen_at {
+        set_timeout(Duration::from_millis(ms), move || open.set(true));
+    }
+    view()
+        .child(text(move || heard.get()))
+        .child(
+            view()
+                .test_id("toggle")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || open.set(!open.get_untracked())),
+        )
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .on_open(move || hear("open"))
+                .on_close(move || hear("close"))
+                .child(view().h(px(200.0)).child(text("Sheet body"))),
+        )
+}
+
+/// A [`HeardScreen`] on a manual clock: its timers and the sheet's motion
+/// move together, so a close at 50 ms lands inside the 280 ms rise however
+/// busy the machine is.
+fn heard_app(props: HeardProps, reduce_motion: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<HeardScreen>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.reduce_motion = reduce_motion;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+#[test]
+fn a_sheet_closed_during_its_rise_still_opens_and_closes() {
+    let mut app = heard_app(
+        HeardProps {
+            open: true,
+            close_at: Some(50),
+            reopen_at: None,
+        },
+        false,
+    );
+    app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:heard: open close").unwrap();
+}
+
+#[test]
+fn a_sheet_opened_and_closed_reports_each_once() {
+    for reduce_motion in [false, true] {
+        let mut app = heard_app(
+            HeardProps {
+                open: false,
+                close_at: None,
+                reopen_at: None,
+            },
+            reduce_motion,
+        );
+        app.press("id:toggle").unwrap();
+        app.wait_for("text:heard: open").unwrap();
+        app.press("id:toggle").unwrap();
+        app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+            .unwrap();
+        app.wait_for("text:heard: open close").unwrap();
+    }
+}
+
+/// A [`HeardScreen`] open from the start, closed at `close` and opened
+/// again at `reopen` on its way out, back in for a while: it heard only
+/// `open`, neither a close nor a second open.
+fn assert_reopened_once(close: u64, reopen: u64) {
+    let mut app = heard_app(
+        HeardProps {
+            open: true,
+            close_at: Some(close),
+            reopen_at: Some(reopen),
+        },
+        false,
+    );
+    app.wait(std::time::Duration::from_millis(reopen + 900))
+        .unwrap();
+    assert!(app.shows("Sheet body"), "it is back in");
+    app.wait_for("text:heard: open").unwrap();
+}
+
+#[test]
+fn a_settled_sheet_reopened_on_its_way_out_does_not_close() {
+    assert_reopened_once(600, 650);
+}
+
+#[test]
+fn a_sheet_reopened_during_its_rise_after_closing_opens_once() {
+    assert_reopened_once(50, 80);
+}
