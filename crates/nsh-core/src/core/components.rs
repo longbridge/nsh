@@ -627,6 +627,25 @@ impl Expanded {
     }
 }
 
+#[cfg(test)]
+impl Components {
+    /// The styles the views' elements keep (their roots' and their
+    /// regions'), in no particular order.
+    pub(super) fn kept_styles(&self) -> Vec<&StyleRefinement> {
+        fn walk<'a>(e: &'a Expanded, out: &mut Vec<&'a StyleRefinement>) {
+            if !e.style.is_empty() {
+                out.push(&e.style);
+            }
+            e.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut out = Vec::new();
+        let roots = self.instances.values().filter_map(|i| i.root.as_ref());
+        let regions = self.regions.values().flat_map(|r| &r.children);
+        roots.chain(regions).for_each(|e| walk(e, &mut out));
+        out
+    }
+}
+
 /// A child to match with a parent's old elements
 /// ([`Core::match_children`]).
 #[allow(
@@ -1404,6 +1423,20 @@ impl Components {
             inst.dirty = true;
             self.dirty.push(host);
         }
+    }
+
+    /// `style` as an element keeps it to compare the next render with: the
+    /// copy the lowered styles hold when they have it, so the rows of a long
+    /// list that look alike keep one set of declarations rather than one each.
+    /// A style with bound parts is kept as it is (those are compared by
+    /// identity).
+    pub(super) fn kept_style(&self, style: StyleRefinement) -> StyleRefinement {
+        if !style.is_bound()
+            && let Some((shared, _)) = self.styles.get_key_value(&style)
+        {
+            return shared.clone();
+        }
+        style.shrunk()
     }
 
     /// `style` as rules, shared between the elements that have it (its
@@ -3716,7 +3749,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list,
@@ -5321,7 +5354,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text: None,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list: None,
@@ -5573,7 +5606,7 @@ impl<M: TextEngine> Core<M> {
                 key: el.key,
                 text: None,
                 attrs: kept_attrs,
-                style: el.style.shrunk(),
+                style: self.components.kept_style(el.style),
                 classes: (None, None),
                 events: EventMask::default(),
                 list: None,
@@ -5620,7 +5653,7 @@ impl<M: TextEngine> Core<M> {
             key: el.key,
             text,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list,
