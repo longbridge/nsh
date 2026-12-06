@@ -2954,6 +2954,9 @@ impl<M: TextEngine> Core<M> {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
         }
+        if !self.context_menu_fallbacks.is_empty() {
+            self.context_menu_fallbacks.remove(&id);
+        }
         if !self.components.app_classes.is_empty() {
             self.components.app_classes.remove(&id);
         }
@@ -6327,13 +6330,17 @@ impl<M: TextEngine> Core<M> {
             if node.mounted_events().contains(EventKind::ContextMenu)
                 && !self.context_menu_fallbacks.contains(&node.id)
             {
-                let mut event = event.clone();
-                if let Some(frame) = self.window_frame_unclipped(key) {
-                    event.position = crate::geometry::point(
-                        Points(event.page_position.x.0 - frame.origin.x.0),
-                        Points(event.page_position.y.0 - frame.origin.y.0),
-                    );
-                }
+                let mut event = *event;
+                // Not laid out: where it is in the root view.
+                let origin = self
+                    .window_frame_unclipped(key)
+                    .map_or(crate::geometry::point(Points(0.0), Points(0.0)), |f| {
+                        f.origin
+                    });
+                event.position = crate::geometry::point(
+                    Points(event.page_position.x.0 - origin.x.0),
+                    Points(event.page_position.y.0 - origin.y.0),
+                );
                 return Some((node.id, event));
             }
             key = node.parent;
