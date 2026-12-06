@@ -30,8 +30,16 @@ use crate::{
 /// The id of the icon group resource the runner's window class loads
 /// (`LoadIconW(hinstance, 1)` in `nsh-platform-windows`), which Explorer
 /// and the taskbar show too (the executable's first icon group).
-#[cfg(windows)]
 const ICON_ID: u16 = 1;
+
+// `MAKEINTRESOURCE` types: small integers in place of names.
+const RT_ICON: u16 = 3;
+const RT_GROUP_ICON: u16 = 14;
+const RT_VERSION: u16 = 16;
+
+/// The id of the version resource: Explorer's Details tab, Task Manager's
+/// description and `(Get-Item app.exe).VersionInfo` read the first one.
+const VERSION_ID: u16 = 1;
 
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
@@ -118,12 +126,29 @@ pub(crate) fn package(
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = crate::package::desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
+    let mut embedded = vec![(
+        RT_VERSION,
+        VERSION_ID,
+        version_info(
+            name,
+            &exe_file_name(&exe),
+            version,
+            config.build.unwrap_or(1),
+        ),
+    )];
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
-        set_icon(&exe, &images)
-            .with_context(|| format!("embed {} in {}", icon.display(), exe.display()))?;
+        embedded.extend(
+            images
+                .iter()
+                .enumerate()
+                .map(|(index, image)| (RT_ICON, index as u16 + 1, image.data.clone())),
+        );
+        embedded.push((RT_GROUP_ICON, ICON_ID, icon_group(&images)));
     }
+    set_resources(&exe, &embedded)
+        .with_context(|| format!("embed the icon and version in {}", exe.display()))?;
     let archive = options.out.join(format!("{name}.zip"));
     zip_dir(&dir, name, &archive).with_context(|| format!("create {}", archive.display()))?;
     crate::updater::copy_archive(config, name, &update_platform(), &archive, options.out)?;
@@ -565,7 +590,6 @@ fn icon_file(images: &[IconImage]) -> Vec<u8> {
 
 /// The `RT_GROUP_ICON` resource of `images`, whose `RT_ICON` resources
 /// have ids 1, 2, ...: a `GRPICONDIR` and a `GRPICONDIRENTRY` per image.
-#[cfg(any(windows, test))]
 fn icon_group(images: &[IconImage]) -> Vec<u8> {
     let mut group = Vec::with_capacity(6 + 14 * images.len());
     group.extend_from_slice(&0u16.to_le_bytes());
@@ -587,9 +611,120 @@ fn icon_group(images: &[IconImage]) -> Vec<u8> {
     group
 }
 
-/// Writes `images` into the executable `exe` as icon group [`ICON_ID`].
+/// The executable's file name, `App.exe`.
+fn exe_file_name(exe: &Path) -> String {
+    exe.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The numbers of `version` (`1.2.3`, a pre-release or build suffix
+/// dropped), three of them, each up to 65535; missing or unreadable ones 0.
+fn version_numbers(version: &str) -> [u16; 3] {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut numbers = [0; 3];
+    for (slot, part) in numbers.iter_mut().zip(core.split('.')) {
+        *slot = part.trim().parse().unwrap_or(0);
+    }
+    numbers
+}
+
+/// The `RT_VERSION` resource (`VS_VERSIONINFO`) of an app: the product
+/// version is `version` as written in `nsh.json`, the file version
+/// `version.build` (`0.1.1` and build 2 give `0.1.1.2`); the description
+/// and product name are the app's name, which Task Manager shows.
+fn version_info(name: &str, file_name: &str, version: &str, build: u32) -> Vec<u8> {
+    let [major, minor, patch] = version_numbers(version);
+    let file_version = format!("{major}.{minor}.{patch}.{build}");
+    // The fixed fields hold 16-bit numbers; the strings keep the build.
+    let build16 = build.min(u32::from(u16::MAX)) as u16;
+    let pack = |a: u16, b: u16| (u32::from(a) << 16) | u32::from(b);
+
+    let mut fixed = Vec::with_capacity(52);
+    for value in [
+        0xFEEF_04BD_u32,      // dwSignature
+        0x0001_0000,          // dwStrucVersion
+        pack(major, minor),   // dwFileVersionMS
+        pack(patch, build16), // dwFileVersionLS
+        pack(major, minor),   // dwProductVersionMS
+        pack(patch, 0),       // dwProductVersionLS
+        0x3F,                 // dwFileFlagsMask
+        0,                    // dwFileFlags
+        0x0004_0004,          // dwFileOS: VOS_NT_WINDOWS32
+        1,                    // dwFileType: VFT_APP
+        0,                    // dwFileSubtype
+        0,                    // dwFileDateMS
+        0,                    // dwFileDateLS
+    ] {
+        fixed.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let strings: Vec<Vec<u8>> = [
+        ("FileDescription", name),
+        ("FileVersion", file_version.as_str()),
+        ("InternalName", name),
+        ("OriginalFilename", file_name),
+        ("ProductName", name),
+        ("ProductVersion", version),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        let mut text = wide(value);
+        text.extend_from_slice(&[0, 0]);
+        // A string's value length counts UTF-16 units, its NUL included.
+        version_block(key, (text.len() / 2) as u16, 1, &text, &[])
+    })
+    .collect();
+    // U.S. English, Unicode: the table every reader looks up first.
+    let table = version_block("040904B0", 0, 1, &[], &strings);
+    let string_info = version_block("StringFileInfo", 0, 1, &[], &[table]);
+    let translation = [0x0409u16, 1200]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    let var = version_block("Translation", 4, 0, &translation, &[]);
+    let var_info = version_block("VarFileInfo", 0, 1, &[], &[var]);
+    version_block("VS_VERSION_INFO", 52, 0, &fixed, &[string_info, var_info])
+}
+
+fn wide(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+/// One node of a version resource: its length, value length and type
+/// (1 for text), its NUL-terminated UTF-16 key, then the value and the
+/// children, each aligned to 32 bits.
+fn version_block(
+    key: &str,
+    value_len: u16,
+    kind: u16,
+    value: &[u8],
+    children: &[Vec<u8>],
+) -> Vec<u8> {
+    let pad = |block: &mut Vec<u8>| {
+        while !block.len().is_multiple_of(4) {
+            block.push(0);
+        }
+    };
+    let mut block = vec![0; 6];
+    block[2..4].copy_from_slice(&value_len.to_le_bytes());
+    block[4..6].copy_from_slice(&kind.to_le_bytes());
+    block.extend(wide(key));
+    block.extend_from_slice(&[0, 0]);
+    pad(&mut block);
+    block.extend_from_slice(value);
+    for child in children {
+        pad(&mut block);
+        block.extend_from_slice(child);
+    }
+    let len = block.len() as u16;
+    block[0..2].copy_from_slice(&len.to_le_bytes());
+    block
+}
+
+/// Writes `resources` (type, id, data) into the executable `exe`.
 #[cfg(windows)]
-fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
+fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
 
     use windows_sys::Win32::{
@@ -597,9 +732,6 @@ fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
         System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW},
     };
 
-    // `MAKEINTRESOURCE`: small integers in place of names.
-    const RT_ICON: u16 = 3;
-    const RT_GROUP_ICON: u16 = 14;
     // LANG_NEUTRAL, SUBLANG_NEUTRAL: the one the loader falls back to.
     const LANGUAGE: u16 = 0;
 
@@ -630,10 +762,9 @@ fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
         }
     };
     let mut result = Ok(());
-    for (index, image) in images.iter().enumerate() {
-        result = result.and_then(|()| resource(RT_ICON, index as u16 + 1, &image.data));
+    for (kind, id, data) in resources {
+        result = result.and_then(|()| resource(*kind, *id, data));
     }
-    result = result.and_then(|()| resource(RT_GROUP_ICON, ICON_ID, &icon_group(images)));
     let discard = if result.is_ok() { FALSE } else { TRUE };
     // SAFETY: the handle from `BeginUpdateResourceW`, ended once.
     let ended = unsafe { EndUpdateResourceW(update, discard) } != 0;
@@ -645,11 +776,12 @@ fn set_icon(exe: &Path, images: &[IconImage]) -> anyhow::Result<()> {
 }
 
 /// Off Windows there is no API to write the resources: Explorer shows the
-/// executable with the default icon, and its windows show `nsh\icon.ico`.
+/// executable with the default icon and no version, and its windows show
+/// `nsh\icon.ico`.
 #[cfg(not(windows))]
-fn set_icon(exe: &Path, _images: &[IconImage]) -> anyhow::Result<()> {
+fn set_resources(exe: &Path, _resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
     ui::warn(format!(
-        "{} has the default icon in Explorer: icons are embedded when packaging on Windows (its windows and notifications show the app's)",
+        "{} has the default icon and no version in Explorer: they are embedded when packaging on Windows (its windows and notifications show the app's icon)",
         ui::path(exe)
     ));
     Ok(())
@@ -899,6 +1031,45 @@ mod tests {
             first != second,
             "selecting a different existing icon must regenerate the ICO"
         );
+    }
+
+    #[test]
+    fn version_info_maps_the_version_and_build() {
+        assert_eq!(version_numbers("0.1.1"), [0, 1, 1]);
+        assert_eq!(version_numbers("2.3"), [2, 3, 0]);
+        assert_eq!(version_numbers("1.2.3-beta.1+7"), [1, 2, 3]);
+
+        let info = version_info("Version Probe", "VersionProbe.exe", "0.1.1", 2);
+        assert_eq!(
+            usize::from(u16::from_le_bytes([info[0], info[1]])),
+            info.len()
+        );
+        assert_eq!(&info[2..4], &52u16.to_le_bytes());
+        // The fixed info follows the key, `VS_VERSION_INFO\0`, at offset 40.
+        assert_eq!(&info[40..44], &0xFEEF_04BDu32.to_le_bytes());
+        let words = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+        assert_eq!(words(48), 1); // file 0.1
+        assert_eq!(words(52), (1 << 16) | 2); // file 1.2
+        assert_eq!(words(60), 1 << 16); // product 1.0
+        let text = String::from_utf16_lossy(
+            &info
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        );
+        // A string's value follows its key after the padding to 32 bits.
+        let value = |key: &str| {
+            let rest = &text[text.find(&format!("{key}\0")).unwrap() + key.len()..];
+            rest.trim_start_matches('\0')
+                .split('\0')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(value("FileVersion"), "0.1.1.2");
+        assert_eq!(value("ProductVersion"), "0.1.1");
+        assert_eq!(value("OriginalFilename"), "VersionProbe.exe");
+        assert_eq!(value("ProductName"), "Version Probe");
     }
 
     #[test]
