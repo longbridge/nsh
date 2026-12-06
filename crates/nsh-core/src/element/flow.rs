@@ -310,6 +310,7 @@ where
         lazy: Cell::new(false),
         asked: Rc::default(),
         asks: Cell::new(None),
+        owner: Cell::new(None),
         distinct: Cell::new(true),
         next: Cell::new(0),
     })))
@@ -341,6 +342,8 @@ struct Rows<T: 'static, K> {
     /// next update, which `asks` (read by the binding) brings on.
     asked: Rc<RefCell<Vec<u64>>>,
     asks: Cell<Option<Signal<u32>>>,
+    /// The region's owner: placeholders' bindings are its.
+    owner: Cell<Option<Owner>>,
     /// Whether the rows' keys are known to differ from each other: a row
     /// whose key comes in its place again is then the row of that key,
     /// found without a map of them all ([`Rows::update`]).
@@ -353,13 +356,49 @@ struct Row<T: 'static, K> {
     key: K,
     /// Its id (its elements' keys).
     id: u64,
-    /// Only a placeholder stands for it so far.
-    pending: bool,
-    item: Signal<T>,
-    index: Signal<usize>,
-    owner: Owner,
+    /// Its item, index and owner, once it is made: a row only a
+    /// placeholder stands for has no owner or signals yet.
+    live: Live<T>,
     /// The keys of the elements it made.
     elements: Box<[SharedString]>,
+}
+
+enum Live<T: 'static> {
+    Made {
+        item: Signal<T>,
+        index: Signal<usize>,
+        owner: Owner,
+    },
+    Pending(T),
+}
+
+impl<T: PartialEq + 'static, K> Row<T, K> {
+    fn follow_item(&mut self, value: T) {
+        match &mut self.live {
+            Live::Made { item, .. } => follow(*item, value),
+            Live::Pending(item) => *item = value,
+        }
+    }
+
+    fn follow_index(&self, value: usize) {
+        if let Live::Made { index, .. } = &self.live {
+            follow(*index, value);
+        }
+    }
+
+    fn dispose(&self) {
+        if let Live::Made { owner, .. } = &self.live {
+            owner.dispose();
+        }
+    }
+}
+
+/// The owner of a row made.
+fn owner_of<T>(live: &Live<T>) -> Owner {
+    match live {
+        Live::Made { owner, .. } => *owner,
+        Live::Pending(_) => unreachable!("a row made has an owner"),
+    }
 }
 
 /// How many rows made in one update are looked for among the others, each
@@ -445,11 +484,12 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
         self.lazy.set(lazy);
         let asks = lazy.then(|| signal(0u32));
         self.asks.set(asks);
+        self.owner.set(Some(Owner::current()));
         // The rows go with the region's owner.
         let rows = self.clone();
         cleanup(move || {
             for row in rows.state.take() {
-                row.owner.dispose();
+                row.dispose();
             }
         });
         super::reactive::render_effect(move || {
@@ -495,8 +535,9 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                 }
                 let Some(row) = old.next() else { break };
                 // (Its index is its place already.)
-                follow(row.item, item);
-                rows.push(self.keep(row, &asked, &mut out));
+                let mut row = row;
+                row.follow_item(item);
+                rows.push(self.keep(row, index, &asked, &mut out));
             }
         }
         // Where the rows made are, as many as are compared with the others.
@@ -511,29 +552,27 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
             for (index, item, key) in first.into_iter().chain(rest) {
                 // A key twice: the second is a row of its own.
                 match left.remove(&key) {
-                    Some(row) => {
-                        follow(row.item, item);
-                        follow(row.index, index);
-                        rows.push(self.keep(row, &asked, &mut out));
+                    Some(mut row) => {
+                        row.follow_item(item);
+                        row.follow_index(index);
+                        rows.push(self.keep(row, index, &asked, &mut out));
                     }
                     None => {
                         let id = self.next.get();
                         self.next.set(id + 1);
-                        let pending = self.lazy.get() && index >= EAGER_ROWS;
-                        let (owner, (item, index, elements)) = create_root(|| {
-                            let item = signal(item);
-                            let index = signal(index);
-                            let elements = if pending {
-                                Vec::new()
-                            } else {
-                                (self.row)(item.read_only(), index.read_only())
-                            };
-                            (item, index, elements)
-                        });
-                        let elements = if pending {
-                            placeholder_row(&mut out, id, owner, &self.asked, self.asks.get())
+                        let (live, elements) = if self.lazy.get() && index >= EAGER_ROWS {
+                            let elements = placeholder_row(
+                                &mut out,
+                                id,
+                                self.owner.get().unwrap_or_else(Owner::current),
+                                &self.asked,
+                                self.asks.get(),
+                            );
+                            (Live::Pending(item), elements)
                         } else {
-                            show_row(&mut out, id, owner, elements)
+                            let (live, elements) = self.make(item, index);
+                            let owner = owner_of(&live);
+                            (live, show_row(&mut out, id, owner, elements))
                         };
                         if made.len() <= MADE_COMPARED {
                             made.push(rows.len());
@@ -541,22 +580,19 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                         rows.push(Row {
                             key,
                             id,
-                            pending,
-                            item,
-                            index,
-                            owner,
+                            live,
                             elements,
                         });
                     }
                 }
             }
             for row in left.into_values() {
-                row.owner.dispose();
+                row.dispose();
             }
         }
         // The items ended before the rows did.
         for row in old {
-            row.owner.dispose();
+            row.dispose();
         }
         // The rows kept have keys that differ (they were in their places, or
         // came out of the map); a row made may have the key of any other.
@@ -573,15 +609,36 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
         out
     }
 
-    /// Keeps `row` in `out`, its row made now if the core asked for it.
-    fn keep(&self, mut row: Row<T, K>, asked: &[u64], out: &mut Vec<RegionElement>) -> Row<T, K> {
-        if row.pending && asked.binary_search(&row.id).is_ok() {
-            row.pending = false;
-            let (item, index) = (row.item.read_only(), row.index.read_only());
-            let elements = row.owner.run(|| (self.row)(item, index));
-            row.elements = show_row(out, row.id, row.owner, elements);
-        } else {
-            keep_row(out, &row.elements);
+    /// Makes a row of `item` at `index`: its owner, signals and elements.
+    fn make(&self, item: T, index: usize) -> (Live<T>, Vec<AnyElement>) {
+        let (owner, (item, index, elements)) = create_root(|| {
+            let item = signal(item);
+            let index = signal(index);
+            let elements = (self.row)(item.read_only(), index.read_only());
+            (item, index, elements)
+        });
+        (Live::Made { item, index, owner }, elements)
+    }
+
+    /// Keeps `row`, now at `index`, in `out`; made now if the core asked
+    /// for it.
+    fn keep(
+        &self,
+        mut row: Row<T, K>,
+        index: usize,
+        asked: &[u64],
+        out: &mut Vec<RegionElement>,
+    ) -> Row<T, K> {
+        match row.live {
+            Live::Pending(item) if asked.binary_search(&row.id).is_ok() => {
+                let (live, elements) = self.make(item, index);
+                row.elements = show_row(out, row.id, owner_of(&live), elements);
+                row.live = live;
+            }
+            live => {
+                row.live = live;
+                keep_row(out, &row.elements);
+            }
         }
         row
     }
