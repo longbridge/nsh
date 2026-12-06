@@ -59100,6 +59100,203 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     assert_eq!(frames[&21].origin.y.0, 19.0);
+    c.layout.assert_aligned_invariants();
+
+    // 5. Fixed width + height text (sized_by_style) inside baseline Row 2 must still
+    //    re-align when its fontSize changes (10 -> 20, baseline 9.5 -> 19 -> y = 10).
+    c.apply(style_op(
+        8,
+        &[
+            ("fontSize", StyleValue::Number(10.0)),
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(20.0)),
+        ],
+    ))
+    .unwrap();
+    let batch = c.commit();
+    if let Some(ref b) = batch {
+        record(&mut frames, b);
+    }
+    assert_eq!(frames[&8].origin.y.0, 19.0);
+    c.apply(style_op(
+        8,
+        &[
+            ("fontSize", StyleValue::Number(20.0)),
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(20.0)),
+        ],
+    ))
+    .unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&8].origin.y.0, 10.0);
+    c.layout.assert_aligned_invariants();
+
+    // 6. Pass-through slot holder (31) in an items-center row (30) carrying an
+    //    alignSelf: "baseline" child (32 -> 33), then toggling OwnBox(true/false).
+    for op in [
+        view(30),
+        class_op(30, "flex-row items-center"),
+        view(31),
+        Op::SetProp {
+            id: 31,
+            prop: Prop::ComponentSlot("default".into()),
+        },
+        view(32),
+        style_op(32, &[("alignSelf", StyleValue::Str("baseline"))]),
+    ]
+    .into_iter()
+    .chain(text(34, 35, 30.0, "Peer"))
+    .chain([Op::SetStyle {
+        id: 34,
+        style: style(&[
+            ("fontSize", StyleValue::Number(30.0)),
+            ("alignSelf", StyleValue::Str("baseline")),
+        ]),
+        patch: Default::default(),
+    }])
+    .chain(text(33, 36, 10.0, "Slot"))
+    .chain([
+        insert(32, 33),
+        insert(31, 32),
+        insert(30, 34),
+        insert(30, 31),
+        insert(ROOT_ID, 30),
+    ]) {
+        c.apply(op).unwrap();
+    }
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&31].origin.y.0, 19.0);
+    c.layout.assert_aligned_invariants();
+
+    c.apply(Op::SetProp {
+        id: 31,
+        prop: Prop::OwnBox(true),
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    // Boxed holder is aligned by row 30's items-center instead of child 32's baseline:
+    // (37.5 - 12.5) / 2 = 12.5 -> 13.
+    assert_eq!(frames[&31].origin.y.0, 13.0);
+    c.layout.assert_aligned_invariants();
+
+    c.apply(Op::SetProp {
+        id: 31,
+        prop: Prop::OwnBox(false),
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&31].origin.y.0, 19.0);
+    c.layout.assert_aligned_invariants();
+}
+
+#[test]
+fn resizing_a_nested_text_in_a_baseline_row_relays_out_only_that_row() {
+    let run_with_rows = |count: usize| -> (u64, u64) {
+        let mut c = Core::new(BaselineEngine, size_pt(1200.0, 800.0));
+        let mut ops = Vec::new();
+        let mut id: NodeId = 2;
+        let mut target_nested = 0;
+        for r in 0..count {
+            let (row, direct, direct_raw, w1, w2, nested, nested_raw) =
+                (id, id + 1, id + 2, id + 3, id + 4, id + 5, id + 6);
+            id += 8;
+            if r == count / 2 {
+                target_nested = nested;
+            }
+            ops.extend([
+                Op::Create {
+                    id: row,
+                    tag: Tag::View,
+                },
+                class_op(row, "flex-row items-baseline gap-2"),
+                Op::Create {
+                    id: direct,
+                    tag: Tag::Text,
+                },
+                style_op(direct, &[("fontSize", StyleValue::Number(28.0))]),
+                Op::CreateText {
+                    id: direct_raw,
+                    text: format!("Row {r}"),
+                },
+                Op::Insert {
+                    parent: direct,
+                    child: direct_raw,
+                    before: None,
+                },
+                Op::Create {
+                    id: w1,
+                    tag: Tag::View,
+                },
+                Op::Create {
+                    id: w2,
+                    tag: Tag::View,
+                },
+                Op::Create {
+                    id: nested,
+                    tag: Tag::Text,
+                },
+                style_op(nested, &[("fontSize", StyleValue::Number(12.0))]),
+                Op::CreateText {
+                    id: nested_raw,
+                    text: "100".into(),
+                },
+                Op::Insert {
+                    parent: nested,
+                    child: nested_raw,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: w2,
+                    child: nested,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: w1,
+                    child: w2,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: row,
+                    child: direct,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: row,
+                    child: w1,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: row,
+                    before: None,
+                },
+            ]);
+        }
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+        c.commit().unwrap();
+        let before = c.work_counts();
+        c.apply(style_op(
+            target_nested,
+            &[("fontSize", StyleValue::Number(20.0))],
+        ))
+        .unwrap();
+        c.commit().unwrap();
+        let after = c.work_counts();
+        (
+            after.layouts - before.layouts,
+            after.mount_items - before.mount_items,
+        )
+    };
+    let small = run_with_rows(2);
+    let large = run_with_rows(200);
+    assert_eq!(large, small);
+    assert_eq!(large, (17, 4));
 }
 
 #[test]
@@ -59163,6 +59360,9 @@ fn incremental_baseline_layout_equals_layout_from_scratch() {
                 if next().is_multiple_of(3) {
                     let hs = [16.0, 28.0];
                     s.push(("height", StyleVal::N(hs[(next() as usize) % hs.len()])));
+                    if next().is_multiple_of(2) {
+                        s.push(("width", StyleVal::N(48.0)));
+                    }
                 }
             } else {
                 let dirs = ["row", "column"];
@@ -59312,6 +59512,7 @@ fn incremental_baseline_layout_equals_layout_from_scratch() {
             for op in ops {
                 c.apply(op).unwrap();
             }
+            c.layout.assert_aligned_invariants();
             if let Some(batch) = c.commit() {
                 for item in &batch.items {
                     if let MountItem::Frame { id, frame } = *item {
