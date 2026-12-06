@@ -123,40 +123,49 @@ impl Rasters {
         }
     }
 
+    /// The views whose texts it painted.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.keys().copied()
+    }
+
     /// A later batch, still to be applied after this one (`items`), painted
-    /// some of the same texts again (`later`): this batch lets go of those
-    /// pictures and drops its own text items for them, so the views keep
-    /// what they show until the later batch replaces it. The main thread
-    /// never draws them, and while it falls behind the queued batches do
-    /// not each hold an atlas of pictures nothing will show (a label that
-    /// ticks repaints its texts in every batch). A view the batch creates
-    /// keeps its text: it would show nothing meanwhile. Returns how many
-    /// texts it let go of.
-    pub(crate) fn supersede(&mut self, items: &mut Vec<MountItem>, later: &Rasters) -> usize {
-        if self.0.is_empty() || later.0.is_empty() {
-            return 0;
-        }
-        let mut gone: FxHashSet<NodeId> = later
-            .0
-            .keys()
-            .copied()
-            .filter(|id| self.0.contains_key(id))
-            .collect();
-        if gone.is_empty() {
-            return 0;
-        }
-        for item in items.iter() {
-            if let MountItem::Create { id, .. } = item {
-                gone.remove(id);
+    /// the texts of `later` again: this batch lets go of those pictures and
+    /// drops its own text items for them, so the views keep what they show
+    /// until the later batch replaces it. The main thread never draws them,
+    /// and while it falls behind the queued batches do not each hold an
+    /// atlas of pictures nothing will show (a label that ticks repaints its
+    /// texts in every batch). A view the batch creates or gives a new frame
+    /// keeps its text: it would show nothing, or the old picture in the new
+    /// box (drawn again on the main thread when that box needs it).
+    ///
+    /// The views it painted leave `later`: batches before this one already
+    /// let go of them when it was queued, or come before the view existed.
+    /// Returns how many texts it let go of.
+    pub(crate) fn supersede(
+        &mut self,
+        items: &mut Vec<MountItem>,
+        later: &mut FxHashSet<NodeId>,
+    ) -> usize {
+        let mut gone: FxHashSet<NodeId> = FxHashSet::default();
+        for id in self.0.keys() {
+            if later.remove(id) {
+                gone.insert(*id);
             }
         }
         if gone.is_empty() {
             return 0;
         }
+        for item in items.iter() {
+            if let MountItem::Create { id, .. } | MountItem::Frame { id, .. } = item {
+                gone.remove(id);
+            }
+        }
         for id in &gone {
             self.0.remove(id);
         }
-        items.retain(|item| !matches!(item, MountItem::Text { id, .. } if gone.contains(id)));
+        if !gone.is_empty() {
+            items.retain(|item| !matches!(item, MountItem::Text { id, .. } if gone.contains(id)));
+        }
         gone.len()
     }
 }
@@ -1553,7 +1562,7 @@ mod tests {
 
     /// A batch waiting behind another lets go of the texts the later one
     /// painted again, pictures and items, but keeps the rest and the texts
-    /// of views it creates.
+    /// of views it creates or gives a new frame.
     #[test]
     fn a_later_batch_supersedes_the_texts_it_paints_again() {
         let engine = CoreTextEngine::default();
@@ -1564,56 +1573,52 @@ mod tests {
             frame: Bounds::new(Point::default(), size),
         };
         let is_text = |item: &MountItem, n| matches!(item, MountItem::Text { id, .. } if *id == n);
-        // Text 2 ticks, text 4 does not, text 6 is new in the first batch.
-        let (tick, size) = text_item(&engine, 2);
-        let (still, _) = text_item(&engine, 4);
+        // Views 2 and 4 show texts already.
+        let (two, size) = text_item(&engine, 2);
+        let (four, _) = text_item(&engine, 4);
+        let _ = prerender(
+            &MountBatch {
+                items: vec![frame(2, size), frame(4, size), two, four],
+            },
+            scale,
+            &mut state,
+        );
+        // Text 2 ticks; view 4 also gets a new frame; view 6 is new.
+        let (tick, _) = text_item(&engine, 2);
+        let (resized, _) = text_item(&engine, 4);
         let (new, _) = text_item(&engine, 6);
+        let wider = Size::new(size.width + Points(10.0), size.height);
         let mut first = MountBatch {
             items: vec![
                 MountItem::Create {
                     id: 6,
                     kind: nsh_core::ViewKind::Text,
                 },
-                frame(2, size),
-                frame(4, size),
                 frame(6, size),
+                frame(4, wider),
                 tick,
-                still,
+                resized,
                 new,
             ],
         };
         let mut first_rasters = prerender(&first, scale, &mut state);
         assert_eq!(first_rasters.0.len(), 3);
-        let (tick, _) = text_item(&engine, 2);
-        let (new, _) = text_item(&engine, 6);
         let second = MountBatch {
-            items: vec![tick, new],
+            items: [2, 4, 6].map(|id| text_item(&engine, id).0).to_vec(),
         };
         let second_rasters = prerender(&second, scale, &mut state);
-        assert_eq!(second_rasters.0.len(), 2);
+        assert_eq!(second_rasters.0.len(), 3);
 
-        assert_eq!(
-            first_rasters.supersede(&mut first.items, &second_rasters),
-            1
-        );
+        let mut later: rustc_hash::FxHashSet<nsh_core::NodeId> = second_rasters.ids().collect();
+        assert_eq!(first_rasters.supersede(&mut first.items, &mut later), 1);
         assert!(!first_rasters.0.contains_key(&2));
         assert!(!first.items.iter().any(|item| is_text(item, 2)));
-        // The frame stays: only the text waits for the later batch.
-        assert!(
-            first
-                .items
-                .iter()
-                .any(|item| matches!(item, MountItem::Frame { id: 2, .. }))
-        );
         for id in [4, 6] {
             assert!(first_rasters.0.contains_key(&id));
             assert!(first.items.iter().any(|item| is_text(item, id)));
         }
-        // Nothing left to let go of.
-        assert_eq!(
-            first_rasters.supersede(&mut first.items, &second_rasters),
-            0
-        );
+        // Batches before this one have nothing left to give up.
+        assert!(later.is_empty());
     }
 
     #[test]

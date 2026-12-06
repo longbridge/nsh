@@ -93,11 +93,15 @@ enum Message {
 /// frame at most, and what the queue held grew with it; now only the last
 /// batch to paint a text holds its picture.
 fn supersede(queued: &mut VecDeque<Message>, rasters: &crate::text::Rasters) {
+    let mut later: rustc_hash::FxHashSet<NodeId> = rasters.ids().collect();
     for message in queued.iter_mut().rev() {
+        if later.is_empty() {
+            break;
+        }
         let Message::Batch(batch, _, earlier) = message else {
             break;
         };
-        earlier.supersede(&mut batch.items, rasters);
+        earlier.supersede(&mut batch.items, &mut later);
     }
 }
 
