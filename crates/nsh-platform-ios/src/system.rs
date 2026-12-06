@@ -820,9 +820,10 @@ pub(crate) fn read_clipboard_image(id: u32, has_only: bool) -> EventPayload {
 }
 
 /// What `board` holds, read as the user pastes into an input (`onPaste`):
-/// its text, the same content as HTML ([`pasted_html`]), its images (as
-/// they are in [`IMAGE_TYPES`], else PNG), its local files' `file:` URLs
-/// (Mac Catalyst) and the other files it holds as data ([`pasted_files`]).
+/// its text ([`pasted_text`]), the same content as HTML ([`pasted_html`]),
+/// its images (as they are in [`IMAGE_TYPES`], else PNG), its local files'
+/// `file:` URLs (Mac Catalyst) and the other files it holds as data
+/// ([`pasted_files`]).
 /// A file larger than `max_size` (`pasteMaxSize`) is not copied out of the
 /// pasteboard's data: only its name, type and size are reported.
 pub(crate) fn pasted(
@@ -832,10 +833,7 @@ pub(crate) fn pasted(
     // SAFETY: plain getters of the pasteboard, read on the user's paste.
     unsafe {
         let mut paste = nsh_core::PasteEvent::new(
-            board
-                .hasStrings()
-                .then(|| board.string())
-                .flatten()
+            pasted_text(board)
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
         );
@@ -907,18 +905,18 @@ fn pasted_data(
     Pasted::TooLarge(nsh_core::PastedFile::too_large(file.name, file.mime, len))
 }
 
-/// The files `board` holds as data: an item that is no text, link or image
-/// (a document copied in Files offers `com.adobe.pdf` or
-/// `org.openxmlformats.spreadsheetml.sheet`, no file URL) gives its first
-/// file type's data, named as its item provider suggests and typed by its
-/// uniform type's MIME type ([`pasted_data`] with `max_size`). Text, links
-/// and images are read above.
-fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
-    let other = |kind: &NSString| {
-        crate::file_drop::conforms(kind, "public.text")
-            || crate::file_drop::conforms(kind, "public.url")
-            || crate::file_drop::conforms(kind, "public.image")
-    };
+/// One item of a pasteboard.
+struct Item {
+    /// The index set that selects it, for the pasteboard's `…inItemSet:` getters.
+    set: Retained<AnyObject>,
+    /// The types it offers, in its order.
+    types: Retained<NSArray<NSString>>,
+    /// The name its item provider suggests (a file copied in Files).
+    suggested: Option<String>,
+}
+
+/// `board`'s items, in its order.
+fn items(board: &objc2_ui_kit::UIPasteboard) -> Vec<Item> {
     // SAFETY: UIPasteboard's documented getters (iOS 3, 11) and
     // NSItemProvider's `suggestedName` (iOS 11), read on the user's paste.
     unsafe {
@@ -933,31 +931,135 @@ fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Ve
                 let types: Option<Retained<NSArray<NSArray<NSString>>>> =
                     msg_send![board, pasteboardTypesForItemSet: &*set];
                 let types = types?.firstObject()?;
-                if types.iter().any(|kind| other(&kind)) {
-                    return None;
-                }
-                let kind = types
-                    .iter()
-                    .find(|kind| crate::file_drop::is_file_type(kind))?;
-                let data: Option<Retained<NSArray<NSData>>> =
-                    msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*set];
-                let data = data?.firstObject()?;
                 let suggested: Option<Retained<NSString>> = providers
                     .as_ref()
                     .filter(|providers| index < providers.count())
                     .and_then(|providers| {
                         msg_send![&providers.objectAtIndex(index), suggestedName]
                     });
-                let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
-                let name = crate::file_drop::pasted_name(
-                    suggested.map(|s| s.to_string()).as_deref(),
-                    extension.as_deref(),
-                );
-                Some(pasted_data(&data, max_size, |bytes| {
-                    nsh_core::PastedFile::new(name, mime, bytes)
-                }))
+                let suggested = suggested
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.trim().is_empty());
+                Some(Item {
+                    set,
+                    types,
+                    suggested,
+                })
             })
             .collect()
+    }
+}
+
+impl Item {
+    /// The type of the file this item is, if it is one: an item that is no
+    /// text, link or image gives its first file type (a document copied in
+    /// Files offers `com.adobe.pdf` or `org.openxmlformats.spreadsheetml.sheet`,
+    /// no file URL); one whose provider suggests a name is a file even when
+    /// its type is text (a `.csv` or `.txt` copied in Files offers
+    /// `public.comma-separated-values-text` or `public.plain-text`), and
+    /// gives its first type that is data but no link. Images are read apart.
+    fn file_type(&self) -> Option<Retained<NSString>> {
+        use crate::file_drop::conforms;
+        let link_or_image =
+            |kind: &NSString| conforms(kind, "public.url") || conforms(kind, "public.image");
+        if self.types.iter().any(|kind| link_or_image(&kind)) {
+            return None;
+        }
+        if self.suggested.is_some() {
+            return self.types.iter().find(|kind| conforms(kind, "public.data"));
+        }
+        if self.types.iter().any(|kind| conforms(&kind, "public.text")) {
+            return None;
+        }
+        self.types
+            .iter()
+            .find(|kind| crate::file_drop::is_file_type(kind))
+    }
+
+    /// Whether this item is a text file ([`Item::file_type`]).
+    fn is_text_file(&self) -> bool {
+        self.file_type()
+            .is_some_and(|kind| crate::file_drop::conforms(&kind, "public.text"))
+    }
+}
+
+/// The files `board` holds as data ([`Item::file_type`]), named as their
+/// item providers suggest and typed by their uniform types' MIME types
+/// ([`pasted_data`] with `max_size`). Text, links and images are read above.
+fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
+    items(board)
+        .into_iter()
+        .filter_map(|item| {
+            let kind = item.file_type()?;
+            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+            // user's paste.
+            let data: Option<Retained<NSArray<NSData>>> =
+                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
+            let data = data?.firstObject()?;
+            let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
+            let name =
+                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+            Some(pasted_data(&data, max_size, |bytes| {
+                nsh_core::PastedFile::new(name, mime, bytes)
+            }))
+        })
+        .collect()
+}
+
+/// Whether `board` holds a text file ([`Item::file_type`]), whose text is
+/// no text of the paste ([`pasted_text`]).
+pub(crate) fn holds_text_files(board: &objc2_ui_kit::UIPasteboard) -> bool {
+    items(board).iter().any(Item::is_text_file)
+}
+
+/// The text of a paste from `board`, as `string` reads it, without the text
+/// files' ([`Item::file_type`]): those are files, never text to insert.
+/// When `board` holds such a file, the text is the first other item's plain
+/// text.
+pub(crate) fn pasted_text(board: &objc2_ui_kit::UIPasteboard) -> Option<Retained<NSString>> {
+    let items = items(board);
+    if !items.iter().any(Item::is_text_file) {
+        // SAFETY: plain getters, read on the user's paste.
+        return unsafe { board.hasStrings().then(|| board.string()).flatten() };
+    }
+    items
+        .iter()
+        .filter(|item| item.file_type().is_none())
+        .find_map(|item| {
+            let kind = item
+                .types
+                .iter()
+                .find(|kind| crate::file_drop::conforms(kind, "public.plain-text"))?;
+            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+            // user's paste.
+            let data: Option<Retained<NSArray<NSData>>> =
+                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
+            let bytes = data?.firstObject()?.to_vec();
+            Some(
+                archived_string(&bytes)
+                    .unwrap_or_else(|| NSString::from_str(&decode_text(&bytes, None))),
+            )
+        })
+}
+
+/// The string a keyed archive holds: a string put on the pasteboard as an
+/// object (`NSItemProvider initWithItem:typeIdentifier:`) is stored
+/// archived, so its data is not the text. `None` for any other data.
+fn archived_string(bytes: &[u8]) -> Option<Retained<NSString>> {
+    if !bytes.starts_with(b"bplist") {
+        return None;
+    }
+    let class = objc2::runtime::AnyClass::get(c"NSKeyedUnarchiver")?;
+    let data = NSData::with_bytes(bytes);
+    // SAFETY: NSKeyedUnarchiver's documented secure decoder (iOS 11), asked
+    // for a string only; a failure returns nil and sets no exception.
+    unsafe {
+        msg_send![
+            class,
+            unarchivedObjectOfClass: NSString::class(),
+            fromData: &*data,
+            error: std::ptr::null_mut::<*mut AnyObject>()
+        ]
     }
 }
 

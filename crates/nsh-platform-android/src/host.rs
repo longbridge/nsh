@@ -1743,10 +1743,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     }
 }
 
-/// `onPaste`: the text, the images opened (read here into native memory,
+/// `onPaste`: the text, the files opened (read here into native memory,
 /// each a `File` in JS, the bytes never through JS strings; one larger than
 /// `max_bytes` or than memory holds by name, type and size in `tooLarge`)
-/// and local files' `file:` URLs.
+/// and local files' `file:` URLs. An image is named and typed from its
+/// bytes, as a screenshot is; another file keeps its provider's name and
+/// type.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_paste(
@@ -1772,8 +1774,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
         crate::picker::read_opened_files(&mut env, &names, &types, &fds, &offsets, &lengths, max)
     {
         match file.read {
-            crate::picker::Opened::Read(bytes) => {
+            crate::picker::Opened::Read(bytes) if file.mime.starts_with("image/") => {
                 paste.files.push(nsh_core::PastedFile::image(bytes));
+            }
+            crate::picker::Opened::Read(bytes) => {
+                let mime = if file.mime.is_empty() {
+                    "application/octet-stream".to_owned()
+                } else {
+                    file.mime
+                };
+                paste
+                    .files
+                    .push(nsh_core::PastedFile::new(file.name, mime, bytes));
             }
             crate::picker::Opened::TooLarge(len) => {
                 paste
