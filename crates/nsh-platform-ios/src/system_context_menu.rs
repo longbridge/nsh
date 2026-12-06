@@ -490,10 +490,16 @@ fn drawn(mut view: Retained<UIView>) -> Retained<UIView> {
         let ([only], layer) = (&subviews.to_vec()[..], view.layer()) else {
             return view;
         };
-        // SAFETY: a snapshot of the sublayers, read on the main thread.
-        let sublayers = unsafe { layer.sublayers() }.map_or(0, |s| s.count());
+        // SAFETY: a snapshot of the sublayers and whether the layer has
+        // contents, read on the main thread; neither is kept.
+        let (sublayers, contents) = unsafe {
+            (
+                layer.sublayers().map_or(0, |s| s.count()),
+                layer.contents().is_some(),
+            )
+        };
         let plain = sublayers == 1
-            && layer.contents().is_none()
+            && !contents
             && layer.mask().is_none()
             && layer.cornerRadius() == 0.0
             && layer.borderWidth() == 0.0
