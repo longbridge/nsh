@@ -709,47 +709,90 @@ What makes these numbers:
 
 ## iOS (UIKit)
 
-Measured before 0.8.1, not yet measured again with it. Measured in the iOS simulator (an iPhone 18 Pro Max, on the MacBook Pro above), release builds, with the same tour
-(`perf.py --target ios`: `nsh test --target ios --fps`, a finger's touches as UIKit gets them). The simulator presents
+Measured with NSH 0.8.1 (the released `nsh`, its prebuilt iOS runtime `nsh-ios-macos-arm64` and the `v0.8.1` gallery)
+in the iOS simulator (an iPhone 18 Pro, iOS 27.0, on the MacBook Pro above), with the same tour (`perf.py --target ios`:
+`nsh test --target ios --fps`, a finger's touches as UIKit gets them), in parts that each open the gallery anew. The
+`v0.8.1` `perf.py` asks for a window size, which `--target ios` refuses, so the runs left it out. The simulator presents
 at 60 Hz; on an iPhone with a ProMotion screen NSH's display links run at the screen's 120 Hz (apps that `nsh package`
 builds and the development host ask for it with `CADisableMinimumFrameDurationOnPhone`). The phases are *tick* (native
 animations), *drain* (applying the engine's batches) and *scroll* (what follows a scroll view: lists, sticky cells,
-bound values).
+bound values). The Mac was busy with other work while it measured (other simulators and builds, a load of 30 to more
+than 250 on its 8 cores), so the CPU and frame times are upper bounds.
 
 <div class="data-table">
 
-| Page | Frames come from | FPS | Frame p95 | CPU |
-|---|---|---|---|---|
-| Home, scrolling | Scroll | 60 | 0.1 ms | 6% |
-| Stocks | Live data, native loops | 60 | 0.3 ms | 22% |
-| Stocks, scrolling | Live data, scroll | 60 | 0.3 ms | 25% |
-| Photos, scrolling | Scroll | 60 | 1.2 ms | 6% |
-| Lists, scrolling | Scroll | 60 | 1.1 ms | 8% |
-| Scrolling, scrolling | Scroll | 60 | 0.1 ms | 7% |
-| Navigation, scrolling | Scroll | 60 | 0.2 ms | 7% |
-| Form, scrolling | Scroll | 60 | 0.3 ms | 7% |
-| Gestures | Springs, a pulsing ring | 60 | 0.3 ms | 3% |
-| Animations | Native loops | 60 | 0.7 ms | 6% |
-| Canvas | Native loops | 60 | 0.4 ms | 16% |
-| Styles | A swaying transform | 60 | 0.4 ms | 4% |
-| Tailwind, scrolling | Scroll | 60 | 0.2 ms | 7% |
-| Text, scrolling | Scroll | 60 | 0.1 ms | 7% |
-| Text View, scrolling | Scroll | 60 | 0.1 ms | 6% |
-| Images, scrolling | Scroll | 60 | 0.1 ms | 5% |
-| Components, scrolling | Scroll | 60 | 0.2 ms | 6% |
-| Overlays, scrolling | Scroll | 60 | 0.1 ms | 6% |
-| Menus, scrolling | Scroll | 60 | 0.2 ms | 7% |
-| Controls, scrolling | Scroll, transitions | 60 | 0.2 ms | 5% |
-| Web and video, scrolling | Scroll | 60 | 0.1 ms | 8% |
-| System | `requestAnimationFrame`, timers | 60 | 0.3 ms | 4% |
-| Standard APIs, scrolling | Scroll | 60 | 0.1 ms | 7% |
-| Storage, scrolling | Scroll | 60 | 0.1 ms | 8% |
+| Page | Frames come from | FPS | Frame p95 | Over one refresh | CPU |
+|---|---|---|---|---|---|
+| Home, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Text, scrolling | Scroll | 60 | 0.1 ms | 0% | 5% |
+| Image, scrolling | Scroll | 60 | 0.2 ms | 0% | 8% |
+| Scroll, scrolling | Scroll | 60 | 0.1 ms | 1% | 6% |
+| List, scrolling | Scroll | 60 | 1.2 ms | 0% | 10% |
+| Canvas | Moves at rest | 60 | 0.3 ms | 0% | 11% |
+| Canvas, scrolling | Scroll | 60 | 0.3 ms | 0% | 14% |
+| Shader | Moves at rest | 60 | 0.2 ms | 0% | 13% |
+| Shader, scrolling | Scroll | 60 | 0.2 ms | 0% | 8% |
+| WebView, scrolling | Scroll | 60 | 0.2 ms | 1% | 8% |
+| Video, scrolling | Scroll | 60 | 0.1 ms | 1% | 8% |
+| Accordion, scrolling | Scroll | 60 | 0.2 ms | 0% | 8% |
+| Avatar, scrolling | Scroll | 60 | 0.3 ms | 0% | 9% |
+| Button, scrolling | Scroll | 60 | 0.3 ms | 0% | 8% |
+| Carousel | Moves at rest | 60 | 0.4 ms | 1% | 3% |
+| Carousel, scrolling | Scroll | 60 | 0.3 ms | 0% | 8% |
+| Checkbox, scrolling | Scroll | 60 | 0.4 ms | 0% | 9% |
+| Collapsible, scrolling | Scroll | 60 | 0.1 ms | 0% | 9% |
+| Combobox, scrolling | Scroll | 60 | 0.4 ms | 1% | 11% |
+| DataTable | Moves at rest | 30 | 0.2 ms | 0% | 20% |
+| DataTable, scrolling | Scroll | 30 | 0.2 ms | 0% | 20% |
+| DatePicker, scrolling | Scroll | 60 | 0.2 ms | 0% | 6% |
+| DiffView, scrolling | Scroll | 60 | 0.1 ms | 1% | 8% |
+| Dock, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Editor, scrolling | Scroll | 60 | 0.2 ms | 1% | 12% |
+| EmojiPicker, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
+| HoverCard, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Input, scrolling | Scroll | 60 | 0.5 ms | 0% | 11% |
+| Link, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Menu, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| NavStack, scrolling | Scroll | 60 | 0.2 ms | 0% | 11% |
+| NumberInput, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
+| OtpInput, scrolling | Scroll | 60 | 0.2 ms | 0% | 12% |
+| Pagination, scrolling | Scroll | 60 | 0.3 ms | 0% | 9% |
+| Plot, scrolling | Scroll | 60 | 0.7 ms | 0% | 19% |
+| Popover, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
+| Progress | Moves at rest | 60 | 0.4 ms | 0% | 5% |
+| Progress, scrolling | Scroll | 60 | 0.3 ms | 0% | 7% |
+| Radio, scrolling | Scroll | 60 | 0.3 ms | 0% | 6% |
+| RichEditor, scrolling | Scroll | 60 | 0.1 ms | 2% | 9% |
+| Select, scrolling | Scroll | 60 | 0.2 ms | 0% | 7% |
+| Sheet, scrolling | Scroll | 60 | 0.3 ms | 0% | 11% |
+| Slider, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
+| SplitView, scrolling | Scroll | 60 | 0.2 ms | 1% | 11% |
+| Tree, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
+| Stocks | Moves at rest | 60 | 0.3 ms | 0% | 21% |
+| Stocks, scrolling | Scroll | 60 | 0.3 ms | 0% | 22% |
+| Photos, scrolling | Scroll | 60 | 0.8 ms | 2% | 5% |
+| Block editor, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Styles | Moves at rest | 60 | 0.2 ms | 1% | 3% |
+| Styles, scrolling | Scroll | 60 | 0.5 ms | 0% | 8% |
+| Tailwind, scrolling | Scroll | 60 | 0.3 ms | 0% | 9% |
+| Patterns, scrolling | Scroll | 60 | 0.3 ms | 1% | 5% |
+| Animations | Moves at rest | 60 | 0.6 ms | 0% | 5% |
+| Animations, scrolling | Scroll | 60 | 0.6 ms | 0% | 9% |
+| Gestures | Moves at rest | 60 | 0.2 ms | 0% | 2% |
+| Gestures, scrolling | Scroll | 60 | 0.3 ms | 0% | 8% |
+| Collapsing header, scrolling | Scroll | 60 | 1.6 ms | 0% | 10% |
+| System | Moves at rest | 60 | 0.2 ms | 0% | 4% |
+| System, scrolling | Scroll | 60 | 0.2 ms | 0% | 5% |
+| Storage, scrolling | Scroll | 60 | 0.2 ms | 1% | 8% |
+| Updater, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
 
 </div>
 
-*FPS* is the rate while something moves, as above: at the simulator's 60, every frame comes one refresh after the
-last. Every page with nothing moving draws no frame and uses 1–2% CPU at rest. The process holds 40 MB on the
-gallery's home page and ~180 MB after the whole tour (images cached on purpose, the Text View page's documents).
+*FPS* is the rate while something moves, as above (one frame per median gap between drawn frames): at the simulator's
+60, every frame comes one refresh after the last. A page with nothing moving draws no frame and uses 1–2% CPU at rest;
+its row is left out. The Command page is not in the tour (`label:Command` matches two views) and the phone's index has
+no Keyboard page. Switch, Tabs, Terminal, TextView, Toast, Toggle, Toolbar, Tooltip, Sound, URL scheme, Windows, Tray, Global shortcut, Standard APIs have no readings: the tour stopped on the SplitView page (going back from it did not reach the index), and the runs that tried them again lost the simulator's development host before the first of them. The Notifications page has no scrolling reading: the host stopped taking steps while it scrolled. The process holds 96 MB on the gallery's home page; it grows to 229 MB over 24 pages
+(images cached on purpose, the editors' documents).
 
 On an iPhone 17 Pro (ProMotion, 120 Hz), with the development host and one demo on the screen, the animated pages
 draw every refresh:
