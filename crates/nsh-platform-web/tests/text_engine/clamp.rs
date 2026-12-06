@@ -212,3 +212,36 @@ fn a_cut_text_is_spoken_whole() {
         Some("The quick brown fox jumps over the lazy dog")
     );
 }
+
+/// A clamp whose last line ends its paragraph (a preview holding a line
+/// break) is measured with room for the ellipsis `layout` puts after it,
+/// so the line's own words are not cut: "First line,…", not "First li…".
+#[test]
+fn a_clamped_line_ending_its_paragraph_keeps_its_words() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let box_width = 40.0 * w;
+    let t = clamped("First line,\n\nthe second paragraph goes on", 1);
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, Some(Points(box_width)));
+    assert!(size.width.0 < box_width, "the box hugs its line: {size:?}");
+    let layout = engine.layout(&p, size);
+    let lines = engine.lines(&layout);
+    assert_eq!(lines.len(), 1);
+    let shown: String = layout
+        .downcast::<WebLayout>()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(shown, "First line,…");
+    assert!(
+        lines[0].x.0 + lines[0].width.0 <= size.width.0 + 0.01,
+        "{:?}",
+        lines[0]
+    );
+}
