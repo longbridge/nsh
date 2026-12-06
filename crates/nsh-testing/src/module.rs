@@ -385,6 +385,16 @@ impl Runner {
     pub(crate) async fn run() {
         crate::run::run_tests().await;
     }
+
+    /// `performance.now()` in the test file: the milliseconds the manual
+    /// clock of the app it opened moved since the app started, as the
+    /// app's `performance.now()` reads; `None` without one.
+    pub(crate) fn performance_now() -> Result<Option<f64>, JsError> {
+        Session::current()
+            .map_err(JsError::Error)?
+            .performance_now()
+            .map_err(step_error)
+    }
 }
 
 /// How `open` starts the app.
