@@ -36,7 +36,7 @@ use std::{
     any::Any,
     sync::{
         Arc, LazyLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -640,9 +640,11 @@ fn surface(w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
 /// kernel that costs more than painting a short text into it.
 ///
 /// Once no batch came for [`QUIET`], the kept surfaces nothing shows are
-/// made volatile ([`Pool::collect`]): their memory no longer counts as the
-/// app's, which would otherwise keep the texts of a closed window (up to
-/// [`POOL_BYTES`]), and the system may take it back under memory pressure.
+/// made volatile ([`Pool::collect`]); while batches keep coming (a label
+/// that ticks), those nothing has shown for [`QUIET`] are. Their memory no
+/// longer counts as the app's, which would otherwise keep the texts of a
+/// closed window (up to [`POOL_BYTES`]), and the system may take it back
+/// under memory pressure.
 /// Painting into one again makes it non-volatile first; what the system
 /// took back reads as cleared memory, and [`paint_into`] clears it anyway.
 static POOL: Pool = Pool::new();
@@ -661,6 +663,12 @@ const POOL_BYTES: usize = 64 << 20;
 /// marking those in between would cost two calls into the kernel each.
 const QUIET: Duration = Duration::from_secs(1);
 
+/// How many times in a row a quiet pool looks again for surfaces only the
+/// window server still shows, before it waits for the next batch: it lets
+/// go of a layer's old contents a few frames after the layer did, and one
+/// it keeps showing (a minimized window's) is not polled for.
+const RETRIES: u32 = 8;
+
 struct Pool {
     state: std::sync::Mutex<PoolState>,
     /// Whether a kept surface may not be volatile: a collection has
@@ -670,6 +678,9 @@ struct Pool {
     last_batch: AtomicU64,
     /// Whether a collection is due, so that one is at a time.
     armed: AtomicBool,
+    /// Collections in a row since the last batch that looked again
+    /// ([`RETRIES`]).
+    retries: AtomicU32,
 }
 
 #[derive(Default)]
@@ -685,6 +696,8 @@ struct Pooled {
     used: u64,
     /// Whether it is volatile ([`Pool::collect`]).
     volatile: bool,
+    /// Since when a collection first saw nothing show it ([`now`]).
+    free_since: Option<u64>,
 }
 
 // SAFETY: IOSurfaces are shared between threads (and processes); the pool
@@ -696,6 +709,11 @@ impl Pooled {
     /// `contents`, a raster) or out of it (the window server showing it).
     fn free(&self) -> bool {
         self.surface.retain_count() == 1 && !self.surface.is_in_use()
+    }
+
+    /// Whether only the window server still shows it: it lets go soon.
+    fn shown_out_of_process(&self) -> bool {
+        self.surface.retain_count() == 1 && self.surface.is_in_use()
     }
 
     /// Makes it non-volatile to paint into; whether it is.
@@ -725,6 +743,7 @@ impl Pool {
             dirty: AtomicBool::new(false),
             last_batch: AtomicU64::new(0),
             armed: AtomicBool::new(false),
+            retries: AtomicU32::new(0),
         }
     }
 
@@ -733,43 +752,69 @@ impl Pool {
     /// looks again after a delay ([`collect_after`]).
     fn batch(&self, now: u64, after: impl FnOnce(Duration)) {
         self.last_batch.store(now, Ordering::SeqCst);
+        self.retries.store(0, Ordering::SeqCst);
         if self.dirty.load(Ordering::SeqCst) && !self.armed.swap(true, Ordering::SeqCst) {
             after(QUIET);
         }
     }
 
     /// The collection due at `now`: marks the surfaces nothing shows
-    /// volatile if no batch came for [`QUIET`], else waits for the rest of
-    /// it.
+    /// volatile if no batch came for [`QUIET`]; else only those nothing has
+    /// shown for [`QUIET`], and waits for the rest of it. A quiet pool looks
+    /// again (up to [`RETRIES`] times) while the window server still shows
+    /// a surface nothing else holds.
     fn due(&self, now: u64, after: impl FnOnce(Duration)) {
         // Disarmed first: a batch noted from here on arms a collection of
         // its own, and one noted before is seen below.
         self.armed.store(false, Ordering::SeqCst);
         let quiet =
             Duration::from_nanos(now.saturating_sub(self.last_batch.load(Ordering::SeqCst)));
-        if quiet >= QUIET {
-            self.collect();
-        } else if !self.armed.swap(true, Ordering::SeqCst) {
-            after(QUIET - quiet);
+        let again = self.collect(now, quiet >= QUIET);
+        let delay = if quiet < QUIET {
+            Some(QUIET - quiet)
+        } else if again && self.retries.fetch_add(1, Ordering::SeqCst) < RETRIES {
+            Some(QUIET)
+        } else {
+            None
+        };
+        if let Some(delay) = delay
+            && self.dirty.load(Ordering::SeqCst)
+            && !self.armed.swap(true, Ordering::SeqCst)
+        {
+            after(delay);
         }
     }
 
-    /// Marks the kept surfaces nothing shows volatile.
-    fn collect(&self) {
+    /// Marks the kept surfaces nothing shows volatile: all of them, or
+    /// (while batches keep coming) those nothing has shown for [`QUIET`];
+    /// whether one may be marked if looked at again (nothing in the app
+    /// shows it but it is not marked yet).
+    fn collect(&self, now: u64, all: bool) -> bool {
         let Ok(mut pool) = self.state.lock() else {
-            return;
+            return false;
         };
         let mut dirty = false;
+        let mut again = false;
         for pooled in pool.sizes.values_mut().flatten() {
-            if !pooled.volatile && pooled.free() {
-                pooled.volatile = purgeable(
-                    &pooled.surface,
-                    IOSurfacePurgeabilityState::PurgeableVolatile,
-                );
+            if !pooled.volatile {
+                if pooled.free() {
+                    let since = *pooled.free_since.get_or_insert(now);
+                    if all || now.saturating_sub(since) >= QUIET.as_nanos() as u64 {
+                        pooled.volatile = purgeable(
+                            &pooled.surface,
+                            IOSurfacePurgeabilityState::PurgeableVolatile,
+                        );
+                    }
+                    again |= !pooled.volatile;
+                } else {
+                    pooled.free_since = None;
+                    again |= pooled.shown_out_of_process();
+                }
             }
             dirty |= !pooled.volatile;
         }
         self.dirty.store(dirty, Ordering::SeqCst);
+        again
     }
 
     /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
@@ -793,6 +838,7 @@ impl Pool {
             && pooled.keep()
         {
             pooled.used = clock;
+            pooled.free_since = None;
             self.dirty.store(true, Ordering::SeqCst);
             return Some(pooled.surface.clone());
         }
@@ -809,6 +855,7 @@ impl Pool {
             surface: surface.clone(),
             used: clock,
             volatile: false,
+            free_since: None,
         });
         self.dirty.store(true, Ordering::SeqCst);
         pool.bytes += surface.bytes_per_row() * surface.height();
@@ -947,8 +994,8 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, Rasters, State,
-        prerender,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, RETRIES, Rasters,
+        State, prerender,
     };
 
     /// What the probe layer paints.
@@ -1629,7 +1676,7 @@ mod tests {
         let freed = pool.take(w, h).unwrap();
         let ptr: *const IOSurfaceRef = &*freed;
         drop(freed);
-        pool.collect();
+        pool.collect(0, true);
         // What nothing shows no longer counts as the app's memory; what a
         // layer still shows (as `shown`) stays as it is.
         assert!(volatile(&pool, ptr));
@@ -1655,10 +1702,10 @@ mod tests {
         // after the layer let go of them.
         surface.increment_use_count();
         drop(surface);
-        pool.collect();
+        pool.collect(0, true);
         assert!(!volatile(&pool, ptr));
         with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
-        pool.collect();
+        pool.collect(0, true);
         assert!(volatile(&pool, ptr));
     }
 
@@ -1693,5 +1740,89 @@ mod tests {
         assert!(std::ptr::eq(&*again, ptr));
         pool.batch(ms(2100), |delay| due.push(delay));
         assert_eq!(due, [QUIET, Duration::from_millis(400), QUIET]);
+    }
+
+    #[test]
+    fn a_label_that_keeps_ticking_does_not_keep_what_nothing_shows() {
+        let ms = |ms: u64| ms * 1_000_000;
+        let pool = Pool::new();
+        let mut due = Vec::new();
+        // A ticking label's surface, and a closed tab's that nothing shows.
+        let label = pool.take(40, 23).unwrap();
+        let old = pool.take(40, 24).unwrap();
+        let ptr: *const IOSurfaceRef = &*old;
+        drop(old);
+        // The label repaints every 400ms: the batches never keep quiet for
+        // a whole QUIET, so collections keep coming due in between.
+        let mut ticks = (0..).step_by(400).peekable();
+        let mut until = |t: u64, pool: &Pool| {
+            while ticks.peek().is_some_and(|&tick| tick <= t) {
+                pool.batch(ms(ticks.next().unwrap()), |_| {});
+            }
+        };
+        until(0, &pool);
+        // The first collection sees the old surface free...
+        until(1000, &pool);
+        pool.due(ms(1000), |delay| due.push(delay));
+        assert!(!volatile(&pool, ptr));
+        until(1800, &pool);
+        pool.due(ms(1800), |delay| due.push(delay));
+        assert!(!volatile(&pool, ptr));
+        // ...and the first past QUIET from then marks it.
+        until(2200, &pool);
+        pool.due(ms(2200), |delay| due.push(delay));
+        assert!(volatile(&pool, ptr));
+        // Each waited for the rest of the label's quiet.
+        assert_eq!(due, [Duration::from_millis(800); 3]);
+        // What the label shows stays the app's.
+        assert_eq!(
+            purgeability(&label),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+    }
+
+    #[test]
+    fn a_quiet_pool_looks_again_while_the_window_server_lets_go() {
+        let ms = |ms: u64| ms * 1_000_000;
+        let pool = Pool::new();
+        let mut due = Vec::new();
+        let surface = pool.take(40, 25).unwrap();
+        let ptr: *const IOSurfaceRef = &*surface;
+        pool.batch(ms(0), |delay| due.push(delay));
+        assert_eq!(due, [QUIET]);
+        // The layer let go of it, the window server still shows it.
+        surface.increment_use_count();
+        drop(surface);
+        pool.due(ms(1000), |delay| due.push(delay));
+        assert!(!volatile(&pool, ptr));
+        assert_eq!(due, [QUIET, QUIET]);
+        // Once it lets go, the next look marks it, and none is due after.
+        with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
+        pool.due(ms(2000), |delay| due.push(delay));
+        assert!(volatile(&pool, ptr));
+        assert_eq!(due, [QUIET, QUIET]);
+    }
+
+    #[test]
+    fn a_quiet_pool_stops_looking_for_what_the_window_server_keeps() {
+        let ms = |ms: u64| ms * 1_000_000;
+        let pool = Pool::new();
+        let mut due = Vec::new();
+        let surface = pool.take(40, 26).unwrap();
+        let ptr: *const IOSurfaceRef = &*surface;
+        pool.batch(ms(0), |delay| due.push(delay));
+        surface.increment_use_count();
+        drop(surface);
+        let mut t = 1000;
+        for _ in 0..RETRIES + 4 {
+            pool.due(ms(t), |delay| due.push(delay));
+            t += 1000;
+        }
+        // The first arm, then RETRIES looks; none past them.
+        assert_eq!(due.len(), 1 + RETRIES as usize);
+        // A batch starts looking again.
+        pool.batch(ms(t), |delay| due.push(delay));
+        assert_eq!(due.len(), 2 + RETRIES as usize);
+        with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
     }
 }
