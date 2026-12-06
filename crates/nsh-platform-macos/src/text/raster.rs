@@ -147,6 +147,12 @@ pub(crate) struct State {
 /// same view size are skipped so partial color redraws keep their backing
 /// store.
 pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    // Before the first batch can put anything into the process-wide pool:
+    // a pressure event before text rastering has no text surfaces to find.
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        crate::memory_pressure::register_text_reclaim(reclaim_for_memory_pressure);
+    });
     let rasters = paint_batch(batch, scale, state);
     // The texts the batch replaces or deletes let go of their surfaces once
     // the main thread has applied it: [`POOL`] looks at them when the
@@ -745,6 +751,12 @@ const POOL_PER_SIZE: usize = 64;
 /// least recently used free ones are let go.
 const POOL_BYTES: usize = 64 << 20;
 
+/// At most this many bytes of free surfaces are kept through a memory
+/// warning: the free ones are volatile by then, so the system can take them,
+/// and dropping the rest returns their kernel memory at once while keeping a
+/// small reserve to paint into.
+const PRESSURE_BYTES: usize = POOL_BYTES / 4;
+
 /// How long no batch comes before the pool marks the surfaces nothing shows
 /// volatile: time for the main thread to apply the last batch and for the
 /// window server to let go of what it replaced. Batches that keep coming
@@ -850,17 +862,32 @@ impl Pool {
         let Ok(mut pool) = self.state.lock() else {
             return;
         };
-        let mut dirty = false;
-        for pooled in pool.sizes.values_mut().flatten() {
-            if !pooled.volatile && pooled.free() {
-                pooled.volatile = purgeable(
-                    &pooled.surface,
-                    IOSurfacePurgeabilityState::PurgeableVolatile,
-                );
-            }
-            dirty |= !pooled.volatile;
-        }
+        let dirty = pool.mark_free_volatile();
         self.dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    /// Reclaims free surfaces for system memory pressure. Every free surface
+    /// is marked volatile first; a warning then keeps at most
+    /// [`PRESSURE_BYTES`] of them, least recently used first, and critical
+    /// pressure lets every free one go. Surfaces anything else holds or the
+    /// window server still uses stay untouched.
+    fn reclaim_for_memory_pressure(&self, critical: bool) {
+        let freed = {
+            let Ok(mut pool) = self.state.lock() else {
+                return;
+            };
+            pool.mark_free_volatile();
+            let target = if critical { 0 } else { PRESSURE_BYTES };
+            let freed = pool.trim_to(target);
+            self.dirty.store(
+                pool.sizes.values().flatten().any(|p| !p.volatile),
+                Ordering::SeqCst,
+            );
+            freed
+        };
+        // Let go with the pool unlocked: freeing a surface is a call into
+        // the kernel too.
+        drop(freed);
     }
 
     /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
@@ -917,11 +944,35 @@ impl Pool {
 }
 
 impl PoolState {
+    /// Marks the kept surfaces nothing shows volatile; whether a kept
+    /// surface may not be volatile afterwards.
+    fn mark_free_volatile(&mut self) -> bool {
+        let mut dirty = false;
+        for pooled in self.sizes.values_mut().flatten() {
+            if !pooled.volatile && pooled.free() {
+                pooled.volatile = purgeable(
+                    &pooled.surface,
+                    IOSurfacePurgeabilityState::PurgeableVolatile,
+                );
+            }
+            dirty |= !pooled.volatile;
+        }
+        dirty
+    }
+
     /// Takes out the least recently used free surfaces until the pool is
-    /// within [`POOL_BYTES`] (or none is free), for the caller to let go
-    /// once the pool is unlocked.
+    /// within three quarters of [`POOL_BYTES`] (or none is free), for the
+    /// caller to let go once the pool is unlocked.
     #[must_use]
     fn trim(&mut self) -> Vec<Pooled> {
+        self.trim_to(POOL_BYTES * 3 / 4)
+    }
+
+    /// Takes out the least recently used free surfaces until the pool is
+    /// within `target` bytes (or none is free), for the caller to let go
+    /// once the pool is unlocked.
+    #[must_use]
+    fn trim_to(&mut self, target: usize) -> Vec<Pooled> {
         let mut out = Vec::new();
         let mut free: Vec<(u64, (usize, usize))> = self
             .sizes
@@ -934,7 +985,7 @@ impl PoolState {
             .collect();
         free.sort_unstable();
         for (used, size) in free {
-            if self.bytes <= POOL_BYTES * 3 / 4 {
+            if self.bytes <= target {
                 break;
             }
             let Some(list) = self.sizes.get_mut(&size) else {
@@ -980,6 +1031,12 @@ fn collect_after(delay: Duration) {
     }
 }
 
+/// Reclaims the pool's free surfaces for system memory pressure
+/// ([`Pool::reclaim_for_memory_pressure`]).
+fn reclaim_for_memory_pressure(critical: bool) {
+    POOL.reclaim_for_memory_pressure(critical);
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -1021,7 +1078,11 @@ pub(crate) const UNIT: CGRect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, sync::Arc, time::Duration};
+    use std::{
+        cell::RefCell,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ResolvedTextStyle,
@@ -1038,8 +1099,8 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, Rasters, State,
-        prerender,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, PRESSURE_BYTES, Place, Pool, QUIET,
+        Rasters, State, prerender,
     };
 
     /// What the probe layer paints.
@@ -1723,6 +1784,22 @@ mod tests {
         with_kept(pool, ptr, purgeability) != IOSurfacePurgeabilityState::PurgeableNonVolatile
     }
 
+    /// Whether `pool` still keeps the surface at `ptr`.
+    fn kept(pool: &Pool, ptr: *const IOSurfaceRef) -> bool {
+        pool.state
+            .lock()
+            .unwrap()
+            .sizes
+            .values()
+            .flatten()
+            .any(|p| std::ptr::eq(&*p.surface, ptr))
+    }
+
+    /// The bytes `pool` counts as kept.
+    fn bytes(pool: &Pool) -> usize {
+        pool.state.lock().unwrap().bytes
+    }
+
     #[test]
     fn a_surface_nothing_shows_is_volatile_until_painted_again() {
         let pool = Pool::new();
@@ -1762,6 +1839,75 @@ mod tests {
         with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
         pool.collect();
         assert!(volatile(&pool, ptr));
+    }
+
+    #[test]
+    fn memory_warning_marks_free_surfaces_volatile_and_trims_the_excess() {
+        let pool = Pool::new();
+        // 4 MiB each: five pass the warning's 16 MiB reserve by one.
+        let surfaces: Vec<_> = (0..5).map(|_| pool.take(1024, 1024).unwrap()).collect();
+        let each = surfaces[0].bytes_per_row() * surfaces[0].height();
+        assert_eq!(each * 5, bytes(&pool));
+        assert!(each * 4 <= PRESSURE_BYTES && each * 5 > PRESSURE_BYTES);
+        let ptrs: Vec<_> = surfaces
+            .iter()
+            .map(|s| &**s as *const IOSurfaceRef)
+            .collect();
+        drop(surfaces);
+
+        pool.reclaim_for_memory_pressure(false);
+
+        assert!(!kept(&pool, ptrs[0]), "the oldest free surface went");
+        for ptr in &ptrs[1..] {
+            assert!(kept(&pool, *ptr));
+            assert!(volatile(&pool, *ptr));
+        }
+        assert_eq!(bytes(&pool), each * 4);
+        assert!(!pool.dirty.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn critical_memory_pressure_drops_only_free_surfaces() {
+        let pool = Pool::new();
+        let held = pool.take(40, 24).unwrap();
+        let held_ptr: *const IOSurfaceRef = &*held;
+        let server = pool.take(40, 25).unwrap();
+        let server_ptr: *const IOSurfaceRef = &*server;
+        // As the window server does while it shows a layer's contents
+        // after the layer let go of them.
+        server.increment_use_count();
+        drop(server);
+        let free = pool.take(40, 26).unwrap();
+        let free_ptr: *const IOSurfaceRef = &*free;
+        let free_bytes = free.bytes_per_row() * free.height();
+        drop(free);
+        let before = bytes(&pool);
+
+        pool.reclaim_for_memory_pressure(true);
+
+        assert!(kept(&pool, held_ptr) && kept(&pool, server_ptr));
+        assert!(!kept(&pool, free_ptr));
+        assert_eq!(bytes(&pool), before - free_bytes);
+        assert!(pool.dirty.load(Ordering::SeqCst));
+        assert_eq!(
+            purgeability(&held),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+        with_kept(&pool, server_ptr, IOSurfaceRef::decrement_use_count);
+    }
+
+    #[test]
+    fn critical_memory_pressure_with_nothing_in_use_leaves_a_clean_empty_pool() {
+        let pool = Pool::new();
+        let free = pool.take(40, 27).unwrap();
+        drop(free);
+        assert!(bytes(&pool) > 0);
+
+        pool.reclaim_for_memory_pressure(true);
+
+        assert_eq!(bytes(&pool), 0);
+        assert!(pool.state.lock().unwrap().sizes.is_empty());
+        assert!(!pool.dirty.load(Ordering::SeqCst));
     }
 
     #[test]

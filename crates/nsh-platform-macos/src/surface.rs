@@ -503,6 +503,7 @@ impl Surface {
         PREWARM.call_once(|| {
             std::thread::spawn(crate::text::prewarm);
         });
+        crate::memory_pressure::install();
         root.set_surface(Rc::downgrade(&surface));
         crate::keyboard::install(&surface);
         crate::input::install(&surface);

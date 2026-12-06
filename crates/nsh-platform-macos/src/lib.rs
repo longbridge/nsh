@@ -45,6 +45,7 @@ mod input;
 mod keyboard;
 mod keymap;
 mod login_item;
+mod memory_pressure;
 mod mount;
 mod native;
 mod navigation;
