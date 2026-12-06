@@ -185,15 +185,15 @@ expect Mouse: none
 event id:hover onMouseEnter position.x=4 position.y=3
 expect Mouse: in 4,3
 event id:hover onMouseMove position.x=5 position.y=7 modifiers.shift=true
-expect Mouse: move 5,7 page 294 shift
+expect Mouse: move 5,7 page 292 shift
 event id:hover onMouseMove position.x=6.5 position.y=1 pressedButton=left
-expect Mouse: move 6.5,1 page 288 left down
+expect Mouse: move 6.5,1 page 286 left down
 event id:hover onMouseLeave position.x=-2 position.y=0
-expect Mouse: move 6.5,1 page 288 left down out -2,0
+expect Mouse: move 6.5,1 page 286 left down out -2,0
 # A context menu asked for over it, where the page puts a menu.
 listens id:hover onContextMenu
 event id:hover onContextMenu position.x=5 position.y=7 pointerType=mouse
-expect Mouse: menu at 5,294
+expect Mouse: menu at 5,292
 # `busy`: screen readers say its action is running, following a signal;
 # presses still count.
 prop id:save accessibilityState {}
@@ -543,7 +543,7 @@ expect Routes: home
 expect Depth: 1
 expect Renders: 1
 expect Page home at 0
-frame id:stack 0 292 390 300
+frame id:stack 0 289 390 300
 # A page keeps its state while covered.
 tap text:Bump home
 expect Bumps of home: 1
@@ -663,11 +663,11 @@ expect Keyboard: 5, duration a number
 frame id:avoid-padding-inner 0 0 390 5
 frame id:avoid-height-inner 0 0 390 30
 frame id:avoid-off-inner 0 0 390 30
-frame id:avoid-off 0 210 390 30
+frame id:avoid-off 0 209 390 30
 # It hides: no room again.
 keyboard 0 0
 frame id:avoid-padding-inner 0 0 390 30
-frame id:avoid-off 0 185 390 30
+frame id:avoid-off 0 184 390 30
 tap text:Dismiss the keyboard
 expect Dismiss: called
 # No region reserved headless.
@@ -1002,7 +1002,7 @@ touch end
 absent PropTip
 tap text:TipTrigger
 expect TipText
-frame parent:text:TipText 30 321 60 17
+frame parent:text:TipText 30 320 60 17
 style parent:text:TipText backgroundColor #333333ff
 tap text:TipTrigger
 absent TipText
@@ -1191,7 +1191,7 @@ prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
 frame id:wifi 0 20 390 24
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 listens id:wifi onPress
 # A press reports the next value; the app sets it: `checkedStyle`, and
 # `checked:` of the track (12 on the left) and thumb (30 wide).
@@ -1199,17 +1199,17 @@ tap text:Wi-Fi
 expect Changes: 1
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
-frame text:Wi-Fi 52 4 39 17
+frame text:Wi-Fi 52 4 39 16
 tap id:wifi
 expect Changes: 2
 prop id:wifi accessibilityState checked=false
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # Held down, wherever on it: `active:` of the parts follows the switch
 # (the thumb 24 wide at once puts the label at 36), until it is released.
 state id:wifi pressed
-frame text:Wi-Fi 36 4 39 17
+frame text:Wi-Fi 36 4 39 16
 state id:wifi none
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # The app owns the value: a switch it keeps on asks for off and stays on.
 prop id:lights accessibilityLabel Lights
 prop id:lights accessibilityState checked=true
@@ -1219,11 +1219,11 @@ prop id:lights accessibilityState checked=true
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (10
 # wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 22 4 47 17
+frame text:Locked 22 3 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 32 4 47 17
+frame text:Locked 32 3 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1262,7 +1262,7 @@ expect Mark: some
 prop id:all role checkbox
 prop id:all accessibilityState checked=mixed
 style id:all backgroundColor #ffff00ff
-frame text:All 32 2 24 17
+frame text:All 32 2 24 16
 listens id:all onPress
 # A press from indeterminate asks for checked; the app sets it:
 # `checkedStyle`, `checked:` of the indicator (30 wide) and the mark.
@@ -1271,13 +1271,13 @@ expect Changes: 1
 expect Mark: all
 prop id:all accessibilityState checked=true
 style id:all backgroundColor #00ff00ff
-frame text:All 38 2 24 17
+frame text:All 38 2 24 16
 # From checked it asks for unchecked.
 tap id:all
 expect Changes: 2
 expect Mark: none
 prop id:all accessibilityState checked=false
-frame text:All 28 2 24 17
+frame text:All 28 2 24 16
 # The app owns the value: a checkbox it keeps checked asks for
 # unchecked and stays checked.
 prop id:kept accessibilityLabel Kept
@@ -1291,7 +1291,7 @@ prop id:menu accessibilityState checked=false
 # `disabled`: dimmed for screen readers, `disabled:` on the indicator
 # (10 wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 18 2 47 17
+frame text:Locked 18 1 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false

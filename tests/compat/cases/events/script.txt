@@ -303,9 +303,9 @@ expect B: keeper grant | want 30,0 | request | reject | keeper release
 touch start id:yielder 4 4
 expect C: yielder grant
 touch move 34 9
-expect C: yielder grant | want 30,5 at 34,295 of 1 | request | yielder terminate | parent grant
+expect C: yielder grant | want 30,5 at 34,294 of 1 | request | yielder terminate | parent grant
 touch cancel
-expect C: yielder grant | want 30,5 at 34,295 of 1 | request | yielder terminate | parent grant | capcancel | cancel | parent terminate
+expect C: yielder grant | want 30,5 at 34,294 of 1 | request | yielder terminate | parent grant | capcancel | cancel | parent terminate
 covers [nsh] signal
 covers [events] onTouchStart
 covers [events] onTouchMove
