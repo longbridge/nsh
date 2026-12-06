@@ -122,6 +122,43 @@ impl Rasters {
             None
         }
     }
+
+    /// A later batch, still to be applied after this one (`items`), painted
+    /// some of the same texts again (`later`): this batch lets go of those
+    /// pictures and drops its own text items for them, so the views keep
+    /// what they show until the later batch replaces it. The main thread
+    /// never draws them, and while it falls behind the queued batches do
+    /// not each hold an atlas of pictures nothing will show (a label that
+    /// ticks repaints its texts in every batch). A view the batch creates
+    /// keeps its text: it would show nothing meanwhile. Returns how many
+    /// texts it let go of.
+    pub(crate) fn supersede(&mut self, items: &mut Vec<MountItem>, later: &Rasters) -> usize {
+        if self.0.is_empty() || later.0.is_empty() {
+            return 0;
+        }
+        let mut gone: FxHashSet<NodeId> = later
+            .0
+            .keys()
+            .copied()
+            .filter(|id| self.0.contains_key(id))
+            .collect();
+        if gone.is_empty() {
+            return 0;
+        }
+        for item in items.iter() {
+            if let MountItem::Create { id, .. } = item {
+                gone.remove(id);
+            }
+        }
+        if gone.is_empty() {
+            return 0;
+        }
+        for id in &gone {
+            self.0.remove(id);
+        }
+        items.retain(|item| !matches!(item, MountItem::Text { id, .. } if gone.contains(id)));
+        gone.len()
+    }
 }
 
 /// What [`prerender`] remembers across a surface's batches so a text
@@ -1512,6 +1549,71 @@ mod tests {
             reused = Some(raster);
         }
         assert_clear_gaps(&reused.expect("a raster").surface, &places);
+    }
+
+    /// A batch waiting behind another lets go of the texts the later one
+    /// painted again, pictures and items, but keeps the rest and the texts
+    /// of views it creates.
+    #[test]
+    fn a_later_batch_supersedes_the_texts_it_paints_again() {
+        let engine = CoreTextEngine::default();
+        let mut state = State::default();
+        let scale: CGFloat = 2.0;
+        let frame = |id, size: Size<Points>| MountItem::Frame {
+            id,
+            frame: Bounds::new(Point::default(), size),
+        };
+        let is_text = |item: &MountItem, n| matches!(item, MountItem::Text { id, .. } if *id == n);
+        // Text 2 ticks, text 4 does not, text 6 is new in the first batch.
+        let (tick, size) = text_item(&engine, 2);
+        let (still, _) = text_item(&engine, 4);
+        let (new, _) = text_item(&engine, 6);
+        let mut first = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 6,
+                    kind: nsh_core::ViewKind::Text,
+                },
+                frame(2, size),
+                frame(4, size),
+                frame(6, size),
+                tick,
+                still,
+                new,
+            ],
+        };
+        let mut first_rasters = prerender(&first, scale, &mut state);
+        assert_eq!(first_rasters.0.len(), 3);
+        let (tick, _) = text_item(&engine, 2);
+        let (new, _) = text_item(&engine, 6);
+        let second = MountBatch {
+            items: vec![tick, new],
+        };
+        let second_rasters = prerender(&second, scale, &mut state);
+        assert_eq!(second_rasters.0.len(), 2);
+
+        assert_eq!(
+            first_rasters.supersede(&mut first.items, &second_rasters),
+            1
+        );
+        assert!(!first_rasters.0.contains_key(&2));
+        assert!(!first.items.iter().any(|item| is_text(item, 2)));
+        // The frame stays: only the text waits for the later batch.
+        assert!(
+            first
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Frame { id: 2, .. }))
+        );
+        for id in [4, 6] {
+            assert!(first_rasters.0.contains_key(&id));
+            assert!(first.items.iter().any(|item| is_text(item, id)));
+        }
+        // Nothing left to let go of.
+        assert_eq!(
+            first_rasters.supersede(&mut first.items, &second_rasters),
+            0
+        );
     }
 
     #[test]
