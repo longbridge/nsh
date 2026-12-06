@@ -431,10 +431,13 @@ struct Reflow {
     descent: i32,
 }
 
-/// Lines broken from a [`Reflow`]: glyph range, byte range and width.
+/// A line broken from a [`Reflow`]: glyph range, byte range and width.
+type ReflowLine = (u32, u32, u32, u32, i32);
+
+/// The lines broken from a [`Reflow`] at a width.
 struct Reflowed {
     width: i32,
-    lines: Vec<(u32, u32, u32, u32, i32)>,
+    lines: Vec<ReflowLine>,
 }
 
 impl Reflow {
@@ -442,7 +445,7 @@ impl Reflow {
     /// opportunity its text before trailing whitespace fits (as Pango
     /// does); `None` when a word does not fit a line of its own, which
     /// Pango breaks between characters.
-    fn lines(&self, width: i32) -> Option<Vec<(u32, u32, u32, u32, i32)>> {
+    fn lines(&self, width: i32) -> Option<Vec<ReflowLine>> {
         let mut lines = Vec::new();
         let (mut glyph, mut byte, mut x) = (0u32, 0u32, 0i32);
         let mut last: Option<(u32, u32, i32, i32)> = None;
@@ -956,7 +959,7 @@ impl PangoTextEngine {
     /// The lines of `p` broken from its [`Reflow`] at `width` (Pango
     /// units), once its width has changed: the first change shapes it
     /// once on a single line.
-    fn reflowed_lines(&self, p: &Prepared, width: i32) -> Option<Vec<(u32, u32, u32, u32, i32)>> {
+    fn reflowed_lines(&self, p: &Prepared, width: i32) -> Option<Vec<ReflowLine>> {
         if width < 0 {
             return None;
         }
