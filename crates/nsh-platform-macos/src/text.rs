@@ -44,7 +44,7 @@ use rustc_hash::FxHashMap;
 
 mod raster;
 
-pub(crate) use raster::{Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
+pub(crate) use raster::{Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
 type FontKey = (u32, u16, Option<FontFamily>, bool, u8);
@@ -1931,6 +1931,31 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     }
     drawn.cut.set(cut(drawn.content, layer.bounds().size));
     true
+}
+
+/// Gives `view` the picture of its text the engine thread painted again
+/// into a new atlas ([`Rasters::take_moved`]), for its content `layer`,
+/// which shows the text's place in an old one, to show instead; whether it
+/// does. Not when the view's text changed since, or has a picture of a
+/// later batch still to show.
+pub(crate) fn show_moved(
+    view: &crate::view::NshView,
+    layer: &objc2_quartz_core::CALayer,
+    moved: raster::Raster,
+) -> bool {
+    {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return false;
+        };
+        let pending = drawn.raster.take();
+        if pending.is_some() || !moved.shows(&drawn.text, &drawn.layout) {
+            drawn.raster.set(pending);
+            return false;
+        }
+        drawn.raster.set(Some(moved));
+    }
+    show_raster(view, layer)
 }
 
 /// Drops the picture of `view`'s text painted off the main thread: it is

@@ -2586,6 +2586,30 @@ impl NshView {
         shown
     }
 
+    /// Shows `moved`, its text painted again into a new atlas, if its
+    /// content layer shows the text's place in the atlas at `from`
+    /// ([`crate::text::show_moved`]); whether it did.
+    pub(crate) fn show_moved(&self, moved: crate::text::Raster, from: usize) -> bool {
+        if !self.ivars().rastered.get() {
+            return false;
+        }
+        let Some(layer) = self
+            .ivars()
+            .content
+            .borrow()
+            .as_ref()
+            .map(|(l, _)| l.clone())
+        else {
+            return false;
+        };
+        // SAFETY: reading the layer's contents.
+        let contents = unsafe { layer.contents() };
+        if contents.is_none_or(|c| Retained::as_ptr(&c) as usize != from) {
+            return false;
+        }
+        crate::text::show_moved(self, &layer, moved)
+    }
+
     /// Forgets what its canvas's content layer painted when the whole layer
     /// is invalidated.
     fn clear_canvas_painted(&self) {
