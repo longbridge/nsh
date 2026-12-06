@@ -7,6 +7,12 @@
 //! inline and the measuring answers in a list that grows to what is
 //! stored, up to the same nine, with the same keys, lookups and eviction
 //! (an entry used since it was stored gets a second chance).
+//!
+//! The final layout is not kept here: its node keeps what its parent's
+//! last full layout gave it and what it gave back (`LayoutNode::last` in
+//! `layout_tree.rs`), the same input and output, for its boundary
+//! relayouts. The cache only says whether that one still stands and is
+//! handed it to answer from.
 
 use std::cell::Cell;
 
@@ -93,7 +99,9 @@ fn mode(input: &LayoutInput) -> u8 {
 
 /// A node's cached layouts.
 pub(crate) struct LayoutCache {
-    last: Option<(Key, LayoutOutput)>,
+    /// The node's last full layout, which its node keeps, stands: what it
+    /// was given and gave back answers the same input again.
+    laid_out: bool,
     measures: Vec<(Key, Size<f32>)>,
     /// Which measuring answers were used since stored: a bit each.
     used: Cell<u16>,
@@ -104,7 +112,7 @@ pub(crate) struct LayoutCache {
 impl LayoutCache {
     pub(crate) const fn new() -> Self {
         LayoutCache {
-            last: None,
+            laid_out: false,
             measures: Vec::new(),
             used: Cell::new(0),
             next: 0,
@@ -112,16 +120,22 @@ impl LayoutCache {
         }
     }
 
-    pub(crate) fn get(&self, input: &LayoutInput) -> Option<LayoutOutput> {
+    /// The answer cached for `input`, if any. `last` is the node's last
+    /// full layout, its input keyed as `input` is: the output stored with
+    /// the last [`LayoutCache::store`] of a full layout, which the cache
+    /// does not keep itself.
+    pub(crate) fn get(
+        &self,
+        input: &LayoutInput,
+        last: Option<(&LayoutInput, &LayoutOutput)>,
+    ) -> Option<LayoutOutput> {
         if self.mode != mode(input) {
             return None;
         }
         let key = Key::of(input);
         match input.run_mode {
-            RunMode::PerformLayout => self
-                .last
-                .as_ref()
-                .filter(|(k, _)| *k == key)
+            RunMode::PerformLayout => last
+                .filter(|(given, _)| self.laid_out && Key::of(given) == key)
                 .map(|(_, output)| output.clone()),
             RunMode::ComputeSize => {
                 let index = self.measures.iter().position(|(k, _)| k.answers(&key))?;
@@ -132,6 +146,9 @@ impl LayoutCache {
         }
     }
 
+    /// Caches `output` as the answer to `input`. Of a full layout only the
+    /// fact is kept: the caller keeps the input and output, and passes
+    /// them to [`LayoutCache::get`].
     pub(crate) fn store(&mut self, input: &LayoutInput, output: LayoutOutput) {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
@@ -141,11 +158,11 @@ impl LayoutCache {
             self.clear();
             self.mode = mode;
         }
-        let key = Key::of(input);
         if input.run_mode == RunMode::PerformLayout {
-            self.last = Some((key, output));
+            self.laid_out = true;
             return;
         }
+        let key = Key::of(input);
         if output.margins_can_collapse_through
             || output.top_margin != CollapsibleMarginSet::ZERO
             || output.bottom_margin != CollapsibleMarginSet::ZERO
@@ -174,7 +191,7 @@ impl LayoutCache {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.last = None;
+        self.laid_out = false;
         // Its room is kept: a node cleared is mostly laid out again.
         self.measures.clear();
         *self.used.get_mut() = 0;
@@ -182,7 +199,7 @@ impl LayoutCache {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.last.is_none() && self.measures.is_empty()
+        !self.laid_out && self.measures.is_empty()
     }
 }
 
@@ -234,7 +251,7 @@ mod tests {
             for probe in 0..14 {
                 let probe = input(probe as f32);
                 if i % 3 == 0 {
-                    assert_eq!(ours.get(&probe), theirs.get(&probe));
+                    assert_eq!(ours.get(&probe, None), theirs.get(&probe));
                 }
             }
         }
@@ -242,9 +259,16 @@ mod tests {
         layout.run_mode = RunMode::PerformLayout;
         ours.store(&layout, output(3.));
         theirs.store(&layout, output(3.));
-        assert_eq!(ours.get(&layout), theirs.get(&layout));
+        // The node keeps the full layout's input and output.
+        let last = (layout, output(3.));
+        let kept = Some((&last.0, &last.1));
+        assert_eq!(ours.get(&layout, kept), theirs.get(&layout));
+        assert!(ours.get(&layout, kept).is_some());
+        let mut other = layout;
+        other.known_dimensions.width = Some(4.);
+        assert_eq!(ours.get(&other, kept), theirs.get(&other));
         layout.sizing_mode = SizingMode::ContentSize;
-        assert_eq!(ours.get(&layout), theirs.get(&layout));
+        assert_eq!(ours.get(&layout, kept), theirs.get(&layout));
         ours.clear();
         theirs.clear();
         assert!(ours.is_empty() && theirs.is_empty());

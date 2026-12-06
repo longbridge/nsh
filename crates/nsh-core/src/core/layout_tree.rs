@@ -83,10 +83,10 @@ struct LayoutNode<C> {
     /// ([`LayoutTree::set_role`]). Kept inline: every text has one off a
     /// terminal too.
     role: Role,
-    parent: Option<NodeId>,
+    parent: Link,
     /// The list a cell is a row of: a cell is laid out apart, a root
     /// ([`LayoutTree::set_host`]).
-    host: Option<NodeId>,
+    host: Link,
     children: Vec<NodeId>,
     cache: LayoutCache,
     unrounded: Layout,
@@ -97,7 +97,9 @@ struct LayoutNode<C> {
     /// The core's node it lays out ([`LayoutTree::set_tag`]).
     tag: Option<u32>,
     /// What its parent's last full layout gave it and what it gave back:
-    /// what a boundary is laid out again with, and compared to.
+    /// what a boundary is laid out again with, and compared to, and what
+    /// its cache answers that layout with while it stands
+    /// ([`LayoutCache::get`]), so the output is kept once.
     last: Option<(LayoutInput, LayoutOutput)>,
     /// It is a boundary waiting in [`LayoutTree::dirty_boundaries`].
     queued: bool,
@@ -145,8 +147,8 @@ impl<C> LayoutNode<C> {
             style,
             terminal: None,
             role: Role::default(),
-            parent: None,
-            host: None,
+            parent: Link::NONE,
+            host: Link::NONE,
             children: Vec::new(),
             cache: LayoutCache::new(),
             unrounded: Layout::new(),
@@ -214,6 +216,25 @@ fn key(node: NodeId) -> usize {
     usize::from(node)
 }
 
+/// A node or none in four bytes, where an `Option<NodeId>` takes sixteen:
+/// every node keeps its parent's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Link(u32);
+
+impl Link {
+    const NONE: Link = Link(u32::MAX);
+
+    fn to(node: NodeId) -> Self {
+        let key = u32::try_from(key(node)).expect("fewer layout nodes than u32::MAX");
+        assert!(key != u32::MAX, "fewer layout nodes than u32::MAX");
+        Link(key)
+    }
+
+    fn get(self) -> Option<NodeId> {
+        (self != Link::NONE).then(|| NodeId::from(self.0 as usize))
+    }
+}
+
 impl<C> LayoutTree<C> {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         LayoutTree {
@@ -251,7 +272,7 @@ impl<C> LayoutTree<C> {
         node.children = children.to_vec();
         let id = NodeId::from(self.nodes.insert(node));
         for &child in children {
-            self.nodes[key(child)].parent = Some(id);
+            self.nodes[key(child)].parent = Link::to(id);
         }
         id
     }
@@ -322,7 +343,7 @@ impl<C> LayoutTree<C> {
         };
         let n = &self.nodes[key(node)];
         let own = n.unrounded;
-        let parent = n.parent.map(|p| {
+        let parent = n.parent.get().map(|p| {
             let p = &self.nodes[key(p)];
             (p.insets(), p.unrounded.size.width)
         });
@@ -342,7 +363,7 @@ impl<C> LayoutTree<C> {
             return false;
         }
         // A role decides its parent's borders too (a box of text).
-        let parent = self.nodes[key(node)].parent;
+        let parent = self.nodes[key(node)].parent.get();
         self.mark_dirty(parent.unwrap_or(node));
         self.mark_dirty(node);
         true
@@ -356,7 +377,7 @@ impl<C> LayoutTree<C> {
     /// Frees `node`, detaching it from its parent; its children are left
     /// without one.
     pub(crate) fn remove(&mut self, node: NodeId) {
-        if let Some(parent) = self.nodes[key(node)].parent {
+        if let Some(parent) = self.nodes[key(node)].parent.get() {
             self.nodes[key(parent)].children.retain(|&c| c != node);
             self.mark_dirty(parent);
         }
@@ -365,7 +386,7 @@ impl<C> LayoutTree<C> {
         }
         let removed = self.nodes.remove(key(node));
         for child in removed.children {
-            self.nodes[key(child)].parent = None;
+            self.nodes[key(child)].parent = Link::NONE;
         }
     }
 
@@ -388,8 +409,8 @@ impl<C> LayoutTree<C> {
     /// that changes.
     pub(crate) fn set_host(&mut self, cell: NodeId, list: NodeId) {
         let n = &mut self.nodes[key(cell)];
-        if n.host != Some(list) {
-            n.host = Some(list);
+        if n.host != Link::to(list) {
+            n.host = Link::to(list);
             n.clear_cache();
         }
     }
@@ -405,7 +426,7 @@ impl<C> LayoutTree<C> {
         n.holder = true;
         n.unstyled = unstyled(&n.style);
         n.clear_cache();
-        if let Some(parent) = n.parent {
+        if let Some(parent) = n.parent.get() {
             self.mark_dirty(parent);
         }
     }
@@ -422,7 +443,7 @@ impl<C> LayoutTree<C> {
         }
         n.boxed = boxed;
         n.clear_cache();
-        if let Some(parent) = n.parent {
+        if let Some(parent) = n.parent.get() {
             self.mark_dirty(parent);
         }
         true
@@ -469,9 +490,9 @@ impl<C> LayoutTree<C> {
     /// The node whose layout lays `node` out: its parent, above the holders
     /// laid out through.
     fn layout_parent(&self, node: NodeId) -> Option<NodeId> {
-        let mut parent = self.nodes[key(node)].parent?;
+        let mut parent = self.nodes[key(node)].parent.get()?;
         while self.through(parent) {
-            parent = self.nodes[key(parent)].parent?;
+            parent = self.nodes[key(parent)].parent.get()?;
         }
         Some(parent)
     }
@@ -509,7 +530,7 @@ impl<C> LayoutTree<C> {
         n.reads_parent = reads_parent(&style);
         n.style = style;
         n.clear_cache();
-        if let Some(parent) = n.parent {
+        if let Some(parent) = n.parent.get() {
             self.mark_dirty(parent);
         }
     }
@@ -534,7 +555,7 @@ impl<C> LayoutTree<C> {
     }
 
     pub(crate) fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes[key(node)].parent
+        self.nodes[key(node)].parent.get()
     }
 
     /// How many children `node` has.
@@ -555,7 +576,7 @@ impl<C> LayoutTree<C> {
 
     /// Inserts `child` (detached) into `parent` at `index`.
     pub(crate) fn insert_child_at_index(&mut self, parent: NodeId, index: usize, child: NodeId) {
-        self.nodes[key(child)].parent = Some(parent);
+        self.nodes[key(child)].parent = Link::to(parent);
         self.nodes[key(parent)].children.insert(index, child);
         self.mark_dirty(parent);
         self.mark_stale(child);
@@ -570,7 +591,7 @@ impl<C> LayoutTree<C> {
         if let Some(at) = children.iter().position(|&c| c == child) {
             children.remove(at);
         }
-        self.nodes[key(child)].parent = None;
+        self.nodes[key(child)].parent = Link::NONE;
         self.mark_dirty(parent);
     }
 
@@ -592,7 +613,7 @@ impl<C> LayoutTree<C> {
                 }
                 return;
             }
-            at = self.nodes[key(node)].parent;
+            at = self.nodes[key(node)].parent.get();
         }
     }
 
@@ -614,7 +635,7 @@ impl<C> LayoutTree<C> {
         while let Some(node) = at {
             let n = &mut self.nodes[key(node)];
             n.stale = true;
-            at = n.parent;
+            at = n.parent.get();
         }
     }
 
@@ -689,7 +710,7 @@ impl<C> LayoutTree<C> {
     /// What it contains, such as its text, then never changes its size.
     pub(crate) fn sized_by_style(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        let Some(parent) = n.parent else {
+        let Some(parent) = n.parent.get() else {
             return false;
         };
         let parent = &self.nodes[key(parent)].style;
@@ -761,7 +782,7 @@ impl<C> LayoutTree<C> {
         while let Some(node) = view.tree.dirty_boundaries.pop() {
             let n = &mut view.tree.nodes[key(node)];
             n.queued = false;
-            let parent = n.parent;
+            let parent = n.parent.get();
             // Moved or restyled since: no longer one on its own.
             if !view.tree.is_boundary(node) {
                 if let Some(parent) = parent {
@@ -1092,6 +1113,22 @@ where
         output
     }
 
+    /// What `node`'s layouts are cached by for `input`: what it reads of its
+    /// parent's size only (a terminal's layout reads all of it). It is laid
+    /// out with all of it.
+    fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
+        if self.tree.grid.is_none() {
+            let reads = self.node(node).reads_parent;
+            if !reads.width {
+                input.parent_size.width = None;
+            }
+            if !reads.height {
+                input.parent_size.height = None;
+            }
+        }
+        input
+    }
+
     /// What both `compute_child_layout` and `compute_block_child_layout`
     /// run (`TaffyView::compute_child_layout`).
     fn compute_child_layout(
@@ -1105,18 +1142,7 @@ where
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
         }
-        // Cached by what it reads of its parent's size only (a terminal's
-        // layout reads all of it), laid out with all of it.
-        let mut keyed = inputs;
-        if self.tree.grid.is_none() {
-            let reads = self.node(node).reads_parent;
-            if !reads.width {
-                keyed.parent_size.width = None;
-            }
-            if !reads.height {
-                keyed.parent_size.height = None;
-            }
-        }
+        let keyed = self.keyed(node, inputs);
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
             view.tree.computed += 1;
             if let Some(grid) = view.tree.grid {
@@ -1171,7 +1197,7 @@ where
     }
 
     fn is_root(&self, node: NodeId) -> bool {
-        self.node(node).parent.is_none()
+        self.node(node).parent.get().is_none()
     }
 
     fn measures(&self, node: NodeId) -> bool {
@@ -1241,7 +1267,7 @@ where
     }
 
     fn host(&self, node: NodeId) -> Option<NodeId> {
-        self.node(node).host
+        self.node(node).host.get()
     }
 }
 
@@ -1316,7 +1342,7 @@ where
         // node itself sit at the origin of the one around them.
         let mut node = node;
         let mut own = *layout;
-        while let Some(parent) = self.tree.nodes[key(node)].parent
+        while let Some(parent) = self.tree.nodes[key(node)].parent.get()
             && self.tree.through(parent)
         {
             own.location = taffy::Point::ZERO;
@@ -1368,7 +1394,14 @@ where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
     fn cache_get(&self, node: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.tree.nodes[key(node)].cache.get(input)
+        let n = &self.tree.nodes[key(node)];
+        // The output of its last full layout is kept once, in `last`.
+        let last = n
+            .last
+            .as_ref()
+            .map(|(given, output)| (self.keyed(node, *given), output));
+        n.cache
+            .get(input, last.as_ref().map(|(given, output)| (given, *output)))
     }
 
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
@@ -1466,6 +1499,6 @@ mod tests {
         // A node's style is shared, not kept in it ([`super::LayoutTree::share`]).
         let node = std::mem::size_of::<super::LayoutNode<u64>>();
         eprintln!("LayoutNode {node} B");
-        assert!(node <= 850, "LayoutNode grew to {node} bytes");
+        assert!(node <= 420, "LayoutNode grew to {node} bytes");
     }
 }
