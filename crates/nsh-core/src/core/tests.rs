@@ -32211,6 +32211,7 @@ mod views {
         let insets = |c: &Core<FakeEngine>, id| {
             let key = c.key(id).unwrap();
             c.nodes[key as usize]
+                .rare()
                 .insets
                 .as_deref()
                 .copied()
@@ -48954,6 +48955,7 @@ fn a_links_href_reaches_the_spans_a_fitted_text_draws() {
 fn env_applied(c: &Core<FakeEngine>, id: NodeId) -> [EdgeInsets; 2] {
     let key = c.key(id).unwrap();
     c.nodes[key as usize]
+        .rare()
         .env
         .as_deref()
         .map(|(_, applied)| *applied)
@@ -63183,11 +63185,11 @@ mod resolved_style_cache {
             (
                 &n.view_style,
                 &n.text_style,
-                &n.paint,
+                &n.rare().paint,
                 &n.class_props,
                 &layout,
                 &n.base_layout,
-                &n.sticky,
+                &n.rare().sticky,
             ),
             (
                 n.wants_fixed,
@@ -63195,11 +63197,11 @@ mod resolved_style_cache {
                 n.has_logical,
                 n.z_index,
                 n.vertical_align,
-                n.resting_fill,
+                n.rare().resting_fill,
                 n.frame,
                 n.direction,
-                n.object_fit,
-                n.child_perspective,
+                n.rare().object_fit,
+                n.rare().child_perspective,
             )
         ))
     }
@@ -63497,7 +63499,7 @@ mod resolved_style_cache {
         assert_cores_match(&mut cached, &mut uncached, &ids);
         // Verify hovered shared card `10` keeps its resting background in `resting_fill`.
         let k10 = cached.key(10).unwrap();
-        assert!(cached.nodes[k10 as usize].resting_fill.is_some());
+        assert!(cached.nodes[k10 as usize].rare().resting_fill.is_some());
 
         // Switch back off terminal and update tokens + Tailwind theme.
         let env_off = crate::element::Environment::default();
@@ -64946,11 +64948,12 @@ fn a_view_in_a_drawn_header_is_measured_from_the_window() {
 
 #[test]
 fn locale_change_rebuilds_and_remeasures_existing_text_and_inputs() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::{cell::RefCell, rc::Rc};
 
-    use crate::element::Environment;
-    use crate::platform::{Languages, Locale, LocaleSettings};
+    use crate::{
+        element::Environment,
+        platform::{Languages, Locale, LocaleSettings},
+    };
 
     type PreparedLog = Rc<RefCell<Vec<(String, Option<Locale>)>>>;
 

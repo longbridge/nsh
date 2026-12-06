@@ -10,10 +10,9 @@
 //! its parent's children did not move since (`known_position`).
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
-use crate::geometry::Corners;
 use crate::{
     element::JsEvent,
-    geometry::{Points, Size},
+    geometry::{Corners, Points, Size},
     mount::MountItem,
     ops::{EventKind, EventPayload, NodeId, ResizeMode},
     platform::{Appearance, ColorScheme, InputModality},
@@ -884,10 +883,10 @@ impl<M: TextEngine> Core<M> {
     /// classes read none sends nothing.
     pub(super) fn set_projected_data(&mut self, key: Key, data: Box<[&'static str]>) {
         let node = &mut self.nodes[key as usize];
-        if node.data == data {
+        if node.rare().data == data {
             return;
         }
-        node.data = data;
+        node.set_rare(data, |r| &mut r.data);
         let Some(classes) = node.classes.clone() else {
             return;
         };
@@ -907,7 +906,10 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let has = node.parent != NO_KEY
             && !node.inline
-            && self.nodes[node.parent as usize].child_perspective.is_some()
+            && self.nodes[node.parent as usize]
+                .rare()
+                .child_perspective
+                .is_some()
             && node.view_style.transform.ops().iter().any(|op| {
                 matches!(
                     op.kind,
@@ -930,7 +932,7 @@ impl<M: TextEngine> Core<M> {
         if parent == NO_KEY || node.inline {
             return style;
         }
-        if node.parent_corners {
+        if node.rare().parent_corners {
             let (corners, continuous) = self.inner_corners(node.parent);
             style.corner_radius = Corners {
                 top_left: Some(corners.top_left),
@@ -942,6 +944,7 @@ impl<M: TextEngine> Core<M> {
         }
         let parent = &self.nodes[parent as usize];
         let Some(distance) = parent
+            .rare()
             .child_perspective
             .filter(|_| self.perspective_steps(key) > 0)
         else {
@@ -1524,7 +1527,7 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected != 0 || n.passed_hover || !n.data.is_empty())
+            if (n.states | n.projected != 0 || n.passed_hover || !n.rare().data.is_empty())
                 && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
             {
                 break;
@@ -1791,7 +1794,7 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .is_some_and(|c| c.groups().iter().any(|g| **g == *name))
             {
-                return &node.data;
+                return &node.rare().data;
             }
             k = node.parent;
         }
@@ -1869,7 +1872,7 @@ impl<M: TextEngine> Core<M> {
         node.color_used = node.inherits.color;
         let cleared_ch = node.reads_ch;
         node.reads_ch = false;
-        node.resting_fill = None;
+        node.set_rare(None, |r| &mut r.resting_fill);
         node.position_used = if positional { pos } else { 0 };
         let parent = node.parent;
         if cleared_ch {
@@ -1892,9 +1895,9 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &self.nodes[key as usize];
         if key == self.root
-            || !node.inline_style.is_empty()
+            || !node.rare().inline_style.is_empty()
             || node.direction.is_some()
-            || node.insets.is_some()
+            || node.rare().insets.is_some()
             || node.kind == Kind::Input
         {
             return false;
@@ -2111,7 +2114,7 @@ impl<M: TextEngine> Core<M> {
                 rest.view.background_color
             })
             .filter(|&fill| fill != style.view.background_color);
-        self.nodes[key as usize].resting_fill = resting;
+        self.nodes[key as usize].set_rare(resting, |r| &mut r.resting_fill);
         style.node_props(&mut props);
         self.set_class_props(key, props);
         let id = self.nodes[key as usize].id;
@@ -2230,7 +2233,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(classes) = node.classes.clone() {
             let group = |name: &str| self.group_states(key, name);
             let data = |group: Option<&str>, name: &str| match group {
-                None => node.data.contains(&name),
+                None => node.rare().data.contains(&name),
                 Some(group) => self.group_data(key, group).contains(&name),
             };
             let pos = if classes.deps() & deps::POSITION != 0 {
@@ -2251,7 +2254,7 @@ impl<M: TextEngine> Core<M> {
                 position: pos,
                 group: &group,
             };
-            let inline = &node.inline_style;
+            let inline = &node.rare().inline_style;
             let has_inline = !inline.is_empty();
             let current = crate::tailwind::CurrentColor {
                 inherited: node.inherits.color,
@@ -2308,11 +2311,11 @@ impl<M: TextEngine> Core<M> {
             // at before are no longer kept up to date (`known_position`).
             self.nodes[key as usize].position_used = 0;
             let node = &self.nodes[key as usize];
-            let current = inline_color(&node.inline_style)
+            let current = inline_color(&node.rare().inline_style)
                 .or(node.inherits.color)
                 .unwrap_or(Color::BLACK);
-            node.inline_style.apply_defaults(style, current);
-            node.inline_style.apply(style);
+            node.rare().inline_style.apply_defaults(style, current);
+            node.rare().inline_style.apply(style);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));
@@ -2565,7 +2568,7 @@ impl<M: TextEngine> Core<M> {
     fn inner_corners(&self, key: Key) -> (Corners<Points>, bool) {
         let node = &self.nodes[key as usize];
         let view = &node.view_style;
-        let (radii, continuous) = if node.parent_corners && node.parent != NO_KEY {
+        let (radii, continuous) = if node.rare().parent_corners && node.parent != NO_KEY {
             self.inner_corners(node.parent)
         } else {
             let c = view.corner_radius;
