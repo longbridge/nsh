@@ -653,7 +653,11 @@ pub fn language_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>
     }
     let len: usize = text.chars().map(char::len_utf16).sum();
     if !matches!(language, "en" | "zh" | "ja" | "ko") {
-        return if len == 0 { Vec::new() } else { vec![0..len] };
+        return if len == 0 {
+            Vec::new()
+        } else {
+            std::iter::once(0..len).collect()
+        };
     }
     // Punctuation CJK fonts draw in their own forms (full-width quotes, the
     // centred ellipsis): tagged throughout a text with CJK in it, so the two
