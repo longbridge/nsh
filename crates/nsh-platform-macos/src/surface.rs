@@ -846,7 +846,7 @@ impl Surface {
                     _ => !self.queued.borrow().is_empty(),
                 };
                 if wait {
-                    self.queued.borrow_mut().push_back(message);
+                    self.queue(message);
                     continue;
                 }
                 applied |= self.handle(message, monitor.as_deref());
@@ -868,6 +868,22 @@ impl Surface {
         // input's transforms follows what the batch moved or scaled.
         crate::text_input::sync(self);
         self.ensure_ticking();
+    }
+
+    /// Puts `message` behind those that wait for a frame. A batch's texts
+    /// supersede the pictures earlier waiting batches hold of the same
+    /// views ([`crate::text::Rasters::fold`]): a main thread that falls
+    /// behind would otherwise keep a text atlas alive for every batch it
+    /// has yet to apply.
+    fn queue(&self, message: Message) {
+        let mut queued = self.queued.borrow_mut();
+        if let Message::Batch(_, _, rasters) = &message {
+            rasters.fold(queued.iter_mut().rev().filter_map(|m| match m {
+                Message::Batch(_, _, earlier) => Some(earlier),
+                _ => None,
+            }));
+        }
+        queued.push_back(message);
     }
 
     /// Handles one message from the engine; returns whether it was a

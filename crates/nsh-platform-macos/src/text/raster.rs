@@ -103,9 +103,10 @@ impl Raster {
     }
 }
 
-/// The rasters of a batch's texts, by view.
+/// The rasters of a batch's texts, by view, and the views whose text a
+/// later batch, queued behind this one, paints again ([`Rasters::fold`]).
 #[derive(Default)]
-pub(crate) struct Rasters(FxHashMap<NodeId, Raster>);
+pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, FxHashSet<NodeId>);
 
 impl Rasters {
     /// The raster of `id`'s text, if it was painted for `text` and
@@ -120,6 +121,36 @@ impl Rasters {
             self.0.remove(&id)
         } else {
             None
+        }
+    }
+
+    /// Whether a later batch, queued behind this one, paints `id`'s text
+    /// again: this batch's text of `id` is skipped, so the view keeps what
+    /// it shows until that batch draws the newer text from its own raster.
+    pub(crate) fn superseded(&self, id: NodeId) -> bool {
+        self.1.contains(&id)
+    }
+
+    /// This batch is queued behind `earlier` (the batches waiting before
+    /// it, newest first): each of its rasters supersedes the one an earlier
+    /// batch holds for the same view, which is dropped (with it, once all
+    /// its texts are, that batch's atlas). A main thread that falls behind
+    /// a ticking page then holds one picture per text, not one atlas per
+    /// queued batch. Each view's raster stays in at most one queued batch,
+    /// so the search stops at the first that holds it.
+    pub(crate) fn fold<'a>(&self, earlier: impl IntoIterator<Item = &'a mut Rasters>) {
+        let mut left: Vec<NodeId> = self.0.keys().copied().collect();
+        for rasters in earlier {
+            if left.is_empty() {
+                break;
+            }
+            left.retain(|id| {
+                if rasters.0.remove(id).is_none() {
+                    return true;
+                }
+                rasters.1.insert(*id);
+                false
+            });
         }
     }
 }
@@ -315,7 +346,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
                 .unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
         };
     }
-    Rasters(rasters)
+    Rasters(rasters, FxHashSet::default())
 }
 
 /// The most pixels wide an atlas is.

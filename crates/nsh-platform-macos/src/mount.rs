@@ -572,6 +572,11 @@ impl Mounter {
                 layout,
                 content,
             } => {
+                // A batch queued behind this one paints it again: the view
+                // keeps its picture until that one draws.
+                if self.rasters.superseded(*id) {
+                    return;
+                }
                 let raster = self.rasters.take(*id, text, layout);
                 if let Some(view) = self.get(*id) {
                     let old = view.state().text.as_ref().map(|t| t.text.clone());
