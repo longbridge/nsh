@@ -208,6 +208,28 @@ fn start(
     }
     let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
     let dir = app_dir.as_path();
+    let macos_host = if target == Target::Macos {
+        // As `nsh run` does, a test runs as a regular app when `nsh.json` does
+        // not read (the keys only packages use are checked there too).
+        let mut config = crate::package::read_config(&entry).unwrap_or_default();
+        let (app_name, id) = crate::package::name_and_id(&entry, &config);
+        let bundled = crate::run::package_macos(
+            &dir.join(".nsh/macos"),
+            host,
+            &mut config,
+            &app_name,
+            &id,
+            None,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        Some((bundled, config.macos_host_args()))
+    } else {
+        None
+    };
+    let host = macos_host
+        .as_ref()
+        .and_then(|(bundled, _)| bundled.as_deref())
+        .unwrap_or(host);
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     // A fresh data directory: what the app keeps (its storage) starts empty
     // in every test, as headless runs' does.
@@ -235,15 +257,12 @@ fn start(
         // The window and its notifications show the app's name and icon.
         command.args(crate::windows::host_args(&entry, &dir.join(".nsh")));
     }
-    if target == Target::Macos {
+    if let Some((_, macos_args)) = &macos_host {
         // A window AppKit restored from an earlier run would not be this one.
         command.args(["-ApplePersistenceIgnoreState", "YES"]);
         // As the app runs (`--background` takes precedence): a menu bar app
-        // run `--foreground` has no Dock icon either. As `nsh run` does, a
-        // test runs as a regular app when `nsh.json` does not read (the
-        // keys only packages use are checked there too).
-        let config = crate::package::read_config(&entry).unwrap_or_default();
-        command.args(config.macos_host_args());
+        // run `--foreground` has no Dock icon either.
+        command.args(macos_args);
     }
     if opens_on_a_display(target) {
         // Off the main screen, which the user works on: the display

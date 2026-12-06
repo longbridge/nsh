@@ -354,13 +354,14 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   Full Screen, Close: items of those roles, `chrome::role_item`, labelled in the language the app
   shows, as its role-only menu items are; the core sends `DesktopCommand::SetMenuLabels` when that language changes
   (`nsh/i18n`), rebuilding both and the tray menu (`chrome::relabel`)), titled with `AppOptions::title`: `name_app` sets the main bundle's `CFBundleName` to it, as the
-  menu bar shows that (the development host has no bundle; `nsh run` passes it the app's name with `--name`; its
-  usage descriptions are the `__TEXT,__info_plist` section `crates/nsh-macos-host/Info.plist` is embedded as, which
-  AppKit reads for an executable outside a bundle: WebKit hides `navigator.mediaDevices` from an app without them). For the
-  same reason the host has no icon of its own: `AppOptions::icon` (`--icon <png>`, which `nsh run` and `nsh test` pass
-  from nsh.json `"icon"` for macOS; for a Rust app, which `nsh run` runs with the release runner in place, its
-  `app.json` `icon`, read only then) becomes `applicationIconImage` before the window shows, so the Dock, the app
-  switcher and the notifications show the app's (`set_app_icon`); a packaged app's bundle carries its own. The app
+  menu bar shows that (`nsh run` passes the app's name with `--name`). A bare development host reads its usage
+  descriptions from `crates/nsh-macos-host/Info.plist`, embedded in the `__TEXT,__info_plist` section.
+  When the app or its crates add macOS plist entries, the development bundle carries these standard descriptions
+  alongside the merged entries. WebKit needs usage descriptions to expose `navigator.mediaDevices`.
+  `AppOptions::icon` (`--icon <png>`, which `nsh run` and `nsh test` pass from nsh.json `"icon"` for macOS,
+  or the Rust runner's development `app.json` `icon`) becomes `applicationIconImage` before the window shows,
+  so the Dock, the app switcher and the notifications show the app's icon (`set_app_icon`). A packaged app's
+  bundle carries its own icon. The app
   host is made and never ordered in; the windows the app declares with `<Window>` are what shows. A window opens
   centered where AppKit centers a new one, or on `AppOptions::display`: a `WindowDisplay::Index` of
   `NSScreen.screens` (the host's one-based `--display <n>`) or `WindowDisplay::Secondary` (`--display secondary`,

@@ -235,9 +235,9 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` resolves `true` on macOS and iOS apps packaged with the feature, and in browsers with
-  `navigator.geolocation`; `false` on Android, Windows, Linux, in a terminal, in headless runs, and in an Apple app
-  run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
+- `available()` resolves `true` on macOS and iOS when the app's `Info.plist` carries a location usage description,
+  and in browsers with `navigator.geolocation`. It resolves `false` on Android, Windows, Linux, in a terminal or
+  in headless runs.
 - `authorization()` resolves with what the user allows now, without asking: `"notDetermined"`, `"whenInUse"`,
   `"always"`, `"denied"` or `"restricted"`. The web knows only `"whenInUse"` (granted), `"denied"` and
   `"notDetermined"` (it will ask). `requestAuthorization()` asks the user and resolves with the answer; reading asks by
@@ -846,8 +846,8 @@ The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-co
 
 An nshm that uses a system feature declares what the packaged app needs in its `Cargo.toml`, under
 `[package.metadata.nsh]`, or under a feature's `[package.metadata.nsh.features.<feature>]` when only that feature
-needs it. `nsh` adds the entries of every crate the app links, with the features Cargo turns on, to the packages it builds,
-and the iOS `Info.plist` keys and Android entries to its development hosts:
+needs it. `nsh` adds the entries of every crate the app links, with the features Cargo turns on, to the packages it builds.
+Development hosts also get the iOS and macOS `Info.plist` keys and translations, and the Android entries:
 
 ```toml
 [package.metadata.nsh.features.scanner.ios.infoPlist]

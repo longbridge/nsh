@@ -201,7 +201,8 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
 - `nsh dev` and `nsh run` default to the host that runs on this machine: `--target macos` on macOS, `--target linux` (the GTK
   host, `crates/nsh-linux-host`, run in place: it needs no app bundle) on Linux, `--target windows` (the Win32 host,
   `crates/nsh-windows-host`, run in place too) on Windows. `--target macos` runs the AppKit host
-  (`crates/nsh-macos-host`) in place too: it makes itself a regular app without a bundle. `--target gpui` runs the
+  (`crates/nsh-macos-host`) in place by default. App-level or crate-level macOS plist entries cause the CLI to
+  run it directly from a signed development bundle. `--target gpui` runs the
   GPUI host (`crates/gpui/nsh-gpui-host`) in place on any of the three: it shows a TSX app as GPUI apps that embed it
   show it (GPUI is the backend for embedding; a Rust app of Rust only runs on the OS's own backend). GPUI hosts report
   `HostPlatform::Gpui`, so the dev server shows them `nsh run --target gpui`. The hosts are stopped with the run
@@ -1264,9 +1265,10 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
 entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
-triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
-keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
-(checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
+triple) and adds them to iOS, macOS and Android packages. Development hosts get the iOS `Info.plist` entries and
+linker arguments, the macOS `Info.plist` entries or the Android manifest entries for their target.
+The app's `nsh.json` wins and settles what two crates disagree on (checked per target platform:
+an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
 Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
 this CLI does not know are reported and left out, so the format can grow.
 
@@ -1278,6 +1280,13 @@ them itself: Cargo passes a dependency's `rustc-link-arg` to that package's own 
 binary that links it. The declarations are read once per workspace and set of triples, and again when
 a development session restarts (`module_meta::clear_cache`); a failed reading fails the build rather
 than linking without what a crate needs.
+
+AppKit dev, run and native tests merge `macos.infoPlist` and `macos.infoPlistStrings` for the architecture of the
+built host (`run::package_macos`). When the app or its crates add plist content, the CLI spawns the executable
+directly from a signed `.nsh/macos/NshDev.app` (or `.nsh/rust/macos/NshDev.app` for a pure Rust runner). The bundle
+refreshes when the executable's file metadata, plist, translations or signing identity change, replacing the binary
+through a temporary copy and rename before signing so an already-running host keeps mapping its previous inode.
+Hot reload keeps the running host and its signature.
 
 ## Finding the runtimes
 
