@@ -653,7 +653,11 @@ impl Screen {
             if !self.in_window(id) {
                 return true;
             }
-            self.focused = Some(id);
+            // An input inside a disabled view takes no focus, as a
+            // disabled fieldset's controls.
+            if !self.in_disabled_view(id) {
+                self.focused = Some(id);
+            }
             false
         });
         self.auto_focus = pending;
@@ -1002,7 +1006,9 @@ impl Screen {
                 self.js_grants.push(*block);
             }
             Command::ClearJsResponder => self.js_block = false,
-            Command::Focus if self.input(id).is_some() => self.focused = Some(id),
+            Command::Focus if self.input(id).is_some() && !self.in_disabled_view(id) => {
+                self.focused = Some(id)
+            }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
             Command::ScrollTo { x, y, .. } => {
                 let end = self.scroll_end(id);
@@ -2880,6 +2886,13 @@ impl Screen {
             let target = self.up_to(id, pressable)?;
             (!self.disabled_from(id, Some(target))).then_some(target)
         })
+    }
+
+    /// Whether `id` or a view around it in its own window is disabled: a
+    /// disabled view's subtree takes no focus, as a disabled fieldset's
+    /// controls.
+    pub(crate) fn in_disabled_view(&self, id: NodeId) -> bool {
+        self.disabled_from(id, Some(self.window_of(id)))
     }
 
     /// Whether `id` or a view around it, up to `until` (else the root), is
