@@ -11,6 +11,13 @@
     "compactShort": [[4, "万"], [8, "亿"], [12, "万亿"]],
     "compactLong": []
   },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AU$", "$"], "BRL": "R$", "CAD": ["CA$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": "¥", "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JP¥", "¥"], "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": ["THB", "฿"], "TRY": ["TRY", "₺"], "TWD": "NT$", "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "currencyRegions": {
+    "TW": {"CNY": ["CN¥", "¥"], "JPY": "¥", "KRW": ["￦", "₩"], "TWD": "$"},
+    "HK": {"CNY": ["CN¥", "¥"], "JPY": "¥", "TWD": ["NT$", "$"]},
+    "MO": {"CNY": ["CN¥", "¥"], "JPY": "¥", "TWD": ["NT$", "$"]},
+    "SG": {"CNY": ["CN¥", "¥"], "SGD": "$"}
+  },
   "numberingSystems": {
     "arab": {"currencyBefore": true, "currencySpace": ""}
   },
