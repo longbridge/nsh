@@ -356,6 +356,9 @@ with `nsh symbolicate` ([Errors from published packages](./signed-packages.md#er
   refusals are logged with the key to add.
 - **Something is slow**: reproduce it headless with [`nsh test --trace`](./testing-and-trace.md), which prints every
   native view operation, or run a TSX app with `--trace`.
+- **Measuring a whole scroll view on Linux**: scroll views build only the content near their viewport. Set
+  `NSH_CONTENT_CULLING=0` (or `AppOptions::content_culling: false` in a Rust host) to build all of it, as
+  benchmarks of whole retained trees need; iOS and Android hosts have `setContentCulling` for the same.
 - **Type errors in the editor**: `nsh run` and `nsh dev` keep `.nsh/types` up to date; see
   [Project structure](./project-structure.md).
 

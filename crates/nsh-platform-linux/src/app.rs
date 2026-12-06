@@ -210,6 +210,13 @@ pub struct AppOptions {
     /// rather than through the X server. On an X server with no keyboard
     /// but its own virtual ones (Xvfb) it runs as in the foreground.
     pub background: bool,
+    /// Scroll views build only the content near their viewport and keep
+    /// placeholders for the rest (on by default, as on iOS and Android,
+    /// `nsh_app_set_content_culling` / `NshView.setContentCulling`). Off,
+    /// they build all of it: what benchmarks of whole retained trees
+    /// measure. The environment variable `NSH_CONTENT_CULLING=0` turns it
+    /// off for apps whose options a host does not set (packaged TSX apps).
+    pub content_culling: bool,
 }
 
 impl Default for AppOptions {
@@ -234,6 +241,7 @@ impl Default for AppOptions {
             single_instance: false,
             file_types: Vec::new(),
             background: false,
+            content_culling: std::env::var("NSH_CONTENT_CULLING").map_or(true, |v| v != "0"),
         }
     }
 }
@@ -366,7 +374,7 @@ impl AppView {
             app,
             viewport: nsh_core::Size::new(px(0.0), px(0.0)),
             trace: options.trace,
-            content_culling: true,
+            content_culling: options.content_culling,
             // Without `net`, `fetch` rejects and remote images fail.
             #[cfg(feature = "net")]
             network: Some(nsh_engine::net::network()),

@@ -313,6 +313,9 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 - **请求只在打包或嵌入的构建中失败**：检查应用的[能力](./sandbox-and-capabilities.md)；被拒绝时日志会写明需要添加的键。
 - **某些操作很慢**：用 [`nsh test --trace`](./testing-and-trace.md) 以无界面方式复现，它会打印每一个原生视图操作；
   或者给 TSX 应用加上 `--trace` 运行。
+- **在 Linux 上测量完整滚动视图**：滚动视图只创建视口附近的内容。设置 `NSH_CONTENT_CULLING=0`（Rust 宿主用
+  `AppOptions::content_culling: false`）即创建全部内容，完整保留树的基准测试需要这样；iOS 和 Android 宿主用
+  `setContentCulling` 做同样的事。
 - **编辑器中出现类型错误**：`nsh run` 和 `nsh dev` 会保持 `.nsh/types` 为最新；参见[项目结构](./project-structure.md)。
 
 ## 另请参阅
