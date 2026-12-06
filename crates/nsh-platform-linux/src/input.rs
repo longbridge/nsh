@@ -309,6 +309,15 @@ pub(crate) fn popup_event(
     ) {
         return propagation;
     }
+    // A press anywhere but on one of nsh's popups (the window itself, a
+    // hosted widget's own popover) goes on as `handle` decided: hosted
+    // native widgets (a button, a text field, a drawing area, a drop-down's
+    // list) get their clicks. Presses on nsh's popups stop here (below).
+    // The popovers are children of the root view, so the window's capture
+    // controller sees their events too.
+    if !crate::popup::on_popup_of(&event_root(surface), event) {
+        return propagation;
+    }
     // The overlay's hosted widgets (a text field) are in the window, not
     // under the popup, so GTK cannot give them a press on the popup: a
     // release on one focuses it, as a click into it does. GTK's own
