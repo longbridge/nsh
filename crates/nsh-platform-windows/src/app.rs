@@ -780,7 +780,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         || launch
             .attributes
             .backdrop
-            .is_some_and(|b| b != Backdrop::None);
+            .is_some_and(|b| crate::shell::system_backdrop(b) != Backdrop::None);
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
     let kept = match app {
@@ -992,7 +992,7 @@ mod tests {
 
     /// A development host's window is made before its app's options come
     /// (#2177): composed, with its frame, opaque until a backdrop comes,
-    /// see-through while it has one.
+    /// see-through while the system draws one.
     #[test]
     fn a_composed_window_takes_a_backdrop_that_comes_later() {
         let view = AppView::make(
@@ -1011,20 +1011,23 @@ mod tests {
         assert_ne!(ex & WS_EX_NOREDIRECTIONBITMAP.0, 0, "no redirection bitmap");
         let surface = view.surface();
         assert!(!surface.transparent());
-        assert_ne!(
-            crate::system::window_background(surface),
-            nsh_core::Color::TRANSPARENT
-        );
+        let background = crate::system::window_background(surface);
+        assert_ne!(background, nsh_core::Color::TRANSPARENT);
         let backdrop = |b| {
             let mut attrs = nsh_core::desktop::WindowAttributes::default();
             attrs.backdrop = Some(b);
             attrs
         };
         crate::shell::apply(surface, hwnd, &backdrop(Backdrop::Popover));
-        assert!(surface.transparent());
+        let shows_backdrop = crate::shell::system_backdrop(Backdrop::Popover) != Backdrop::None;
+        assert_eq!(surface.transparent(), shows_backdrop);
         assert_eq!(
             crate::system::window_background(surface),
-            nsh_core::Color::TRANSPARENT
+            if shows_backdrop {
+                nsh_core::Color::TRANSPARENT
+            } else {
+                background
+            }
         );
         crate::shell::apply(surface, hwnd, &backdrop(Backdrop::None));
         assert!(!surface.transparent());
@@ -1121,7 +1124,8 @@ mod tests {
         };
         assert_eq!(rendering(), Some(true), "framed");
         zoom(true);
-        assert_eq!(rendering(), Some(false), "zoomed");
+        let shows_backdrop = crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
+        assert_eq!(rendering(), Some(!shows_backdrop), "zoomed");
         zoom(false);
         assert_eq!(rendering(), Some(true), "restored");
         // SAFETY: the test's own window.
