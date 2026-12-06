@@ -2973,12 +2973,14 @@ fn tray_clicks_report_the_icons_bounds() {
         panic!("the tray set again: {set_again:?}");
     };
     assert_ne!(second.click, first.click);
-    // The first tray's click is gone: had it run, `null` would show twice.
+    // The replaced tray's click still runs once, for a click queued against
+    // it before the tray was set again (#4667).
     click(first.click, None);
+    wait("1200,0 30x24 | open 0 | null | null");
     click(second.click, Some(frame));
-    wait("1200,0 30x24 | open 0 | null | replaced");
+    wait("1200,0 30x24 | open 0 | null | null | replaced");
     click(item(second, "Remove"), None);
-    let removed = wait("1200,0 30x24 | open 0 | null | replaced | removed");
+    let removed = wait("1200,0 30x24 | open 0 | null | null | replaced | removed");
     assert_eq!(trays(&removed), [None]);
 }
 
