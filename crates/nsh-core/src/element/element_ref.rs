@@ -283,8 +283,8 @@ impl ElementRef {
     /// every platform, whether its own toolkit or the core orders Tab:
     /// the key itself stops at the popup, whose window may be the key one.
     #[doc(hidden)]
-    pub fn focus_past(&self, from: ElementRef, forward: bool) {
-        let from = from.node();
+    pub fn focus_past(&self, from: impl Into<Option<ElementRef>>, forward: bool) {
+        let from = from.into().and_then(|from| from.node());
         self.reach(|to, executor| {
             executor.act(Action::FocusBack {
                 to,
@@ -367,6 +367,15 @@ impl ElementRef {
     /// this way once the app allows it (or what the app made of it).
     pub fn insert_text(&self, text: impl Into<String>) {
         self.send(Command::InsertText(text.into()));
+    }
+
+    /// Ends the input method's composition in an input as the user's
+    /// commit would ([`Command::CommitComposition`]): what it composed
+    /// stays, and a value set during the composition applies now. A chat's
+    /// send button calls it, so the empty value it sets after sending is
+    /// not held for a composition the user never ends.
+    pub fn commit_composition(&self) {
+        self.send(Command::CommitComposition);
     }
 
     /// Opens the system's edit menu over `bounds` (in the root view) on a

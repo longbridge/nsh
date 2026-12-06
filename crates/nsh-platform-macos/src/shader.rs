@@ -1834,6 +1834,7 @@ fn show_frame(
     let scale = crate::view::backing_scale_of(host.ns()) as f32;
     let size = host.state().frame.size;
     let mut state = view.state_mut();
+    let id = state.id;
     let Some(shader) = state.shader.as_mut() else {
         return (false, false);
     };
@@ -1860,7 +1861,11 @@ fn show_frame(
         // SAFETY: clearing the contents.
         crate::surface::quiet(|| unsafe { shader.layer.setContents(None) });
     }
-    let showed = shader.view.render(renderer, now);
+    let showed = shader
+        .view
+        .render_with_refusal(renderer, now, &mut |revision| {
+            surface.control(|control| control.shader_pipeline_refused(id, revision));
+        });
     let transition = matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition);
     // A frame can complete after a transition has already revealed its children.
     if showed && (!transition || shader.view.has_transition()) {

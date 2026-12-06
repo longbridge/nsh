@@ -333,6 +333,8 @@ fn plugins_keep_constructs(parser: &Parser) -> bool {
 fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
     let opts = &parser.options;
     let mut options = ParseOptions::gfm();
+    // Single tildes occur in estimates and ranges, sometimes in the same paragraph.
+    options.gfm_strikethrough_single_tilde = false;
     let c = &mut options.constructs;
     c.math_text = opts.math;
     c.math_flow = opts.math;
@@ -481,6 +483,9 @@ struct Converter<'a> {
     slugger: Slugger,
     /// How deep the reading is.
     depth: usize,
+    /// Whether single line breaks in the current block are kept as
+    /// `Inline::Break` (off inside headings so anchors stay stable).
+    preserve_line_breaks: bool,
     /// What the anchors and the footnote numbers of the blocks read depend
     /// on, recorded when set (`incremental::Edit`).
     trace: Option<Trace<'a>>,
@@ -506,6 +511,7 @@ impl<'a> Converter<'a> {
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
             depth: 0,
+            preserve_line_breaks: parser.options.preserve_line_breaks,
             trace: None,
         };
         for tree in trees {
@@ -684,7 +690,9 @@ impl<'a> Converter<'a> {
                 }
             }
             Node::Heading(h) => {
+                let preserve = std::mem::replace(&mut self.preserve_line_breaks, false);
                 let content = self.content(&h.children);
+                self.preserve_line_breaks = preserve;
                 let text = inlines_text(&content);
                 let slug = self.slugger.slug(&text);
                 if let Some(trace) = &mut self.trace {
@@ -1062,10 +1070,18 @@ impl<'a> Converter<'a> {
         Some(element)
     }
 
+    fn push_inline_text(&self, out: &mut Vec<Inline>, text: &str) {
+        if self.preserve_line_breaks {
+            extend(out, literal_lines(text));
+        } else {
+            push_text(out, &text.replace('\n', " "));
+        }
+    }
+
     fn convert_inline(&mut self, node: &Node, out: &mut Vec<Inline>) {
         match node {
-            // A soft line break is a space: the paragraph flows.
-            Node::Text(text) => push_text(out, &text.value.replace('\n', " ")),
+            // A soft line break is a space unless `preserve_line_breaks` is set.
+            Node::Text(text) => self.push_inline_text(out, &text.value),
             Node::Emphasis(e) => out.push(Inline::Emphasis {
                 content: self.inlines(&e.children),
             }),
@@ -1144,7 +1160,7 @@ impl<'a> Converter<'a> {
                 if self.parser.options.html && self.is_tag(&h.value) {
                     extend(out, html::inlines(self.parser, &h.value));
                 } else {
-                    push_text(out, &h.value.replace('\n', " "));
+                    self.push_inline_text(out, &h.value);
                 }
             }
             Node::MdxJsxTextElement(el) => {
@@ -1186,12 +1202,15 @@ impl<'a> Converter<'a> {
 
     /// Node `node` as the text it was written as.
     fn literal(&mut self, node: &Node, out: &mut Vec<Inline>) {
-        let text = node
+        if let Some(s) = node
             .position()
             .and_then(|p| self.source.get(p.start.offset..p.end.offset))
-            .map(|s| s.replace('\n', " "))
-            .unwrap_or_else(|| plain_text(std::slice::from_ref(node)));
-        push_text(out, &text);
+        {
+            self.push_inline_text(out, s);
+        } else {
+            let text = plain_text(std::slice::from_ref(node));
+            self.push_inline_text(out, &text);
+        }
     }
 
     /// The custom node of a JSX element `name`: named by the extension

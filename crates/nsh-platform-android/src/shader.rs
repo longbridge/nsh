@@ -326,7 +326,11 @@ impl Shaders {
     /// One `Choreographer` frame: renders the views that have a frame due,
     /// hands those that came back to `nsh_view` (the `NshView`); whether
     /// one wants another frame.
-    pub(crate) fn render(&mut self, nsh_view: &JObject<'_>) -> bool {
+    pub(crate) fn render(
+        &mut self,
+        nsh_view: &JObject<'_>,
+        refusals: &mut Vec<(u32, u64)>,
+    ) -> bool {
         let Some(Some(renderer)) = &self.renderer else {
             return false;
         };
@@ -373,7 +377,10 @@ impl Shaders {
             let told = self.told.entry(id).or_default();
             let flipped = told.0 != replaces;
             told.0 = replaces;
-            let fresh = view.wants_frame() && view.render(renderer, now);
+            let fresh = view.wants_frame()
+                && view.render_with_refusal(renderer, now, &mut |revision| {
+                    refusals.push((id, revision));
+                });
             if fresh || flipped {
                 let frame = view.frame();
                 deliver(

@@ -41,7 +41,8 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
         player.event = (id, kind) => sent.push({ id, kind });
         player.call = (f) => f();
         player.withStrings = (values, f) => f(...values.flatMap((v) => [v, v.length]));
-        player.wasm = { nsh_file_drop: (id, kind, json, _jl, bytes) => sent.push({ id, kind: kind ? 'drop' : 'enter', info: JSON.parse(json), text: new TextDecoder().decode(bytes) }) };
+        player.withFiles = (files, f) => f([...files], files.length);
+        player.wasm = { nsh_file_drop: (id, kind, json, _jl, files) => sent.push({ id, kind: kind ? 'drop' : 'enter', info: JSON.parse(json), files: files.map((b) => new TextDecoder().decode(b)) }) };
         player.installFileDrop(root);
         const files = () => {
           const t = new DataTransfer();
@@ -68,7 +69,7 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
         // so give the read plenty of (virtual) polls before giving up.
         for (let i = 0; i < 500 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
         const drop = sent[1];
-        check(drop?.id === 2 && drop.kind === 'drop' && drop.text === 'hello\u4f60', 'the bytes arrive in order');
+        check(drop?.id === 2 && drop.kind === 'drop' && drop.files.join('|') === 'hello|\u4f60', 'the files arrive one by one, in order');
         check(drop.info.files.map((f) => f.name + ':' + f.size + ':' + f.read).join() === 'a.txt:5:true,b.bin:3:true', 'names and sizes');
         check(drop.info.x === 40 && drop.info.y === 50, 'where it was let go');
         fire(target, 'dragenter', files()); fire(target, 'dragleave', files());

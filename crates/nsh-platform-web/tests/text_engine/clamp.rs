@@ -168,3 +168,106 @@ fn clamped_truncation_keeps_whole_clusters_and_counts_ellipsis_letter_spacing() 
         );
     }
 }
+
+/// A text a line limit cut is named by all of it (`op_t`'s label), as
+/// iOS and macOS name theirs, not by the lines left and their `…`;
+/// one nothing cut by its runs.
+#[test]
+fn a_cut_text_is_spoken_whole() {
+    let engine = WebTextEngine::default();
+    let spoken = |t: &AttributedText, width: f32| {
+        let p = engine.prepare(t);
+        let size = engine.measure(&p, Some(Points(width)));
+        let layout = engine.layout(&p, size);
+        layout.downcast::<WebLayout>().unwrap().spoken_label(t)
+    };
+    let long = "The quick brown fox jumps over the lazy dog";
+    assert_eq!(spoken(&clamped(long, 1), 150.0).as_deref(), Some(long));
+    assert_eq!(spoken(&clamped(long, 2), 60.0).as_deref(), Some(long));
+    // Clipped with no ellipsis, the lines past the limit are cut too.
+    let mut clip = clamped(long, 1);
+    clip.ellipsize = EllipsizeMode::Clip;
+    assert_eq!(spoken(&clip, 150.0).as_deref(), Some(long));
+    // Nothing cut: no line limit, or one the text fits in.
+    assert_eq!(spoken(&clamped(long, 0), 150.0), None);
+    assert_eq!(spoken(&clamped("The quick", 1), 150.0), None);
+    // Hidden runs and attachments are not spoken.
+    let mut t = clamped("", 1);
+    t.push("The quick ", ResolvedTextStyle::default());
+    t.push_attachment(
+        nsh_core::Size::new(Points(10.0), Points(10.0)),
+        ResolvedTextStyle::default(),
+    );
+    let hidden = ResolvedTextStyle {
+        hidden: true,
+        ..ResolvedTextStyle::default()
+    };
+    t.push("secret ", hidden);
+    t.push(
+        "brown fox jumps over the lazy dog",
+        ResolvedTextStyle::default(),
+    );
+    assert_eq!(
+        spoken(&t, 150.0).as_deref(),
+        Some("The quick brown fox jumps over the lazy dog")
+    );
+}
+
+/// A clamp whose last line ends its paragraph (a preview holding a line
+/// break) is measured with room for the ellipsis `layout` puts after it,
+/// so the line's own words are not cut: "First line,…", not "First li…".
+#[test]
+fn a_clamped_line_ending_its_paragraph_keeps_its_words() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let box_width = 40.0 * w;
+    let t = clamped("First line,\n\nthe second paragraph goes on", 1);
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, Some(Points(box_width)));
+    assert!(size.width.0 < box_width, "the box hugs its line: {size:?}");
+    let layout = engine.layout(&p, size);
+    let lines = engine.lines(&layout);
+    assert_eq!(lines.len(), 1);
+    let shown: String = layout
+        .downcast::<WebLayout>()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(shown, "First line,…");
+    assert!(
+        lines[0].x.0 + lines[0].width.0 <= size.width.0 + 0.01,
+        "{:?}",
+        lines[0]
+    );
+}
+
+/// The same without a width (a text sized to its content): the line is
+/// measured with its ellipsis too.
+#[test]
+fn a_clamped_line_ending_its_paragraph_keeps_its_words_without_a_width() {
+    let engine = WebTextEngine::default();
+    let t = clamped("First line,\n\nthe second paragraph goes on", 1);
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, None);
+    let layout = engine.layout(&p, size);
+    let lines = engine.lines(&layout);
+    assert_eq!(lines.len(), 1);
+    let shown: String = layout
+        .downcast::<WebLayout>()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(shown, "First line,…");
+    assert!(
+        lines[0].x.0 + lines[0].width.0 <= size.width.0 + 0.01,
+        "{:?}",
+        lines[0]
+    );
+}

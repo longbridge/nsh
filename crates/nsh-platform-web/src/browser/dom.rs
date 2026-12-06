@@ -5,7 +5,9 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::{EventKind, NodeId, Op, Tag, element::PropError, js::host::HostInput};
+use nsh_core::{
+    EventKind, NodeId, Op, Tag, element::PropError, id_table::IdTable, js::host::HostInput,
+};
 
 use super::{
     bindings::Bindings,
@@ -24,24 +26,38 @@ struct Node {
 }
 pub(super) struct Dom {
     bindings: Rc<Bindings>,
-    nodes: RefCell<Vec<Option<Node>>>,
+    /// Live nodes by `id >> 1` (root `1` at slot `0`, even host IDs `2, 4, …`
+    /// at `1, 2, …`), matching `nsh-js`'s `Dom`.
+    nodes: RefCell<IdTable<Node>>,
     next: Cell<u32>,
     warnings: RefCell<protocol::Warnings>,
 }
 impl Dom {
+    #[inline]
+    fn slot(id: NodeId) -> Option<usize> {
+        if id == 1 {
+            Some(0)
+        } else if id >= 2 && id & 1 == 0 {
+            Some((id >> 1) as usize)
+        } else {
+            None
+        }
+    }
     pub(super) fn new(bindings: Rc<Bindings>) -> Self {
+        let mut nodes = IdTable::new();
+        nodes.insert(
+            0,
+            Node {
+                text: None,
+                tag: Some(Tag::View),
+                parent: None,
+                children: Vec::new(),
+                content: None,
+            },
+        );
         Self {
             bindings,
-            nodes: RefCell::new(vec![
-                None,
-                Some(Node {
-                    text: None,
-                    tag: Some(Tag::View),
-                    parent: None,
-                    children: Vec::new(),
-                    content: None,
-                }),
-            ]),
+            nodes: RefCell::new(nodes),
             next: Cell::new(2),
             warnings: RefCell::default(),
         }
@@ -58,15 +74,16 @@ impl Dom {
             .ok_or_else(|| PropError("node IDs exhausted".into()))?;
         self.next.set(next);
         {
-            let mut nodes = self.nodes.borrow_mut();
-            nodes.resize_with(id as usize + 1, || None);
-            nodes[id as usize] = Some(Node {
-                text: text.clone(),
-                tag,
-                parent: None,
-                children: Vec::new(),
-                content: None,
-            });
+            self.nodes.borrow_mut().insert(
+                (id >> 1) as usize,
+                Node {
+                    text: text.clone(),
+                    tag,
+                    parent: None,
+                    children: Vec::new(),
+                    content: None,
+                },
+            );
         }
         let op = match text {
             Some(text) => Op::CreateText { id, text },
@@ -84,13 +101,10 @@ impl Dom {
     /// nsh-js' `dom.rs`). Unlike that one it does not look the container up
     /// among the children: apps never hold its node, so it stays there.
     fn content_of(&self, parent: NodeId, child: NodeId) -> NodeId {
-        match self
-            .nodes
-            .borrow()
-            .get(parent as usize)
-            .and_then(Option::as_ref)
-            .and_then(|n| n.content)
-        {
+        let Some(slot) = Self::slot(parent) else {
+            return parent;
+        };
+        match self.nodes.borrow().get(slot).and_then(|n| n.content) {
             Some(content) if content != child => content,
             _ => parent,
         }
@@ -98,11 +112,11 @@ impl Dom {
     /// The content container of scroll view `id`, made on first use: a view
     /// its children move into, which `contentStyle` / `contentClass` style.
     fn scroll_content(&self, id: NodeId) -> Result<NodeId, PropError> {
+        let slot = Self::slot(id).ok_or_else(|| PropError("released node".into()))?;
         let (existing, children) = {
             let nodes = self.nodes.borrow();
             let node = nodes
-                .get(id as usize)
-                .and_then(Option::as_ref)
+                .get(slot)
                 .ok_or_else(|| PropError("released node".into()))?;
             (node.content, node.children.clone())
         };
@@ -112,7 +126,7 @@ impl Dom {
         let value = self.new_node(Some(Tag::View), None)?;
         let content = Self::id(&value)?;
         self.insert_at(id, value, content, children.first().and_then(Value::node))?;
-        if let Some(Some(node)) = self.nodes.borrow_mut().get_mut(id as usize) {
+        if let Some(node) = self.nodes.borrow_mut().get_mut(slot) {
             node.content = Some(content);
         }
         for child in children {
@@ -146,13 +160,17 @@ impl Dom {
         let old = {
             let mut nodes = self.nodes.borrow_mut();
             let mut ancestor = Some(parent);
+            let parent_slot =
+                Self::slot(parent).ok_or_else(|| PropError("released parent node".into()))?;
+            let id_slot = Self::slot(id).ok_or_else(|| PropError("released child node".into()))?;
             while let Some(next) = ancestor {
                 if next == id {
                     return Err(PropError("cannot insert a node into its descendant".into()));
                 }
+                let next_slot =
+                    Self::slot(next).ok_or_else(|| PropError("released parent node".into()))?;
                 ancestor = nodes
-                    .get(next as usize)
-                    .and_then(Option::as_ref)
+                    .get(next_slot)
                     .ok_or_else(|| PropError("released parent node".into()))?
                     .parent;
             }
@@ -160,9 +178,8 @@ impl Dom {
                 if before == id {
                     return Ok(());
                 }
-                if nodes
-                    .get(before as usize)
-                    .and_then(Option::as_ref)
+                if Self::slot(before)
+                    .and_then(|s| nodes.get(s))
                     .and_then(|n| n.parent)
                     != Some(parent)
                 {
@@ -170,12 +187,11 @@ impl Dom {
                 }
             }
             let previous = nodes
-                .get(id as usize)
-                .and_then(Option::as_ref)
+                .get(id_slot)
                 .ok_or_else(|| PropError("released child node".into()))?
                 .parent;
             if previous == Some(parent) {
-                let children = &nodes[parent as usize].as_ref().unwrap().children;
+                let children = &nodes.get(parent_slot).unwrap().children;
                 if let Some(index) = children.iter().position(|v| v.node() == Some(id))
                     && children.get(index + 1).and_then(Value::node) == before
                 {
@@ -183,16 +199,16 @@ impl Dom {
                 }
             }
             let old = previous.and_then(|p| {
-                let children = &mut nodes[p as usize].as_mut()?.children;
+                let children = &mut nodes.get_mut(Self::slot(p)?)?.children;
                 let index = children.iter().position(|v| v.node() == Some(id))?;
                 Some(children.remove(index))
             });
-            let children = &mut nodes[parent as usize].as_mut().unwrap().children;
+            let children = &mut nodes.get_mut(parent_slot).unwrap().children;
             let index = before
                 .and_then(|b| children.iter().position(|v| v.node() == Some(b)))
                 .unwrap_or(children.len());
             children.insert(index, child);
-            nodes[id as usize].as_mut().unwrap().parent = Some(parent);
+            nodes.get_mut(id_slot).unwrap().parent = Some(parent);
             old
         };
         drop(old);
@@ -205,10 +221,10 @@ impl Dom {
     }
     fn set_text(&self, id: NodeId, text: String) -> Result<(), PropError> {
         let changed = {
+            let slot = Self::slot(id).ok_or_else(|| PropError("released text node".into()))?;
             let mut nodes = self.nodes.borrow_mut();
             let node = nodes
-                .get_mut(id as usize)
-                .and_then(Option::as_mut)
+                .get_mut(slot)
                 .ok_or_else(|| PropError("released text node".into()))?;
             if node.text.as_deref() == Some(&text) {
                 false
@@ -255,11 +271,10 @@ impl Dom {
                     .as_string()
                     .unwrap_or_default();
                 let reuse = previous.get(out.len()).filter(|value| {
-                    value.node().is_some_and(|id| {
+                    value.node().and_then(Self::slot).is_some_and(|slot| {
                         self.nodes
                             .borrow()
-                            .get(id as usize)
-                            .and_then(Option::as_ref)
+                            .get(slot)
                             .is_some_and(|n| n.tag.is_none())
                     })
                 });
@@ -276,11 +291,13 @@ impl Dom {
         Ok(())
     }
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
-        for (id, node) in self.nodes.borrow().iter().enumerate().skip(2) {
-            if let Some(node) = node {
-                for child in &node.children {
-                    edges.push((2, id as u32, 0, child.0));
-                }
+        for (slot, node) in self.nodes.borrow().iter() {
+            if slot == 0 {
+                continue;
+            }
+            let id = (slot as u32) << 1;
+            for child in &node.children {
+                edges.push((2, id, 0, child.0));
             }
         }
     }
@@ -308,9 +325,8 @@ impl Dom {
                     if child == ancestor {
                         return Ok(Value(3));
                     }
-                    let Some(parent) = nodes
-                        .get(child as usize)
-                        .and_then(Option::as_ref)
+                    let Some(parent) = Self::slot(child)
+                        .and_then(|slot| nodes.get(slot))
                         .and_then(|n| n.parent)
                     else {
                         return Ok(Value(2));
@@ -367,11 +383,11 @@ impl Dom {
                     .as_string()
                     .ok_or_else(|| PropError("expected a prop name".into()))?;
                 let value = args.index(2)?;
+                let slot = Self::slot(id).ok_or_else(|| PropError("released node".into()))?;
                 let tag = self
                     .nodes
                     .borrow()
-                    .get(id as usize)
-                    .and_then(Option::as_ref)
+                    .get(slot)
                     .ok_or_else(|| PropError("released node".into()))?
                     .tag;
                 // A scroll view's content style is its content container's
@@ -455,21 +471,23 @@ impl Dom {
                 let child = Self::id(&args.index(1)?)?;
                 let parent = self.content_of(Self::id(&args.index(0)?)?, child);
                 let old = {
+                    let child_slot =
+                        Self::slot(child).ok_or_else(|| PropError("released node".into()))?;
                     let mut nodes = self.nodes.borrow_mut();
                     let node = nodes
-                        .get(child as usize)
-                        .and_then(Option::as_ref)
+                        .get(child_slot)
                         .ok_or_else(|| PropError("released node".into()))?;
                     if node.parent != Some(parent) {
                         return Ok(Value(0));
                     }
-                    let children = &mut nodes[parent as usize].as_mut().unwrap().children;
+                    let parent_slot = Self::slot(parent).unwrap();
+                    let children = &mut nodes.get_mut(parent_slot).unwrap().children;
                     let index = children
                         .iter()
                         .position(|v| v.node() == Some(child))
                         .unwrap();
                     let old = children.remove(index);
-                    nodes[child as usize].as_mut().unwrap().parent = None;
+                    nodes.get_mut(child_slot).unwrap().parent = None;
                     old
                 };
                 self.bindings
@@ -481,22 +499,20 @@ impl Dom {
             }
             307 => {
                 let id = args.index(0)?.as_number().unwrap_or(0.0) as u32;
-                if id <= 1 {
+                let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
                     return Ok(Value(0));
-                }
-                let node = self
-                    .nodes
-                    .borrow_mut()
-                    .get_mut(id as usize)
-                    .and_then(Option::take);
+                };
+                let node = self.nodes.borrow_mut().remove(slot);
                 if let Some(node) = node {
+                    let mut nodes = self.nodes.borrow_mut();
                     for child in &node.children {
-                        if let Some(id) = child.node()
-                            && let Some(Some(child)) = self.nodes.borrow_mut().get_mut(id as usize)
+                        if let Some(child_slot) = child.node().and_then(Self::slot)
+                            && let Some(child) = nodes.get_mut(child_slot)
                         {
                             child.parent = None;
                         }
                     }
+                    drop(nodes);
                     self.bindings.ops.borrow_mut().push(Op::Release { id });
                     drop(node);
                 }

@@ -2,7 +2,7 @@
   "numbers": {
     "decimal": ",",
     "group": ".",
-    "minGrouping": 1,
+    "minGrouping": 2,
     "indian": false,
     "minus": "-",
     "percent": "%",
@@ -96,5 +96,5 @@
       "year": {"past": {"one": "{0} anno fa", "other": "{0} anni fa"}, "future": {"one": "tra {0} anno", "other": "tra {0} anni"}, "relative": {"0": "quest’anno", "1": "anno prossimo", "-1": "anno scorso"}}
     }
   },
-  "regions": {"CH": {"numbers": {"group": "’", "decimal": ".", "currencyBefore": true, "currencySpace": " "}}}
+  "regions": {"CH": {"numbers": {"group": "'", "decimal": ".", "currencyBefore": true, "currencySpace": " "}}}
 }

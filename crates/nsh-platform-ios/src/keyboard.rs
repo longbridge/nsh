@@ -297,7 +297,7 @@ fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         let Some(usage) = usage(&key) else {
             continue;
         };
-        let down = event(&key, usage, state, true);
+        let down = event(&press, &key, usage, state, true);
         // The same canonical stroke the app's keymap uses: HID-first
         // normalization would disagree on a layout whose character differs
         // from the US key's position.
@@ -365,7 +365,7 @@ fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
             continue;
         };
         let was_held = state.is_held(usage);
-        let up = event(&key, usage, state, false);
+        let up = event(&press, &key, usage, state, false);
         let stroke = crate::keymap::keystroke(&key);
         if listens || was_held {
             let mut reported = up;
@@ -428,16 +428,20 @@ fn flags_block_tab(key: &UIKey) -> bool {
     )
 }
 
-/// The key event of `key`'s press (`down`) or release.
-fn event(key: &UIKey, usage: u16, state: &Keyboard, down: bool) -> KeyEvent {
-    event_from(
+/// The key event of `press`'s key `key`, going down (`down`) or up. It is
+/// timed by the press's own time (`UIPress.timestamp`, seconds since the
+/// system started, as `UITouch.timestamp`), so a key and a touch compare.
+fn event(press: &UIPress, key: &UIKey, usage: u16, state: &Keyboard, down: bool) -> KeyEvent {
+    let mut event = event_from(
         usage,
         &key.characters().to_string(),
         &key.charactersIgnoringModifiers().to_string(),
         key.modifierFlags(),
         state,
         down,
-    )
+    );
+    event.timestamp = press.timestamp() * 1000.0;
+    event
 }
 
 /// [`event`] from what a `UIKey` reports, for the tests.
@@ -713,7 +717,8 @@ fn captures_tab(view: &NshView, target: &EventTarget, stroke: &Keystroke) -> boo
 /// `nshTabKeyCommand:`: the app's binding first, then the mounted capture
 /// (a captured Tab stays), else the normal traversal the priority command
 /// intercepted. A `UIKeyCommand` gives no HID usage, release or repeat, so
-/// the event has `code: ""`, `repeat: false`, and no `KeyUp` follows.
+/// the event has `code: ""`, `repeat: false`, the time it arrived, and
+/// no `KeyUp` follows.
 pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
     let Some(target) = view.keyboard_target() else {
         return;
@@ -738,6 +743,9 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         event.key = SharedString::new_static("Tab");
         event.modifiers = stroke.modifiers;
         event.repeat = false;
+        // A key command carries no press, so no time of its own: it is
+        // timed now, on the system uptime clock of `UITouch.timestamp`.
+        event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
         event.default_prevented = captured;
         target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(event));
     }
@@ -787,7 +795,7 @@ pub(crate) fn root_raw(
             continue;
         };
         let was_held = state.is_held(usage);
-        let mut reported = event(&key, usage, state, down);
+        let mut reported = event(&press, &key, usage, state, down);
         if down {
             state.down(usage);
         } else {
@@ -846,6 +854,9 @@ fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
     let scope = target
         .focus_scope(view)
         .unwrap_or_else(|| Retained::into_super(window));
+    if disables_subtree(&scope) {
+        return false;
+    }
     let mut stops = Vec::new();
     collect_stops(&scope, &mut stops);
     if stops.is_empty() {
@@ -909,10 +920,11 @@ fn has_responder(view: &UIView) -> bool {
 }
 
 /// The focus stops of `scope` in the native view tree's order: inputs that
-/// edit and visible `focusable` views.
+/// edit and visible `focusable` views. A disabled view takes its whole
+/// subtree out ([`disables_subtree`]).
 fn collect_stops(view: &UIView, stops: &mut Vec<Retained<UIView>>) {
     for sub in view.subviews() {
-        if sub.isHidden() || sub.alpha() <= 0.01 {
+        if sub.isHidden() || sub.alpha() <= 0.01 || disables_subtree(&sub) {
             continue;
         }
         if is_stop(&sub) && visible(&sub) {
@@ -931,6 +943,29 @@ pub(crate) fn stop_inside(touch: &UITouch, view: &UIView) -> bool {
             return false;
         }
         if is_stop(&v) {
+            return true;
+        }
+        current = v.superview();
+    }
+    false
+}
+
+/// Whether `view` is a `disabled` view: Tab and UIKit's focus engine pass
+/// over it and everything in it, the native inputs too, as the headless
+/// runner, the core's Tab walk, the GTK host and a browser's disabled
+/// `fieldset` do. `ref.focus()` moves the first responder directly and is
+/// not affected.
+fn disables_subtree(view: &UIView) -> bool {
+    view.downcast_ref::<NshView>()
+        .is_some_and(NshView::accessibility_disabled)
+}
+
+/// Whether a `disabled` ancestor of `view` ([`disables_subtree`]) takes it
+/// out of Tab and UIKit's focus engine.
+pub(crate) fn in_disabled_subtree(view: &UIView) -> bool {
+    let mut current = view.superview();
+    while let Some(v) = current {
+        if disables_subtree(&v) {
             return true;
         }
         current = v.superview();

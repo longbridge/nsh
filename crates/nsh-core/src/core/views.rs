@@ -17,7 +17,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use super::{
-    Core,
+    Core, NO_KEY,
     components::{Classes, Expanded, Instance, NewChild, Part, Placement},
 };
 use crate::{
@@ -76,7 +76,17 @@ pub(super) enum Patch {
         binding: Owner,
         count: u32,
         keys: Option<Rc<[u64]>>,
+        /// The binding's diff from the keys it read before (`None`: the
+        /// same rows), so the list does not compute it again.
+        diff: Option<RowsDiff>,
     },
+}
+
+/// A diff a list's binding already made: from keys `from` to the keys of
+/// its [`Patch::Rows`].
+pub(super) struct RowsDiff {
+    pub from: Rc<[u64]>,
+    pub diff: Option<Rc<crate::list_diff::ListDiff>>,
 }
 
 /// The queue the bindings of views push to.
@@ -525,10 +535,11 @@ impl<M: TextEngine> Core<M> {
                 binding,
                 count,
                 keys,
+                diff,
             } => {
                 // The list node can outlive the binding that queued these rows.
                 if binding.is_live() {
-                    self.set_list_rows(list, count, keys);
+                    self.set_list_rows(list, count, keys, diff);
                 }
             }
             Patch::NestedAttrs { host, attrs } => {
@@ -825,6 +836,25 @@ impl<M: TextEngine> Core<M> {
                     .all(|(&child, &id)| self.nodes[child as usize].id == id)
             })
         {
+            return;
+        }
+        // All of them new (a region's first rows, an `each` mounted): each
+        // goes right before the anchor, in order. Placed from the last, each
+        // would go before the one placed last and move every node placed
+        // so far: n rows moved n²/2 children.
+        if !nested
+            && nodes.iter().all(|&id| {
+                self.key(id)
+                    .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
+            })
+        {
+            for &child in &nodes {
+                let _ = self.apply_op(Op::Insert {
+                    parent,
+                    child,
+                    before,
+                });
+            }
             return;
         }
         for &child in nodes.iter().rev() {

@@ -136,7 +136,11 @@ pub(crate) struct Native {
     pub(crate) rect: Bounds<Points>,
     /// The child it is hosted directly above in the node's container (a
     /// lifted input's pad), or `None` for a subview of the node's view.
-    pub(crate) above: Option<Retained<NSView>>,
+    /// Weak: that child is the root of the subtree holding the input, so a
+    /// strong reference here would keep the whole subtree, the input and
+    /// its state included, alive after the child is deleted, and the
+    /// input's drop, which forgets this entry, would never run (#4473).
+    pub(crate) above: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Everything the mounter set on one view.
@@ -3228,7 +3232,7 @@ impl NshView {
 
     /// Where its layer is: its frame's origin, or with
     /// [`NshView::shift_layer`] the origin its shift puts it at.
-    fn layer_origin(&self) -> NSPoint {
+    pub(crate) fn layer_origin(&self) -> NSPoint {
         if self.ivars().layer_shifted.get() {
             self.placed_rect().origin
         } else {
@@ -4047,24 +4051,35 @@ impl NshView {
     /// at `rect` (the node's coordinates) for picking. A lifted input's pad
     /// lives here rather than among the node's subviews, so siblings stacked
     /// over the transformed subtree that holds the input stay over it.
+    /// Above an overlay shown in a panel of its own, it goes into that
+    /// panel ([`NshView::raised_container`]).
     pub(crate) fn set_raised(&self, view: &NSView, rect: Bounds<Points>, anchor: &NSView) {
         {
             let mut s = self.state_mut();
             match s.natives.iter_mut().find(|n| &*n.view == view) {
                 Some(n) => {
                     n.rect = rect;
-                    n.above = Some(Retained::from(anchor));
+                    n.above = Some(objc2::rc::Weak::new(anchor));
                 }
                 None => s.natives.push(Native {
                     view: Retained::from(view),
                     rect,
-                    above: Some(Retained::from(anchor)),
+                    above: Some(objc2::rc::Weak::new(anchor)),
                 }),
             }
         }
-        let container = self.container();
+        let container = self.raised_container(anchor);
         container.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, Some(anchor));
         view.setFrame(container_frame(self, rect));
+    }
+
+    /// Where a native raised directly above `anchor`, one of its children,
+    /// lives: the node's container, or for an overlay of this root view
+    /// moved into a panel of its own (`crate::popup`), the panel's host,
+    /// which has the container's coordinates. In the container, behind the
+    /// panel and in another window, the native would not show.
+    fn raised_container(&self, anchor: &NSView) -> Retained<NSView> {
+        crate::popup::host_of(self, anchor).unwrap_or_else(|| self.container())
     }
 
     /// Whether `view` is one of this view's natives raised into its
@@ -4078,24 +4093,25 @@ impl NshView {
 
     /// Puts each raised native back directly above its anchor: moving a
     /// child in the container (a reparent, an insert) can leave a pad below
-    /// it. A pad whose anchor left the container is taken out; placing its
-    /// input again hosts it anew.
+    /// it. A pad whose anchor left the container (or was freed) is taken
+    /// out; placing its input again hosts it anew.
     pub(crate) fn raise_natives(&self) {
-        let raised: Vec<(Retained<NSView>, Retained<NSView>, Bounds<Points>)> = self
+        type Raised = (Retained<NSView>, Option<Retained<NSView>>, Bounds<Points>);
+        let raised: Vec<Raised> = self
             .state()
             .natives
             .iter()
-            .filter_map(|n| {
-                n.above
-                    .as_ref()
-                    .map(|a| (n.view.clone(), a.clone(), n.rect))
-            })
+            .filter_map(|n| n.above.as_ref().map(|a| (n.view.clone(), a.load(), n.rect)))
             .collect();
         if raised.is_empty() {
             return;
         }
-        let container = self.container();
         for (view, anchor, rect) in raised {
+            let Some(anchor) = anchor else {
+                view.removeFromSuperview();
+                continue;
+            };
+            let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
                 continue;
@@ -4150,7 +4166,7 @@ impl NshView {
     }
 
     /// Whether `view` is hosted by this view: a subview of it or of its
-    /// container (a raised native).
+    /// container, or of the panel of one of its overlays (a raised native).
     fn hosts(&self, view: &NSView) -> bool {
         let Some(superview) = superview(view) else {
             return false;
@@ -4159,6 +4175,7 @@ impl NshView {
             || self
                 .container_view()
                 .is_some_and(|c| std::ptr::eq(&*superview, &*c))
+            || crate::popup::is_host_of(self, &superview)
     }
 
     /// Whether the pointer may target it (`pointerEvents` and visibility).
@@ -4261,6 +4278,14 @@ impl NshView {
     /// around it is `visibility: hidden`. `display: none` (an empty frame
     /// on each view it holds) hides no NSView, so AppKit's key view loop
     /// still holds them.
+    ///
+    /// A disabled view around it takes it out too, the fields in it
+    /// included: a disabled view's subtree is no stop of Tab, as in the
+    /// headless runner, the GTK host and a browser's disabled `fieldset`,
+    /// and a focus inside leaves it as it is disabled
+    /// ([`crate::input::release_hidden_focus`]). The view's own `disabled`
+    /// is left to its caller (a stop's [`nsh_core::ViewProps::focus_stop`],
+    /// an input's field).
     pub(crate) fn seen_by_keys(&self) -> bool {
         let size = self.state().frame.size;
         if size.width <= Points(0.0) || size.height <= Points(0.0) {
@@ -4268,8 +4293,14 @@ impl NshView {
         }
         let mut at = Some(self.clone());
         while let Some(view) = at {
-            if view.state().style.hidden || view.state().modal_exiting {
-                return false;
+            {
+                let state = view.state();
+                if state.style.hidden
+                    || state.modal_exiting
+                    || (state.props.accessibility.state.disabled && view != *self)
+                {
+                    return false;
+                }
             }
             at = view.parent_view();
         }

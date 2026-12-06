@@ -375,6 +375,21 @@ pub(crate) struct Prepared {
     /// Where lines go in extra width when Pango does not align them (no
     /// width set): 0 left, 0.5 center, 1 right.
     flush: f32,
+    /// Text with runs in fallback fonts: their rises depend on which run
+    /// starts each line ([`natural_line_heights`]), so they are measured
+    /// again for each width.
+    natural: Option<NaturalHeights>,
+    /// The layout width and text length the rises were measured for.
+    natural_for: Cell<(i32, i32)>,
+}
+
+/// What [`natural_line_heights`] measures the line heights from: the
+/// attributes without them, and its inputs.
+struct NaturalHeights {
+    attrs: pango::AttrList,
+    natural: Vec<(u32, u32, i32, i32)>,
+    placeholders: Vec<(u32, u32)>,
+    root_height: i32,
 }
 
 /// The text engine of one engine thread.
@@ -395,12 +410,15 @@ pub(crate) struct PangoTextEngine {
 /// height (`natural`: byte range, ascent and descent of the spans' own
 /// fonts), around the attachments' placeholders, which keep their own.
 ///
-/// Runs in fallback fonts (CJK, emoji) must not grow the line either: Pango
-/// spreads an absolute line height evenly above and below a run, so a face
-/// with other proportions would still stick out of the primary font's
-/// ascent or descent. Those runs get the line height that brings them
-/// inside. Finding them takes a layout pass, skipped for ASCII text (no
-/// fallback).
+/// Runs in fallback fonts (CJK, emoji) take exactly the primary font's box
+/// too: Pango spreads an absolute line height evenly above and below a run,
+/// so a face with other proportions would stick out of the primary font's
+/// ascent or descent, or (shrunk to fit) leave a line of fallback text
+/// alone shorter than its primary font with its baseline elsewhere. Those
+/// runs get the primary font's line height and a rise that moves their box
+/// onto its ascent and descent; glyphs are drawn on the line's baseline,
+/// so the rise moves only the box. Finding them takes a layout pass,
+/// skipped for ASCII text (no fallback).
 fn natural_line_heights(
     layout: &pango::Layout,
     attrs: &pango::AttrList,
@@ -412,8 +430,9 @@ fn natural_line_heights(
     if natural.is_empty() {
         return;
     }
-    // Byte range and line height of each run in a fallback face.
-    let mut fallbacks: Vec<(u32, u32, i32)> = Vec::new();
+    // Byte range, line height and rise of each run whose box is not the
+    // primary font's.
+    let mut fallbacks: Vec<(u32, u32, i32, i32)> = Vec::new();
     if !s.is_ascii() {
         let mut iter = layout.iter();
         loop {
@@ -424,11 +443,31 @@ fn natural_line_heights(
                 let on_placeholder = placeholders.iter().any(|&(a, b)| a < end && b > start);
                 let span = natural.iter().find(|&&(a, b, _, _)| start >= a && end <= b);
                 if let (false, Some(&(_, _, ascent, descent))) = (on_placeholder, span) {
-                    let metrics = item.analysis().font().metrics(None);
-                    let (a, d) = (metrics.ascent(), metrics.descent());
-                    if a > ascent || d > descent {
-                        let height = (2 * ascent - a + d).min(2 * descent - d + a).max(1);
-                        fallbacks.push((start, end, height));
+                    // The run's box as Pango places it (its glyphs' box,
+                    // moved by the baseline Pango aligns the line's runs
+                    // to), around the line's baseline.
+                    let (_, logical) = iter.run_extents();
+                    let (_, line) = iter.line_extents();
+                    let (_, own) = iter.line_readonly().map_or_else(
+                        || {
+                            (
+                                pango::Rectangle::new(0, 0, 0, 0),
+                                pango::Rectangle::new(0, 0, 0, 0),
+                            )
+                        },
+                        |l| l.extents(),
+                    );
+                    let baseline = line.y() - own.y();
+                    let above = baseline - logical.y();
+                    let below = logical.y() + logical.height() - baseline;
+                    if (above, below) != (ascent, descent) {
+                        // Pango moves the box up by half the leading; the
+                        // rise moves it onto the primary font's box,
+                        // moved the same way.
+                        let height = (ascent + descent).max(root_height);
+                        let target = ascent + (height - ascent - descent) / 2;
+                        let rise = target - above - (height - above - below) / 2;
+                        fallbacks.push((start, end, ascent + descent, rise));
                     }
                 }
             }
@@ -450,7 +489,7 @@ fn natural_line_heights(
         let mut cuts: Vec<(u32, u32)> = placeholders
             .iter()
             .copied()
-            .chain(fallbacks.iter().map(|&(a, b, _)| (a, b)))
+            .chain(fallbacks.iter().map(|&(a, b, _, _)| (a, b)))
             .filter(|&(a, b)| a < end && b > start)
             .collect();
         cuts.sort_unstable();
@@ -460,8 +499,14 @@ fn natural_line_heights(
             from = from.max(b);
         }
     }
-    for &(start, end, height) in &fallbacks {
+    for &(start, end, height, rise) in &fallbacks {
         insert(start, end, height);
+        if rise != 0 {
+            let mut attr = pango::AttrInt::new_rise(rise);
+            attr.set_start_index(start);
+            attr.set_end_index(end);
+            attrs.insert(attr);
+        }
     }
     // The layout holds this very list (not a copy), so setting it again
     // would compare equal and change nothing: unset it first.
@@ -682,6 +727,32 @@ impl PangoTextEngine {
 
     /// Sets `p`'s layout up for `width` (`None`: unbounded) and returns
     /// how many of its lines show.
+    /// Measures the fallback runs' rises again when the lines may start
+    /// with other runs than when they were measured (another width).
+    fn refresh_natural(p: &Prepared) {
+        let Some(n) = &p.natural else {
+            return;
+        };
+        let layout = &p.layout;
+        let key = (layout.width(), layout.text().len() as i32);
+        if p.natural_for.replace(key) == key {
+            return;
+        }
+        let Some(attrs) = n.attrs.copy() else {
+            return;
+        };
+        layout.set_attributes(Some(&attrs));
+        let text = layout.text();
+        natural_line_heights(
+            layout,
+            &attrs,
+            &text,
+            &n.natural,
+            &n.placeholders,
+            n.root_height,
+        );
+    }
+
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
         let layout = &p.layout;
         let ellipsize = p.max_lines > 0 && p.ellipsize != pango::EllipsizeMode::None;
@@ -700,6 +771,7 @@ impl PangoTextEngine {
                 pango::EllipsizeMode::None
             });
             layout.set_height(if p.no_wrap { -1 } else { -(p.max_lines as i32) });
+            Self::refresh_natural(p);
         } else {
             if p.joined.replace(false)
                 && let Some(text) = &p.paragraphs
@@ -708,6 +780,7 @@ impl PangoTextEngine {
             }
             layout.set_ellipsize(pango::EllipsizeMode::None);
             layout.set_height(-1);
+            Self::refresh_natural(p);
             if ellipsize
                 && layout.line_count() > p.max_lines as i32
                 && let Some(text) = &p.paragraphs
@@ -955,8 +1028,22 @@ impl TextEngine for PangoTextEngine {
             attachments.push((start as u32, top.0));
             attachment_extents.push((a.index, a.width.0));
         }
+        if let Some(locale) = text.locale {
+            let lang = pango::Language::from_string(locale.as_str());
+            attrs.insert(pango::AttrLanguage::new(&lang));
+        }
         layout.set_attributes(Some(&attrs));
+        let base = (!s.is_ascii() && !natural.is_empty())
+            .then(|| attrs.copy())
+            .flatten();
         natural_line_heights(&layout, &attrs, s, &natural, &placeholders, root_height);
+        let natural = base.map(|attrs| NaturalHeights {
+            attrs,
+            natural,
+            placeholders,
+            root_height,
+        });
+        let natural_for = Cell::new((layout.width(), layout.text().len() as i32));
         let flush = match alignment {
             pango::Alignment::Center => 0.5,
             pango::Alignment::Right => 1.0,
@@ -976,6 +1063,8 @@ impl TextEngine for PangoTextEngine {
                 EllipsizeMode::Clip => pango::EllipsizeMode::None,
             },
             no_wrap: text.no_wrap,
+            natural_for,
+            natural,
             paragraphs: (text.max_lines > 0
                 && text.ellipsize != EllipsizeMode::Clip
                 && s.contains(['\n', '\r', '\u{2029}']))
@@ -3700,6 +3789,61 @@ mod fallback_tests {
         let latin = h("Grace");
         assert_eq!(h("Grace你好世界"), latin, "CJK");
         assert_eq!(h("Grace😀"), latin, "emoji");
+    }
+
+    /// A line of fallback text alone (no run in the primary font) is as
+    /// tall as the primary font's, with the same baseline, so it lines up
+    /// with Latin or mixed text beside it; in mixed text the fallback
+    /// glyphs stay on the line's baseline.
+    #[test]
+    fn fallback_only_lines_keep_the_primary_box() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let line = |s: &str| {
+            let prepared = engine.prepare(&one(s));
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            let runs: Vec<f32> = layout.runs.iter().map(|r| r.baseline).collect();
+            (size.height, layout.lines[0].baseline, runs)
+        };
+        let (height, baseline, _) = line("Grace");
+        for s in ["主会话", "😀", "你好世界"] {
+            let (h, b, runs) = line(s);
+            assert_eq!(h, height, "{s} height");
+            assert_eq!(b, baseline, "{s} baseline");
+            assert!(runs.iter().all(|&r| r == baseline), "{s} runs");
+        }
+        let (h, b, runs) = line("机器 macbook");
+        assert_eq!((h, b), (height, baseline), "mixed");
+        assert!(runs.iter().all(|&r| r == baseline), "mixed runs");
+    }
+
+    /// Pango aligns a line's runs to the baseline of the run that starts
+    /// it, so the boxes are measured again when wrapping changes which run
+    /// that is: every wrapped line still takes the primary font's box.
+    #[test]
+    fn wrapped_fallback_lines_keep_the_primary_box() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let one_line = {
+            let prepared = engine.prepare(&one("Grace"));
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let line = &layout.downcast::<LinuxLayout>().unwrap().lines[0];
+            (line.info.height, line.baseline - line.info.y.0)
+        };
+        for s in ["Grace 你好世界", "你好世界 Grace", "机器 macbook 主会话"] {
+            let prepared = engine.prepare(&one(s));
+            let natural = engine.measure(&prepared, None);
+            for width in [natural.width.0 * 0.6, natural.width.0 + 1.0] {
+                let size = engine.measure(&prepared, Some(Points(width)));
+                let layout = engine.layout(&prepared, size);
+                let lines = &layout.downcast::<LinuxLayout>().unwrap().lines;
+                for line in lines.iter() {
+                    let got = (line.info.height, line.baseline - line.info.y.0);
+                    assert_eq!(got, one_line, "{s} at {width}, {} lines", lines.len());
+                }
+            }
+        }
     }
     /// The core shares measurements between the widths from a text's widest
     /// line to the one measured (`breaks_lines_greedily`): each of them

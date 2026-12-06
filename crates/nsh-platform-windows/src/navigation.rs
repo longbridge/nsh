@@ -598,9 +598,9 @@ impl Motion {
     /// upper side, the views at rest.
     fn add_overlay(&mut self, surface: &Surface, shader: &nsh_core::NavShader) {
         // Without a GPU device it keeps its own motion.
-        if surface.shader_renderer().is_none() {
+        let Some(renderer) = surface.shader_renderer() else {
             return;
-        }
+        };
         let rest = |v: &NshView| {
             set_shift(v, (0.0, 0.0));
             set_fade(v, 1.0);
@@ -657,16 +657,13 @@ impl Motion {
         ) else {
             return;
         };
-        let Some(item) = crate::shader::NavItem::new(
-            surface,
+        let item = Rc::new(crate::shader::NavItem::new(
+            renderer,
             &shader.layer,
             (lower, top),
             shader.duration,
             reverse,
-        ) else {
-            return;
-        };
-        let item = Rc::new(item);
+        ));
         let frame = host.state().frame;
         let layer = layer_view();
         set_frame(
@@ -1593,6 +1590,9 @@ pub(crate) fn device_lost(surface: &Rc<Surface>) {
 
 /// `NavShader`: how page or dialog `id` comes and goes through a shader.
 pub(crate) fn nav_shader(surface: &Rc<Surface>, id: NodeId, shader: Option<nsh_core::NavShader>) {
+    if shader.is_some() {
+        let _ = surface.shader_renderer();
+    }
     let mut nav = surface.nav.borrow_mut();
     // A new page or dialog may take a deleted one's id: its shader stays.
     nav.deleted.retain(|&d| d != id);
@@ -1830,7 +1830,7 @@ mod tests {
     /// A root that counts as attached to a surface, and views under it.
     fn root() -> NshView {
         let root = NshView::new(ROOT_ID, ViewKind::View);
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         root
     }
 

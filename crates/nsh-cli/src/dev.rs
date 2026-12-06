@@ -28,6 +28,9 @@ const DEBOUNCE: Duration = Duration::from_millis(30);
 pub(crate) struct DevSession {
     entry: PathBuf,
     src_dir: PathBuf,
+    /// The app's directory (`nsh.json`, `locales/`, assets), which may
+    /// sit above `src_dir` when `nsh.json` names `"entry"`.
+    app_dir: PathBuf,
     /// Directories `nsh.json`'s `"watch"` skips: events inside them are
     /// not the app's.
     watch_ignored: Vec<PathBuf>,
@@ -41,9 +44,12 @@ pub(crate) struct DevSession {
     /// computed against it.
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
     /// Files read by the last good build (imports may be outside the app).
-    watch_files: std::cell::RefCell<Vec<PathBuf>>,
+    watch_files: std::cell::RefCell<HashSet<PathBuf>>,
     /// Good builds so far: the first one is "built", the next "rebuilt".
     builds: Cell<u32>,
+    /// Whether the last build failed; when true, fall back to directory-level
+    /// source matching so creating a missing imported file recovers.
+    build_failed: Cell<bool>,
     /// A Rust app (`nsh.json` `"root"`): nothing to bundle, the hosts run
     /// its root; the session serves its assets, its web page and its logs.
     rust_root: bool,
@@ -126,6 +132,7 @@ impl DevSession {
         let session = DevSession {
             entry,
             src_dir,
+            app_dir,
             watch_ignored,
             release,
             app_id: app_id.map(str::to_owned),
@@ -134,6 +141,7 @@ impl DevSession {
             hot: Default::default(),
             watch_files: Default::default(),
             builds: Cell::new(0),
+            build_failed: Cell::new(false),
             rust_root,
             _attach: attach,
         };
@@ -240,6 +248,10 @@ impl DevSession {
             }
         }
         let mut imported_dirs = HashSet::new();
+        if self.app_dir != self.src_dir && imported_dirs.insert(self.app_dir.clone()) {
+            watcher.watch(&self.app_dir, RecursiveMode::NonRecursive)?;
+            ui::debug(format!("watching {}", ui::path(&self.app_dir)));
+        }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
         loop {
             if ui::stop_requested() || stop()? {
@@ -268,7 +280,7 @@ impl DevSession {
                 }
                 continue;
             }
-            if !is_source(&event, &self.src_dir, &self.watch_ignored) {
+            if !self.should_rebuild(&event) {
                 continue;
             }
             // A Rust change saved with this one (a checkout, a formatter)
@@ -369,7 +381,8 @@ impl DevSession {
             match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
-                    self.watch_files.replace(built.watch_files.clone());
+                    self.watch_files
+                        .replace(built.watch_files.iter().cloned().collect());
                     self.serve_assets(&built);
                     let capabilities = built.capabilities_json();
                     let summary = self.summary(&built);
@@ -398,7 +411,8 @@ impl DevSession {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
-                self.watch_files.replace(built.watch_files.clone());
+                self.watch_files
+                    .replace(built.watch_files.iter().cloned().collect());
                 self.serve_assets(&built);
                 let summary = self.summary(&built);
                 // Other capabilities: the app starts again under them.
@@ -460,6 +474,7 @@ impl DevSession {
 
     /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
+        self.build_failed.set(false);
         let entry = ui::path(&self.entry);
         let builds = self.builds.get();
         self.builds.set(builds + 1);
@@ -475,9 +490,21 @@ impl DevSession {
     }
 
     fn failed(&self, err: build::BuildError) {
+        self.build_failed.set(true);
         let plain = err.plain.clone();
         ui::report(&err.into_error(&self.entry));
         self.server.publish_error(plain);
+    }
+
+    fn should_rebuild(&self, event: &notify::Event) -> bool {
+        should_rebuild(
+            event,
+            &self.src_dir,
+            &self.app_dir,
+            &self.watch_ignored,
+            &self.watch_files.borrow(),
+            self.build_failed.get(),
+        )
     }
 }
 
@@ -675,16 +702,93 @@ fn rust_changed_until(
     false
 }
 
-fn is_source(event: &notify::Event, root: &Path, ignored: &[PathBuf]) -> bool {
-    event.paths.iter().any(|p| {
-        !p.components()
-            .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-            && !in_nested_checkout(root, p)
-            && !ignored.iter().any(|dir| p.starts_with(dir))
-            && matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx" | "js" | "jsx" | "json")
-            )
+/// Normalizes an event path so deletions and renames match canonical entries in
+/// `watch_files` even when the leaf path no longer exists on disk.
+fn normalize_event_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut canonical) = dunce::canonicalize(parent)
+        {
+            for part in missing.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+        || in_nested_checkout(root, path)
+        || ignored.iter().any(|dir| path.starts_with(dir))
+}
+
+fn is_source_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json")
+    )
+}
+
+fn is_locale_path(path: &Path, app_dir: &Path) -> bool {
+    path.starts_with(app_dir.join("locales"))
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml" | "json" | "toml")
+        )
+}
+
+fn is_app_config(path: &Path, src_dir: &Path, app_dir: &Path) -> bool {
+    path == app_dir.join("nsh.json")
+        || path == src_dir.join("nsh.json")
+        || path == app_dir.join("nsh.lock")
+}
+
+/// Decides whether `event` should trigger a JS/TSX rebuild.
+///
+/// After a successful build (`!build_failed && !watch_files.is_empty()`), only
+/// exact recorded bundler inputs, app configuration files, and `locales/` files
+/// rebuild so unimported scripts or test fixtures in the same directory do not
+/// reload the app. After a build error, matching widens to any non-ignored
+/// source extension so creating a missing import recovers automatically.
+fn should_rebuild(
+    event: &notify::Event,
+    src_dir: &Path,
+    app_dir: &Path,
+    ignored: &[PathBuf],
+    watch_files: &HashSet<PathBuf>,
+    build_failed: bool,
+) -> bool {
+    let filter_by_inputs = !build_failed && !watch_files.is_empty();
+    event.paths.iter().any(|raw| {
+        let path = normalize_event_path(raw);
+        if is_excluded_path(raw, src_dir, ignored) || is_excluded_path(&path, src_dir, ignored) {
+            return false;
+        }
+        if is_app_config(&path, src_dir, app_dir)
+            || is_app_config(raw, src_dir, app_dir)
+            || is_locale_path(&path, app_dir)
+            || is_locale_path(raw, app_dir)
+        {
+            return true;
+        }
+        if filter_by_inputs {
+            watch_files.contains(&path) || watch_files.contains(raw)
+        } else {
+            is_source_extension(&path)
+        }
     })
 }
 
@@ -974,32 +1078,48 @@ mod tests {
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
         };
         let no_ignored: Vec<std::path::PathBuf> = Vec::new();
-        assert!(super::is_source(
+        let no_watch_files = std::collections::HashSet::new();
+        assert!(super::should_rebuild(
             &saved(dir.join("App.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("src/view.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(nested.join("App.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(nested.join("src/view.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
         // The app's own `.git` is not a checkout below it.
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("App.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
         // What `watch.ignore` names is skipped, however it is spelled.
         let ignored = super::ignored_dirs(
@@ -1018,22 +1138,266 @@ mod tests {
                 dir.join(".worktrees/feature")
             ]
         );
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(dir.join("vendor/lib.ts")),
             &dir,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(dir.join("third/jpeg/turbo.ts")),
             &dir,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("third/png.ts")),
             &dir,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watcher_filters_unimported_files_and_recovers_after_failed_builds() {
+        use std::collections::HashSet;
+
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind, RemoveKind},
+        };
+
+        let raw_root =
+            std::env::temp_dir().join(format!("nsh-watch-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw_root);
+        let raw_app = raw_root.join("app");
+        let raw_sub = raw_app.join("nested");
+        let raw_shared = raw_root.join("shared");
+        std::fs::create_dir_all(&raw_sub).unwrap();
+        std::fs::create_dir_all(&raw_shared).unwrap();
+        std::fs::create_dir_all(raw_app.join("locales")).unwrap();
+        std::fs::create_dir_all(raw_app.join("tests/fixture")).unwrap();
+        std::fs::write(raw_app.join("App.tsx"), "export {};\n").unwrap();
+        std::fs::write(raw_sub.join("dep.ts"), "export const dep = 1;\n").unwrap();
+        std::fs::write(raw_shared.join("used.ts"), "export const used = 1;\n").unwrap();
+        std::fs::write(raw_shared.join("unused.ts"), "export const unused = 1;\n").unwrap();
+        std::fs::write(raw_app.join("logo.png"), b"png").unwrap();
+
+        let app_dir = dunce::canonicalize(&raw_app).unwrap();
+        let src_dir = app_dir.clone();
+        let watch_files: HashSet<std::path::PathBuf> = [
+            dunce::canonicalize(raw_app.join("App.tsx")).unwrap(),
+            dunce::canonicalize(raw_sub.join("dep.ts")).unwrap(),
+            dunce::canonicalize(raw_shared.join("used.ts")).unwrap(),
+            dunce::canonicalize(raw_app.join("logo.png")).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+
+        let modified = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let created = |path: std::path::PathBuf| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+        };
+        let removed = |path: std::path::PathBuf| {
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+
+        // Unimported scripts, fixtures, and sibling files do not trigger.
+        for path in [
+            raw_app.join("tests/unused.ts"),
+            raw_app.join("scripts/build.ts"),
+            raw_app.join("generated/probe.js"),
+            raw_app.join("target/info.json"),
+            raw_app.join("tests/fixture/nsh.json"),
+            raw_shared.join("unused.ts"),
+            raw_app.clone(),
+        ] {
+            assert!(
+                !super::should_rebuild(
+                    &modified(path.clone()),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    false
+                ),
+                "unexpected rebuild for {}",
+                path.display()
+            );
+        }
+
+        // Imported sources, assets, configs, and new locale files trigger.
+        for event in [
+            modified(raw_app.join("App.tsx")),
+            modified(raw_shared.join("used.ts")),
+            modified(raw_app.join("logo.png")),
+            created(raw_app.join("nsh.json")),
+            created(raw_app.join("locales/fr.yml")),
+        ] {
+            assert!(
+                super::should_rebuild(&event, &src_dir, &app_dir, &no_ignored, &watch_files, false),
+                "expected rebuild for {event:?}"
+            );
+        }
+        assert!(!super::should_rebuild(
+            &created(raw_app.join("locales/README.md")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            false,
+        ));
+
+        // Deleting an imported file (or its parent directory) still matches
+        // its canonical entry in `watch_files` even via non-canonical paths.
+        std::fs::remove_dir_all(&raw_sub).unwrap();
+        assert!(super::should_rebuild(
+            &removed(raw_sub.join("dep.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            false,
+        ));
+        assert!(!super::should_rebuild(
+            &removed(raw_app.join("tests/unused.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            false,
+        ));
+
+        // After a build failure, newly created source files trigger recovery
+        // while ignored paths and non-source files stay skipped.
+        assert!(super::should_rebuild(
+            &created(raw_app.join("missing-import.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+        assert!(!super::should_rebuild(
+            &created(raw_app.join("README.md")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+        assert!(!super::should_rebuild(
+            &created(raw_app.join(".nsh/types/nsh/index.d.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+
+        let _ = std::fs::remove_dir_all(&raw_root);
+    }
+
+    #[test]
+    fn dev_session_filters_by_watch_files_and_recovers_across_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind, RemoveKind},
+        };
+
+        for release in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-dev-watch-lifecycle-{release}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("tests")).unwrap();
+            std::fs::create_dir_all(dir.join("locales")).unwrap();
+            std::fs::write(
+                dir.join("nsh.json"),
+                r#"{
+                    "name": "Watch lifecycle",
+                    "theme": "theme.json",
+                    "resolve": { "alias": { "./label": "./active-label.ts" } }
+                }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("theme.json"),
+                r#"{"cssVars":{"theme":{},"light":{},"dark":{}}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("locales/en.json"), r#"{"hello":"Hello"}"#).unwrap();
+            std::fs::write(dir.join("label.ts"), "export const label = 'shadowed';\n").unwrap();
+            std::fs::write(
+                dir.join("active-label.ts"),
+                "export const label = 'active';\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("tests/unused.ts"), "export const unused = true;\n").unwrap();
+            let entry = dir.join("App.tsx");
+            let initial_app = "import { mount, Text } from 'nsh';\n\
+                import { label } from './label';\n\
+                mount(() => <Text>{label}</Text>);\n";
+            std::fs::write(&entry, initial_app).unwrap();
+
+            let session =
+                super::DevSession::start(&entry, super::Listen::new(0, false), release, None, None)
+                    .unwrap();
+            assert!(!session.build_failed.get());
+
+            let modified = |path: std::path::PathBuf| {
+                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+            };
+            let removed = |path: std::path::PathBuf| {
+                Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)
+            };
+            let created = |path: std::path::PathBuf| {
+                Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+            };
+
+            assert!(!session.should_rebuild(&modified(dir.join("tests/unused.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("label.ts"))));
+            assert!(session.should_rebuild(&modified(dir.join("active-label.ts"))));
+            assert!(session.should_rebuild(&modified(dir.join("nsh.json"))));
+            assert!(session.should_rebuild(&modified(dir.join("theme.json"))));
+            assert!(session.should_rebuild(&modified(dir.join("locales/en.json"))));
+            assert!(session.should_rebuild(&created(dir.join("locales/ja.yml"))));
+
+            std::fs::remove_file(dir.join("active-label.ts")).unwrap();
+            assert!(session.should_rebuild(&removed(dir.join("active-label.ts"))));
+
+            // Point App.tsx at a missing module so the rebuild fails, then verify
+            // creating the missing file triggers recovery and restores strict filtering.
+            std::fs::write(&entry, initial_app.replace("./label", "./new-label")).unwrap();
+            session.rebuild();
+            assert!(session.build_failed.get());
+
+            std::fs::write(
+                dir.join("new-label.ts"),
+                "export const label = 'recovered';\n",
+            )
+            .unwrap();
+            assert!(session.should_rebuild(&created(dir.join("new-label.ts"))));
+
+            session.rebuild();
+            assert!(!session.build_failed.get());
+            assert!(session.should_rebuild(&modified(dir.join("new-label.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("tests/unused.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("active-label.ts"))));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

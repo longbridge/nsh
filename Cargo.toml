@@ -283,8 +283,22 @@ webpki-roots = "0.26"
 
 rolldown = "=1.2.13"
 rolldown_common = "=1.2.13"
+# These five `rolldown_*` leaf crates lack an `oxc` dependency to anchor them
+# via `oxc = "=0.153.0"`, so unlocked builds float them to `1.2.14+` or `1.3+`
+# (e.g. `1.3+` removed `rolldown_std_utils::representative_file_name_for_preserve_modules`).
+rolldown_devtools = "=1.2.13"
+rolldown_devtools_action = "=1.2.13"
+rolldown_error = "=1.2.13"
+rolldown_fs = "=1.2.13"
+rolldown_sourcemap = "=1.2.13"
+rolldown_std_utils = "=1.2.13"
+rolldown_tracing = "=1.2.13"
 string_wizard = { version = "=1.2.13", features = ["sourcemap"] }
 oxc = { version = "=0.153.0", features = ["transformer", "codegen", "semantic", "ast_visit"] }
+# `rolldown_resolver 1.2.13` constructs `oxc_resolver::ResolveOptions` via struct
+# literal and lacks fields added in 11.25+, breaking unlocked `cargo install`
+# and downstream `bundle` consumers without this exact pin.
+oxc_resolver = { version = "=11.24.3", default-features = false }
 
 # Apple bindings: default features off. The defaults pull in every header
 # and link frameworks we never use (CloudKit, CoreData, Metal, ...), which
@@ -356,6 +370,8 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIOrientation",
   "UIPresentationController",
   "UIViewControllerTransitionCoordinator",
+  "UIViewControllerTransition",
+  "UIZoomTransitionOptions",
   "UIAccessibility",
   "UIAccessibilityConstants",
   "UIAction",
@@ -398,6 +414,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "NSLayoutConstraint",
   "NSText",
   "NSTextContainer",
+  "NSTextStorage",
   "UIActivityIndicatorView",
   "UIApplication",
   "UIColor",

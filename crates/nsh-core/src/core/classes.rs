@@ -12,7 +12,7 @@
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
 use crate::{
     element::JsEvent,
-    geometry::{Points, Size},
+    geometry::{Corners, Points, Size},
     mount::MountItem,
     ops::{EventKind, EventPayload, NodeId, ResizeMode},
     platform::{Appearance, ColorScheme, InputModality},
@@ -883,10 +883,10 @@ impl<M: TextEngine> Core<M> {
     /// classes read none sends nothing.
     pub(super) fn set_projected_data(&mut self, key: Key, data: Box<[&'static str]>) {
         let node = &mut self.nodes[key as usize];
-        if node.data == data {
+        if node.rare().data == data {
             return;
         }
-        node.data = data;
+        node.set_rare(data, |r| &mut r.data);
         let Some(classes) = node.classes.clone() else {
             return;
         };
@@ -906,7 +906,10 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let has = node.parent != NO_KEY
             && !node.inline
-            && self.nodes[node.parent as usize].child_perspective.is_some()
+            && self.nodes[node.parent as usize]
+                .rare()
+                .child_perspective
+                .is_some()
             && node.view_style.transform.ops().iter().any(|op| {
                 matches!(
                     op.kind,
@@ -929,8 +932,19 @@ impl<M: TextEngine> Core<M> {
         if parent == NO_KEY || node.inline {
             return style;
         }
+        if node.rare().parent_corners {
+            let (corners, continuous) = self.inner_corners(node.parent);
+            style.corner_radius = Corners {
+                top_left: Some(corners.top_left),
+                top_right: Some(corners.top_right),
+                bottom_right: Some(corners.bottom_right),
+                bottom_left: Some(corners.bottom_left),
+            };
+            style.continuous_corners = continuous;
+        }
         let parent = &self.nodes[parent as usize];
         let Some(distance) = parent
+            .rare()
             .child_perspective
             .filter(|_| self.perspective_steps(key) > 0)
         else {
@@ -1513,7 +1527,7 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected != 0 || n.passed_hover || !n.data.is_empty())
+            if (n.states | n.projected != 0 || n.passed_hover || !n.rare().data.is_empty())
                 && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
             {
                 break;
@@ -1780,7 +1794,7 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .is_some_and(|c| c.groups().iter().any(|g| **g == *name))
             {
-                return &node.data;
+                return &node.rare().data;
             }
             k = node.parent;
         }
@@ -1855,10 +1869,10 @@ impl<M: TextEngine> Core<M> {
     fn finish_restyle_metadata(&mut self, key: Key, pos: u8, positional: bool) {
         let node = &mut self.nodes[key as usize];
         node.spaced = false;
-        node.color_used = node.inherited_color;
+        node.color_used = node.inherits.color;
         let cleared_ch = node.reads_ch;
         node.reads_ch = false;
-        node.resting_fill = None;
+        node.set_rare(None, |r| &mut r.resting_fill);
         node.position_used = if positional { pos } else { 0 };
         let parent = node.parent;
         if cleared_ch {
@@ -1881,9 +1895,9 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &self.nodes[key as usize];
         if key == self.root
-            || !node.inline_style.is_empty()
+            || !node.rare().inline_style.is_empty()
             || node.direction.is_some()
-            || node.insets.is_some()
+            || node.rare().insets.is_some()
             || node.kind == Kind::Input
         {
             return false;
@@ -1913,7 +1927,7 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &self.nodes[key as usize];
         let positional = pos != 0 && node.parent != NO_KEY;
-        let inherited_color = node.inherited_color;
+        let inherited_color = node.inherits.color;
         let rtl = self.resolved_rtl(key);
         let cache_key = ResolvedKey::new(
             &classes,
@@ -2037,7 +2051,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.spaced = spaced;
         // The color it is styled with (`currentColor`, `sync_colors`).
-        node.color_used = node.inherited_color;
+        node.color_used = node.inherits.color;
         // CSS's `ch` (`max-w-prose`): the `0` of the font it inherits, or of
         // its own once its classes set one.
         let reads_ch = self.nodes[key as usize]
@@ -2100,7 +2114,7 @@ impl<M: TextEngine> Core<M> {
                 rest.view.background_color
             })
             .filter(|&fill| fill != style.view.background_color);
-        self.nodes[key as usize].resting_fill = resting;
+        self.nodes[key as usize].set_rare(resting, |r| &mut r.resting_fill);
         style.node_props(&mut props);
         self.set_class_props(key, props);
         let id = self.nodes[key as usize].id;
@@ -2148,7 +2162,7 @@ impl<M: TextEngine> Core<M> {
         self.ch_styled.clear();
     }
 
-    /// The nodes queued by [`Self::inherit_color`] are styled again where
+    /// The nodes queued by [`Self::inherit`] are styled again where
     /// the text color they inherit is not the one they were styled with.
     pub(super) fn sync_colors(&mut self) {
         if self.color_changed.is_empty() {
@@ -2162,7 +2176,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             node.color_queued = false;
-            if node.inherited_color != node.color_used {
+            if node.inherits.color != node.color_used {
                 self.restyle(key);
             }
         }
@@ -2219,7 +2233,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(classes) = node.classes.clone() {
             let group = |name: &str| self.group_states(key, name);
             let data = |group: Option<&str>, name: &str| match group {
-                None => node.data.contains(&name),
+                None => node.rare().data.contains(&name),
                 Some(group) => self.group_data(key, group).contains(&name),
             };
             let pos = if classes.deps() & deps::POSITION != 0 {
@@ -2240,10 +2254,10 @@ impl<M: TextEngine> Core<M> {
                 position: pos,
                 group: &group,
             };
-            let inline = &node.inline_style;
+            let inline = &node.rare().inline_style;
             let has_inline = !inline.is_empty();
             let current = crate::tailwind::CurrentColor {
-                inherited: node.inherited_color,
+                inherited: node.inherits.color,
                 inline: if has_inline {
                     inline_color(inline)
                 } else {
@@ -2297,57 +2311,14 @@ impl<M: TextEngine> Core<M> {
             // at before are no longer kept up to date (`known_position`).
             self.nodes[key as usize].position_used = 0;
             let node = &self.nodes[key as usize];
-            let current = inline_color(&node.inline_style)
-                .or(node.inherited_color)
+            let current = inline_color(&node.rare().inline_style)
+                .or(node.inherits.color)
                 .unwrap_or(Color::BLACK);
-            node.inline_style.apply_defaults(style, current);
-            node.inline_style.apply(style);
+            node.rare().inline_style.apply_defaults(style, current);
+            node.rare().inline_style.apply(style);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));
-            }
-        }
-    }
-
-    /// `key`'s children inherit text color `color` (`None`: React Native's
-    /// black) from it: those whose `currentColor` it changes are styled
-    /// again, and the change goes on below those that set no color of their
-    /// own.
-    pub(super) fn inherit_color(&mut self, key: Key, color: Option<Color>) {
-        let stack = self.nodes[key as usize].children.clone();
-        self.pass_color(stack, color);
-    }
-
-    /// [`Self::inherit_color`] for `key` itself, which joined a parent
-    /// passing `color`.
-    pub(super) fn inherit_color_from(&mut self, key: Key, color: Option<Color>) {
-        self.pass_color(vec![key], color);
-    }
-
-    fn pass_color(&mut self, mut stack: Vec<Key>, color: Option<Color>) {
-        while let Some(k) = stack.pop() {
-            let node = &mut self.nodes[k as usize];
-            if node.inherited_color == color {
-                continue;
-            }
-            node.inherited_color = color;
-            // Styled again as the commit starts, where the color it was
-            // styled with is not the one it inherits then (a subtree built
-            // from the inside out passes through several).
-            if !node.color_queued
-                && (node.inline_style.reads_current_color()
-                    || node
-                        .classes
-                        .as_ref()
-                        .is_some_and(|c| c.deps() & deps::CURRENT_COLOR != 0))
-            {
-                node.color_queued = true;
-                let id = node.id;
-                self.color_changed.push((k, id));
-            }
-            let node = &self.nodes[k as usize];
-            if node.text_style.color.is_none() {
-                stack.extend_from_slice(&node.children);
             }
         }
     }
@@ -2557,13 +2528,13 @@ impl<M: TextEngine> Core<M> {
         if paragraph && kind == Kind::Text {
             self.mark_text_block(key);
         }
-        if (old.no_wrap != props.no_wrap
+        if old.no_wrap != props.no_wrap
             || old.selectable != props.selectable
             || selection
-            || old.pretty != props.pretty)
-            && kind != Kind::Text
+            || old.pretty != props.pretty
         {
-            // The texts inside inherit them.
+            // The texts inside inherit them (a text's, those inside its
+            // attachments).
             self.mark_inheriting_text(key);
         }
         if pointer {
@@ -2585,5 +2556,56 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+}
+
+impl<M: TextEngine> Core<M> {
+    /// The corners of what is inside `key`'s borders and padding: each of
+    /// its radii less the wider of the insets beside it (CSS's content
+    /// edge, with one radius a corner), so a box filling it clips as its
+    /// rounded border does. A view whose own corners follow its parent
+    /// ([`crate::Prop::ParentCorners`]) passes its parent's on.
+    fn inner_corners(&self, key: Key) -> (Corners<Points>, bool) {
+        let node = &self.nodes[key as usize];
+        let view = &node.view_style;
+        let (radii, continuous) = if node.rare().parent_corners && node.parent != NO_KEY {
+            self.inner_corners(node.parent)
+        } else {
+            let c = view.corner_radius;
+            let r = |r: Option<Points>| r.unwrap_or(view.border_radius);
+            let radii = Corners {
+                top_left: r(c.top_left),
+                top_right: r(c.top_right),
+                bottom_right: r(c.bottom_right),
+                bottom_left: r(c.bottom_left),
+            };
+            (radii, view.continuous_corners)
+        };
+        let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
+            taffy::CompactLength::LENGTH_TAG => p.into_raw().value().max(0.0),
+            _ => 0.0,
+        };
+        let padding = node
+            .layout
+            .map(|l| self.layout.style(l).padding)
+            .or_else(|| node.base_layout.as_deref().map(|s| s.padding));
+        let w = view.borders.widths;
+        let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
+            border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
+        };
+        let (top, right, bottom, left) = (
+            side(w.top, |p| p.top),
+            side(w.right, |p| p.right),
+            side(w.bottom, |p| p.bottom),
+            side(w.left, |p| p.left),
+        );
+        let inner = |r: Points, a: f32, b: f32| Points((r.0 - a.max(b)).max(0.0));
+        let corners = Corners {
+            top_left: inner(radii.top_left, top, left),
+            top_right: inner(radii.top_right, top, right),
+            bottom_right: inner(radii.bottom_right, bottom, right),
+            bottom_left: inner(radii.bottom_left, bottom, left),
+        };
+        (corners, continuous)
     }
 }

@@ -36,6 +36,62 @@ fn signals_drive_memos_and_effects() {
 }
 
 #[test]
+fn a_signal_reuses_its_value_unless_a_reader_still_holds_it() {
+    run(
+        || signal(1_i32),
+        |s| {
+            let at = s.with(std::ptr::from_ref);
+            s.set(2);
+            assert_eq!(s.with(std::ptr::from_ref), at);
+            s.update(|n| *n += 1);
+            assert_eq!(s.with(std::ptr::from_ref), at);
+            s.with(|old| {
+                assert!(s.try_set(4));
+                assert_eq!(*old, 3);
+                assert_eq!(s.get(), 4);
+            });
+        },
+    );
+}
+
+#[test]
+fn equality_disposing_a_signal_cannot_write_its_replacement() {
+    #[derive(Clone, Default)]
+    struct OnCompare(Option<Rc<dyn Fn() -> bool>>);
+
+    impl PartialEq for OnCompare {
+        fn eq(&self, next: &Self) -> bool {
+            next.0.as_ref().is_some_and(|f| f())
+        }
+    }
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    for (update, equal) in [(false, false), (false, true), (true, false)] {
+        let (owner, original) = create_root(|| signal(OnCompare::default()));
+        let replacement = Rc::new(Cell::new(None));
+        let made = replacement.clone();
+        let next = OnCompare(Some(Rc::new(move || {
+            owner.dispose();
+            let (_, other) = create_root(|| signal(42));
+            assert_eq!(other.handle.id, original.handle.id);
+            made.set(Some(other));
+            equal
+        })));
+        if update {
+            original.update(|value| {
+                // A write inside the update gives its writeback a value to compare with.
+                original.set(OnCompare::default());
+                *value = next;
+            });
+        } else {
+            assert!(!original.try_set(next));
+        }
+        assert_eq!(replacement.get().expect("made in the comparison").get(), 42);
+    }
+}
+
+#[test]
 fn signals_without_equality_notify_every_write() {
     let runs = Rc::new(RefCell::new(0));
     let r = runs.clone();

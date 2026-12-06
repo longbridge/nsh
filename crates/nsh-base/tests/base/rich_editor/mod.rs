@@ -20,6 +20,7 @@ mod structure;
 mod tables;
 mod tiptap;
 mod touch;
+mod trackpad;
 mod typing;
 mod typing_cost;
 mod view_features;
@@ -290,6 +291,37 @@ fn sink_caret(app: &mut Headless, at: u32) {
                 ("start", PayloadValue::Number(f64::from(at))),
                 ("end", PayloadValue::Number(f64::from(at))),
             ]),
+        );
+    }
+    app.wait(Duration::from_millis(50)).unwrap();
+}
+
+/// What UIKit reports as the user types `text` into the sink: the edit's
+/// caret (UTF-16 offset `at`), then its text, which the engine can take
+/// after the caret's turn and the next (it can wake between the two).
+fn sink_caret_then_later_text(app: &mut Headless, at: u32, text: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(at))),
+                ("end", PayloadValue::Number(f64::from(at))),
+            ]),
+        );
+    }
+    // The turn that takes the caret, then the next: what it left to run at
+    // once runs there.
+    app.wait(Duration::from_millis(5)).unwrap();
+    app.wait(Duration::from_millis(5)).unwrap();
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.to_owned(),
+                count: 0,
+            },
         );
     }
     app.wait(Duration::from_millis(50)).unwrap();
@@ -1101,4 +1133,35 @@ fn a_node_views_block_takes_the_focused_node_part() {
     app.press_at("text:first", Point::new(px(1.0), px(1.0)))
         .unwrap();
     assert_ne!(text_color(&app, stock), RED);
+}
+
+/// `bulletMarker` typed red, leaving `orderedMarker` unset.
+#[component]
+fn TypedBulletMarker(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.bullet_marker = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+#[test]
+fn bullet_and_ordered_markers_are_styled_apart() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "bulletList", "content": [item("one", None)]},
+        {"type": "orderedList", "content": [item("two", None)]},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<TypedBulletMarker>(
+            move || HarnessProps {
+                session: Some(session(doc.clone())),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    see(&mut app, "1.");
+    assert_eq!(text_color(&app, "id:editor >> text:•"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:1."), RED);
 }

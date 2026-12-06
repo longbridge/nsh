@@ -83,6 +83,9 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
+#[cfg(feature = "js-core")]
+#[doc(hidden)]
+pub use nsh_js::{CoverageSink, CoverageSnapshot};
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "js-core")]
 pub use nsh_package as package;
@@ -285,6 +288,8 @@ pub struct Bundle {
     /// `app.json`, the dev server's app info): the engine sets the quit
     /// policy before the app's code runs.
     pub application: Option<nsh_core::desktop::ApplicationOptions>,
+    #[cfg(feature = "js-core")]
+    coverage: Option<CoverageSink>,
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
@@ -418,6 +423,8 @@ impl Bundle {
         Self {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
+            #[cfg(feature = "js-core")]
+            coverage: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -437,6 +444,8 @@ impl Bundle {
         Self {
             code: BundleCode::Source(code),
             source_map: None,
+            #[cfg(feature = "js-core")]
+            coverage: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -622,6 +631,13 @@ impl Bundle {
 
 #[cfg(feature = "js-core")]
 impl Bundle {
+    /// Receives the counters when each VM that runs this instrumented bundle stops.
+    #[doc(hidden)]
+    pub fn with_coverage_sink(mut self, sink: Option<CoverageSink>) -> Self {
+        self.coverage = sink;
+        self
+    }
+
     /// The bundle of a verified package: its bytecode when it was compiled
     /// for this runtime (else its source), its source map and its declared
     /// capabilities. What a newer signer wrote that this runtime does not
@@ -1622,6 +1638,7 @@ enum Message {
     /// The platform found no GPU to draw shader views with
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
+    ShaderPipelineRefused(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
@@ -1689,12 +1706,16 @@ enum Message {
         url: String,
         handled: bool,
     },
-    /// Moves a manual clock forward by this much, then calls back.
-    Advance(std::time::Duration, Box<dyn FnOnce() + Send>),
+    /// Moves a manual clock forward by this much, then calls back; unless
+    /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
+    Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
-    /// engine is idle and when the next timer is due
-    /// ([`EngineControl::flush_until_due`]).
-    Flush(Box<dyn FnOnce(bool, Option<Instant>) + Send>),
+    /// engine is idle, when the next timer is due and whether it is
+    /// reading a bundled file ([`EngineControl::flush_until_due`]).
+    Flush(Box<dyn FnOnce(bool, Option<Instant>, bool) + Send>),
+    /// Calls back with the core's work so far
+    /// ([`EngineControl::work_counts`]).
+    WorkCounts(Box<dyn FnOnce(nsh_core::WorkCounts) + Send>),
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
@@ -1727,6 +1748,60 @@ const MAX_LIST_ROUNDS: usize = 8;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A move of a manual clock sent to the engine
+/// ([`EngineControl::advance_clock_withdrawable`]), which its sender can
+/// withdraw until the engine takes it up.
+///
+/// A driver that stops waiting for the move withdraws it, so an engine
+/// that was stalled cannot move the clock later, under a step meant to
+/// hold it still. Once the engine took the move up, it cannot be stopped:
+/// the clock moves when the engine gets there.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ClockAdvance(Arc<std::sync::atomic::AtomicU8>);
+
+impl ClockAdvance {
+    /// Sent, not taken up yet.
+    const QUEUED: u8 = 0;
+    /// The engine took it up: the clock moves, or moved.
+    const TAKEN: u8 = 1;
+    /// Withdrawn before the engine took it up: the clock never moves for it.
+    const WITHDRAWN: u8 = 2;
+
+    fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(Self::QUEUED)))
+    }
+
+    /// Withdraws the move: true when the engine had not taken it up, so it
+    /// never moves the clock and its callback never runs; false when the
+    /// engine took it up (it moves, or moved, the clock).
+    pub fn withdraw(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.0.compare_exchange(
+            Self::QUEUED,
+            Self::WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::WITHDRAWN,
+        }
+    }
+
+    /// The engine takes the move up: false when it was withdrawn.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                Self::QUEUED,
+                Self::TAKEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 /// A cheap, cloneable handle for sending input to the engine from any thread.
 #[derive(Clone)]
@@ -1843,6 +1918,14 @@ impl EngineControl {
     /// platform reports later. Telling it again does nothing.
     pub fn shaders_unavailable(&self) {
         let _ = self.tx.send(Message::ShadersUnavailable);
+    }
+
+    /// Reports the device's confirmed pipeline refusal for a fill's mounted
+    /// [source revision](nsh_core::shader::ShaderLayer::source_revision).
+    pub fn shader_pipeline_refused(&self, id: NodeId, source_revision: u64) {
+        let _ = self
+            .tx
+            .send(Message::ShaderPipelineRefused(id, source_revision));
     }
 
     /// Reports the displays (desktops: on start, in
@@ -1966,7 +2049,25 @@ impl EngineControl {
     /// `done` runs, after the batches of what ran were submitted. With the
     /// system's clock it only runs `done`.
     pub fn advance_clock(&self, by: std::time::Duration, done: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Message::Advance(by, Box::new(done)));
+        self.advance_clock_withdrawable(by, done);
+    }
+
+    /// [`EngineControl::advance_clock`], with a handle that withdraws the
+    /// move while the engine has not taken it up yet (it is busy, or
+    /// stalled): then neither the clock moves nor `done` runs. A driver
+    /// that stops waiting for the move withdraws it, so it does not land
+    /// under a later step.
+    #[doc(hidden)]
+    pub fn advance_clock_withdrawable(
+        &self,
+        by: std::time::Duration,
+        done: impl FnOnce() + Send + 'static,
+    ) -> ClockAdvance {
+        let advance = ClockAdvance::new();
+        let _ = self
+            .tx
+            .send(Message::Advance(by, advance.clone(), Box::new(done)));
+        advance
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -1979,17 +2080,30 @@ impl EngineControl {
     /// elsewhere. A headless driver on a manual clock settles a step with
     /// it, instead of waiting for the batches to stop for a while.
     pub fn flush(&self, done: impl FnOnce(bool) + Send + 'static) {
-        self.flush_until_due(move |idle, _| done(idle));
+        self.flush_until_due(move |idle, _, _| done(idle));
     }
 
     /// [`EngineControl::flush`], also telling when the next thing the
     /// engine runs by itself is due (a timer, a held-back event, a state
     /// timer): `None` when nothing is scheduled. A headless driver on the
     /// system's clock settles a step with it: idle with nothing due soon
-    /// means no batch is coming, without waiting to see none come.
+    /// means no batch is coming, without waiting to see none come. Its
+    /// arguments are `(idle, due, reading)`: `reading` tells whether the
+    /// engine is reading a bundled file (`fetch("asset:/…")`), work that
+    /// ends by itself, which a driver on a manual clock waits for rather
+    /// than calling the app done.
     #[doc(hidden)]
-    pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>) + Send + 'static) {
+    pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>, bool) + Send + 'static) {
         let _ = self.tx.send(Message::Flush(Box::new(done)));
+    }
+
+    /// Calls back on the engine thread with the work its core did so far
+    /// ([`nsh_core::WorkCounts`]), once the messages sent before this one
+    /// are handled: what a test (`nsh/test`'s `App.workCounts()`) holds to
+    /// a number.
+    #[doc(hidden)]
+    pub fn work_counts(&self, done: impl FnOnce(nsh_core::WorkCounts) + Send + 'static) {
+        let _ = self.tx.send(Message::WorkCounts(Box::new(done)));
     }
 
     /// The user gave the surface input with `modality`: a pointer, finger
@@ -2725,6 +2839,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         let runtime = config.runtime.clone().unwrap_or_else(shared_runtime);
         #[cfg(not(target_arch = "wasm32"))]
         core.set_task_runtime(runtime.clone());
+        // Where the fonts below report a failure that comes after the WOFF
+        // decoder they waited for.
+        let late_fonts = LateFontErrors::default();
         // A Rust app's theme and fonts come with its root (a JS app's from
         // its bundle).
         if let App::Rust(root) = &config.app {
@@ -2738,7 +2855,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                 core.set_translations(translations.clone());
             }
             for font in root.fonts() {
-                if let Err(err) = core.register_font(font) {
+                let report = late_fonts.reporter(|err| LateFontError::App {
+                    message: format!("font failed: {err}"),
+                    package: None,
+                });
+                if let Err(err) = core.register_font_or_report(font, report) {
                     log::error!("font failed: {err}");
                     sink.report(&AppError::new(
                         AppErrorKind::Asset,
@@ -2757,20 +2878,28 @@ impl<M: TextEngine + 'static> Driver<M> {
             .filter(|(targets, _)| targets.is_empty() || targets.contains(&os))
             .map(|(_, file)| file)
             .filter(|file| file.kind == nsh_core::element::AssetKind::Font);
+        let package = match &config.app {
+            App::Js(bundle) => bundle.package.clone(),
+            App::Rust(_) => None,
+        };
         for font in fonts {
+            let uri = font.uri;
+            let late = package.clone();
+            let report = late_fonts.reporter(move |err| LateFontError::App {
+                message: format!("font failed: {uri}: {err}"),
+                package: late,
+            });
             let result = match config.assets.as_deref() {
                 Some(assets) => assets.read(font.uri),
                 None => Err("this host cannot load assets".to_owned()),
             }
-            .and_then(|data| core.register_font(&data));
+            .and_then(|data| core.register_font_or_report(&data, report));
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
-                let package = match &config.app {
-                    App::Js(bundle) => bundle.package.clone(),
-                    App::Rust(_) => None,
-                };
-                sink.report(&AppError::new(AppErrorKind::Asset, &message).with_package(package));
+                sink.report(
+                    &AppError::new(AppErrorKind::Asset, &message).with_package(package.clone()),
+                );
             }
         }
         // A task woken on any thread wakes the loop, and so does a JS call
@@ -2812,6 +2941,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let js_tokens = core.tokens().clone();
         let state = State {
             core,
+            late_fonts,
             published_content_height: None,
             js_tokens,
             frame_requested: false,
@@ -3077,7 +3207,30 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::Advance(by, done) => {
+            Message::ShaderPipelineRefused(id, revision) => {
+                // A preceding handler may have replaced the source in this same
+                // turn. Apply its JS ops and Rust bindings before checking the result.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
+                    self.state
+                        .events
+                        .push(JsEvent::Event(id, EventKind::Error, payload));
+                    self.state.deliver_events(script);
+                }
+                true
+            }
+            Message::Advance(by, advance, done) => {
+                // Withdrawn, the move came too late for its sender: moving
+                // the clock now would move it under a later step.
+                if !advance.take() {
+                    return true;
+                }
                 let running = self.advance(by, rx, self.clock.moves_with_frames());
                 done();
                 running
@@ -3088,7 +3241,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                     .into_iter()
                     .flatten()
                     .min();
-                done(running && self.idle(rx), due);
+                let idle = running && self.idle(rx);
+                done(idle, due, !idle && self.state.net.reading());
                 running
             }
             // A test's clock on a real platform: the display's frame moves it
@@ -3448,8 +3602,45 @@ struct ScrollEvent {
     pending: bool,
 }
 
+/// Fonts the engine registered for the app that waited for a web runtime's
+/// WOFF decoder and then failed (`Core::register_font_or_report`): reported
+/// as a font that fails at once is, in the next turn
+/// ([`State::report_late_fonts`]).
+#[derive(Clone, Default)]
+struct LateFontErrors(Rc<std::cell::RefCell<Vec<LateFontError>>>);
+
+/// How [`LateFontErrors`] reports a font that failed.
+enum LateFontError {
+    /// A Rust app's or a UI set's font: an error of the app, as it is.
+    App {
+        message: String,
+        package: Option<Arc<PackageInfo>>,
+    },
+    /// A font JS imported (`uri: error`): reported by the script.
+    Script(String),
+}
+
+impl LateFontErrors {
+    /// What gives a failure to these, as `make` makes it.
+    fn reporter(
+        &self,
+        make: impl FnOnce(String) -> LateFontError + 'static,
+    ) -> impl FnOnce(String) + 'static {
+        let errors = self.clone();
+        move |err| errors.0.borrow_mut().push(make(err))
+    }
+
+    /// The failures given since the last call.
+    fn take(&self) -> Vec<LateFontError> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
 struct State<M: TextEngine> {
     core: Core<M>,
+    /// Fonts registered for the app that waited for the WOFF decoder and
+    /// then failed, to report ([`State::report_late_fonts`]).
+    late_fonts: LateFontErrors,
     published_content_height: Option<Points>,
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
@@ -3612,14 +3803,26 @@ struct Inflight {
     followed: Option<access::Followed>,
     /// The `asset:/` URL a download of a bundled file answers at
     /// ([`asset_response_url`]): a status other than a success fails it, as
-    /// a file the host does not have does.
+    /// a file the host does not have does. The download is a request to
+    /// the network ([`Assets::url`]), unlike a read (`reading`).
     asset: Option<String>,
+    /// Whether this is the engine's own read of a bundled file
+    /// ([`Net::asset`], on the blocking pool): it ends by itself, without
+    /// the network or the clock. A download that replaces it is not.
+    reading: bool,
 }
 
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
         self.inflight.is_empty()
+    }
+
+    /// Whether a bundled file is being read. A file the host serves at a
+    /// URL instead ([`Assets::url`]) is downloaded by a request of its own,
+    /// which waits for the network.
+    fn reading(&self) -> bool {
+        self.inflight.values().any(|i| i.reading)
     }
 
     /// Hands what JS and the components' tasks asked of their requests to
@@ -3723,6 +3926,7 @@ impl Net {
                 hop,
                 followed,
                 asset: None,
+                reading: false,
             },
         );
     }
@@ -3743,6 +3947,7 @@ impl Net {
                 hop,
                 followed: None,
                 asset: None,
+                reading: true,
             },
         );
         // Failed here, before any host reads the file or serves it
@@ -3854,7 +4059,10 @@ impl Net {
         hop: u64,
         event: FetchEvent,
     ) -> Option<Result<FetchEvent, access::Refused>> {
-        if self.network.is_none() {
+        // With no network stack, a request that never started (`start`
+        // fails it at once) has no entry; a bundled file's read has one,
+        // which its end removes below.
+        if self.network.is_none() && !self.inflight.contains_key(&id) {
             return Some(Ok(event));
         }
         let inflight = self.inflight.get_mut(&id).filter(|i| i.hop == hop)?;
@@ -3920,6 +4128,65 @@ impl Net {
 }
 
 impl<M: TextEngine> State<M> {
+    /// Hands the events taken from the core (`self.events`) out, in order:
+    /// those on a Rust component's nodes to the component, the rest to JS.
+    fn deliver_events(&mut self, script: Option<&Script>) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                JsEvent::Event(id, event, payload) => {
+                    if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
+                        dispatch_key(
+                            script,
+                            &mut self.core,
+                            &mut self.key_path,
+                            id,
+                            event,
+                            &payload,
+                        );
+                    } else if !self.core.component_event(id, event, &payload)
+                        && let Some(script) = script
+                    {
+                        script.dispatch_event(id, event, &payload);
+                    }
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    self.core.component_layout(host, id, &listener, frame);
+                }
+                // Without JS nothing waits for them.
+                other => {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                }
+            }
+        }
+        // Keep the buffer's capacity; what delivering queued stays queued.
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// What earlier input in this batch made the core queue for JS (a Rust
+    /// component's `onPress` from a key, ...) reaches JS before the next
+    /// input's handlers run, so JS hears events in the order they happened
+    /// (#4256). Without this, a plain view's event, handed to JS at once,
+    /// would overtake them: they wait for the commit.
+    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+        if !self.core.has_events() {
+            return;
+        }
+        // A task's posts come before its result, as in `commit`.
+        if let Some(script) = script {
+            script.run_posted();
+        }
+        self.core.take_events(&mut self.events);
+        self.deliver_events(script);
+    }
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {
@@ -4076,6 +4343,28 @@ impl<M: TextEngine> State<M> {
         }
     }
 
+    /// Reports the fonts that waited for the WOFF decoder and then failed
+    /// ([`LateFontErrors`]) as those that fail at once are.
+    fn report_late_fonts(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
+        for error in self.late_fonts.take() {
+            match (error, script) {
+                (LateFontError::Script(message), Some(script)) => {
+                    script.report(sink, AppErrorKind::Asset, "font failed", &message);
+                }
+                (LateFontError::Script(message), None) => {
+                    let message = format!("font failed: {message}");
+                    log::error!("{message}");
+                    sink.report(&AppError::new(AppErrorKind::Asset, &message));
+                }
+                (LateFontError::App { message, package }, _) => {
+                    log::error!("{message}");
+                    let error = AppError::new(AppErrorKind::Asset, &message);
+                    sink.report(&error.with_package(package));
+                }
+            }
+        }
+    }
+
     /// Registers fonts imported by JS. Blocking: text using them must not be
     /// measured with a fallback font first.
     fn load_fonts(
@@ -4084,15 +4373,20 @@ impl<M: TextEngine> State<M> {
         assets: Option<&dyn Assets>,
         sink: &dyn MountSink,
     ) {
+        self.report_late_fonts(script, sink);
         let Some(script) = script else { return };
         let mut fonts = Vec::new();
         script.take_fonts(&mut fonts);
         for uri in fonts {
+            let late = uri.clone();
+            let report = self
+                .late_fonts
+                .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
             let result = match assets {
                 Some(assets) => assets.read(&uri),
                 None => Err("this host cannot load assets".to_owned()),
             }
-            .and_then(|data| self.core.register_font(&data));
+            .and_then(|data| self.core.register_font_or_report(&data, report));
             if let Err(err) = result {
                 script.report(
                     sink,
@@ -4202,40 +4496,7 @@ impl<M: TextEngine> State<M> {
             // The core's events (layouts, ends reached, ...) on a Rust
             // component's nodes are the component's; the rest are JS's, in
             // order with Rust components' events and calls' results.
-            for event in self.events.drain(..) {
-                match event {
-                    JsEvent::Event(id, event, payload) => {
-                        if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
-                            dispatch_key(
-                                script,
-                                &mut self.core,
-                                &mut self.key_path,
-                                id,
-                                event,
-                                &payload,
-                            );
-                        } else if !self.core.component_event(id, event, &payload)
-                            && let Some(script) = script
-                        {
-                            script.dispatch_event(id, event, &payload);
-                        }
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        self.core.component_layout(host, id, &listener, frame);
-                    }
-                    // Without JS nothing waits for them.
-                    other => {
-                        if let Some(script) = script {
-                            script.deliver(other);
-                        }
-                    }
-                }
-            }
+            self.deliver_events(script);
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
@@ -4344,6 +4605,12 @@ impl<M: TextEngine> State<M> {
                 self.core.node_count(),
             );
         }
+        self.core.reattach_shader_refusals(|id, revision| {
+            let _ = self
+                .net
+                .tx
+                .send(Message::ShaderPipelineRefused(id, revision));
+        });
         merged
     }
 
@@ -4431,7 +4698,8 @@ fn class_environment(env: &Environment) -> nsh_core::tailwind::ClassEnvironment 
         platform: match env.os {
             Os::Web => nsh_core::tailwind::Platform::Web,
             Os::Android => nsh_core::tailwind::Platform::Android,
-            _ => nsh_core::tailwind::Platform::Ios,
+            Os::Ios => nsh_core::tailwind::Platform::Ios,
+            Os::MacOs | Os::Windows | Os::Linux => nsh_core::tailwind::Platform::Other,
         },
         reduce_motion: env.reduce_motion,
         pointer: if env.desktop() {
@@ -4598,6 +4866,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
+            // Events earlier input queued for JS go before this one's.
+            state.deliver_queued_events(script);
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
@@ -4744,6 +5014,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             let env = state.window_state.report(*env, nsh_core::time::now());
             apply_environment(script, state, env);
         }
+        // Only the startup drain bypasses the driver's refusal handling:
+        // before the first mount there is no fill that could be refused.
+        Message::ShaderPipelineRefused(..) => {}
         Message::ShadersUnavailable => {
             state.shaders_unavailable = true;
             if state.environment.shaders {
@@ -4889,6 +5162,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.open_url_on_platform(id, url);
             }
         }
+        Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),
@@ -5046,6 +5320,27 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_class_variants_match_only_their_own_os() {
+        use super::{Environment, Os};
+        use nsh_core::tailwind::Platform;
+        // iOS covers Mac Catalyst (it runs as `Os::Ios`).
+        for (os, expected) in [
+            (Os::Ios, Platform::Ios),
+            (Os::Android, Platform::Android),
+            (Os::Web, Platform::Web),
+            (Os::MacOs, Platform::Other),
+            (Os::Windows, Platform::Other),
+            (Os::Linux, Platform::Other),
+        ] {
+            let env = Environment {
+                os,
+                ..Environment::default()
+            };
+            assert_eq!(super::class_environment(&env).platform, expected, "{os:?}");
+        }
+    }
+
     #[cfg(feature = "js-core")]
     #[test]
     fn an_apps_directory_is_its_own_or_the_one_named_by_its_id() {

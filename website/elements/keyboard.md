@@ -221,6 +221,7 @@ shortcuts use `on_key` / `on_key_with`; text editing uses `Input`, and terminal 
 | `modifiers` | The modifiers held after this transition. |
 | `repeat` | An auto-repeat of a held key. |
 | `defaultPrevented` | The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observable as the DOM's `defaultPrevented` is, not a veto a listener casts. |
+| `timestamp` | When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran. `up.timestamp - down.timestamp` is how long the key was held, however late the events reach JS. A busy device can still tell a tap from a hold, such as a remote's OK held for options. It uses the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). Terminals, GPUI and synthetic input record no time: there it is when the host received the key, so a delay before that stays in it. |
 
 On Linux, common media, volume and browser keys use UI Events names such as `"MediaPlayPause"`, `"AudioVolumeUp"` and
 `"BrowserBack"`.
@@ -229,6 +230,12 @@ Both listeners return nothing. One platform event on the focused view bubbles to
 within the same native window, once each, for `onKeyDown` and `onKeyUp` alike. A real release the source reports
 reaches the focused view even when its press went elsewhere, as the DOM's does; losing the window's focus clears
 held state and invents no releases.
+
+So not every `onKeyDown` gets its `onKeyUp`: a key released while another window has the focus sends none, whether
+another app's, the system's (on Android, the notification shade or a system dialog), or one the app opened itself,
+such as a menu a long press opened. When `lifecycle()` leaves `"active"`, the view loses the focus (`onBlur`), or the
+app opens a menu or an alert while a key is held, treat the keys held as released, and end what a held key started,
+such as a long-press timer.
 
 The same typed props apply to host elements such as `Scroll`, `List` and `Overlay`. A listener or capture rule on
 one of these ancestors follows the focused descendant's logical ancestry, including children rendered in overlays.

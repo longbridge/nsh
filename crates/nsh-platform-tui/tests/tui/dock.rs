@@ -398,12 +398,16 @@ fn a_tab_dragged_to_a_group_s_right_edge_outlines_the_half_and_splits_there() {
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
-        if let Some(corner) = outline_corner(&terminal) {
+        // The outline and the group's content can land in different
+        // frames; wait until both are drawn.
+        if let Some(corner) = outline_corner(&terminal)
+            && find(&terminal, "Panel c") == Some((panel_x, panel_y))
+        {
             break corner;
         }
         assert!(
             rx.recv_deadline(deadline).is_ok(),
-            "the drop preview's outline did not show (tab a at {:?}, Panel c at {:?}, pointer at {:?}):\n{}",
+            "the drop preview's outline did not show over Panel c (tab a at {:?}, Panel c at {:?}, pointer at {:?}):\n{}",
             (tab_x, tab_y),
             (panel_x, panel_y),
             (to_x, to_y),

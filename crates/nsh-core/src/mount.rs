@@ -480,6 +480,10 @@ pub struct ScreenConfig {
     pub prevent_back: bool,
     /// Push / pop transition.
     pub animation: ScreenAnimation,
+    /// The view the page zooms from and back into (`ios={{ zoomTransition
+    /// }}`, iOS 18+): the shared element of that key showing outside the
+    /// page, as the core found it when it sent the options.
+    pub zoom_source: Option<NodeId>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -534,6 +538,7 @@ impl Default for ScreenConfig {
             gesture_enabled: true,
             prevent_back: false,
             animation: ScreenAnimation::Default,
+            zoom_source: None,
             left: None,
             right: None,
             right_system_item: None,
@@ -686,6 +691,8 @@ pub struct InputConfig {
     pub auto_fill: crate::ops::AutoFill,
     /// The text runs right to left.
     pub rtl: bool,
+    /// Active BCP 47 locale for platform glyph selection (such as CJK Han unification variants).
+    pub locale: Option<crate::platform::Locale>,
     /// No caret is drawn (`caret={false}`).
     pub caret_hidden: bool,
     /// `inputAccessoryViewID` as set.
@@ -757,6 +764,7 @@ impl Default for InputConfig {
             caret_color: None,
             auto_fill: crate::ops::AutoFill::Default,
             rtl: false,
+            locale: None,
             caret_hidden: false,
             accessory_id: None,
             accessory: None,

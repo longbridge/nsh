@@ -486,6 +486,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         ),
     ),
     (
+        "commitComposition",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Inputs: ends the input method's composition as the user's commit would: what it composed stays, and a `value` set while the user composed applies now rather than at an end the user may never reach. A chat's send button calls it with the empty value it sets. Nothing happens when no composition is in progress."
+        ),
+    ),
+    (
         "command",
         2,
         decl!("(name: string, args?: unknown): void"),
@@ -1108,6 +1116,42 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
 
 // --- The tree mirror ----------------------------------------------------------
 
+/// Where `node` is among `children`, looked for from both ends at once: a
+/// node rows are inserted before is most often near the end (what follows an
+/// `<Each>`), one moved or removed near either end. Looked for from the
+/// front alone, mounting n rows before what follows them looked at n²/2
+/// children.
+fn child_position(children: &[JsValue], node: JsValue) -> Option<usize> {
+    let (mut front, mut back) = (0, children.len());
+    while front < back {
+        looking(2);
+        if same(children[front], node) {
+            return Some(front);
+        }
+        back -= 1;
+        if same(children[back], node) {
+            return Some(back);
+        }
+        front += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Children [`child_position`] looked at, for tests of how that grows.
+    pub(crate) static CHILDREN_LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn looking(n: usize) {
+    CHILDREN_LOOKED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn looking(_: usize) {}
+
 /// The node after `child` in its parent (`None`: the last one, or not a
 /// child).
 fn next_sibling(cx: *mut JsContext, child: JsValue) -> Option<JsValue> {
@@ -1122,7 +1166,7 @@ fn next_sibling(cx: *mut JsContext, child: JsValue) -> Option<JsValue> {
         return None;
     }
     let children = unsafe { &(*p).children };
-    let i = children.iter().position(|&v| same(v, child))?;
+    let i = child_position(children, child)?;
     children.get(i + 1).copied()
 }
 
@@ -1218,14 +1262,14 @@ fn insert_before(
         let op = d.by_id(old);
         if !op.is_null() {
             let children = unsafe { &mut (*op).children };
-            if let Some(i) = children.iter().position(|&v| same(v, child)) {
+            if let Some(i) = child_position(children, child) {
                 held = Some(children.remove(i));
             }
         }
     }
     let children = unsafe { &mut (*p).children };
     let (pos, before_id) = match before {
-        Some(b) => match children.iter().position(|&v| same(v, b)) {
+        Some(b) => match child_position(children, b) {
             Some(i) => (i, Some(unsafe { (*node_ptr(cx, b)).id })),
             None => (children.len(), None),
         },
@@ -1338,7 +1382,7 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let children = unsafe { &mut (*p).children };
-    let Some(i) = children.iter().position(|&v| same(v, child)) else {
+    let Some(i) = child_position(children, child) else {
         return Ok(());
     };
     let owned = children.remove(i);
@@ -3587,6 +3631,26 @@ unsafe extern "C" fn provider_run(
         if qjs::JS_IsException(children) {
             return children;
         }
+        // A function among the children gets a memo of its own, made once
+        // here, as an error boundary's children do: the memo below then
+        // runs again for the child whose value changed, reading the
+        // others' kept values, and never calls a sibling's function again
+        // (which would make what it makes anew).
+        let children = if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            let memo = item_memo(cx, children);
+            if qjs::JS_IsException(memo) {
+                return memo;
+            }
+            memo
+        } else {
+            match memoize_run(cx, children) {
+                Some(memos) => {
+                    qjs::JS_FreeValue(cx, children);
+                    memos
+                }
+                None => children,
+            }
+        };
         let mut fdata = [children];
         let func = qjs::JS_NewCFunctionData(cx, Some(children_run), 0, 0, 1, fdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, children);
@@ -3727,7 +3791,11 @@ pub(crate) unsafe extern "C" fn mount(
             // The root declares the app's windows: they live in its node,
             // which stays unopened. The old model's main window was not
             // one of an app's windows either.
-            crate::window::forget_implicit(cx, implicit);
+            if let Err(e) = crate::window::forget_implicit(cx, implicit) {
+                free_values(cx, before);
+                reactive::dispose_owner(cx, owner);
+                return e;
+            }
         } else {
             // Views and text, or nothing: the main window a released app
             // rendered in, opened around its content.
@@ -5317,6 +5385,73 @@ mod tests {
         assert_eq!(reported(&host), [r#"["light","dark","dark"]"#]);
     }
 
+    /// A provider's child is made once: a sibling that changes (a condition
+    /// beside it, as a Dialog's children through its insets provider) does
+    /// not call the child's function again, which would make it anew.
+    #[test]
+    fn a_providers_child_is_not_made_again_when_a_sibling_changes() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const on = signal(false);
+            const made = [];
+            globalThis.toggle = () => on.update((v) => !v);
+            globalThis.count = () => report(made);
+            const Child = () => {{ made.push(Theme()); return null; }};
+            mount(() => component(Theme.Provider, {{
+                value: "dark",
+                get children() {{ return [() => (on() ? "on" : "off"), () => component(Child, {{}})]; }},
+            }}));
+            "#
+        ))
+        .unwrap();
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); count()")
+            .unwrap();
+        let texts = reported(&host);
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some(r#"["dark"]"#),
+            "{texts:?}"
+        );
+    }
+
+    /// So is a child in what a function among the children gives: each
+    /// function in it gets a memo of its own too.
+    #[test]
+    fn a_providers_child_in_a_functions_result_is_not_made_again() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const on = signal(false);
+            const made = [];
+            globalThis.toggle = () => on.update((v) => !v);
+            globalThis.count = () => report(made);
+            const Child = () => {{ made.push(Theme()); return null; }};
+            mount(() => component(Theme.Provider, {{
+                value: "dark",
+                get children() {{
+                    return () => [() => (on() ? "on" : "off"), () => component(Child, {{}})];
+                }},
+            }}));
+            "#
+        ))
+        .unwrap();
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); count()")
+            .unwrap();
+        let texts = reported(&host);
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some(r#"["dark"]"#),
+            "{texts:?}"
+        );
+    }
+
     #[test]
     fn evaluate_rejects_wrong_arguments_and_receivers() {
         let host = Host::new().unwrap();
@@ -5351,6 +5486,7 @@ mod tests {
             i.focus();
             i.setSelection(2);
             i.insertText("pasted");
+            i.commitComposition();
             // A view that takes presses: the platforms move the keyboard
             // focus to it, as Tab does.
             const v = element("view");
@@ -5375,6 +5511,7 @@ mod tests {
                 "Command { id: 4, command: Focus }",
                 "Command { id: 4, command: SetSelection { start: 2, end: 2 } }",
                 "Command { id: 4, command: InsertText(\"pasted\") }",
+                "Command { id: 4, command: CommitComposition }",
                 "Command { id: 6, command: Focus }",
                 "Command { id: 6, command: Blur }",
                 "Command { id: 6, command: LayoutAnimation(LayoutAnimation { create: None, update: Some(LayoutTransition { curve: Bezier([0.3, 0.0, 0.0, 1.0]), property: Opacity, duration_ms: 200.0, delay_ms: 0.0 }), delete: None }) }",

@@ -162,6 +162,7 @@ pub(crate) struct CurrentColor {
 
 /// The platform classes run on (`ios:`, `android:`, `web:`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Platform {
     /// iOS and Mac Catalyst.
     #[default]
@@ -170,6 +171,9 @@ pub enum Platform {
     Android,
     /// A web browser.
     Web,
+    /// Any other platform (macOS, Windows, Linux): no platform variant
+    /// applies.
+    Other,
 }
 
 /// How precise the primary pointer is (`pointer-fine:`, `pointer-coarse:`),

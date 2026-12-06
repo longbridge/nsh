@@ -574,6 +574,17 @@ impl Dt {
         })
     }
 
+    /// A hash of every field of `row`, the ones no column shows too: what
+    /// `renderCell` may read of the app's data (tracked).
+    pub(crate) fn row_hash(&self, row: usize) -> u64 {
+        let Some(at) = row.checked_sub(self.props.data_start.get() as usize) else {
+            return 0;
+        };
+        self.props
+            .data
+            .with(|d| if at < d.len() { d.row_hash(at) } else { 0 })
+    }
+
     /// Row `row`'s own class (`rowClasses`, tracked).
     pub(crate) fn row_class(&self, row: usize) -> Option<SharedString> {
         let at = row.checked_sub(self.props.data_start.get() as usize)?;
@@ -2217,7 +2228,7 @@ impl Dt {
 
     pub(crate) fn copy_selection(&self) {
         if let Some(text) = self.selection_text() {
-            drop(set_clipboard(text));
+            drop(set_clipboard_text(text));
         }
     }
 }
