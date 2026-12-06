@@ -3008,10 +3008,12 @@ impl<M: TextEngine> Core<M> {
         self.register_font_or_report(data, |err| log::error!("font failed: {err}"))
     }
 
-    /// [`Core::register_font`] for a caller that reports its error: a font
-    /// that waits for the WOFF decoder and then fails gives `report` the
-    /// error it would have been returned, so that it is reported as one
-    /// that fails at once.
+    /// [`Core::register_font`] for a caller that reports its error. `Ok`
+    /// means registered, or queued for the WOFF decoder: a queued font that
+    /// then fails is not returned an error but gives `report` the one it
+    /// would have been returned, later, so that the caller reports it as
+    /// one that fails at once. `report` is never called for a font that
+    /// registers now or returns `Err`.
     #[doc(hidden)]
     pub fn register_font_or_report(
         &mut self,

@@ -2987,8 +2987,13 @@ mod tests {
         );
     }
 
+    // Without `woff-gate` every target links the decoder: a runtime that
+    // never sets one (a wasm32 host other than the web runtime too)
+    // decodes WOFF and WOFF2.
+    #[cfg(not(feature = "woff-gate"))]
     #[test]
     fn woff_and_woff2_fonts_decompress_to_the_font_they_hold() {
+        assert!(woff::decoder().is_some(), "the decoder is linked");
         let ttf: &[u8] =
             include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
         let face = |data: &[u8]| {

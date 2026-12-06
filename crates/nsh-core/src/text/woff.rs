@@ -1,7 +1,7 @@
 //! The decoder of WOFF and WOFF2 fonts, which [`super::font_data`] runs
-//! before a text engine registers one. Native runtimes always have it; a
-//! web runtime gets it from a gate of its own ([`set_decoder`]), and may ask
-//! for it when a font first needs it ([`set_requester`]).
+//! before a text engine registers one. Runtimes link it; with the feature
+//! `woff-gate` (the web runtime's) one gets it from a gate ([`set_decoder`])
+//! and may ask for it when a font first needs it ([`set_requester`]).
 
 use std::cell::Cell;
 
@@ -9,11 +9,11 @@ use std::cell::Cell;
 /// holds ([`decode`]).
 pub type Decode = fn(&[u8]) -> Result<Vec<u8>, String>;
 
-/// The decoder a runtime starts with: native ones link it, a web runtime
-/// gets it from its gate.
-#[cfg(not(target_arch = "wasm32"))]
+/// The decoder a runtime starts with: linked, on every target, unless the
+/// feature `woff-gate` leaves it to a gate.
+#[cfg(not(feature = "woff-gate"))]
 const LINKED: Option<Decode> = Some(decode);
-#[cfg(target_arch = "wasm32")]
+#[cfg(feature = "woff-gate")]
 const LINKED: Option<Decode> = None;
 
 thread_local! {

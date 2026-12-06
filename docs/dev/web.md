@@ -269,7 +269,7 @@ constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runt
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
-the first time a font needs it; native runtimes always link it.
+the first time a font needs it; every other runtime, native or wasm32, links it.
 
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
