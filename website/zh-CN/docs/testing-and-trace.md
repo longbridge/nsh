@@ -113,6 +113,11 @@ Rust crate 的应用（`nsh.json` 的 `"rust"`）以同样的方式，在 NSH �
 （`nsh.json` 的 `"root"`，[用 Rust 开发](./rust.md)）中，`open(".")` 启动它的根组件。加上 `--release` 会以
 `cargo test --release` 运行其 crate 测试，以优化模式（`--release`）构建无界面运行器和开发宿主，并对被测应用 bundle 压缩代码、去掉调试信息。
 
+### 测试覆盖率
+
+运行 `nsh test --coverage`，报告会写入应用目录下的 `.nsh/coverage/lcov.info`。报告只统计行和函数，
+而且只统计测试或测试所打开的应用实际加载的模块。覆盖率仅适用于无界面测试。具体范围见 [覆盖率选项](./cli.md#覆盖率)。
+
 ### 分组与准备测试
 
 `describe`、各个钩子和 `test` 的变体与 Jest 的用法一致：

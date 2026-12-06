@@ -1427,7 +1427,7 @@ mod tests {
             SourceType::tsx(),
             source,
             None,
-            None,
+            crate::compile::Instrumentation::Build { hot_key: None },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&[nsh_base::registry().into()]),
         )

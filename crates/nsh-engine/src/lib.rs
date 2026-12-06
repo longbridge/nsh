@@ -83,6 +83,9 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
+#[cfg(feature = "js-core")]
+#[doc(hidden)]
+pub use nsh_js::{CoverageSink, CoverageSnapshot};
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "js-core")]
 pub use nsh_package as package;
@@ -285,6 +288,8 @@ pub struct Bundle {
     /// `app.json`, the dev server's app info): the engine sets the quit
     /// policy before the app's code runs.
     pub application: Option<nsh_core::desktop::ApplicationOptions>,
+    #[cfg(feature = "js-core")]
+    coverage: Option<CoverageSink>,
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
@@ -418,6 +423,8 @@ impl Bundle {
         Self {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
+            #[cfg(feature = "js-core")]
+            coverage: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -437,6 +444,8 @@ impl Bundle {
         Self {
             code: BundleCode::Source(code),
             source_map: None,
+            #[cfg(feature = "js-core")]
+            coverage: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -622,6 +631,13 @@ impl Bundle {
 
 #[cfg(feature = "js-core")]
 impl Bundle {
+    /// Receives the counters when each VM that runs this instrumented bundle stops.
+    #[doc(hidden)]
+    pub fn with_coverage_sink(mut self, sink: Option<CoverageSink>) -> Self {
+        self.coverage = sink;
+        self
+    }
+
     /// The bundle of a verified package: its bytecode when it was compiled
     /// for this runtime (else its source), its source map and its declared
     /// capabilities. What a newer signer wrote that this runtime does not

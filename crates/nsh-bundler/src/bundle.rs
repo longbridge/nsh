@@ -651,10 +651,26 @@ fn warn_ignored(section: &str, ignored: &[String]) {
 
 /// Bundles an app, blocking the current thread.
 pub fn bundle(options: &BundleOptions) -> Result<Bundle, BundleError> {
+    bundle_blocking(options, None)
+}
+
+/// Instruments sources below the canonical `root` for `nsh test`.
+#[doc(hidden)]
+pub fn bundle_with_coverage(
+    options: &BundleOptions,
+    root: &std::path::Path,
+) -> Result<Bundle, BundleError> {
+    bundle_blocking(options, Some(root))
+}
+
+fn bundle_blocking(
+    options: &BundleOptions,
+    coverage_root: Option<&std::path::Path>,
+) -> Result<Bundle, BundleError> {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(BundleError::other)?
-        .block_on(bundle_async(options))
+        .block_on(bundle_impl(options, coverage_root))
 }
 
 /// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
@@ -708,6 +724,13 @@ fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
 
 /// Bundles an app.
 pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError> {
+    bundle_impl(options, None).await
+}
+
+async fn bundle_impl(
+    options: &BundleOptions,
+    coverage_root: Option<&std::path::Path>,
+) -> Result<Bundle, BundleError> {
     let start = Instant::now();
     let entry = dunce::canonicalize(&options.entry).map_err(|e| {
         BundleError::other(format!("entry not found: {}: {e}", options.entry.display()))
@@ -804,6 +827,10 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: false,
+            coverage: coverage_root.map(|root| crate::coverage::Modules {
+                root: bundler_path(root),
+                sources: Mutex::default(),
+            }),
             tailwind,
             entry: entry.clone(),
             entry_import,
@@ -1282,6 +1309,7 @@ pub async fn bundle_hot_async(
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: true,
+            coverage: None,
             tailwind,
             entry: entry.clone(),
             entry_import,

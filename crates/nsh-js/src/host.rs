@@ -141,6 +141,7 @@ pub struct Host {
     budget: Budget,
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
+    coverage: RefCell<Option<crate::CoverageSink>>,
 }
 
 /// How a VM is set up.
@@ -228,6 +229,7 @@ impl Host {
             budget,
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
+            coverage: RefCell::new(None),
         })
     }
 
@@ -284,6 +286,12 @@ impl Host {
         Some(result)
     }
 
+    /// Collects test coverage before this VM is retired.
+    #[doc(hidden)]
+    pub fn set_coverage_sink(&mut self, sink: Option<crate::CoverageSink>) {
+        *self.coverage.get_mut() = sink;
+    }
+
     /// Retire native work and JS together while retaining the core's rendered
     /// snapshot and already queued operations. Never called under a JS entry.
     fn stop_work(&self) {
@@ -294,6 +302,10 @@ impl Host {
         self.shared.timers.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
         if self.cx.is_live() {
+            if let Some(sink) = self.coverage.borrow_mut().take() {
+                let _running = self.budget.run(Phase::Load);
+                self.cx.with(|cx| sink.collect(cx));
+            }
             self.cx.with(|cx| crate::state::uninstall(&cx));
             self.cx.retire();
         }

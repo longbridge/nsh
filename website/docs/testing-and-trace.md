@@ -123,6 +123,12 @@ test fails when it throws, when the promise it returns rejects, and after its ti
 `cargo test --release` on its crates, build its headless runner and development hosts optimized (`--release`), and
 minify and strip debug info from the app bundles under test.
 
+### Test coverage
+
+Run `nsh test --coverage` to write `.nsh/coverage/lcov.info` in the app directory. The report counts
+only lines and functions in eligible modules that the tests or the apps they open actually load.
+Coverage works only in headless tests. See [coverage options and exclusions](./cli.md#coverage).
+
 ### Grouping tests and setting them up
 
 `describe`, the hooks and the variants of `test` work as Jest's:
