@@ -67375,3 +67375,93 @@ fn a_woff_request_made_again_before_the_refusal_is_handled_keeps_the_fonts_waiti
     assert_eq!(fonts.borrow().len(), 2);
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }
+
+#[test]
+fn display_none_marks_mounted_view_style_hidden_and_restores_on_show() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("display", StyleValue::Str("none"))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let mounted = c.commit().unwrap();
+    assert_eq!(hidden_in(&mounted, 2).0, Some(true));
+
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(hidden_in(&shown, 2).0, Some(false));
+
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("none"))])],
+    );
+    let hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&hidden, 2).0, Some(true));
+}
+
+#[test]
+fn display_none_preserves_visibility_hidden_when_shown_again() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("display", StyleValue::Str("none")),
+                    ("visibility", StyleValue::Str("hidden")),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let mounted = c.commit().unwrap();
+    assert_eq!(hidden_in(&mounted, 2).0, Some(true));
+
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("display", StyleValue::Str("flex")),
+                ("visibility", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let still_hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&still_hidden, 2).0, Some(true));
+
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("display", StyleValue::Str("flex")),
+                ("visibility", StyleValue::Str("visible")),
+            ],
+        )],
+    );
+    let visible = c.commit().unwrap();
+    assert_eq!(hidden_in(&visible, 2).0, Some(false));
+}
