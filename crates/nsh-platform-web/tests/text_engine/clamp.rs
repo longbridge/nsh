@@ -245,3 +245,29 @@ fn a_clamped_line_ending_its_paragraph_keeps_its_words() {
         lines[0]
     );
 }
+
+/// The same without a width (a text sized to its content): the line is
+/// measured with its ellipsis too.
+#[test]
+fn a_clamped_line_ending_its_paragraph_keeps_its_words_without_a_width() {
+    let engine = WebTextEngine::default();
+    let t = clamped("First line,\n\nthe second paragraph goes on", 1);
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, None);
+    let layout = engine.layout(&p, size);
+    let lines = engine.lines(&layout);
+    assert_eq!(lines.len(), 1);
+    let shown: String = layout
+        .downcast::<WebLayout>()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(shown, "First line,…");
+    assert!(
+        lines[0].x.0 + lines[0].width.0 <= size.width.0 + 0.01,
+        "{:?}",
+        lines[0]
+    );
+}

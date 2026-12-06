@@ -1301,17 +1301,19 @@ impl TextEngine for WebTextEngine {
         let mut width = lines.iter().fold(0.0f32, |w, l| w.max(l.width + l.indent));
         // A clamp's last line inside its paragraph holds the rest of it,
         // cut at the box (`layout`). One that ends its paragraph (lines
-        // follow after a break) is whole, but `layout` still ends it with
-        // an ellipsis: the box has room for it, or the ellipsis would cut
-        // into the line's own words.
+        // follow after a break, the only way lines end without a width)
+        // is whole, but `layout` still ends it with an ellipsis: the box
+        // has room for it, or the ellipsis would cut into the line's own
+        // words.
         if shown < broken.lines.len()
             && prepared.ellipsize != EllipsizeMode::Clip
-            && let (Some(max), Some(last)) = (max_width, lines.last())
+            && let Some(last) = lines.last()
         {
             let atoms = broken.atoms(prepared);
-            if atoms
-                .get(last.end)
-                .is_some_and(|a| a.kind != AtomKind::Newline)
+            if let Some(max) = max_width
+                && atoms
+                    .get(last.end)
+                    .is_some_and(|a| a.kind != AtomKind::Newline)
             {
                 width = max;
             } else {
