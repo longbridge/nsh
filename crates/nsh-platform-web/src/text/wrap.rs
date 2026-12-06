@@ -192,28 +192,41 @@ pub(crate) fn glue(c: char) -> bool {
 
 /// Whether a line may break between `before` and `after`, two neighbouring
 /// pieces. After spaces it always may (before them never: spaces end the
-/// line); around attachments too. Between two texts where they are cut
-/// apart for a break ([`cut_between`]), never beside [`glue`] or the line
-/// start and end rules' punctuation.
+/// line). Around attachments too, except beside [`glue`] or the line start
+/// and end rules' punctuation, as beside a word: a comma or a full stop
+/// after an inline formula stays on its line (UAX #14 too puts its rules for
+/// glue and for opening and closing punctuation before the break around an
+/// object). Between two texts only where they are cut apart for a break
+/// ([`cut_between`]), under the same rules.
 pub(crate) fn breaks_between(before: &impl Item, after: &impl Item) -> bool {
     match (before.piece(), after.piece()) {
         (_, Piece::Space | Piece::Newline) => false,
         (Piece::Space | Piece::Newline, _) => true,
-        (Piece::Object, _) | (_, Piece::Object) => true,
+        (Piece::Object, Piece::Object) => true,
+        (Piece::Object, Piece::Text) => !holds_before(after),
+        (Piece::Text, Piece::Object) => !holds_after(before),
         (Piece::Text, Piece::Text) => {
-            !before
-                .text()
-                .chars()
-                .next_back()
-                .is_some_and(|c| no_break_after(c) || glue(c))
-                && !after
-                    .text()
-                    .chars()
-                    .next()
-                    .is_some_and(|c| no_break_before(c) || glue(c))
-                && cut_between(before, after)
+            !holds_after(before) && !holds_before(after) && cut_between(before, after)
         }
     }
+}
+
+/// Whether `item` holds on to what follows it: it ends in punctuation that
+/// never ends a line, or in [`glue`].
+fn holds_after(item: &impl Item) -> bool {
+    item.text()
+        .chars()
+        .next_back()
+        .is_some_and(|c| no_break_after(c) || glue(c))
+}
+
+/// Whether `item` holds on to what precedes it: it starts with punctuation
+/// that never starts a line, or with [`glue`].
+fn holds_before(item: &impl Item) -> bool {
+    item.text()
+        .chars()
+        .next()
+        .is_some_and(|c| no_break_before(c) || glue(c))
 }
 
 /// Whether two neighbouring texts are cut apart for a break, rather than
