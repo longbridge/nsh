@@ -107,6 +107,10 @@ const NO_KEY: Key = Key::MAX;
 
 /// Rounds of binding the components' own lists per commit, at most.
 const MAX_VIRTUAL_ROUNDS: u32 = 8;
+/// Extra rounds a commit may spend while visible lazy rows keep
+/// materializing. Finite even if user row closures keep changing their
+/// rows; work left then continues in explicitly requested frames.
+const MAX_ROW_MATERIALIZATION_ROUNDS: u32 = 64;
 /// The longest run without a line-break opportunity a multiline input's value is
 /// measured with unbroken (`broken_runs`): longer than a line of any input,
 /// so ordinary text measures as it is shown.
@@ -1603,6 +1607,19 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// A row's real content replaced its placeholder: end-pinned scrolls
+    /// keep their end distance through that size change.
+    row_resize_settling: bool,
+    /// Materializing visible lazy rows hit a commit's round budget: ask
+    /// for another frame rather than leaving their placeholders stalled.
+    rust_rows_incomplete: bool,
+    /// Parents scanned for placeholder estimates (tests assert the scan is
+    /// shared by all placeholders of a parent).
+    #[cfg(test)]
+    pub(crate) placeholder_size_scans: usize,
+    /// Region row-count scans in placeholder estimation.
+    #[cfg(test)]
+    pub(crate) placeholder_row_count_queries: usize,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// Text blocks whose final layout must be (re)made after layout.
@@ -1663,6 +1680,19 @@ pub struct Core<M: TextEngine> {
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
+    /// The materializers of Rust `each` rows waiting as placeholders.
+    rust_rows: rustc_hash::FxHashMap<NodeId, Rc<dyn Fn()>>,
+    /// The `each` region each Rust row root or placeholder belongs to,
+    /// for sizing placeholders from rows of that region alone.
+    rust_row_groups: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The Rust row placeholders asked since the last engine-thread drain.
+    rust_asked_rows: Vec<NodeId>,
+    /// Rust rows materialized after this round's components rendered: their
+    /// patches are applied in another round of this same commit.
+    rust_rows_materialized: bool,
+    /// A scroll view's zooming changed: refresh which `each` regions may
+    /// be culled before the rows next update.
+    row_culling_dirty: bool,
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
@@ -2099,6 +2129,12 @@ impl<M: TextEngine> Core<M> {
             measure_cache: MeasureCache::default(),
             resizing_commit: 0,
             resize_settling: false,
+            row_resize_settling: false,
+            rust_rows_incomplete: false,
+            #[cfg(test)]
+            placeholder_size_scans: 0,
+            #[cfg(test)]
+            placeholder_row_count_queries: 0,
             work: WorkCounts::default(),
             pending_text: Vec::new(),
             attachment_blocks: Vec::new(),
@@ -2148,6 +2184,11 @@ impl<M: TextEngine> Core<M> {
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
             asked_rows: Vec::new(),
+            rust_rows: rustc_hash::FxHashMap::default(),
+            rust_row_groups: rustc_hash::FxHashMap::default(),
+            rust_asked_rows: Vec::new(),
+            rust_rows_materialized: false,
+            row_culling_dirty: false,
             placeholders_resized: false,
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -3514,6 +3555,7 @@ impl<M: TextEngine> Core<M> {
                 if self.nodes[child as usize].parent != parent {
                     return Err(ApplyError::NotAChild(self.nodes[child as usize].id));
                 }
+                self.row_culling_dirty = true;
                 self.detach(child);
                 Ok(())
             }
@@ -3526,8 +3568,11 @@ impl<M: TextEngine> Core<M> {
             Op::Animation(op) => {
                 // A view culled for where its transform may take it may
                 // reach further now (`cull.rs`).
-                if self.reach.apply(&op) && !self.culling.is_empty() {
-                    self.cull_dirty = true;
+                if self.reach.apply(&op) {
+                    self.row_culling_dirty = true;
+                    if !self.culling.is_empty() {
+                        self.cull_dirty = true;
+                    }
                 }
                 self.mount.push(MountItem::Animation(op));
                 Ok(())
@@ -4116,6 +4161,7 @@ impl<M: TextEngine> Core<M> {
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
         self.geometries.clear();
+        self.rust_rows_incomplete = false;
         // The downloads' file work and deadlines: their events and
         // commands go out with this commit.
         self.poll_downloads();
@@ -4134,20 +4180,45 @@ impl<M: TextEngine> Core<M> {
         // page out again, so it settles in this batch.
         // Views watching scroll views they did not make hear what this
         // round moved, and what they change goes out in this batch too.
-        for _ in 0..MAX_VIRTUAL_ROUNDS {
+        let mut rounds = 0;
+        let mut row_rounds = 0;
+        loop {
             let watched = self.sync_watches();
+            let binds = self.bind_virtual_lists();
+            let extents = std::mem::take(&mut self.extent_changed);
+            let culled = std::mem::take(&mut self.cull_made);
+            let rows = std::mem::take(&mut self.rust_rows_materialized);
+            let resized = std::mem::take(&mut self.placeholders_resized);
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            if !self.bind_virtual_lists()
-                && !std::mem::take(&mut self.extent_changed)
+            if !binds
+                && !extents
                 && !watched
-                && !std::mem::take(&mut self.cull_made)
-                && !std::mem::take(&mut self.placeholders_resized)
+                && !culled
+                && !rows
+                && !resized
+                && !self.row_culling_dirty
                 && self.scrollbars_pending.is_empty()
             {
                 break;
             }
+            if rounds >= MAX_VIRTUAL_ROUNDS {
+                // Row replacement can reveal more of the visible window in
+                // the same commit (zero-height rows collapse it). Let that
+                // finite progress continue past the ordinary virtual-list
+                // budget, but never without a hard bound.
+                let row_active = rows || (row_rounds > 0 && resized);
+                if !row_active || row_rounds >= MAX_ROW_MATERIALIZATION_ROUNDS {
+                    if row_active {
+                        self.rust_rows_incomplete = true;
+                        self.cull_dirty = true;
+                    }
+                    break;
+                }
+                row_rounds += 1;
+            }
             self.commit_round();
+            rounds += 1;
         }
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
@@ -4303,8 +4374,9 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
+            let row_settling = std::mem::take(&mut self.row_resize_settling);
             let anchors = if settling || self.measure_cache.resizing.is_some() {
-                self.resize_anchors()
+                self.resize_anchors(row_settling)
             } else {
                 Vec::new()
             };
@@ -4342,6 +4414,7 @@ impl<M: TextEngine> Core<M> {
         } else if self.cull_dirty || (relayout && !self.culling.is_empty()) {
             // The views a scroll view culls that came within its window.
             self.sync_culled();
+            self.rust_rows_materialized |= self.materialize_rust_rows();
         }
         self.update_lists(relayout);
         // A list gives the views in a cell their frames as it places the
@@ -4352,6 +4425,7 @@ impl<M: TextEngine> Core<M> {
         // Not while placeholders wait for their layout, as above.
         if std::mem::take(&mut self.cells_framed) && !sized && !self.culling.is_empty() {
             self.sync_culled();
+            self.rust_rows_materialized |= self.materialize_rust_rows();
         }
         if !self.slop_moved.is_empty() {
             self.update_slop_overflow();
@@ -5608,6 +5682,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
         if node.rare().sticky.as_deref() != sticky.as_ref() {
+            self.row_culling_dirty = true;
             self.set_sticky(key, sticky.map(Box::new));
         }
         let node = &mut self.nodes[key as usize];
@@ -5635,6 +5710,7 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &mut self.nodes[key as usize];
         if node.wants_fixed != wants_fixed {
+            self.row_culling_dirty = true;
             // Made an overlay, or a view again: at once while it is in no
             // parent (classes are set before the node is inserted), else as
             // the commit starts.
@@ -5737,6 +5813,10 @@ impl<M: TextEngine> Core<M> {
         let color_passed =
             !text_same && passed_color(node, &node.text_style) != passed_color(node, text.get());
         let animation_changed = node.rare().animated != animated;
+        let transform_changed = !view_same && node.view_style.transform != new_view.transform;
+        if transform_changed || animation_changed {
+            self.row_culling_dirty = true;
+        }
         let paint_changed = !opt_rc_eq(node.rare().paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
         // An attachment's place in its line is part of its block's text.
@@ -7134,6 +7214,7 @@ impl<M: TextEngine> Core<M> {
             Prop::Scroll(prop) => {
                 if let Some(scroll) = node.scroll.as_mut() {
                     let centered = centers_content(&scroll.behavior);
+                    let zooming = matches!(&prop, ScrollProp::MinZoom(_) | ScrollProp::MaxZoom(_));
                     let b = &mut scroll.behavior;
                     match prop {
                         ScrollProp::Paging(on) => b.paging = on,
@@ -7191,6 +7272,9 @@ impl<M: TextEngine> Core<M> {
                                 },
                             ));
                         }
+                    }
+                    if zooming {
+                        self.row_culling_dirty = true;
                     }
                     // Its content extent is measured another way
                     // (`scroll_extent`): laid out again to report it.
@@ -8459,7 +8543,14 @@ impl<M: TextEngine> Core<M> {
         // parent has no native view.
         let parent_created = self.nodes[parent as usize].created;
         if self.nodes[child as usize].parent != NO_KEY {
+            self.row_culling_dirty = true;
             self.unlink(child, !parent_created);
+        } else if self.components.rust_row_regions > 0 {
+            // A subtree detached in an earlier commit may already contain
+            // bound regions even when culling never created its native
+            // views; its new ancestors decide their rows. New trees pay
+            // only this integer test, and nothing at all without Rust rows.
+            self.row_culling_dirty = true;
         }
 
         let p = &self.nodes[parent as usize];
@@ -8696,6 +8787,7 @@ impl<M: TextEngine> Core<M> {
         // Replaced by its row, of another size: the scroll views keep what
         // they show in place (`resize_anchor.rs`).
         self.resize_settling |= node.row_asked;
+        self.row_resize_settling |= node.row_asked;
         if inline {
             self.mark_text_block(parent);
             return;
@@ -8792,6 +8884,8 @@ impl<M: TextEngine> Core<M> {
             return Ok(());
         }
         let key = self.key(id)?;
+        self.rust_rows.remove(&id);
+        self.rust_row_groups.remove(&id);
         // Its run is orphaned like its children.
         if let Some(run) = self.folded.remove(&key)
             && let Some(run) = self.runs.get_mut(&run)

@@ -25,7 +25,7 @@ use crate::{
     element::{
         Attrs, BoundListConfig, ElNode, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
-        flow::{Region, RegionElement},
+        flow::{EachRows, Region, RegionElement},
         reactive::render_effect,
     },
 };
@@ -114,6 +114,10 @@ pub(super) struct BoundNode {
 pub(super) struct RegionState {
     pub(super) host: NodeId,
     parent: NodeId,
+    /// An `each` region's rows: told whether the region's current ancestors
+    /// may cull it (the decision is not frozen when content culling or a
+    /// scroll view's zooming changes).
+    pub(super) rows: Option<Rc<dyn EachRows>>,
     /// What its nodes go before.
     anchor: Anchor,
     /// Its elements, as applied.
@@ -355,6 +359,19 @@ impl<M: TextEngine> Core<M> {
         config
     }
 
+    /// Tells every `each` region whether its current parent chain may be
+    /// culled. Regions keep their nodes when an ancestor is reparented,
+    /// so structural and transform changes mark this refresh; the rows
+    /// are not scanned through the core on every row update.
+    pub(super) fn refresh_row_culling(&self) {
+        let _entered = self.components.runtime.enter();
+        for state in self.components.regions.values() {
+            if let Some(rows) = &state.rows {
+                rows.set_culling(self.row_culling_for(state.parent));
+            }
+        }
+    }
+
     /// Makes region `region` of `host`'s view in `parent` a binding under
     /// the current owner; returns its id (its nodes come with its first
     /// patch).
@@ -368,6 +385,7 @@ impl<M: TextEngine> Core<M> {
                 parent,
                 anchor: Anchor::End,
                 children: Vec::new(),
+                rows: None,
                 fill: self
                     .components
                     .filling
@@ -375,7 +393,18 @@ impl<M: TextEngine> Core<M> {
                     .map(|(_, name)| name),
             },
         );
+        let rows = match &region {
+            Region::Each(rows) => Some(rows.clone()),
+            _ => None,
+        };
+        if rows.is_some() {
+            self.components.rust_row_regions += 1;
+        }
+        if let Some(state) = self.components.regions.get_mut(&id) {
+            state.rows = rows;
+        }
         let patches = self.components.patches.clone();
+        region.set_row_culling(self.row_culling_for(parent));
         region.bind(Rc::new(move |elements| {
             patches.borrow_mut().push(Patch::Region {
                 region: id,
@@ -687,15 +716,25 @@ impl<M: TextEngine> Core<M> {
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
     /// children, before the region's anchor.
-    fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>) {
+    fn reconcile_region(&mut self, region: u32, mut elements: Vec<RegionElement>) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
         let host = state.host;
         let Some(mut inst) = self.components.instances.remove(&host) else {
+            if state.rows.is_some() {
+                self.components.rust_row_regions -= 1;
+            }
             return;
         };
         let parent = state.parent;
+        if state.rows.is_some() {
+            for element in &mut elements {
+                if let RegionElement::Made { element, .. } = element {
+                    element.row_group = Some(region as usize);
+                }
+            }
+        }
         // The JS children were placed by this region: placed again below.
         let old_place = inst.children_at;
         if state.children.iter().any(|e| e.part == Part::Children) {
@@ -798,6 +837,7 @@ impl<M: TextEngine> Core<M> {
                 anchor: state.anchor,
                 children: out,
                 fill: state.fill,
+                rows: state.rows,
             },
         );
         // Part of what fills a nested component's slot: it goes where the
@@ -960,6 +1000,9 @@ impl<M: TextEngine> Core<M> {
     /// Releases region `region`'s nodes (its placeholder goes).
     pub(super) fn release_region(&mut self, region: u32) {
         if let Some(state) = self.components.regions.remove(&region) {
+            if state.rows.is_some() {
+                self.components.rust_row_regions -= 1;
+            }
             for e in state.children {
                 self.release_expanded(e);
             }

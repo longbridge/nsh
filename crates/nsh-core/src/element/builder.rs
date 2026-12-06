@@ -741,6 +741,11 @@ pub struct ElNode {
     pub(crate) bound_attrs: Vec<BoundAttrs>,
     /// A list's bound layout: each sets the fields it binds.
     pub(crate) bound_list: Vec<BoundListConfig>,
+    /// The materializer of a lazy `each` row this view stands in for.
+    pub(crate) row_placeholder: Option<Rc<dyn Fn()>>,
+    /// The `each` region a lazy row belongs to, for sizing its
+    /// placeholders from rows of that region alone.
+    pub(crate) row_group: Option<usize>,
 }
 
 /// A bound part of a list's layout.
@@ -842,6 +847,8 @@ impl ElNode {
             bound_text: None,
             bound_attrs: Vec::new(),
             bound_list: Vec::new(),
+            row_placeholder: None,
+            row_group: None,
         }
     }
 }

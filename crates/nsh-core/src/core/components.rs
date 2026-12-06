@@ -1235,8 +1235,16 @@ pub(super) struct Components {
     pub(super) runtime: crate::element::Runtime,
     /// What their bindings queued.
     pub(super) patches: super::views::Patches,
+    /// While a view expands top-down, whether each parent's children are
+    /// in content a scroll view may cull. This is transient reconciliation
+    /// state, not a global: newly made parents are not linked into the
+    /// core tree yet, so `cull_scope` cannot see the scroll around them.
+    row_culling: Vec<(NodeId, bool)>,
     /// Their views' regions, by id.
     pub(super) regions: FxHashMap<u32, super::views::RegionState>,
+    /// Regions bound to Rust `each` rows. Structural inserts use it to
+    /// avoid even the small row-culling refresh when no such rows exist.
+    pub(super) rust_row_regions: usize,
     pub(super) next_region: u32,
     /// The JS calls Rust posts (the engine's queue, shared with the
     /// script): a call posted during a synchronous call from JS waits for
@@ -1362,7 +1370,9 @@ impl Default for Components {
             props: Vec::new(),
             runtime: crate::element::Runtime::default(),
             patches: super::views::Patches::default(),
+            row_culling: Vec::new(),
             regions: FxHashMap::default(),
+            rust_row_regions: 0,
             next_region: 1,
             posts: Posts::default(),
             renders: Default::default(),
@@ -1383,6 +1393,7 @@ impl Components {
         components.environment.window = viewport;
         // What components that run once read of the core.
         components.runtime.set_services(components.executor.clone());
+        components.runtime.set_lazy_rows(true);
         components
             .runtime
             .set_app_url(components.url_schemes.address.clone());
@@ -2919,12 +2930,23 @@ impl<M: TextEngine> Core<M> {
         // Views' patches, then the marked components, until none is left (a
         // patch may mark a component, a view made queues patches).
         loop {
+            if std::mem::take(&mut self.row_culling_dirty) {
+                self.refresh_row_culling();
+            }
             let changed = self.drain_views();
             let rendered = self.render_dirty();
             let failed = self.report_failures();
             let woke = self.wake_waiting();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            let rows = self.materialize_rust_rows();
+            if !changed
+                && !rendered
+                && !failed
+                && !woke
+                && !called
+                && !rows
+                && !self.run_after_render()
+            {
                 break;
             }
         }
@@ -4360,6 +4382,78 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) -> (Vec<Expanded>, Option<usize>) {
+        // While a new subtree expands, its nodes are not linked into the
+        // core tree yet. Carry the culling context down the expansion:
+        // a region's rows then know whether a scroll view may cull them
+        // before they choose eager rendering or placeholders.
+        let inherited = self.components.row_culling.last().map(|&(_, c)| c);
+        let culling = match inherited {
+            Some(inherited) => self
+                .key(parent)
+                .ok()
+                .is_some_and(|key| self.row_culling_of_node(key, inherited)),
+            None => self
+                .key(parent)
+                .ok()
+                .and_then(|key| self.cull_scope(key))
+                .is_some(),
+        };
+        self.components.row_culling.push((parent, culling));
+        let out = self.match_children_inner(parent, old, new, host, inst);
+        let popped = self.components.row_culling.pop();
+        debug_assert_eq!(popped, Some((parent, culling)));
+        out
+    }
+
+    /// Whether the children of `key` are in content a scroll view may
+    /// cull, given whether the content around `key` itself is. This is
+    /// [`Core::cull_scope`]'s one-node step, used before `key` is linked
+    /// to its parent (`match_children`).
+    fn row_culling_of_node(&self, key: Key, inherited: bool) -> bool {
+        if self.layout.grid().is_some() || !self.culls_content {
+            return false;
+        }
+        let node = &self.nodes[key as usize];
+        if node.list.is_some() || node.kind == Kind::Cell || node.is_layout_root() {
+            return false;
+        }
+        if node.inline && node.kind != Kind::Text && node.layout.is_some() {
+            return false;
+        }
+        if node.kind == Kind::Scroll {
+            return node.scroll.as_ref().is_some_and(|s| !s.behavior.zooms());
+        }
+        if self.reach_of(key).is_none() {
+            return false;
+        }
+        inherited
+    }
+
+    /// Whether rows of a region directly in `parent` may be culled.
+    pub(super) fn row_culling_for(&self, parent: NodeId) -> bool {
+        if let Some((_, culling)) = self
+            .components
+            .row_culling
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id == parent)
+        {
+            return *culling;
+        }
+        self.key(parent)
+            .ok()
+            .and_then(|key| self.cull_scope(key))
+            .is_some()
+    }
+
+    fn match_children_inner(
+        &mut self,
+        parent: NodeId,
+        old: Vec<Expanded>,
+        new: Vec<NewChild>,
+        host: NodeId,
+        inst: &mut Instance,
+    ) -> (Vec<Expanded>, Option<usize>) {
         // `children_each`: one wrapper per JS child, keyed by it; in a view,
         // a region following them.
         let new = if new.iter().any(
@@ -5462,6 +5556,20 @@ impl<M: TextEngine> Core<M> {
         } else {
             old_list
         };
+        match el.row_group {
+            Some(group) => {
+                self.rust_row_groups.insert(id, group);
+            }
+            None => {
+                self.rust_row_groups.remove(&id);
+            }
+        }
+        if let Some(materialize) = std::mem::take(&mut el.row_placeholder)
+            && let Ok(key) = self.key(id)
+        {
+            self.placeholder(key);
+            self.rust_rows.insert(id, materialize);
+        }
         let bound = bound.map(|bound| self.bind_parts(host, id, bound, &mut el));
         let (component, virtual_list) = match std::mem::replace(&mut el.kind, ElKind::Plain) {
             ElKind::Component(c) => (Some(c), None),

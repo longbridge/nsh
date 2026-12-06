@@ -115,7 +115,7 @@ impl<M: TextEngine> Core<M> {
     /// Whether views wait to be made in a later turn: ask the platform for
     /// a display frame, and commit in it.
     pub fn has_paced_mounts(&self) -> bool {
-        !self.pace.waiting.is_empty() || self.pace.culled_waiting
+        !self.pace.waiting.is_empty() || self.pace.culled_waiting || self.rust_rows_incomplete
     }
 
     /// The start of a commit: a new budget unless the engine counts turns.
