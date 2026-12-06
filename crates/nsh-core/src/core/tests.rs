@@ -10915,7 +10915,7 @@ fn a_node_joining_a_group_in_a_state_reads_it() {
         &mut c,
         vec![Op::SetProp {
             id: 2,
-            prop: crate::ops::Prop::Native(NativeProp::Disabled(true)),
+            prop: Prop::Native(NativeProp::Disabled(true)),
         }],
     );
     c.commit().unwrap();
@@ -12296,7 +12296,7 @@ fn active_style_applies_while_pressed_and_not_disabled() {
         &mut c,
         vec![Op::SetProp {
             id: 2,
-            prop: crate::ops::Prop::Native(NativeProp::Disabled(true)),
+            prop: Prop::Native(NativeProp::Disabled(true)),
         }],
     );
     c.set_states(2, state::PRESSED);
@@ -27284,7 +27284,7 @@ fn focusable_views_are_stops_without_taking_presses() {
     ops.push(focusable(off, true));
     ops.push(Op::SetProp {
         id: off,
-        prop: crate::ops::Prop::Native(NativeProp::Disabled(true)),
+        prop: Prop::Native(NativeProp::Disabled(true)),
     });
     apply(&mut c, ops);
     let batch = c.commit().unwrap();
@@ -58722,6 +58722,48 @@ mod live_row_reorders {
             created_order(&replay),
             "a keeper created later joins at its logical place"
         );
+    }
+
+    #[test]
+    fn deleting_one_row_from_a_long_region_skips_reorder_work() {
+        let rows = 3_000usize;
+        let mut props = live_rows(rows, SHAPE_PLAIN);
+        props.before = false;
+        props.labelled = false;
+        let (mut c, parent, mut replay, mut names) = mount(props);
+        let initial = logical_children(&c, parent);
+        let deleted_key = rows as u32 / 2;
+        let deleted = initial[deleted_key as usize];
+
+        let remaining: Vec<u32> = (0..rows as u32).filter(|&key| key != deleted_key).collect();
+        c.components.reorder_batch_probes.set(0);
+        c.components.reorder_batch_plans.set(0);
+        c.components.placing_work.set(0);
+        c.components.shift_work.set(0);
+        let batch = update(&mut c, &remaining, &mut replay, &mut names);
+
+        // The survivors are already contiguous before the anchor: even
+        // probing the batch would build its position table and copy the
+        // parent's long child vectors.
+        assert_eq!(c.components.reorder_batch_probes.get(), 0);
+        assert_eq!(c.components.reorder_batch_plans.get(), 0);
+        assert_eq!(c.components.placing_work.get(), 0);
+        assert_eq!(c.components.shift_work.get(), 0);
+        assert_eq!(
+            insert_items(&batch)
+                .into_iter()
+                .filter(|(p, _, _)| *p == parent)
+                .count(),
+            0
+        );
+        let expected: Vec<NodeId> = initial
+            .iter()
+            .copied()
+            .filter(|&id| id != deleted)
+            .collect();
+        assert_eq!(logical_children(&c, parent), expected);
+        assert_eq!(layout_children(&c, parent), expected);
+        assert_eq!(replay.children(parent), expected);
     }
 
     #[test]
