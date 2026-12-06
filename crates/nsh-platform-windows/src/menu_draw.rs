@@ -74,6 +74,7 @@ struct Colors {
     secondary: COLORREF,
     disabled: COLORREF,
     line: COLORREF,
+    border: COLORREF,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -90,6 +91,7 @@ impl Colors {
                 secondary: rgb(0xa0, 0xa0, 0xa0),
                 disabled: rgb(0x78, 0x78, 0x78),
                 line: rgb(0x45, 0x45, 0x45),
+                border: rgb(0x48, 0x48, 0x48),
             }
         } else {
             Self {
@@ -99,6 +101,7 @@ impl Colors {
                 secondary: rgb(0x6b, 0x6b, 0x6b),
                 disabled: rgb(0xa0, 0xa0, 0xa0),
                 line: rgb(0xe0, 0xe0, 0xe0),
+                border: rgb(0xd9, 0xd9, 0xd9),
             }
         }
     }
@@ -122,6 +125,11 @@ impl Style {
 
 thread_local! {
     static STYLE: RefCell<Option<Style>> = const { RefCell::new(None) };
+    /// The hook that styles the menu windows while the menu is tracked.
+    static HOOK: std::cell::Cell<Option<HHOOK>> = const { std::cell::Cell::new(None) };
+    /// Menu windows open without the class's legacy shadow, which is put
+    /// back when the last closes (the menu bar's menus share the class).
+    static UNSHADOWED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The menu made owner-drawn for one tracking; dropping it ends that.
@@ -137,6 +145,9 @@ impl Drop for Drawn {
         // SAFETY: the subclass set in [`draw`], on this thread's window.
         unsafe {
             let _ = RemoveWindowSubclass(self.owner, Some(proc), SUBCLASS);
+            if let Some(hook) = HOOK.with(|h| h.take()) {
+                let _ = UnhookWindowsHookEx(hook);
+            }
         }
         if let Some(style) = STYLE.with(|s| s.borrow_mut().take()) {
             // SAFETY: objects made in [`draw`], no longer selected.
@@ -192,7 +203,7 @@ pub(crate) fn draw(menu: HMENU, owner: HWND, dark: bool) -> Option<Drawn> {
             colors,
             dpi,
             font,
-            glyphs: glyph_font(12),
+            glyphs: glyph_font(14),
             arrow: glyph_font(10),
             back: CreateSolidBrush(colors.back),
         }
@@ -205,11 +216,167 @@ pub(crate) fn draw(menu: HMENU, owner: HWND, dark: bool) -> Option<Drawn> {
     unsafe {
         convert(menu, back, &mut items);
         let _ = SetWindowSubclass(owner, Some(proc), SUBCLASS, 0);
+        if let Ok(hook) = SetWindowsHookExW(
+            WH_CALLWNDPROC,
+            Some(frame_hook),
+            None,
+            windows::Win32::System::Threading::GetCurrentThreadId(),
+        ) {
+            HOOK.with(|h| h.set(Some(hook)));
+        }
     }
     Some(Drawn {
         owner,
         _items: items,
     })
+}
+
+/// Styles each menu window (`#32768`) as it is created: Windows 11's
+/// rounded corners and soft compositor shadow, with a thin border in the
+/// menu's colours, instead of the legacy hard drop shadow (`CS_DROPSHADOW`,
+/// a dark offset band at the right and bottom). Where the compositor can't
+/// round the window (before Windows 11) the menu keeps the system's shadow.
+unsafe extern "system" fn frame_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    // SAFETY: the system's `CWPSTRUCT` for this hook; the window is alive
+    // while it gets the message.
+    unsafe {
+        if code >= 0 {
+            let msg = &*(lparam.0 as *const CWPSTRUCT);
+            if msg.message == WM_CREATE && is_menu_window(msg.hwnd) {
+                // The frame in the menu's colours: the system's is a dark
+                // grey line, harsh around a light menu.
+                let _ = SetWindowSubclass(msg.hwnd, Some(frame_proc), SUBCLASS, 0);
+                let corner = DWMWCP_ROUND;
+                let rounded = DwmSetWindowAttribute(
+                    msg.hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const _ as *const _,
+                    std::mem::size_of_val(&corner) as u32,
+                )
+                .is_ok();
+                if rounded {
+                    if let Some(line) = STYLE.with(|s| s.borrow().as_ref().map(|s| s.colors.border))
+                    {
+                        let _ = DwmSetWindowAttribute(
+                            msg.hwnd,
+                            DWMWA_BORDER_COLOR,
+                            &line as *const _ as *const _,
+                            std::mem::size_of::<COLORREF>() as u32,
+                        );
+                    }
+                    // The class's style: every menu window of the process
+                    // shares it; the compositor's shadow replaces it.
+                    let style = GetClassLongPtrW(msg.hwnd, GCL_STYLE);
+                    if style & CS_DROPSHADOW.0 as usize != 0 {
+                        SetClassLongPtrW(
+                            msg.hwnd,
+                            GCL_STYLE,
+                            (style & !(CS_DROPSHADOW.0 as usize)) as isize,
+                        );
+                        UNSHADOWED.with(|n| n.set(n.get() + 1));
+                    } else if UNSHADOWED.with(|n| n.get()) > 0 {
+                        UNSHADOWED.with(|n| n.set(n.get() + 1));
+                    }
+                }
+            } else if msg.message == WM_DESTROY
+                && is_menu_window(msg.hwnd)
+                && UNSHADOWED.with(|n| n.get()) > 0
+            {
+                let left = UNSHADOWED.with(|n| {
+                    n.set(n.get() - 1);
+                    n.get()
+                });
+                if left == 0 {
+                    let style = GetClassLongPtrW(msg.hwnd, GCL_STYLE);
+                    SetClassLongPtrW(
+                        msg.hwnd,
+                        GCL_STYLE,
+                        (style | CS_DROPSHADOW.0 as usize) as isize,
+                    );
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+/// Paints a menu window's frame: a thin line in the menu's border colour,
+/// the rest of the frame in its background.
+unsafe extern "system" fn frame_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: this thread's live menu window; objects made here are
+    // deleted here.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
+        } else if msg == WM_NCPAINT || msg == WM_PRINT {
+            // The system paints the frame first (and the menu's fade-in
+            // prints the window): the line goes over it.
+            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if msg == WM_NCPAINT {
+                let dc = windows::Win32::Graphics::Gdi::GetWindowDC(Some(hwnd));
+                if !dc.is_invalid() {
+                    paint_frame(hwnd, dc);
+                    ReleaseDC(Some(hwnd), dc);
+                }
+            } else if lparam.0 as u32 & PRF_NONCLIENT as u32 != 0 {
+                paint_frame(hwnd, HDC(wparam.0 as _));
+            }
+            return r;
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Paints the frame of `hwnd` (a menu window) on `dc`, its window's.
+unsafe fn paint_frame(hwnd: HWND, dc: HDC) {
+    let Some(colors) = STYLE.with(|s| s.borrow().as_ref().map(|s| s.colors)) else {
+        return;
+    };
+    // SAFETY: a live window of this thread, a DC on it; the brushes are
+    // deleted here.
+    unsafe {
+        let mut window = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut window);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let mut origin = windows::Win32::Foundation::POINT::default();
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
+        let (w, h) = (window.right - window.left, window.bottom - window.top);
+        let (cx, cy) = (origin.x - window.left, origin.y - window.top);
+        let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+        ExcludeClipRect(dc, cx, cy, cx + client.right, cy + client.bottom);
+        let back = CreateSolidBrush(colors.back);
+        let line = CreateSolidBrush(colors.border);
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        FillRect(dc, &all, back);
+        windows::Win32::Graphics::Gdi::FrameRect(dc, &all, line);
+        let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+        let _ = DeleteObject(HGDIOBJ(back.0));
+        let _ = DeleteObject(HGDIOBJ(line.0));
+    }
+}
+
+/// The window is a menu's (class `#32768`).
+unsafe fn is_menu_window(hwnd: HWND) -> bool {
+    let mut name = [0u16; 8];
+    // SAFETY: a live window, a buffer of its length.
+    let n = unsafe { GetClassNameW(hwnd, &mut name) } as usize;
+    name[..n] == *"#32768".encode_utf16().collect::<Vec<_>>()
 }
 
 /// Makes the items of `menu` and of its submenus owner-drawn.
