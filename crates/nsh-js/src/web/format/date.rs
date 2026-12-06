@@ -1,12 +1,14 @@
 //! Date and time formatting (`Intl.DateTimeFormat`, `Date.prototype.
-//! toLocale{,Date,Time}String`): the Gregorian calendar, the fields asked
-//! for in the locale's order, 12- or 24-hour times. Times are local (the
+//! toLocale{,Date,Time}String`): the Gregorian calendar, or the Buddhist
+//! one where the language prefers it or a tag asks for it (its years 543
+//! more, the months and days the same), the fields asked for in the
+//! locale's order, 12- or 24-hour times. Times are local (the
 //! offset QuickJS's `Date` uses), UTC, or a fixed offset: there is no time
 //! zone database.
 
 use super::{
     Part,
-    locale::{Dates, Field, Locale, Numbers, english_names},
+    locale::{Calendar, Dates, Field, Locale, Numbers, english_names},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +101,11 @@ pub(crate) struct Format {
     /// `None`: the locale's.
     pub(crate) hour_cycle: Option<HourCycle>,
     pub(crate) zone_name: Option<ZoneName>,
+    /// `None`: the language's ([`Calendar::resolve`]).
+    pub(crate) calendar: Option<Calendar>,
+    /// The `dateStyle` the fields came from, where one did: `short` may
+    /// order them otherwise, `full` writes the era.
+    pub(crate) date_style: Option<&'static str>,
 }
 
 impl Format {
@@ -224,7 +231,8 @@ pub(crate) fn format(
     let (dates, numbers) = (&locale.dates, &locale.numbers);
     let c = civil(ms + f64::from(offset) * 60_000.0);
     let mut parts = Vec::new();
-    let date = date_parts(&c, f, dates, numbers);
+    let calendar = Calendar::resolve(f.calendar.or(locale.calendar), dates);
+    let date = date_parts(&c, f, calendar, dates, numbers);
     let time = time_parts(&c, f, locale, zone, offset, abbr, long);
     let has_date = !date.is_empty();
     parts.extend(date);
@@ -267,17 +275,28 @@ fn narrow(name: &str) -> String {
     name.chars().next().map(String::from).unwrap_or_default()
 }
 
-fn date_parts(c: &Civil, f: &Format, dates: &Dates, numbers: &Numbers) -> Vec<Part> {
+fn date_parts(
+    c: &Civil,
+    f: &Format,
+    calendar: Calendar,
+    dates: &Dates,
+    numbers: &Numbers,
+) -> Vec<Part> {
     // Languages without names here borrow English ones.
     let names = dates.names.as_ref().unwrap_or_else(|| english_names());
     let mut parts = Vec::new();
+    let buddhist = calendar == Calendar::Buddhist;
+    let year = if buddhist { c.year + 543 } else { c.year };
     let text_month = matches!(f.month, Some(Month::Text(_)));
     let template = match (text_month, &dates.text) {
         (true, Some(text)) => match (f.month, &dates.text_long) {
             (Some(Month::Text(Text::Long)), Some(long)) => long,
             _ => text,
         },
-        _ => &dates.numeric,
+        _ => match (f.date_style, &dates.short) {
+            (Some("short"), Some(short)) => short,
+            _ => &dates.numeric,
+        },
     };
     // Chinese, Japanese and Korean separators are units (`年`): kept after
     // the last field too.
@@ -291,11 +310,30 @@ fn date_parts(c: &Civil, f: &Format, dates: &Dates, numbers: &Numbers) -> Vec<Pa
         })
         .map(|(field, sep)| (*field, sep.as_str()))
         .collect();
+    // A month alone is written by its stand-alone name where the language
+    // has one (Chinese `十月`, its narrow `10`), without the unit after it.
+    let alone_month = match (fields.as_slice(), f.month) {
+        ([(Field::Month, _)], Some(Month::Text(Text::Long))) => names.months_alone.as_ref(),
+        ([(Field::Month, _)], Some(Month::Text(Text::Narrow))) => names.months_narrow.as_ref(),
+        _ => None,
+    };
+    if let Some(alone) = alone_month {
+        field(&mut parts, "month", alone[c.month as usize - 1].clone());
+    }
     for (i, (kind, sep)) in fields.iter().enumerate() {
+        if alone_month.is_some() {
+            break;
+        }
         match kind {
             Field::Year => {
+                // The Buddhist era goes before a year alone and in the
+                // full style (`พ.ศ. 2569`).
+                if buddhist && (fields.len() == 1 || f.date_style == Some("full")) {
+                    field(&mut parts, "era", dates.buddhist_era.clone());
+                    literal(&mut parts, " ");
+                }
                 let style = f.year.unwrap_or(Num::Numeric);
-                field(&mut parts, "year", numbers.in_digits(num(c.year, style)));
+                field(&mut parts, "year", numbers.in_digits(num(year, style)));
             }
             Field::Month => {
                 // Only a number takes the numbering system's digits: a
@@ -316,9 +354,10 @@ fn date_parts(c: &Civil, f: &Format, dates: &Dates, numbers: &Numbers) -> Vec<Pa
                     Some(Month::Text(Text::Short)) => {
                         names.months_short[c.month as usize - 1].to_owned()
                     }
-                    Some(Month::Text(Text::Narrow)) => {
-                        narrow(&names.months_short[c.month as usize - 1]).to_uppercase()
-                    }
+                    Some(Month::Text(Text::Narrow)) => match &names.months_narrow {
+                        Some(narrow) => narrow[c.month as usize - 1].clone(),
+                        None => narrow(&names.months_short[c.month as usize - 1]).to_uppercase(),
+                    },
                     Some(Month::Num(style)) => numbers.in_digits(num(c.month, style)),
                     None => String::new(),
                 };
@@ -513,6 +552,8 @@ mod tests {
         fraction: 0,
         hour_cycle: None,
         zone_name: None,
+        calendar: None,
+        date_style: None,
     };
 
     const TIME: Format = Format {
@@ -526,6 +567,8 @@ mod tests {
         fraction: 0,
         hour_cycle: None,
         zone_name: None,
+        calendar: None,
+        date_style: None,
     };
 
     #[test]
@@ -616,7 +659,8 @@ mod tests {
             month: Some(Month::Text(Text::Short)),
             ..DATE
         };
-        // As browsers format them, but Russian's year without its " г.".
+        // As browsers format them, but Russian's year without its " г.";
+        // Thai's in the Buddhist calendar.
         for (tag, long_date, short_date) in [
             ("tr-TR", "16 Ekim 2026", "16 Eki 2026"),
             ("ru-RU", "16 октября 2026", "16 окт. 2026"),
@@ -625,11 +669,180 @@ mod tests {
             ("id-ID", "16 Oktober 2026", "16 Okt 2026"),
             ("vi-VN", "16 tháng 10 2026", "16 thg 10, 2026"),
             ("hi-IN", "16 अक्टूबर, 2026", "16 अक्टू॰ 2026"),
-            ("th-TH", "16 ตุลาคม 2026", "16 ต.ค. 2026"),
+            ("th-TH", "16 ตุลาคม 2569", "16 ต.ค. 2569"),
         ] {
             assert_eq!(fmt(tag, long), long_date, "{tag}");
             assert_eq!(fmt(tag, short), short_date, "{tag}");
         }
+    }
+
+    /// Each row of #4645's dates as Node 26 (ICU 78.3, CLDR 48) writes it,
+    /// `timeZone: "UTC"`.
+    #[test]
+    fn thai_dates_are_in_the_buddhist_calendar() {
+        // `supplementalData.xml` `calendarPreference`: TH `buddhist gregorian`.
+        assert_eq!(fmt("th-TH", DATE), "16/10/2569");
+        assert_eq!(fmt("th", DATE), "16/10/2569");
+        let two = Format {
+            year: Some(Num::TwoDigit),
+            month: Some(Month::Num(Num::TwoDigit)),
+            day: Some(Num::TwoDigit),
+            ..DATE
+        };
+        assert_eq!(fmt("th-TH", two), "16/10/69");
+        let month_year = Format { day: None, ..DATE };
+        assert_eq!(fmt("th-TH", month_year), "10/2569");
+        // The era goes before a year standing alone.
+        let year = Format {
+            year: Some(Num::Numeric),
+            ..Format::default()
+        };
+        assert_eq!(fmt("th-TH", year), "พ.ศ. 2569");
+        let year2 = Format {
+            year: Some(Num::TwoDigit),
+            ..Format::default()
+        };
+        assert_eq!(fmt("th-TH", year2), "พ.ศ. 69");
+        let long_month_year = Format {
+            month: Some(Month::Text(Text::Long)),
+            day: None,
+            ..DATE
+        };
+        assert_eq!(fmt("th-TH", long_month_year), "ตุลาคม 2569");
+        // `dateStyle: "full"` writes it too; Thai's `วันศุกร์ที่ ` is not
+        // modelled, so the weekday keeps its comma.
+        let full = Format {
+            weekday: Some(Text::Long),
+            month: Some(Month::Text(Text::Long)),
+            date_style: Some("full"),
+            ..DATE
+        };
+        assert_eq!(fmt("th-TH", full), "วันศุกร์, 16 ตุลาคม พ.ศ. 2569");
+        // `-u-ca-gregory` and the `calendar` option ask for Gregorian dates.
+        assert_eq!(fmt("th-TH-u-ca-gregory", DATE), "16/10/2026");
+        let gregory = Format {
+            calendar: Some(Calendar::Gregory),
+            ..DATE
+        };
+        assert_eq!(fmt("th-TH", gregory), "16/10/2026");
+        // A language without the era's name stays Gregorian.
+        let buddhist = Format {
+            calendar: Some(Calendar::Buddhist),
+            ..DATE
+        };
+        assert_eq!(fmt("en-US", buddhist), "10/16/2026");
+        assert_eq!(fmt("en-US-u-ca-buddhist", DATE), "10/16/2026");
+    }
+
+    /// `fa_AF.xml` `yMd` (gregorian) is `M/d/y`; its `dateFormatLength`
+    /// `short` keeps Persian's `y/M/d`.
+    #[test]
+    fn dari_numeric_dates_put_the_month_first() {
+        assert_eq!(fmt("fa-AF-u-ca-gregory", DATE), "۱۰/۱۶/۲۰۲۶");
+        // Node's default for `fa-AF` is the Persian calendar, which is not
+        // here: the Gregorian date in the same order.
+        assert_eq!(fmt("fa-AF", DATE), "۱۰/۱۶/۲۰۲۶");
+        let two = Format {
+            year: Some(Num::TwoDigit),
+            month: Some(Month::Num(Num::TwoDigit)),
+            day: Some(Num::TwoDigit),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-AF", two), "۱۰/۱۶/۲۶");
+        assert_eq!(fmt("fa-AF", Format { day: None, ..DATE }), "۱۰/۲۰۲۶");
+        assert_eq!(fmt("fa-AF", Format { year: None, ..DATE }), "۱۰/۱۶");
+        let short = Format {
+            date_style: Some("short"),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-AF", short), "۲۰۲۶/۱۰/۱۶");
+        assert_eq!(fmt("fa-IR", DATE), "۲۰۲۶/۱۰/۱۶");
+    }
+
+    /// `vi.xml`'s stand-alone narrow months inherit root's numbers.
+    #[test]
+    fn vietnamese_narrow_months_are_numbers() {
+        let month = Format {
+            month: Some(Month::Text(Text::Narrow)),
+            ..Format::default()
+        };
+        assert_eq!(fmt("vi", month), "10");
+        assert_eq!(fmt("vi-VN", month), "10");
+        let day = Format {
+            day: Some(Num::Numeric),
+            ..month
+        };
+        assert_eq!(fmt("vi", day), "16 10");
+        assert_eq!(
+            fmt(
+                "vi",
+                Format {
+                    month: Some(Month::Text(Text::Narrow)),
+                    ..DATE
+                }
+            ),
+            "16 10, 2026"
+        );
+    }
+
+    /// `zh.xml`'s wide month is `十月`; standing alone a long month is
+    /// written by it and a narrow one is the bare number. In a date both are
+    /// the number and `月`, and Traditional Chinese keeps `10月`.
+    #[test]
+    fn chinese_months_standing_alone() {
+        let long = Format {
+            month: Some(Month::Text(Text::Long)),
+            ..Format::default()
+        };
+        assert_eq!(fmt("zh-CN", long), "十月");
+        assert_eq!(fmt("zh", long), "十月");
+        assert_eq!(fmt("zh-TW", long), "10月");
+        assert_eq!(fmt("zh-HK", long), "10月");
+        assert_eq!(fmt("zh-SG", long), "10月");
+        assert_eq!(fmt("ja-JP", long), "10月");
+        let short = Format {
+            month: Some(Month::Text(Text::Short)),
+            ..Format::default()
+        };
+        assert_eq!(fmt("zh-CN", short), "10月");
+        let narrow = Format {
+            month: Some(Month::Text(Text::Narrow)),
+            ..Format::default()
+        };
+        assert_eq!(fmt("zh-CN", narrow), "10");
+        assert_eq!(fmt("zh-TW", narrow), "10");
+        assert_eq!(fmt("zh-SG", narrow), "10月");
+        assert_eq!(fmt("ja-JP", narrow), "10月");
+        assert_eq!(
+            fmt(
+                "zh-CN",
+                Format {
+                    month: Some(Month::Text(Text::Long)),
+                    ..DATE
+                }
+            ),
+            "2026年10月16日"
+        );
+        assert_eq!(
+            fmt(
+                "zh-CN",
+                Format {
+                    month: Some(Month::Text(Text::Narrow)),
+                    ..DATE
+                }
+            ),
+            "2026年10月16日"
+        );
+        assert_eq!(
+            fmt(
+                "zh-CN",
+                Format {
+                    day: Some(Num::Numeric),
+                    ..long
+                }
+            ),
+            "10月16日"
+        );
     }
 
     #[test]

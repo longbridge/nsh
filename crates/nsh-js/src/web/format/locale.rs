@@ -13,7 +13,9 @@
 //! language's. Every field is present but `plus`, `nan`, `exponential`,
 //! `percentBefore`, `currencyGroup`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
-//! mark and Latin digits.
+//! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
+//! `buddhistEra`, `short` and the names' `monthsNarrow` and `monthsAlone`,
+//! which only some languages have.
 //!
 //! A file may also hold `numberingSystems`: by numbering system the
 //! fields of `numbers` that differ when a tag asks for it
@@ -232,12 +234,70 @@ pub(crate) struct Dates {
     pub(crate) date_time_sep: String,
     /// `None`: English's ([`english_names`]).
     pub(crate) names: Option<Names>,
+    /// The calendar dates are in where a tag asks for none: CLDR's
+    /// `calendarPreference` for the language's territory (Thai's
+    /// `buddhist`). Gregorian where the file leaves it out.
+    #[serde(default)]
+    pub(crate) calendar: Calendar,
+    /// The Buddhist era's name (`พ.ศ.`), written before a year standing
+    /// alone and in `dateStyle: "full"`. A language with one can be asked
+    /// for the Buddhist calendar (`-u-ca-buddhist`); one without writes
+    /// Gregorian dates.
+    #[serde(default)]
+    pub(crate) buddhist_era: String,
+    /// `dateStyle: "short"`'s fields in order, where they differ from
+    /// [`Self::numeric`]'s (Dari: `y/M/d` beside `M/d/y`).
+    #[serde(default)]
+    pub(crate) short: Option<Vec<(Field, String)>>,
     /// Chinese, Japanese and Korean: a date keeps its last field's unit
     /// (`16일`), and a month with a name is its number and the unit after
     /// it (`10月`) where the language has no month names. Korean's are
     /// that number and `월` (`1월`), a name that keeps its digits under
     /// another numbering system.
     pub(crate) cjk: bool,
+}
+
+/// A calendar dates can be written in: the Gregorian one, or the Buddhist
+/// one (its year 543 more, CLDR's `buddhist`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Calendar {
+    #[default]
+    Gregory,
+    Buddhist,
+}
+
+impl Calendar {
+    /// The calendar a `-u-ca-` keyword or the `calendar` option names
+    /// (any case), of those this formats; `None` for another.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("gregory") {
+            Some(Self::Gregory)
+        } else if name.eq_ignore_ascii_case("buddhist") {
+            Some(Self::Buddhist)
+        } else {
+            None
+        }
+    }
+
+    /// Its name, as `resolvedOptions()` reports it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Gregory => "gregory",
+            Self::Buddhist => "buddhist",
+        }
+    }
+
+    /// The calendar a format writes in: `requested` (by the `calendar`
+    /// option, else the tag's `-u-ca-`) where the language can write it,
+    /// else the language's own. Buddhist dates need the era's name.
+    pub(crate) fn resolve(requested: Option<Self>, dates: &Dates) -> Self {
+        match requested {
+            Some(Self::Gregory) => Self::Gregory,
+            Some(Self::Buddhist) if !dates.buddhist_era.is_empty() => Self::Buddhist,
+            _ => dates.calendar,
+        }
+    }
 }
 
 /// A field of a date pattern.
@@ -257,6 +317,14 @@ pub(crate) struct Names {
     pub(crate) months_short: [String; 12],
     pub(crate) weekdays: [String; 7],
     pub(crate) weekdays_short: [String; 7],
+    /// Narrow month names, where they are not the short name's first
+    /// letter (Vietnamese and Chinese write the number: `10`).
+    #[serde(default)]
+    pub(crate) months_narrow: Option<[String; 12]>,
+    /// Long month names standing alone, where they differ from a date's
+    /// (Chinese `十月` beside `2026年10月16日`).
+    #[serde(default)]
+    pub(crate) months_alone: Option<[String; 12]>,
 }
 
 /// The patterns `Intl.ListFormat` joins a list with (CLDR's
@@ -294,6 +362,9 @@ pub(crate) struct Locale {
     /// The tag `resolvedOptions()` reports: [`Self::tag`], ending with the
     /// numbering system it honored (`de-AT-u-nu-arab`).
     pub(crate) name: Rc<str>,
+    /// The calendar the tag asks for (`-u-ca-gregory`), of those this
+    /// formats ([`Calendar::named`]).
+    pub(crate) calendar: Option<Calendar>,
     pub(crate) numbers: Rc<Numbers>,
     pub(crate) dates: Rc<Dates>,
     pub(crate) lists: Rc<Lists>,
@@ -318,9 +389,16 @@ pub(crate) fn english_names() -> &'static Names {
 pub(crate) struct Languages {
     /// By language (`de`), as the app's bundle carries it.
     data: HashMap<String, Value>,
-    /// Resolved locales by tag and numbering system: `toLocaleString`
+    /// Resolved locales by tag, numbering system and calendar: `toLocaleString`
     /// resolves on every call.
-    cache: HashMap<(nsh_core::platform::Locale, Option<&'static str>), Locale>,
+    cache: HashMap<
+        (
+            nsh_core::platform::Locale,
+            Option<&'static str>,
+            Option<Calendar>,
+        ),
+        Locale,
+    >,
 }
 
 impl Languages {
@@ -391,22 +469,23 @@ impl Languages {
     /// (`fa-u-nu-latn`). One CLDR has no digits for (`roman`, or a
     /// misspelt name) is ignored, as browsers do.
     pub(crate) fn resolve(&mut self, requested: &[String], default: &str) -> Locale {
-        let (tag, system) = requested
+        let (tag, system, calendar) = requested
             .iter()
             .filter_map(|t| {
                 Some((
                     nsh_core::platform::Locale::parse(t)?,
                     numbering_keyword(t).and_then(numbering::system),
+                    unicode_keyword(t, "ca").and_then(Calendar::named),
                 ))
             })
-            .find(|(t, _)| self.supported(t.as_str()))
+            .find(|(t, _, _)| self.supported(t.as_str()))
             .or_else(|| {
                 nsh_core::platform::Locale::parse(default)
                     .filter(|t| self.supported(t.as_str()))
-                    .map(|t| (t, None))
+                    .map(|t| (t, None, None))
             })
             .unwrap_or_default();
-        let key = (tag, system.map(|(name, _)| name));
+        let key = (tag, system.map(|(name, _)| name), calendar);
         if let Some(locale) = self.cache.get(&key) {
             return locale.clone();
         }
@@ -424,6 +503,7 @@ impl Languages {
         let locale = Locale {
             tag,
             name,
+            calendar,
             numbers: Rc::new(numbers),
             dates: Rc::new(dates),
             lists: Rc::new(lists),
@@ -440,6 +520,13 @@ impl Languages {
 /// for a value that is not three to eight letters and digits, and where the
 /// keyword has several values, of which browsers honor none.
 pub(crate) fn numbering_keyword(tag: &str) -> Option<&str> {
+    unicode_keyword(tag, "nu")
+}
+
+/// The one value of the Unicode extension keyword `name` in `tag`
+/// (`th-u-ca-gregory`, `ca`: `gregory`), as [`numbering_keyword`] reads
+/// `nu`.
+pub(crate) fn unicode_keyword<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     // Whether the tag is in its Unicode extension, and the keyword read there.
     let (mut in_unicode, mut key) = (false, "");
     let mut value = None;
@@ -454,7 +541,7 @@ pub(crate) fn numbering_keyword(tag: &str) -> Option<&str> {
                 key = "";
             }
             2 => key = subtag,
-            _ if in_unicode && key.eq_ignore_ascii_case("nu") => {
+            _ if in_unicode && key.eq_ignore_ascii_case(name) => {
                 let a_value = (3..=8).contains(&subtag.len())
                     && subtag.bytes().all(|b| b.is_ascii_alphanumeric());
                 if value.is_some() || !a_value {
@@ -695,6 +782,32 @@ mod tests {
         ] {
             assert_eq!(keyword(tag), None, "{tag}");
         }
+    }
+
+    /// A tag's `-u-ca-` asks for a calendar this formats; Thai's own is the
+    /// Buddhist one (CLDR `calendarPreference`), another language's the
+    /// Gregorian one.
+    #[test]
+    fn a_tags_calendar_is_read() {
+        let tags = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let th = resolve(&tags(&["th-TH"]), "en-US");
+        assert_eq!((th.calendar, th.dates.calendar), (None, Calendar::Buddhist));
+        assert_eq!(Calendar::resolve(None, &th.dates), Calendar::Buddhist);
+        let gregory = resolve(&tags(&["th-TH-u-ca-gregory"]), "en-US");
+        assert_eq!(gregory.calendar, Some(Calendar::Gregory));
+        assert_eq!(
+            Calendar::resolve(gregory.calendar, &gregory.dates),
+            Calendar::Gregory
+        );
+        assert_eq!(resolve(&tags(&["th-u-ca-islamic"]), "en-US").calendar, None);
+        let en = resolve(&tags(&["en-US-u-ca-buddhist"]), "en-US");
+        assert_eq!(en.calendar, Some(Calendar::Buddhist));
+        // English has no name for the era: its dates stay Gregorian.
+        assert_eq!(Calendar::resolve(en.calendar, &en.dates), Calendar::Gregory);
+        assert_eq!(
+            unicode_keyword("th-u-ca-gregory-nu-thai", "ca"),
+            Some("gregory")
+        );
     }
 
     /// A tag's numbering system resolves with its locale: the locale's

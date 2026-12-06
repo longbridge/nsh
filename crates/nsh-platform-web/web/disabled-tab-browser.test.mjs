@@ -37,6 +37,9 @@ test('Tab and focus() pass over the stops in a disabled view', { skip: !chromium
         if (document.activeElement!==field._field) throw Error('the field took no focus');
         panel._props={disabled:true}; player.keysOffChanged(panel);
         expect([outside, after], 'disabled');
+        // Read as disabled too: it takes no focus, so the view's aria-disabled
+        // no longer reaches it.
+        if (inner.getAttribute('aria-disabled')!=='true') throw Error('a button in the disabled view is not read as disabled');
         if (panel.contains(document.activeElement)) throw Error('the focus stayed in the disabled view');
         // focus() (Command::Focus) does not reach in.
         player.focusPressable(inner);
@@ -52,9 +55,11 @@ test('Tab and focus() pass over the stops in a disabled view', { skip: !chromium
         player.placeChild=(host, child, ref)=>host.insertBefore(child, ref); player.showHosted=()=>{}; player.readingChanged=()=>{};
         player.op_i([, panel._id, late._id, null]);
         if (late.tabIndex===0) throw Error('a stop added to the disabled view is one');
+        if (late.getAttribute('aria-disabled')!=='true') throw Error('a button added to the disabled view is not read as disabled');
         // Enabled again: all of it is back.
         panel._props={}; player.keysOffChanged(panel);
         expect([outside, inner, field._field, web, late, after], 'enabled again');
+        if (inner.hasAttribute('aria-disabled') || late.hasAttribute('aria-disabled')) throw Error('a button in the enabled view is read as disabled');
         player.focusPressable(inner);
         if (document.activeElement!==inner) throw Error('focus() did not reach the enabled button');
         document.body.dataset.result='passed';
