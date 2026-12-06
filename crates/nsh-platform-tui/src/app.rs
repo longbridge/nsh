@@ -652,8 +652,31 @@ impl AppView {
         #[cfg(feature = "dev")]
         let interrupt = matches!(&input, Input::Key { key, modifiers, .. }
             if key == "c" && modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.cmd);
+        // A key the app binds (`keymap.bind("ctrl+h", …)`) is the app's,
+        // even the diagnostics prefix: the prefix only takes keys no binding
+        // asks for (#4602).
         #[cfg(feature = "dev")]
-        if (self.dev.is_some() || self.diagnostics.log_path.is_some())
+        let app_binds = !self.diagnostics.engaged()
+            && match &input {
+                Input::Key {
+                    key,
+                    modifiers,
+                    release: false,
+                }
+                | Input::KeyRepeat { key, modifiers } => {
+                    crate::key_scheme::keystroke(key, *modifiers).is_some_and(|stroke| {
+                        self.keyboard.binds(
+                            &self.tree,
+                            stroke,
+                            self.options.capabilities.command_key,
+                        )
+                    })
+                }
+                _ => false,
+            };
+        #[cfg(feature = "dev")]
+        if !app_binds
+            && (self.dev.is_some() || self.diagnostics.log_path.is_some())
             && !interrupt
             && self.focused
             && (self.diagnostics.open
