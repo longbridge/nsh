@@ -496,6 +496,12 @@ impl Mounter {
                     crate::access::focus(surface, view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::input::open_edit_menu(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::input::close_edit_menu(),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, id, command);
