@@ -174,7 +174,8 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
     // The core follows the pointer on the trigger and asks; the tooltip's
     // state decides. An endless delay waits the longest a timer can, and
     // its end asks nothing.
-    overlay()
+    presence
+        .part(overlay())
         .hint(move || delay(props.delay.get()).unwrap_or(LONGEST))
         .hint_open(move || Some(presence.mounted()))
         .placement(props.placement)
@@ -182,9 +183,6 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         .offset(props.offset)
         .margin(props.margin)
         .pointer_events(PointerEvents::None)
-        .element_ref(&presence.popup())
-        .app_class(move || presence.class())
-        .state_inline_style(move || presence.style())
         .on_hint_show(move |reason: &HintReason| change(true, *reason))
         .on_hint_hide(move |reason: &HintReason| change(false, *reason))
         .child(props.children)
