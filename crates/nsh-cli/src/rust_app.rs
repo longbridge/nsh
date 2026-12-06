@@ -2813,7 +2813,8 @@ impl RustApp {
     /// manifest of a crate it builds with, and the files of its `assets/`
     /// directory: the crate reads them when it builds), never what its
     /// builds write (a `target/`, or `CARGO_TARGET_DIR` in a crate's
-    /// directory).
+    /// directory) or Cargo's test, example and benchmark directories
+    /// (`tests/`, `examples/`, `benches/`).
     pub(crate) fn is_rust(&self, path: &Path) -> bool {
         self.is_rust_in(path, self.target_dir().ok().as_deref())
     }
@@ -2831,6 +2832,9 @@ impl RustApp {
                 return false;
             };
             !rest.starts_with("target")
+                && !rest.starts_with("tests")
+                && !rest.starts_with("examples")
+                && !rest.starts_with("benches")
                 && !rest.starts_with(".nsh")
                 && !rest.starts_with(".git")
                 && !crate::dev::in_nested_checkout(dir, path)
@@ -6570,17 +6574,31 @@ mod tests {
         app.watched.push("/shared/ui".into());
         for (path, rust) in [
             ("/app/native/src/lib.rs", true),
+            ("/app/native/src/tests.rs", true),
+            ("/app/native/src/tests/mod.rs", true),
+            ("/app/native/build.rs", true),
             ("/app/native/Cargo.toml", true),
+            ("/app/native/Cargo.lock", false),
+            ("/app/native/tests.rs", true),
+            ("/app/native/tests_helper/mod.rs", true),
             // `asset!` reads them when the crate builds.
             ("/app/native/assets/logo@2x.png", true),
             ("/app/native/assets/fonts/Script.ttf", true),
             ("/app/native/target/debug/build.rs", false),
+            ("/app/native/tests/integration.rs", false),
+            ("/app/native/tests/common/mod.rs", false),
+            ("/app/native/examples/demo.rs", false),
+            ("/app/native/benches/throughput.rs", false),
             ("/app/native/.nsh/rust/test/main.rs", false),
             ("/app/native/.git/hooks/build.rs", false),
             ("/app/native/README.md", false),
             ("/app/App.tsx", false),
             // A local crate the app's crates depend on.
             ("/shared/ui/src/card.rs", true),
+            ("/shared/ui/src/tests.rs", true),
+            ("/shared/ui/tests/integration.rs", false),
+            ("/shared/ui/examples/demo.rs", false),
+            ("/shared/ui/benches/throughput.rs", false),
             ("/shared/other.rs", false),
         ] {
             assert_eq!(app.is_rust(Path::new(path)), rust, "{path}");
