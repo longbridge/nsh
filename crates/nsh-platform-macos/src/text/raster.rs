@@ -1827,4 +1827,39 @@ mod tests {
         pool.batch(ms(2100), |delay| due.push(delay));
         assert_eq!(due, [QUIET, Duration::from_millis(400), QUIET]);
     }
+
+    /// A batch queued behind others drops the pictures they hold of its
+    /// views (and with them, once all are gone, their atlas); each view's
+    /// picture stays in the newest queued batch that painted it.
+    #[test]
+    fn a_queued_batch_supersedes_the_rasters_of_earlier_ones() {
+        let engine = CoreTextEngine::default();
+        let batch = |ids: &[u32]| {
+            let mut items = Vec::new();
+            for &id in ids {
+                let (item, size) = text_item(&engine, id);
+                items.push(MountItem::Frame {
+                    id,
+                    frame: Bounds::new(Point::default(), size),
+                });
+                items.push(item);
+            }
+            prerender(&MountBatch { items }, 2.0, &mut State::default())
+        };
+        let mut first = batch(&[1, 2]);
+        let atlas = first.0[&1].surface.clone();
+        let held = atlas.retain_count();
+        let mut second = batch(&[2]);
+        second.fold([&mut first]);
+        assert!(first.0.contains_key(&1) && !first.0.contains_key(&2));
+        assert!(first.superseded(2) && !first.superseded(1));
+        let third = batch(&[1, 3]);
+        third.fold([&mut second, &mut first]);
+        assert!(first.0.is_empty() && first.superseded(1));
+        // The second batch's picture of 2 is still the newest.
+        assert!(second.0.contains_key(&2) && !second.superseded(2));
+        assert!(third.0.contains_key(&1) && third.0.contains_key(&3));
+        // Nothing of the first batch holds its atlas any more.
+        assert!(atlas.retain_count() < held);
+    }
 }
