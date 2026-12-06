@@ -1193,6 +1193,90 @@ fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_vie
     .unwrap();
 }
 
+/// Twelve panels in one group, their tabs 112 wide, in a bar that keeps
+/// 96 at its end, in an area whose width `width-640` and `width-520`
+/// narrow from 720 (#4713).
+#[component]
+fn NarrowingStrip() -> impl IntoElement {
+    let area = component_ref::<DockArea>();
+    let width = signal(px(720.0));
+    let mut tabs = DockLayout::tabs();
+    for i in 0..12 {
+        tabs = tabs.panel(format!("p{i}"));
+    }
+    let button = move |id: &'static str, to: f32| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || width.set(px(to)))
+    };
+    view()
+        .child(
+            view()
+                .test_id("show-last")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.select_panel("p11".into());
+                    }
+                }),
+        )
+        .child(button("width-640", 640.0))
+        .child(button("width-520", 520.0))
+        .child(
+            view().w(move || width.get()).h(px(200.0)).child(
+                dock_area()
+                    .default_layout(DockAreaLayout::new(tabs))
+                    .compact(false)
+                    .tab_bar_class("flex-row h-9 pr-24")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(112.0))
+                            .h(px(36.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .component_ref(&area)
+                    .size_full(),
+            ),
+        )
+}
+
+#[test]
+fn the_displayed_tab_stays_in_view_as_its_bar_narrows() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowingStrip>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab p0").unwrap();
+    let ends_at = |end: f32| {
+        move |screen: &nsh_testing::Screen| {
+            screen
+                .layout_nodes()
+                .iter()
+                .find(|node| node.test_id.as_deref() == Some("tab-p11"))
+                .is_some_and(|tab| tab.bounds.origin.x + tab.bounds.size.width == px(end))
+        }
+    };
+    let wait = std::time::Duration::from_secs(5);
+    // Displayed at 720: its end at the room the bar leaves, 720 - 96.
+    app.press("id:show-last").unwrap();
+    app.wait_until("the displayed tab at 624", wait, ends_at(624.0))
+        .unwrap();
+    // Narrowed: the tab follows the bar's end, without a new selection.
+    app.press("id:width-640").unwrap();
+    app.wait_until("the displayed tab at 544", wait, ends_at(544.0))
+        .unwrap();
+    app.press("id:width-520").unwrap();
+    app.wait_until("the displayed tab at 424", wait, ends_at(424.0))
+        .unwrap();
+}
+
 /// An area of `layout` whose split handles show their place, axis and
 /// state.
 #[derive(Clone, PartialEq, Props)]
