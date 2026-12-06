@@ -8540,6 +8540,53 @@ fn accessibility_described_by_a_hidden_line_still_describes() {
 }
 
 #[test]
+fn accessibility_described_by_survives_scroll_culled_target() {
+    use crate::element::ElementTarget;
+    let mut c = core();
+    let (scroll, spacer, help, field) = (2, 4, 6, 8);
+    let mut ops = vec![
+        Op::Create {
+            id: field,
+            tag: Tag::View,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: field,
+            before: None,
+        },
+        Op::Create {
+            id: scroll,
+            tag: Tag::Scroll,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: scroll,
+            before: None,
+        },
+        style_op(scroll, &[("height", StyleValue::Number(100.0))]),
+    ];
+    ops.extend(child_view(spacer, scroll, 2000.0, &[]));
+    ops.extend(child_view(help, scroll, 50.0, &[]));
+    ops.push(Op::SetProp {
+        id: help,
+        prop: Prop::Accessibility(AccessibilityProp::Label(Some("Use 8+ characters".into()))),
+    });
+    ops.push(Op::SetProp {
+        id: field,
+        prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+            ElementTarget::of_node(help),
+        ))),
+    });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert!(!created_in(&batch).contains(&help));
+    assert_eq!(
+        described_in(&batch, field),
+        Some((Some("Use 8+ characters".into()), Some(help)))
+    );
+}
+
+#[test]
 fn screens_fill_their_stack_below_the_header() {
     let mut c = core();
     c.set_safe_area(crate::EdgeInsets {

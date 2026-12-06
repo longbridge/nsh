@@ -474,6 +474,15 @@ mod macos {
         })
     }
 
+    fn ax_selected(source: &AnyObject) -> Vec<Retained<AnyObject>> {
+        // SAFETY: NSAccessibility getter on live AppKit element.
+        let arr: Option<Retained<NSArray>> =
+            unsafe { msg_send![source, accessibilitySelectedChildren] };
+        arr.map_or_else(Vec::new, |a| {
+            (0..a.count()).map(|i| a.objectAtIndex(i)).collect()
+        })
+    }
+
     fn check_input_roles(app: &AppView, root: &NSView) {
         app.load(Root::of::<InputRoles>().into());
         until("input roles mount", || find(root, "choice").is_some());
@@ -550,8 +559,12 @@ mod macos {
             hdr,
             prop_scroll,
             bare_scroll,
+            col_line,
+            col_area,
+            zero_line,
         ] = std::array::from_fn(|_| element_ref());
-        let (open, show) = (signal(true), signal(false));
+        let (open, show, panel_open, masked) =
+            (signal(true), signal(false), signal(false), signal(false));
         let tagged = |id, role, r| view().element_ref(&r).test_id(id).role(role);
         let btn = |id, t| {
             view()
@@ -633,6 +646,40 @@ mod macos {
                     .label("Workspace")
                     .child(view().role(R::Region).label("Details").child(h_node)),
             )
+            .child(
+                btn(
+                    "collapsed-toggle",
+                    vec![col_line, col_area, zero_line, preview],
+                )
+                .on_press(move || panel_open.set(!panel_open.get())),
+            )
+            .child(
+                view()
+                    .test_id("swap-masked")
+                    .role(R::Button)
+                    .on_press(move || masked.set(!masked.get())),
+            )
+            .child(
+                inp("collapsed-combo", false)
+                    .role(R::Combobox)
+                    .accessibility_active_descendant(Some(col_line))
+                    .accessibility_control_targets(vec![col_line, preview]),
+            )
+            .child(
+                view()
+                    .style_when(move || !panel_open.get(), |s| s.hidden())
+                    .child(
+                        inp("collapsed-line", false)
+                            .masked(masked)
+                            .element_ref(&col_line),
+                    )
+                    .child(inp("collapsed-area", true).element_ref(&col_area)),
+            )
+            .child(
+                inp("zero-height-line", false)
+                    .style_when(move || !panel_open.get(), |s| s.h(px(0.0)))
+                    .element_ref(&zero_line),
+            )
     }
 
     fn check_control_targets(app: &AppView, root: &NSView) {
@@ -641,7 +688,7 @@ mod macos {
             ["Docs", "heading-in-region"]
                 .iter()
                 .all(|n| view_with_id(root, n).is_some())
-                && ["composer", "target-line", "target-area"]
+                && ["composer", "target-line", "target-area", "collapsed-combo"]
                     .iter()
                     .all(|n| view_with_id(root, n).and_then(|v| editor(&v)).is_some())
                 && view_with_id(root, "search-input")
@@ -725,6 +772,49 @@ mod macos {
             assert!(is_el && reached(root, target));
             assert_eq!(role.map(|r| r.to_string()).as_deref(), Some("AXScrollArea"));
         }
+
+        // Inputs in a zero-area / `display: none` subtree have not hosted their
+        // inner editor in the window yet; neither `controls` nor
+        // `active_descendant` may leak detached editors before expand, after
+        // re-collapse, or after swapping `masked` while collapsed.
+        let (col_toggle, swap_masked) = (id("collapsed-toggle"), id("swap-masked"));
+        let col_combo_ed = editor(&id("collapsed-combo")).unwrap();
+        assert_ptrs(&col_toggle, &[preview.as_ref()]);
+        assert_ptrs(&col_combo_ed, &[preview.as_ref()]);
+        assert!(ax_selected(&col_combo_ed).is_empty());
+
+        assert!(col_toggle.accessibilityPerformPress());
+        until("collapsed inputs expand and mount editors", || {
+            ["collapsed-line", "collapsed-area", "zero-height-line"]
+                .iter()
+                .all(|n| view_with_id(root, n).and_then(|v| editor(&v)).is_some())
+                && ax_linked(&col_toggle).len() == 4
+        });
+        let col_line_ed = editor(&id("collapsed-line")).unwrap();
+        let col_area_ed = editor(&id("collapsed-area")).unwrap();
+        let zero_line_ed = editor(&id("zero-height-line")).unwrap();
+        assert_ptrs(
+            &col_toggle,
+            &[&col_line_ed, &col_area_ed, &zero_line_ed, preview.as_ref()],
+        );
+        assert_ptrs(&col_combo_ed, &[&col_line_ed, preview.as_ref()]);
+        let selected = ax_selected(&col_combo_ed);
+        assert_eq!(selected.len(), 1);
+        assert!(std::ptr::eq(&*selected[0], &*col_line_ed));
+
+        assert!(col_toggle.accessibilityPerformPress());
+        until("collapsed inputs hide again", || {
+            ax_linked(&col_toggle).len() == 1
+        });
+        assert_ptrs(&col_toggle, &[preview.as_ref()]);
+        assert_ptrs(&col_combo_ed, &[preview.as_ref()]);
+        assert!(ax_selected(&col_combo_ed).is_empty());
+
+        assert!(swap_masked.accessibilityPerformPress());
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+        assert_ptrs(&col_toggle, &[preview.as_ref()]);
+        assert_ptrs(&col_combo_ed, &[preview.as_ref()]);
+        assert!(ax_selected(&col_combo_ed).is_empty());
     }
 
     /// A labelled input is one element, its editor, which has the input's

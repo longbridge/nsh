@@ -820,7 +820,10 @@ fn accessible_object(view: &NshView) -> Option<Retained<AnyObject>> {
         .is_some_and(|s| editor_owns_accessibility(&s))
     {
         let el = crate::text_input::accessibility_element(view);
-        if std::ptr::eq(&*el, view.ns()) || el.isHiddenOrHasHiddenAncestor() {
+        if std::ptr::eq(&*el, view.ns())
+            || el.window().is_none()
+            || el.isHiddenOrHasHiddenAncestor()
+        {
             return None;
         }
         if let Some(cell) = el
