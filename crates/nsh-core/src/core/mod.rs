@@ -39,7 +39,7 @@ pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabi
 
 use std::{rc::Rc, sync::Arc};
 
-use slab::Slab;
+use crate::chunked_slab::Slab;
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
@@ -2258,7 +2258,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.snap_to_window_margin = margin;
-        for (_, node) in &mut self.nodes {
+        for (_, node) in self.nodes.iter_mut() {
             if let Some(root) = node.root.as_mut()
                 && let Some(overlay) = root.overlay.as_mut()
                 && !overlay.margin_set

@@ -52,7 +52,7 @@
 
 use std::rc::Rc;
 
-use slab::Slab;
+use crate::chunked_slab::Slab;
 use taffy::{
     AvailableSpace, BlockContext, Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
     FlexDirection, FlexWrap, Layout, LayoutBlockContainer, LayoutContainingBlock,
