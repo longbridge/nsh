@@ -6131,7 +6131,6 @@ dependencies = [
  "sha2 0.11.1",
  "simplecss",
  "skrifa 0.44.0",
- "slab",
  "taffy 0.16.0",
  "tokio",
  "tokio-tungstenite",
