@@ -193,7 +193,7 @@ function mount<P extends object>(app: Component<P>, props?: P): () => void;
 
 把 `app` 渲染到应用根（app root），返回一个用于移除它的函数。每个应用的入口文件都以 `mount(App)` 结尾。
 
-在桌面平台上，应用根本身没有界面：它持有应用状态、事件和窗口注册表，它的顶层子节点是 `<Window>` 场景。应用声明的每个窗口都要显式写出，包括第一个；如果应用根返回普通视图，或没有任何顶层 `<Window>`，会抛出说明这一点的错误。第一个窗口继承 nsh.json 的 [`window`](../modules/nsh-desktop.md#应用宿主与第一个窗口) 启动默认值。在非桌面平台（手机、网页、嵌入的 `NshAppView`），`<Window>` 把内容显示在唯一的界面里，所以同一个应用也能在这些平台运行。
+在桌面平台上，应用根本身没有界面：它持有应用状态、事件和窗口注册表，它的顶层子节点是 `<Window>` 场景。应用用 `<Window>` 声明自己的窗口。如果应用根返回普通视图，或没有任何顶层 `<Window>`，内容会渲染在隐式的第一个窗口（`id` 为 `"main"`）里，与已发布应用原来的主窗口一致；声明了 `<Window>` 场景的应用根只得到这些场景。第一个窗口继承 nsh.json 的 [`window`](../modules/nsh-desktop.md#应用宿主与第一个窗口) 启动默认值。在非桌面平台（手机、网页、嵌入的 `NshAppView`），`<Window>` 把内容显示在唯一的界面里，所以同一个应用也能在这些平台运行。
 
 ```tsx
 import { mount } from "nsh";
