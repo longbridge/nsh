@@ -690,8 +690,13 @@ impl Scene for Model {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .and_then(|setup| setup.engine.clone());
-        if let Some(engine) = engine {
-            engine_flushed(&engine, timeout);
+        if let Some(engine) = engine
+            && !engine_flushed(&engine, timeout)
+        {
+            log::info!(
+                "test agent: the engine was still busy after {} ms; the step waits for its batches to stop",
+                timeout.as_millis()
+            );
         }
     }
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
