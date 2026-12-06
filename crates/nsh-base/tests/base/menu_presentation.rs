@@ -1,11 +1,12 @@
-//! How a menu presents itself on a tablet: on an iPad whose horizontal
-//! size class is regular, a popup at its trigger as on the desktops (it
-//! reports where it went); in a compact width, on a phone and on the other
-//! tablets, the sheet (which reports no position). Resizing an iPad's
-//! window across its size class presents the next opening the other way,
-//! and an open menu stays open in its new presentation. A press outside the
-//! iPad's popup only closes it, as a popover's on a touch screen, and a
-//! finger held on a context menu's trigger opens its popup at the finger.
+//! How a menu presents itself on a tablet: on an iPad, an Android tablet or
+//! a touch tablet's browser whose horizontal size class is regular, a popup
+//! at its trigger as on the desktops (it reports where it went); in a
+//! compact width and on a phone, the sheet (which reports no position).
+//! Resizing a tablet's window across its size class presents the next
+//! opening the other way, and an open menu stays open in its new
+//! presentation. A press outside a tablet's popup only closes it, as a
+//! popover's on a touch screen, and a finger held on a context menu's
+//! trigger opens its popup at the finger.
 
 use std::time::Duration;
 
@@ -115,12 +116,23 @@ fn a_touch_tablets_browser_in_a_regular_width_opens_a_popup_like_the_ipad() {
 }
 
 #[test]
-fn a_compact_ipad_a_phone_and_other_tablets_open_the_sheet() {
+fn an_android_tablet_in_a_regular_width_opens_a_popup_like_the_ipad() {
+    // Android reports no size class: the 834-point window is regular.
+    let mut app = start(Os::Android, Idiom::Pad, None);
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+}
+
+#[test]
+fn a_compact_tablet_and_a_phone_open_the_sheet() {
     for (os, idiom, width) in [
         (Os::Ios, Idiom::Pad, Some(SizeClass::Compact)),
         // A large phone in landscape is regular in width: still a phone.
         (Os::Ios, Idiom::Phone, Some(SizeClass::Regular)),
-        (Os::Android, Idiom::Pad, None),
+        // An Android phone: the 834-point window is regular in width, but
+        // a phone keeps the sheet. (A narrow Android tablet window is in the
+        // resizing test below.)
+        (Os::Android, Idiom::Phone, None),
         // A tablet's browser in a narrow window, and a phone's browser.
         (Os::Web, Idiom::Pad, Some(SizeClass::Compact)),
         (Os::Web, Idiom::Phone, Some(SizeClass::Compact)),
@@ -314,4 +326,19 @@ fn a_menu_sheets_long_list_scrolls_to_its_top_before_the_sheet_moves() {
     // At its top, a drag down is the sheet's.
     swipe(&mut app, "id:item-2", 300.0);
     app.wait_for_gone("Item 0", GONE).unwrap();
+}
+
+#[test]
+fn resizing_an_android_tablets_window_across_600_points_switches_the_presentation() {
+    // A freeform window 459 points wide: compact by its width.
+    let mut app = start(Os::Android, Idiom::Pad, None);
+    app.set_viewport(Size::new(px(459.0), px(800.0))).unwrap();
+    open_file(&mut app);
+    assert!(app.shows("Side: None"), "compact: the sheet");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("New", GONE).unwrap();
+    // Full screen again.
+    app.set_viewport(Size::new(px(1365.0), px(800.0))).unwrap();
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
 }
