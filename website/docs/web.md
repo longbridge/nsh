@@ -609,7 +609,7 @@ The browser decides these, and the web backend follows it:
 - **Videos with sound that start on their own**: `Video` is a `<video>` with every prop and event, but browsers only start a video with sound after a user gesture (muted videos play).
 - **Native components**: the page registers them by name with `player.registerComponent` ([Registering on the web](./native-components.md#registering-on-the-web-javascript)); a name it does not register leaves its view empty, with a warning in the console.
 - **Platform services**: reading the clipboard (`Clipboard.readText`, also `hasText`) needs a secure context (HTTPS) and may ask the user. Images do not report `onProgress`.
-- **Text shaping details**: line breaking is a subset of UAX #14 (spaces, CJK, hyphens, and the line start and end rules of CJK punctuation: closing marks such as `。`, `，` and `」` stay off the start of a line, opening marks such as `（` and `「` off its end), with no hyphenation and no bidirectional reordering beyond the paragraph direction.
+- **Text shaping details**: line breaking is a subset of UAX #14 (spaces, CJK, hyphens, and the line start and end rules of CJK punctuation: closing marks such as `。`, `，` and `」` stay off the start of a line, opening marks such as `（` and `「` off its end), with no hyphenation. Unicode bidirectional (UAX #9) levels are resolved for the paragraph, so an override or isolate keeps its direction across a wrap, and each laid-out line's runs follow that visual order; hit testing uses the same positions.
 
 The player and the dev server run apps with development settings; published apps run as releases. Both run a TSX app's code on the browser's JavaScript engine, in a realm of the app's own.
 
