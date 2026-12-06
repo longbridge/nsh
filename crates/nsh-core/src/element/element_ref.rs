@@ -161,6 +161,8 @@ impl super::JsValue for ElementTarget {
     }
 }
 
+crate::static_reactive!(Vec<ElementRef>: Vec<ElementRef>);
+
 impl ElementTarget {
     /// Node `node` (JS's ref).
     pub(crate) fn of_node(node: NodeId) -> Self {

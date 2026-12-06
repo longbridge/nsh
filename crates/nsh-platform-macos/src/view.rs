@@ -1418,8 +1418,8 @@ define_class!(
         // The view it controls ([`crate::access::controlled`]).
         #[unsafe(method_id(accessibilityLinkedUIElements))]
         fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
-            match crate::access::controlled(&NshView(self.retain())) {
-                Some(view) => Some(NSArray::from_retained_slice(&[view])),
+            match crate::access::controlled(&NshView(self.retain()), false) {
+                Some(linked) => Some(linked),
                 // SAFETY: NSView's own answer.
                 None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
             }

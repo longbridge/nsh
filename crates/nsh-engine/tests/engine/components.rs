@@ -3488,6 +3488,7 @@ function App() {
     <View>
       <Button
         testID="button"
+        accessibilityControls={error() && list() ? [error()!, list()!] : []}
         accessibilityDescription="Deletes the draft"
         accessibilityLevel={2}
       >
@@ -3551,6 +3552,10 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
     };
     let (_, button) = view("button");
     assert_eq!(
+        button.accessibility.controls,
+        [view("error").0, view("list").0]
+    );
+    assert_eq!(
         button.accessibility.description.as_deref(),
         Some("Deletes the draft")
     );
@@ -3576,7 +3581,7 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
         accessibility.active_descendant.is_some(),
         "the ref the app passed names the view"
     );
-    assert!(accessibility.controls.is_some());
+    assert_eq!(accessibility.controls, [view("list").0]);
     assert!(accessibility.described_by.is_some());
     assert_eq!(
         accessibility.accessible,
@@ -3598,6 +3603,146 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
         )),
         "the host hears the actions assistive technologies perform"
     );
+}
+
+#[test]
+fn disclosure_and_invalid_accessibility_controls_in_tsx() {
+    let view_in = |batches: &[MountBatch], name: &str| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some((*id, props.accessibility.controls.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let wait = |rx: &Receiver<MountBatch>, b: &mut Vec<MountBatch>, want| {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let res = view_in(b, "projects");
+            if res.1.len() == want || std::time::Instant::now() >= end {
+                return res;
+            }
+            if let Ok(next) = rx.recv_timeout(Duration::from_millis(200)) {
+                b.push(next);
+            }
+        }
+    };
+    let if_rows = r#"<If when={open()}><View testID="design" ref={design}/><View testID="docs" ref={docs}/></If>"#;
+    let list_rows = r#"<List each={open() ? ["design", "docs"] : []} keyExtractor={(r) => r} estimatedItemSize={40} style={{ height: 200 }}>
+      {(row) => { const c = signal<ViewRef>(); effect(() => { const el = c(); if (el) { if (row() === "design") design.set(el); else docs.set(el); } }); return <View testID={row()} ref={c}><Text>{row()}</Text></View>; }}
+    </List>"#;
+    let cases = [
+        (format!(r#"import {{ effect, List, mount, signal, Text, View, type ViewRef }} from "nsh";
+function App() {{ const open = signal(true), design = signal<ViewRef>(), docs = signal<ViewRef>();
+  return <View style={{{{ flex: 1 }}}}><View role="button" testID="projects" onPress={{() => open.set(!open())}} accessibilityControls={{[design(), docs()].filter((r): r is ViewRef => r != null)}}><Text>{{open() ? "Expanded" : "Collapsed"}}</Text></View>{if_rows}</View>; }}
+mount(App);"#), vec![("Collapsed", &[][..]), ("Expanded", &["design", "docs"])]),
+        (format!(r#"import {{ effect, List, mount, signal, Text, View, type ViewRef }} from "nsh";
+function App() {{ const open = signal(true), design = signal<ViewRef>(), docs = signal<ViewRef>();
+  return <View style={{{{ flex: 1 }}}}><View role="button" testID="projects" onPress={{() => open.set(!open())}} accessibilityControls={{[design(), docs()].filter((r): r is ViewRef => r != null)}}><Text>{{open() ? "Expanded" : "Collapsed"}}</Text></View>{list_rows}</View>; }}
+mount(App);"#), vec![("Collapsed", &[][..]), ("Expanded", &["design", "docs"])]),
+        (r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+function App() { const steps = ["mixed", "partial", "empty"] as const; const idx = signal(0), design = signal<ViewRef>(), docs = signal<ViewRef>();
+  const controls = () => idx() === 0 ? [design(), "bad", docs()] : idx() === 1 ? [docs(), null] : ["bad"];
+  return <View><View role="button" testID="projects" onPress={() => idx.set(idx() + 1)} accessibilityControls={controls() as readonly ViewRef[]}><Text>{steps[idx()]}</Text></View><View testID="design" ref={design}/><View testID="docs" ref={docs}/></View>; }
+mount(App);"#.into(), vec![("partial", &["docs"][..]), ("empty", &[])]),
+    ];
+    for (src, steps) in cases {
+        let (engine, rx) = start(&src);
+        let mut batches = vec![
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("first frame"),
+        ];
+        let (id, initial) = wait(&rx, &mut batches, 2);
+        assert_eq!(
+            initial,
+            [view_in(&batches, "design").0, view_in(&batches, "docs").0]
+        );
+        for (label, want) in steps {
+            engine
+                .control()
+                .dispatch_event(id, EventKind::Press, EventPayload::None);
+            batches.extend(until(&rx, |b| shows(b, label)));
+            let (_, got) = wait(&rx, &mut batches, want.len());
+            let expected: Vec<_> = want.iter().map(|n| view_in(&batches, n).0).collect();
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[test]
+fn reparenting_controlled_target_into_culled_scroll_branch_in_tsx() {
+    let src = r#"import { mount, Scroll, signal, Text, View } from "nsh";
+function App() {
+  const pinned = signal(true);
+  const panel = <View testID="panel"><Text>Details</Text></View>;
+  return (
+    <View style={{ height: 200 }}>
+      <View
+        role="button"
+        testID="ctrl"
+        accessibilityControls={[panel]}
+        onPress={() => pinned.set(false)}
+      >
+        <Text>{pinned() ? "Pinned" : "Moved"}</Text>
+      </View>
+      {pinned() ? panel : null}
+      <Scroll style={{ height: 100 }}>
+        <View style={{ height: 2000 }} />
+        <View style={{ height: 50 }}>{!pinned() ? panel : null}</View>
+      </Scroll>
+    </View>
+  );
+}
+mount(App);"#;
+    let latest_controls = |batches: &[MountBatch], name: &str| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some((*id, props.accessibility.controls.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ViewProps for {name}"))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut cfg = app_config(src, Environment::default(), None, None);
+    cfg.content_culling = true;
+    let engine = Engine::start(cfg, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let mut batches = vec![
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first frame"),
+    ];
+    batches.extend(until(&rx, |b| shows(b, "Pinned")));
+    let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
+    let (panel_id, _) = latest_controls(&batches, "panel");
+    assert_eq!(initial_controls, vec![panel_id]);
+
+    let pre_len = batches.len();
+    engine
+        .control()
+        .dispatch_event(ctrl_id, EventKind::Press, EventPayload::None);
+    batches.extend(until(&rx, |b| shows(b, "Moved")));
+    let delta: Vec<_> = batches[pre_len..].iter().flat_map(|b| &b.items).collect();
+    assert!(
+        delta
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == panel_id))
+    );
+    assert!(
+        !delta
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { child, .. } if *child == panel_id))
+    );
+    let (_, after_move_controls) = latest_controls(&batches, "ctrl");
+    assert_eq!(after_move_controls.as_slice(), &[] as &[u32]);
 }
 
 const BASE_FOCUSABLE_HOST: &str = r#"import { mount, Text, View } from "nsh";

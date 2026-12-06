@@ -493,7 +493,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
   changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
-  themselves. `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
+  themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
+  `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
+  The Web encoder retains the scalar form for one id and uses an array for multiple ids. AppKit returns linked UI
+  elements, UIA returns ControllerFor providers and GTK sets the `CONTROLS` relation in `access::end_batch` once the
+  batch's widgets and input editors exist. UIKit and Android have no mapping in NSH.
+  `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
   field's error line), looked up the same way into `Accessibility::described_by`; while that element is there, its
   text (its labels and texts, the hidden ones left out) is also `Accessibility::description`, in the place of the
   element's own `accessibilityDescription`, so every platform reads it where it reads a description; the web also

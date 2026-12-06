@@ -138,7 +138,7 @@ fn host_attributes_given_a_component_go_on_its_roots_node_and_go_back() {
         [action("activate", None), action("pin", Some("Pin"))]
     );
     assert_eq!(a11y.active_descendant, Some(labeled(&c, "row")));
-    assert_eq!(a11y.controls, Some(labeled(&c, "list")));
+    assert_eq!(a11y.controls, [labeled(&c, "list")]);
     assert_eq!(props_of(&c, root).focusable, Some(false));
     // The root's listener hears an action, then the one given it.
     perform(&mut c, root, "pin");
@@ -153,7 +153,7 @@ fn host_attributes_given_a_component_go_on_its_roots_node_and_go_back() {
     assert_eq!(props.accessibility.value, None);
     assert_eq!(props.accessibility.actions, [action("activate", None)]);
     assert_eq!(props.accessibility.active_descendant, None);
-    assert_eq!(props.accessibility.controls, None);
+    assert!(props.accessibility.controls.is_empty());
     assert_eq!(props.focusable, None);
     perform(&mut c, root, "activate");
     assert_eq!(heard(), ["own activate"]);
@@ -492,5 +492,54 @@ fn no_active_descendant_given_a_component_leaves_the_roots_own() {
     let a11y = props_of(&c, labeled(&c, "owner")).accessibility;
     let row = labeled(&c, "own row");
     assert_eq!(a11y.active_descendant, Some(row));
-    assert_eq!(a11y.controls, Some(row));
+    assert_eq!(a11y.controls, [row]);
+}
+
+thread_local! {
+    static ALIASED_INNER_REF: Cell<Option<crate::element::ElementRef>> = const { Cell::new(None) };
+}
+
+#[component]
+fn AliasedInnerRow() -> impl IntoElement {
+    view().label("aliased row")
+}
+
+#[component]
+fn AliasedOuterRow() -> impl IntoElement {
+    aliased_inner_row().element_ref(&ALIASED_INNER_REF.with(|r| r.get().unwrap()))
+}
+
+#[component]
+fn ControlTargetsHost() -> impl IntoElement {
+    let (outer, inner, second) = (element_ref(), element_ref(), element_ref());
+    ALIASED_INNER_REF.with(|r| r.set(Some(inner)));
+    view()
+        .child(owns_row().accessibility_control_targets(vec![outer, inner, second]))
+        .child(
+            view()
+                .label("inner-only")
+                .accessibility_active_descendant(Some(inner))
+                .accessibility_controls(Some(inner)),
+        )
+        .child(aliased_outer_row().element_ref(&outer))
+        .child(view().label("second").element_ref(&second))
+}
+
+#[test]
+fn control_targets_replace_root_and_dedup_aliased_component_refs() {
+    let mut c = core();
+    c.mount_root(&Root::new::<ControlTargetsHost>(|| ()));
+    let batch = c.commit().unwrap();
+    let native_row = labeled(&c, "aliased row");
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Create { id, .. } if *id == native_row))
+    );
+    let owner = props_of(&c, labeled(&c, "owner")).accessibility;
+    assert_eq!(owner.controls, [native_row, labeled(&c, "second")]);
+    let inner_only = props_of(&c, labeled(&c, "inner-only")).accessibility;
+    assert_eq!(inner_only.active_descendant, Some(native_row));
+    assert_eq!(inner_only.controls, [native_row]);
 }

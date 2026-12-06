@@ -63,6 +63,7 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.layout_animation = None;
         self.stale_values.clear();
+        crate::access::end_batch(surface, &self.views);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
@@ -80,7 +81,7 @@ impl Mounter {
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::new(*id, *kind);
-                crate::access::created(&view);
+                crate::access::created(surface, &view);
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
@@ -131,6 +132,7 @@ impl Mounter {
                     crate::scroll::child_inserted(parent);
                 }
                 crate::selectable_view::touched(surface, child);
+                crate::access::tree_changed(surface);
                 // An attachment's cursor depends on its text's.
                 crate::input::style_changed(child);
             }
@@ -142,9 +144,11 @@ impl Mounter {
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
                         self.detach(surface, view);
                     }
+                    crate::access::tree_changed(surface);
                 }
             }
             MountItem::Delete { id } => {
+                crate::access::deleted(surface, *id);
                 crate::file_drop::deleted(surface, *id);
                 crate::navigation::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
@@ -214,7 +218,7 @@ impl Mounter {
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
                 crate::transition::style_changed(surface, view, &old);
-                crate::access::style_changed(view, &old);
+                crate::access::style_changed(surface, view, &old);
                 crate::key_focus::changed(view);
                 view.moved();
             }

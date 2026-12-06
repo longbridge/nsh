@@ -434,14 +434,47 @@ mod macos {
             )
     }
 
-    fn check_input_roles(app: &AppView, root: &NSView) {
-        fn native_field(view: &NSView) -> Option<Retained<NSTextField>> {
-            view.retain().downcast::<NSTextField>().ok().or_else(|| {
-                view.subviews()
-                    .iter()
-                    .find_map(|child| native_field(&child))
-            })
+    fn native_field(view: &NSView) -> Option<Retained<NSTextField>> {
+        view.retain()
+            .downcast::<NSTextField>()
+            .ok()
+            .or_else(|| view.subviews().iter().find_map(|c| native_field(&c)))
+    }
+
+    fn editor(view: &NSView) -> Option<Retained<AnyObject>> {
+        let class = view.class().name().to_string_lossy();
+        if class.ends_with("NshTextField")
+            && let Ok(field) = view.retain().downcast::<NSTextField>()
+        {
+            return field.cell().map(|c| Retained::into_super(c).into());
         }
+        if class.ends_with("NshTextView") {
+            return Some(Retained::into_super(Retained::into_super(
+                Retained::into_super(view.retain()),
+            )));
+        }
+        view.subviews().iter().find_map(|child| editor(&child))
+    }
+
+    fn reached(view: &AnyObject, target: &AnyObject) -> bool {
+        if std::ptr::eq(view, target) {
+            return true;
+        }
+        // SAFETY: an NSAccessibility getter on the main thread.
+        let children: Option<Retained<NSArray>> = unsafe { msg_send![view, accessibilityChildren] };
+        children.is_some_and(|c| c.iter().any(|child| reached(&child, target)))
+    }
+
+    fn ax_linked(source: &AnyObject) -> Vec<Retained<AnyObject>> {
+        // SAFETY: NSAccessibility getter on live AppKit element.
+        let arr: Option<Retained<NSArray>> =
+            unsafe { msg_send![source, accessibilityLinkedUIElements] };
+        arr.map_or_else(Vec::new, |a| {
+            (0..a.count()).map(|i| a.objectAtIndex(i)).collect()
+        })
+    }
+
+    fn check_input_roles(app: &AppView, root: &NSView) {
         app.load(Root::of::<InputRoles>().into());
         until("input roles mount", || find(root, "choice").is_some());
         for (id, role) in [
@@ -505,36 +538,198 @@ mod macos {
         println!("input accessibility: text fields and editable combobox relations ok");
     }
 
+    #[component]
+    fn ControlTargets() -> impl IntoElement {
+        use AccessibilityRole as R;
+        let [design, docs, preview, line, area, hid_in] = std::array::from_fn(|_| element_ref());
+        let [
+            hid_reg,
+            inv_reg,
+            plain,
+            folded,
+            hdr,
+            prop_scroll,
+            bare_scroll,
+        ] = std::array::from_fn(|_| element_ref());
+        let (open, show) = (signal(true), signal(false));
+        let tagged = |id, role, r| view().element_ref(&r).test_id(id).role(role);
+        let btn = |id, t| {
+            view()
+                .test_id(id)
+                .role(R::Button)
+                .accessibility_control_targets(t)
+        };
+        let inp = |id, multi| {
+            nsh_base::input()
+                .test_id(id)
+                .label(id)
+                .default_value(id)
+                .multiline(multi)
+                .w(px(200.0))
+                .h(px(30.0))
+        };
+        let h_node = tagged("heading-in-region", R::Header, hdr)
+            .accessibility_level(2)
+            .child(text("Overview"));
+        let all = vec![
+            line, area, hid_in, hid_reg, inv_reg, plain, folded, preview, hdr,
+        ];
+        view()
+            .flex_1()
+            .child(btn("Projects", vec![design, docs]).on_press(move || open.set(!open.get())))
+            .child(when(open, move || {
+                view()
+                    .child(tagged("Design", R::Row, design))
+                    .child(tagged("Docs", R::Row, docs))
+            }))
+            .child(inp("composer", true).accessibility_control_targets(vec![preview]))
+            .child(btn("scroll-ctrl", vec![prop_scroll, bare_scroll]))
+            .child(
+                scroll()
+                    .test_id("prop-scroll")
+                    .element_ref(&prop_scroll)
+                    .h(px(40.0))
+                    .child(text("Feed A")),
+            )
+            .child(
+                scroll()
+                    .element_ref(&bare_scroll)
+                    .h(px(40.0))
+                    .child(text("Feed B")),
+            )
+            .child(tagged("preview", R::Region, preview))
+            .child(inp("target-line", false).element_ref(&line))
+            .child(inp("target-area", true).element_ref(&area))
+            .child(
+                inp("search-input", false)
+                    .role(R::Search)
+                    .accessibility_control_targets(vec![preview]),
+            )
+            .child(btn("filtered-toggle", all).on_press(move || show.set(!show.get())))
+            .child(
+                view()
+                    .accessibility_elements_hidden(true)
+                    .child(inp("hidden-input", false).element_ref(&hid_in)),
+            )
+            .child(
+                tagged("hidden-region", R::Region, hid_reg)
+                    .accessibility_elements_hidden(move || !show.get()),
+            )
+            .child(tagged("invisible-region", R::Region, inv_reg).invisible())
+            .child(
+                view()
+                    .element_ref(&plain)
+                    .test_id("plain-row")
+                    .child(text("Plain")),
+            )
+            .child(
+                view()
+                    .role(R::Button)
+                    .child(text("Folded").element_ref(&folded)),
+            )
+            .child(
+                view()
+                    .role(R::TreeItem)
+                    .label("Workspace")
+                    .child(view().role(R::Region).label("Details").child(h_node)),
+            )
+    }
+
+    fn check_control_targets(app: &AppView, root: &NSView) {
+        app.load(Root::of::<ControlTargets>().into());
+        until("control targets mount", || {
+            ["Docs", "heading-in-region"]
+                .iter()
+                .all(|n| view_with_id(root, n).is_some())
+                && ["composer", "target-line", "target-area"]
+                    .iter()
+                    .all(|n| view_with_id(root, n).and_then(|v| editor(&v)).is_some())
+                && view_with_id(root, "search-input")
+                    .and_then(|v| native_field(&v))
+                    .is_some()
+        });
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+
+        let id = |name| view_with_id(root, name).unwrap();
+        let assert_ptrs = |src: &AnyObject, want: &[&AnyObject]| {
+            let got = ax_linked(src);
+            assert_eq!(got.len(), want.len());
+            for (obj, expected) in got.iter().zip(want) {
+                // SAFETY: NSAccessibility getter on live AppKit element.
+                let is_el: bool = unsafe { msg_send![&**obj, isAccessibilityElement] };
+                assert!(is_el && reached(root, obj) && std::ptr::eq(&**obj, *expected));
+            }
+        };
+
+        let projects = id("Projects");
+        assert_ptrs(&projects, &[id("Design").as_ref(), id("Docs").as_ref()]);
+        assert!(projects.accessibilityPerformPress());
+        until("disclosure collapses", || {
+            view_with_id(root, "Docs").is_none()
+        });
+        assert_ptrs(&projects, &[]);
+        assert!(projects.accessibilityPerformPress());
+        until("disclosure reopens", || {
+            view_with_id(root, "Docs").is_some()
+        });
+        assert_ptrs(&projects, &[id("Design").as_ref(), id("Docs").as_ref()]);
+
+        let (composer, preview, search) = (id("composer"), id("preview"), id("search-input"));
+        assert!(!composer.isAccessibilityElement() && ax_linked(&composer).is_empty());
+        let composer_ed = editor(&composer).unwrap();
+        assert!(reached(root, &composer_ed));
+        assert_ptrs(&composer_ed, &[preview.as_ref()]);
+
+        let field = native_field(&search).unwrap();
+        assert!(search.isAccessibilityElement());
+        assert_ptrs(&search, &[preview.as_ref()]);
+        assert!(ax_linked(&field).is_empty() && ax_linked(&field.cell().unwrap()).is_empty());
+
+        let (line_ed, area_ed) = (
+            editor(&id("target-line")).unwrap(),
+            editor(&id("target-area")).unwrap(),
+        );
+        let (toggle, hdr) = (id("filtered-toggle"), id("heading-in-region"));
+        assert_ptrs(
+            &toggle,
+            &[&line_ed, &area_ed, preview.as_ref(), hdr.as_ref()],
+        );
+        assert!(toggle.accessibilityPerformPress());
+        until("hidden-region becomes exposed", || {
+            ax_linked(&toggle).len() == 5
+        });
+        assert_ptrs(
+            &toggle,
+            &[
+                &line_ed,
+                &area_ed,
+                id("hidden-region").as_ref(),
+                preview.as_ref(),
+                hdr.as_ref(),
+            ],
+        );
+
+        let scroll_ctrl = id("scroll-ctrl");
+        let prop_scroll_view = id("prop-scroll");
+        let scroll_targets = ax_linked(&scroll_ctrl);
+        assert_eq!(scroll_targets.len(), 2);
+        assert!(std::ptr::eq(&*scroll_targets[0], prop_scroll_view.as_ref()));
+        for target in &scroll_targets {
+            // SAFETY: NSAccessibility getters on live AppKit elements.
+            let (is_el, role): (bool, Option<Retained<NSString>>) = unsafe {
+                (
+                    msg_send![&**target, isAccessibilityElement],
+                    msg_send![&**target, accessibilityRole],
+                )
+            };
+            assert!(is_el && reached(root, target));
+            assert_eq!(role.map(|r| r.to_string()).as_deref(), Some("AXScrollArea"));
+        }
+    }
+
     /// A labelled input is one element, its editor, which has the input's
     /// name and state; the input view is none of its own.
     fn check_labelled_inputs(root: &NSView) {
-        /// The element of the input's editor: a field's cell (what AppKit
-        /// lists as the field), or the text view.
-        fn editor(view: &NSView) -> Option<Retained<AnyObject>> {
-            let class = view.class().name().to_string_lossy().into_owned();
-            if class == "NshTextField"
-                && let Ok(field) = view.retain().downcast::<NSTextField>()
-            {
-                return field.cell().map(|cell| Retained::into_super(cell).into());
-            }
-            if class == "NshTextView" {
-                return Some(Retained::into_super(Retained::into_super(
-                    Retained::into_super(view.retain()),
-                )));
-            }
-            view.subviews().iter().find_map(|child| editor(&child))
-        }
-        /// Whether `target` is reached from `view` through the accessibility
-        /// children, as VoiceOver walks them.
-        fn reached(view: &AnyObject, target: &AnyObject) -> bool {
-            if std::ptr::eq(view, target) {
-                return true;
-            }
-            // SAFETY: an NSAccessibility getter on the main thread.
-            let children: Option<Retained<NSArray>> =
-                unsafe { msg_send![view, accessibilityChildren] };
-            children.is_some_and(|c| c.iter().any(|child| reached(&child, target)))
-        }
         fn text(element: &AnyObject, getter: &str) -> Option<String> {
             // SAFETY: NSAccessibility getters of strings, on the main thread.
             string(unsafe {
@@ -821,6 +1016,7 @@ mod macos {
         assert_eq!(read(&dialog, "save"), (Some("Save".into()), None, 0));
 
         check_input_roles(&app, &root);
+        check_control_targets(&app, &root);
 
         app.stop();
         window.close();

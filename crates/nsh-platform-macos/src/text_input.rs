@@ -1206,8 +1206,8 @@ macro_rules! define_field {
 
                 #[unsafe(method_id(accessibilityLinkedUIElements))]
                 fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
-                    match self.combobox().and_then(|f| f.controls) {
-                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                    match self.ivars().get().and_then(editor_controls) {
+                        Some(linked) => Some(linked),
                         // SAFETY: NSTextField's own answer.
                         None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
                     }
@@ -1743,6 +1743,15 @@ define_text_view!(
             }
         }
 
+        #[unsafe(method_id(accessibilityLinkedUIElements))]
+        fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
+            match self.ivars().get().and_then(editor_controls) {
+                Some(linked) => Some(linked),
+                // SAFETY: NSTextView's own answer.
+                None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+            }
+        }
+
         #[unsafe(method(isAccessibilityEnabled))]
         fn is_accessibility_enabled(&self) -> bool {
             match self.editor_field() {
@@ -2123,6 +2132,10 @@ fn cell_editor_field(cell: &NSCell) -> Option<crate::access::EditorField> {
     crate::access::editor_field(&view)
 }
 
+fn editor_controls(ctx: &Ctx) -> Option<Retained<NSArray>> {
+    crate::access::controlled(&ctx.get()?.1, true)
+}
+
 /// The input view's combo box, for its field's `cell`.
 fn cell_combobox(cell: &NSCell) -> Option<crate::access::ComboboxField> {
     let (_, view, _) = cell_ctx(cell)?.get()?;
@@ -2242,8 +2255,8 @@ macro_rules! define_field_cell {
 
                 #[unsafe(method_id(accessibilityLinkedUIElements))]
                 fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
-                    match cell_combobox(self).and_then(|f| f.controls) {
-                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                    match cell_ctx(self).as_ref().and_then(editor_controls) {
+                        Some(linked) => Some(linked),
                         // SAFETY: NSTextFieldCell's own answer.
                         None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
                     }

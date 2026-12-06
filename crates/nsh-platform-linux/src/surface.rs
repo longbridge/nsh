@@ -147,6 +147,8 @@ pub(crate) struct Surface {
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
+    /// Views naming controlled elements ([`crate::access`]).
+    pub(crate) relations: RefCell<crate::access::Relations>,
     /// Pointer input state ([`crate::input`]).
     pub(crate) input: crate::input::Input,
     pub(crate) file_drop: crate::file_drop::State,
@@ -290,6 +292,7 @@ impl Surface {
             main_window: RefCell::default(),
             standalone: Cell::new(false),
             reader_focus: RefCell::default(),
+            relations: Default::default(),
             input: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
@@ -527,6 +530,7 @@ impl Surface {
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::input::reset(self);
+        crate::access::reset(self);
         crate::selectable_view::reset(self);
         crate::keymap::clear(self);
         crate::window::clear(self);

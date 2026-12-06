@@ -122,7 +122,10 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if found == nsh_core::keymap::KeyMatch::None && table.takes_typed() {
         // What the key types on the layout in use, in its case (Option's
         // characters too); a dead key types none yet.
-        let text = event.characters().map(|t| t.to_string()).unwrap_or_default();
+        let text = event
+            .characters()
+            .map(|t| t.to_string())
+            .unwrap_or_default();
         let modifiers = crate::input::modifiers(event.modifierFlags());
         let typed = table.find_typed(window_root, &text, modifiers, focus, repeat, true);
         if let Some(id) = typed.fired() {

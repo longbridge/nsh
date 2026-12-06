@@ -626,6 +626,214 @@ test("a combo box's field names its highlighted row and its list by DOM id", () 
   assert.equal(field.attrs.get("aria-expanded"), "false");
 });
 
+test("Projects and Docs each control just their direct rows", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "tree-";
+  const make = (id, controls) => ({
+    id,
+    _props: { controls },
+    attrs: new Map(),
+    setAttribute(name, value) { this.attrs.set(name, value); },
+    removeAttribute(name) { this.attrs.delete(name); },
+  });
+  const projects = make("Projects", [4, 6]);
+  const design = make("Design");
+  const docs = make("Docs", 8);
+  const api = make("API");
+  const views = new Map([[2, projects], [4, design], [6, docs], [8, api]]);
+  player.view = (id) => views.get(id);
+  player.relating = new Set([projects, docs]);
+  player.linkRelations();
+  assert.equal(docs.attrs.get("aria-controls"), "API");
+  assert.equal(projects.attrs.get("aria-controls"), "Design Docs");
+});
+
+function mountTreePlayer(t) {
+  let root;
+  const domNode = (tag) => {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      localName: tag.toLowerCase(),
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: { cssText: "", setProperty() {}, removeProperty() {} },
+      parentNode: null,
+      childNodes: [],
+      get children() { return this.childNodes; },
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        return this.parentNode.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null;
+      },
+      get isConnected() {
+        let n = this;
+        while (n.parentNode) n = n.parentNode;
+        return n === root;
+      },
+      get id() { return attrs.get("id") ?? ""; },
+      set id(v) {
+        if (v) attrs.set("id", String(v));
+        else attrs.delete("id");
+      },
+      get className() { return [...classes].join(" "); },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle(c, force = !classes.has(c)) {
+          if (force) classes.add(c);
+          else classes.delete(c);
+          return force;
+        },
+        contains: (c) => classes.has(c),
+      },
+      get attributes() { return [...attrs].map(([name, value]) => ({ name, value })); },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      hasAttribute: (name) => attrs.has(name),
+      removeAttribute: (name) => attrs.delete(name),
+      get tabIndex() { return Number(attrs.get("tabindex") ?? -1); },
+      set tabIndex(v) { attrs.set("tabindex", String(v)); },
+      matches: () => false,
+      addEventListener() {},
+      blur() {},
+      contains(other) {
+        for (let n = other; n; n = n.parentNode) if (n === this) return true;
+        return false;
+      },
+      insertBefore(child, ref) {
+        child.remove();
+        child.parentNode = this;
+        const at = ref ? this.childNodes.indexOf(ref) : -1;
+        if (at >= 0) this.childNodes.splice(at, 0, child);
+        else this.childNodes.push(child);
+        return child;
+      },
+      append(...nodes) { for (const n of nodes) this.insertBefore(n, null); },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+        this.parentNode = null;
+      },
+      replaceWith(next) {
+        if (!this.parentNode) return;
+        const parent = this.parentNode;
+        parent.insertBefore(next, this);
+        this.remove();
+      },
+    };
+  };
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: domNode, activeElement: null, body: {} };
+  t.after(() => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  });
+  root = domNode("div");
+  root._id = 1;
+  root._kind = "view";
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    classPrefix: "nsh-p1-",
+    root,
+    views: new Map([[1, root]]),
+    mouseTracked: new Set(),
+    wheelTracked: new Set(),
+    componentViews: new Set(),
+    changedStacks: new Set(),
+    removals: [],
+    disappearing: [],
+    appearing: [],
+  });
+  return player;
+}
+
+test("overlay controllers sync aria-controls when opened or reopened after unmounting", (t) => {
+  // Detached overlay updates controls to live page regions, then reopens.
+  const p1 = mountTreePlayer(t);
+  p1.apply([
+    ["c", 12, "view"],
+    ["i", 1, 12, null],
+    ["c", 14, "view"],
+    ["i", 1, 14, null],
+    ["c", 4, "view"],
+    ["i", 1, 4, null],
+    ["c", 6, "view"],
+    ["i", 4, 6, null],
+  ]);
+  p1.apply([["r", 4]]);
+  p1.apply([["vp", 6, { role: "button", controls: [12, 14] }]]);
+  p1.apply([["i", 1, 4, null]]);
+
+  // Open overlay closes in the same batch that clears controls, targets unmount,
+  // then overlay reopens with no new ViewProps on the controller.
+  const p2 = mountTreePlayer(t);
+  p2.apply([
+    ["c", 4, "view"],
+    ["i", 1, 4, null],
+    ["c", 6, "view"],
+    ["i", 4, 6, null],
+    ["c", 8, "view"],
+    ["i", 4, 8, null],
+    ["c", 10, "view"],
+    ["i", 4, 10, null],
+    ["vp", 6, { role: "button", controls: [8, 10] }],
+  ]);
+  assert.equal(p2.view(6).getAttribute("aria-controls"), "nsh-p1-v8 nsh-p1-v10");
+  p2.apply([
+    ["r", 4],
+    ["vp", 6, { role: "button" }],
+  ]);
+  p2.apply([
+    ["r", 8],
+    ["d", 8],
+    ["r", 10],
+    ["d", 10],
+    ["i", 1, 4, null],
+  ]);
+
+  assert.equal(p1.view(6).getAttribute("aria-controls"), "nsh-p1-v12 nsh-p1-v14");
+  assert.equal(p2.view(6).getAttribute("aria-controls"), null);
+});
+
+test("recreating a controlled target under the same NodeId preserves its DOM id for aria-controls", (t) => {
+  const player = mountTreePlayer(t);
+  player.apply([
+    ["c", 2, "scroll"],
+    ["i", 1, 2, null],
+    ["c", 4, "view"],
+    ["i", 2, 4, null],
+    ["c", 6, "view"],
+    ["i", 1, 6, null],
+    ["c", 8, "view"],
+    ["i", 1, 8, null],
+    ["c", 10, "view"],
+    ["i", 4, 10, null],
+    ["vp", 6, { role: "button", controls: [10, 8] }],
+  ]);
+  assert.equal(player.view(6).getAttribute("aria-controls"), "nsh-p1-v10 nsh-p1-v8");
+  assert.equal(player.view(10).id, "nsh-p1-v10");
+
+  // Scroll-reclaim and command-uncull in one batch emit Delete + Create without
+  // re-emitting ViewProps on controller 6.
+  const oldTarget = player.view(10);
+  player.apply([
+    ["r", 10],
+    ["d", 10],
+    ["c", 10, "view"],
+    ["i", 4, 10, null],
+  ]);
+
+  assert.equal(oldTarget.id, "");
+  assert.equal(player.view(6).getAttribute("aria-controls"), "nsh-p1-v10 nsh-p1-v8");
+  assert.equal(player.view(10).id, "nsh-p1-v10");
+  assert.equal(player.view(8).id, "nsh-p1-v8");
+});
+
 test("a field names the line describing it by DOM id, followed as it comes and goes", () => {
   const { player } = fakePlayer();
   player.classPrefix = "nsh-p1-";

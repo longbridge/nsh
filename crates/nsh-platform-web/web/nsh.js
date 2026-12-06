@@ -2060,6 +2060,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
     root._events = new Set();
@@ -2609,11 +2610,13 @@ class Player {
     // selection JS set with it in the batch is stale too (its offsets are
     // for the text JS had, not for what the user typed since).
     this.staleValues = null;
+    this.deletedIds = null;
     for (const item of batch) {
       const handler = this[`op_${item[0]}`];
       if (handler) handler.call(this, item);
     }
     this.staleValues = null;
+    this.deletedIds = null;
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -2650,6 +2653,13 @@ class Player {
     return `${this.classPrefix}v${id}`;
   }
 
+  relationId(source, id) {
+    const target = this.view(id);
+    if (target) return target.id || (target.id = this.domId(id));
+    (this.relating ??= new Set()).add(source);
+    return "";
+  }
+
   /** The views that name others (`aria-activedescendant`,
    * `aria-controls`, `aria-describedby`) point at them by DOM id, after
    * the batch made them: a row may be made after the field naming it. A
@@ -2659,24 +2669,21 @@ class Player {
     const pending = this.relating;
     this.relating = null;
     for (const el of pending) {
-      if (el.isConnected === false) continue;
+      if (el._id != null && this.view(el._id) !== el) continue;
       const p = el._props ?? {};
       // The element that keeps the focus: an input's field.
       const focused = el._field ?? el;
-      for (const [name, id] of [
+      for (const [name, target] of [
         ["aria-activedescendant", p.activeDescendant],
         ["aria-controls", p.controls],
         ["aria-describedby", p.describedBy],
       ]) {
         if (focused !== el) el.removeAttribute(name);
-        const target = id == null ? null : this.view(id);
-        if (!target) {
-          focused.removeAttribute(name);
-          if (id != null) (this.relating ??= new Set()).add(el);
-          continue;
-        }
-        if (!target.id) target.id = this.domId(id);
-        focused.setAttribute(name, target.id);
+        const ids = Array.isArray(target)
+          ? target.map(id => this.relationId(el, id)).filter(Boolean).join(" ")
+          : target == null ? "" : this.relationId(el, target);
+        if (ids) focused.setAttribute(name, ids);
+        else focused.removeAttribute(name);
       }
     }
   }
@@ -2805,6 +2812,8 @@ class Player {
     if (kind === "stack") el.classList.add("nsh-clip");
     if (this.layoutAnimation?.create) this.appearing.push(el);
     this.views.set(id, el);
+    const prevId = this.deletedIds?.get(id);
+    if (prevId) el.id = prevId;
   }
 
   op_i([, parentId, childId, beforeId]) {
@@ -2938,6 +2947,10 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     this.views.delete(id);
+    if (el.id) {
+      (this.deletedIds ??= new Map()).set(id, el.id);
+      el.removeAttribute("id");
+    }
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);

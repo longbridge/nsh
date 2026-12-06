@@ -1989,7 +1989,12 @@ pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let keys = executor().keys.clone();
     let id = keys.borrow_mut().add(
         |id| {
-            crate::keymap::KeyBinding::new(id, stroke, crate::keymap::When::NotEditing, options.repeat)
+            crate::keymap::KeyBinding::new(
+                id,
+                stroke,
+                crate::keymap::When::NotEditing,
+                options.repeat,
+            )
         },
         "".into(),
         handler,

@@ -853,14 +853,14 @@ declaration omits it from `ComponentHostProps`): `DataTable`'s and `Editor`'s `o
 or a text position. A Rust view gives a nested component's element the
 same through `ComponentBuilder` (`test_id`, `tooltip`, `focusable`, `accessibility_label`, `accessibility_description`,
 `accessibility_value`, `accessibility_actions`, `accessibility_active_descendant`, `accessibility_controls`,
-`on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
+`accessibility_control_targets`, `on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
 instance's `given_handlers` and run by the view that gave them). Rust takes the part of `ComponentHostProps` that says
 how an app uses a control (its id, tooltip, focus stop, name, description, value, actions and related elements); for
 the rest (hint, role, state, described-by, live region, level, hidden) a component declares a prop where it fits
 (`Button`'s `accessibility_hint`). The attributes go on the root's node over the root's
 own, as the insets do: along a chain of components whose views' roots are components the outer wins,
 and accessibility actions add up. JS's on the top host are the outermost: the core keeps them on the instance rather
-than sending them to the node, so the root's own do not cover them, and one cleared (or a `None` given in Rust) lets
+than sending them to the node, so the root's own do not cover them, and one cleared (or a `None` or empty target list given in Rust) lets
 the root's own back. The role and state stay the root's: they say what the component is. Where the root takes a
 slot's props, every change goes through the same merge as its first render (`core/slots.rs`). A tooltip given so is
 an element of the giving view, made out of the tree, which the root's node shows as it shows JS's `tooltip`. The host's node listens to the

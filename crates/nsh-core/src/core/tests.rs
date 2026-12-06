@@ -7740,7 +7740,7 @@ fn relations_in(batch: &MountBatch, id: NodeId) -> Option<(Option<NodeId>, Optio
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::ViewProps { id: at, props } if *at == id => Some((
             props.accessibility.active_descendant,
-            props.accessibility.controls,
+            props.accessibility.controls.first().copied(),
         )),
         _ => None,
     })
@@ -7780,9 +7780,9 @@ fn accessibility_relations_name_other_views() {
             active(Some(6)),
             Op::SetProp {
                 id: 2,
-                prop: Prop::Accessibility(AccessibilityProp::Controls(Some(
+                prop: Prop::Accessibility(AccessibilityProp::Controls(vec![
                     ElementTarget::of_node(4),
-                ))),
+                ])),
             },
         ],
     );
@@ -7828,13 +7828,348 @@ fn accessibility_relations_name_other_views() {
             active(None),
             Op::SetProp {
                 id: 2,
-                prop: Prop::Accessibility(AccessibilityProp::Controls(None)),
+                prop: Prop::Accessibility(AccessibilityProp::Controls(Vec::new())),
             },
         ],
     );
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((None, None)));
     assert!(c.relators.is_empty());
+}
+
+fn controls_op(id: NodeId, targets: &[NodeId]) -> Op {
+    let t = targets
+        .iter()
+        .copied()
+        .map(crate::element::ElementTarget::of_node)
+        .collect();
+    Op::SetProp {
+        id,
+        prop: Prop::Accessibility(AccessibilityProp::Controls(t)),
+    }
+}
+
+fn a11y_in(batch: &MountBatch, id: NodeId) -> Option<&crate::Accessibility> {
+    batch.items.iter().rev().find_map(|item| match item {
+        MountItem::ViewProps { id: at, props } if *at == id => Some(&props.accessibility),
+        _ => None,
+    })
+}
+
+fn add_root_node(id: NodeId, tag: Tag) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+#[test]
+fn disclosure_controls_follow_only_the_mounted_direct_rows() {
+    let mut c = core();
+    let (projects, design, docs) = (2, 4, 6);
+    let ctrls = |b: &MountBatch| a11y_in(b, projects).map(|a| a.controls.clone());
+    let run = |c: &mut Core<FakeEngine>, op| {
+        apply(c, vec![op]);
+        c.commit().unwrap()
+    };
+    views(&mut c, &[(projects, ROOT_ID, ""), (docs, ROOT_ID, "")]);
+    assert_eq!(
+        ctrls(&run(&mut c, controls_op(projects, &[design, docs, docs]))),
+        Some(vec![docs])
+    );
+
+    views(&mut c, &[(design, ROOT_ID, "")]);
+    let expanded = c.commit().unwrap();
+    assert_eq!(ctrls(&expanded), Some(vec![design, docs]));
+    let set_id = Op::SetProp {
+        id: docs,
+        prop: Prop::TestId(Some("Docs".into())),
+    };
+    assert_eq!(ctrls(&run(&mut c, set_id)), None);
+
+    let rm = Op::Remove {
+        parent: ROOT_ID,
+        child: docs,
+    };
+    assert_eq!(
+        (ctrls(&run(&mut c, rm)), ctrls(&expanded)),
+        (Some(vec![design]), Some(vec![design, docs]))
+    );
+    let ins = Op::Insert {
+        parent: ROOT_ID,
+        child: docs,
+        before: None,
+    };
+    assert_eq!(ctrls(&run(&mut c, ins)), Some(vec![design, docs]));
+
+    for next in [&[docs, design][..], &[design], &[]] {
+        assert_eq!(
+            ctrls(&run(&mut c, controls_op(projects, next))),
+            Some(next.to_vec())
+        );
+    }
+}
+
+#[test]
+fn controls_follow_scroll_culled_and_reclaimed_views() {
+    let mut c = core();
+    let (scroll, wrapper, ctrl, near_row, far_row) = (2, 4, 6, 10, 88);
+    views(&mut c, &[(ctrl, ROOT_ID, "")]);
+    let mut ops = add_root_node(scroll, Tag::Scroll);
+    ops.push(style_op(scroll, &[("height", StyleValue::Number(100.0))]));
+    ops.extend(child_view(wrapper, scroll, 2000.0, &[]));
+    for i in 0..40u32 {
+        ops.extend(child_view(10 + 2 * i, wrapper, 50.0, &[]));
+    }
+    ops.push(controls_op(ctrl, &[near_row, far_row]));
+    ops.push(Op::SetProp {
+        id: ctrl,
+        prop: Prop::Accessibility(AccessibilityProp::ActiveDescendant(Some(
+            crate::element::ElementTarget::of_node(far_row),
+        ))),
+    });
+    apply(&mut c, ops);
+
+    let first = c.commit().unwrap();
+    assert!(created_in(&first).contains(&near_row) && !created_in(&first).contains(&far_row));
+    assert_eq!(
+        a11y_in(&first, ctrl).map(|a| (a.controls.as_slice(), a.active_descendant)),
+        Some((&[near_row][..], None))
+    );
+
+    for (y, gone, want, want_active) in [
+        (1900.0, near_row, &[far_row][..], Some(far_row)),
+        (950.0, far_row, &[], None),
+    ] {
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+        let b = c.commit().unwrap();
+        assert!(
+            b.items
+                .iter()
+                .any(|i| matches!(i, MountItem::Delete { id } if *id == gone))
+        );
+        assert_eq!(
+            a11y_in(&b, ctrl).map(|a| (a.controls.as_slice(), a.active_descendant)),
+            Some((want, want_active))
+        );
+    }
+}
+
+#[test]
+fn controls_clear_when_mounted_target_moves_into_culled_ancestor() {
+    let mut c = core();
+    let (scroll, spacer, far_box, ctrl, near_row, panel) = (2, 4, 6, 8, 10, 12);
+    views(
+        &mut c,
+        &[
+            (ctrl, ROOT_ID, ""),
+            (near_row, ROOT_ID, ""),
+            (panel, ROOT_ID, ""),
+        ],
+    );
+    let mut ops = add_root_node(scroll, Tag::Scroll);
+    ops.push(style_op(scroll, &[("height", StyleValue::Number(100.0))]));
+    ops.extend(child_view(spacer, scroll, 2000.0, &[]));
+    ops.extend(child_view(far_box, scroll, 50.0, &[]));
+    ops.push(controls_op(ctrl, &[panel, near_row]));
+    apply(&mut c, ops);
+
+    let first = c.commit().unwrap();
+    assert!(created_in(&first).contains(&panel) && !created_in(&first).contains(&far_box));
+    assert_eq!(
+        a11y_in(&first, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[panel, near_row][..])
+    );
+
+    // Move already-mounted `panel` into offscreen uncreated `far_box`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: far_box,
+            child: panel,
+            before: None,
+        }],
+    );
+    let moved = c.commit().unwrap();
+    assert!(
+        moved
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == panel))
+    );
+    assert!(
+        !moved
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { child, .. } if *child == panel))
+    );
+    assert_eq!(
+        a11y_in(&moved, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[near_row][..])
+    );
+
+    // Scrolling `far_box` into view creates it, remounts `panel`, and restores controls.
+    c.set_scroll_offset(scroll, point(Points::ZERO, Points(2000.0)), 0);
+    let shown = c.commit().unwrap();
+    assert!(created_in(&shown).contains(&far_box));
+    assert!(
+        shown
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { parent, child, .. } if *parent == far_box && *child == panel))
+    );
+    assert_eq!(
+        a11y_in(&shown, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[panel, near_row][..])
+    );
+}
+
+#[test]
+fn controls_dedup_and_unrelated_commits_leave_relations_clean() {
+    let mut c = core();
+    let (ctrl, other) = (2, 4);
+    let mut list = vec![(ctrl, ROOT_ID, ""), (other, ROOT_ID, "")];
+    let rows: Vec<NodeId> = (0..128u32).map(|i| 10 + 2 * i).collect();
+    for &r in &rows {
+        list.push((r, ROOT_ID, ""));
+    }
+    views(&mut c, &list);
+    // Repeat every row twice to exercise order-preserving deduplication.
+    let mut duped = rows.clone();
+    duped.extend(rows.iter().rev().copied());
+    apply(&mut c, vec![controls_op(ctrl, &duped)]);
+    let first = c.commit().unwrap();
+    assert_eq!(
+        a11y_in(&first, ctrl).map(|a| a.controls.as_slice()),
+        Some(rows.as_slice())
+    );
+
+    // An unrelated prop change does not re-emit ctrl's props.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: other,
+            prop: Prop::TestId(Some("other".into())),
+        }],
+    );
+    let second = c.commit().unwrap();
+    assert_eq!(a11y_in(&second, ctrl), None);
+}
+
+#[test]
+fn relations_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() {
+    use AccessibilityProp as A;
+
+    use crate::{OverlayProp as O, element::ElementTarget};
+    let check = |b: &MountBatch, id, ctrls: &[NodeId], act, desc: Option<(NodeId, &str)>| {
+        let a = a11y_in(b, id).expect("ViewProps");
+        assert_eq!((a.controls.as_slice(), a.active_descendant), (ctrls, act));
+        assert_eq!(
+            (a.described_by, a.description.as_deref()),
+            (desc.map(|d| d.0), desc.map(|d| d.1))
+        );
+    };
+    let link = |c: &mut Core<FakeEngine>, id, ctrls: &[NodeId], act, desc, label: &str| {
+        let a = |at, ap| Op::SetProp {
+            id: at,
+            prop: Prop::Accessibility(ap),
+        };
+        apply(
+            c,
+            vec![
+                a(desc, A::Label(Some(label.into()))),
+                controls_op(id, ctrls),
+                a(id, A::ActiveDescendant(Some(ElementTarget::of_node(act)))),
+                a(id, A::DescribedBy(Some(ElementTarget::of_node(desc)))),
+            ],
+        );
+    };
+
+    let mut c = core();
+    thousand_rows(&mut c);
+    let (ctrl, r0, r3, r4, dr) = (50, 900, 902, 904, 906);
+    views(&mut c, &[(ctrl, ROOT_ID, "")]);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    c.commit();
+    views(
+        &mut c,
+        &[
+            (r0, cells[0], ""),
+            (r3, cells[3], ""),
+            (r4, cells[4], ""),
+            (dr, cells[5], ""),
+        ],
+    );
+    link(&mut c, ctrl, &[r0, r3], r4, dr, "Row 5");
+    let d = Some((dr, "Row 5"));
+    check(&c.commit().unwrap(), ctrl, &[r0, r3], Some(r4), d);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Count(3),
+        }],
+    );
+    check(&c.commit().unwrap(), ctrl, &[r0], None, None);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Count(1000),
+        }],
+    );
+    c.commit();
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 22);
+    check(&c.commit().unwrap(), ctrl, &[r0, r3], Some(r4), d);
+    let cell0_key = c.key(cells[0]).unwrap();
+    c.set_left_behind(cell0_key, true);
+    check(&c.commit().unwrap(), ctrl, &[r3], Some(r4), d);
+    assert!(c.commit().is_none());
+
+    let mut c = core();
+    let (ctrl, overlay, panel, section, fixed) = (2, 4, 6, 8, 10);
+    views(
+        &mut c,
+        &[
+            (ctrl, ROOT_ID, ""),
+            (section, ROOT_ID, ""),
+            (fixed, section, ""),
+        ],
+    );
+    let mut ops = add_root_node(overlay, Tag::Overlay);
+    ops.extend([
+        overlay_prop(
+            overlay,
+            O::Hint(Some(std::time::Duration::from_millis(300))),
+        ),
+        overlay_prop(overlay, O::Open(Some(true))),
+        style_op(fixed, &[("position", StyleValue::Str("fixed"))]),
+    ]);
+    apply(&mut c, ops);
+    views(&mut c, &[(panel, overlay, "")]);
+    link(&mut c, ctrl, &[panel, fixed], fixed, panel, "Hint");
+    let d = Some((panel, "Hint"));
+    check(&c.commit().unwrap(), ctrl, &[panel, fixed], Some(fixed), d);
+    for (open, disp, ctrls, act, desc) in [
+        (false, "none", &[][..], None, None),
+        (true, "flex", &[panel, fixed][..], Some(fixed), d),
+    ] {
+        apply(
+            &mut c,
+            vec![
+                overlay_prop(overlay, O::Open(Some(open))),
+                style_op(section, &[("display", StyleValue::Str(disp))]),
+            ],
+        );
+        check(&c.commit().unwrap(), ctrl, ctrls, act, desc);
+    }
+    assert!(c.commit().is_none());
 }
 
 /// The description and the view `accessibilityDescribedBy` names in one
@@ -40928,6 +41263,12 @@ impl crate::js::host::HostInput for J {
     fn truthy(&self) -> bool {
         !self.0.is_null()
     }
+    fn node(&self) -> Option<NodeId> {
+        self.0
+            .get("$node")
+            .and_then(|v| v.as_u64())
+            .map(|id| id as NodeId)
+    }
 }
 
 /// The JS shapes, through the host decoding.
@@ -41022,6 +41363,41 @@ fn capture_keys_decode_from_js() {
         ]))
     );
     assert!(cx.warnings.iter().any(|w| w.contains("captureKeys")));
+}
+
+#[test]
+fn accessibility_controls_decode_ignores_invalid_entries_with_warnings() {
+    use serde_json::json;
+
+    use crate::{
+        element::ElementTarget,
+        js::host::{HostCx, HostProps},
+    };
+    for (value, want, warns) in [
+        (
+            json!([{ "$node": 4 }, "bad", null, { "$node": 6 }]),
+            &[4, 6][..],
+            2,
+        ),
+        (json!(["bad", 42]), &[], 2),
+        (json!("bad"), &[], 1),
+        (json!(null), &[], 0),
+        (json!({ "$node": 8 }), &[8], 0),
+    ] {
+        let mut cx = HostCx::default();
+        let prop = <Prop as HostProps>::decode("accessibilityControls", &J(value), &mut cx);
+        let want: Vec<_> = want.iter().copied().map(ElementTarget::of_node).collect();
+        assert_eq!(
+            prop,
+            Some(Some(Prop::Accessibility(AccessibilityProp::Controls(want))))
+        );
+        assert_eq!(cx.warnings.len(), warns);
+        assert!(
+            cx.warnings
+                .iter()
+                .all(|w| w.contains("accessibilityControls"))
+        );
+    }
 }
 
 #[test]

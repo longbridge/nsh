@@ -855,8 +855,18 @@ fn props_json(p: &ViewProps) -> String {
     if let Some(id) = a.active_descendant {
         let _ = write!(s, ",\"activeDescendant\":{id}");
     }
-    if let Some(id) = a.controls {
-        let _ = write!(s, ",\"controls\":{id}");
+    match a.controls.as_slice() {
+        [] => {}
+        [id] => {
+            let _ = write!(s, ",\"controls\":{id}");
+        }
+        ids => {
+            let _ = write!(s, ",\"controls\":[{}", ids[0]);
+            for id in &ids[1..] {
+                let _ = write!(s, ",{id}");
+            }
+            s.push(']');
+        }
     }
     if let Some(id) = a.described_by {
         let _ = write!(s, ",\"describedBy\":{id}");

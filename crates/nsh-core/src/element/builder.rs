@@ -1751,12 +1751,35 @@ pub trait Accessible: Element {
     ) -> Self {
         self.node()
             .bind_attr(target, |a, target: Option<super::ElementRef>| {
+                let targets = target
+                    .and_then(|t| t.element_target())
+                    .into_iter()
+                    .collect();
                 super::host::set_in(
                     &mut a.props,
-                    Prop::Accessibility(AccessibilityProp::Controls(
-                        target.and_then(|t| t.element_target()),
-                    )),
+                    Prop::Accessibility(AccessibilityProp::Controls(targets)),
                 )
+            });
+        self
+    }
+
+    /// The elements whose contents it controls, in reading order (TS:
+    /// `accessibilityControls`; ARIA's `aria-controls`): a disclosure
+    /// button's direct rows. An empty vector names none.
+    fn accessibility_control_targets(
+        mut self,
+        targets: impl IntoReactive<Vec<super::ElementRef>>,
+    ) -> Self {
+        self.node()
+            .bind_attr(targets, |a, refs: Vec<super::ElementRef>| {
+                let targets = refs
+                    .iter()
+                    .filter_map(super::ElementRef::element_target)
+                    .collect();
+                super::host::set_in(
+                    &mut a.props,
+                    Prop::Accessibility(AccessibilityProp::Controls(targets)),
+                );
             });
         self
     }
@@ -3670,6 +3693,18 @@ pub trait ComponentBuilder: Element {
         target: impl IntoReactive<Option<super::ElementRef>>,
     ) -> Self {
         give_host(self.node(), |n| n.accessibility_controls(target));
+        self
+    }
+
+    /// The elements its root controls, for assistive technologies, as
+    /// [`Accessible::accessibility_control_targets`]. An empty vector leaves
+    /// the root's own controlled elements in place, as `None` does in
+    /// [`ComponentBuilder::accessibility_controls`].
+    fn accessibility_control_targets(
+        mut self,
+        targets: impl IntoReactive<Vec<super::ElementRef>>,
+    ) -> Self {
+        give_host(self.node(), |n| n.accessibility_control_targets(targets));
         self
     }
 

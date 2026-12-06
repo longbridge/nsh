@@ -3729,6 +3729,13 @@ impl<M: TextEngine> Core<M> {
         if self.sync_quit_requests() {
             self.commit_round();
         }
+        // Settle relations after late culling, list parking, or overlay unmounts.
+        if !self.relators.is_empty() {
+            self.sync_relations();
+            if !self.queue.is_empty() {
+                self.flush_dirty();
+            }
+        }
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -6360,8 +6367,8 @@ impl<M: TextEngine> Core<M> {
                 self.set_relation(key, relations::Relation::ActiveDescendant, target);
                 return Ok(());
             }
-            Prop::Accessibility(AccessibilityProp::Controls(target)) => {
-                self.set_relation(key, relations::Relation::Controls, target);
+            Prop::Accessibility(AccessibilityProp::Controls(targets)) => {
+                self.set_controls(key, targets);
                 return Ok(());
             }
             Prop::Accessibility(AccessibilityProp::DescribedBy(target)) => {
