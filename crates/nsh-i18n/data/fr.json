@@ -5,11 +5,14 @@
     "minGrouping": 1,
     "indian": false,
     "minus": "-",
-    "percent": " %",
+    "percent": " %",
     "currencyBefore": false,
     "currencySpace": " ",
     "compactShort": [[3, " k"], [6, " M"], [9, " Md"], [12, " Bn"]],
     "compactLong": [[3, " mille"], [6, " millions"], [9, " milliards"], [12, " billions"]]
+  },
+  "numberingSystems": {
+    "arab": {"plus": "‏+"}
   },
   "dates": {
     "hour12": false,
@@ -110,7 +113,7 @@
     }
   },
   "regions": {
-    "CH": {"numbers": {"decimal": ",", "group": " "}},
+    "CH": {"numbers": {"decimal": ",", "group": "'", "percent": "%"}},
     "CA": {"dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
   }
 }

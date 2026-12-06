@@ -6,6 +6,7 @@
     "indian": false,
     "minus": "-",
     "percent": " %",
+    "nan": "не число",
     "currencyBefore": false,
     "currencySpace": " ",
     "compactShort": [[3, " тыс."], [6, " млн"], [9, " млрд"], [12, " трлн"]],

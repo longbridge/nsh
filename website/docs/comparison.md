@@ -426,3 +426,4 @@ NSH is designed for custom UI. The app styles its components and can use system 
 - [Introduction](./index.md): what NSH is, and what native means in it.
 - [Architecture](./architecture.md): what runs where inside NSH.
 - [Performance](./performance.md): the rules NSH follows, and how to measure an app.
+- [GUI Bench](https://huacnlee.github.io/gui-bench/): NSH measured beside other GUI frameworks on the same app.

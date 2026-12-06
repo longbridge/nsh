@@ -420,8 +420,38 @@ impl Node {
     /// unless the signal finds it equal.
     #[track_caller]
     pub(crate) fn set<T: 'static>(self, value: T) {
-        r::write(Rust, self.0.expect("a prop"), Some(Rc::new(value)));
+        self.0.expect("a prop");
+        write_signal(self.0, value);
     }
+}
+
+fn write_signal<T: 'static>(handle: Handle, value: T) -> bool {
+    let id = handle.id;
+    if let Some(equal) = graph().custom_equals(id).copied() {
+        let old = graph().value(id).clone();
+        let unchanged = old.as_deref().is_some_and(|old| equal(old, &value));
+        drop(old);
+        // Equality and dropping the old value may have disposed the owner.
+        if !handle.live() {
+            return false;
+        }
+        if unchanged {
+            return true;
+        }
+    }
+    let current = graph().value_mut(id);
+    if let Some(slot) = current
+        .as_mut()
+        .and_then(Rc::get_mut)
+        .and_then(|v| v.downcast_mut::<T>())
+    {
+        let old = std::mem::replace(slot, value);
+        r::finish_write(Rust, id, || drop(old));
+    } else {
+        let old = current.replace(Rc::new(value));
+        r::finish_write(Rust, id, || drop(old));
+    }
+    true
 }
 
 fn read_value<T: 'static, R>(id: u32, tracked: bool, f: impl FnOnce(&T) -> R) -> R {
@@ -732,7 +762,8 @@ impl<T: 'static> Signal<T> {
     /// to the current value.
     #[track_caller]
     pub fn set(&self, value: T) {
-        r::write(Rust, self.handle.expect("a signal"), Some(Rc::new(value)));
+        self.handle.expect("a signal");
+        write_signal(self.handle, value);
     }
 
     /// Writes `value`; false (and nothing written) once the signal's owner
@@ -741,8 +772,7 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
-        r::write(Rust, self.handle.id, Some(Rc::new(value)));
-        true
+        write_signal(self.handle, value)
     }
 
     /// Changes the value in place and writes it: every update notifies.
@@ -755,12 +785,13 @@ impl<T: 'static> Signal<T> {
     {
         let id = self.handle.expect("a signal");
         let taken = graph().replace_value(id, None);
-        let shared = taken
+        let mut shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        let mut value = Rc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
-        f(&mut value);
-        r::write(Rust, id, Some(Rc::new(value)));
+        f(Rc::make_mut(&mut shared));
+        if self.handle.live() {
+            r::write(Rust, id, Some(shared));
+        }
     }
 
     /// Its node.

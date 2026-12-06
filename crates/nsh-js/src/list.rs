@@ -567,15 +567,23 @@ unsafe extern "C" fn items_run(
                         }
                         None => Vec::new(),
                     };
-                for index in indices {
-                    // Where the cell's row is now (a removed row's cell keeps
-                    // its index until it is bound).
-                    if let Some(i) = reactive::peek_number(cx, index)
-                        && i >= 0.0
-                        && let Some((moved, _)) = diff.new_index(i as u32)
-                        && moved != i as u32
+                // Where each cell's row is now (a removed row's cell keeps
+                // its index until it is bound), found for all the cells in
+                // one pass over the runs: after a sort there is a run per row.
+                let olds: Vec<Option<u32>> = indices
+                    .iter()
+                    .map(|&index| {
+                        reactive::peek_number(cx, index)
+                            .filter(|&i| i >= 0.0)
+                            .map(|i| i as u32)
+                    })
+                    .collect();
+                let news = new_indices_of(&diff, &olds);
+                for ((index, old), new) in indices.into_iter().zip(olds).zip(news) {
+                    if let (Some(old), Some(new)) = (old, new)
+                        && new != old
                     {
-                        reactive::set_signal(cx, index, qjs::JS_NewFloat64(moved as f64));
+                        reactive::set_signal(cx, index, qjs::JS_NewFloat64(new as f64));
                     }
                     qjs::JS_FreeValue(cx, index);
                 }
@@ -583,6 +591,36 @@ unsafe extern "C" fn items_run(
         }
         next
     }
+}
+
+/// The new index of each of `olds` (old row indices) under `diff`, `None`
+/// for a row removed or no row: [`ListDiff::new_index`] for them all in one
+/// pass over the runs, O(runs × log olds) instead of O(runs × olds).
+fn new_indices_of(diff: &ListDiff, olds: &[Option<u32>]) -> Vec<Option<u32>> {
+    let mut out = vec![None; olds.len()];
+    let mut sorted: Vec<(u32, usize)> = olds
+        .iter()
+        .enumerate()
+        .filter_map(|(n, old)| Some(((*old)?, n)))
+        .collect();
+    if sorted.is_empty() {
+        return out;
+    }
+    sorted.sort_unstable();
+    let mut at = 0;
+    for run in diff.runs() {
+        if let Some(from) = run.from() {
+            let start = sorted.partition_point(|&(old, _)| old < from);
+            for &(old, n) in &sorted[start..] {
+                if old >= from + run.len() {
+                    break;
+                }
+                out[n] = Some(at + old - from);
+            }
+        }
+        at += run.len();
+    }
+    out
 }
 
 /// What `===` compares a row's key by, where it can be looked up: a string
@@ -1675,6 +1713,30 @@ mod tests {
     use crate::{Host, HostOptions};
 
     #[test]
+    fn new_indices_of_matches_new_index() {
+        let old: Vec<u32> = (0..50).collect();
+        let mut new: Vec<u32> = old.iter().copied().filter(|k| k % 7 != 3).collect();
+        new.reverse();
+        new.extend([100, 101]);
+        let diff = ListDiff::new(&old, &new).unwrap();
+        let olds: Vec<Option<u32>> = [
+            Some(3),
+            None,
+            Some(0),
+            Some(49),
+            Some(10),
+            Some(3),
+            Some(60),
+        ]
+        .into();
+        let want: Vec<Option<u32>> = olds
+            .iter()
+            .map(|o| o.and_then(|o| diff.new_index(o)).map(|(n, _)| n))
+            .collect();
+        assert_eq!(super::new_indices_of(&diff, &olds), want);
+    }
+
+    #[test]
     fn initial_end_takes_precedence_and_false_preserves_the_index() {
         let host = Host::with_options(HostOptions::default()).unwrap();
         host.eval_source(r#"
@@ -2408,7 +2470,7 @@ mod tests {
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
-            diffs[0].runs,
+            diffs[0].runs(),
             [
                 DiffRun::Kept { from: 1, len: 239 },
                 DiffRun::Inserted { len: 1 }
@@ -2486,7 +2548,7 @@ mod tests {
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
-            diffs[0].runs,
+            diffs[0].runs(),
             [
                 DiffRun::Kept { from: 0, len: 2 },
                 DiffRun::Moved { from: 10, len: 1 },

@@ -20,6 +20,8 @@ pub enum DecorationKind {
         /// Whether content inserted at the end joins the range.
         inclusive_end: bool,
     },
+    /// Draw one source character as another, or hide a run of text.
+    Replacement(Option<char>),
     /// A widget the view makes for `key` at `from` (`to` equals `from`).
     Widget {
         /// What the view makes the widget from.
@@ -61,6 +63,48 @@ impl Decoration {
                 inclusive_end: false,
             },
             spec: BTreeMap::new(),
+        }
+    }
+
+    /// Omit inline text over `from..to` while retaining its document positions.
+    ///
+    /// Like [`Decoration::inline`], a range spanning multiple textblocks is
+    /// clipped to each textblock's inline content independently. Within each
+    /// textblock, endpoints must lie on UTF-16 character boundaries inside text
+    /// nodes; ranges with `from >= to` are dropped by `DecorationSet`, and a
+    /// clipped span with an endpoint inside a surrogate pair is ignored for that
+    /// textblock. Mapping follows non-inclusive range semantics: partial edits
+    /// shrink or grow the range and a single-step replacement of the whole span
+    /// keeps the new text concealed, while deleting the span drops the
+    /// decoration.
+    pub fn conceal(from: usize, to: usize) -> Self {
+        Self {
+            from,
+            to,
+            kind: DecorationKind::Replacement(None),
+            spec: BTreeMap::new(),
+        }
+    }
+
+    /// Draw the single BMP character (one UTF-16 code unit) at `from` as `glyph`.
+    ///
+    /// If `from` points into a multi-unit UTF-16 surrogate pair, rendering
+    /// leaves the source character untouched so surrogate boundaries stay
+    /// intact. Deleting or replacing the character drops the decoration.
+    pub fn replace_char(from: usize, glyph: char) -> Self {
+        Self {
+            from,
+            to: from.saturating_add(1),
+            kind: DecorationKind::Replacement(Some(glyph)),
+            spec: BTreeMap::new(),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match &self.kind {
+            DecorationKind::Replacement(None) => self.from < self.to,
+            DecorationKind::Replacement(Some(_)) => self.to.checked_sub(self.from) == Some(1),
+            _ => true,
         }
     }
 
@@ -132,6 +176,23 @@ impl Decoration {
                 let to = mapping.map(self.to, if *inclusive_end { 1 } else { -1 });
                 (from < to).then_some((from, to))
             }
+            DecorationKind::Replacement(Some(_)) => {
+                if self.to.checked_sub(self.from) != Some(1) {
+                    return None;
+                }
+                let from = mapping.map_result(self.from, 1);
+                let to = mapping.map_result(self.to, -1);
+                (!from.deleted && !to.deleted && to.pos.checked_sub(from.pos) == Some(1))
+                    .then_some((from.pos, to.pos))
+            }
+            DecorationKind::Replacement(None) => {
+                if self.from >= self.to {
+                    return None;
+                }
+                let from = mapping.map(self.from, 1);
+                let to = mapping.map(self.to, -1);
+                (from < to).then_some((from, to))
+            }
             DecorationKind::Widget { side, .. } => {
                 let result = mapping.map_result(self.from, if *side < 0 { -1 } else { 1 });
                 (!result.deleted).then_some((result.pos, result.pos))
@@ -173,7 +234,7 @@ impl DecorationSet {
         let size = doc.content().size();
         let mut decorations: Vec<_> = decorations
             .into_iter()
-            .filter(|decoration| decoration.to <= size)
+            .filter(|decoration| decoration.is_valid() && decoration.to <= size)
             .collect();
         sort(&mut decorations);
         Self {
@@ -247,7 +308,7 @@ impl DecorationSet {
     /// The set with `decorations` added.
     pub fn add(&self, decorations: Vec<Decoration>) -> Self {
         let mut all = Vec::clone(&self.decorations);
-        all.extend(decorations);
+        all.extend(decorations.into_iter().filter(Decoration::is_valid));
         sort(&mut all);
         Self {
             decorations: Arc::new(all),
@@ -300,7 +361,10 @@ mod tests {
         let mut tr = state.tr();
         tr.insert_text("!", Some(9), Some(9));
         let after = set.map(&tr.mapping, tr.doc());
-        assert!(after.ptr_eq(&set), "typing at the end of the last one moves none");
+        assert!(
+            after.ptr_eq(&set),
+            "typing at the end of the last one moves none"
+        );
 
         let mut tr = state.tr();
         tr.insert_text("!", Some(4), Some(4));
@@ -309,6 +373,86 @@ mod tests {
         let ranges: Vec<_> = after.iter().map(|d| (d.from, d.to)).collect();
         assert_eq!(ranges, [(1, 4), (7, 10)]);
         assert_ne!(after, set);
-        assert_eq!(after, DecorationSet::create(tr.doc(), after.iter().cloned().collect()));
+        assert_eq!(
+            after,
+            DecorationSet::create(tr.doc(), after.iter().cloned().collect())
+        );
+    }
+
+    #[test]
+    fn replacement_decorations_map_and_drop_across_edits() {
+        let s = schema();
+        // Paragraph content "- **hi**" lies at positions 1..9.
+        let state = state(&s, doc(&s, vec![p(&s, "- **hi**")]), vec![]);
+        let bullet = Decoration::replace_char(1, '•');
+        let open = Decoration::conceal(3, 5);
+        let close = Decoration::conceal(7, 9);
+        let set = DecorationSet::create(state.doc(), vec![bullet, open, close]);
+
+        // Typing at the end moves none of the decorations (shares the Arc).
+        let mut tr = state.tr();
+        tr.insert_text("!", Some(9), Some(9));
+        let after = set.map(&tr.mapping, tr.doc());
+        assert!(after.ptr_eq(&set));
+
+        // Typing before them shifts all three by 2.
+        let mut tr = state.tr();
+        tr.insert_text("ab", Some(1), Some(1));
+        let after = set.map(&tr.mapping, tr.doc());
+        let spans: Vec<_> = after
+            .iter()
+            .map(|d| (d.from, d.to, d.kind.clone()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (3, 4, DecorationKind::Replacement(Some('•'))),
+                (5, 7, DecorationKind::Replacement(None)),
+                (9, 11, DecorationKind::Replacement(None)),
+            ]
+        );
+
+        // Inserting inside a conceal range widens it without dropping it.
+        let mut tr = state.tr();
+        tr.insert_text("*", Some(4), Some(4));
+        let after = set.map(&tr.mapping, tr.doc());
+        let spans: Vec<_> = after.iter().map(|d| (d.from, d.to)).collect();
+        assert_eq!(spans, [(1, 2), (3, 6), (8, 10)]);
+
+        // Deleting or replacing the single character drops replace_char.
+        let mut tr = state.tr();
+        tr.delete(1, 2).unwrap();
+        let after = set.map(&tr.mapping, tr.doc());
+        assert_eq!(after.iter().count(), 2);
+
+        let mut tr = state.tr();
+        tr.insert_text("+", Some(1), Some(2));
+        let after = set.map(&tr.mapping, tr.doc());
+        assert_eq!(after.iter().count(), 2);
+
+        // Deleting a full conceal range drops it.
+        let mut tr = state.tr();
+        tr.delete(3, 5).unwrap();
+        let after = set.map(&tr.mapping, tr.doc());
+        let spans: Vec<_> = after.iter().map(|d| (d.from, d.to)).collect();
+        assert_eq!(spans, [(1, 2), (5, 7)]);
+
+        // Invalid replacements (empty, inverted, overflow, multi-unit replace_char)
+        // are rejected consistently by create and add, preserving ptr_eq on no-op map.
+        let bad = vec![
+            Decoration::conceal(3, 3),
+            Decoration::conceal(5, 3),
+            Decoration::replace_char(usize::MAX, 'x'),
+            Decoration {
+                from: 1,
+                to: 3,
+                kind: DecorationKind::Replacement(Some('•')),
+                spec: BTreeMap::new(),
+            },
+        ];
+        let created = DecorationSet::create(state.doc(), bad.clone());
+        assert!(created.is_empty());
+        let added = DecorationSet::empty().add(bad);
+        assert!(added.is_empty());
     }
 }

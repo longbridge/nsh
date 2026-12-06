@@ -37,7 +37,8 @@ use objc2_ui_kit::{
     UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets,
     UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
     UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
-    UITextSmartDashesType, UITextSmartQuotesType, UITextView, UIView, UIViewAutoresizing,
+    UITextInlinePredictionType, UITextSmartDashesType, UITextSmartQuotesType,
+    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -68,6 +69,12 @@ pub(crate) struct InputIvars {
     paste_inserts: Cell<bool>,
     /// The largest pasted file read (`pasteMaxSize`; `None`: all).
     paste_max_size: Cell<Option<u64>>,
+    /// The app listens to the keyboard's trackpad (`onFloatingCursor`).
+    floating_listens: Cell<bool>,
+    /// The keyboard's trackpad is being reported ([`floating_cursor`]):
+    /// until its end, which UIKit reports to the input that has the focus
+    /// then, so stale once this one lost it.
+    floating: Cell<bool>,
     /// A bar of the app's follows the text area (its built-in bar, or one
     /// that watches it; `InputConfig::report_scroll`): its scrolling is
     /// reported.
@@ -114,6 +121,8 @@ impl Default for InputIvars {
             paste_listens: Cell::new(false),
             paste_inserts: Cell::new(true),
             paste_max_size: Cell::new(None),
+            floating_listens: Cell::new(false),
+            floating: Cell::new(false),
             scroll_reports: Cell::new(false),
             scroll_reported: Cell::new(None),
             target: RefCell::default(),
@@ -176,13 +185,67 @@ define_class!(
             unsafe { msg_send![super(self), hasText] }
         }
 
+        /// A sink has no rect for its text ([`sink_text_rect`]).
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &AnyObject) -> CGRect {
+            if let Some(rect) = sink_text_rect(self.as_ref(), self.ivars()) {
+                return rect;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), firstRectForRange: range] }
+        }
+
+        /// The keyboard's trackpad (the space bar held, two fingers on an
+        /// iPad's keyboard) is the app's while it listens
+        /// ([`floating_cursor`]): UIKit's floating cursor moves through the
+        /// input's own text, and a sink holds only some of the text before
+        /// the caret, laid out a point wide.
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "start", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), beginFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "move", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), updateFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "end", None) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), endFloatingCursor] };
+            }
+        }
+
+        /// While the app has the trackpad, every point is at the caret: the
+        /// keyboard also selects the input's text at each point the
+        /// trackpad moves to, which would walk the caret through it.
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position(&self, point: CGPoint) -> Option<Retained<AnyObject>> {
+            let view: &UIView = self.as_ref();
+            if self.ivars().floating.get() && view.isFirstResponder() {
+                caret_position(view)
+            } else {
+                // SAFETY: calling the superclass implementation.
+                unsafe { msg_send![super(self), closestPositionToPoint: point] }
+            }
+        }
+
         /// A paste (the edit menu, Command+V): reported, and its text
         /// inserted as `pasteBehavior` says, within `maxLength`.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
-            if pasting(self.as_ref(), self.ivars()) {
-                if self.ivars().max_length.get().is_some() {
-                    paste_text(self.as_ref(), &objc2_ui_kit::UIPasteboard::generalPasteboard());
+            let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+            if pasting_from(self.as_ref(), self.ivars(), &board) {
+                if pastes_own_text(self.ivars(), &board) {
+                    paste_text(self.as_ref(), self.ivars(), &board);
                 } else {
                     // SAFETY: calling the superclass implementation.
                     let _: () = unsafe { msg_send![super(self), paste: sender] };
@@ -275,6 +338,15 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        /// UIKit's focus engine passes over an input inside a `disabled`
+        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        #[unsafe(method(canBecomeFocused))]
+        fn can_become_focused(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
+            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -404,13 +476,67 @@ define_class!(
             unsafe { msg_send![super(self), hasText] }
         }
 
+        /// A sink has no rect for its text ([`sink_text_rect`]).
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &AnyObject) -> CGRect {
+            if let Some(rect) = sink_text_rect(self.as_ref(), self.ivars()) {
+                return rect;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), firstRectForRange: range] }
+        }
+
+        /// The keyboard's trackpad (the space bar held, two fingers on an
+        /// iPad's keyboard) is the app's while it listens
+        /// ([`floating_cursor`]): UIKit's floating cursor moves through the
+        /// input's own text, and a sink holds only some of the text before
+        /// the caret, laid out a point wide.
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "start", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), beginFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "move", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), updateFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "end", None) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), endFloatingCursor] };
+            }
+        }
+
+        /// While the app has the trackpad, every point is at the caret: the
+        /// keyboard also selects the input's text at each point the
+        /// trackpad moves to, which would walk the caret through it.
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position(&self, point: CGPoint) -> Option<Retained<AnyObject>> {
+            let view: &UIView = self.as_ref();
+            if self.ivars().floating.get() && view.isFirstResponder() {
+                caret_position(view)
+            } else {
+                // SAFETY: calling the superclass implementation.
+                unsafe { msg_send![super(self), closestPositionToPoint: point] }
+            }
+        }
+
         /// A paste (the edit menu, Command+V): reported, and its text
         /// inserted as `pasteBehavior` says, within `maxLength`.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
-            if pasting(self.as_ref(), self.ivars()) {
-                if self.ivars().max_length.get().is_some() {
-                    paste_text(self.as_ref(), &objc2_ui_kit::UIPasteboard::generalPasteboard());
+            let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+            if pasting_from(self.as_ref(), self.ivars(), &board) {
+                if pastes_own_text(self.ivars(), &board) {
+                    paste_text(self.as_ref(), self.ivars(), &board);
                 } else {
                     // SAFETY: calling the superclass implementation.
                     let _: () = unsafe { msg_send![super(self), paste: sender] };
@@ -539,6 +665,15 @@ define_class!(
             }
         }
 
+        /// UIKit's focus engine passes over an input inside a `disabled`
+        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        #[unsafe(method(canBecomeFocused))]
+        fn can_become_focused(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
+            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+        }
+
         #[unsafe(method(didMoveToWindow))]
         fn did_move_to_window(&self) {
             // SAFETY: UIView's `didMoveToWindow`, on the main thread.
@@ -548,19 +683,9 @@ define_class!(
     }
 );
 
-/// A paste into input `view`: reports what the general pasteboard holds
-/// (`onPaste`) if the app listens; whether the input then inserts its text
-/// (the superclass's `paste:`). The pasteboard is read only here, on the
-/// user's paste.
-fn pasting(view: &UIView, ivars: &InputIvars) -> bool {
-    pasting_from(
-        view,
-        ivars,
-        &objc2_ui_kit::UIPasteboard::generalPasteboard(),
-    )
-}
-
-/// [`pasting`] from `board`.
+/// A paste into input `view` from `board`: reports what it holds
+/// (`onPaste`) if the app listens; whether the input then inserts its text.
+/// The pasteboard is read only here, on the user's paste.
 fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
     if ivars.paste_listens.get() {
         let paste = crate::system::pasted(board, ivars.paste_max_size.get());
@@ -568,6 +693,16 @@ fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPaste
     }
     // SAFETY: a plain getter (no paste notice).
     ivars.paste_inserts.get() && unsafe { board.hasStrings() }
+}
+
+/// Whether a paste from `board` inserts its text itself ([`paste_text`])
+/// rather than as the superclass's `paste:` does: within `maxLength`, and
+/// while the app listens to pastes and `board` holds a text file, whose text
+/// the superclass would insert though `onPaste` reported it as a file
+/// ([`crate::system::pasted_text`]).
+fn pastes_own_text(ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
+    ivars.max_length.get().is_some()
+        || ivars.paste_listens.get() && crate::system::holds_text_files(board)
 }
 
 /// A test's paste (`nsh test --target ios`): `content` on a pasteboard of
@@ -601,10 +736,41 @@ pub(crate) fn test_paste(
         set_items(&board, content);
     }
     if pasting_from(view, ivars, &board) {
-        paste_text(view, &board);
+        paste_text(view, ivars, &board);
     }
     // SAFETY: a plain getter; the test's pasteboard is not used again.
     objc2_ui_kit::UIPasteboard::removePasteboardWithName(&*unsafe { board.name() });
+    Ok(())
+}
+
+/// A test's input method (`nsh test --target ios`): composes `text` in the
+/// focused input as one does, marked text at the caret in place of what it
+/// composed (UITextInput's `setMarkedText:selectedRange:`), reported as the
+/// keyboard's edits are; an empty `text` ends the composition with nothing
+/// committed.
+#[cfg(feature = "dev")]
+pub(crate) fn test_compose(window: &objc2_ui_kit::UIWindow, text: &str) -> Result<(), String> {
+    let responder = crate::synth::first_responder(window).ok_or("no input has the focus")?;
+    let view: &UIView = if let Some(field) = responder.downcast_ref::<Field>() {
+        field.as_ref()
+    } else if let Some(area) = responder.downcast_ref::<Area>() {
+        area.as_ref()
+    } else {
+        return Err("no input of the app has the focus".into());
+    };
+    let marked = NSString::from_str(text);
+    // SAFETY: UITextField and UITextView adopt UITextInput, on the main
+    // thread, with a selection inside the marked text.
+    unsafe {
+        let _: () = msg_send![
+            view,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0)
+        ];
+        if text.is_empty() {
+            let _: () = msg_send![view, unmarkText];
+        }
+    }
     Ok(())
 }
 
@@ -719,13 +885,20 @@ fn set_providers(board: &objc2_ui_kit::UIPasteboard, content: &nsh_core::PasteEv
         unsafe { msg_send![board, setItemProviders: &*NSArray::from_retained_slice(&providers)] };
 }
 
-/// Pastes `board`'s text into input `view`, cut to what `maxLength` leaves
-/// room for between user-perceived characters ([`clip_chars`]), as a
-/// browser's `maxlength`. Not UIKit's `paste:`: a paste of it the delegate
-/// refuses leaves an undo step that crashes the app.
-fn paste_text(view: &UIView, board: &objc2_ui_kit::UIPasteboard) {
-    // SAFETY: a plain getter, read on the user's paste.
-    let (Some(text), Some((start, end))) = (unsafe { board.string() }, selection(view)) else {
+/// Pastes `board`'s text into input `view` (while the app listens to
+/// pastes, without its text files', which `onPaste` reported as files),
+/// cut to what `maxLength` leaves room for between user-perceived
+/// characters ([`clip_chars`]), as a browser's `maxlength`. Not UIKit's
+/// `paste:`: a paste of it the delegate refuses leaves an undo step that
+/// crashes the app.
+fn paste_text(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) {
+    let text = if ivars.paste_listens.get() {
+        crate::system::pasted_text(board)
+    } else {
+        // SAFETY: a plain getter, read on the user's paste.
+        unsafe { board.string() }
+    };
+    let (Some(text), Some((start, end))) = (text, selection(view)) else {
         return;
     };
     let range = NSRange::new(start as usize, (end - start) as usize);
@@ -841,6 +1014,53 @@ fn edit_menu_chose(view: &UIView, ivars: &InputIvars, action: EditAction) -> boo
         );
     }
     true
+}
+
+/// Reports the keyboard's trackpad on input `view` (`onFloatingCursor`):
+/// `phase` and the trackpad's `point` in the input, none at the end, while
+/// the app listens ([`reports_trackpad`]); whether it did. A gesture whose
+/// start was reported is reported to its end.
+fn floating_cursor(
+    view: &UIView,
+    ivars: &InputIvars,
+    phase: &'static str,
+    point: Option<CGPoint>,
+) -> bool {
+    if phase == "start" {
+        let selection_display = AnyClass::get(c"UITextSelectionDisplayInteraction").is_some();
+        let reports = reports_trackpad(ivars.floating_listens.get(), selection_display);
+        ivars.floating.set(reports);
+    }
+    if !ivars.floating.get() {
+        return false;
+    }
+    if phase == "end" {
+        ivars.floating.set(false);
+    }
+    if let Some(target) = target_of(view) {
+        target.floating_cursor(view.tag() as NodeId, phase, point);
+    }
+    true
+}
+
+/// Whether the keyboard's trackpad is reported to an input
+/// ([`floating_cursor`]): while the app listens, where UIKit has
+/// `UITextSelectionDisplayInteraction` (iOS 17 and later). Before it,
+/// UIKit's legacy selection view bounds the trackpad's point to the input
+/// (`-[UITextSelectionView floatingCursorPositionForPoint:lineSnapping:]`),
+/// a point by 16 for a sink, where it would hardly move: UIKit keeps the
+/// gesture there.
+fn reports_trackpad(listens: bool, selection_display: bool) -> bool {
+    listens && selection_display
+}
+
+/// The position of the caret of input `view`: the end of its selection.
+fn caret_position(view: &UIView) -> Option<Retained<AnyObject>> {
+    // SAFETY: UITextField and UITextView adopt UITextInput.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        msg_send![&range?, end]
+    }
 }
 
 /// Opens the system's edit menu on input `view` over `rect` (in the
@@ -1239,10 +1459,16 @@ pub(crate) struct Input {
     /// A locale update arrived during an IME composition and waits until the
     /// composition ends before touching editor attributes or text storage.
     pending_locale: bool,
+    /// The focused input's keyboard traits changed during an IME
+    /// composition: the keyboard shows them once it ends
+    /// ([`Self::reload_keyboard`]).
+    pending_reload: bool,
     config: Option<InputConfig>,
     content: Bounds<Points>,
     /// The app listens to pastes (`onPaste`).
     paste_listens: bool,
+    /// The app listens to the keyboard's trackpad (`onFloatingCursor`).
+    floating_listens: bool,
 }
 
 impl Input {
@@ -1260,9 +1486,11 @@ impl Input {
             pending: None,
             applied_locale: None,
             pending_locale: false,
+            pending_reload: false,
             config: None,
             content: Bounds::default(),
             paste_listens: false,
+            floating_listens: false,
         };
         input.attach(target);
         input
@@ -1293,6 +1521,37 @@ impl Input {
                 let _: () = msg_send![view, replaceRange: &*selected, withText: &*text];
             }
         }
+    }
+
+    /// `commitComposition`: ends the input method's composition. A value
+    /// JS wrote during it, based on every edit, is set now: setting the
+    /// text ends the marked text and the keyboard's session, and the
+    /// composition's end is returned to report. Otherwise the marked text
+    /// stays as text (UITextInput's `unmarkText`): UIKit reports it with a
+    /// change callback of its own after this turn, which ends the
+    /// composition (`Mounter::input_edited`). A value set before that
+    /// callback would be overwritten by the text UIKit puts back. A value
+    /// not based on every edit (a keyboard edit came after it) stays held
+    /// for that end, which decides on it as on any other.
+    pub(crate) fn commit_composition(&mut self) -> Option<(bool, String)> {
+        let marked = marked_text(self.editor_view()).is_some();
+        if !marked && self.composition.is_none() {
+            return None;
+        }
+        let (edits, current) = (self.count, self.text() == self.known);
+        if let Some((text, _)) = self
+            .pending
+            .take_if(|(_, count)| current && *count == edits)
+        {
+            self.composition = None;
+            self.set_text(&text);
+            return Some((false, String::new()));
+        }
+        if marked {
+            // SAFETY: UITextField and UITextView adopt UITextInput.
+            let _: () = unsafe { msg_send![self.editor_view(), unmarkText] };
+        }
+        None
     }
 
     /// The view that edits (first responder).
@@ -1355,6 +1614,16 @@ impl Input {
         set_paste(self.editor_view(), listens, inserts);
     }
 
+    /// Whether the app listens to the keyboard's trackpad
+    /// (`onFloatingCursor`): its gestures are reported, and move nothing in
+    /// the input.
+    pub(crate) fn set_floating_listens(&mut self, listens: bool) {
+        self.floating_listens = listens;
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.floating_listens.set(listens);
+        }
+    }
+
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
         set_selection(self.editor_view(), start, end);
@@ -1367,6 +1636,10 @@ impl Input {
         target: &EventTarget,
         mtm: MainThreadMarker,
     ) {
+        let reload = self
+            .config
+            .as_ref()
+            .is_some_and(|old| keyboard_traits_changed(old, &config));
         let multiline = matches!(self.editor, Editor::Area { .. });
         if config.multiline != multiline {
             let text = self.text();
@@ -1461,6 +1734,7 @@ impl Input {
         if let Some(ivars) = ivars_of(self.editor_view()) {
             ivars.select_on_focus.set(config.select_text_on_focus);
             ivars.paste_max_size.set(config.paste_max_size);
+            ivars.floating_listens.set(self.floating_listens);
         }
         crate::mount::mirror(self.editor_view(), config.rtl);
         set_paste(
@@ -1473,7 +1747,11 @@ impl Input {
         let reports = config.report_scroll;
         self.config = Some(config);
         self.sync_locale(false);
+        self.layout_placeholder();
         self.update_placeholder();
+        if reload {
+            self.reload_keyboard();
+        }
         if reports {
             target.input_scrolled(self.editor_view());
         }
@@ -1568,7 +1846,25 @@ impl Input {
         if self.pending_locale {
             self.sync_locale(true);
         }
+        if self.pending_reload {
+            self.reload_keyboard();
+        }
         Some((false, String::new()))
+    }
+
+    /// Shows the keyboard traits the focused input was given since it
+    /// became first responder, the only time UIKit reads them on its own (a
+    /// RichEditor's sink stops correcting and capitalizing in a code
+    /// block). An IME composition ends first, as for the value and the
+    /// locale: the keyboard is not reconfigured under its marked text.
+    fn reload_keyboard(&mut self) {
+        let view = self.editor_view();
+        let focused = view.isFirstResponder();
+        let composing = self.composition.is_some() || marked_text(view).is_some();
+        self.pending_reload = focused && composing;
+        if focused && !composing {
+            self.editor_view().reloadInputViews();
+        }
     }
 
     /// Applies `config.locale` to the active editor when it changed (or when
@@ -1621,7 +1917,7 @@ impl Input {
                 field.ivars().insets.set(insets);
                 field.setNeedsLayout();
             }
-            Editor::Area { view, placeholder } => {
+            Editor::Area { view, .. } => {
                 // At the content box, as every platform's editor is: the
                 // scroll view clips its text there, so text scrolled past
                 // it never shows in the padding or under the border. Its
@@ -1640,19 +1936,31 @@ impl Input {
                     bottom: 0.0,
                     right: 0.0,
                 });
-                let width = content.size.width.0 as CGFloat;
-                placeholder.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(width, content.size.height.0 as CGFloat),
-                ));
-                placeholder.sizeToFit();
-                let size = placeholder.frame().size;
-                placeholder.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(width, size.height),
-                ));
             }
         }
+        self.layout_placeholder();
+    }
+
+    /// Sizes the text area's placeholder to its words at the content box's
+    /// width. The words come with the configuration and the width with the
+    /// content box, in either order: a batch can lay an input out before it
+    /// configures it, and a text area that takes a line's place gets the
+    /// content box before its words.
+    fn layout_placeholder(&self) {
+        let Editor::Area { placeholder, .. } = &self.editor else {
+            return;
+        };
+        let width = self.content.size.width.0 as CGFloat;
+        placeholder.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, self.content.size.height.0 as CGFloat),
+        ));
+        placeholder.sizeToFit();
+        let size = placeholder.frame().size;
+        placeholder.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, size.height),
+        ));
     }
 
     /// Shows the text area's placeholder while it is empty.
@@ -1735,8 +2043,21 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     } else {
         (UITextSmartQuotesType::No.0, UITextSmartDashesType::No.0)
     };
+    // A sink's text is drawn by its editor, not by the sink: spelling
+    // underlines and inline predictions (iOS 17) would show at the sink
+    // instead, on top of the editor's text.
+    let sink = is_sink(config);
+    let (spelling, predictions) = if sink {
+        (UITextSpellCheckingType::No, UITextInlinePredictionType::No)
+    } else {
+        (
+            UITextSpellCheckingType::Default,
+            UITextInlinePredictionType::Default,
+        )
+    };
     // SAFETY: UITextField and UITextView adopt UITextInputTraits; each
-    // setter takes the NSInteger-backed enum (BOOL, or string) passed here.
+    // setter takes the NSInteger-backed enum (BOOL, or string) passed here;
+    // `inlinePredictionType`, new in iOS 17, only where the view has it.
     unsafe {
         send(view, sel!(setSecureTextEntry:), Bool::new(config.secure));
         send(view, sel!(setKeyboardType:), keyboard.0);
@@ -1746,6 +2067,11 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         send(view, sel!(setAutocorrectionType:), correct.0);
         send(view, sel!(setSmartQuotesType:), smart.0);
         send(view, sel!(setSmartDashesType:), smart.1);
+        send(view, sel!(setSpellCheckingType:), spelling.0);
+        let predicts: bool = msg_send![view, respondsToSelector: sel!(setInlinePredictionType:)];
+        if predicts {
+            send(view, sel!(setInlinePredictionType:), predictions.0);
+        }
         let content_type =
             content_type(config.auto_fill).map_or(std::ptr::null(), |t| t as *const NSString);
         send(view, sel!(setTextContentType:), content_type);
@@ -1966,6 +2292,44 @@ fn is_sink(config: &InputConfig) -> bool {
     config.caret_hidden && config.style.color.is_transparent()
 }
 
+/// `CGRectNull`, which objc2-core-foundation leaves out.
+const NULL_RECT: CGRect = CGRect::new(
+    CGPoint::new(CGFloat::INFINITY, CGFloat::INFINITY),
+    CGSize::ZERO,
+);
+
+/// The rect a sink ([`is_sink`]) gives for its text (`firstRectForRange:`):
+/// none, as its editor draws the text elsewhere than the sink's own layout,
+/// a point wide. UIKit anchors the keyboard's autocorrection prompt to it
+/// (on iOS 26 a highlight over the word it will correct), which would show
+/// lines above the editor's caret; the keyboard's bar still offers the
+/// correction. An input method's marked text keeps its rect, by which its
+/// candidates are placed.
+fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
+    hides_text_rect(ivars.sink.get(), marked_text(view).is_some()).then_some(NULL_RECT)
+}
+
+/// Whether an input gives no rect for its text: a sink, unless an input
+/// method composes in it ([`sink_text_rect`]).
+fn hides_text_rect(sink: bool, composing: bool) -> bool {
+    sink && !composing
+}
+
+/// Whether `new` changes what [`traits`] gives the keyboard. UIKit reads a
+/// text view's traits when it becomes first responder: a focused input
+/// shows new ones once its keyboard is reloaded. `secure` is left out: a
+/// password shown or hidden as it is typed keeps the keyboard it is typed
+/// on.
+fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
+    old.keyboard != new.keyboard
+        || old.keyboard_appearance != new.keyboard_appearance
+        || old.return_key != new.return_key
+        || old.auto_capitalize != new.auto_capitalize
+        || old.auto_correct != new.auto_correct
+        || old.auto_fill != new.auto_fill
+        || is_sink(old) != is_sink(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2006,6 +2370,16 @@ mod tests {
         assert!(ios17_content_type(c"UITextContentTypeThatDoesNotExist").is_none());
     }
 
+    /// A sink gives no rect for its text, so the keyboard's autocorrection
+    /// prompt is not drawn at its point-wide layout; an input method's
+    /// candidates are still placed by its marked text.
+    #[test]
+    fn a_sink_gives_no_text_rect_unless_an_input_method_composes() {
+        assert!(hides_text_rect(true, false));
+        assert!(!hides_text_rect(true, true));
+        assert!(!hides_text_rect(false, false));
+    }
+
     /// Only an input without a caret and with transparent text is a sink:
     /// an app's `caret={false}` input keeps its selection's tint.
     #[test]
@@ -2021,6 +2395,38 @@ mod tests {
         c.style.color = Color::TRANSPARENT;
         c.caret_hidden = false;
         assert!(!is_sink(&c));
+    }
+
+    /// A focused input's keyboard is reloaded for what it shows (a
+    /// RichEditor's sink entering a code block turns its corrections and
+    /// capitals off), not for every new configuration.
+    #[test]
+    fn only_a_change_the_keyboard_shows_reloads_it() {
+        let old = InputConfig::default();
+        let changes: [fn(&mut InputConfig); 7] = [
+            |c| c.keyboard = KeyboardType::Email,
+            |c| c.keyboard_appearance = KeyboardAppearance::Dark,
+            |c| c.return_key = ReturnKeyType::Send,
+            |c| c.auto_capitalize = AutoCapitalize::None,
+            |c| c.auto_correct = !c.auto_correct,
+            |c| c.auto_fill = AutoFill::Email,
+            |c| {
+                c.caret_hidden = true;
+                c.style.color = Color::TRANSPARENT;
+            },
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(keyboard_traits_changed(&old, &new), "change {i}");
+        }
+
+        let mut new = old.clone();
+        new.placeholder = "Notes".into();
+        new.style.color = Color::BLACK;
+        new.max_length = Some(10);
+        new.secure = true;
+        assert!(!keyboard_traits_changed(&old, &new));
     }
 
     /// An `autoFocus` asked for while the input had no window: UIKit answers
@@ -2046,6 +2452,72 @@ mod tests {
         take_owed_focus(field.as_ref());
         assert!(!field.isFirstResponder());
         assert!(field.ivars().focus_when_shown.get());
+    }
+
+    /// `commitComposition` with a value JS wrote while the field had an
+    /// edit not reported yet: the value is not set then, and stays held for
+    /// the composition's end, which applies it if JS saw every edit by then
+    /// rather than losing it.
+    #[test]
+    fn a_value_commit_composition_cannot_set_waits_for_the_compositions_end() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the test above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Never dropped, even by a failed assertion: dropping the mounter's
+        // cell waits for the main thread, which no test runs.
+        let target = std::mem::ManuallyDrop::new(EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        ));
+        let mut input = super::Input::new(mtm, 1, &target);
+        let Editor::Line(field) = &input.editor else {
+            unreachable!("a new input has a single line");
+        };
+        let field = field.clone();
+
+        // "hi ok" reported (one edit), "ok" composing; JS empties it.
+        input.set_text("hi ok");
+        input.count = 1;
+        assert_eq!(input.compose(Some("ok".into())), Some((true, "ok".into())));
+        assert!(!input.set_value("", 1));
+
+        // A change UIKit has not reported yet: the value is not set over it.
+        field.setText(Some(&NSString::from_str("hi okx")));
+        assert_eq!(input.commit_composition(), None);
+        assert_eq!(input.text(), "hi okx");
+
+        // The change is gone again before its callback, and the end finds
+        // the text JS knows: the held value applies there.
+        field.setText(Some(&NSString::from_str("hi ok")));
+        assert_eq!(input.compose(None), Some((false, String::new())));
+        assert_eq!(input.text(), "");
+        assert_eq!(input.known, "");
     }
 
     #[cfg(feature = "js")]
@@ -2188,5 +2660,103 @@ mod tests {
             input.container.removeFromSuperview();
         }
         window.setHidden(true);
+    }
+
+    /// The keyboard's trackpad is reported to an input that listens only
+    /// from iOS 17: before it, UIKit bounds the trackpad's point to the
+    /// input, a point wide for a sink.
+    #[test]
+    fn the_trackpad_is_reported_from_ios_17_to_an_input_that_listens() {
+        assert!(reports_trackpad(true, true));
+        assert!(!reports_trackpad(true, false));
+        assert!(!reports_trackpad(false, true));
+    }
+
+    /// A text area's placeholder is sized to its words at the content box's
+    /// width whichever comes first: a batch can lay an input out (its
+    /// content box) before it configures it (its placeholder). Sized only
+    /// with the content box, the placeholder had no words then, and stayed
+    /// zero points tall.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_area_placeholder_is_laid_out_with_its_words_and_its_content_box() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            MountBatch,
+            prelude::{IntoElement, component, view},
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the input and its views are made, used and dropped on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+        let placeholder_frame = |input: &Input| match &input.editor {
+            Editor::Area { placeholder, .. } => placeholder.frame(),
+            Editor::Line(_) => panic!("a multiline input has a text area"),
+        };
+        let content = Bounds::new(point(px(10.0), px(7.0)), size(px(200.0), px(24.0)));
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        config.placeholder = "Add a note (optional)".into();
+
+        // The content box, then the configuration.
+        let mut first = Input::new(mtm, 2, &target);
+        first.set_content(content);
+        first.configure(config.clone(), &target, mtm);
+        let content_first = placeholder_frame(&first);
+
+        // The configuration, then the content box.
+        let mut second = Input::new(mtm, 4, &target);
+        second.configure(config.clone(), &target, mtm);
+        second.set_content(content);
+        let config_first = placeholder_frame(&second);
+
+        // Longer words, wrapped at the content box's width.
+        config.placeholder = "Add a note (optional), one line after another".repeat(3);
+        first.configure(config, &target, mtm);
+        let wrapped = placeholder_frame(&first);
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop((first, second, target));
+        drop(engine);
+        if let Ok(bound) = Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(content_first.size.width, 200.0);
+        assert!(content_first.size.height > 0.0, "{content_first:?}");
+        assert_eq!(config_first, content_first);
+        assert_eq!(wrapped.size.width, 200.0);
+        assert!(
+            wrapped.size.height > content_first.size.height,
+            "{wrapped:?}"
+        );
     }
 }

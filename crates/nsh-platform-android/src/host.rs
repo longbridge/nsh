@@ -1743,9 +1743,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     }
 }
 
-/// `onPaste`: the text, the images' encoded bytes (each a `File` in JS, the
-/// bytes never through JS strings), local files' `file:` URLs and the
-/// images too large to read, by name, type and size (`tooLarge`).
+/// `onPaste`: the text, the files opened (read here into native memory,
+/// each a `File` in JS, the bytes never through JS strings; one larger than
+/// `max_bytes` or than memory holds by name, type and size in `tooLarge`)
+/// and local files' `file:` URLs. An image is named and typed from its
+/// bytes, as a screenshot is; another file keeps its provider's name and
+/// type.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_paste(
@@ -1754,23 +1757,41 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
     handle: jlong,
     id: jint,
     text: JString<'_>,
-    images: jni::objects::JObjectArray<'_>,
+    names: jni::objects::JObjectArray<'_>,
+    types: jni::objects::JObjectArray<'_>,
+    fds: jni::objects::JIntArray<'_>,
+    offsets: jni::objects::JLongArray<'_>,
+    lengths: jni::objects::JLongArray<'_>,
+    max_bytes: jint,
     uris: jni::objects::JObjectArray<'_>,
-    large_names: jni::objects::JObjectArray<'_>,
-    large_types: jni::objects::JObjectArray<'_>,
-    large_lengths: jni::objects::JLongArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut paste =
         nsh_core::PasteEvent::new(env.get_string(&text).map(String::from).unwrap_or_default());
-    for i in 0..env.get_array_length(&images).unwrap_or(0) {
-        let Ok(image) = env.get_object_array_element(&images, i) else {
-            continue;
-        };
-        let image = jni::objects::JByteArray::from(image);
-        if let Ok(bytes) = env.convert_byte_array(&image) {
-            paste.files.push(nsh_core::PastedFile::image(bytes));
+    let max = u64::try_from(max_bytes).unwrap_or(0);
+    for file in
+        crate::picker::read_opened_files(&mut env, &names, &types, &fds, &offsets, &lengths, max)
+    {
+        match file.read {
+            crate::picker::Opened::Read(bytes) if file.mime.starts_with("image/") => {
+                paste.files.push(nsh_core::PastedFile::image(bytes));
+            }
+            crate::picker::Opened::Read(bytes) => {
+                let mime = if file.mime.is_empty() {
+                    "application/octet-stream".to_owned()
+                } else {
+                    file.mime
+                };
+                paste
+                    .files
+                    .push(nsh_core::PastedFile::new(file.name, mime, bytes));
+            }
+            crate::picker::Opened::TooLarge(len) => {
+                paste
+                    .too_large
+                    .push(nsh_core::PastedFile::too_large(file.name, file.mime, len));
+            }
         }
     }
     for i in 0..env.get_array_length(&uris).unwrap_or(0) {
@@ -1780,25 +1801,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
         if let Ok(uri) = env.get_string(&JString::from(uri)) {
             paste.uris.push(uri.into());
         }
-    }
-    let count = env.get_array_length(&large_names).unwrap_or(0).max(0);
-    let mut lengths = vec![0; count as usize];
-    let _ = env.get_long_array_region(&large_lengths, 0, &mut lengths);
-    let string = |env: &mut JNIEnv<'_>, array: &jni::objects::JObjectArray<'_>, i: i32| {
-        env.get_object_array_element(array, i)
-            .ok()
-            .filter(|v| !v.is_null())
-            .and_then(|v| env.get_string(&JString::from(v)).ok().map(String::from))
-            .unwrap_or_default()
-    };
-    for (i, len) in lengths.into_iter().enumerate() {
-        let name = string(&mut env, &large_names, i as i32);
-        let mime = string(&mut env, &large_types, i as i32);
-        paste.too_large.push(nsh_core::PastedFile::too_large(
-            name,
-            mime,
-            u64::try_from(len).unwrap_or(0),
-        ));
     }
     if let Some(control) = host.control() {
         control.dispatch_event(
@@ -2311,6 +2313,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
+    let mut refusals = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
         let now = host.epoch.elapsed().as_secs_f64();
@@ -2338,11 +2341,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj());
+            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         }
     };
+    if !refusals.is_empty()
+        && let Some(control) = host.control()
+    {
+        for (id, revision) in refusals {
+            control.shader_pipeline_refused(id, revision);
+        }
+    }
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
     floats(&env, &out)
 }
@@ -2819,7 +2829,8 @@ fn floats(env: &JNIEnv<'_>, values: &[f32]) -> jfloatArray {
     array.into_raw()
 }
 
-/// The files picked for a pick (`Picker.java`'s answer).
+/// The images picked for a pick (`Picker.java`'s answer), prepared as the
+/// pick asked.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_picked(
     mut env: JNIEnv<'_>,
@@ -2829,31 +2840,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
     names: jni::objects::JObjectArray<'_>,
     types: jni::objects::JObjectArray<'_>,
     data: jni::objects::JObjectArray<'_>,
-    sizes: jni::objects::JIntArray<'_>,
-    lengths: jni::objects::JLongArray<'_>,
-    prepare: jboolean,
     max_dimension: jint,
     quality: jfloat,
     current: jboolean,
 ) {
     // The pick's request, as `encode.rs` sent it to `Picker.java`.
-    let request = (prepare != 0).then(|| {
-        let mut request = nsh_core::picker::PickRequest::default();
-        request.max_dimension =
-            (max_dimension > 0).then_some(nsh_core::geometry::DevicePixels(max_dimension));
-        request.quality = (quality >= 0.0).then_some(nsh_core::geometry::Percentage(quality));
-        if current != 0 {
-            request.format = nsh_core::picker::PickFormat::Current;
-        }
-        request
-    });
+    let mut request = nsh_core::picker::PickRequest::default();
+    request.max_dimension =
+        (max_dimension > 0).then_some(nsh_core::geometry::DevicePixels(max_dimension));
+    request.quality = (quality >= 0.0).then_some(nsh_core::geometry::Percentage(quality));
+    if current != 0 {
+        request.format = nsh_core::picker::PickFormat::Current;
+    }
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let count = env.get_array_length(&data).unwrap_or(0).max(0);
-    let mut dims = vec![0; count as usize * 2];
-    let _ = env.get_int_array_region(&sizes, 0, &mut dims);
-    let mut lens = vec![0; count as usize];
-    let _ = env.get_long_array_region(&lengths, 0, &mut lens);
     let string = |env: &mut JNIEnv<'_>, array: &jni::objects::JObjectArray<'_>, i: i32| {
         env.get_object_array_element(array, i)
             .ok()
@@ -2868,43 +2869,65 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
         let Ok(bytes) = env.get_object_array_element(&data, i) else {
             continue;
         };
-        // No bytes: a file larger than the pick reads, its size alone.
-        if bytes.is_null() {
-            let len = u64::try_from(lens[i as usize]).unwrap_or(0);
-            files.push(nsh_core::picker::PickedFile::too_large(name, mime, len));
-            continue;
+        // Prepared in a frame of its own for the local references reading
+        // it makes.
+        let prepared = env.with_local_frame(8, |env| {
+            Ok::<_, jni::errors::Error>(crate::picker::prepare_picked(
+                env,
+                JByteArray::from(bytes),
+                &name,
+                &mime,
+                &request,
+            ))
+        });
+        if let Ok(Some(file)) = prepared {
+            files.push(file);
         }
-        // An image: prepared as the pick asked, in a frame of its own
-        // for the local references reading it makes.
-        if let Some(request) = &request {
-            let prepared = env.with_local_frame(8, |env| {
-                Ok::<_, jni::errors::Error>(crate::picker::prepare_picked(
-                    env,
-                    JByteArray::from(bytes),
-                    &name,
-                    &mime,
-                    request,
-                ))
-            });
-            if let Ok(Some(file)) = prepared {
-                files.push(file);
-            }
-            continue;
-        }
-        let Ok(bytes) = env.convert_byte_array(JByteArray::from(bytes)) else {
-            continue;
-        };
-        let mut file =
-            nsh_core::picker::PickedFile::new(name, mime, nsh_core::ImageData::new(bytes));
-        let (w, h) = (dims[i as usize * 2], dims[i as usize * 2 + 1]);
-        if w > 0 && h > 0 {
-            file.size = nsh_core::Size::new(
-                nsh_core::geometry::DevicePixels(w),
-                nsh_core::geometry::DevicePixels(h),
-            );
-        }
-        files.push(file);
     }
+    dispatch_picked(host, id, files);
+}
+
+/// The files picked for a pick of files (`Picker.java`'s answer), opened:
+/// read here into native memory, at most `max_bytes` each; a larger one, or
+/// one memory cannot hold, answers with its name and size only
+/// ([`nsh_core::picker::PickedStatus::TooLarge`]).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_pickedFiles(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    names: jni::objects::JObjectArray<'_>,
+    types: jni::objects::JObjectArray<'_>,
+    fds: jni::objects::JIntArray<'_>,
+    offsets: jni::objects::JLongArray<'_>,
+    lengths: jni::objects::JLongArray<'_>,
+    max_bytes: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let max = u64::try_from(max_bytes).unwrap_or(0);
+    let files =
+        crate::picker::read_opened_files(&mut env, &names, &types, &fds, &offsets, &lengths, max)
+            .into_iter()
+            .map(|file| match file.read {
+                crate::picker::Opened::Read(bytes) => nsh_core::picker::PickedFile::new(
+                    file.name,
+                    file.mime,
+                    nsh_core::ImageData::new(bytes),
+                ),
+                crate::picker::Opened::TooLarge(len) => {
+                    log::warn!("the picked {} is not read: {len} bytes", file.name);
+                    nsh_core::picker::PickedFile::too_large(file.name, file.mime, len)
+                }
+            })
+            .collect();
+    dispatch_picked(host, id, files);
+}
+
+/// Answers pick `id` with `files`.
+fn dispatch_picked(host: &Host, id: jint, files: Vec<nsh_core::picker::PickedFile>) {
     if let Some(control) = host.control() {
         control.dispatch_event(
             nsh_core::ROOT_ID,

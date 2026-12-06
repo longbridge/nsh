@@ -1,9 +1,10 @@
 //! A toast's announcement: read once as it shows, however often the app
 //! rebuilds it under another parent (a stack drawn in the topmost modal
 //! while one is open), and every new toast read, whatever its status and
-//! label.
+//! label. A stack holding toasts hears Escape (`onCancel`), though it
+//! takes no presses; an empty one leaves it to the app.
 
-use nsh_base::{ToastTransitionStatus, toast};
+use nsh_base::{ToastTransitionStatus, toast, toast_stack};
 use nsh_core::{Command, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -178,4 +179,49 @@ fn a_new_toast_with_the_same_label_is_announced_while_one_enters() {
     app.press("Add").unwrap();
     app.press("Add").unwrap();
     assert_eq!(announced(&mut app), ["Saved", "Saved"]);
+}
+
+/// Two toasts in a stack whose `onCancel` takes the newest down, the app
+/// counting the Escapes it hears itself.
+#[component]
+fn Stack() -> impl IntoElement {
+    let toasts = signal(vec!["Older", "Saved"]);
+    let escapes = signal(0u32);
+    on_key("escape", move |_| escapes.update(|n| *n += 1));
+    view()
+        .child(text(move || format!("escapes:{}", escapes.get())))
+        .child(
+            toast_stack()
+                .w(px(300.0))
+                .on_cancel(move || {
+                    toasts.update(|t| {
+                        t.pop();
+                    })
+                })
+                .child(each(
+                    toasts,
+                    |label: &&'static str| *label,
+                    |item: ReadSignal<&'static str>, _| {
+                        toast()
+                            .transition_status(ToastTransitionStatus::Present)
+                            .child(text(item.get_untracked()))
+                    },
+                )),
+        )
+}
+
+#[test]
+fn escape_takes_the_newest_toast_down_and_then_goes_to_the_app() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Stack>())).unwrap();
+    app.wait_for("Saved").unwrap();
+    app.press_key("escape").unwrap();
+    app.settle();
+    assert!(!app.shows("Saved") && app.shows("Older"), "the newest down");
+    assert!(app.shows("escapes:0"), "the stack's Escape");
+    app.press_key("escape").unwrap();
+    app.settle();
+    assert!(!app.shows("Older"));
+    app.press_key("escape").unwrap();
+    app.wait_for("text:escapes:1").unwrap();
 }

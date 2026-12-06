@@ -74,13 +74,13 @@ reading view that turns to editing when someone starts typing. Text the app inse
 ## Styling
 
 The editor draws the document with the app's look: `classes` and `styles` style its parts (`root`, `content`, `caret`,
-`selection`, `placeholder`, `composition`, `selectedNode`, `listMarker`, a task item's `taskCheckbox` and the
+`selection`, `placeholder`, `composition`, `selectedNode`, `bulletMarker`, `orderedMarker`, a task item's `taskCheckbox` and the
 `taskCheckmark` in it, the touch selection's handles
 `selectionHandle`, `selectionHandleStart`, `selectionHandleEnd`, and for tables `selectedCell`,
 `tableGrip`, `tableResizeHandle`, `tableDropIndicator`), its nodes by type (`nodes: { heading:
 "text-2xl font-bold", "heading[level=2]": "text-xl" }`) and its marks (`marks: { bold: "font-bold" }`). The items of
 lists whose node spec sets `extra.listMarker` to `"bullet"` or `"ordered"` (the starter schema's lists) show a marker
-in the `listMarker` part: `•`, `◦`, `▪` by depth, or numbers from the list's `start`, placed before the item, in the list's indent (`pl-6` on the list, as a browser indents `ul`).
+in the `bulletMarker` part (`•`, `◦`, `▪` by depth) or the `orderedMarker` part (numbers from the list's `start`), placed before the item, in the list's indent (`pl-6` on the list, as a browser indents `ul`).
 A task item's checkbox is a box of the app's (`taskCheckbox`, whose `checked:` classes follow the item). Give the
 `taskCheckmark` part classes or a style and the box shows a `✓` while the item is done (12 points, bold,
 `foreground` by default: `text-primary` on an outlined box, `text-primary-foreground` on a filled one); without it the
@@ -92,7 +92,8 @@ box draws nothing of its own.
   classes={{
     nodes: { heading: "text-2xl font-bold", bulletList: "pl-6", codeBlock: "font-mono bg-muted p-3 rounded-md" },
     marks: { bold: "font-bold", italic: "italic", code: "font-mono bg-muted" },
-    listMarker: "text-muted-foreground",
+    bulletMarker: "text-muted-foreground",
+    orderedMarker: "text-muted-foreground",
   }}
 />
 ```
@@ -127,8 +128,10 @@ caret. A double tap selects a word, a triple tap the paragraph. The selection a 
 the system's edit menu opens over the selection with Cut, Copy, Paste and Select All; a tap on the selection opens it
 again, and a tap on the caret opens Paste and Select All. The menu offers only what applies: Select All is left out
 once everything is selected, and a read-only editor offers Copy and Select All. Each action is a transaction of the editor, so the
-toolbar's `isActive` follows the selection, `toggleMark` formats it, and undo takes a cut or a paste back. Taps,
-keys, input methods and the mouse select as before.
+toolbar's `isActive` follows the selection, `toggleMark` formats it, and undo takes a cut or a paste back. On iOS 17
+and later the keyboard's trackpad (the space bar held down, or two fingers on an iPad's keyboard) moves the caret as
+in a text view, along the line and from line to line, scrolling to keep it in view. Taps, keys, input methods and the
+mouse select as before.
 
 ### A bar over the keyboard
 
@@ -157,6 +160,21 @@ import { InputAccessoryView } from "nsh/mobile";
 ```
 
 Input accessories are iOS's; elsewhere the editor shows none.
+
+### Corrections and capitals
+
+`autoCorrect` and `autoCapitalize` (Rust `.auto_correct(true)`, `.auto_capitalize(AutoCapitalize::Sentences)`) are an
+[`Input`](./input.md)'s props of the same names, set on the input the editor types with. Both are off by default,
+since a document may hold code and identifiers. Turn them on for an editor of prose, such as notes or a message:
+
+```tsx
+<RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
+```
+
+With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`, and a soft keyboard shows its
+suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
+or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
+the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
 
 ### Bubble menu
 

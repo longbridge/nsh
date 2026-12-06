@@ -103,7 +103,7 @@
         "group": ",",
         "currencyBefore": true,
         "currencySpace": "",
-        "percent": " %",
+        "percent": "%",
         "minGrouping": 1
       },
       "dates": {"hour12": true}
@@ -114,7 +114,7 @@
         "group": ",",
         "currencyBefore": true,
         "currencySpace": "",
-        "percent": " %",
+        "percent": "%",
         "minGrouping": 1
       },
       "dates": {"hour12": true}
@@ -125,7 +125,7 @@
         "group": ",",
         "currencyBefore": true,
         "currencySpace": "",
-        "percent": " %",
+        "percent": "%",
         "minGrouping": 1
       },
       "dates": {"hour12": true}

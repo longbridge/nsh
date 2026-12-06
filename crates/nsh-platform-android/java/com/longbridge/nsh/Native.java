@@ -105,6 +105,7 @@ final class Native {
     static final int TEXT_DROP = 93;
     static final int OPEN_APP_SETTINGS = 94;
     static final int BACK_PROGRESS = 95;
+    static final int FLOATING_CURSOR = 96;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -229,13 +230,19 @@ final class Native {
     static native void packageFree(long pkg);
 
     /**
-     * The images or files picked for pick {@code id} (none: cancelled); {@code sizes} holds each one's width and height
-     * in pixels; a file not read (larger than the pick reads) has {@code null} data and its size in bytes in
-     * {@code lengths}. Images ({@code prepare}) are prepared as the pick asked ({@code maxDimension} 0: any;
-     * {@code quality} negative: none; {@code current}: their own format) before they go to the engine.
+     * The images picked for pick {@code id} (none: cancelled), prepared as the pick asked ({@code maxDimension} 0:
+     * any; {@code quality} negative: none; {@code current}: their own format) before they go to the engine.
      */
-    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int[] sizes,
-            long[] lengths, boolean prepare, int maxDimension, float quality, boolean current);
+    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int maxDimension,
+            float quality, boolean current);
+
+    /**
+     * The files picked for pick {@code id} (none: cancelled), opened ({@link Picker.Handles}): read here into native
+     * memory, at most {@code maxBytes} each; a larger one, or one memory cannot hold, answers with its name and size
+     * only. The descriptors stay open for the call, and the caller closes them.
+     */
+    static native void pickedFiles(long handle, int id, String[] names, String[] types, int[] fds, long[] offsets,
+            long[] lengths, int maxBytes);
 
     /** A native component emitted {@code name} with {@code json} data (null: none). */
     static native void componentEvent(long handle, int id, String name, String json);
@@ -303,7 +310,8 @@ final class Native {
      * {@code unicode}: what it types without modifiers ({@code KeyEvent.getUnicodeChar(0)});
      * {@code text}: the printable character it reports with the modifiers held (the raw
      * {@code key}); {@code scanCode}: the kernel's evdev scan code ({@code KeyEvent.getScanCode()},
-     * 0 when Android supplied none: the raw {@code code} is then empty); {@code repeat}: an
+     * 0 when Android supplied none: the raw {@code code} is then empty); {@code time}: when it
+     * happened ({@code KeyEvent.getEventTime()}, uptime ms as touches'); {@code repeat}: an
      * auto-repeat; {@code editing}: a text input or hosted view has the focus; {@code focusedId}:
      * the focused node ({@code ROOT_ID} when {@code NshView} holds the focus, a modal's id in its
      * dialog, `0` for a native child that owns its keys); {@code windowId}: that window's root node
@@ -312,17 +320,18 @@ final class Native {
      * view or an ancestor hears raw keys. No capture rule or listener builds no raw event.
      */
     static native boolean keyDown(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            boolean repeat, boolean editing, int focusedId, int windowId, boolean control,
+            long time, boolean repeat, boolean editing, int focusedId, int windowId, boolean control,
             boolean defaultPrevented, boolean raw);
 
     /**
      * A hardware key went up: whether its release is consumed (the app's shortcuts held it, or a
      * mounted rule captures it now). The raw {@code KeyUp} goes to {@code focusedId} when the
      * current listeners/raw policy accept it ({@code 0}: a native child has the keys); a
-     * shortcut's release is still observed where the focus listens now.
+     * shortcut's release is still observed where the focus listens now. {@code time}: when it
+     * happened, as {@link #keyDown}'s.
      */
     static native boolean keyUp(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            int focusedId, boolean defaultPrevented, boolean raw);
+            long time, int focusedId, boolean defaultPrevented, boolean raw);
 
     /**
      * A key with Control came as a shortcut first: whether the app's shortcuts take it. No raw
@@ -365,11 +374,12 @@ final class Native {
     static native void eventMap(long handle, int id, int kind, String[] keys, Object[] values);
 
     /**
-     * `onPaste`: the pasted text, the images' encoded bytes, local files' {@code file:} URLs and the names, types
-     * and sizes of the images too large to read (`tooLarge`).
+     * `onPaste`: the pasted text, the images opened ({@link Picker.Handles}: read here into native memory, at most
+     * {@code maxBytes} each; a larger one, or one memory cannot hold, reaches `tooLarge` with its name, type and
+     * size) and local files' {@code file:} URLs. The descriptors stay open for the call, and the caller closes them.
      */
-    static native void paste(long handle, int id, String text, byte[][] images, String[] uris, String[] largeNames,
-                             String[] largeTypes, long[] largeLengths);
+    static native void paste(long handle, int id, String text, String[] names, String[] types, int[] fds,
+                             long[] offsets, long[] lengths, int maxBytes, String[] uris);
 
     /**
      * A file drag for node {@code id}: {@link #FILE_DRAG_ENTER} with the files offered (none yet on Android, which

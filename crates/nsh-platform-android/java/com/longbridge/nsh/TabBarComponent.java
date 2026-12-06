@@ -379,6 +379,14 @@ final class TabBarComponent implements NshComponent {
         }
 
         @Override
+        public void setVisibility(int visibility) {
+            boolean changed = visibility != getVisibility();
+            super.setVisibility(visibility);
+            // Its box draws the element's look only while the bar is there ({@link ComponentBox#draw}).
+            if (changed && getParent() instanceof View) ((View) getParent()).invalidate();
+        }
+
+        @Override
         public WindowInsets onApplyWindowInsets(WindowInsets insets) {
             // The insets it keeps clear of are read as it lays out: one that
             // comes in later (a side navigation bar after a rotation, a
@@ -396,10 +404,8 @@ final class TabBarComponent implements NshComponent {
             int bottom = 0, left = 0, right = 0;
             WindowInsets insets = getRootWindowInsets();
             if (insets != null && getRootView() != null) {
-                int[] at = new int[2];
-                getLocationInWindow(at);
-                // Measure against the un-translated bounds so a slide-in keeps its bottom inset.
-                int reach = at[1] - Math.round(getTranslationY()) + getHeight();
+                int[] at = laidOutAt();
+                int reach = at[1] + getHeight();
                 int window = getRootView().getHeight();
                 int nav = navigationInset(insets);
                 if (nav > 0 && reach >= window - nav) bottom = nav;
@@ -421,6 +427,28 @@ final class TabBarComponent implements NshComponent {
                 // The tabs were just laid out with the old padding: once more.
                 post(this::requestLayout);
             }
+        }
+
+        /**
+         * Where the layout puts the bar in its window (px: x, y): its frame and its ancestors', without their
+         * translations or other transforms. The insets are read only as the bar lays out, and moving a view does not
+         * lay it out again: measured from where it is drawn ({@code getLocationInWindow}), a bar that lays out while
+         * it slides in, or while a screen that holds it is pushed aside (a side drawer moving the content a screen
+         * width over), would keep the insets of that moment once the move ends: no bottom inset, or a side padding as
+         * wide as the bar, which leaves the tabs no room.
+         */
+        private int[] laidOutAt() {
+            int x = 0, y = 0;
+            View view = this;
+            while (true) {
+                x += view.getLeft();
+                y += view.getTop();
+                if (!(view.getParent() instanceof View)) break;
+                view = (View) view.getParent();
+                x -= view.getScrollX();
+                y -= view.getScrollY();
+            }
+            return new int[] {x, y};
         }
 
         @Override
