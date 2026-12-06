@@ -542,9 +542,9 @@ fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
 /// A batch is applied: the keyboard focus leaves a stop, or a field (an
 /// input's, a hosted view) in a view of ours, that it hid
 /// ([`NshView::seen_by_keys`]: `display: none` or `visibility: hidden`
-/// around it), for the root of its window, as it leaves a screen that
-/// hides. AppKit keeps a hidden view focused, and the keys would still act
-/// on what the user cannot see.
+/// around it) or disabled a view around, for the root of its window, as it
+/// leaves a screen that hides. AppKit keeps a hidden view focused, and the
+/// keys would still act on what the user cannot see.
 pub(crate) fn release_hidden_focus(surface: &Surface) {
     for root in std::iter::once(surface.root.clone()).chain(crate::window::roots(surface)) {
         let Some(window) = root.ns().window() else {
