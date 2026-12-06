@@ -756,7 +756,9 @@ impl Headless {
 
     /// The step `clock.runFor(<ms>)`: moves the app's manual clock by
     /// `time`, a display frame at a time (timers, frames and native
-    /// animations run as they come due), then settles. A paused clock
+    /// animations run as they come due), then settles. Before each frame
+    /// it waits for a stub route function's answer still owed and runs it
+    /// at the present time ([`Headless::await_route_answers`]). A paused clock
     /// ([`Headless::pause_clock`]) stays paused, with a frame the app asks
     /// for after it waiting for the next move.
     pub fn run_for(&mut self, time: Duration) -> Result<(), String> {
@@ -1001,11 +1003,47 @@ impl Headless {
             return;
         }
         let end = self.clock.now() + time;
+        let mut patient = true;
         while !self.exited && !self.clock_failed() && self.clock.now() < end {
+            // A route function's answer to a request made in the last frame
+            // runs before the clock moves on, however long the function
+            // takes in real time (`SETTLE` at most, once per move).
+            patient = patient && self.await_route_answers(Instant::now() + SETTLE);
             let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
             self.frame(by);
             self.drain();
         }
+    }
+
+    /// On a manual clock, holds the clock while a stub route's function is
+    /// still working out an answer, then runs the answers at the clock's
+    /// present time: a move never passes a request whose answer is on its
+    /// way, so what the answer sets off (its own `delay` included) counts
+    /// from the frame it was asked in, not from how far the clock got
+    /// meanwhile. False when the answers didn't all come by `deadline` (a
+    /// function that holds its answer): the caller then waits for no
+    /// answer, that one or a later request's, for the rest of its move.
+    fn await_route_answers(&mut self, deadline: Instant) -> bool {
+        if !self.stub.as_ref().is_some_and(|(a, _)| a.elsewhere()) {
+            return true;
+        }
+        let Some((awaited, wake)) = self.stub.clone() else {
+            return true;
+        };
+        while awaited.elsewhere() && !self.exited && !self.engine_stopped() {
+            crossbeam_channel::select_biased! {
+                recv(self.errors) -> error => match error {
+                    // Kept for the step's check; the answer is still owed.
+                    Ok(error) => self.seen.push(error),
+                    Err(_) => return true,
+                },
+                recv(wake) -> _ => {}
+                default(deadline.saturating_duration_since(Instant::now())) => return false,
+            }
+        }
+        self.flush(Instant::now() + SETTLE);
+        self.drain();
+        true
     }
 
     /// The embedding app's channel with the app (`nsh/host`): its launch
@@ -2236,7 +2274,7 @@ impl Headless {
     }
 
     /// The step `wait(<ms>)`: applies batches for `time` (timers and
-    /// animations run). On a paused clock the time is real time only
+    /// animations run; on a manual clock, as `clock.runFor` moves it). On a paused clock the time is real time only
     /// ([`Headless::pause_clock`]).
     pub fn wait(&mut self, time: Duration) -> Result<(), String> {
         self.step(format!("wait({})", time.as_millis()));
@@ -3905,12 +3943,21 @@ mod tests {
 
     /// `Fetcher` on a manual clock, its requests answered by `route`.
     fn fetcher_on_stub(route: StubRoute) -> Headless {
+        on_stub::<Fetcher>(route)
+    }
+
+    /// `Root` on a manual clock, its requests to `https://api.test/x`
+    /// answered by `route`.
+    fn on_stub<Root: nsh_core::element::Component>(route: StubRoute) -> Headless
+    where
+        Root::Props: Default,
+    {
         let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
         let network = Arc::new(
             StubNetwork::new([("GET https://api.test/x".to_owned(), route)])
                 .with_clock(clock.clone()),
         );
-        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        let mut config = EngineConfig::new(crate::windowed_root::<Root>());
         config.clock = clock;
         config.network = Some(network.clone());
         let mut app = Headless::start(config).unwrap();
@@ -3964,6 +4011,48 @@ mod tests {
         // (the answers after the first change nothing on screen).
         let took = started.elapsed();
         assert!(took < QUIET * STEPS / 2, "{took:?}");
+    }
+
+    /// A press that waits 100 ms, fetches `https://api.test/x`, then shows
+    /// "followed" 200 ms after the answer.
+    #[component]
+    fn TimedFetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            timer(Duration::from_millis(100)).await;
+                            let _ = nsh_core::element::fetch("https://api.test/x").await;
+                            status.set("answered".to_owned());
+                            timer(Duration::from_millis(200)).await;
+                            status.set("followed".to_owned());
+                        });
+                    })
+                    .child(text("Go")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_move_waits_for_a_route_function_answer() {
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, in more real time than the move's
+            // remaining frames take to run (the neighbouring tests' 5 ms
+            // would let them race).
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                reply.send(StubResponse::default());
+            });
+        });
+        let mut app = on_stub::<TimedFetcher>(StubRoute::Handler(handler));
+        app.press("Go").unwrap();
+        // The request goes in the frame ending at about 112 ms and its
+        // answer runs there: the follow-up is due at about 312 ms, inside
+        // the move.
+        app.run_for(Duration::from_millis(400)).unwrap();
+        assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
     }
 
     /// An avatar that falls back to initials when its picture fails, and a
