@@ -331,6 +331,49 @@ thread_local! {
     /// Shadows recently drawn without a baked image.
     static SEEN: RefCell<VecDeque<(ContinuousShadow, f32)>> =
         const { RefCell::new(VecDeque::new()) };
+    static GL_SNAPSHOT: RefCell<GlSnapshot> = const { RefCell::new(GlSnapshot::Idle) };
+}
+
+enum GlSnapshot {
+    Idle,
+    Pending,
+    Checked(Option<gsk::Renderer>),
+}
+
+/// Flush once after assembling the widget tree, just before GTK paints it.
+/// A shadow baked while building the snapshot can itself leave stale entries.
+pub(crate) fn snapshot(draw: impl FnOnce()) {
+    let outer = GL_SNAPSHOT.with_borrow_mut(|state| {
+        if matches!(state, GlSnapshot::Idle) {
+            *state = GlSnapshot::Pending;
+            true
+        } else {
+            false
+        }
+    });
+    draw();
+    if outer
+        && let GlSnapshot::Checked(Some(renderer)) =
+            GL_SNAPSHOT.with(|state| state.replace(GlSnapshot::Idle))
+    {
+        // Legacy GL collects entries from two frames ago at the start of
+        // each render job. The upcoming paint is the second job.
+        forget_freed_nodes_textures(&renderer, 1);
+    }
+}
+
+fn uses_path_nodes(widget: &gtk::Widget) {
+    GL_SNAPSHOT.with_borrow_mut(|state| {
+        if matches!(state, GlSnapshot::Pending) {
+            *state =
+                GlSnapshot::Checked(widget.native().and_then(|n| n.renderer()).filter(legacy_gl));
+        }
+    });
+}
+
+fn legacy_gl(renderer: &gsk::Renderer) -> bool {
+    // In GTK 4.18 the new GL renderer took this type name too.
+    gtk::minor_version() < 18 && renderer.type_().name() == "GskGLRenderer"
 }
 
 /// Lets go of the baked shadows (the app went to the background): they
@@ -364,6 +407,7 @@ impl ContinuousShadow {
     }
 
     fn append(self, snapshot: &gtk::Snapshot, widget: &gtk::Widget) {
+        uses_path_nodes(widget);
         // A retained BlurNode still runs its GPU passes on every snapshot.
         // Render immutable decoration once, without downloading its pixels.
         // Only widget-local shape/color/blur and device scale affect the image;
@@ -473,7 +517,7 @@ impl ContinuousShadow {
                 snapshot.append_node(&node);
                 return;
             };
-            forget_freed_nodes_textures(&renderer);
+            forget_freed_nodes_textures(&renderer, 2);
             let drawing = gtk::Snapshot::new();
             drawing.scale(scale, scale);
             drawing.append_node(&node);
@@ -500,16 +544,16 @@ impl ContinuousShadow {
 /// node's address without holding the node, and drops them only two frames
 /// later. A new node allocated at a freed node's address is then drawn with
 /// that node's image, so a shadow baked from one could be wrong for as long as
-/// it is cached. Two empty frames drop them all before a node that must be right.
-fn forget_freed_nodes_textures(renderer: &gsk::Renderer) {
-    if renderer.type_().name() != "GskGLRenderer" {
+/// it is cached. Empty frames advance the driver's texture collection.
+fn forget_freed_nodes_textures(renderer: &gsk::Renderer, frames: usize) {
+    if !legacy_gl(renderer) {
         return;
     }
     let empty = gsk::ColorNode::new(
         &gdk::RGBA::TRANSPARENT,
         &graphene::Rect::new(0.0, 0.0, 1.0, 1.0),
     );
-    for _ in 0..2 {
+    for _ in 0..frames {
         renderer.render_texture(&empty, None);
     }
 }
@@ -717,6 +761,9 @@ pub(crate) fn draw_background(
     if !bg.is_transparent() || !gradients.is_empty() {
         let round = radii.iter().any(|&r| r > 0.0);
         if let Some(shape) = &shape {
+            if state.borders().is_visible() {
+                uses_path_nodes(widget);
+            }
             snapshot.push_fill(&shape.path(), gsk::FillRule::Winding);
         } else if round {
             snapshot.push_rounded_clip(&outline);
@@ -1336,7 +1383,7 @@ mod tests {
             let pointer =
                 |n: &gsk::RenderNode| -> *mut gsk::ffi::GskRenderNode { n.to_glib_none().0 };
             let pixels = |node: &gsk::RenderNode| {
-                forget_freed_nodes_textures(&renderer);
+                forget_freed_nodes_textures(&renderer, 2);
                 let drawing = gtk::Snapshot::new();
                 drawing.scale(window.scale_factor() as f32, window.scale_factor() as f32);
                 drawing.append_node(node);

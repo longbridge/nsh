@@ -664,7 +664,7 @@ mod imp {
                 crate::window::root_drawing(&self.obj());
             }
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
-            self.draw(snapshot);
+            crate::decor::snapshot(|| self.draw(snapshot));
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
             }
