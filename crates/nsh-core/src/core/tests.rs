@@ -61759,7 +61759,7 @@ mod positional_regressions {
                         &n.view_style,
                         &n.text_style,
                         &n.class_props,
-                        &n.base_layout,
+                        &n.rare().base_layout,
                         n.direction,
                         n.rtl,
                         n.z_index,
@@ -62240,7 +62240,7 @@ fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
     let node = std::mem::size_of::<super::Node>();
     eprintln!("Node {node} B");
-    assert!(node <= 600, "Node grew to {node} bytes");
+    assert!(node <= 320, "Node grew to {node} bytes");
 }
 
 #[test]
@@ -63251,7 +63251,7 @@ mod resolved_style_cache {
                 &n.rare().paint,
                 &n.class_props,
                 &layout,
-                &n.base_layout,
+                &n.rare().base_layout,
                 &n.rare().sticky,
             ),
             (
