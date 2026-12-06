@@ -1433,6 +1433,7 @@ impl Headless {
         self.modals_presented(before);
         self.modals_closed();
         self.leave_covered_pages();
+        self.leave_disabled_views();
         self.exited |= batch.items.iter().any(|item| {
             matches!(
                 item,
@@ -5056,6 +5057,161 @@ mod tests {
         assert_eq!(focus(&app), Some(last));
         app.press_key("shift+tab").unwrap();
         assert_eq!(focus(&app), Some(first));
+    }
+
+    /// A region with a button and an input between two buttons; `d`
+    /// toggles the region's `disabled`, `f`/`g` call `focus()` on the
+    /// input and the button in it, `a` mounts an `autoFocus` input in it.
+    #[component]
+    fn DisabledRegion() -> impl IntoElement {
+        let off = signal(false);
+        let late = signal(false);
+        let presses = signal(0_u32);
+        let field = element_ref();
+        let inner = element_ref();
+        on_key("f1", move |_| off.update(|d| *d = !*d));
+        on_key("f2", move |_| field.focus());
+        on_key("f3", move |_| inner.focus());
+        on_key("f4", move |_| late.set(true));
+        let dialog = signal(false);
+        let focuses = signal(0_u32);
+        on_key("f5", move |_| dialog.set(true));
+        view()
+            .flex_1()
+            .child(text(move || format!("focuses {}", focuses.get())))
+            .child(text(move || format!("presses {}", presses.get())))
+            .child(
+                view()
+                    .test_id("before")
+                    .on_press(move || {})
+                    .child(text("before")),
+            )
+            .child(
+                view()
+                    .test_id("region")
+                    .disabled(move || off.get())
+                    .child(
+                        view()
+                            .test_id("inner")
+                            .element_ref(&inner)
+                            .on_press(move || presses.update(|n| *n += 1))
+                            .child(text("inner")),
+                    )
+                    .child(
+                        input()
+                            .test_id("field")
+                            .element_ref(&field)
+                            .on_focus(move |_: &()| focuses.update(|n| *n += 1)),
+                    )
+                    .child(dynamic(move || {
+                        late.get().then(|| input().test_id("late").auto_focus(true))
+                    })),
+            )
+            .child(
+                view()
+                    .test_id("after")
+                    .on_press(move || {})
+                    .child(text("after")),
+            )
+            .child(dynamic(move || {
+                dialog.get().then(|| {
+                    nsh_base::dialog()
+                        .close_on_escape(true)
+                        .on_close(move || dialog.set(false))
+                        .child(view().test_id("ok").on_press(move || {}).child(text("ok")))
+                })
+            }))
+    }
+
+    #[test]
+    fn focus_on_an_input_in_a_disabled_view_does_nothing() {
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let Pick::One(field) = app.screen().view(&Selector::parse("id:field").unwrap()) else {
+            panic!("one field");
+        };
+        app.press_key("f1").unwrap();
+        app.press_key("f2").unwrap();
+        assert_eq!(app.screen().focused(), None);
+        app.press_key("z").unwrap();
+        assert_eq!(app.screen().input(field).map(|i| i.text.as_str()), Some(""));
+        assert_eq!(app.screen().count("text:focuses 0"), Ok(1));
+    }
+
+    #[test]
+    fn a_closed_dialog_gives_no_focus_back_into_a_view_that_turned_disabled() {
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        app.press_key("f2").unwrap();
+        assert_eq!(app.screen().count("text:focuses 1"), Ok(1));
+        app.press_key("f5").unwrap();
+        app.wait_for("id:ok").unwrap();
+        app.press_key("f1").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:ok", Duration::from_secs(2)).unwrap();
+        // The input it would give the focus back to is in a disabled view:
+        // it hears no focus, and nothing takes it.
+        assert_eq!(app.screen().focused().or(app.screen().key_focus()), None);
+        assert_eq!(app.screen().count("text:focuses 1"), Ok(1));
+    }
+
+    #[test]
+    fn a_disabled_view_keeps_the_focus_out_of_its_subtree_as_a_fieldset() {
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let id = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap()) {
+            Pick::One(id) => id,
+            _ => panic!("{s} is shown"),
+        };
+        let (before, after) = (id(&app, "id:before"), id(&app, "id:after"));
+        let (inner, field) = (id(&app, "id:inner"), id(&app, "id:field"));
+        let focus = |app: &Headless| app.screen().focused().or(app.screen().key_focus());
+        let text = |app: &Headless, id| app.screen().input(id).map(|i| i.text.clone());
+        // Enabled: Tab goes through the region, `focus()` reaches the input.
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(inner));
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(field));
+        app.press_key("x").unwrap();
+        assert_eq!(text(&app, field).as_deref(), Some("x"));
+        // Turns disabled with the focus in the input: it leaves, and keys
+        // no longer edit it.
+        app.press_key("f1").unwrap();
+        assert_eq!(focus(&app), None);
+        app.press_key("y").unwrap();
+        assert_eq!(text(&app, field).as_deref(), Some("x"));
+        // Tab and Shift+Tab pass over the region.
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(after));
+        app.press_key("shift+tab").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        // `focus()` on the input or the button inside does nothing.
+        app.press_key("f2").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        app.press_key("z").unwrap();
+        assert_eq!(text(&app, field).as_deref(), Some("x"));
+        app.press_key("f3").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        // An `autoFocus` input mounting inside takes no focus.
+        app.press_key("f4").unwrap();
+        app.wait_for("id:late").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        // Enabled again: the controls take the focus.
+        app.press_key("f1").unwrap();
+        app.press_key("f2").unwrap();
+        assert_eq!(focus(&app), Some(field));
+        app.press_key("f3").unwrap();
+        assert_eq!(focus(&app), Some(inner));
+        // Turns disabled with the focus on the button inside: it leaves,
+        // and Enter presses nothing.
+        app.press_key("f1").unwrap();
+        assert_eq!(focus(&app), None);
+        app.press_key("return").unwrap();
+        assert_eq!(app.screen().count("text:presses 0"), Ok(1));
     }
 
     /// A page with two buttons and a dialog over it, open at first, with
