@@ -22,7 +22,9 @@ use std::{
 
 use nsh_core::{
     EventKind, FontVariant, Op, Tag,
-    canvas::{CanvasFont, CanvasOp, FillRule, PathOp, point_in_path, point_in_stroke},
+    canvas::{
+        CanvasFont, CanvasOp, FillRule, Path, PathOp, point_in_path, point_in_stroke, svg_path,
+    },
     element::TsTypes,
     js::{
         canvas::*,
@@ -54,6 +56,9 @@ pub(crate) enum Rec {
     Num(f64),
     Str(Rc<str>),
     List(Rc<Vec<Rec>>),
+    /// SVG geometry, parsed once by `Path2D` and shared by its snapshots.
+    /// Only constants: animated path operations are recorded separately.
+    Path(Path),
     /// A native animation node (`AnimatedNode.__av`).
     Node(nsh_core::animation::NodeId),
 }
@@ -81,7 +86,7 @@ impl HostInput for Rec {
     }
 
     fn is_object(&self) -> bool {
-        matches!(self, Rec::List(_) | Rec::Node(_))
+        matches!(self, Rec::List(_) | Rec::Path(_) | Rec::Node(_))
     }
 
     fn as_bool(&self) -> Option<bool> {
@@ -129,13 +134,20 @@ impl HostInput for Rec {
             Rec::Bool(b) => *b,
             Rec::Num(n) => *n != 0.0 && !n.is_nan(),
             Rec::Str(s) => !s.is_empty(),
-            Rec::List(_) | Rec::Node(_) => true,
+            Rec::List(_) | Rec::Path(_) | Rec::Node(_) => true,
         }
     }
 
     fn animated_node(&self) -> Option<nsh_core::animation::NodeId> {
         match self {
             Rec::Node(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn canvas_path(&self) -> Option<Path> {
+        match self {
+            Rec::Path(path) => Some(path.clone()),
             _ => None,
         }
     }
@@ -1227,10 +1239,10 @@ unsafe extern "C" fn path_2d(
     let from = arg(argc, argv, 0);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsString(from) } {
-        let svg = rc_str(cx, from);
+        let parsed = svg_path(&rc_str(cx, from));
         if let Some(r) = recording(cx, path) {
             r.out.push(Rec::Num(CV_SVG_PATH as f64));
-            r.out.push(Rec::Str(svg));
+            r.out.push(Rec::Path(parsed));
         }
     } else if is_path(cx, from) {
         append_path(cx, path, from);
