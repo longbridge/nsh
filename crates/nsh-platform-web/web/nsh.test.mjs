@@ -1496,7 +1496,8 @@ test("the WOFF decoder a starting app's font asks for holds the first frame unti
     // The core registers the font that waited: its face starts loading.
     nsh_after_gate: (p, l) => {
       after.push(player.str(p, l));
-      face = Promise.withResolvers();
+      face = {};
+      face.promise = new Promise((resolve) => (face.resolve = resolve));
       player.fontLoading(face.promise);
     },
     nsh_fonts_loaded: () => loaded++,
@@ -1518,24 +1519,43 @@ test("the WOFF decoder a starting app's font asks for holds the first frame unti
   clearTimeout(player.fontTimer);
 });
 
-test("a WOFF decoder that does not load is answered, so the fonts that waited are refused", async () => {
+test("a WOFF decoder that does not load is answered, and the first frame shows without waiting out the timeout", async () => {
   const { player } = fakePlayer({ sides: { nsh_feature_woff: { url: "woff.wasm", gate: "nsh_feature_woff", needs: [], onDemand: true } } });
+  const classes = new Set();
+  player.root = {
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+  };
+  player.metricsCache = new Map();
   player.loadSide = async () => {
     throw new Error("woff.wasm: HTTP 500");
   };
   const after = [];
-  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)), nsh_fonts_loaded() {} });
-  player.metricsCache = new Map();
-  player.root = { classList: { add() {}, remove() {}, contains: () => false } };
+  let loaded = 0;
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)), nsh_fonts_loaded: () => loaded++ });
+  const warnings = [];
   const warn = console.warn;
-  console.warn = () => {};
+  console.warn = (...args) => warnings.push(args.join(" "));
   try {
-    await player.loadData("feature:woff");
+    player.starting = true;
+    const load = player.loadData("feature:woff");
+    player.starting = false;
+    assert.ok(classes.has("nsh-hidden"));
+    await load;
   } finally {
     console.warn = warn;
   }
+  // The core is told, so it refuses the fonts that waited.
   assert.deepEqual(after, ["nsh_feature_woff"]);
+  assert.ok(warnings.some((w) => w.includes("woff.wasm: HTTP 500")), warnings.join("\n"));
   await new Promise((r) => setTimeout(r, 0));
+  // The hold ends with the failed load, not after 3 s.
+  assert.deepEqual(player.fontsPending, []);
+  assert.equal(loaded, 1);
+  assert.ok(!classes.has("nsh-hidden"));
   clearTimeout(player.fontTimer);
 });
 

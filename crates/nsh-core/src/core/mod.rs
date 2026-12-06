@@ -75,9 +75,19 @@ type Key = u32;
 /// ([`Core::register_font`]).
 struct WaitingFont {
     data: Vec<u8>,
-    /// The answer of the `register_font` (`registerFont`) that registered
-    /// it, if one did: its family name, or why it was refused.
-    answer: Option<crate::element::AnswerSlot<Result<String, String>>>,
+    /// What its registration gives once it is registered or refused.
+    then: ThenFont,
+}
+
+/// What a font that waited for the WOFF decoder gives once it is
+/// registered or refused: what its registration would have given then.
+enum ThenFont {
+    /// The answer of `register_font` (`registerFont`): its family name, or
+    /// why it was refused.
+    Answer(crate::element::AnswerSlot<Result<String, String>>),
+    /// What the caller of [`Core::register_font_or_report`] does with the
+    /// error it would have been returned.
+    Report(Box<dyn FnOnce(String)>),
 }
 
 /// A raw text run with no node of its own ([`Core::runs`]).
@@ -2991,24 +3001,42 @@ impl<M: TextEngine> Core<M> {
     ///
     /// A web runtime may load its WOFF decoder when a font first needs it:
     /// such a font, and any registered after it until then, is registered
-    /// once the decoder is there ([`Core::fonts_changed`]); its errors are
-    /// logged then.
+    /// once the decoder is there ([`Core::fonts_changed`]), and its error is
+    /// logged then. A caller that reports the error uses
+    /// [`Core::register_font_or_report`].
     pub fn register_font(&mut self, data: &[u8]) -> Result<(), String> {
-        if self.font_waits(data) {
-            self.waiting_fonts.push(WaitingFont {
-                data: data.to_vec(),
-                answer: None,
-            });
+        self.register_font_or_report(data, |err| log::error!("font failed: {err}"))
+    }
+
+    /// [`Core::register_font`] for a caller that reports its error: a font
+    /// that waits for the WOFF decoder and then fails gives `report` the
+    /// error it would have been returned, so that it is reported as one
+    /// that fails at once.
+    #[doc(hidden)]
+    pub fn register_font_or_report(
+        &mut self,
+        data: &[u8],
+        report: impl FnOnce(String) + 'static,
+    ) -> Result<(), String> {
+        if self.queue_for_woff(data, move || ThenFont::Report(Box::new(report))) {
             return Ok(());
         }
         self.register_font_now(data)
     }
 
-    /// Whether font file `data` waits for the WOFF decoder, which this
-    /// asks for if it does: it needs it, or fonts registered before it
-    /// wait (fonts register in the order they came).
-    pub(crate) fn font_waits(&mut self, data: &[u8]) -> bool {
-        crate::text::woff::must_wait(data) || !self.waiting_fonts.is_empty()
+    /// Queues font file `data` until the WOFF decoder is there, with what
+    /// `then` makes, when it needs the decoder (asking the platform for it)
+    /// or fonts queued before it wait: fonts register in the order they
+    /// came. Whether it queued it; otherwise the font registers now.
+    fn queue_for_woff(&mut self, data: &[u8], then: impl FnOnce() -> ThenFont) -> bool {
+        if !crate::text::woff::request_if_missing(data) && self.waiting_fonts.is_empty() {
+            return false;
+        }
+        self.waiting_fonts.push(WaitingFont {
+            data: data.to_vec(),
+            then: then(),
+        });
+        true
     }
 
     /// Registers font file `data` with the text engine as it is.
@@ -3019,42 +3047,45 @@ impl<M: TextEngine> Core<M> {
         Ok(())
     }
 
-    /// Registers font file `data` and gives its family name, for
-    /// `registerFont`: a font without one is refused.
-    pub(crate) fn register_font_family(&mut self, data: &[u8]) -> Result<String, String> {
+    /// Registers font file `data` for `registerFont`, which `answer` answers
+    /// with its family name (a font without one is refused): now, or once
+    /// the WOFF decoder is there ([`Core::queue_for_woff`]).
+    pub(crate) fn register_font_answering(
+        &mut self,
+        data: &[u8],
+        answer: crate::element::AnswerSlot<Result<String, String>>,
+    ) {
+        if self.queue_for_woff(data, || ThenFont::Answer(answer.clone())) {
+            return;
+        }
+        let family = self.register_font_family(data);
+        answer.borrow_mut().deliver(family);
+    }
+
+    /// Registers font file `data` and gives its family name: a font without
+    /// one is refused.
+    fn register_font_family(&mut self, data: &[u8]) -> Result<String, String> {
         crate::text::font_family(data)
             .and_then(|family| self.register_font_now(data).map(|()| family))
     }
 
-    /// Queues font file `data`, whose `registerFont` answers `answer` once
-    /// the WOFF decoder is there ([`Core::font_waits`]).
-    pub(crate) fn wait_for_decoder(
-        &mut self,
-        data: Vec<u8>,
-        answer: crate::element::AnswerSlot<Result<String, String>>,
-    ) {
-        self.waiting_fonts.push(WaitingFont {
-            data,
-            answer: Some(answer),
-        });
-    }
-
     /// Registers the fonts that waited for the WOFF decoder, in order, once
     /// the platform answered for it: with the decoder, or refused when it
-    /// did not load.
+    /// did not load. A font queued again meanwhile asked for it anew: they
+    /// all wait for that answer.
     fn register_waiting_fonts(&mut self) {
         if self.waiting_fonts.is_empty() || crate::text::woff::loading() {
             return;
         }
         for font in std::mem::take(&mut self.waiting_fonts) {
-            match font.answer {
-                Some(answer) => {
+            match font.then {
+                ThenFont::Answer(answer) => {
                     let family = self.register_font_family(&font.data);
                     answer.borrow_mut().deliver(family);
                 }
-                None => {
+                ThenFont::Report(report) => {
                     if let Err(err) = self.register_font_now(&font.data) {
-                        log::error!("font failed: {err}");
+                        report(err);
                     }
                 }
             }

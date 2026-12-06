@@ -1,13 +1,7 @@
 //! The decoder of WOFF and WOFF2 fonts, which [`super::font_data`] runs
-//! before a text engine registers one.
-//!
-//! Native runtimes always have it. A web runtime gets it from a gate of its
-//! own (`nsh_feature_woff`, [`set_decoder`]): a runtime published for an
-//! app that registers no such font leaves the decoder out, and one that may
-//! register one later loads it the first time a font needs it
-//! ([`set_requester`]). Fonts that come before it wait in the core
-//! ([`crate::Core::register_font`]) and are registered, in order, once the
-//! platform answered the request ([`answered`]).
+//! before a text engine registers one. Native runtimes always have it; a
+//! web runtime gets it from a gate of its own ([`set_decoder`]), and may ask
+//! for it when a font first needs it ([`set_requester`]).
 
 use std::cell::Cell;
 
@@ -43,19 +37,18 @@ pub fn set_decoder(decode: Decode) {
 }
 
 /// Sets what asks the platform for the decoder the first time a font needs
-/// it and this runtime has none. The platform answers with [`answered`],
-/// once the decoder is set or did not load.
+/// it and this runtime has none. The platform answers with
+/// [`take_request`], once the decoder is set or did not load.
 pub fn set_requester(request: fn()) {
     REQUESTER.with(|r| r.set(Some(request)));
 }
 
-/// The platform answered the request for the decoder ([`set_requester`]):
-/// [`set_decoder`] ran, or the decoder did not load. Fonts that waited are
-/// registered (or refused) by the core's next `fonts_changed`, which the
-/// platform calls after this when it returns `true` (a request was
-/// waiting for the answer); a font that needs the decoder later asks
-/// again.
-pub fn answered() -> bool {
+/// Ends the request for the decoder ([`set_requester`]): the platform
+/// answered it, [`set_decoder`] ran or the decoder did not load. Returns
+/// whether a request was waiting: the platform then calls the core's
+/// `fonts_changed`, which registers (or refuses) the fonts that waited. A
+/// font that needs the decoder later asks again.
+pub fn take_request() -> bool {
     REQUESTED.with(|r| r.replace(false))
 }
 
@@ -69,10 +62,10 @@ pub(crate) fn is_woff(data: &[u8]) -> bool {
     matches!(data.get(..4), Some(b"wOFF" | b"wOF2"))
 }
 
-/// Whether font file `data` must wait for the decoder: a WOFF or WOFF2
-/// file in a runtime that has none yet but can ask for it. Asks for it
-/// then, once until the platform answers.
-pub(crate) fn must_wait(data: &[u8]) -> bool {
+/// Asks the platform for the decoder when font file `data` needs it and
+/// this runtime has none yet but can ask for it (once until the platform
+/// answers). Returns whether the font must wait for it.
+pub(crate) fn request_if_missing(data: &[u8]) -> bool {
     if !is_woff(data) || decoder().is_some() {
         return false;
     }

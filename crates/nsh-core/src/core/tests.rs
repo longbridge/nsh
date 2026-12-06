@@ -67188,6 +67188,29 @@ fn core_without_woff_decoder() -> (Core<FontEngine>, RegisteredFonts) {
     (Core::new(engine, size_pt(320.0, 480.0)), fonts)
 }
 
+/// What `answer` resolved to, if it did.
+fn answer_now<T>(answer: &mut crate::element::Answer<T>) -> Option<T> {
+    use std::{future::Future as _, pin::Pin, task::Context};
+    match Pin::new(answer).poll(&mut Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(value) => Some(value),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// `register_font(data)` in a task of `c`'s, as `registerFont` asks for it
+/// (`Action::RegisterFont`, applied as the core runs its tasks).
+fn register_font_answer(
+    c: &mut Core<FontEngine>,
+    data: &[u8],
+) -> crate::element::Answer<Result<String, String>> {
+    let answer = {
+        let _entered = c.components.runtime.enter();
+        crate::element::register_font(data)
+    };
+    c.run_component_tasks();
+    answer
+}
+
 #[test]
 fn a_woff2_font_waits_for_the_decoder_and_registers_in_order_once_it_is_there() {
     let (mut c, fonts) = core_without_woff_decoder();
@@ -67203,7 +67226,7 @@ fn a_woff2_font_waits_for_the_decoder_and_registers_in_order_once_it_is_there() 
     assert!(fonts.borrow().is_empty());
 
     crate::text::woff::set_decoder(crate::text::woff::decode);
-    assert!(crate::text::woff::answered());
+    assert!(crate::text::woff::take_request());
     c.fonts_changed();
     let decoded = crate::text::woff::decode(PACIFICO_WOFF2).expect("decodes");
     assert_eq!(*fonts.borrow(), [decoded, PACIFICO_TTF.to_vec()]);
@@ -67215,36 +67238,74 @@ fn a_woff2_font_waits_for_the_decoder_and_registers_in_order_once_it_is_there() 
 }
 
 #[test]
-fn register_font_answers_a_woff2_fonts_family_once_the_decoder_is_there() {
+fn register_font_answers_a_woff2_font_and_a_truetype_one_behind_it_once_the_decoder_is_there() {
     let (mut c, fonts) = core_without_woff_decoder();
-    let (_answer, slot) = crate::element::task::Answer::<Result<String, String>>::new();
-    assert!(c.font_waits(PACIFICO_WOFF2));
-    c.wait_for_decoder(PACIFICO_WOFF2.to_vec(), slot.clone());
-    assert!(slot.borrow().value.is_none());
+    let mut woff2 = register_font_answer(&mut c, PACIFICO_WOFF2);
+    // A TrueType font registered while it waits waits behind it, not to
+    // be registered before it.
+    let mut ttf = register_font_answer(&mut c, PACIFICO_TTF);
+    assert_eq!(answer_now(&mut woff2), None);
+    assert_eq!(answer_now(&mut ttf), None);
+    assert!(fonts.borrow().is_empty());
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 1);
+
+    // The side module's gate ran: the page answers twice (as it loads the
+    // module, then as `loadData` ends), and only the first ends a request.
     crate::text::woff::set_decoder(crate::text::woff::decode);
-    assert!(crate::text::woff::answered());
+    assert!(crate::text::woff::take_request());
+    assert!(!crate::text::woff::take_request());
     c.fonts_changed();
-    assert_eq!(slot.borrow().value, Some(Ok("Pacifico".to_owned())));
-    assert_eq!(fonts.borrow().len(), 1);
+    assert_eq!(answer_now(&mut woff2), Some(Ok("Pacifico".to_owned())));
+    assert_eq!(answer_now(&mut ttf), Some(Ok("Pacifico".to_owned())));
+    let decoded = crate::text::woff::decode(PACIFICO_WOFF2).expect("decodes");
+    assert_eq!(*fonts.borrow(), [decoded, PACIFICO_TTF.to_vec()]);
+    // A font registered now is answered at once.
+    let mut later = register_font_answer(&mut c, PACIFICO_WOFF2);
+    assert_eq!(answer_now(&mut later), Some(Ok("Pacifico".to_owned())));
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }
 
 #[test]
 fn woff_fonts_that_waited_for_a_decoder_that_did_not_load_are_refused_and_the_next_asks_again() {
     let (mut c, fonts) = core_without_woff_decoder();
-    let (_answer, slot) = crate::element::task::Answer::<Result<String, String>>::new();
-    assert!(c.font_waits(PACIFICO_WOFF2));
-    c.wait_for_decoder(PACIFICO_WOFF2.to_vec(), slot.clone());
+    let mut answer = register_font_answer(&mut c, PACIFICO_WOFF2);
+    // A caller that reports its errors is given the error it would have
+    // been returned.
+    let reported = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let to = reported.clone();
+    c.register_font_or_report(PACIFICO_WOFF2, move |err| to.borrow_mut().push(err))
+        .expect("waits");
+    assert_eq!(answer_now(&mut answer), None);
     // The page answered without running the gate.
-    assert!(crate::text::woff::answered());
+    assert!(crate::text::woff::take_request());
     c.fonts_changed();
-    let refused = slot.borrow_mut().value.take().expect("answered");
+    let refused = answer_now(&mut answer).expect("answered");
     assert!(refused.expect_err("refused").contains("WOFF decoder"));
+    assert_eq!(reported.borrow().len(), 1);
+    assert!(reported.borrow()[0].contains("WOFF decoder"));
     assert!(fonts.borrow().is_empty());
     // A TrueType font needs no decoder; the next WOFF2 font asks again.
     c.register_font(PACIFICO_TTF).expect("registered");
     assert_eq!(fonts.borrow().len(), 1);
     c.register_font(PACIFICO_WOFF2).expect("waits");
     assert_eq!(WOFF_REQUESTS.with(Cell::get), 2);
+    crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
+}
+
+#[test]
+fn a_woff_request_made_again_before_the_refusal_is_handled_keeps_the_fonts_waiting() {
+    let (mut c, fonts) = core_without_woff_decoder();
+    c.register_font(PACIFICO_WOFF2).expect("waits");
+    // The page answered without the decoder, and another WOFF2 font asked
+    // again before the core handled the answer: both wait for the second.
+    assert!(crate::text::woff::take_request());
+    c.register_font(PACIFICO_WOFF2).expect("waits");
+    assert_eq!(WOFF_REQUESTS.with(Cell::get), 2);
+    c.fonts_changed();
+    assert!(fonts.borrow().is_empty());
+    crate::text::woff::set_decoder(crate::text::woff::decode);
+    assert!(crate::text::woff::take_request());
+    c.fonts_changed();
+    assert_eq!(fonts.borrow().len(), 2);
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }

@@ -989,7 +989,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
     // The fonts that waited for the WOFF decoder (`request_woff`): the core
     // registers them now, or refuses them when the decoder did not load.
     if gate == "nsh_feature_woff" {
-        if nsh_core::woff::answered() {
+        if nsh_core::woff::take_request() {
             return send(|app| app.control.fonts_changed());
         }
         return pump();

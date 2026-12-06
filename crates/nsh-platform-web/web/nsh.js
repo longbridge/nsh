@@ -2320,7 +2320,9 @@ class Player {
     // needs (`feature:woff`): its side module, or its gate in a module
     // published whole; then the engine makes or draws what waited for it.
     // Nothing comes back on failure: the component or shader keeps showing
-    // nothing, the fonts are refused, and the next one asks again.
+    // nothing, and the next one asks again; the fonts that waited are
+    // refused, unless a font asked for the decoder again meanwhile (they
+    // then wait for that load).
     const lazy = /^(part|feature):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;

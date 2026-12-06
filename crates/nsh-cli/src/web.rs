@@ -2661,6 +2661,30 @@ mod tests {
             built.native_use = Some(registers);
             assert_eq!(split(&built), on_demand);
         }
+        // So does one that registers fonts only in a chunk it loads later.
+        let mut built = blank();
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(uses(&[("nsh", Some(&["registerFont"]))]));
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert!(plan.chunks.is_empty(), "the chunk itself loads no gate");
+        assert_eq!(split(&built), on_demand);
+
+        // A shared runtime has the gate as a side module, which the page
+        // loads before the app starts when its first screen reads a WOFF
+        // font.
+        let mut built = blank();
+        built.assets.push(asset("fonts/Brand.woff2", &woff2));
+        built.code = r#"font("asset:/fonts/Brand.woff2")"#.into();
+        let plan = GatePlan::of(&built);
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!((keep, lazy), (vec!["a"], vec![WOFF_GATE]));
+        let published = BTreeSet::from([WOFF_GATE.to_owned()]);
+        assert_eq!(plan.entry_sides(&published, false), [WOFF_GATE]);
+        // Without one, the page loads it the first time a font needs it.
+        let plan = GatePlan::of(&blank());
+        assert!(plan.entry_sides(&published, false).is_empty());
+
         // A build whose use is unknown keeps it, as every gate.
         let mut built = blank();
         built.entry_native_use = None;
