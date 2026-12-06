@@ -758,6 +758,17 @@ impl Pool {
         }
     }
 
+    /// Notes that texts let go of an atlas without a batch ([`sweep`]):
+    /// a collection looks at it after [`QUIET`], and again while the window
+    /// server still shows it.
+    fn released(&self, after: impl FnOnce(Duration)) {
+        self.retries.store(0, Ordering::SeqCst);
+        self.dirty.store(true, Ordering::SeqCst);
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            after(QUIET);
+        }
+    }
+
     /// The collection due at `now`: marks the surfaces nothing shows
     /// volatile if no batch came for [`QUIET`]; else only those nothing has
     /// shown for [`QUIET`], and waits for the rest of it. A quiet pool looks
@@ -969,7 +980,297 @@ pub(super) fn show(layer: &CALayer, raster: &Raster) -> bool {
     }
     // SAFETY: an IOSurface is a valid `contents` object.
     unsafe { layer.setContents(Some(&object)) };
+    if let Some(place) = raster.place {
+        shown(layer, &raster.surface, place);
+    }
     true
+}
+
+// ---- Atlases left sparse (main thread) ----
+//
+// An atlas goes back to the pool once none of its texts shows it any more,
+// but one text that never changes (a title, a label next to a ticking
+// quote) keeps showing its place for as long as the page stays: the whole
+// atlas, up to `ATLAS_WIDTH` × `ATLAS_HEIGHT` pixels (16 MiB), stays held
+// for a text of a few kilobytes. Once an atlas's shown texts cover a small
+// part of it and none showed from it for [`SETTLE`], [`sweep`] copies each
+// one's pixels out into a surface of its own and shows that instead: the
+// same picture, no CoreText run, and the atlas is free once the window
+// server lets go of it.
+
+/// How long after an atlas's last text showed before its texts may move
+/// out: the batch that painted it has been applied, its texts out of sight
+/// dropped their rasters.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// An atlas whose shown texts cover less than one `SPARSE`th of its pixels
+/// is left sparse.
+const SPARSE: usize = 4;
+
+/// At most this many texts move out of their atlases in one sweep: each
+/// becomes a picture of its own, which the commit pays for (about 15µs).
+const MOVES: usize = 32;
+
+/// A text layer showing its place of an atlas.
+struct Shown {
+    layer: objc2::rc::Weak<CALayer>,
+    place: Place,
+    /// The layer's `contentsRect` for it: a layer that shows another
+    /// place of the same atlas since (the atlas reused by a later batch)
+    /// is noted again, and this note is stale.
+    rect: CGRect,
+}
+
+/// The texts shown from one atlas, by [`show`].
+struct AtlasUse {
+    /// Its pixels.
+    area: usize,
+    /// When a text last showed from it.
+    last: Instant,
+    shown: Vec<Shown>,
+}
+
+thread_local! {
+    /// The atlases texts showed from, by surface address. Not retained:
+    /// a surface is looked at only through a layer that still shows it.
+    static SHOWN: std::cell::RefCell<FxHashMap<usize, AtlasUse>> =
+        std::cell::RefCell::new(FxHashMap::default());
+    /// A [`sweep`] is scheduled.
+    static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes that `layer` shows `place` of `atlas`, and has a sweep look at the
+/// atlases after [`SETTLE`].
+fn shown(layer: &CALayer, atlas: &IOSurfaceRef, place: Place) {
+    let key = atlas as *const IOSurfaceRef as usize;
+    let now = Instant::now();
+    SHOWN.with_borrow_mut(|map| {
+        let entry = map.entry(key).or_insert_with(|| AtlasUse {
+            area: atlas.width() * atlas.height(),
+            last: now,
+            shown: Vec::new(),
+        });
+        // A surface made again at a freed one's address can be of
+        // another height.
+        entry.area = atlas.width() * atlas.height();
+        entry.last = now;
+        entry.shown.push(Shown {
+            layer: objc2::rc::Weak::new(layer),
+            place,
+            rect: layer.contentsRect(),
+        });
+    });
+    arm(SETTLE);
+}
+
+/// Schedules a [`sweep`] on the main queue after `delay`, unless one is.
+fn arm(delay: Duration) {
+    if ARMED.replace(true) {
+        return;
+    }
+    let when = DispatchTime::NOW.time(delay.as_nanos().try_into().unwrap_or(i64::MAX));
+    if DispatchQueue::main()
+        .after(when, || {
+            ARMED.set(false);
+            let (again, moves) = sweep(Instant::now());
+            if again {
+                arm(SETTLE);
+            }
+            if !moves.0.is_empty() {
+                copy_then_swap(moves);
+            }
+        })
+        .is_err()
+    {
+        // The next text shown tries again.
+        ARMED.set(false);
+    }
+}
+
+/// The surface `layer` shows, if it is `key`'s.
+fn showing(layer: &CALayer, key: usize) -> Option<Retained<objc2::runtime::AnyObject>> {
+    // SAFETY: reading the layer's contents.
+    let contents = unsafe { layer.contents() }?;
+    (Retained::as_ptr(&contents) as usize == key).then_some(contents)
+}
+
+/// A text to move out of its atlas: its layer, the atlas it shows (kept
+/// alive until the move is done), its place and `contentsRect`, and the
+/// surface of its own once its pixels are copied ([`copy`]).
+struct Move {
+    layer: Retained<CALayer>,
+    atlas: Retained<objc2::runtime::AnyObject>,
+    place: Place,
+    rect: CGRect,
+    own: Option<CFRetained<IOSurfaceRef>>,
+}
+
+/// The texts one sweep moves out.
+#[derive(Default)]
+struct Moves(Vec<Move>);
+
+// SAFETY: the layers are touched on the main thread only ([`sweep`],
+// [`swap`]); another thread only reads the atlases (IOSurfaces are shared
+// between threads) and fills the surfaces of their own, and the retains
+// and releases of Objective-C objects are thread-safe.
+unsafe impl Send for Moves {}
+
+thread_local! {
+    /// A sweep's moves are being copied: the next sweep waits for them.
+    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Copies the pixels of `moves` on a queue of the system's (making a
+/// surface is a call into the kernel, about as costly as a frame for a few
+/// dozen), then shows them on the main thread ([`swap`]).
+fn copy_then_swap(moves: Moves) {
+    MOVING.set(true);
+    let utility = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::Utility,
+    ));
+    utility.exec_async(move || {
+        let mut moves = moves;
+        copy(&mut moves);
+        DispatchQueue::main().exec_async(move || {
+            MOVING.set(false);
+            swap(moves);
+        });
+    });
+}
+
+/// Looks at the atlases texts showed from: the texts of those left sparse,
+/// to move out into surfaces of their own ([`copy`], [`swap`]); and
+/// whether to look again later (an atlas still settling, past this
+/// sweep's [`MOVES`], or an earlier sweep's moves still being copied).
+fn sweep(now: Instant) -> (bool, Moves) {
+    let mut again = false;
+    let mut moves = Moves::default();
+    if MOVING.get() {
+        return (true, moves);
+    }
+    SHOWN.with_borrow_mut(|map| {
+        map.retain(|&key, atlas| {
+            atlas.shown.retain(|s| {
+                s.layer
+                    .load()
+                    .is_some_and(|l| showing(&l, key).is_some() && l.contentsRect() == s.rect)
+            });
+            if atlas.shown.is_empty() {
+                return false;
+            }
+            if now.duration_since(atlas.last) < SETTLE {
+                again = true;
+                return true;
+            }
+            let used: usize = atlas.shown.iter().map(|s| s.place.2 * s.place.3).sum();
+            if used * SPARSE >= atlas.area || atlas.shown.len() > MOVES {
+                // Still in use: looked at again once one of its texts lets
+                // go of it ([`left_atlas`]).
+                return true;
+            }
+            if moves.0.len() + atlas.shown.len() > MOVES {
+                again = true;
+                return true;
+            }
+            for s in &atlas.shown {
+                if let Some(layer) = s.layer.load()
+                    && let Some(contents) = showing(&layer, key)
+                {
+                    moves.0.push(Move {
+                        layer,
+                        atlas: contents,
+                        place: s.place,
+                        rect: s.rect,
+                        own: None,
+                    });
+                }
+            }
+            false
+        });
+    });
+    (again, moves)
+}
+
+/// Copies each move's place of its atlas into a surface of its own.
+fn copy(moves: &mut Moves) {
+    for m in &mut moves.0 {
+        let atlas = Retained::as_ptr(&m.atlas).cast::<IOSurfaceRef>();
+        // SAFETY: the layer's contents were set by `show` to an IOSurface
+        // (an atlas), retained by the move.
+        m.own = copy_out(unsafe { &*atlas }, m.place);
+    }
+}
+
+/// Shows each copied move's surface in its layer, if the layer still shows
+/// the same place of the same atlas; then has the pool look at the
+/// atlases let go.
+fn swap(moves: Moves) {
+    crate::surface::quiet(|| {
+        for m in &moves.0 {
+            let Some(own) = &m.own else {
+                continue;
+            };
+            let key = Retained::as_ptr(&m.atlas) as usize;
+            if showing(&m.layer, key).is_none() || m.layer.contentsRect() != m.rect {
+                continue;
+            }
+            let ptr = &**own as *const IOSurfaceRef as *mut objc2::runtime::AnyObject;
+            // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
+            // toll-free bridged); retained for the layer.
+            let Some(object) = (unsafe { Retained::retain(ptr) }) else {
+                continue;
+            };
+            m.layer.setContentsRect(UNIT);
+            // SAFETY: an IOSurface is a valid `contents` object.
+            unsafe { m.layer.setContents(Some(&object)) };
+        }
+    });
+    drop(moves);
+    // No batch may come to have the pool look at the atlases let go.
+    POOL.released(collect_after);
+}
+
+/// A text layer stopped showing its place of an atlas (it draws on the
+/// main thread now, or is cleared): a sweep looks at whether what is left
+/// of the atlas is sparse.
+pub(crate) fn left_atlas() {
+    if !SHOWN.with_borrow(FxHashMap::is_empty) {
+        arm(SETTLE);
+    }
+}
+
+/// A surface of its own holding `place` of `atlas`, its pixels copied
+/// over; `None` when it cannot (the text stays in the atlas).
+fn copy_out(atlas: &IOSurfaceRef, (x, y, w, h): Place) -> Option<CFRetained<IOSurfaceRef>> {
+    if x + w > atlas.width() || y + h > atlas.height() {
+        return None;
+    }
+    let own = POOL.take(w, h)?;
+    // SAFETY: `own` is this thread's alone until shown (new, or a pooled
+    // one nothing holds or shows), `w` × `h` 'BGRA' pixels; the atlas is
+    // only read, and the place is inside it (checked above).
+    unsafe {
+        if own.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        if atlas.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()) != 0 {
+            own.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+            return None;
+        }
+        let (from_row, to_row) = (atlas.bytes_per_row(), own.bytes_per_row());
+        let from = atlas.base_address().as_ptr().cast::<u8>();
+        let to = own.base_address().as_ptr().cast::<u8>();
+        for r in 0..h {
+            std::ptr::copy_nonoverlapping(
+                from.add((y + r) * from_row + x * 4),
+                to.add(r * to_row),
+                w * 4,
+            );
+        }
+        atlas.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+        own.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+    }
+    Some(own)
 }
 
 /// All of a layer's contents.
@@ -1457,6 +1758,121 @@ mod tests {
             reused = Some(raster);
         }
         assert_clear_gaps(&reused.expect("a raster").surface, &places);
+    }
+
+    /// The `w` × `h` pixels at `x`, `y` of `surface`, row after row.
+    fn pixels_at(surface: &IOSurfaceRef, (x, y, w, h): Place) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * 4);
+        // SAFETY: locked for reading while its rows are copied.
+        unsafe {
+            assert_eq!(
+                surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()),
+                0
+            );
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let stride = surface.bytes_per_row();
+            for r in 0..h {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    base.add((y + r) * stride + x * 4),
+                    w * 4,
+                ));
+            }
+            surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+        }
+        out
+    }
+
+    /// A content layer showing `raster`, as a text view's would.
+    fn layer_showing(raster: &super::Raster) -> Retained<CALayer> {
+        let layer = CALayer::new();
+        layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), raster.size));
+        layer.setContentsScale(raster.scale);
+        assert!(super::show(&layer, raster));
+        layer
+    }
+
+    /// A sweep at `now` with its moves copied and shown at once (the main
+    /// queue does not run in tests); whether to look again.
+    fn sweep_now(now: std::time::Instant) -> bool {
+        let (again, mut moves) = super::sweep(now);
+        super::copy(&mut moves);
+        super::swap(moves);
+        again
+    }
+
+    /// The address of what `layer` shows.
+    fn contents_of(layer: &CALayer) -> usize {
+        // SAFETY: reading the layer's contents.
+        unsafe { layer.contents() }.map_or(0, |c| Retained::as_ptr(&c) as usize)
+    }
+
+    #[test]
+    fn a_text_left_alone_in_its_atlas_moves_out_with_its_pixels() {
+        let engine = CoreTextEngine::default();
+        let batch = narrow_wide_shelves_batch(&engine);
+        let mut rasters = prerender(&batch, 1.0, &mut State::default());
+        let raster = rasters.0.remove(&1_004).expect("a short text's raster");
+        let place = raster.place.expect("in an atlas");
+        let atlas = &*raster.surface as *const IOSurfaceRef as usize;
+        let painted = pixels_at(&raster.surface, place);
+        let layer = layer_showing(&raster);
+        // The batch's other texts moved on; this one keeps showing.
+        drop(rasters);
+        drop(raster);
+        assert_eq!(contents_of(&layer), atlas);
+
+        let later = std::time::Instant::now() + super::SETTLE * 2;
+        assert!(!sweep_now(later), "nothing left to look at");
+        let own = contents_of(&layer);
+        assert_ne!(own, atlas, "the atlas is let go");
+        assert_eq!(layer.contentsRect(), super::UNIT);
+        // SAFETY: the layer shows an IOSurface, retained by it.
+        let own = unsafe { &*(own as *const IOSurfaceRef) };
+        assert_eq!((own.width(), own.height()), (place.2, place.3));
+        assert_eq!(
+            pixels_at(own, (0, 0, place.2, place.3)),
+            painted,
+            "the same picture"
+        );
+    }
+
+    #[test]
+    fn an_atlas_its_texts_still_fill_stays() {
+        let engine = CoreTextEngine::default();
+        let batch = narrow_wide_shelves_batch(&engine);
+        let mut rasters = prerender(&batch, 1.0, &mut State::default());
+        // A, B and C cover about half of the 2048 × 256 atlas.
+        let layers: Vec<_> = [1_000, 1_001, 1_002]
+            .into_iter()
+            .map(|id| layer_showing(&rasters.0.remove(&id).expect("a raster")))
+            .collect();
+        let atlas = contents_of(&layers[0]);
+        drop(rasters);
+
+        let later = std::time::Instant::now() + super::SETTLE * 2;
+        sweep_now(later);
+        for layer in &layers {
+            assert_eq!(contents_of(layer), atlas, "still shown from the atlas");
+            assert_ne!(layer.contentsRect(), super::UNIT);
+        }
+    }
+
+    #[test]
+    fn a_text_just_shown_waits_for_its_batch_to_settle() {
+        let engine = CoreTextEngine::default();
+        let batch = narrow_wide_shelves_batch(&engine);
+        let mut rasters = prerender(&batch, 1.0, &mut State::default());
+        let layer = layer_showing(&rasters.0.remove(&1_005).expect("a raster"));
+        let atlas = contents_of(&layer);
+        drop(rasters);
+
+        assert!(
+            sweep_now(std::time::Instant::now()),
+            "looked at again once it settles"
+        );
+        assert_eq!(contents_of(&layer), atlas);
+        assert!(!sweep_now(std::time::Instant::now() + super::SETTLE * 2));
+        assert_ne!(contents_of(&layer), atlas, "moved out once settled");
     }
 
     #[test]

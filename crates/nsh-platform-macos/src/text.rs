@@ -44,7 +44,7 @@ use rustc_hash::FxHashMap;
 
 mod raster;
 
-pub(crate) use raster::{Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
+pub(crate) use raster::{Rasters, State as RasterState, UNIT as UNIT_RECT, left_atlas, prerender};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
 type FontKey = (u32, u16, Option<FontFamily>, bool, u8);

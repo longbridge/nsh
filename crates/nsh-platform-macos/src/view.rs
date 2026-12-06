@@ -544,6 +544,7 @@ define_class!(
                 && layer.contentsRect() != crate::text::UNIT_RECT
             {
                 layer.setContentsRect(crate::text::UNIT_RECT);
+                crate::text::left_atlas();
             }
             let c = Some(cx);
             CGContext::save_g_state(c);
@@ -2554,7 +2555,9 @@ impl NshView {
         if let Some(clip) = self.ivars().pan_clip.borrow_mut().take() {
             clip.removeFromSuperlayer();
         }
-        self.ivars().rastered.set(false);
+        if self.ivars().rastered.replace(false) {
+            crate::text::left_atlas();
+        }
         self.clear_canvas_painted();
     }
 
