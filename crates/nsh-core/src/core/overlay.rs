@@ -821,10 +821,10 @@ impl<M: TextEngine> Core<M> {
             let desired = (logical != NO_KEY)
                 .then(|| self.nodes[logical as usize].id)
                 .filter(|parent| self.logical_key_interest(*parent));
-            if self.nodes[key as usize].key_parent == desired {
+            if self.nodes[key as usize].rare().key_parent == desired {
                 continue;
             }
-            self.nodes[key as usize].key_parent = desired;
+            self.nodes[key as usize].set_rare(desired, |r| &mut r.key_parent);
             self.mark(key, super::dirty::VIEW_PROPS);
         }
     }
