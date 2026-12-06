@@ -185,10 +185,11 @@ pub struct TitleBarOptions {
     /// centered in it; the platform's own without it.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
-    /// window's top left corner. macOS only (the traffic lights): Windows
-    /// keeps its caption buttons at the top right and GTK places its window
-    /// buttons by the desktop's decoration layout, so elsewhere it has no
-    /// effect.
+    /// window's top left corner (macOS's traffic lights). On Windows the
+    /// caption buttons move `x` in from the top right corner and `y` down,
+    /// with the same inset below them, so their hover fills stay inside an
+    /// inset header. GTK places its window buttons by the desktop's
+    /// decoration layout, so on Linux it has no effect.
     pub controls_offset: Option<Point<Points>>,
 }
 
