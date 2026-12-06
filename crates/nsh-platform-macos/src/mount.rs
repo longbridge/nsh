@@ -111,9 +111,9 @@ impl Mounter {
         // Already waiting: it was out of sight, and anything that could
         // show it since (a move, a batch) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
-        // No picture waits for it: one kept would hold its whole atlas
-        // until the view shows, if ever.
         if view.is_stale() {
+            // Its picture is drawn again when it shows: an unshown raster
+            // would only retain its atlas until then.
             crate::text::drop_raster(view);
             return;
         }
