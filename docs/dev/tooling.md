@@ -589,7 +589,11 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
 - It writes an entry for the file in `<app>/.nsh/test/` that imports it and then calls `run` of the internal set
   `nsh/test/runner`, at the file's path in the app (`src/core/typing.test.ts` → `src/core/typing.test.ts.run.js`;
   in a `TestRun::work_dir` outside the app, below the nearest directory holding both, or one named by a hash of the
-  file's directory: `run.rs` `entry_path`), so parallel runs of same-named files never share one; it builds it
+  file's directory: `run.rs` `entry_path`), so parallel runs of same-named files never share one. Before `run` (and
+  after the file's top level, which its import runs first), the entry makes the VM's `performance.now()` read
+  `nsh/test/runner`'s `performanceNow` (`Session::performance_now`: the newest open app's manual clock since the app
+  started, its own `performance.now()`; on a host, `--target`, the headless-only error), falling back to the system's;
+  `Date` and `performance`'s other members, `timeOrigin` included, stay the system's. It builds it
   through `TestRun::compile` (`Entry::TestFile`: the app's sets plus `nsh_testing::test_sets()`). The file's source
   map gets its sources relative to the current directory, so failures name `App.test.tsx:12:5`.
 - The test file runs on an engine of its own (the VM). As it loads, `test`, `describe`, the hooks and the variants

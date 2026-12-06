@@ -386,6 +386,17 @@ are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_s
 | `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless only for now. |
 | `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. |
 
+In a test, `performance.now()` reads the same clock as the app while an app the test opened runs on one (the newest
+such app): the milliseconds it moved since the app started, unrounded, the value the app's own `performance.now()`
+gives, as `tokio::time::Instant::now()` reads a paused runtime's time. Read it as the tests run, not at the test file's
+top level: the test's `performance.now()` is put in place after the top level runs, so a file that keeps `performance`
+or `performance.now` there (`const now = performance.now`) still reads the system's clock. `Date` and
+`performance.timeOrigin` in the test stay the system's. So after `pause()`,
+`await app.clock.runFor(500 - performance.now())` reaches 500 ms after the app opened. Headless only for now: with
+`--target`, `performance.now()` throws `ERR_NSH_TEST_UNSUPPORTED` while such an app is open. In
+Rust, keep a clone of the `Clock` given to `EngineConfig::clock` (`config.clock = clock.clone()`): take
+`let opened = clock.now();` before `Headless::start`, and `clock.now() - opened` is how far it moved.
+
 `Date`, `performance.now()` and `Intl`'s default date follow the clock. Steps finish what is running without waiting
 for it: while the app asks for frames or a native animation runs, frames come one after another, each a frame's time
 (1/60 s) later on the clock. A 300 ms transition takes a few milliseconds, and a timer due during it runs. An
@@ -517,7 +528,7 @@ a test matches the code:
 | `ERR_NSH_TEST_COVERED` | Another view is drawn over the one `press` names and would take a finger there (an overlay over a button, a bar over a row scrolled under it, a selection's edit menu over a view). |
 | `ETIMEDOUT` | `waitFor` or `waitUntil` ran out of time, or the app rendered nothing after `open`. |
 | `ERR_NSH_TEST_NO_BACK` | `back()` found nothing to go back from. |
-| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`. The message names it. Also `forward()` off `--target web`. |
+| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
 
 ```tsx
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
