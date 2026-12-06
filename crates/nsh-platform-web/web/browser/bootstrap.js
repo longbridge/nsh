@@ -4470,11 +4470,22 @@
 				]);
 			},
 			measureText(text) {
-				return { width: call(603, [
-					this.font,
+				const font = this.font, width = call(603, [
+					font,
 					this.fontVariantNumeric,
 					String(text)
-				]) };
+				]);
+				let extent = null;
+				const box = () => extent ??= call(606, [font]);
+				return {
+					width,
+					get fontBoundingBoxAscent() {
+						return box()[0];
+					},
+					get fontBoundingBoxDescent() {
+						return box()[1];
+					}
+				};
 			},
 			isPointInPath(...args) {
 				const path = isPath(args[0]) ? snapshot(args.shift()) : null;
