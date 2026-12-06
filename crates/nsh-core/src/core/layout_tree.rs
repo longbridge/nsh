@@ -504,7 +504,7 @@ impl<C> LayoutTree<C> {
             .filter(|(_, n)| has_baseline(&n.style))
             .count();
         assert_eq!(self.baseline_nodes, expected_count, "baseline_nodes drift");
-        for (idx, n) in &self.nodes {
+        for (idx, n) in self.nodes.iter() {
             let id = NodeId::from(idx);
             let mut expected = Aligned::Edges;
             let mut cur = id;
