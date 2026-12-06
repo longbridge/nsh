@@ -2321,6 +2321,21 @@ fn append(
     // SAFETY: a plain query on a live menu.
     let last = || unsafe { GetMenuItemCount(Some(menu)) }.max(1) as u32 - 1;
     let mut last_separator = true;
+    // A popup level with nothing to show in the check/icon column (no
+    // checkable item, no icon) drops it, as Windows' own text menus do:
+    // otherwise the column reads as an empty margin before every label.
+    if with_icons && !needs_gutter(items) {
+        let info = MENUINFO {
+            cbSize: std::mem::size_of::<MENUINFO>() as u32,
+            fMask: MIM_STYLE,
+            dwStyle: MNS_NOCHECK,
+            ..Default::default()
+        };
+        // SAFETY: a plain style change on a live menu of this thread.
+        unsafe {
+            let _ = SetMenuInfo(menu, &info);
+        }
+    }
     for item in items {
         // SAFETY: appending to a live menu with NUL-terminated strings; a
         // submenu belongs to its parent once appended.
@@ -2387,6 +2402,18 @@ fn append(
             }
         }
     }
+}
+
+/// Whether a popup level shows something in the check/icon column: a
+/// checkable item (checked or not, so toggles line up) or an icon.
+fn needs_gutter(items: &[MenuItem]) -> bool {
+    items.iter().any(|item| match item {
+        MenuItem::Action(action) => {
+            !unsupported(action.role) && (action.checked.is_some() || action.icon.is_some())
+        }
+        MenuItem::Submenu { icon, .. } => icon.is_some(),
+        MenuItem::Separator => false,
+    })
 }
 
 /// Whether window `hwnd` shows the application menu as its menu bar: the
