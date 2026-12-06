@@ -1199,6 +1199,10 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
         rv.doc_rev.get();
         let it = item.get();
         let label = marker_text(&rv, &it, terminal)?;
+        let part = match list_marker(&rv, &it)? {
+            ListMarker::Bullet => Part::BulletMarker,
+            ListMarker::Ordered => Part::OrderedMarker,
+        };
         // The first line's typography (and the space above it), so the
         // marker sits on that line's baseline as a browser's does; the
         // marker's part comes after it.
@@ -1215,7 +1219,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                     .filter(|t| first_line_class(t))
                     .map(str::to_owned)
                     .collect();
-                list.extend(c.part(Part::ListMarker).cloned().map(|s| s.to_string()));
+                list.extend(c.part(part).cloned().map(|s| s.to_string()));
                 parts::join(list)
             })
         };
@@ -1240,7 +1244,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                 .inline_style(move || {
                     props
                         .styles
-                        .with(|s| s.part(Part::ListMarker).cloned().unwrap_or_default())
+                        .with(|s| s.part(part).cloned().unwrap_or_default())
                 }),
         )
     })
