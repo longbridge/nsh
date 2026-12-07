@@ -34,6 +34,13 @@
 //! and those made ([`Column`]). What may move the content or make views
 //! elsewhere (an op, a layout, a frame set) raises `cull_epoch`, and the
 //! columns are found again.
+//!
+//! Culled views have frames as made ones do, which `onLayout` and
+//! `measure()` read, and keep them as made ones do while nothing in them is
+//! laid out anew and they move by whole device pixels
+//! ([`Core::cull_frames_in`]): a row that grows at the end of a long
+//! document (a reply streamed in) lays the column out again, not the
+//! frames of every row before it.
 
 use taffy::Position;
 
@@ -216,11 +223,22 @@ impl<M: TextEngine> Core<M> {
     /// The frame of culled `key` and its subtree's, as
     /// [`Core::emit_frames_in`] gives made views theirs, with no mount
     /// items: what `onLayout`, `measure()` and [`Core::sync_culled`] read.
+    ///
+    /// A subtree whose frames stand ([`Core::frames_stand`]) is not walked
+    /// again: a row that grows at the end of a long document (a reply
+    /// streamed in) lays its column out again each time, and the culled
+    /// rows before it keep their frames.
     pub(super) fn cull_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
         let node = &mut self.nodes[key as usize];
         node.culled = true;
         let Some(layout) = node.layout else { return };
         let hidden = hidden || self.layout.displays_none(layout);
+        let ratio = self.frame_ratio();
+        if !hidden && self.frames_stand(key, layout, origin, ratio) {
+            self.nodes[key as usize].emitted = Some((origin, ratio));
+            return;
+        }
+        self.framing_culled();
         let unrounded = *self.layout.unrounded_layout(layout);
         // Placed in a containing block further up, as `emit_frames_in`
         // places it.
@@ -236,7 +254,6 @@ impl<M: TextEngine> Core<M> {
         } else {
             origin
         };
-        let ratio = self.frame_ratio();
         let frame = if hidden {
             Bounds::default()
         } else {
@@ -272,8 +289,6 @@ impl<M: TextEngine> Core<M> {
             frame
         };
         let node = &mut self.nodes[key as usize];
-        // Laid out again whenever it is made.
-        node.emitted = None;
         if node.frame != frame {
             node.frame = frame;
             self.cull_epoch += 1;
@@ -286,26 +301,32 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.layout.emitted(layout);
+        let mut escapes = escaping;
         let node = &self.nodes[key as usize];
-        if !node.kind.is_container() || node.kind == Kind::List {
-            return;
-        }
-        let inner = Origin::of(
-            taffy::Point {
-                x: containing.at.x + unrounded.location.x,
-                y: containing.at.y + unrounded.location.y,
-            },
-            unrounded.size,
-            ratio,
-        );
-        let children = std::mem::take(&mut self.nodes[key as usize].children);
-        for &child in &children {
-            let c = &self.nodes[child as usize];
-            if !c.is_layout_root() && !c.created {
-                self.cull_frames_in(child, hidden, inner);
+        if node.kind.is_container() && node.kind != Kind::List {
+            let inner = Origin::of(
+                taffy::Point {
+                    x: containing.at.x + unrounded.location.x,
+                    y: containing.at.y + unrounded.location.y,
+                },
+                unrounded.size,
+                ratio,
+            );
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            for &child in &children {
+                let c = &self.nodes[child as usize];
+                if !c.is_layout_root() && !c.created {
+                    self.cull_frames_in(child, hidden, inner);
+                    escapes |= self.nodes[child as usize].escapes;
+                }
             }
+            self.nodes[key as usize].children = children;
         }
-        self.nodes[key as usize].children = children;
+        let node = &mut self.nodes[key as usize];
+        node.escapes = escapes;
+        // Laid out again when it is shown, and when it is made
+        // (`Core::mount_state`).
+        node.emitted = (!hidden).then_some((origin, ratio));
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
@@ -844,13 +865,45 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Asks JS to render the row of placeholder `key` (once).
+    /// Asks JS (or the Rust `each` it stands in for) to render the row of
+    /// placeholder `key` (once).
     pub(super) fn ask_row(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
         if !node.row_asked {
             node.row_asked = true;
-            self.asked_rows.push(node.id);
+            match self.rust_rows.remove(&node.id) {
+                Some(row) => self.rust_asked.push(row),
+                None => self.asked_rows.push(node.id),
+            }
         }
+    }
+
+    /// View `id`, new, stands in for a row of a Rust `each` that `row`
+    /// makes (`ElKind::RowPlaceholder`).
+    pub(super) fn row_placeholder(&mut self, id: crate::NodeId, row: std::rc::Rc<dyn Fn()>) {
+        match self.key(id) {
+            Ok(key) if self.nodes[key as usize].kind == Kind::View => {
+                self.placeholder(key);
+                self.rust_rows.insert(id, row);
+            }
+            // Not a view that can wait: its row is made now.
+            _ => self.rust_asked.push(row),
+        }
+    }
+
+    /// Makes the Rust rows asked for ([`Core::ask_row`]): their `each`s
+    /// queue them as patches, applied with the views'.
+    pub(super) fn make_rust_rows(&mut self) {
+        if self.rust_asked.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rust_asked);
+        let _entered = self.components.runtime.enter();
+        crate::element::batch(|| {
+            for row in rows {
+                row();
+            }
+        });
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
@@ -868,6 +921,7 @@ impl<M: TextEngine> Core<M> {
                 .get(key as usize)
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
+                self.rust_rows.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }

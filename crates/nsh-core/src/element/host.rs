@@ -1473,6 +1473,15 @@ impl Overlay {
         self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
     }
 
+    /// Internal (components): [`Self::on_cancel`] hears Escape but not the
+    /// back button or VoiceOver's escape gesture (a toast stack, which the
+    /// app shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    pub fn escape_only(self, escape_only: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(escape_only, |e| Prop::Overlay(OverlayProp::EscapeOnly(e)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
     /// [`super::on_back_press`]). A dialog shown above it takes them first:

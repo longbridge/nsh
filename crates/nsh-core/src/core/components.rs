@@ -1049,6 +1049,10 @@ pub(super) struct Components {
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
     pub(super) scroll_work: std::cell::Cell<usize>,
+    /// Culled views whose frames were laid out again
+    /// ([`Core::framing_culled`]).
+    #[cfg(test)]
+    pub(super) cull_frame_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1262,6 +1266,9 @@ pub(super) struct Components {
     /// Their views' regions, by id.
     pub(super) regions: FxHashMap<u32, super::views::RegionState>,
     pub(super) next_region: u32,
+    /// Scroll views whose children are being expanded, around what binds
+    /// a region now (`Core::bind_region`).
+    pub(super) in_scroll: u32,
     /// The JS calls Rust posts (the engine's queue, shared with the
     /// script): a call posted during a synchronous call from JS waits for
     /// its op ([`RustCall::Post`]).
@@ -1302,6 +1309,8 @@ impl Default for Components {
             reorder_batch_plans: Default::default(),
             #[cfg(test)]
             scroll_work: Default::default(),
+            #[cfg(test)]
+            cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -1392,6 +1401,7 @@ impl Default for Components {
             patches: super::views::Patches::default(),
             regions: FxHashMap::default(),
             next_region: 1,
+            in_scroll: 0,
             posts: Posts::default(),
             renders: Default::default(),
             app_classes: FxHashMap::default(),
@@ -5008,7 +5018,13 @@ impl<M: TextEngine> Core<M> {
                 out.push(e);
             }
             kind => {
-                el.kind = kind;
+                let row = match kind {
+                    ElKind::RowPlaceholder(row) => Some(row),
+                    kind => {
+                        el.kind = kind;
+                        None
+                    }
+                };
                 let part = match &el.kind {
                     ElKind::Component(c) => Part::Component(c.name),
                     ElKind::VirtualList(_) => Part::VirtualList,
@@ -5034,11 +5050,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 };
                 let prev = at.and_then(|j| old[j].take());
+                let made = prev.is_none();
                 let e = if wrapper {
                     self.reconcile_wrapper(prev, el, host, inst)
                 } else {
                     self.reconcile_node(prev, el, part, host, inst)
                 };
+                if let Some(row) = row
+                    && made
+                {
+                    self.row_placeholder(e.id, row);
+                }
                 out.push(e);
             }
         }
@@ -5616,6 +5638,18 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     pub(super) fn scrolling(&self) {}
 
+    /// One more culled view whose frame was laid out again
+    /// ([`Components::cull_frame_work`]).
+    #[cfg(test)]
+    pub(super) fn framing_culled(&self) {
+        let work = &self.components.cull_frame_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn framing_culled(&self) {}
+
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
     #[cfg(test)]
@@ -5956,7 +5990,12 @@ impl<M: TextEngine> Core<M> {
         }
         let events = self.apply_handlers(host, id, &el, old_events, EventMask::default(), inst);
         let new_children = std::mem::take(&mut el.children);
+        // What a scroll view holds is placed in it after it is expanded:
+        // its `each`s know from this that culling makes their rows.
+        let scroll = el.tag == Tag::Scroll;
+        self.components.in_scroll += u32::from(scroll);
         let children = self.reconcile_children(id, old_children, new_children, host, inst);
+        self.components.in_scroll -= u32::from(scroll);
         let list = match virtual_list {
             Some(list) => {
                 let config = list.config;
@@ -8521,7 +8560,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel();
+                    self.overlay_cancel(false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8593,8 +8632,8 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening takes it first.
-                if self.overlay_cancel() {
+                // The top overlay listening to it takes it first.
+                if self.overlay_cancel(true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -8622,7 +8661,7 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.cancel;
+                    self.components.back_gesture = !self.overlay_state.back;
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -8957,7 +8996,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.cancel,
+            enabled: rust || self.components.js_back || self.overlay_state.back,
         });
     }
 
