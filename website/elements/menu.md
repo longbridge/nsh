@@ -1,6 +1,6 @@
 ---
 title: Menu
-description: "Menu and ContextMenu with MenuItem, MenuSeparator and Submenu: a popup with cascading submenus on desktops and iPads in a regular width, a sheet with submenus in place on phones, styled by the app; MenuButton for the system's own menu, and ContextMenu's items for the system's context menu on iOS and Android."
+description: "Menu and ContextMenu with MenuItem, MenuSeparator and Submenu: a popup with cascading submenus on desktops and tablets in a regular width, a sheet with submenus in place on phones, styled by the app; MenuButton for the system's own menu, and ContextMenu's items for the system's context menu on iOS and Android."
 group: base
 demo: el-menu
 ---
@@ -9,16 +9,17 @@ demo: el-menu
 
 A menu is a list of actions its trigger opens. One structure serves every device, presented as each expects:
 
-- On the desktops, in desktop browsers and on an iPad or a touch tablet's browser whose window is regular in width, a popup at the trigger; a
+- On the desktops, in desktop browsers and on a tablet (an iPad, an Android tablet, a touch tablet's browser) whose window is regular in width, a popup at the trigger; a
   `Submenu` cascades beside its item as the pointer comes over it or presses it, its first item level with that item
   (inside the padding and border of your `popupClass`).
-- On phones and native Android tablets, and on an iPad or a tablet's browser in a compact width (Slide Over, a narrow Split View or Stage
-  Manager window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
+- On phones, and on a tablet in a compact width (an iPad's Slide Over, a narrow Split View or Stage Manager window, an
+  Android tablet's split screen or narrow freeform window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
   place of the menu's, with a row of yours leading back.
 
 An iPad follows UIKit's horizontal size class, as the system's own menus do: resizing its window across it presents
 the menu the other way. A page on a touch tablet's browser (the `pad` idiom on the web) does the same with its
-window's width, since the page cannot reliably tell an iPad from another tablet.
+window's width, since the page cannot reliably tell an iPad from another tablet, and so does an Android tablet (by its
+window's width, below 600 points compact): split screen or a narrow freeform window gets the sheet, full screen the popup.
 
 Choosing an item, a press outside, Escape, the Android back button and VoiceOver's escape gesture close it.
 
@@ -164,7 +165,8 @@ import { horizontalSizeClass, platform } from "nsh";
 // The menu is a popup here, a sheet elsewhere.
 const popup = () =>
   platform.desktop ||
-  (platform.os === "ios" && platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular");
+  (platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular" &&
+    (platform.os === "ios" || platform.os === "android" || platform.os === "web"));
 ```
 
 The popup is never taller than the room on the side it opens on, and a submenu's popup never taller than its own: a
@@ -202,7 +204,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 ```
 
 On the desktops the secondary button opens it where the pointer is. On touch screens a finger held on the trigger
-opens it: as a popup where the finger is on an iPad in a regular width, as a sheet elsewhere; the trigger's own presses and the scroll views around it keep working, and moving the finger
+opens it: as a popup where the finger is on a tablet in a regular width, as a sheet elsewhere; the trigger's own presses and the scroll views around it keep working, and moving the finger
 cancels the hold.
 
 Keyboard and screen reader users open it too. In the browser and on Linux, Shift+F10 and the Menu key on the focused trigger open

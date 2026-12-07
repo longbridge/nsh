@@ -40987,7 +40987,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     add(&mut c, 12, Tag::View, 10, &[]);
     assert_eq!(escape_bound(&mut c), Some(false));
     js_events(&mut c);
-    assert!(!c.overlay_cancel());
+    assert!(!c.overlay_cancel(true));
     assert!(js_events(&mut c).is_empty());
 
     // An overlay of the dialog's takes them.
@@ -41011,7 +41011,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     apply(&mut c, vec![listen(18)]);
     assert_eq!(escape_bound(&mut c), Some(true));
     js_events(&mut c);
-    assert!(c.overlay_cancel());
+    assert!(c.overlay_cancel(true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(18, EventKind::Cancel, EventPayload::None)),
@@ -47133,6 +47133,285 @@ fn where_a_fast_scroll_goes_next_is_made_at_once() {
     let made = created_in(&c.commit().unwrap());
     assert!(made.contains(&row(249)), "{made:?}");
     assert!(!made.contains(&row(499)), "{made:?}");
+}
+
+/// A row that grows at the end of a long column (a reply streamed in)
+/// lays the column out again each time; the culled rows before it keep
+/// their frames rather than have them laid out again for each: the culled
+/// frames laid out stay as the rows grow.
+#[test]
+fn culled_rows_keep_their_frames_while_a_row_after_them_grows() {
+    let work = |rows: u32| {
+        let mut c = culled_rows(rows, 20.0);
+        let bottom = rows as f32 * 20.0 - 100.0;
+        c.set_scroll_offset(2, point(Points::ZERO, Points(bottom)), 0);
+        for _ in 0..200 {
+            c.commit();
+            if !c.has_paced_mounts() {
+                break;
+            }
+        }
+        c.components.cull_frame_work.set(0);
+        let last = 10 + 2 * (rows - 1);
+        for n in 1..=20 {
+            let height = StyleValue::Number(20.0 + n as f32);
+            c.apply(style_op(last, &[("height", height)])).unwrap();
+            c.commit();
+        }
+        c.components.cull_frame_work.get()
+    };
+    let (few, many) = (work(1_000), work(4_000));
+    // Four times the rows: about the same work (four times, with every
+    // culled row's frame laid out again for each).
+    assert!(
+        many <= few * 3 / 2 + 20,
+        "{few} for 1,000 rows, {many} for 4,000"
+    );
+}
+
+/// The style of the group of [`rows_with_escaping_views`]: hidden or not.
+fn group(shown: bool) -> &'static [(&'static str, StyleValue<'static>)] {
+    if shown {
+        &[]
+    } else {
+        &[("display", StyleValue::Str("none"))]
+    }
+}
+
+/// A scroll view (2) of height 100 scrolled to `offset`, at pixel ratio
+/// 2, over a column (4) of rows `10 + 8 * i` as high as `heights[i]`, the
+/// first 20 in a group (6) hidden unless `shown`. Each row is static and
+/// holds a static view (`+ 1`, off a whole device pixel in it) with a view
+/// in it placed absolutely in the row's parent (`+ 2`), and a text
+/// (`+ 3`). Committed until nothing waits.
+fn rows_with_escaping_views(heights: &[f32], shown: bool, offset: f32) -> Core<FakeEngine> {
+    let settle = |c: &mut Core<FakeEngine>| {
+        for _ in 0..200 {
+            c.commit();
+            if !c.has_paced_mounts() {
+                break;
+            }
+        }
+    };
+    let mut c = core();
+    at_ratio(&mut c, 2.0);
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    ops.extend(styled_view(6, 4, group(shown)));
+    let fixed = StyleValue::Str("static");
+    for (i, &height) in heights.iter().enumerate() {
+        let row = 10 + 8 * i as NodeId;
+        let parent = if i < 20 { 6 } else { 4 };
+        ops.extend(child_view(row, parent, height, &[("position", fixed)]));
+        ops.extend(child_view(
+            row + 1,
+            row,
+            10.0,
+            &[("position", fixed), ("marginTop", StyleValue::Number(3.3))],
+        ));
+        ops.extend(child_view(
+            row + 2,
+            row + 1,
+            5.0,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Number(2.0)),
+                ("left", StyleValue::Number(4.0)),
+                ("width", StyleValue::Number(5.0)),
+            ],
+        ));
+        ops.extend([
+            Op::Create {
+                id: row + 3,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: row,
+                child: row + 3,
+                before: None,
+            },
+            Op::CreateText {
+                id: row + 4,
+                text: format!("row {i}"),
+            },
+            Op::Insert {
+                parent: row + 3,
+                child: row + 4,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    settle(&mut c);
+    c.set_scroll_offset(2, point(Points::ZERO, Points(offset)), 0);
+    settle(&mut c);
+    c
+}
+
+/// Culled views keep their frames while nothing in them is laid out anew
+/// and they move by whole device pixels: each frame, after a row grows
+/// by half a device pixel or a whole one, after a row above them grows,
+/// and after the rows around them are hidden and shown, is the frame a
+/// core laid out from the start that way gives.
+#[test]
+fn culled_frames_kept_are_those_a_new_layout_gives() {
+    let ids = || (0..200).flat_map(|i| (0..4).map(move |k| 10 + 8 * i + k));
+    let frames = |c: &Core<FakeEngine>| -> Vec<(NodeId, bool, Bounds<Points>)> {
+        ids()
+            .map(|id| {
+                let node = &c.nodes[c.key(id).unwrap() as usize];
+                (id, node.created, node.frame)
+            })
+            .collect()
+    };
+    let offset = 2_900.0;
+    let mut heights = vec![20.0; 200];
+    let mut c = rows_with_escaping_views(&heights, true, offset);
+    for (row, height, shown) in [
+        // Half a device pixel: the rows after it move by a fraction of one.
+        (150, 20.25, true),
+        // Half a device pixel more: they move by a whole one.
+        (150, 20.5, true),
+        // In the group: every row after it moves.
+        (5, 23.0, true),
+        (5, 23.0, false),
+        (5, 23.0, true),
+    ] {
+        heights[row] = height;
+        let id = 10 + 8 * row as NodeId;
+        let style = [
+            ("height", StyleValue::Number(height)),
+            ("position", StyleValue::Str("static")),
+        ];
+        c.apply(style_op(id, &style)).unwrap();
+        c.apply(style_op(6, group(shown))).unwrap();
+        for _ in 0..200 {
+            c.commit();
+            if !c.has_paced_mounts() {
+                break;
+            }
+        }
+        let fresh = rows_with_escaping_views(&heights, shown, offset);
+        let (kept, laid) = (frames(&c), frames(&fresh));
+        assert!(kept.iter().filter(|(_, made, _)| !made).count() > 600);
+        let wrong: Vec<_> = kept
+            .iter()
+            .zip(&laid)
+            .filter(|((_, _, a), (_, _, b))| a != b)
+            .take(4)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "row {row} {height} high, shown {shown}: {wrong:?}"
+        );
+    }
+}
+
+/// `cargo test --release -p nsh-core --lib bench_a_row_growing_in_a_long_scroll -- --ignored --nocapture`
+///
+/// A row of a long column in a scroll view grows a point a frame, as a
+/// reply streamed in or an image given its size does: at the end of the
+/// column, in the middle and at the start, in sight, µs a frame.
+#[test]
+#[ignore]
+fn bench_a_row_growing_in_a_long_scroll() {
+    println!("µs a frame a row grows | at the end | in the middle | at the start");
+    for rows in [1_000u32, 10_000, 50_000] {
+        let mut times = Vec::new();
+        for at in [rows - 1, rows / 2, 5] {
+            let mut c = core();
+            let mut ops = vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(480.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ];
+            for i in 0..rows {
+                let row = 10 + 4 * i;
+                ops.extend(child_view(row, 4, 20.0, &[]));
+                ops.extend([
+                    Op::Create {
+                        id: row + 1,
+                        tag: Tag::Text,
+                    },
+                    Op::Insert {
+                        parent: row,
+                        child: row + 1,
+                        before: None,
+                    },
+                    Op::CreateText {
+                        id: row + 2,
+                        text: format!("row {i}"),
+                    },
+                    Op::Insert {
+                        parent: row + 1,
+                        child: row + 2,
+                        before: None,
+                    },
+                ]);
+            }
+            apply(&mut c, ops);
+            let settle = |c: &mut Core<FakeEngine>| {
+                for _ in 0..400 {
+                    c.commit();
+                    if !c.has_paced_mounts() {
+                        break;
+                    }
+                }
+            };
+            settle(&mut c);
+            let offset = (at as f32 * 20.0 - 240.0).clamp(0.0, rows as f32 * 20.0 - 480.0);
+            c.set_scroll_offset(2, point(Points::ZERO, Points(offset)), 0);
+            settle(&mut c);
+            let frames = 100;
+            let start = std::time::Instant::now();
+            for n in 1..=frames {
+                let height = StyleValue::Number(20.0 + n as f32);
+                c.apply(style_op(10 + 4 * at, &[("height", height)]))
+                    .unwrap();
+                c.commit();
+            }
+            times.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(frames));
+        }
+        println!(
+            "{rows:>6} rows | {:>10.1} | {:>13.1} | {:>12.1}",
+            times[0], times[1], times[2]
+        );
+    }
 }
 
 #[test]
@@ -64476,12 +64755,91 @@ fn an_overlay_leaves_escape_to_focused_content_that_captures_it() {
     );
     assert_eq!(escape_bound(&mut c), Some(false));
     js_events(&mut c);
-    assert!(c.overlay_cancel());
+    assert!(c.overlay_cancel(true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(4, EventKind::Cancel, EventPayload::None)),
         "{events:?}"
     );
+}
+
+#[test]
+fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
+    // A toast stack's overlay (escape only) over a popover's: Escape is the
+    // stack's, back goes past it to the popover; with the popover gone the
+    // root no longer listens to back, and Escape is still bound.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    add(&mut c, 6, Tag::Overlay, 2, &[]);
+    let anchored = |id| {
+        overlay_prop(
+            id,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )
+    };
+    let cancels = |id, enabled| Op::Listen {
+        id,
+        event: EventKind::Cancel,
+        enabled,
+    };
+    apply(
+        &mut c,
+        vec![
+            anchored(4),
+            cancels(4, true),
+            anchored(6),
+            cancels(6, true),
+            overlay_prop(6, crate::OverlayProp::EscapeOnly(true)),
+        ],
+    );
+    let escape_bound = |c: &mut Core<FakeEngine>| -> Option<bool> {
+        let batch = c.commit()?;
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Keymap(k) => {
+                Some(k.bindings().iter().any(|b| b.id == overlay::ESCAPE_BINDING))
+            }
+            _ => None,
+        })
+    };
+    let cancelled = |c: &mut Core<FakeEngine>| -> Vec<NodeId> {
+        js_events(c)
+            .into_iter()
+            .filter(|e| e.1 == EventKind::Cancel)
+            .map(|e| e.0)
+            .collect()
+    };
+    let root_hears_back = |c: &Core<FakeEngine>| {
+        let root = c.key(ROOT_ID).unwrap();
+        c.nodes[root as usize].events.contains(EventKind::BackPress)
+    };
+    assert_eq!(escape_bound(&mut c), Some(true));
+    assert!(root_hears_back(&c), "the popover hears back");
+    js_events(&mut c);
+    assert!(c.overlay_cancel(false));
+    assert_eq!(cancelled(&mut c), [6], "Escape is the stack's");
+    assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    c.commit();
+    assert_eq!(cancelled(&mut c), [4], "back goes past the stack");
+
+    apply(&mut c, vec![cancels(4, false)]);
+    c.commit();
+    assert!(
+        !root_hears_back(&c),
+        "only the stack left: back is not listened to"
+    );
+    assert!(!c.overlay_cancel(true));
+    assert!(c.overlay_cancel(false), "Escape still is");
+    assert_eq!(cancelled(&mut c), [6]);
+
+    apply(
+        &mut c,
+        vec![overlay_prop(6, crate::OverlayProp::EscapeOnly(false))],
+    );
+    c.commit();
+    assert!(root_hears_back(&c), "back again once it hears it");
+    assert!(c.overlay_cancel(true));
+    assert_eq!(cancelled(&mut c), [6]);
 }
 
 #[test]
@@ -64520,11 +64878,11 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
     let closing = |id, closing| overlay_prop(id, crate::OverlayProp::Closing(closing));
     assert_eq!(escape_bound(&mut c), Some(true));
     js_events(&mut c);
-    assert!(c.overlay_cancel());
+    assert!(c.overlay_cancel(true));
     assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
 
     apply(&mut c, vec![closing(6, true)]);
-    assert!(c.overlay_cancel());
+    assert!(c.overlay_cancel(true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(4, EventKind::Cancel, EventPayload::None))
@@ -64538,12 +64896,12 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
         Some(false),
         "both leaving: no binding"
     );
-    assert!(!c.overlay_cancel(), "nor back");
+    assert!(!c.overlay_cancel(true), "nor back");
 
     apply(&mut c, vec![closing(6, false)]);
     assert_eq!(escape_bound(&mut c), Some(true), "taken back");
     js_events(&mut c);
-    assert!(c.overlay_cancel());
+    assert!(c.overlay_cancel(true));
     assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
 }
 

@@ -1,6 +1,6 @@
 ---
 title: Menu
-description: Menu 和 ContextMenu，配合 MenuItem、MenuSeparator 和 Submenu：桌面和常规宽度的 iPad 上是带级联子菜单的弹出层，手机上是就地展开子菜单的 sheet，样式由应用决定；ContextMenu 的 items 在 iOS 和 Android 上显示系统的上下文菜单。
+description: Menu 和 ContextMenu，配合 MenuItem、MenuSeparator 和 Submenu：桌面和常规宽度的平板上是带级联子菜单的弹出层，手机上是就地展开子菜单的 sheet，样式由应用决定；ContextMenu 的 items 在 iOS 和 Android 上显示系统的上下文菜单。
 group: base
 demo: el-menu
 ---
@@ -9,10 +9,10 @@ demo: el-menu
 
 菜单是由触发元素打开的一组操作。同一个结构适用于每种设备，并按各自的习惯呈现：
 
-- 在桌面平台、桌面浏览器，以及窗口宽度为常规（regular）的 iPad 或触屏平板浏览器上，它是触发元素处的弹出层；指针移到 `Submenu` 的条目上或按下它时，子菜单在条目旁级联展开，它的第一个条目与该条目齐平（在你的 `popupClass` 的内边距和边框之内）。
-- 在手机、原生 Android 平板，以及窗口宽度紧凑（compact）的 iPad 或平板浏览器上（侧拉、较窄的分屏或台前调度窗口），它是屏幕底部、覆盖在背景层之上的 sheet；`Submenu` 在 sheet 中就地显示它的条目，取代菜单的条目，并由你提供的一行返回上一级。
+- 在桌面平台、桌面浏览器，以及窗口宽度为常规（regular）的平板（iPad、Android 平板、触屏平板浏览器）上，它是触发元素处的弹出层；指针移到 `Submenu` 的条目上或按下它时，子菜单在条目旁级联展开，它的第一个条目与该条目齐平（在你的 `popupClass` 的内边距和边框之内）。
+- 在手机，以及窗口宽度紧凑（compact）的平板上（iPad 的侧拉、较窄的分屏或台前调度窗口，Android 平板的分屏或较窄的自由窗口），它是屏幕底部、覆盖在背景层之上的 sheet；`Submenu` 在 sheet 中就地显示它的条目，取代菜单的条目，并由你提供的一行返回上一级。
 
-iPad 跟随 UIKit 的水平尺寸类别，与系统自己的菜单一致：窗口大小跨过它时，菜单换成另一种呈现方式。触屏平板浏览器中的页面（Web 上的 `pad` idiom）按窗口宽度同样处理，因为页面无法可靠区分 iPad 和其他平板。
+iPad 跟随 UIKit 的水平尺寸类别，与系统自己的菜单一致：窗口大小跨过它时，菜单换成另一种呈现方式。触屏平板浏览器中的页面（Web 上的 `pad` idiom）按窗口宽度同样处理，因为页面无法可靠区分 iPad 和其他平板；Android 平板也按窗口宽度处理（小于 600 点为紧凑）：分屏或较窄的自由窗口是 sheet，全屏是弹出层。
 
 选择一个条目、外部按压、Escape、Android 返回键和 VoiceOver 的退出手势都会关闭它。`ContextMenu` 是同样的菜单，只是打开方式不同：
 
@@ -138,7 +138,8 @@ import { horizontalSizeClass, platform } from "nsh";
 // 菜单在这里是弹出层，其他情况下是 sheet。
 const popup = () =>
   platform.desktop ||
-  (platform.os === "ios" && platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular");
+  (platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular" &&
+    (platform.os === "ios" || platform.os === "android" || platform.os === "web"));
 ```
 
 弹出层不会高过它打开那一侧的可用空间，子菜单的弹出层也不会高过它自己的可用空间：短窗口里的长菜单会在能完整放下的一侧打开（都放不下时在空间更大的一侧），条目在弹出层里滚动，不会越界回弹或显示滚动条。按键会把移到的条目滚进视野；子菜单的条目被滚出视野后，子菜单随之关闭。sheet 同样停在状态栏下方。用 `popupClass` 在条目外面画出面板（背景、边框、阴影），这样条目滚动时面板保持不动。
@@ -171,7 +172,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 </ContextMenu>
 ```
 
-在桌面平台上，辅助按键在指针所在处打开它。在触摸屏上，手指按住触发元素会打开它：在窗口宽度为常规的 iPad 上是手指处的弹出层，其他情况下是 sheet；触发元素自己的按压和周围的滚动视图照常工作，移动手指会取消这次按住。
+在桌面平台上，辅助按键在指针所在处打开它。在触摸屏上，手指按住触发元素会打开它：在窗口宽度为常规的平板上是手指处的弹出层，其他情况下是 sheet；触发元素自己的按压和周围的滚动视图照常工作，移动手指会取消这次按住。
 
 键盘和读屏用户同样可以打开它。在浏览器和 Linux 上，触发元素获得焦点时按 Shift+F10 或菜单键即可打开。在 macOS 上，VoiceOver 的「显示菜单」操作（VO-Shift-M）可以打开它；在 Windows 上，读屏软件通过 UI Automation 的「显示上下文菜单」操作也可以打开它。这样打开时，菜单出现在触发元素下方、从它的起始边开始，键盘焦点落在第一个可用的条目上，与 WAI-ARIA 对上下文菜单的描述一致。给触发元素设置 `focusable`，键盘才能到达它。视图自己的 `onContextMenu` 可以通过 `pointerType` 区分这类打开方式：此时它为 `null`。
 
