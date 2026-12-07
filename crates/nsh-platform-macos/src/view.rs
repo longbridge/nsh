@@ -1694,7 +1694,8 @@ impl ViewObj {
     /// the app whose window it is ([`NshView::set_window_of`]). The
     /// selection's menu items and Services read the selection from it.
     fn content_surface(&self) -> Option<std::rc::Rc<Surface>> {
-        self.surface().or_else(|| self.ivars().window.borrow().upgrade())
+        self.surface()
+            .or_else(|| self.ivars().window.borrow().upgrade())
     }
 
     /// The surface an event reaching this view goes to, when it is a root:
