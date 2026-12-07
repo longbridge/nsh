@@ -114,7 +114,6 @@ const HELPERS: &[&str] = &[
     "cond",
     "each",
     "merge",
-    "setup",
     "metaUrl",
     "ref",
 ];
@@ -155,7 +154,8 @@ fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
 }
 
 /// Compiles the JSX of `program` (TypeScript already removed; `scoping`
-/// its scopes). `prologue` is JS run first (the entry's setup). Errors come
+/// its scopes). `prologue` is JS run first (the entry's imports of the
+/// modules that set the runtime up). Errors come
 /// back rendered with a code frame of `source`.
 pub(crate) fn transform<'a>(
     allocator: &'a Allocator,
@@ -181,24 +181,20 @@ pub(crate) fn transform<'a>(
     if let Some(err) = compiler.errors.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
     }
-    let mut head = String::new();
-    if let Some(prologue) = prologue {
-        compiler.used[helper("setup")] = true;
-        head.push_str(prologue);
-    }
     let imports: Vec<String> = HELPERS
         .iter()
         .zip(compiler.used)
         .filter(|(_, used)| *used)
         .map(|(name, _)| format!("{name} as _${name}"))
         .collect();
-    if imports.is_empty() {
+    if imports.is_empty() && prologue.is_none() {
         return Ok(());
     }
-    let text = format!(
-        "import {{ {} }} from \"nsh:rt\";\n{head}",
-        imports.join(", ")
-    );
+    let mut text = String::new();
+    if !imports.is_empty() {
+        text = format!("import {{ {} }} from \"nsh:rt\";\n", imports.join(", "));
+    }
+    text.push_str(prologue.unwrap_or_default());
     let text = allocator.alloc_str(&text);
     let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
     if let Some(err) = parsed.diagnostics.into_iter().next() {
