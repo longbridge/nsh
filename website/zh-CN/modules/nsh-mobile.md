@@ -131,7 +131,7 @@ fn sections() -> impl IntoElement {
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | 标签的标题，屏幕阅读器会读出它。 |
 | `icon` | `.icon(name)`、`.icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签的图标。字符串是平台对它的称呼：iOS 上是 [SF Symbol](https://developer.apple.com/sf-symbols/)（`"house"`），Android 上是应用的 drawable（`nsh.json` 旁的 `android/res/drawable/home.xml` 写作 `"home"`，`"android:ic_menu_search"` 是系统的）。`nsh package --target android` 会把 `android/res/` 编译进 APK，目录结构与 Gradle 模块的 `src/main/res/` 相同（矢量 drawable、按密度放置的 PNG）；`nsh run` 的开发宿主只有系统的。用 `platform.select` 按平台选择。`<Icon svg={markup} />` 是一份 SVG 文档，在两个平台上相同（见下文）；`<Icon symbol="house" />` 与 `"house"` 相同。 |
-| `selectedIcon` | `.selected_icon(name)`、`.selected_icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签被选中时的图标，写法与 `icon` 相同，例如线框图标对应的实心图标。选中变化时由标签栏自己切换两者，`items` 保持不变。不设置（默认）时两种状态都显示 `icon`。 |
+| `selectedIcon` | `.selected_icon(name)`、`.selected_icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签被选中时的图标，写法与 `icon` 相同，例如线框图标对应的实心图标。选中变化时由标签栏自己切换两者，`items` 保持不变。不设置（默认）时两种状态都显示 `icon`。只设置 `selectedIcon` 而没有 `icon` 的标签，未选中时不显示图标。 |
 | `badge` | `.badge(text)` | `string` | 标签的角标：一段文字，例如 `"3"` 或 `"New"`，或者 `""` 表示没有文字的角标；不设置（默认）则不显示。采用系统的角标外观，屏幕阅读器会随标签的标题读出它：它的文字；`""` 则读出系统对没有文字的角标的说法（VoiceOver 的；在 Android 上是系统的“新通知”，使用设备的语言）。 |
 
 `Icon` 描述标签的图标：平台符号（`symbol`）或 SVG 文档（`svg`）。标签栏按屏幕像素密度把 SVG 绘制到图标区域（iOS 为 24 pt，Android 为 24 dp），并像对待符号一样，根据选中状态和当前外观按图标的透明度着色。`Icon` 不接受尺寸或颜色，两者都由标签栏决定。它只用作标签的图标，在其他位置不渲染任何内容。

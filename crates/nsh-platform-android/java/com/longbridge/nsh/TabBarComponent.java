@@ -28,8 +28,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -264,9 +266,10 @@ final class TabBarComponent implements NshComponent {
         bar.removeAllViews();
         items.clear();
         Map<String, Bitmap> drawn = new HashMap<>();
-        // Each SVG not drawn yet, and the icon of a tab it fills in once drawn.
+        // Each SVG not drawn yet, the icon of a tab it fills in once drawn, and that tab.
         List<String> documents = new ArrayList<>();
         List<Consumer<Bitmap>> targets = new ArrayList<>();
+        List<Item> owners = new ArrayList<>();
         if (tabs != null) {
             for (int i = 0; i < tabs.size(); i++) {
                 Object tab = tabs.get(i);
@@ -277,29 +280,29 @@ final class TabBarComponent implements NshComponent {
                         selectedSvg.isEmpty() && selectedIcon.isEmpty() ? null : selectedIcon,
                         fields.get("badge") instanceof String ? (String) fields.get("badge") : null);
                 String svg = string(fields.get("svg"));
-                if (svg.isEmpty()) {
-                    item.setIcon(null);
-                } else if (svgIcons.containsKey(svg)) {
-                    Bitmap icon = svgIcons.get(svg);
-                    drawn.put(svg, icon);
-                    item.setIcon(icon);
-                } else {
-                    // Keep the named fallback visible while the SVG is being drawn.
-                    item.setIcon(null);
-                    documents.add(svg);
-                    targets.add(item::setIcon);
+                if (!svg.isEmpty()) {
+                    if (svgIcons.containsKey(svg)) {
+                        item.svgIcon = svgIcons.get(svg);
+                        drawn.put(svg, item.svgIcon);
+                    } else {
+                        // Keep the named fallback visible while the SVG is being drawn.
+                        documents.add(svg);
+                        targets.add(icon -> item.svgIcon = icon);
+                        owners.add(item);
+                    }
                 }
                 if (!selectedSvg.isEmpty()) {
                     if (svgIcons.containsKey(selectedSvg)) {
-                        Bitmap icon = svgIcons.get(selectedSvg);
-                        drawn.put(selectedSvg, icon);
-                        item.setSelectedIcon(icon);
+                        item.selectedSvgIcon = svgIcons.get(selectedSvg);
+                        drawn.put(selectedSvg, item.selectedSvgIcon);
                     } else {
                         // Its named fallback (else the icon) shows while it is being drawn.
                         documents.add(selectedSvg);
-                        targets.add(item::setSelectedIcon);
+                        targets.add(icon -> item.selectedSvgIcon = icon);
+                        owners.add(item);
                     }
                 }
+                item.showIcon();
                 items.add(item);
                 bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
@@ -314,10 +317,16 @@ final class TabBarComponent implements NshComponent {
             iconLoad = images.loadSvgIcons(documents.toArray(new String[0]), px(ICON_DP), icons -> {
                 if (generation != iconGeneration) return;
                 iconLoad = null;
+                // A tab whose two SVGs both arrive shows them once.
+                Set<Item> filled = new LinkedHashSet<>();
                 for (int i = 0; i < icons.length; i++) {
                     svgIcons.put(documents.get(i), icons[i]);
-                    if (icons[i] != null) targets.get(i).accept(icons[i]);
+                    if (icons[i] != null) {
+                        targets.get(i).accept(icons[i]);
+                        filled.add(owners.get(i));
+                    }
                 }
+                for (Item item : filled) item.showIcon();
             });
         }
     }
@@ -665,23 +674,13 @@ final class TabBarComponent implements NshComponent {
             addView(label, lp);
         }
 
-        void setIcon(Bitmap svg) {
-            svgIcon = svg;
-            showIcon();
-        }
-
-        void setSelectedIcon(Bitmap svg) {
-            selectedSvgIcon = svg;
-            showIcon();
-        }
-
         /**
          * Shows its icon, and with a selected icon both as one drawable that picks by the selected state, which the
          * tab passes down to its views ({@link #setSelected}): the selection changes the icon with no new items.
          * A selected icon that is not there yet (its SVG being drawn with no named fallback) or cannot be found
          * leaves the icon for both states.
          */
-        private void showIcon() {
+        void showIcon() {
             if (selectedIconName == null) {
                 if (svgIcon != null) {
                     icon.setImageBitmap(svgIcon);

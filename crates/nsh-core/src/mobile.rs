@@ -145,7 +145,8 @@ pub struct TabBarItem {
     /// swaps the two as the selection moves, with no new `items`. `None`
     /// (the default) keeps `icon` for both states; while its SVG is being
     /// drawn, or if it cannot be drawn and has no named fallback, the
-    /// selected tab shows `icon`.
+    /// selected tab shows `icon`. Without an `icon` the tab shows no icon
+    /// while it is not selected.
     #[prop(skip_none)]
     pub selected_icon: Option<TabIcon>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
