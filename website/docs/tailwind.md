@@ -98,6 +98,7 @@ Rust components (`nsh/base`'s and those of an app's own crate) accept `class` an
 | `sm:`, `md:`, `lg:`, `xl:`, `2xl:` | The window is at least 640, 768, 1024, 1280, 1536 points wide | `.style_when(\|\| window().width >= px(768.0), \|s\| ..)` |
 | `max-sm:`, `max-md:`, ... | The window is narrower than the breakpoint | The same, with `<` |
 | `min-[600px]:`, `max-[600px]:` | Arbitrary breakpoints | The same |
+| `@sm:`, `@md:`, ... `@7xl:`, `@max-md:`, `@[480px]:`, `@max-[480px]:` | The nearest ancestor `@container` is at least (`@max-*`: narrower than) 384, 448, ... 1280 points wide on its content box ([container queries](#container-queries)) | `.on_layout(..)` and a width signal |
 | `portrait:`, `landscape:` | The window's orientation | `window().width > window().height` |
 | `ios:`, `android:`, `web:` | The platform | `.when(os() == Os::Ios, \|v\| ..)` |
 | `terminal:` | Drawn in a terminal | `.when(idiom() == Idiom::Terminal, \|v\| ..)` |
@@ -156,6 +157,21 @@ view()
 
 Breakpoints compare against the window (the surface NSH renders into), not the device: in an iPad split view or a resizable window, they follow the window's width, as `window()` does.
 
+### Container queries
+
+A component in a split pane, a dock or a resizable sidebar is as wide as its container, not the window. Mark the container with `@container` and style its descendants with `@` variants, as in Tailwind 4:
+
+```tsx
+<View class="@container flex-1">
+  <View class="flex-col gap-2 @md:flex-row @max-[320px]:gap-1">{/* ... */}</View>
+</View>
+```
+
+- The sizes are Tailwind's container scale: `@3xs` 256, `@2xs` 288, `@xs` 320, `@sm` 384, `@md` 448, `@lg` 512, `@xl` 576, `@2xl` 672, `@3xl` 768, `@4xl` 896, `@5xl` 1024, `@6xl` 1152, `@7xl` 1280 points, plus `container` sizes from the [theme](#theme). `@min-*` is the same as `@*`; `@[480px]:` and `@max-[30rem]:` take any width.
+- The width is the container's content box (its width less padding and borders), as laid out. A query reads the nearest ancestor `@container`; name one with `@container/sidebar` and query it with `@md/sidebar:`. Without such a container, the query does not match.
+- `@` variants are ordered after the window breakpoints, `@max-*` widest first, then `@*` narrowest first.
+- NSH resolves the classes again after the layout that changed the container's width and lays out again in the same frame, so no frame shows the old style. Give the container a width that does not come from its content (`flex-1`, `w-*`, a stretched child): if its own width follows what its descendants' `@` classes change, NSH resolves them once per frame and keeps that result until the container's next resize, where CSS's `container-type: inline-size` forbids the loop instead.
+
 ## What differs from Tailwind on the web
 
 - **Units are points.** `p-4` (`.p_4()`) is 16 points (1 spacing step = 4pt, 1rem = 16pt). Arbitrary values in `px` are points too: `p-[13px]` (`.p(px(13.0))`) is 13pt.
@@ -198,7 +214,7 @@ With this theme, `bg-brand-500`, `text-brand` (the `DEFAULT` shade), `border-ink
 | `spacing` | Points per spacing step (default 4) | `p-*`, `m-*`, `gap-*`, `w-*`, ... |
 | `rem` | Points per `rem` in arbitrary values (default 16) | |
 | `breakpoints` | Points | `name:` variants |
-| `container` | Points | `max-w-*` sizes |
+| `container` | Points | `max-w-*` sizes and `@name:` container queries |
 | `fontSize` | Points, or `[size, lineHeight]` with the line height a multiple of the size | `text-*` |
 | `fontWeight` | 1–1000 | `font-*` |
 | `fontFamily` | A family name (a system family or an [imported font's](./fonts.md) name) | `font-*` |

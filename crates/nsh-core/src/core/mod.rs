@@ -1686,6 +1686,9 @@ pub struct Core<M: TextEngine> {
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
+    /// The `@container` views, with the content width their descendants'
+    /// `@md:` classes were last resolved at (`Core::sync_containers`).
+    containers: Vec<classes::Container>,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The views whose lists' sticky cells changed in this commit.
@@ -2174,6 +2177,7 @@ impl<M: TextEngine> Core<M> {
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
             placeholders_resized: false,
+            containers: Vec::new(),
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
@@ -4153,6 +4157,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.pace_commit();
         self.sync_quit_requests();
+        for c in &mut self.containers {
+            c.seen.clear();
+        }
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4169,6 +4176,8 @@ impl<M: TextEngine> Core<M> {
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
+                // Views queried by `@md:` classes that changed size.
+                && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
                 // Rust rows culling asked for are made in this batch.
                 && self.rust_asked.is_empty()
@@ -8616,6 +8625,9 @@ impl<M: TextEngine> Core<M> {
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
         self.groups_changed(child, parent);
+        if !self.containers.is_empty() {
+            self.container_moved(child);
+        }
         let child_node = &self.nodes[child as usize];
         if child_node
             .classes

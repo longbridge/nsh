@@ -98,6 +98,7 @@ Rust 组件（`nsh/base` 的以及应用自己 crate 中的组件）在 TSX 中�
 | `sm:`、`md:`、`lg:`、`xl:`、`2xl:` | 窗口宽度至少为 640、768、1024、1280、1536 点 | `.style_when(\|\| window().width >= px(768.0), \|s\| ..)` |
 | `max-sm:`、`max-md:` ... | 窗口宽度小于该断点 | 同上，使用 `<` |
 | `min-[600px]:`、`max-[600px]:` | 任意断点 | 同上 |
+| `@sm:`、`@md:` ... `@7xl:`、`@max-md:`、`@[480px]:`、`@max-[480px]:` | 最近的祖先 `@container` 内容区宽度至少为（`@max-*`：小于）384、448 ... 1280 点（[容器查询](#容器查询)） | `.on_layout(..)` 加宽度 signal |
 | `portrait:`、`landscape:` | 窗口方向 | `window().width > window().height` |
 | `ios:`、`android:`、`web:` | 平台 | `.when(os() == Os::Ios, \|v\| ..)` |
 | `terminal:` | 在终端中绘制 | `.when(idiom() == Idiom::Terminal, \|v\| ..)` |
@@ -156,6 +157,21 @@ view()
 
 断点比较的是窗口（NSH 渲染所在的表面）而不是设备：在 iPad 分屏或可调整大小的窗口中，它们跟随窗口宽度变化，`window()` 也是如此。
 
+### 容器查询
+
+放在分栏、停靠面板或可调宽度侧栏里的组件，宽度取决于容器而不是窗口。用 `@container` 标记容器，后代用 `@` 变体设置样式，与 Tailwind 4 相同：
+
+```tsx
+<View class="@container flex-1">
+  <View class="flex-col gap-2 @md:flex-row @max-[320px]:gap-1">{/* ... */}</View>
+</View>
+```
+
+- 尺寸沿用 Tailwind 的容器刻度：`@3xs` 256、`@2xs` 288、`@xs` 320、`@sm` 384、`@md` 448、`@lg` 512、`@xl` 576、`@2xl` 672、`@3xl` 768、`@4xl` 896、`@5xl` 1024、`@6xl` 1152、`@7xl` 1280 点，以及[主题](#主题)里的 `container` 尺寸。`@min-*` 与 `@*` 相同；`@[480px]:`、`@max-[30rem]:` 可写任意宽度。
+- 宽度取容器布局后的内容区（宽度减去内边距和边框）。查询读取最近的祖先 `@container`；用 `@container/sidebar` 命名容器，用 `@md/sidebar:` 查询它。找不到这样的容器时查询不匹配。
+- `@` 变体排在窗口断点之后：先 `@max-*`（由宽到窄），再 `@*`（由窄到宽）。
+- 容器宽度变化后，NSH 在同一帧内重新解析类名并再次布局，不会有一帧显示旧样式。容器宽度应来自外部（`flex-1`、`w-*`、被拉伸的子视图），不要由内容决定：如果容器自身宽度随后代 `@` 类名的变化而变化，NSH 每帧只重新解析一次，结果保留到容器下次改变尺寸；CSS 则用 `container-type: inline-size` 直接禁止这种循环。
+
 ## 与 Web 上的 Tailwind 的差异
 
 - **单位是点（point）。** `p-4`（`.p_4()`）是 16 点（1 个间距步长 = 4pt，1rem = 16pt）。以 `px` 写的任意值也按点计算：`p-[13px]`（`.p(px(13.0))`）就是 13pt。
@@ -198,7 +214,7 @@ view()
 | `spacing` | 每个间距步长的点数（默认 4） | `p-*`、`m-*`、`gap-*`、`w-*` 等 |
 | `rem` | 任意值中每个 `rem` 的点数（默认 16） | |
 | `breakpoints` | 点 | `name:` 变体 |
-| `container` | 点 | `max-w-*` 尺寸 |
+| `container` | 点 | `max-w-*` 尺寸和 `@name:` 容器查询 |
 | `fontSize` | 点，或 `[size, lineHeight]`，行高为字号的倍数 | `text-*` |
 | `fontWeight` | 1–1000 | `font-*` |
 | `fontFamily` | 字体族名（系统字体族或[导入字体](./fonts.md)的名称） | `font-*` |
