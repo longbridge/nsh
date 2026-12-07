@@ -2377,6 +2377,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderSize(
     ui.shaders.wants_frame().into()
 }
 
+/// Shader view `id`'s frames go to `surface` (its `TextureView`'s
+/// `Surface`) with no read-back, or are read back again (null). Whether they
+/// are presented to it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_shaderWindow(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    surface: JObject<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let window = if surface.is_null() {
+        None
+    } else {
+        match crate::shader::NativeWindow::from_surface(&env, &surface) {
+            Some(w) => Some(w),
+            None => return false.into(),
+        }
+    };
+    let mut ui = host.ui.lock().expect("ui");
+    ui.shaders.set_window(id as u32, window).into()
+}
+
 /// Keeps the virtual list rows holding nodes `ids` rendered wherever they
 /// scroll (a text selection's ends); none lets go.
 #[unsafe(no_mangle)]
