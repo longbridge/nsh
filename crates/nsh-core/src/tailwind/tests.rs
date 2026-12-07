@@ -556,6 +556,16 @@ fn typography() {
     );
     assert_eq!(s.text.decoration_color, Some(Color(0xfb2c_36ff)));
     assert_eq!(s.text.text_align, Some(crate::style::TextAlign::Center));
+    // Tailwind's CSS: `-webkit-font-smoothing: antialiased`, and `auto`
+    // for `subpixel-antialiased`.
+    assert_eq!(
+        styled("antialiased").text.font_smoothing,
+        Some(crate::FontSmoothing::Antialiased)
+    );
+    assert_eq!(
+        styled("subpixel-antialiased").text.font_smoothing,
+        Some(crate::FontSmoothing::Auto)
+    );
     assert!(
         s.text
             .font_variant
@@ -1783,7 +1793,8 @@ fn classes_without_a_native_meaning_are_unknown() {
         "p-1/2 p-full px-1/3 m-full m-1/2 -m-full mt-1/4 gap-1/2 gap-full gap-x-full space-y-1/2",
     );
     all_unknown("z-1.5 z-[1.5] -z-auto inset-shadow");
-    // What stays: rendering hints, negatives and fractions Tailwind has.
+    // What stays: rendering hints, `antialiased` / `subpixel-antialiased`
+    // (`fontSmoothing`), negatives and fractions Tailwind has.
     assert_eq!(
         unknown(
             "antialiased subpixel-antialiased box-border isolation-auto appearance-none appearance-auto will-change-transform will-change-[opacity] md:antialiased"

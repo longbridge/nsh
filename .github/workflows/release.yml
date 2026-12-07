@@ -1,5 +1,11 @@
 name: NSH distribution
 on:
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: Publish the latest NSH main as nightly
+        type: boolean
+        default: true
   push:
     tags: ["v*"]
   release:
@@ -16,5 +22,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.NATIVE_SHELL_DISPATCH_TOKEN }}
           TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
-          NIGHTLY: ${{ github.event_name == 'release' }}
+          NIGHTLY: ${{ github.event_name == 'release' || inputs.nightly }}
         run: gh workflow run nsh.yml -R native-shell/publisher --ref main -f tag="$TAG" -f nightly="$NIGHTLY"
