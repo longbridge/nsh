@@ -246,6 +246,17 @@ impl RichEditorSelection {
     }
 }
 
+/// How [`RichEditorApi::scroll_to_pos`] places a document position.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+#[prop(exact)]
+pub struct RichEditorScrollOptions {
+    /// Vertical alignment in the viewport. Defaults to `"nearest"`.
+    pub block: Option<ScrollAlignment>,
+    /// Whether to animate the scroll. Defaults to `true`.
+    pub animated: Option<bool>,
+}
+
 /// A table's row or column asking for its menu (`onTableMenu`): its handle
 /// was pressed and let go without dragging, after the press selected that
 /// row or column. A drag moves the row or column instead and reports nothing.
@@ -277,6 +288,12 @@ pub enum RichEditorEvent {
         /// The full flow extent in points.
         content_size: Size<Points>,
     },
+    /// The editor's vertical scroll offset, scrollable content size, or viewport
+    /// size changed. First reports once the viewport is laid out. Sizes and
+    /// offsets are in points. The scrollable size includes content padding and
+    /// fills at least the viewport.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
     /// A table moved inside its horizontal viewport. Content overlays may need to reposition.
     TableScroll,
     /// The document changed.
@@ -342,6 +359,33 @@ impl RichEditorApi {
     /// The selection.
     pub fn selection(&self) -> RichEditorSelection {
         RichEditorSelection::of(&self.rv.session.state())
+    }
+
+    /// The current offset of the editor's scroll view, in points. Its `x` is zero.
+    pub fn scroll_offset(&self) -> Point<Points> {
+        Point::new(Points::ZERO, self.rv.scrolled.get())
+    }
+
+    /// Scrolls to the vertical part of `offset` in points, within the scrollable
+    /// range. The scroll animates by default.
+    pub fn scroll_to(&self, offset: Point<Points>, animated: Option<bool>) {
+        self.rv.scroll_to_offset(offset.y, animated.unwrap_or(true));
+    }
+
+    /// Scrolls the editor to document position `pos` without changing the selection.
+    /// Text positions use their line and block starts use the block's bounds.
+    /// Positions outside the document's range log a warning.
+    pub fn scroll_to_pos(&self, pos: u32, options: Option<RichEditorScrollOptions>) {
+        self.rv
+            .scroll_to_pos(pos as usize, options.unwrap_or_default());
+    }
+
+    /// Estimated bounds of the unmounted top-level block containing `pos`, in
+    /// content coordinates. Returns `null` when the block is mounted or `pos`
+    /// is outside the document. Use the session's `nodeRect` for laid-out nodes.
+    pub fn estimated_node_rect(&self, pos: u32) -> Option<Bounds<Points>> {
+        let index = render::unmounted_block_index(&self.rv, pos as usize)?;
+        Some(render::estimate_block_rect(&self.rv, index))
     }
 
     /// Replaces the document with `doc` (ProseMirror's JSON), as a change

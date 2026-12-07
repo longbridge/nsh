@@ -97,6 +97,11 @@ fn rect(b: Bounds<Points>) -> View {
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let scroll_ref = rv.scroll;
+    watch_scroll(
+        move || scroll_ref.node(),
+        move |e| scroll_rv.scroll_reported(e),
+    );
     let desktop = is_desktop();
     // On a touch screen the selection's handles hang their knobs past the
     // text, above the first line and below the last: the root does not
@@ -128,11 +133,6 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                 // The editor's own taps keep its keyboard (Android's scroll
                 // views dismiss it on a tap otherwise).
                 .keyboard_taps(KeyboardTaps::Always)
-                .on_scroll(move |e: &ScrollEvent| {
-                    scroll_rv.scroll_y.set(e.offset.y);
-                    scroll_rv.scrolled.set(e.offset.y);
-                    scroll_rv.viewport.set(e.size);
-                })
                 .on_layout(move |b: &Bounds<Points>| {
                     layout_rv.viewport.set(b.size);
                     // The viewport moving moves the content on the page
@@ -598,7 +598,7 @@ fn details_label(node: &Node) -> String {
 /// Documents with more top-level blocks than this mount only those near
 /// the viewport (the code `Editor` and `List` do the same); shorter ones
 /// mount every block.
-const WINDOWED_BLOCKS: usize = 300;
+pub(super) const WINDOWED_BLOCKS: usize = 300;
 
 /// The viewport heights mounted above and below the visible part.
 const OVERSCAN: f32 = 1.5;
@@ -617,11 +617,13 @@ struct Window {
     below: f32,
 }
 
-/// Where the top-level blocks are, from their last measured frames
-/// (estimated from the measured ones where never mounted): the window of
-/// those within [`OVERSCAN`] viewports of the visible part, and the
-/// selection's blocks, so the caret's geometry is always there.
-fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f32> {
+/// Top-level block heights plus the estimated gap between blocks. Blocks
+/// without frames use the average height of measured blocks.
+fn block_pitches(
+    geo: &super::geometry::Geometry,
+    items: &[BlockItem],
+    mounted: (usize, usize),
+) -> (Vec<f32>, f32) {
     // Each block's frame, looked up once.
     let frames: Vec<Option<&Bounds<Points>>> = items
         .iter()
@@ -632,14 +634,17 @@ fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f3
                 .map(|(_, b)| b)
         })
         .collect();
-    // The gap between blocks (their margins, the box's gap), from
-    // neighbours measured in one layout.
+    // Sample gaps only between mounted neighbours. Cached frames still give
+    // heights, but their origins come from different spacer heights.
+    let pairs = mounted.0..mounted.1.saturating_sub(1);
     let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
     for (i, frame) in frames.iter().enumerate() {
         if let Some(b) = frame {
             sum += b.size.height.0;
             count += 1;
-            if let Some(next) = frames.get(i + 1).copied().flatten() {
+            if pairs.contains(&i)
+                && let Some(next) = frames.get(i + 1).copied().flatten()
+            {
                 let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
                 if (0.0..200.0).contains(&gap) {
                     gaps += gap;
@@ -654,10 +659,11 @@ fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f3
     } else {
         0.0
     };
-    frames
+    let pitches = frames
         .iter()
         .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect()
+        .collect();
+    (pitches, gap)
 }
 
 fn block_index_at(
@@ -665,15 +671,11 @@ fn block_index_at(
     items: &[BlockItem],
     pos: usize,
 ) -> Option<usize> {
-    let holds = |i: usize| {
-        let it: &BlockItem = &items[i];
-        tree.pos(it.id)
-            .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
-    };
-    let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
-    next.checked_sub(1)
-        .filter(|&i| holds(i))
-        .or_else(|| (next < items.len() && holds(next)).then_some(next))
+    // At a shared boundary the position names the start of the next block.
+    let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p <= pos));
+    let index = next.checked_sub(1)?;
+    let item = &items[index];
+    (pos <= tree.pos(item.id)? + item.node.node_size()).then_some(index)
 }
 
 fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
@@ -687,9 +689,11 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
             below: 0.0,
         };
     }
-    let pitches = {
+    let (pitches, inset) = {
         let geo = rv.geo.borrow();
-        block_pitches(&geo, items)
+        let (pitches, _) = block_pitches(&geo, items, rv.mounted_window.get());
+        let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
+        (pitches, inset)
     };
     let size = rv.viewport.get();
     let resizing = rv.window_resizing(size);
@@ -698,7 +702,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     } else {
         1000.0
     };
-    let scroll_y = rv.scroll_y.get().0;
+    let scroll_y = (rv.scroll_y.get() - inset.y).0;
     let top = scroll_y - viewport * OVERSCAN;
     let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
@@ -759,10 +763,9 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
 }
 
-/// Estimated `(y, height)` of the top-level block containing `pos` when a
-/// windowed document has not mounted that block yet. Checks the renderer's
-/// cached window range in O(log N) and only computes pitches when outside it.
-pub(super) fn unmounted_block_span(rv: &Rv, pos: usize) -> Option<(Points, Points)> {
+/// Index of the top-level block containing `pos` when it is outside the window.
+/// Cached frames of such blocks can supply heights but their origins are stale.
+pub(super) fn unmounted_block_index(rv: &Rv, pos: usize) -> Option<usize> {
     let tree = rv.tree.borrow();
     let items = tree.children.get(&DOC)?;
     if items.len() <= WINDOWED_BLOCKS {
@@ -770,13 +773,25 @@ pub(super) fn unmounted_block_span(rv: &Rv, pos: usize) -> Option<(Points, Point
     }
     let idx = block_index_at(&tree, items, pos)?;
     let (start, end) = rv.mounted_window.get();
-    if idx >= start && idx < end {
-        return None;
-    }
+    (!(start..end).contains(&idx)).then_some(idx)
+}
+
+/// Estimated bounds of an unmounted top-level block, in the content box.
+/// The space between blocks counts toward the origin but not the height.
+pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
+    let tree = rv.tree.borrow();
+    let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let pitches = block_pitches(&geo, items);
-    let y: f32 = pitches[..idx].iter().sum();
-    Some((px(y), px(pitches[idx])))
+    let (pitches, gap) = block_pitches(&geo, items, rv.mounted_window.get());
+    let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
+    let y: f32 = pitches[..index].iter().sum();
+    Bounds::new(
+        Point::new(inset.x, inset.y + px(y)),
+        Size::new(
+            rv.document_size.get_untracked().width,
+            px(pitches[index] - gap),
+        ),
+    )
 }
 
 /// The document's blocks: every one, or, in a long document, those near
@@ -2808,7 +2823,7 @@ impl Rv {
         let was = geo.frames.insert(id, (parent, frame));
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
-            self.doc_frames_rev.update(|r| *r += 1);
+            self.document_frames_changed();
         }
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
@@ -2823,6 +2838,9 @@ impl Rv {
         }
         geo.insets.insert(id, origin);
         drop(geo);
+        if id == DOC {
+            self.document_frames_changed();
+        }
         self.table_moved(id, None);
         self.layout_rev.update(|r| *r += 1);
     }

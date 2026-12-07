@@ -5693,6 +5693,22 @@ expect Width: true
 covers [events] onContentSizeChange
 covers [nsh/base] createRichEditor
 
+# base-rich-editor-scroll
+tap id:case-base-rich-editor-scroll
+expect Viewport 280 × 120
+expect Scrollable true
+expect Offset 0
+scroll scroll:text:"Block 0" 0 96
+expect Offset 96
+tap text:Read estimate
+expect Estimate true
+log Read offset 0,96
+tap text:Resize editor
+expect Viewport 280 × 156
+tap text:Grow document
+expect Document grew true
+covers [events] onScroll
+
 # base-dock-tab-scroll
 # The tabs do not fit the bar: they are in a scroll view as wide as the
 # bar, and the tab the ref displays stays the displayed one.

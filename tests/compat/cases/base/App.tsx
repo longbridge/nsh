@@ -50,6 +50,7 @@ import BaseTable from "./base-table";
 import BaseRadio from "./base-radio";
 import BaseResizable from "./base-resizable";
 import BaseRichEditorContentSize from "./base-rich-editor-content-size";
+import BaseRichEditorScroll from "./base-rich-editor-scroll";
 import BaseRichEditorExtensions from "./base-rich-editor-extensions";
 import BaseRichEditorAccessory from "./base-rich-editor-accessory";
 import BaseRichEditorComposition from "./base-rich-editor-composition";
@@ -147,6 +148,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-radio": BaseRadio,
   "base-resizable": BaseResizable,
   "base-rich-editor-content-size": BaseRichEditorContentSize,
+  "base-rich-editor-scroll": BaseRichEditorScroll,
   "base-rich-editor-extensions": BaseRichEditorExtensions,
   "base-rich-editor-composition": BaseRichEditorComposition,
   "base-rich-editor-accessory": BaseRichEditorAccessory,

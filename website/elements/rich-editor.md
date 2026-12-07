@@ -119,6 +119,23 @@ document scrolls in. A chat composer is an editor with a `maxHeight` and no heig
 the viewport and excluding the `content` part's padding. It stays independent of a fixed viewport height.
 Scrolling does not report a change; use `onScroll` for the offset.
 
+### Scrolling
+
+Use `onScroll={({ offset, contentSize, size }) => …}` to follow the reading position. It reports after the first
+layout and whenever the offset, scrollable content size, or viewport size changes. All three are in points.
+`offset.x` is zero. `contentSize` includes the `content` padding and spans at least the viewport.
+
+| Ref method | Description |
+| --- | --- |
+| `scrollOffset()` | Resolves to the current offset. Save it to restore the reading position later. |
+| `scrollTo(offset, animated?)` | Scrolls to the `y` coordinate of the offset, within the scrollable range. |
+| `scrollToPos(pos, options?)` | Scrolls to a ProseMirror document position without changing the selection. Align the block or line with `block: "start"`, `"center"`, `"end"`, or `"nearest"` (the default). |
+| `estimatedNodeRect(pos)` | Resolves to the estimated bounds of the top-level block containing `pos` when the block is unmounted. It returns `null` for mounted blocks and positions outside the document. Bounds use content coordinates, like the session's `nodeRect`. |
+
+Both scroll commands animate by default. Pass `false` as the second argument to `scrollTo`, or set
+`animated: false` in `scrollToPos` options, to move immediately. A position in a long document can be revealed
+before its block has been laid out.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the

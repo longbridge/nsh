@@ -162,10 +162,9 @@ restyles.
 Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view mounts only the top-level blocks within
 1.5 viewports of the visible part, in steps of 16, plus the ones the selection is in when they are near, between two
 spacers whose heights come from the blocks' last measured frames (the measured average where a block was never
-mounted). Shorter documents mount every block as before. Positions in unmounted blocks have no geometry until scrolling
-(or scrolling to the caret, which edits do) mounts them. The window is computed again when the document, the selection,
-the scroll offset or the viewport changes, or a top-level block's frame does (`doc_frames_rev`); the frames of the blocks
-inside them (a table's cells) and texts' lines, which change far more often, leave it standing.
+mounted). Shorter documents mount every block. The window follows document changes, the selection, the scroll offset,
+and the viewport. It takes new top-level frames and the content inset together after layout (`doc_frames_rev`).
+Gap estimates use adjacent mounted blocks, whose frames share the same spacers.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
@@ -178,6 +177,16 @@ offscreen blocks and independent of the viewport's minimum height; it excludes t
 Scrolling does not report (`onScroll` does). The event stops at idle and its pending task is canceled with the view.
 Rust uses `RichEditor::on_content_size_change`, whose listener receives
 `RichEditorEvent::ContentSizeChange { content_size }`.
+
+Scrolling uses the core's `watch_scroll` on the editor's vertical scroll view. `onScroll` reports its offset,
+scrollable content size, and viewport once laid out and whenever they change. The scrollable size includes the
+content box's padding and minimum viewport height.
+
+`RichEditorApi` addresses one view even when multiple views show the same session. `scroll_to` queues an offset
+and `scroll_to_pos` queues a document position. Both use the same post-layout scheduling as caret reveal.
+`scroll_to_pos` uses the line or node's bounds. Outside the render window it starts with the top-level block's
+estimated bounds and corrects the alignment after layout. `estimated_node_rect` uses the same estimate, including
+the document wrapper's inset. Estimates use the virtual spacers' pitches and can change as blocks are measured.
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
