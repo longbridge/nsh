@@ -16,7 +16,13 @@
 //! `nsh-icon` is released on its own: an app locked to another major
 //! version than [`NSH_ICON`] builds it.
 
-use std::{path::Path, process::Command, sync::OnceLock};
+use std::{
+    io::Read as _,
+    path::Path,
+    process::{Command, Stdio},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context as _;
 use nsh_core::element::description::{Description, SetDescription};
@@ -26,6 +32,9 @@ use crate::rust_app::AppCrate;
 /// The argument that makes the host describe the nshm it serves; keep in
 /// sync with `crates/nsh-macos-host/src/main.rs`.
 const DESCRIBE: &str = "--describe-nshm";
+
+/// How long the host may take to describe the nshm it serves.
+const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The version requirement of `nsh-icon` the host links (the workspace's
 /// `nsh-icon`): an app locked to a version it matches is served.
@@ -156,16 +165,40 @@ fn described() -> anyhow::Result<&'static Description> {
         return Ok(d);
     }
     let host = crate::runtime::file(crate::runtime::Platform::MacOs, false)?;
-    let output = Command::new(&host)
+    // A host without the `nshm` feature (an older runtime) does not know
+    // the argument and starts as a host: it gets [`DESCRIBE_TIMEOUT`].
+    let mut child = Command::new(&host)
         .arg(DESCRIBE)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .with_context(|| format!("run {}", host.display()))?;
+    let mut stdout = child.stdout.take().context("no output of the host")?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if started.elapsed() > DESCRIBE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = reader.join().unwrap_or_default();
     anyhow::ensure!(
-        output.status.success(),
-        "{} could not describe its nshm",
+        status.is_some_and(|s| s.success()),
+        "{} does not describe the nshm it serves",
         host.display()
     );
-    let description = Description::from_json(&String::from_utf8_lossy(&output.stdout))
+    let description = Description::from_json(&text)
         .map_err(|e| anyhow::anyhow!("the description of the host's nshm: {e}"))?;
     Ok(DESCRIBED.get_or_init(|| description))
 }
@@ -225,6 +258,25 @@ mod tests {
         let only_icon = sets_of(&described, &[icon]).unwrap();
         assert_eq!(only_icon.len(), 1);
         assert_eq!(only_icon[0].specifier, "nsh-icon");
+    }
+
+    #[test]
+    fn every_extra_feature_has_its_exports() {
+        let manifest = include_str!("../../nsh-extra/Cargo.toml");
+        let features = &manifest[manifest.find("[features]").unwrap()..];
+        let features = &features[..features.find("\n[dependencies]").unwrap()];
+        for line in features.lines() {
+            let Some((name, _)) = line.split_once(" = [") else {
+                continue;
+            };
+            if name == "default" {
+                continue;
+            }
+            assert!(
+                EXTRA_EXPORTS.iter().any(|(_, f)| *f == name),
+                "EXTRA_EXPORTS has no export of nsh-extra's feature {name}"
+            );
+        }
     }
 
     #[test]
