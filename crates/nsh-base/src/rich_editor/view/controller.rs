@@ -3683,8 +3683,8 @@ impl Rv {
         if let Some((y, h)) = super::render::unmounted_block_span(self, state.selection().head()) {
             let top = self.scroll_y.get_untracked();
             let margin = self.props.scroll_margin.get_untracked();
-            let target = reveal_offset(top, height, y, h, margin.top, margin.bottom)
-                .map(|y| y.max(px(0.0)));
+            let target =
+                reveal_offset(top, height, y, h, margin.top, margin.bottom).map(|y| y.max(px(0.0)));
             let mut wait = self.scroll_wait.get();
             if let Some(target) = target
                 && (target - top).0.abs() > 0.5
@@ -4567,23 +4567,44 @@ fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn reveal_offset_keeps_the_scroll_margin() {
         let p = |n: f32| px(n);
         // No margin: the default behavior, edge to edge.
-        assert_eq!(reveal_offset(p(100.), p(300.), p(150.), p(20.), p(0.), p(0.)), None);
-        assert_eq!(reveal_offset(p(100.), p(300.), p(90.), p(20.), p(0.), p(0.)), Some(p(90.)));
-        assert_eq!(reveal_offset(p(100.), p(300.), p(390.), p(20.), p(0.), p(0.)), Some(p(110.)));
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(150.), p(20.), p(0.), p(0.)),
+            None
+        );
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(90.), p(20.), p(0.), p(0.)),
+            Some(p(90.))
+        );
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(390.), p(20.), p(0.), p(0.)),
+            Some(p(110.))
+        );
         // A floating header 60 tall: a caret visible but under it scrolls clear.
-        assert_eq!(reveal_offset(p(100.), p(300.), p(120.), p(20.), p(60.), p(0.)), Some(p(60.)));
-        assert_eq!(reveal_offset(p(100.), p(300.), p(170.), p(20.), p(60.), p(0.)), None);
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(120.), p(20.), p(60.), p(0.)),
+            Some(p(60.))
+        );
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(170.), p(20.), p(60.), p(0.)),
+            None
+        );
         // Bottom margin.
-        assert_eq!(reveal_offset(p(100.), p(300.), p(370.), p(20.), p(0.), p(40.)), Some(p(130.)));
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(370.), p(20.), p(0.), p(40.)),
+            Some(p(130.))
+        );
         // Margins larger than the view shrink to fit.
-        assert_eq!(reveal_offset(p(0.), p(100.), p(500.), p(20.), p(200.), p(200.)), Some(p(460.)));
+        assert_eq!(
+            reveal_offset(p(0.), p(100.), p(500.), p(20.), p(200.), p(200.)),
+            Some(p(460.))
+        );
     }
-    use super::*;
 
     #[test]
     fn coalesced_typing_goes_in_character_by_character() {
