@@ -1215,38 +1215,95 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     // A window that recalculates its loop does so only in its own
     // `selectNextKeyView:`: the views' links are empty until then.
     window.recalculateKeyViewLoop();
-    let mut at: Retained<NSView> = Retained::from(from);
+    // An editor whose pad is raised above transformed views (`place_pad`)
+    // sits in the loop beside the highest of them, away from its input:
+    // the loop is walked from the input's place, and a raised editor is
+    // taken at its input's place, so Tab keeps the order of the views. An
+    // input is no key view itself, so the walk follows every view's link,
+    // not only the valid ones, and asks each view whether it can take the
+    // focus.
+    let start: Retained<NSView> = match raised_input(from) {
+        Some(input) => Retained::from(input.ns()),
+        None => Retained::from(from),
+    };
+    let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
-    for _ in 0..512 {
+    for _ in 0..1 << 16 {
         // SAFETY: plain getters of the key view loop, on the main thread.
         let next = unsafe {
             if backward {
-                at.previousValidKeyView()
+                at.previousKeyView()
             } else {
-                at.nextValidKeyView()
+                at.nextKeyView()
             }
         };
         let Some(next) = next else {
             return false;
         };
-        if &*next == from {
+        if next == start || &*next == from {
             return false;
         }
+        if raised_input(&next).is_some() {
+            at = next;
+            continue;
+        }
+        let (target, stop) = match raised_editor(&next) {
+            Some((input, editor)) => {
+                let stop = input.seen_by_keys() && held_stop(&editor);
+                (editor, stop)
+            }
+            None if crate::view::is_ours(&next) => {
+                let stop =
+                    NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view));
+                (next.clone(), stop)
+            }
+            None => {
+                let stop = held_seen(&next) && held_stop(&next);
+                (next.clone(), stop)
+            }
+        };
+        let stop = stop && target.canBecomeKeyView();
         // A text view's clip view comes right before it in the loop and
         // gives the focus back to it: skip the views around `from`.
-        if next.isDescendantOf(&scope)
-            && (if crate::view::is_ours(&next) {
-                NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view))
-            } else {
-                held_seen(&next) && held_stop(&next)
-            })
+        if stop
+            && next.isDescendantOf(&scope)
             && !from.isDescendantOf(&next)
+            && !start.isDescendantOf(&next)
         {
-            return crate::popup::make_first_responder(&window, Some(&next));
+            return crate::popup::make_first_responder(&window, Some(&target));
         }
         at = next;
     }
     false
+}
+
+/// The input whose pad `view` is in (or is), when that pad is raised away
+/// from the input ([`place_pad`]).
+fn raised_input(view: &NSView) -> Option<NshView> {
+    let mut at = Some(Retained::from(view));
+    while let Some(ns) = at {
+        if let Some(input) = pad_owner(&ns) {
+            let home = crate::view::superview(&ns).is_some_and(|s| *s == *input.ns());
+            return (!home).then_some(input);
+        }
+        if crate::view::is_ours(&ns) {
+            return None;
+        }
+        at = crate::view::superview(&ns);
+    }
+    None
+}
+
+/// For an input of ours whose pad is raised away from it ([`place_pad`]):
+/// the input and the editor that takes the focus for it.
+fn raised_editor(view: &NSView) -> Option<(NshView, Retained<NSView>)> {
+    let input = NshView::from_ns(view)?;
+    let pad = input.state().input.as_ref()?.pad.clone();
+    if crate::view::superview(&pad).is_some_and(|s| *s == *input.ns()) {
+        return None;
+    }
+    let editor = accessibility_element(&input);
+    Some((input, editor))
 }
 
 /// Whether a view of the key view loop that is not ours (an input's field,
