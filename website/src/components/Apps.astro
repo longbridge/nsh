@@ -343,10 +343,13 @@ const data = JSON.stringify({
 </script>
 
 <style is:global>
+  /* Wider than the docs shell so three screenshots a row stay large; the nav and footer
+     take the same width on this page, so the grid lines up with them. */
+  :root:has(.apps-page) { --layout-max-width: 1440px; }
   .apps-page {
-    max-width: 1600px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 3rem clamp(1rem, 2vw, 1.5rem) 4rem;
+    padding: 3rem 0 4rem;
     color: var(--foreground);
   }
   .apps-hero { max-width: 46rem; margin-bottom: 2.5rem; }
@@ -419,6 +422,7 @@ const data = JSON.stringify({
     .app-card { transition: border-color 150ms ease; }
   }
   @media (max-width: 640px) {
+    .apps-page { width: calc(100% - 2rem); }
     .apps-search { flex: 1 1 15rem; }
     .apps-sort { flex: 1 1 11rem; }
   }
