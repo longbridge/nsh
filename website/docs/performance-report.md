@@ -374,15 +374,15 @@ individual samples, selected file mappings and excluded experiments.
 A hello world app made by `nsh init` with each template, and two apps people use, as `nsh package --target linux`
 builds them for x86_64. The runner is the app's one executable; the archive is the `.tar.gz` it ships as. The hello
 worlds are built with link-time optimization and stripped (`CARGO_PROFILE_RELEASE_LTO=fat`,
-`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, `CARGO_PROFILE_RELEASE_STRIP=true`):
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, `CARGO_PROFILE_RELEASE_STRIP=true`), measured on 2026-12-07 at main `968b7abd7`:
 
 <div class="data-table">
 
 | App | Written in | Runner | Archive |
 |---|---|---|---|
-| Hello world (`--template rust`) | Rust | 21.5 MB | 9.7 MB |
-| Hello world (`--template ts`) | TSX, on QuickJS | 25.7 MB | 11.6 MB |
-| Hello world (`--template mixed`) | TSX and a Rust crate | 25.8 MB | 11.7 MB |
+| Hello world (`--template rust`) | Rust | 24.3 MB | 11.1 MB |
+| Hello world (`--template ts`) | TSX, on QuickJS | 23.1 MB | 10.8 MB |
+| Hello world (`--template mixed`) | TSX and a Rust crate | 43.6 MB | 19.7 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 20.9 MB stripped | 9.7 MB |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 22.3 MB | 9.8 MB |
 
@@ -562,15 +562,19 @@ images, bounded at 128 MB; documents) and the frameworks it loads on first use (
 
 The hello world apps made by `nsh init` with each template, as `nsh package --target macos` builds them for Apple
 silicon (arm64), with link-time optimization and stripped as on Linux, and the two apps above as they ship for Apple
-silicon. The executable is the runner inside the `.app`; the zip is the `.app` compressed (`ditto -c -k`). These
-sizes were not measured again with 0.8.1:
+silicon. The executable is the runner inside the `.app`; the zip is the `.app` compressed (`ditto -c -k`). The two
+templates were measured again with the nightly of 2026-12-05 (`2e42bb9`), which has the size work 0.8.1 lacks part of
+(#3856, #3857, #4193); the `--template mixed` row was not measured again and is from before that work. The Rust
+template is now the larger one: its `Cargo.toml` turns on every feature of `nsh-platform-macos` (editor, rich editor,
+plot, terminal, math, highlighting, shader, ...), so its runner keeps the parts a TSX app's leaves out when nothing
+uses them:
 
 <div class="data-table">
 
 | App | Written in | Executable | Zipped `.app` |
 |---|---|---|---|
-| Hello world (`--template rust`) | Rust | 12.4 MB | 6.0 MB |
-| Hello world (`--template ts`) | TSX, on QuickJS | 19.8 MB | 9.5 MB |
+| Hello world (`--template rust`) | Rust | 19.0 MB | 9.1 MB |
+| Hello world (`--template ts`) | TSX, on QuickJS | 17.6 MB | 8.6 MB |
 | Hello world (`--template mixed`) | TSX and a Rust crate | 19.8 MB | 9.5 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 21.6 MB | 8.4 MB (its release's `.tar.gz`) |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 18.4 MB | 9.7 MB (its release's `.tar.gz`) |
