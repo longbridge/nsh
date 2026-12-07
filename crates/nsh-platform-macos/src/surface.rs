@@ -1072,6 +1072,7 @@ impl Surface {
                 parts.join(" ")
             );
             log::info!(target: "nsh::bench", "probe {}", crate::view::probe_report());
+            crate::view::final_report(&self.mounter.borrow().views);
         }
     }
 

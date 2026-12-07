@@ -2198,6 +2198,37 @@ thread_local! {
 pub(crate) fn why(k: String) {
     WHY.with_borrow_mut(|m| *m.entry(k).or_default() += 1);
 }
+pub(crate) fn final_report(views: &rustc_hash::FxHashMap<NodeId, NshView>) {
+    let mut m: std::collections::BTreeMap<String, u32> = Default::default();
+    for v in views.values() {
+        if v.is_leaf_layer() || unsafe { v.ns().superview() }.is_none() || v.kind() != ViewKind::View {
+            continue;
+        }
+        let sub = v.container().subviews().iter().filter(|x| NshView::from_ns(x).is_some()).count();
+        let Some(p) = v.parent_view() else { continue };
+        let psub = p.container().subviews().iter().filter(|x| NshView::from_ns(x).is_some()).count();
+        let k = {
+            let s = v.state();
+            format!(
+                "boxok={} deco={} ev={} props={} sub={} leaves={} pk={:?} psub={} pleaves={} pbare={}",
+                v.box_ok(false),
+                !crate::decor::bare_but_clip(&s),
+                s.events != Default::default(),
+                *s.props != Default::default(),
+                sub.min(3),
+                v.has_leaves(),
+                p.kind(),
+                psub.min(4),
+                p.has_leaves(),
+                p.kind() == ViewKind::View && crate::decor::bare_but_clip(&p.state()),
+            )
+        };
+        *m.entry(k).or_default() += 1;
+    }
+    for (k, n) in m {
+        log::info!(target: "nsh::bench", "final {n} {k}");
+    }
+}
 pub(crate) fn probe_report() -> String {
     let w = WHY.with_borrow_mut(|m| {
         let s = format!("{m:?}");
