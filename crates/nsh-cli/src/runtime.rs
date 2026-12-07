@@ -619,6 +619,11 @@ pub(crate) fn locate(
         if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
             args.push("--no-default-features");
         }
+        // The macOS host serves the official nshm (`runtime_nshm`), as
+        // the distribution's does.
+        if matches!(platform, Platform::MacOs) && !runner {
+            args.extend(["--features", "nshm"]);
+        }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
         let workspace = if matches!(platform, Platform::Gpui) {

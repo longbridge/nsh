@@ -1238,6 +1238,13 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
+- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
+  nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
+  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
+  every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
+  only the `nsh-extra` modules of the features the app turns on. A host of another nsh version, a fork of either
+  nshm, any other Rust nshm, other targets and `nsh package` take the builds below. A CLI run from a checkout builds
+  its own host (with `nshm`) unless `NSH_RUNTIME` points at a prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
