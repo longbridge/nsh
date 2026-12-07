@@ -1183,7 +1183,7 @@ enum Token {
     /// A utility naming theme tokens: one rule, or one per appearance.
     Themed(Rule, Option<Box<Rule>>),
     Group(Box<str>),
-    /// Accepted, but has no effect natively (`antialiased`; [`ignored`]).
+    /// Accepted, but has no effect natively (`isolation-auto`; [`ignored`]).
     Ignored,
     /// A utility naming theme tokens whose substituted values do not parse.
     UnknownThemed,
@@ -1307,9 +1307,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
 fn ignored(utility: &str) -> bool {
     matches!(
         utility,
-        "antialiased"
-            | "subpixel-antialiased"
-            | "isolation-auto"
+        "isolation-auto"
             | "appearance-none"
             | "appearance-auto"
             | "will-change-auto"

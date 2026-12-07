@@ -11249,6 +11249,99 @@ fn text_inherits_from_views_and_classes_set_props() {
 }
 
 #[test]
+fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
+    assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Auto);
+    // Only `auto` and `antialiased`: CSS's `subpixel-antialiased` draws as
+    // `auto`, and `none` would do nothing outside macOS.
+    for value in ["none", "subpixel-antialiased"] {
+        assert_eq!(
+            crate::StyleKey::FontSmoothing.parse_value(StyleValue::Str(value)),
+            Err(crate::StyleError::InvalidValue),
+            "{value}"
+        );
+    }
+    let mut c = core();
+    view_with_classes(&mut c, 2, "");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "hello ".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            style_op(5, &[("fontSmoothing", StyleValue::Str("auto"))]),
+            Op::CreateText {
+                id: 6,
+                text: "world".into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let smoothing = |batch: &MountBatch| {
+        batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id: 3, text, .. } => Some(
+                    text.spans
+                        .iter()
+                        .map(|s| s.style.font_smoothing)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let default_and_auto = [None, Some(crate::FontSmoothing::Auto)];
+    let batch = c.commit().unwrap();
+    assert_eq!(smoothing(&batch), default_and_auto);
+    c.apply(class_op(2, "antialiased")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        smoothing(&batch),
+        [
+            Some(crate::FontSmoothing::Antialiased),
+            Some(crate::FontSmoothing::Auto),
+        ]
+    );
+    // Tailwind's `subpixel-antialiased` is `-webkit-font-smoothing: auto`
+    // (the runs, alike now, are one).
+    c.apply(class_op(2, "subpixel-antialiased")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(smoothing(&batch), [Some(crate::FontSmoothing::Auto)]);
+    c.apply(class_op(2, "")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(smoothing(&batch), default_and_auto);
+}
+
+#[test]
 fn text_indent_reaches_the_engine() {
     let engine = IndentEngine::default();
     let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
