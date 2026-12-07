@@ -857,7 +857,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.placeholder = true;
-        self.placeholders.push((key, node.id));
+        self.placeholders.push((key, node.id, None));
         if let Some(layout) = node.layout {
             let mut style = self.layout.style(layout).clone();
             style.size.height = taffy::Dimension::length(PLACEHOLDER_HEIGHT);
@@ -909,12 +909,20 @@ impl<M: TextEngine> Core<M> {
     /// Sizes each placeholder as the rows rendered beside it are on
     /// average (as lists estimate rows not measured); whether any changed
     /// (then laid out again).
+    ///
+    /// Rows that share the room their placeholders leave them (a row of
+    /// views that grow into it) are sized by them in turn: sized 8, the
+    /// placeholders leave their rows 7, and sized 7, 8. A placeholder that
+    /// would go back to the size it had before, without settling in
+    /// between, keeps the one it has, or it would be sized again at every
+    /// layout, and culling, which waits for placeholders to settle
+    /// (`Core::commit_round`), would never look.
     pub(super) fn size_placeholders(&mut self) -> bool {
         let mut sizes: Vec<(Key, Option<(f32, f32)>)> = Vec::new();
         let mut changed = false;
         let mut i = 0;
         while i < self.placeholders.len() {
-            let (key, id) = self.placeholders[i];
+            let (key, id, before) = self.placeholders[i];
             // Released (its key may be another node's now).
             if !self
                 .nodes
@@ -944,9 +952,18 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let style = self.layout.style(layout);
-            if near(style.size.width, width) && near(style.size.height, height) {
+            let settled = |size: taffy::Size<taffy::Dimension>| {
+                near(size.width, width) && near(size.height, height)
+            };
+            if settled(style.size) {
+                // Settled, it may go back for good later.
+                self.placeholders[i - 1].2 = None;
                 continue;
             }
+            if before.is_some_and(settled) {
+                continue;
+            }
+            self.placeholders[i - 1].2 = Some(style.size);
             let mut style = style.clone();
             style.size = taffy::Size {
                 width: taffy::Dimension::length(width),

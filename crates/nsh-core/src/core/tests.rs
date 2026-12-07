@@ -47552,6 +47552,71 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
     assert_eq!(asked_rows(&mut c), Vec::<NodeId>::new());
 }
 
+/// Placeholders in a row whose rendered siblings share what they leave
+/// (`flexGrow`) settle on a size: sized 7 they leave the siblings 8, sized
+/// 8 they leave them 7, and they must not swap between the two at every
+/// layout, holding back the scroll view's content for good.
+#[test]
+fn placeholders_sized_by_siblings_that_share_their_room_settle() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    // In the viewport.
+    ops.extend(child_view(10, 2, 50.0, &[]));
+    ops.extend(child_view(12, 2, 500.0, &[]));
+    // Far below it: a row 30 wide of two rendered views and two
+    // placeholders, the rendered ones growing into what is left.
+    ops.extend(child_view(
+        20,
+        2,
+        16.0,
+        &[
+            ("width", StyleValue::Number(30.0)),
+            ("flexDirection", StyleValue::Str("row")),
+        ],
+    ));
+    for id in [22, 24] {
+        ops.extend(child_view(
+            id,
+            20,
+            16.0,
+            &[("flexGrow", StyleValue::Number(1.0))],
+        ));
+    }
+    for id in [26, 28] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            Op::Placeholder { id },
+            Op::Insert {
+                parent: 20,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert!(created_in(&batch).contains(&10));
+    // Settled: another layout sizes them no more.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(10.0)), 0);
+    c.commit();
+    let width = |c: &mut Core<FakeEngine>, id| c.measure(id).unwrap().frame.size.width.0;
+    let settled = (width(&mut c, 26), width(&mut c, 22));
+    c.set_scroll_offset(2, point(Points::ZERO, Points(20.0)), 0);
+    c.commit();
+    assert_eq!((width(&mut c, 26), width(&mut c, 22)), settled);
+}
+
 #[test]
 fn a_row_replacing_its_placeholder_keeps_the_scroll_view_where_it_is() {
     let mut c = core();
