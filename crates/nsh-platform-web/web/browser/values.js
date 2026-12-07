@@ -78,6 +78,7 @@ export class Values {
   }
   slot(id) {
     if (this.closed) throw new Error("the app was disposed");
+    id >>>= 0;
     const slot = this.slots[id & INDEX_MASK];
     if (!slot || slot.refs === 0 || slot.generation !== (id >>> INDEX_BITS)) {
       throw new ReferenceError("a browser value was released");
@@ -85,7 +86,7 @@ export class Values {
     return slot;
   }
   get(id) {
-    const slot = this.slot(id >>> 0);
+    const slot = this.slot(id);
     const value = slot.weak ? slot.weak.deref() : slot.value;
     if (slot.weak && value === undefined) throw new ReferenceError("a browser value was collected");
     return value;
@@ -191,7 +192,7 @@ export class Values {
         ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value,
     ]));
   }
-  retain(id) { this.slot(id).refs++; return id; }
+  retain(id) { id >>>= 0; this.slot(id).refs++; return id; }
   release(id) {
     // Wasm passes ids as i32: from generation 2048 on they arrive negative.
     id >>>= 0;
@@ -262,7 +263,7 @@ export class Values {
   imports(memory) {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
-    const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+    const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
     const text = (ptr, length) => decoder.decode(bytes(ptr, length));
     // Op 49 packs an array's items (or an object's fields) into `scratch`
     // for one copy into Rust's buffer (`unpack` in values.rs reads it); a
@@ -310,6 +311,12 @@ export class Values {
       return at;
     };
     return { value: (op, a, b, c, number) => {
+      // Wasm passes Rust u32 arguments as signed i32; normalize them once at
+      // the boundary so high-bit handles, IDs, lengths, and pointers (> 2 GiB)
+      // never arrive negative.
+      a >>>= 0;
+      b >>>= 0;
+      c >>>= 0;
       try {
         switch (op) {
           case 0: {

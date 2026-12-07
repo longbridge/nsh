@@ -5,7 +5,9 @@
 //! as a touch screen reports them: one event per phase in a tick, starts,
 //! then moves, then ends, then cancels, each listing every finger down
 //! (with those lifting) and marking the ones it is about. Fingers stay down
-//! across steps until they lift or are cancelled.
+//! across steps until they lift or are cancelled, and the app's time
+//! between steps (a `wait`) passes for them: their touches' `timestamp`
+//! counts it.
 //!
 //! Native presses, pans and scroll views do not take these touches:
 //! `press` and `drag` drive those.
@@ -103,10 +105,9 @@ impl Headless {
         }
         if !down.is_empty() {
             // A first finger starts a new gesture: it ends what a responder
-            // held before, and the touches' time starts over.
+            // held before.
             if self.touches.is_empty() {
                 self.screen.reset_js_block();
-                self.touch_time = 0.0;
             }
             let ids: Vec<u32> = down.iter().map(|t| t.id).collect();
             self.touches.extend(down);
@@ -133,7 +134,6 @@ impl Headless {
         } else {
             self.display_frame();
         }
-        self.touch_time += rest.as_secs_f64() * 1000.0;
         Ok(())
     }
 
@@ -194,7 +194,7 @@ impl Headless {
             .collect();
         let event = TouchEvent {
             phase,
-            timestamp: self.touch_time,
+            timestamp: self.event_time(self.clock.now()),
             points,
             modifiers: self.held,
             activated: None,

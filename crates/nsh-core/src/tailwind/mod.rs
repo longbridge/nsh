@@ -162,6 +162,7 @@ pub(crate) struct CurrentColor {
 
 /// The platform classes run on (`ios:`, `android:`, `web:`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Platform {
     /// iOS and Mac Catalyst.
     #[default]
@@ -170,6 +171,9 @@ pub enum Platform {
     Android,
     /// A web browser.
     Web,
+    /// Any other platform (macOS, Windows, Linux): no platform variant
+    /// applies.
+    Other,
 }
 
 /// How precise the primary pointer is (`pointer-fine:`, `pointer-coarse:`),
@@ -702,6 +706,15 @@ impl ClassList {
     #[inline]
     pub fn tracked_states(&self) -> u16 {
         self.tracked
+    }
+
+    /// Whether any rule writes native stacking. Rows with one can change
+    /// stack rank when moving changes their position or joining a parent
+    /// changes their group and direction.
+    pub(crate) fn may_set_stack_rank(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
     }
 
     /// Group names this view defines (`""`: an unnamed `group`).

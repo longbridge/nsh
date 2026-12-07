@@ -107,7 +107,8 @@ Ctrl, the key to press there (`⌃O` for `mod+o`).
 `onKeyUp` (a Rust view's `on_key_down` / `on_key_up`) report a `KeyEvent` whose `key` is the logical key the
 terminal names (`a`, `A`, `ArrowLeft`, `Enter`), with the modifiers the terminal reports and the `repeat` flag.
 `code` is always empty: a terminal reports no hardware key identity, and the host never derives one from the
-character a key types. `defaultPrevented` is the capture rule's (`capture_keys`) decision, matched on the same
+character a key types. `timestamp` is when the host read the key, on the clock of its touches: a terminal sends no
+time with its input, so a delay before the host read it stays in it. `defaultPrevented` is the capture rule's (`capture_keys`) decision, matched on the same
 canonical shortcuts as the app's keymap; a captured key is marked and runs none of the terminal's defaults,
 while listeners still hear it. The app's own shortcuts keep their priority, and a text field or the Minibuffer
 keeps its keys. A dialog (`Modal`) is the keyboard boundary, while a sheet is an overlay in the same window,
@@ -330,6 +331,19 @@ own and runs in CI. The steps press, type and scroll with the terminal's input; 
 the viewport in points (390 × 844 by default), rounded up to whole Cells. `app.screenshot("cells.json")` returns the
 screen as UTF-8 JSON, one entry per Cell with its symbol, colors and modifiers, so a test can compare renders exactly
 ([Testing](./testing-and-trace.md#on-a-real-platform)).
+
+## Packaging
+
+```sh
+nsh package my-app --target tui
+```
+
+makes a terminal app for this machine's OS and processor: `.nsh/out/<Name>/` with the executable (the app's name in
+lower case, `<name>.exe` on Windows) and the bundle, assets and `app.json` in `nsh/` beside it, and the same as
+`<Name>.tar.gz` to ship. The executable is the terminal host: an app with Rust crates (`nsh.json` `"rust"` or
+`"root"`) gets its own, built optimized with them, as `nsh run --target tui` runs it; a TSX app gets the prebuilt
+one. It runs the bundle next to it (a symlink to it, say in `~/.local/bin`, still finds it) and leaves the command line
+to the app; `nsh.json` `tui.pointsPerCell` and `"dataDir"` apply. Build it on each OS and processor you ship for.
 
 ## Running a bundle
 

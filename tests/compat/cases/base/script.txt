@@ -185,15 +185,15 @@ expect Mouse: none
 event id:hover onMouseEnter position.x=4 position.y=3
 expect Mouse: in 4,3
 event id:hover onMouseMove position.x=5 position.y=7 modifiers.shift=true
-expect Mouse: move 5,7 page 294 shift
+expect Mouse: move 5,7 page 292 shift
 event id:hover onMouseMove position.x=6.5 position.y=1 pressedButton=left
-expect Mouse: move 6.5,1 page 288 left down
+expect Mouse: move 6.5,1 page 286 left down
 event id:hover onMouseLeave position.x=-2 position.y=0
-expect Mouse: move 6.5,1 page 288 left down out -2,0
+expect Mouse: move 6.5,1 page 286 left down out -2,0
 # A context menu asked for over it, where the page puts a menu.
 listens id:hover onContextMenu
 event id:hover onContextMenu position.x=5 position.y=7 pointerType=mouse
-expect Mouse: menu at 5,294
+expect Mouse: menu at 5,292
 # `busy`: screen readers say its action is running, following a signal;
 # presses still count.
 prop id:save accessibilityState {}
@@ -543,7 +543,7 @@ expect Routes: home
 expect Depth: 1
 expect Renders: 1
 expect Page home at 0
-frame id:stack 0 292 390 300
+frame id:stack 0 289 390 300
 # A page keeps its state while covered.
 tap text:Bump home
 expect Bumps of home: 1
@@ -663,11 +663,11 @@ expect Keyboard: 5, duration a number
 frame id:avoid-padding-inner 0 0 390 5
 frame id:avoid-height-inner 0 0 390 30
 frame id:avoid-off-inner 0 0 390 30
-frame id:avoid-off 0 210 390 30
+frame id:avoid-off 0 209 390 30
 # It hides: no room again.
 keyboard 0 0
 frame id:avoid-padding-inner 0 0 390 30
-frame id:avoid-off 0 185 390 30
+frame id:avoid-off 0 184 390 30
 tap text:Dismiss the keyboard
 expect Dismiss: called
 # No region reserved headless.
@@ -685,6 +685,7 @@ expect Markdown title
 style text:"Markdown title" fontWeight 600
 prop text:"Markdown title" role header
 expect Read the guide now.
+expect Estimates: ~1.1M 字符，~100~200 轮，旧价。
 expect First item
 expect Second item
 expect Name
@@ -768,6 +769,11 @@ expect Links off: a i
 expect From HTML: Hi there
 expect Text style: textStyle red
 expect Unknown tag: <US tech> up
+# HTML block alignment read into `align`; a document's aligned blocks show.
+expect Aligned: paragraph center, heading right, paragraph center, paragraph none
+expect Centered heading
+expect Right paragraph
+expect Line breaks: one,break,two
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code
@@ -824,6 +830,10 @@ expect Own selected: none
 listens id:area onSelectionChange
 event id:area onSelectionChange text=first
 expect Area selected: first
+event id:area onSelectionChange text=first dragging=true
+expect Area selected: first (dragging)
+event id:area onSelectionChange text=first dragging=false
+expect Area selected: first
 event id:area onSelectionChange text=
 expect Area selected: nothing
 # The list items the ends are in (`anchor`, `focus`: a key and the offset
@@ -832,7 +842,9 @@ event id:area onSelectionChange text=tests anchorKey=row-b anchorOffset=10 focus
 expect Area selected: tests from row-b@10 to row-a@4
 event id:area onSelectionChange text=
 expect Area selected: nothing
-event id:own onSelectionChange text=Own
+event id:own onSelectionChange text=Own dragging=true
+expect Own selected: Own (dragging)
+event id:own onSelectionChange text=Own dragging=false
 expect Own selected: Own
 expect Own read: Own | **Own** | <p><strong>Own</strong></p>
 event id:own onSelectionChange text=
@@ -990,7 +1002,7 @@ touch end
 absent PropTip
 tap text:TipTrigger
 expect TipText
-frame parent:text:TipText 30 321 60 17
+frame parent:text:TipText 30 320 60 17
 style parent:text:TipText backgroundColor #333333ff
 tap text:TipTrigger
 absent TipText
@@ -1063,6 +1075,7 @@ style parent:parent:text:DetentFooter backgroundColor #234567ff
 listens parent:text:DetentBody onPanEnd
 prop label:Resize role adjustable
 frame label:Resize 175 0 40 6
+frame id:grabber-pill 0 0 24 4
 style label:Resize backgroundColor #123456ff
 event label:Resize onAccessibilityAction actionName=increment
 expect Detent: large
@@ -1075,6 +1088,7 @@ covers [props] detent
 covers [props] grabber
 covers [props] Sheet.grabberClass
 covers [props] Sheet.grabberStyle
+covers [props] Sheet.grabberContent
 covers [props] Sheet.grabberAccessibilityLabel
 covers [props] Sheet.footer
 covers [props] Sheet.footerClass
@@ -1177,7 +1191,7 @@ prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
 frame id:wifi 0 20 390 24
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 listens id:wifi onPress
 # A press reports the next value; the app sets it: `checkedStyle`, and
 # `checked:` of the track (12 on the left) and thumb (30 wide).
@@ -1185,17 +1199,17 @@ tap text:Wi-Fi
 expect Changes: 1
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
-frame text:Wi-Fi 52 4 39 17
+frame text:Wi-Fi 52 4 39 16
 tap id:wifi
 expect Changes: 2
 prop id:wifi accessibilityState checked=false
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # Held down, wherever on it: `active:` of the parts follows the switch
 # (the thumb 24 wide at once puts the label at 36), until it is released.
 state id:wifi pressed
-frame text:Wi-Fi 36 4 39 17
+frame text:Wi-Fi 36 4 39 16
 state id:wifi none
-frame text:Wi-Fi 32 4 39 17
+frame text:Wi-Fi 32 4 39 16
 # The app owns the value: a switch it keeps on asks for off and stays on.
 prop id:lights accessibilityLabel Lights
 prop id:lights accessibilityState checked=true
@@ -1205,11 +1219,11 @@ prop id:lights accessibilityState checked=true
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (10
 # wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 22 4 47 17
+frame text:Locked 22 3 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 32 4 47 17
+frame text:Locked 32 3 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1248,7 +1262,7 @@ expect Mark: some
 prop id:all role checkbox
 prop id:all accessibilityState checked=mixed
 style id:all backgroundColor #ffff00ff
-frame text:All 32 2 24 17
+frame text:All 32 2 24 16
 listens id:all onPress
 # A press from indeterminate asks for checked; the app sets it:
 # `checkedStyle`, `checked:` of the indicator (30 wide) and the mark.
@@ -1257,13 +1271,13 @@ expect Changes: 1
 expect Mark: all
 prop id:all accessibilityState checked=true
 style id:all backgroundColor #00ff00ff
-frame text:All 38 2 24 17
+frame text:All 38 2 24 16
 # From checked it asks for unchecked.
 tap id:all
 expect Changes: 2
 expect Mark: none
 prop id:all accessibilityState checked=false
-frame text:All 28 2 24 17
+frame text:All 28 2 24 16
 # The app owns the value: a checkbox it keeps checked asks for
 # unchecked and stays checked.
 prop id:kept accessibilityLabel Kept
@@ -1277,11 +1291,11 @@ prop id:menu accessibilityState checked=false
 # `disabled`: dimmed for screen readers, `disabled:` on the indicator
 # (10 wide), presses do nothing (the platform gets no press to report).
 prop id:locked accessibilityState disabled=true checked=false
-frame text:Locked 18 2 47 17
+frame text:Locked 18 1 47 17
 expect Changes: 2
 tap id:enable
 prop id:locked accessibilityState checked=false
-frame text:Locked 28 2 47 17
+frame text:Locked 28 1 47 17
 listens id:locked onPress
 tap text:Locked
 expect Changes: 12
@@ -1316,11 +1330,11 @@ prop id:plans accessibilityLabel Plan
 prop id:basic role radio
 prop id:basic accessibilityState selected=true checked=true
 style id:basic backgroundColor #00ff00ff
-frame text:Basic 38 2 39 17
+frame text:Basic 38 2 39 16
 prop id:pro role radio
 prop id:pro accessibilityState checked=false
 nostyle id:pro backgroundColor
-frame text:Pro 28 2 24 17
+frame text:Pro 28 2 24 16
 listens id:pro onPress
 # The group is one stop of the keyboard focus: the checked radio.
 prop id:basic focusable true
@@ -1332,9 +1346,9 @@ expect Changes: 1
 expect Plan: pro
 prop id:pro accessibilityState selected=true checked=true
 style id:pro backgroundColor #00ff00ff
-frame text:Pro 38 2 24 17
+frame text:Pro 38 2 24 16
 prop id:basic accessibilityState checked=false
-frame text:Basic 28 2 39 17
+frame text:Basic 28 2 39 16
 # The stop follows the checked radio.
 prop id:pro focusable true
 prop id:basic focusable false
@@ -1346,10 +1360,10 @@ expect Plan: pro
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:team accessibilityLabel Team plan
 prop id:team accessibilityState disabled=true checked=false
-frame text:Team 18 2 31 17
+frame text:Team 18 2 31 16
 tap id:enable
 prop id:team accessibilityState checked=false
-frame text:Team 28 2 31 17
+frame text:Team 28 2 31 16
 tap label:Team plan
 expect Changes: 2
 expect Plan: team
@@ -1381,11 +1395,11 @@ prop id:sections accessibilityLabel Sections
 prop id:overview role tab
 prop id:overview accessibilityState selected=true
 style id:overview backgroundColor #00ff00ff
-frame text:Overview 38 2 62 17
+frame text:Overview 38 2 62 16
 prop id:activity role tab
 prop id:activity accessibilityState {}
 nostyle id:activity backgroundColor
-frame text:Activity 28 2 62 17
+frame text:Activity 28 2 62 16
 listens id:activity onPress
 # A description, read after the tab's name; a tab without one has none.
 prop id:activity accessibilityDescription Updates every minute
@@ -1404,9 +1418,9 @@ expect Presses: 1
 expect Showing: activity
 prop id:activity accessibilityState selected=true
 style id:activity backgroundColor #00ff00ff
-frame text:Activity 38 2 62 17
+frame text:Activity 38 2 62 16
 prop id:overview accessibilityState {}
-frame text:Overview 28 2 62 17
+frame text:Overview 28 2 62 16
 # The stop follows the selection, and so does the indicator: Activity is
 # 4 below Overview.
 prop id:activity focusable true
@@ -1420,10 +1434,10 @@ expect Showing: activity
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:billing accessibilityLabel Billing section
 prop id:billing accessibilityState disabled=true
-frame text:Billing 18 2 54 17
+frame text:Billing 18 2 54 16
 tap id:enable
 prop id:billing accessibilityState {}
-frame text:Billing 28 2 54 17
+frame text:Billing 28 2 54 16
 tap label:Billing section
 expect Presses: 3
 expect Showing: billing
@@ -1485,9 +1499,9 @@ prop id:marks role toolbar
 prop id:bold role button
 prop id:italic role button
 style id:italic backgroundColor #00ff00ff
-frame text:Italic 38 2 47 17
+frame text:Italic 38 2 47 16
 nostyle id:bold backgroundColor
-frame text:Bold 28 2 31 17
+frame text:Bold 28 2 31 16
 listens id:bold onPress
 # The group is one stop of the keyboard focus: the pressed toggle.
 prop id:italic focusable true
@@ -1498,12 +1512,12 @@ tap text:Bold
 expect Changes: 1
 expect Marks: bold,italic
 style id:bold backgroundColor #00ff00ff
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 tap id:italic
 expect Changes: 2
 expect Marks: bold
 nostyle id:italic backgroundColor
-frame text:Italic 28 2 47 17
+frame text:Italic 28 2 47 16
 # The stop follows the first pressed toggle.
 prop id:bold focusable true
 prop id:italic focusable false
@@ -1528,9 +1542,9 @@ expect Favorite: false
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:underline accessibilityLabel Underline text
 prop id:underline accessibilityState disabled=true
-frame text:Underline 18 2 70 17
+frame text:Underline 18 2 70 16
 tap id:enable
-frame text:Underline 28 2 70 17
+frame text:Underline 28 2 70 16
 tap label:Underline text
 expect Changes: 3
 expect Marks: bold,underline
@@ -1539,11 +1553,11 @@ expect Marks: bold,underline
 # whose `group-aria-pressed:` comes later among Tailwind's variants and
 # wins (30 wide), as in a browser.
 tap id:lock
-frame text:Bold 38 2 31 17
-frame text:Italic 18 2 47 17
+frame text:Bold 38 2 31 16
+frame text:Italic 18 2 47 16
 prop id:bold focusable false
 tap id:lock
-frame text:Bold 38 2 31 17
+frame text:Bold 38 2 31 16
 # `hitSlop`: presses count this far outside the toggle, one number for
 # every side or the sides named, following a signal; none without it.
 prop id:pin hitSlop top=12 right=12 bottom=12 left=12
@@ -1690,6 +1704,18 @@ expect Expanded: src,src/ui
 expect Heard: expand src/ui
 expect Changes: 3
 expect tree.rs
+# An empty `expandable` item behaves as a folder: tapping expands it
+# without firing `onAction`.
+prop label:lazy accessibilityState expanded=false
+tap label:lazy
+expect Selected: lazy
+expect Expanded: src,src/ui,lazy
+expect Heard: expand lazy
+expect Changes: 4
+expect Acted: none
+prop label:lazy accessibilityState selected=true expanded=true
+tap label:lib.rs
+expect Selected: src/lib.rs
 # The ref's `focus`; with the tree's focus, the selected row shows
 # `focus:`, and stops when it leaves.
 tap id:focus
@@ -3924,9 +3950,9 @@ drawing id:dual-area lineTo 150 35.875
 drawing id:dual-rule moveTo 50 100
 drawing id:dual-rule lineTo 50 71.5
 drawing id:dual-dots arc 50 71.5 3 0 6.283
-frame parent:text:b12 50 72 0 0
+frame parent:text:b12 50 71 0 0
 drawing id:dual-grid moveTo 0 52.5
-frame parent:text:y2-label 50 53 0 0
+frame parent:text:y2-label 50 52 0 0
 frame parent:parent:parent:text:y2-r40 200 -95 0 200
 # Automatic domains aligned in two steps of each: y 0 to 200, y2 10 to
 # 30; the right axis ticks every step, the grid d3's ticks of 0 to 200.
@@ -4320,6 +4346,7 @@ tap id:case-base-set-theme
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
 prop id:page headerStyle backgroundColor=#138a5aff
 # `token()` reads it at once and classes follow. nsh.json's theme is not
 # under it (`radius-card` is gone), the default is (`primary`).
@@ -4360,11 +4387,20 @@ tap id:bad-suffix
 expect theme result bad-suffix refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
+tap id:bad-calc
+expect theme result bad-calc refused TypeError
+expect theme up #2563ebff
+style id:themed backgroundColor #2563ebff
+tap id:set-derived
+expect theme result derived 12
+expect theme radius-card 12
+style id:themed borderRadius 12
 tap id:built
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
 covers [nsh] setTheme
 
 # base-resizable
@@ -4901,7 +4937,7 @@ absent alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi 
 # number; the app's add control shows at the selection's end.
 tap text:42
 expect Selection: new 0-0
-expect Pressed: new 0
+expect Pressed: new 0 #42
 expect Add new 0-0
 # The ref clears and sets the selection (to the side's lines) and reads
 # its text.
@@ -5301,6 +5337,19 @@ covers [nsh/base] exitSuggestion
 covers [nsh/base] setSuggestionOpen
 covers [nsh/base] insertMention
 
+# base-rich-editor-details
+tap id:case-base-rich-editor-details
+tap text:RunDetails
+expect Extension: details node
+expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
+expect Open: true
+expect Text: More Inside
+expect Closed: detailsSummary,detailsContent
+expect Without: threw
+covers [nsh/base] Details
+covers [nsh/base] createRichEditor
+covers [nsh/base] StarterKit
+
 # base-rich-editor-kit
 tap id:case-base-rich-editor-kit
 tap text:RunKit
@@ -5403,6 +5452,15 @@ prop label:AccessoryNotes inputAccessoryViewID format
 prop label:AccessoryNotes inputAccessoryView true
 covers [props] RichEditor.inputAccessoryViewID
 
+# base-rich-editor-corrections
+tap id:case-base-rich-editor-corrections
+# The input each editor types with says what the keyboard corrects and capitalizes: unset, nothing.
+expect Rendered
+prop label:CorrectedNotes autoCorrect true
+prop label:CorrectedNotes autoCapitalize sentences
+prop label:UncorrectedNotes autoCorrect false
+prop label:UncorrectedNotes autoCapitalize none
+
 # base-rich-editor-node-view
 tap id:case-base-rich-editor-node-view
 # The app's component renders the atom with its props, once.
@@ -5463,8 +5521,8 @@ expect CellD
 # An editor without a height is as tall as its two lines; one with a
 # `maxHeight` stops there.
 expect AutoTwo
-frame id:rich-auto 20 329 370 34
-frame id:rich-capped 20 367 370 40
+frame id:rich-auto 20 329 370 33
+frame id:rich-capped 20 366 370 40
 # base-rich-editor-task-checkmark
 tap id:case-base-rich-editor-task-checkmark
 # Without the part a done item's box holds no mark, as before it was added.
@@ -5610,12 +5668,20 @@ style text:− opacity 0.5
 absent 2
 # The added line's row in the app's row height.
 frame id:diff-line:new:2 0 0 22 30
+expect PadContent 126
+expect PadHunk 0@54
+# Tapping code with selectLineOnPress selects the line and emits onLineNumberPress.
+tap text:B
+expect CodePressed new 1 #2
+expect CodeSelection new 1-1
 covers [events] DiffView.onStatsChange
 covers [props] DiffView.indicators
 covers [props] DiffView.classes
 covers [props] DiffView.styles
 covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
+covers [props] contentInset
+covers [props] DiffView.selectLineOnPress
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
@@ -5741,6 +5807,20 @@ expect year:2029
 absent year:2019
 absent year:2030
 covers [props] Calendar.yearRange
+# base-calendar-default-month
+tap id:case-base-calendar-default-month
+# Without a value the calendar starts on `defaultMonth`, not on today's month.
+expect A2027-03-20
+expect AyearToggle:2027
+# A value's month comes before it.
+expect B2026-12-17
+absent B2027-03-20
+covers [props] Calendar.defaultMonth
+# The picker's calendar opens on it too.
+tap id:month-trigger
+expect P2028-02-01
+expect PyearToggle:2028
+covers [props] DatePicker.defaultMonth
 # base-time-field-parts
 tap id:case-base-time-field-parts
 # Down to the second on a twelve-hour clock, each segment the app's.

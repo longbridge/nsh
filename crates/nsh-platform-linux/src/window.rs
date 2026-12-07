@@ -319,6 +319,8 @@ pub(crate) struct AppWindow {
     /// Not shown yet: `Some(true)` once the commit that opened it is
     /// mounted (the next one shows it).
     pending: Option<bool>,
+    /// `focus()` came while it waited for its first frame.
+    focus_on_show: bool,
     header: Header,
     /// The window buttons at the start and the end, while the title bar is
     /// hidden.
@@ -604,6 +606,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             attributes: WindowAttributes::default(),
             reported: None,
             pending: Some(false),
+            focus_on_show: false,
             header: Header::System,
             controls: None,
             tracker: Tracker::default(),
@@ -773,6 +776,22 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     }
 }
 
+/// Whether window `id` closes on an unused Escape (`closeOnEscape`).
+pub(crate) fn closes_on_escape(surface: &Surface, id: NodeId) -> bool {
+    id != ROOT_ID
+        && surface
+            .windows
+            .borrow()
+            .get(&id)
+            .is_some_and(|w| w.attributes.close_on_escape == Some(true))
+}
+
+/// Whether `window` closes on an unused Escape (`closeOnEscape`).
+#[cfg(feature = "dev")]
+pub(crate) fn window_closes_on_escape(surface: &Surface, window: &gtk::Window) -> bool {
+    id_of(surface, window).is_some_and(|id| closes_on_escape(surface, id))
+}
+
 /// A key nothing in window `id` of the app's own used: going back among
 /// its modals and stacks first (Escape, Alt+Left), then `closeOnEscape`.
 /// Whether it was taken.
@@ -786,13 +805,7 @@ fn window_key(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, state: gdk::Modi
             | gdk::ModifierType::SHIFT_MASK
             | gdk::ModifierType::SUPER_MASK,
     );
-    let escape = key == gdk::Key::Escape
-        && plain
-        && surface
-            .windows
-            .borrow()
-            .get(&id)
-            .is_some_and(|w| w.attributes.close_on_escape == Some(true));
+    let escape = key == gdk::Key::Escape && plain && closes_on_escape(surface, id);
     if escape {
         policy_close(surface, id, WindowCloseCause::Escape);
     }
@@ -930,7 +943,8 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
     let Some((window, activates)) = surface.windows.borrow_mut().get_mut(&id).map(|w| {
         w.pending = None;
         w.active_once = false;
-        let activates = w.attributes.activate != Some(false);
+        let activates =
+            std::mem::take(&mut w.focus_on_show) || w.attributes.activate != Some(false);
         if activates {
             SHOWN.set(SHOWN.get() + 1);
             w.shown = SHOWN.get();
@@ -950,6 +964,7 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
 fn hide(surface: &Surface, id: NodeId) {
     let Some(window) = surface.windows.borrow_mut().get_mut(&id).map(|w| {
         w.pending = None;
+        w.focus_on_show = false;
         w.window.clone()
     }) else {
         return;
@@ -1531,11 +1546,26 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         return log::debug!("window: no window for {id}");
     };
     match request {
-        WindowRequest::Show => show(surface, id),
+        WindowRequest::Show => {
+            // A window waiting for its first frame shows with it.
+            if surface
+                .windows
+                .borrow()
+                .get(&id)
+                .is_some_and(|w| w.pending.is_some())
+            {
+                return;
+            }
+            show(surface, id);
+        }
         WindowRequest::Hide => hide(surface, id),
         WindowRequest::Focus | WindowRequest::Restore => {
             if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-                w.pending = None;
+                // It shows with its first frame, and takes the keyboard then.
+                if w.pending.is_some() {
+                    w.focus_on_show = true;
+                    return;
+                }
                 SHOWN.set(SHOWN.get() + 1);
                 w.shown = SHOWN.get();
             }
@@ -1812,7 +1842,13 @@ fn state_of(
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, normal.unwrap_or(bounds)));
     state.mode = mode;
     state.minimized = minimized;
-    state.visible = window.is_visible() && !minimized;
+    // A suspended toplevel (on another workspace or fully covered on
+    // Wayland) is not visible either, though it is not minimized.
+    let suspended = gdk_surface
+        .as_ref()
+        .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
+        .is_some_and(|s| s.contains(gdk::ToplevelState::SUSPENDED));
+    state.visible = window.is_visible() && !minimized && !suspended;
     state.focused = is_focused(window);
     state.content_bounds = content_bounds;
     state.display = gdk_surface
@@ -2855,6 +2891,49 @@ mod tests {
         }
     }
 
+    /// Stopping the app with its windows still open (it quits) takes each
+    /// window's view out of its overlay while the view is alive: the
+    /// mounter dropping it first left the overlay a freed child (#4690).
+    #[test]
+    fn stopping_with_open_windows_leaves_gtk_no_freed_child() {
+        crate::gtk_test::run(|| {
+            let criticals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = criticals.clone();
+            let handler = glib::log_set_handler(
+                Some("Gtk"),
+                glib::LogLevels::LEVEL_CRITICAL,
+                false,
+                false,
+                move |_, _, message| {
+                    eprintln!("Gtk-CRITICAL: {message}");
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+            );
+            for round in 0..3 {
+                let surface = crate::gtk_test::surface();
+                let mut watched = Vec::new();
+                for id in 0..3 {
+                    let view = NshView::new(40 + id, nsh_core::ViewKind::View);
+                    open(&surface, &view, &OpenWindow::default());
+                    surface
+                        .mounter
+                        .borrow_mut()
+                        .views
+                        .insert(40 + id, view.clone());
+                    watched.push(view.downgrade());
+                }
+                surface.stop();
+                assert!(surface.windows.borrow().is_empty(), "round {round}");
+                assert!(
+                    watched.iter().all(|v| v.upgrade().is_none()),
+                    "round {round}: the views go with their windows"
+                );
+            }
+            glib::log_remove_handler(Some("Gtk"), handler);
+            assert_eq!(criticals.load(std::sync::atomic::Ordering::Relaxed), 0);
+        });
+    }
+
     /// A window of the app's own is opening until the commit after the one
     /// that opened it is mounted, or the engine laid it out at its size,
     /// or until its wait for that runs out.
@@ -2891,6 +2970,97 @@ mod tests {
             assert!(removed(&surface, &view));
             assert!(removed(&surface, &second));
             assert!(removed(&surface, &third));
+        });
+    }
+
+    #[test]
+    fn focus_waits_for_first_frame_and_activates_when_shown() {
+        struct BackgroundGuard(bool);
+        impl Drop for BackgroundGuard {
+            fn drop(&mut self) {
+                BACKGROUND.set(self.0);
+                BACKGROUND_KEY.with_borrow_mut(|k| k.take());
+            }
+        }
+
+        crate::gtk_test::run(|| {
+            let _bg = BackgroundGuard(BACKGROUND.replace(true));
+            BACKGROUND_KEY.with_borrow_mut(|k| k.take());
+
+            let surface = crate::gtk_test::surface();
+            let mut panel = OpenWindow::default();
+            panel.options.attributes.activate = Some(false);
+
+            let view = NshView::new(43, nsh_core::ViewKind::View);
+            open(&surface, &view, &panel);
+            let win = surface.windows.borrow()[&43].window.clone();
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+
+            // Show and Focus while waiting for the first frame must not show or focus early.
+            request(&surface, 43, &WindowRequest::Show);
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+            request(&surface, 43, &WindowRequest::Focus);
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+
+            // First frame shows the panel and honors the deferred focus request.
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(!opening(&surface));
+            assert!(win.is_visible());
+            assert!(
+                is_focused(&win),
+                "deferred focus must activate even an activate=false panel on first show"
+            );
+
+            // Control: an activate=false panel without Focus shows without taking focus.
+            let passive = NshView::new(44, nsh_core::ViewKind::View);
+            open(&surface, &passive, &panel);
+            let passive_win = surface.windows.borrow()[&44].window.clone();
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(passive_win.is_visible());
+            assert!(
+                !is_focused(&passive_win),
+                "activate=false panel without Focus must remain unfocused on first show"
+            );
+
+            // Hide cancels a pending first-frame show and its deferred focus.
+            let hidden = NshView::new(45, nsh_core::ViewKind::View);
+            open(&surface, &hidden, &panel);
+            let hidden_win = surface.windows.borrow()[&45].window.clone();
+            request(&surface, 45, &WindowRequest::Focus);
+            assert!(!hidden_win.is_visible());
+            request(&surface, 45, &WindowRequest::Hide);
+            assert!(!hidden_win.is_visible());
+            assert!(!is_focused(&hidden_win));
+            assert!(!opening(&surface));
+
+            // Hide -> Show -> first frame: Hide clears pending and deferred focus,
+            // Show makes the window visible, and first-frame batches keep it visible
+            // without reviving the cancelled deferred focus.
+            let reshow = NshView::new(46, nsh_core::ViewKind::View);
+            open(&surface, &reshow, &panel);
+            let reshow_win = surface.windows.borrow()[&46].window.clone();
+            request(&surface, 46, &WindowRequest::Focus);
+            request(&surface, 46, &WindowRequest::Hide);
+            assert!(!reshow_win.is_visible());
+            request(&surface, 46, &WindowRequest::Show);
+            assert!(reshow_win.is_visible());
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(reshow_win.is_visible());
+            assert!(!is_focused(&reshow_win));
+
+            assert!(removed(&surface, &view));
+            assert!(removed(&surface, &passive));
+            assert!(removed(&surface, &hidden));
+            assert!(removed(&surface, &reshow));
         });
     }
 
@@ -3123,6 +3293,356 @@ mod tests {
             window.destroy();
             assert!(host_untouched, "box-none on a host's window");
             assert!(none_passes, "none on a host's window");
+        });
+    }
+
+    #[test]
+    fn close_on_escape_focused_input_dialog_and_ime() {
+        use gtk::prelude::RootExt;
+        use nsh_core::{
+            Bounds, InputConfig, ModalConfig, MountItem, Point, Points, Size, ViewKind,
+        };
+
+        use crate::gtk_test::{run, surface, view, wait_until};
+
+        run(|| {
+            let focus_in = |window: &gtk::Window, target: &NshView| {
+                RootExt::focus(window).is_some_and(|w| w == *target || w.is_ancestor(target))
+            };
+            let setup_window =
+                |surface: &Rc<Surface>, id: NodeId, close_on_escape: bool, multiline: bool| {
+                    let mut open_win = OpenWindow::default();
+                    open_win.options.attributes.close_on_escape = Some(close_on_escape);
+                    {
+                        let mut mounter = surface.mounter.borrow_mut();
+                        mounter.apply(
+                            surface,
+                            &MountItem::Create {
+                                id,
+                                kind: ViewKind::View,
+                            },
+                        );
+                    }
+                    let win_view = view(surface, id);
+                    open(surface, &win_view, &open_win);
+                    {
+                        let mut mounter = surface.mounter.borrow_mut();
+                        mounter.apply(
+                            surface,
+                            &MountItem::Create {
+                                id: id + 1,
+                                kind: ViewKind::Input,
+                            },
+                        );
+                        mounter.apply(
+                            surface,
+                            &MountItem::Insert {
+                                parent: id,
+                                child: id + 1,
+                                before: None,
+                            },
+                        );
+                        mounter.apply(
+                            surface,
+                            &MountItem::Frame {
+                                id: id + 1,
+                                frame: Bounds::new(
+                                    Point::new(Points(10.0), Points(10.0)),
+                                    Size::new(Points(200.0), Points(60.0)),
+                                ),
+                            },
+                        );
+                        let config = InputConfig {
+                            multiline,
+                            ..Default::default()
+                        };
+                        mounter.apply(
+                            surface,
+                            &MountItem::Input {
+                                id: id + 1,
+                                config: Box::new(config),
+                            },
+                        );
+                    }
+                    let window = surface.windows.borrow()[&id].window.clone();
+                    let input = view(surface, id + 1);
+                    window.present();
+                    assert!(wait_until(|| window.is_mapped() && input.is_mapped()));
+                    crate::text_input::focus(&input);
+                    assert!(wait_until(|| focus_in(&window, &input)));
+                    (window, input)
+                };
+
+            // 1. closeOnEscape window with focused input closes on first Escape.
+            {
+                let surface = surface();
+                let (window, _) = setup_window(&surface, 50, true, false);
+                assert!(window_key(
+                    &surface,
+                    50,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(
+                    !window.is_visible(),
+                    "first Escape must close closeOnEscape window"
+                );
+                window.destroy();
+            }
+
+            // 2. Non-closeOnEscape window with focused input only blurs on first Escape.
+            {
+                let surface = surface();
+                let (window, _) = setup_window(&surface, 60, false, false);
+                assert!(window_key(
+                    &surface,
+                    60,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(
+                    window.is_visible(),
+                    "window without closeOnEscape stays open"
+                );
+                assert!(
+                    RootExt::focus(&window).is_none(),
+                    "first Escape blurs focused input"
+                );
+                window.destroy();
+            }
+
+            // 3. Inner Dialog with focused input takes priority over outer closeOnEscape window.
+            {
+                let surface = surface();
+                let (window, _) = setup_window(&surface, 70, true, false);
+                {
+                    let mut mounter = surface.mounter.borrow_mut();
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Create {
+                            id: 72,
+                            kind: ViewKind::Modal,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::ModalConfig {
+                            id: 72,
+                            config: ModalConfig {
+                                window: 70,
+                                close_on_escape: true,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Frame {
+                            id: 72,
+                            frame: Bounds::new(
+                                Point::new(Points(0.0), Points(0.0)),
+                                Size::new(Points(320.0), Points(200.0)),
+                            ),
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Insert {
+                            parent: 70,
+                            child: 72,
+                            before: None,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Create {
+                            id: 73,
+                            kind: ViewKind::Input,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Insert {
+                            parent: 72,
+                            child: 73,
+                            before: None,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Frame {
+                            id: 73,
+                            frame: Bounds::new(
+                                Point::new(Points(10.0), Points(10.0)),
+                                Size::new(Points(200.0), Points(36.0)),
+                            ),
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Input {
+                            id: 73,
+                            config: Box::new(InputConfig::default()),
+                        },
+                    );
+                }
+                crate::navigation::end_batch(&surface);
+                let modal_input = view(&surface, 73);
+                assert!(wait_until(|| modal_input.is_mapped()));
+                crate::text_input::focus(&modal_input);
+                assert!(wait_until(|| focus_in(&window, &modal_input)));
+
+                assert!(window_key(
+                    &surface,
+                    70,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(
+                    window.is_visible(),
+                    "first Escape must close inner Dialog, not outer window"
+                );
+                // Second Escape closes the outer closeOnEscape window.
+                assert!(window_key(
+                    &surface,
+                    70,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(!window.is_visible(), "second Escape closes outer window");
+                window.destroy();
+            }
+
+            // 4. Real GTK IM composition (Ctrl+Shift+U) on both single-line
+            // GtkText and multiline GtkTextView: first Escape (both physical
+            // XTest Escape and programmatic window_key/back) clears native
+            // preedit while keeping focus and window open; second Escape closes
+            // the closeOnEscape window.
+            #[cfg(feature = "dev")]
+            if gdk::Display::default().is_some_and(|d| d.type_().name() == "GdkX11Display") {
+                let ran = crate::xtest::Xtest::with(|x| {
+                    for (idx, multiline) in [false, true].into_iter().enumerate() {
+                        let base = 80 + (idx as NodeId) * 20;
+
+                        // Path A: real physical Escape keystroke through GTK controllers & IM.
+                        {
+                            let surface = surface();
+                            let (window, input) = setup_window(&surface, base, true, multiline);
+                            crate::text_input::use_simple_im_for_test(&input);
+                            x.focus(&window);
+                            assert!(wait_until(|| window.is_active()));
+                            crate::text_input::focus(&input);
+                            assert!(wait_until(|| focus_in(&window, &input)));
+
+                            assert!(x.stroke(
+                                &[crate::xtest::CONTROL_L, crate::xtest::SHIFT_L],
+                                crate::xtest::char_keysym('u'),
+                            ));
+                            assert!(
+                                wait_until(|| {
+                                    crate::text_input::is_composing_for_test(&input)
+                                        && !crate::text_input::native_preedit_for_test(&input)
+                                            .is_empty()
+                                }),
+                                "multiline={multiline}: Ctrl+Shift+U must start real GTK preedit"
+                            );
+
+                            assert!(x.stroke(
+                                &[],
+                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape),
+                            ));
+                            assert!(
+                                wait_until(|| {
+                                    !crate::text_input::is_composing_for_test(&input)
+                                        && crate::text_input::native_preedit_for_test(&input)
+                                            .is_empty()
+                                }),
+                                "multiline={multiline}: physical Escape must clear native preedit"
+                            );
+                            assert!(
+                                window.is_visible(),
+                                "multiline={multiline}: physical Escape during IME must not close window"
+                            );
+                            assert!(
+                                focus_in(&window, &input),
+                                "multiline={multiline}: physical Escape during IME must keep focus"
+                            );
+
+                            assert!(x.stroke(
+                                &[],
+                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape),
+                            ));
+                            assert!(
+                                wait_until(|| !window.is_visible()),
+                                "multiline={multiline}: second physical Escape must close window"
+                            );
+                            window.destroy();
+                        }
+
+                        // Path B: programmatic window_key (back()) path resets native GTK IM context.
+                        {
+                            let surface = surface();
+                            let (window, input) =
+                                setup_window(&surface, base + 10, true, multiline);
+                            crate::text_input::use_simple_im_for_test(&input);
+                            x.focus(&window);
+                            assert!(wait_until(|| window.is_active()));
+                            crate::text_input::focus(&input);
+                            assert!(wait_until(|| focus_in(&window, &input)));
+
+                            assert!(x.stroke(
+                                &[crate::xtest::CONTROL_L, crate::xtest::SHIFT_L],
+                                crate::xtest::char_keysym('u'),
+                            ));
+                            assert!(
+                                wait_until(|| {
+                                    crate::text_input::is_composing_for_test(&input)
+                                        && !crate::text_input::native_preedit_for_test(&input)
+                                            .is_empty()
+                                }),
+                                "multiline={multiline}: Ctrl+Shift+U must start real GTK preedit (back path)"
+                            );
+
+                            assert!(window_key(
+                                &surface,
+                                base + 10,
+                                gdk::Key::Escape,
+                                gdk::ModifierType::empty()
+                            ));
+                            assert!(
+                                !crate::text_input::is_composing_for_test(&input),
+                                "multiline={multiline}: window_key Escape must end composition"
+                            );
+                            assert!(
+                                crate::text_input::native_preedit_for_test(&input).is_empty(),
+                                "multiline={multiline}: window_key Escape must reset native GTK IM preedit"
+                            );
+                            assert!(
+                                window.is_visible(),
+                                "multiline={multiline}: window_key Escape during IME must not close window"
+                            );
+                            assert!(
+                                focus_in(&window, &input),
+                                "multiline={multiline}: window_key Escape during IME must keep focus"
+                            );
+
+                            assert!(window_key(
+                                &surface,
+                                base + 10,
+                                gdk::Key::Escape,
+                                gdk::ModifierType::empty()
+                            ));
+                            assert!(
+                                !window.is_visible(),
+                                "multiline={multiline}: second window_key Escape must close window"
+                            );
+                            window.destroy();
+                        }
+                    }
+                    x.restore_mapping();
+                });
+                assert!(ran.is_some(), "XTest must be available under X11");
+            }
         });
     }
 }

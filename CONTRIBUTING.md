@@ -100,12 +100,17 @@ checklist are in [docs/dev/gpui.md](docs/dev/gpui.md#scope).
 
 ### What NSH does not accept
 
-A quick test: NSH helps apps draw, lay out, animate, take input and get delivered. If a feature is about what an
-app does for its users (signs them in, takes payments, speaks text, tracks uploads), it belongs in the app or in an
+A quick test: NSH helps apps draw, lay out, animate, take input and get delivered. If a feature is not about the
+GUI, or is about what an app does for its users (signs them in, takes payments, speaks text, tracks uploads), it belongs in the app or in an
 nshm, however many apps would use it.
 
 These are not accepted in NSH. Most of them make a good nshm:
 
+- **Capabilities outside the GUI.** NSH focuses on the GUI. Secret and credential storage (keychains, keystores,
+  encrypted vaults), general-purpose background computation and threading (such as Web Workers or shared-memory
+  threads on the web target), databases, networking clients and similar services are not NSH's goal or
+  responsibility. Apps choose their own solution for these, using a crate or platform API directly from their Rust
+  code. NSH does not ship them and its maintainers do not build them as nshm either.
 - **App and business features.** Sign-in flows and OAuth 2, accounts, payments, analytics, clients for push or
   cloud services, text-to-speech, upload progress and similar. A popular protocol or service is still an app
   feature: OAuth 2 is everywhere, and it is still an nshm, not part of a UI framework.
@@ -243,6 +248,12 @@ a prop, a style key, a Tailwind utility or variant, an `nsh.json` key, a CLI com
 the SDKs — lists it in the description under a `## Public API` section, grouped by crate or module, with the
 signature as a reviewer would read it in the docs. Say what each item is for in one line; a name alone is not enough.
 The reviewer should be able to judge the API from the description without reading the diff.
+
+**Every new or changed public API must justify itself.** NSH cannot meet every need directly; a framework that does
+becomes bloated and hard to maintain. Maintainers rarely add API themselves, and they review API changes strictly.
+Under `## Public API`, say why each item is needed: the real use case, and why existing API, an app-side
+implementation, a Rust extension or an nshm cannot solve it. If it can be solved another way, it is not added. Do not
+change public API as a side effect of a fix or a feature; propose it on its own and expect it to be questioned.
 
 Changes to existing public items go under `## Breaking Changes` with a `diff` block showing the old and the new
 usage, even when the old form still works. Additive changes are not breaking, but they are still listed.

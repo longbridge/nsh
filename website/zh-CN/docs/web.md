@@ -12,7 +12,7 @@ demo: counter
 
 `nsh package --target web` 把应用发布成可放在任何 Web 服务器或 CDN 上的静态站点（[发布应用](#发布应用)），`nsh run --target web` 在你编辑时把它运行在浏览器里（[在浏览器里开发](#在浏览器里开发)）。本站每一个实时演示都使用这个 Web 后端。
 
-发布的 TSX 应用使用浏览器的 JavaScript 引擎。打包时为每个应用链接一个专属运行时，只包含应用导入的 `nsh/base` 组件和标准模块：只用基础组件的应用下载约 1.1 MB。语法高亮数据在首次高亮代码时加载。
+发布的 TSX 应用使用浏览器的 JavaScript 引擎。打包时为每个应用链接一个专属运行时，只包含应用导入的 `nsh/base` 组件和标准模块：只用基础组件的应用下载约 1.2 MB 代码（Brotli 压缩后）。语法高亮数据在首次高亮代码时加载。
 
 ## 各部分在哪里运行
 
@@ -58,7 +58,7 @@ frame.src = "https://apps.example.com/player.html"; // 播放器设置 dialogs: 
 
 - **滚轮和触控板**滚动沿其方向、还能继续滚动的最内层滚动视图（没有可滚动的纵向视图时，纵向滚轮也会滚动横向列表），并且直到这次滚动结束都停留在这个视图上；浏览器本来就会滚动同一个视图时交给浏览器去滚，用它自己的平滑滚轮和触控板惯性，鼠标手感和普通网页一样；分页和吸附的视图每次滚动移动一页。Ctrl + 滚轮和触控板捏合会捏合带原生捏合值的视图，而不是缩放页面。和桌面平台一样，用鼠标拖动不会滚动：鼠标拖动交给拖拽手势、响应者系统和文字选择。滚动视图像桌面平台一样上报 `onScrollDragStart` / `onScrollDragEnd`、`onMomentumStart` / `End` 和 `onScrollEnd`。
 - **键盘**：Tab 和 Shift+Tab 在可按压的视图和输入框之间移动（应用的 `focus-visible:` 样式标出键盘焦点）；回车按下获得焦点的视图，空格在松开时按下；方向键、Page Up / Page Down、空格、Home 和 End 滚动焦点所在或鼠标下方的滚动视图；Escape 先离开输入框、关闭对话框，再返回。`keymap` 的快捷键在浏览器里同样有效，当场匹配（Mac 上的 Safari 和 Chrome 里 `mod` 是 Command，其他地方是 Control）。
-- **返回**：Escape、Alt+左方向键（Mac 上是 Cmd+[）和鼠标的后退键会关闭最上层的对话框或弹出当前显示的最内层的栈（未选中的 tab 里的栈保留它的页面），和 Android 返回键一样；`popOnBack` 和 `onBackPress` 也照常生效。应用占据整个页面时，正在显示的栈里压入的每个页面和打开的每个对话框都是一条浏览器历史记录，浏览器的后退按钮会在应用内返回。`nsh.json` 的 `web.history` 为打包的页面和开发服务器的页面决定这一点：`false` 让浏览器历史只保留页面自己的记录，`true` 在 iframe 里也加入应用的记录。
+- **返回**：Escape、Alt+左方向键（Mac 上是 Cmd+[ 或 Cmd+左方向键）和鼠标的后退键会关闭最上层的对话框或弹出当前显示的最内层的栈（未选中的 tab 里的栈保留它的页面），和 Android 返回键一样；`popOnBack` 和 `onBackPress` 也照常生效。应用占据整个页面时，正在显示的栈里压入的每个页面和打开的每个对话框都是一条浏览器历史记录，浏览器的后退按钮会在应用内返回。`nsh.json` 的 `web.history` 为打包的页面和开发服务器的页面决定这一点：`false` 让浏览器历史只保留页面自己的记录，`true` 在 iframe 里也加入应用的记录。
 - **地址**：应用占据整个页面时，[`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) 设置当前历史记录的地址，相对于页面地址（或站点的 `web.base`）解析，`UrlScheme.url()` 读取它。浏览器的后退按钮在应用内后退：栈的页面返回，地址变为那条记录的地址。用户输入的地址（`#fragment`）是应用在当前页面上的一条记录，后退或前进到页面相同的记录时，[`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange) 把那条记录的地址告诉应用。`setUrl(url, { history: "push" })` 为应用自己的地址（标签页、筛选）新建这样一条记录。
 - **触摸**：只有滚动视图可以平移；应用下面的页面本身不会滚动、缩放或下拉刷新，点按没有延迟。嵌在 iframe 里时，应用不处理的滑动会滚动外层页面。在带原生平移、捏合的视图和响应者系统上的拖动都交给应用处理。
 - **无障碍**：`role`、`accessibilityLabel`、`accessibilityHint`、`accessibilityDescription`、`accessibilityState`、`accessibilityValue`、`accessibilityLiveRegion` 和 `accessibilityElementsHidden` 会转成 ARIA；`announce` 通过实时区域朗读，`setAccessibilityFocus` 把焦点移过去（输入框则移到它的输入区）；用户正在某个输入框里打字时，它改为朗读该视图，焦点留在输入框里。对话框或提示框下面的视图不可交互。
@@ -157,7 +157,7 @@ nsh package App.tsx --target web --run
 |---|---|
 | `index.html` | 应用的页面：以应用名作为标题，带图标、按 `appearance` 设定的颜色、加载指示，以及应用无法加载或启动时的提示 |
 | `manifest.webmanifest` | 浏览器安装应用时使用的名称、id、图标和颜色 |
-| `nsh.<digest>.js` | DOM 运行时，已压缩（79 KB，brotli 后 22.5 KB） |
+| `nsh.<digest>.js` | DOM 运行时，已压缩（226 KB，brotli 后 62 KB） |
 | `nsh.<digest>.wasm` | Rust 引擎、布局和组件，以及 Rust 应用自己的 crate。TSX 应用使用浏览器 JS；打包时只链接应用首屏导入的组件和标准模块。 |
 | `nsh-<name>.<digest>.wasm` | 应用在首屏之外用到的组件、标准模块和着色器：首屏显示后在后台下载 |
 | `<file>.br`、`<file>.gz` | 每个文件预先压缩的副本，供能直接发送预压缩文件的托管服务使用 |
@@ -199,8 +199,8 @@ polyfill，现代浏览器因此不必多下载任何内容。
 
 | 应用 | 用到的功能 | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
-| `examples/counter` | 基础组件 | 3.96 MB | 1.32 MB | 0.97 MB |
-| `examples/gallery` | 全部组件、`zlib` 和着色器 | 4.13 MB | 1.36 MB | 1.01 MB |
+| `examples/counter` | 基础组件 | 4.45 MB | 1.53 MB | 1.13 MB |
+| `examples/gallery` | 全部组件、`zlib` 和着色器 | 6.03 MB | 1.93 MB | 1.41 MB |
 
 #### 多个应用共用一个运行时
 
@@ -213,6 +213,8 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 这时 `nsh.<digest>.wasm` 只包含引擎，每个 `nsh/base` 部分、标准模块和着色器各自是一个副模块（`nsh-<part>.<digest>.wasm`）。用同一版本 NSH 打包的应用，这些文件都相同，与在哪里打包、按什么顺序打包无关，所以每个应用可以在各自的 CI 任务里构建。从同一个位置提供它们（`--asset-url`），浏览器在整个站点只下载一次。
 
 不加这个参数时，每个应用都有自己的运行时，只包含用到的部分，站点只有一个应用时更小。应用带有自己的 Rust 组件时使用自己的运行时，`--shared-runtime` 会对它报错。
+
+应用自己的 Rust UI 集合也按同样的方式逐个组件链接（[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）：首屏导入的组件在 `nsh.<digest>.wasm` 里，只有其他页面导入的组件随这些页面一起下载。集合的其余部分，在首屏导入了这个集合时放在 `nsh.<digest>.wasm` 里；只有之后加载的页面导入这个集合时，随这些页面一起下载。
 
 ### 部署
 
@@ -275,6 +277,33 @@ nsh run App.tsx --target web       # TSX 应用
 
 会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/`）即可。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
 
+### 连接自己的 API 服务器
+
+页面来自开发服务器，所以相对地址的 `fetch("/api/…")` 会发到开发服务器，得到 `404`。发布后的应用通常在站点自己的源上访问
+API：用相对地址，并带上浏览器发往那里的 Cookie（见[网络](#网络)）。要在开发时以同样方式工作，在开发服务器前面放一个反向代理，
+把 API 的路径转给你的后端，其余请求转给开发服务器；用固定端口启动开发服务器，然后打开代理的地址，而不是开发服务器的地址。
+以 [Caddy](https://caddyserver.com) 为例：
+
+```sh
+nsh run App.tsx --target web --port 8790
+caddy run --config Caddyfile --adapter caddyfile
+```
+
+```
+http://127.0.0.1:8080 {
+	reverse_proxy /api/* 127.0.0.1:3000   # 你的后端
+	reverse_proxy 127.0.0.1:8790          # 开发服务器
+}
+```
+
+任何反向代理都可以，只要它保留请求的 `Host` 头，并把 WebSocket 升级请求转给开发服务器：开发服务器只响应 IP 地址或
+`localhost` 的请求，并且只接受 `Origin` 与 `Host` 一致的页面建立实时更新 WebSocket。Caddy 默认两者都满足。之后后端设置的
+Cookie（包括 `HttpOnly` 的）属于代理的源，会随应用之后发往该源的请求一起发送。
+
+`nsh test --target web` 直接打开开发服务器的页面，测试不会经过这样的代理：请改用 `open` 的
+[`network` 路由](./testing-and-trace.md#模拟网络)应答应用的 API 请求。相对地址在那里按开发服务器的页面解析，
+所以路由用 `*` 匹配它：`"GET */api/items"`。
+
 ## 构建本站的播放器
 
 ```sh
@@ -286,7 +315,7 @@ cargo xtask web --out target/play     # 输出到其他目录
 
 | 文件 | 内容 |
 |---|---|
-| `gallery/nsh.<digest>.wasm` | gallery 的运行时，由 `nsh package` 为它链接（它用到全部组件和 `zlib`：约 11.8 MB，gzip 后 3.6 MB） |
+| `gallery/nsh.<digest>.wasm` | gallery 的运行时，由 `nsh package` 为它链接，包含首屏用到的部分（约 6.0 MB，gzip 后 1.9 MB）；其他页面的组件、`zlib` 和着色器是它旁边的副模块 |
 | `gallery/nsh-syntaxes.<digest>.bin` | 运行时高亮代码用的语法定义，演示第一次显示某种语言的代码时下载 |
 | `nsh-playground.wasm` | 同上，另含 NSH 的 TSX 编译器，供[在线试用](#在线试用)使用（约 8 MB，gzip 后 2.4 MB） |
 | `gallery/nsh.<digest>.js` | DOM 运行时（已压缩）：加载 wasm，应用批次，把输入转成事件 |
@@ -484,7 +513,7 @@ const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
 </View>
 ```
 
-按压链接触发的是应用的 `onOpen`，应用照常导航；爬虫跟随 `href`，按住修饰键点击或用鼠标中键点击时在新标签页中打开它；右键点击显示浏览器的链接菜单（在新标签页中打开、复制链接），除非应用用 `onContextMenu` 显示自己的菜单。
+按压链接触发的是应用的 `onOpen`，应用照常导航；爬虫跟随 `href`，按住修饰键点击或用鼠标中键点击时在新标签页中打开它；右键点击显示浏览器的链接菜单（在新标签页中打开、复制链接），除非链接自己用 `onContextMenu` 监听，或者它位于 `ContextMenu` 的触发器内：触发器内的任何内容都会显示触发器的菜单，和其他平台一样。外层用 `onContextMenu` 监听的视图或页面会把链接的菜单留给浏览器。
 
 ### 标题和描述
 

@@ -598,9 +598,9 @@ impl Motion {
     /// upper side, the views at rest.
     fn add_overlay(&mut self, surface: &Surface, shader: &nsh_core::NavShader) {
         // Without a GPU device it keeps its own motion.
-        if surface.shader_renderer().is_none() {
+        let Some(renderer) = surface.shader_renderer() else {
             return;
-        }
+        };
         let rest = |v: &NshView| {
             set_shift(v, (0.0, 0.0));
             set_fade(v, 1.0);
@@ -657,16 +657,13 @@ impl Motion {
         ) else {
             return;
         };
-        let Some(item) = crate::shader::NavItem::new(
-            surface,
+        let item = Rc::new(crate::shader::NavItem::new(
+            renderer,
             &shader.layer,
             (lower, top),
             shader.duration,
             reverse,
-        ) else {
-            return;
-        };
-        let item = Rc::new(item);
+        ));
         let frame = host.state().frame;
         let layer = layer_view();
         set_frame(
@@ -1257,13 +1254,17 @@ impl Nav {
         // A dialog's change through a shader that still runs ends first.
         self.finish(surface, Motion::modal_through_shader);
         let shader = self.shader(surface, id);
+        let fade = own.is_some_and(|(_, fade)| fade);
+        if !fade {
+            set_fade(&view, 1.0);
+        }
         if own.is_none() && shader.is_none() {
             surface.event(id, EventKind::Show, EventPayload::None);
             return;
         }
         let motion = Motion::ModalIn {
             view,
-            fade: own.is_some_and(|(_, fade)| fade),
+            fade,
             shader: None,
         };
         self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
@@ -1589,6 +1590,9 @@ pub(crate) fn device_lost(surface: &Rc<Surface>) {
 
 /// `NavShader`: how page or dialog `id` comes and goes through a shader.
 pub(crate) fn nav_shader(surface: &Rc<Surface>, id: NodeId, shader: Option<nsh_core::NavShader>) {
+    if shader.is_some() {
+        let _ = surface.shader_renderer();
+    }
     let mut nav = surface.nav.borrow_mut();
     // A new page or dialog may take a deleted one's id: its shader stays.
     nav.deleted.retain(|&d| d != id);
@@ -1826,7 +1830,7 @@ mod tests {
     /// A root that counts as attached to a surface, and views under it.
     fn root() -> NshView {
         let root = NshView::new(ROOT_ID, ViewKind::View);
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         root
     }
 
@@ -2051,5 +2055,50 @@ mod tests {
         assert!(layer.parent_view().is_none(), "its overlay is gone");
         let screens = stack.child_views();
         assert!(screens[0].state().concealed && !screens[1].state().concealed);
+    }
+
+    #[test]
+    fn non_fading_modal_is_visible_after_late_config() {
+        let surface = Surface::new(Default::default());
+        surface.without_shader_renderer();
+        // Present before ModalConfig arrives: default animation is Slide (non-None),
+        // so present() hides the view at fade = 0.0 until end_batch().
+        let modal = NshView::new(40, ViewKind::Modal);
+        present(&surface, &modal);
+        assert_eq!(modal.state().fade, 0.0);
+        // Late config switches to animation: None -> show_modal must restore fade = 1.0.
+        modal_config(
+            &surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..ModalConfig::default()
+            },
+        );
+        end_batch(&surface);
+        assert_eq!(
+            modal.state().fade,
+            1.0,
+            "non-animated modal must not stay invisible after late ModalConfig"
+        );
+
+        // Slide animation (fade == false) must also start visible instead of at fade = 0.0.
+        let sliding = NshView::new(41, ViewKind::Modal);
+        present(&surface, &sliding);
+        assert_eq!(sliding.state().fade, 0.0);
+        modal_config(
+            &surface,
+            &sliding,
+            &ModalConfig {
+                animation: ModalAnimation::Slide,
+                ..ModalConfig::default()
+            },
+        );
+        end_batch(&surface);
+        assert_eq!(
+            sliding.state().fade,
+            1.0,
+            "sliding modal must not stay invisible after late ModalConfig"
+        );
     }
 }

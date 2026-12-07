@@ -156,7 +156,10 @@ pub enum TitleBarStyle {
     Default,
     /// No system title bar: the app fills the window up to its top edge
     /// and draws its own title bar, which views with `windowDrag` make
-    /// draggable. The system's window controls stay (macOS's traffic
+    /// draggable. Mark the bar's background with `windowDrag`: that is the
+    /// only way to move the window on every platform and in every window
+    /// (on macOS the strip no view claims also drags the app's main window,
+    /// but not a window declared with `desktop::window()`). The system's window controls stay (macOS's traffic
     /// lights, Windows' caption buttons, GTK's window buttons) in the area
     /// the environment's `title_bar` reports.
     Hidden,
@@ -812,19 +815,51 @@ pub struct MenuLabels {
     pub delete: Option<String>,
 }
 
+/// NSH's translations of the menus it builds (`desktop/menu.json`).
+fn menu_texts() -> &'static crate::i18n::Translations {
+    static TEXTS: std::sync::OnceLock<crate::i18n::Translations> = std::sync::OnceLock::new();
+    TEXTS.get_or_init(|| {
+        crate::i18n::Translations::from_json(include_str!("desktop/menu.json"))
+            .expect("the built-in menu translations are valid")
+    })
+}
+
+/// Whether `label` titles an Edit menu in one of the languages NSH
+/// translates its menus to (`"Edit"`, `"编辑"`, `"&Edit"`), ignoring case
+/// and Windows mnemonics. AppKit finds the Edit menu it adds Dictation and
+/// Emoji & Symbols to by its title, too.
+fn is_edit_title(label: &str) -> bool {
+    let title = label.replace('&', "");
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    let texts = menu_texts();
+    texts.locales().iter().any(|locale| {
+        ["Edit", "Windows Edit"].iter().any(|key| {
+            texts.lookup(locale, key).is_some_and(|edit| {
+                edit.replace('&', "").trim().to_lowercase() == title.to_lowercase()
+            })
+        })
+    })
+}
+
 impl MenuLabels {
     pub(crate) fn for_locale(locale: crate::platform::Locale, mac: bool) -> Self {
-        static TEXTS: std::sync::OnceLock<crate::i18n::Translations> = std::sync::OnceLock::new();
-        let texts = TEXTS.get_or_init(|| {
-            crate::i18n::Translations::from_json(include_str!("desktop/menu.json"))
-                .expect("the built-in menu translations are valid")
-        });
+        let texts = menu_texts();
         // Region-only Chinese tags select the traditional script there.
         let language = match locale.as_str() {
             "zh-TW" | "zh-HK" | "zh-MO" => "zh-Hant",
             language => language,
         };
         let text = |key: &str| texts.lookup(language, key).map(|text| text.into_owned());
+        let platform = |key: &str| {
+            if mac {
+                text(key)
+            } else {
+                text(&format!("Windows {key}")).or_else(|| text(key))
+            }
+        };
         Self {
             roles: MenuRole::ALL
                 .iter()
@@ -836,17 +871,12 @@ impl MenuLabels {
                         (MenuRole::ToggleFullScreen, true) => "Enter Full Screen",
                         _ => role.label(),
                     };
-                    let label = if mac {
-                        text(key)
-                    } else {
-                        text(&format!("Windows {key}")).or_else(|| text(key))
-                    };
-                    label.map(|label| (*role, label))
+                    platform(key).map(|label| (*role, label))
                 })
                 .collect(),
-            edit_menu: text("Edit"),
-            window_menu: text("Window"),
-            delete: text("Delete"),
+            edit_menu: platform("Edit"),
+            window_menu: platform("Window"),
+            delete: platform("Delete"),
         }
     }
 
@@ -1179,8 +1209,13 @@ impl MenuItem {
 ///   menu has it somewhere.
 /// - Everywhere: an Edit menu (Undo, Redo, Cut, Copy, Paste, Select
 ///   All) follows the app's first menu (its File menu) unless the menu
-///   holds an editing role, so text fields answer the standard keys
-///   and the menu bar lists them.
+///   holds an editing role or a top-level menu titled Edit (in any
+///   language NSH translates its menus to), so text fields answer the
+///   standard keys and the menu bar lists them. An app's own Edit menu
+///   without roles (an editor with its own undo and clipboard) replaces
+///   the standard one, as an app's menu does in AppKit and Electron: its
+///   items take their shortcuts; give them the editing roles to leave the
+///   keys to a focused text field.
 ///
 /// An empty menu stays empty. The added items are roles (id 0): the
 /// platform labels them and carries them out. The added Edit and Window
@@ -1302,7 +1337,10 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
         }
         items.push(role(R::Quit));
     }
-    if !has(&out, EDIT) {
+    let titled_edit = out
+        .iter()
+        .any(|item| matches!(item, MenuItem::Submenu { label, inline: false, .. } if is_edit_title(label)));
+    if !has(&out, EDIT) && !titled_edit {
         let at = if out.len() > first {
             first + 1
         } else {
@@ -1439,6 +1477,12 @@ pub enum DesktopCommand {
         /// Where its top left corner goes.
         at: Option<Point<Points>>,
     },
+    /// Closes the context menu [`DesktopCommand::PopupMenu`] showed, if
+    /// it is still open, with nothing chosen. The core sends it when the
+    /// owner that showed the menu goes, so its choices could no longer
+    /// run; it settles the menu's answer itself, so the platform need not
+    /// report this close. Nothing happens without an open context menu.
+    ClosePopupMenu,
     /// Shows the app's icon in the system tray (the notification area on
     /// Windows, the menu bar's status items on macOS, a StatusNotifierItem
     /// on Linux), or changes it; `None` removes it. One per app: the last
@@ -1658,6 +1702,41 @@ mod tests {
     }
 
     #[test]
+    fn an_app_edit_menu_without_roles_replaces_the_standard_one() {
+        use super::{MenuItem, MenuLabels};
+        // An editor's own Edit menu: its own undo and copy, no roles.
+        let with_edit = |title: &str| {
+            let mut menu = file_menu();
+            let mut edit = menu[0].clone();
+            if let MenuItem::Submenu { label, items, .. } = &mut edit {
+                *label = title.into();
+                items.truncate(1);
+            }
+            menu.push(edit);
+            menu
+        };
+        for mac in [true, false] {
+            for title in ["Edit", "&Edit", "编辑", "Bearbeiten"] {
+                let out = outline(&titled(
+                    super::menu_bar(&with_edit(title), mac),
+                    &MenuLabels::default(),
+                ));
+                let edits = out
+                    .iter()
+                    .filter(|(t, _)| t == "Edit" || t == title)
+                    .count();
+                assert_eq!(edits, 1, "{title} on mac: {mac}");
+            }
+            // Another title is not an Edit menu.
+            let out = outline(&titled(
+                super::menu_bar(&with_edit("View"), mac),
+                &MenuLabels::default(),
+            ));
+            assert!(out.iter().any(|(t, _)| t == "Edit"), "mac: {mac}");
+        }
+    }
+
+    #[test]
     fn the_application_block_reads_the_quit_mode() {
         let read = |json: &str| {
             ApplicationOptions::from_json(&serde_json::from_str::<crate::JsonValue>(json).unwrap())
@@ -1698,8 +1777,16 @@ mod tests {
             ("zh-CN", "复制", "退出"),
             ("zh-Hant-TW", "複製", "結束"),
             ("zh-TW", "複製", "結束"),
+            ("zh-HK", "複製", "結束"),
             ("zh-MO", "複製", "結束"),
-            ("fr-FR", "Copy", "Quit"),
+            ("ko-KR", "복사", "종료"),
+            ("es-ES", "Copiar", "Salir"),
+            ("fr-FR", "Copier", "Quitter"),
+            ("de-DE", "Kopieren", "Beenden"),
+            ("pt-BR", "Copiar", "Sair"),
+            ("ru-RU", "Копировать", "Выход"),
+            ("it-IT", "Copia", "Esci"),
+            ("nl-NL", "Copy", "Quit"),
         ] {
             let locale = crate::platform::Locale::parse(locale).unwrap();
             let labels = MenuLabels::for_locale(locale, false);
@@ -1717,6 +1804,53 @@ mod tests {
             MenuLabels::for_locale(japanese, false).label(MenuRole::Paste),
             "貼り付け"
         );
+        // Platform-specific menu titles and action labels (macOS vs Windows).
+        let spanish = crate::platform::Locale::parse("es").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(spanish, true).edit_menu.as_deref(),
+            Some("Edición")
+        );
+        assert_eq!(
+            MenuLabels::for_locale(spanish, false).edit_menu.as_deref(),
+            Some("Editar")
+        );
+        let portuguese = crate::platform::Locale::parse("pt").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, true).label(MenuRole::Cut),
+            "Cortar"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, false).label(MenuRole::Cut),
+            "Recortar"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, true).delete.as_deref(),
+            Some("Apagar")
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, false).delete.as_deref(),
+            Some("Excluir")
+        );
+        let russian = crate::platform::Locale::parse("ru").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(russian, true).label(MenuRole::Minimize),
+            "Убрать в Dock"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(russian, false).label(MenuRole::Minimize),
+            "Свернуть"
+        );
+        for tag in ["ko", "es", "fr", "de", "pt", "ru", "it"] {
+            let locale = crate::platform::Locale::parse(tag).unwrap();
+            let mac = MenuLabels::for_locale(locale, true);
+            assert!(
+                mac.label(MenuRole::Quit).contains("%{app}"),
+                "{tag} mac Quit"
+            );
+            assert!(mac.edit_menu.is_some(), "{tag} edit_menu");
+            assert!(mac.window_menu.is_some(), "{tag} window_menu");
+            assert!(mac.delete.is_some(), "{tag} delete");
+        }
     }
 
     use super::*;

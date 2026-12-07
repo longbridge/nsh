@@ -148,6 +148,8 @@ public class NshView extends FrameLayout {
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus) cancelUnfocusedReport();
+        AppFocus.FOCUS.set(this, hasWindowFocus);
         if (!hasWindowFocus) {
             // The releases of the keys held may never come.
             keys.focusLost();
@@ -203,7 +205,7 @@ public class NshView extends FrameLayout {
         TextLayouts.cacheDir = context.getCacheDir();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
-        mounter = new Mounter(this, new Images(this::readAsset));
+        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);
@@ -742,6 +744,7 @@ public class NshView extends FrameLayout {
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
+        mounter.closeModals();
         mounter.destroyComponents();
         mounter.cancelAnimations();
         endShaders();
@@ -844,10 +847,18 @@ public class NshView extends FrameLayout {
      */
     private float modalKeyboard;
     /**
-     * Whether the app is in use (`lifecycle()`): its activity's state, 0 resumed (active), 1 paused or started
-     * again (inactive: visible without the focus), 2 stopped (background). Active until the activity says otherwise.
+     * Whether the app is in use (`lifecycle()`): 0 active, 1 inactive (visible without the focus), 2 background. Its
+     * activity's state ({@link #activityLifecycle}), inactive too while none of the app's windows has the focus
+     * ({@link WindowFocus}): the notification shade or a system dialog over a resumed activity.
      */
     private int lifecycle;
+    /**
+     * The activity's state: 0 resumed, 1 paused or started again, 2 stopped. Resumed until the activity says
+     * otherwise.
+     */
+    private int activityLifecycle;
+    /** The app's windows gained or lost the focus. */
+    private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
     /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
@@ -922,26 +933,16 @@ public class NshView extends FrameLayout {
         if (handle == 0) return;
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
-            int barsTop, barsRight, barsBottom, barsLeft, keyboardBottom = 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                barsTop = bars.top;
-                barsRight = bars.right;
-                barsBottom = bars.bottom;
-                barsLeft = bars.left;
-                keyboardBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
-            } else {
-                barsTop = insets.getSystemWindowInsetTop();
-                barsRight = insets.getSystemWindowInsetRight();
-                barsBottom = insets.getSystemWindowInsetBottom();
-                barsLeft = insets.getSystemWindowInsetLeft();
-            }
+            int[] bars = SafeInsets.from(insets);
+            int keyboardBottom = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                    : 0;
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
-            top = Math.max(0, barsTop - gapTop);
-            right = Math.max(0, barsRight - gapRight);
-            bottom = Math.max(0, barsBottom - gapBottom);
-            left = Math.max(0, barsLeft - gapLeft);
+            top = Math.max(0, bars[0] - gapTop);
+            right = Math.max(0, bars[1] - gapRight);
+            bottom = Math.max(0, bars[2] - gapBottom);
+            left = Math.max(0, bars[3] - gapLeft);
             // How far the keyboard reaches into the view (like UIKit: the
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
@@ -949,6 +950,7 @@ public class NshView extends FrameLayout {
         // A modal holding the keyboard owns the inset: this window's own ime is
         // zero while a dialog has the focus, and reporting that would take the
         // app's fields back under the keys.
+        boolean settle = false;
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
             // Nothing to do when the app asked the system to pan the window instead. The keyboard's top on the
@@ -957,7 +959,7 @@ public class NshView extends FrameLayout {
             int[] at = new int[2], rootAt = new int[2];
             getLocationOnScreen(at);
             getRootView().getLocationInWindow(rootAt);
-            mounter.keyboard(ime > 0 && !systemPans()
+            settle = mounter.keyboard(ime > 0 && !systemPans()
                     ? at[1] - rootAt[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
         }
         // The host's own floating UI (setAdditionalSafeAreaInsets), on top of
@@ -997,6 +999,8 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+        // What the keyboard covers is measured once the app answered its height.
+        if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
         // a page already shown would keep the old safe area.
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
@@ -1045,8 +1049,56 @@ public class NshView extends FrameLayout {
 
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
-        if (activity != activity(getContext()) || state == lifecycle) return;
-        lifecycle = state;
+        if (activity != activity(getContext())) return;
+        activityLifecycle = state;
+        if (state != 2 && jsFrameHeld) {
+            jsFrameHeld = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+        updateLifecycle();
+    }
+
+    /** How long after its first draw a window that opens takes the focus, at most (ms). */
+    private static final long FIRST_FOCUS_MS = 1000;
+
+    /**
+     * Attached to a window without the focus: a window that opens takes it as it first draws, so the view says it
+     * has none only if it still has none a while after that (the notification shade was open as an embedding app
+     * attached it).
+     */
+    private void reportUnfocusedAfterDraw() {
+        cancelUnfocusedReport();
+        firstDraw = () -> {
+            cancelUnfocusedReport();
+            postDelayed(unfocused, FIRST_FOCUS_MS);
+            return true;
+        };
+        getViewTreeObserver().addOnPreDrawListener(firstDraw);
+    }
+
+    /** Waits for the first draw ({@link #reportUnfocusedAfterDraw}). */
+    private android.view.ViewTreeObserver.OnPreDrawListener firstDraw;
+
+    /** The window still has no focus a while after its first draw. */
+    private final Runnable unfocused = () -> {
+        if (isAttachedToWindow() && !hasWindowFocus()) AppFocus.FOCUS.set(this, false);
+    };
+
+    /** Forgets {@link #reportUnfocusedAfterDraw}: the focus came, or the view leaves its window. */
+    private void cancelUnfocusedReport() {
+        if (firstDraw != null) {
+            android.view.ViewTreeObserver observer = getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(firstDraw);
+            firstDraw = null;
+        }
+        removeCallbacks(unfocused);
+    }
+
+    /** `lifecycle()` from the activity's state and the app's windows' focus. */
+    private void updateLifecycle() {
+        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
+        if (next == lifecycle) return;
+        lifecycle = next;
         publishEnvironment(getRootWindowInsets());
     }
 
@@ -1242,6 +1294,13 @@ public class NshView extends FrameLayout {
             Integer state = lifecycles.state(activity);
             if (state != null) activityState(activity, state);
         }
+        AppFocus.FOCUS.listen(appFocusChanged);
+        if (hasWindowFocus()) {
+            AppFocus.FOCUS.set(this, true);
+        } else {
+            reportUnfocusedAfterDraw();
+        }
+        updateLifecycle();
         // The route's changes, while attached (`network()`); the insets
         // applied next report the route as it is now.
         network.views.add(this);
@@ -1261,6 +1320,8 @@ public class NshView extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
+        // While the window's observer is still the view's.
+        cancelUnfocusedReport();
         super.onDetachedFromWindow();
         keys.focusLost();
         backKeyDown = false;
@@ -1269,6 +1330,8 @@ public class NshView extends FrameLayout {
         releaseBackCallback();
         accessibility().removeTouchExplorationStateChangeListener(screenReader);
         if (Lifecycles.registered != null) Lifecycles.registered.views.remove(this);
+        AppFocus.FOCUS.unlisten(appFocusChanged);
+        AppFocus.FOCUS.set(this, false);
         network.views.remove(this);
         getContext().unregisterReceiver(timeChanged);
     }
@@ -1297,24 +1360,79 @@ public class NshView extends FrameLayout {
     private boolean ticking;
     private final Choreographer.FrameCallback frame = this::onFrame;
 
+    /**
+     * The window shows (not stopped in the background, not hidden). The
+     * Choreographer keeps its display frames coming to a window that does
+     * not, so while it does not, the frames asked for wait here
+     * ({@link #framesParked}, {@link #jsFrameParked}) and come once it shows
+     * again: nothing animates, renders a shader or runs a
+     * `requestAnimationFrame` callback for a window no one sees. A view
+     * detached from its window counts as not shown (it hears GONE) until it
+     * is attached to a shown one again.
+     */
+    private boolean windowShown = true;
+    private boolean framesParked;
+    private boolean jsFrameParked;
+
     private void onFrame(long nanos) {
         ticking = false;
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
     }
 
     /** Keeps frames coming while animated values animate. */
     void requestFrames() {
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (!ticking) {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
         }
     }
 
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowShown = visibility == VISIBLE;
+        if (!windowShown) return;
+        if (framesParked) {
+            framesParked = false;
+            requestFrames();
+        }
+        if (jsFrameParked) {
+            jsFrameParked = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    }
+
     // --- Called by libnsh (any thread) ----------------------------------------------
 
     private final Choreographer.FrameCallback jsFrame = nanos -> {
-        if (handle != 0) Native.frame(handle);
+        if (handle == 0) return;
+        if (activityLifecycle == 2) {
+            // Stopped since it was registered: held as well.
+            jsFrameHeld = true;
+            return;
+        }
+        if (!windowShown) {
+            jsFrameParked = true;
+            return;
+        }
+        Native.frame(handle);
     };
+
+    /**
+     * JS asked for a frame while the activity was stopped: it waits until the activity starts again, as
+     * `requestAnimationFrame` waits on the other platforms while the app is out of sight (iOS and macOS fire no
+     * display link then, a browser no animation frame). Choreographer keeps sending a stopped activity's process
+     * vsyncs, so a loop on `next_frame()` would go on drawing what nobody sees.
+     */
+    private boolean jsFrameHeld;
 
     /** Where a shader's frames show. */
     interface ShaderFrames {
@@ -1365,14 +1483,36 @@ public class NshView extends FrameLayout {
         super.dispatchDraw(canvas);
     }
 
-    /** JS waits for a display frame (`requestAnimationFrame`). */
+    private final Runnable postJsFrame = () -> {
+        if (activityLifecycle == 2) {
+            jsFrameHeld = true;
+        } else {
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    };
+
+    /**
+     * JS waits for a display frame (`requestAnimationFrame`). The request is an
+     * asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until the next traversal, so a
+     * plain post would register the callback one vsync late and drop a frame.
+     */
     void requestJsFrame() {
-        main.post(() -> Choreographer.getInstance().postFrameCallback(jsFrame));
+        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
         main.post(() -> {
             if (handle != 0) mounter.apply(ops, objects, seq);
+        });
+    }
+
+    /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
+    void keyboardSettled() {
+        main.post(() -> {
+            if (handle != 0) mounter.keyboardSettled();
         });
     }
 
@@ -1475,25 +1615,13 @@ public class NshView extends FrameLayout {
      * them, without the host's additional insets.
      */
     private int[] barsInView(WindowInsets insets) {
-        int top, right, bottom, left;
-        if (Build.VERSION.SDK_INT >= 30) {
-            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            top = bars.top;
-            right = bars.right;
-            bottom = bars.bottom;
-            left = bars.left;
-        } else {
-            top = insets.getSystemWindowInsetTop();
-            right = insets.getSystemWindowInsetRight();
-            bottom = insets.getSystemWindowInsetBottom();
-            left = insets.getSystemWindowInsetLeft();
-        }
+        int[] bars = SafeInsets.from(insets);
         int[] gaps = gaps();
         return new int[] {
-            Math.max(0, top - gaps[1]),
-            Math.max(0, right - gaps[2]),
-            Math.max(0, bottom - gaps[3]),
-            Math.max(0, left - gaps[0]),
+            Math.max(0, bars[0] - gaps[1]),
+            Math.max(0, bars[1] - gaps[2]),
+            Math.max(0, bars[2] - gaps[3]),
+            Math.max(0, bars[3] - gaps[0]),
         };
     }
 

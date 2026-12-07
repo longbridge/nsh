@@ -628,7 +628,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }),
                 (Kind::Items, _) => Some(quote! {
-                    $($vis)* fn #ident(self, list: #ui::VirtualList) -> Self {
+                    $($vis)* fn #ident(self, list: #ui::List) -> Self {
                         Self(self.0.items(list))
                     }
                 }),
@@ -1652,6 +1652,25 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// `nsh_base::registry()`), so the crate's root has no other item
 /// named `registry`.
 ///
+/// A TSX app's web runtime links only the components the app imports: each
+/// statement of the function that registers through the registry's own
+/// methods (`registry.register::<Button>();`,
+/// `registry.register::<A>().module::<M>();`) gives each component it
+/// registers code of its own, and the rest of the function (tokens,
+/// setups, files, modules, other code) is kept whenever the app imports the
+/// set. A component registered another way (in a loop, a helper function,
+/// a block, under a `cfg`) is kept with the rest. A function the split
+/// could change the meaning of (it returns early, declares an item other
+/// than a `use`, defines a macro, rebinds its parameter, calls a macro
+/// other than the standard library's or `log`'s by its crate (`log::info!`)
+/// in a statement before a component's, or names the registry in code
+/// under a `cfg` other than such statements) is not split, and the set is
+/// linked whole. On the machine that builds the app, `nsh` checks that the
+/// parts register what the function does (setups, fakes, tokens and
+/// renderers too), and links the set whole when they do not. `registry()`
+/// and native runners run the function as written. Nothing to write for
+/// it.
+///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,
 /// `nsh/...`). A crate has one, at its root: it generates a hidden entry
@@ -2161,7 +2180,7 @@ fn module_cx(ty: &Type) -> bool {
 /// `undefined` (`void`) when it returns nothing (JS calls it and moves on,
 /// and a wrong argument throws);
 /// an `async fn` runs as a task of the core with the free functions views
-/// use (`dialog(..)`, `clipboard_string()`, ...), a `Promise` (of `void`
+/// use (`dialog(..)`, `clipboard_text()`, ...), a `Promise` (of `void`
 /// too). Parameters
 /// are [`JsValue`] types (a trailing `Option` is optional), instances
 /// (`Instance<T>`) and JS functions (`Callback<A, R>`; `#[args(name,

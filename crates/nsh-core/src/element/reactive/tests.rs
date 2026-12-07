@@ -1,6 +1,9 @@
 //! Signals, memos, effects and owners on a Rust runtime.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use super::*;
 
@@ -33,6 +36,62 @@ fn signals_drive_memos_and_effects() {
             assert_eq!(doubled.get_untracked(), 6);
         },
     );
+}
+
+#[test]
+fn a_signal_reuses_its_value_unless_a_reader_still_holds_it() {
+    run(
+        || signal(1_i32),
+        |s| {
+            let at = s.with(std::ptr::from_ref);
+            s.set(2);
+            assert_eq!(s.with(std::ptr::from_ref), at);
+            s.update(|n| *n += 1);
+            assert_eq!(s.with(std::ptr::from_ref), at);
+            s.with(|old| {
+                assert!(s.try_set(4));
+                assert_eq!(*old, 3);
+                assert_eq!(s.get(), 4);
+            });
+        },
+    );
+}
+
+#[test]
+fn equality_disposing_a_signal_cannot_write_its_replacement() {
+    #[derive(Clone, Default)]
+    struct OnCompare(Option<Rc<dyn Fn() -> bool>>);
+
+    impl PartialEq for OnCompare {
+        fn eq(&self, next: &Self) -> bool {
+            next.0.as_ref().is_some_and(|f| f())
+        }
+    }
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    for (update, equal) in [(false, false), (false, true), (true, false)] {
+        let (owner, original) = create_root(|| signal(OnCompare::default()));
+        let replacement = Rc::new(Cell::new(None));
+        let made = replacement.clone();
+        let next = OnCompare(Some(Rc::new(move || {
+            owner.dispose();
+            let (_, other) = create_root(|| signal(42));
+            assert_eq!(other.handle.id, original.handle.id);
+            made.set(Some(other));
+            equal
+        })));
+        if update {
+            original.update(|value| {
+                // A write inside the update gives its writeback a value to compare with.
+                original.set(OnCompare::default());
+                *value = next;
+            });
+        } else {
+            assert!(!original.try_set(next));
+        }
+        assert_eq!(replacement.get().expect("made in the comparison").get(), 42);
+    }
 }
 
 #[test]
@@ -81,6 +140,102 @@ fn a_stored_value_of_a_disposed_owner_is_skipped_by_try_with() {
     assert_eq!(list.try_with(|l| l.len()), Some(2));
     owner.dispose();
     assert_eq!(list.try_with(|l| l.len()), None, "it went with its owner");
+}
+
+#[test]
+fn a_computation_disposed_while_it_runs_stops_quietly() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let owner_cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let ran = Rc::new(Cell::new(false));
+    let (set_owner, still_ran) = (owner_cell.clone(), ran.clone());
+    let (owner, trigger) = create_root(move || {
+        let trigger = signal(0);
+        let gone = computed(move || trigger.get() + 1);
+        let (set_owner, still_ran) = (set_owner.clone(), still_ran.clone());
+        computed(move || {
+            let n = trigger.get();
+            if n == 1 {
+                // The list letting a row go while one of its memos runs.
+                set_owner.get().expect("the owner").dispose();
+                // A sibling of the running memo went with it.
+                gone.get();
+                still_ran.set(true);
+            }
+            n
+        });
+        trigger
+    });
+    owner_cell.set(Some(owner));
+    trigger.set(1);
+    assert!(!ran.get(), "the run stopped once its owner was disposed");
+    assert!(
+        runtime.take_failures().is_empty(),
+        "a run let go by its own read is no failure"
+    );
+}
+
+#[test]
+fn a_live_run_reading_a_disposed_node_is_still_a_failure() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (gone_owner, gone) = create_root(|| signal(0));
+    gone_owner.dispose();
+    let (_, ()) = create_root(|| {
+        computed(move || gone.get());
+    });
+    let failures = runtime.take_failures();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].1.contains("after its owner was disposed"),
+        "{}",
+        failures[0].1
+    );
+}
+
+#[test]
+fn a_computation_disposed_in_a_nested_read_stops_quietly() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (a, b)) = create_root(|| (signal(0), signal(0)));
+    let row_owner: Rc<Cell<Option<Owner>>> = Rc::default();
+    let ran = Rc::new(Cell::new(false));
+    let (dispose_row, still_ran) = (row_owner.clone(), ran.clone());
+    let killer = outer.run(move || {
+        computed(move || {
+            let n = b.get();
+            if n == 1 {
+                dispose_row.get().expect("the row owner").dispose();
+            }
+            n
+        })
+    });
+    let (owner, ()) = create_root(move || {
+        let sibling = signal(0);
+        let still_ran = still_ran.clone();
+        computed(move || {
+            let n = a.get();
+            if n == 1 {
+                // Nested live memo disposes this row's owner.
+                killer.get();
+                // Back in the disposed row memo: reading a sibling stops quietly.
+                sibling.get();
+                still_ran.set(true);
+            }
+            n
+        });
+    });
+    row_owner.set(Some(owner));
+    batch(|| {
+        a.set(1);
+        b.set(1);
+    });
+    assert!(!ran.get(), "the outer run stopped once its owner went");
+    assert!(
+        runtime.take_failures().is_empty(),
+        "disposal during a nested read is no failure"
+    );
+    outer.dispose();
 }
 
 #[test]
@@ -368,4 +523,44 @@ fn a_computation_let_go_by_its_cleanup_leaves_the_nodes_in_its_slot_alone() {
     assert_eq!(*cleaned.borrow(), [0; 8]);
     outer.dispose();
     assert_eq!(*cleaned.borrow(), [1; 8]);
+}
+
+/// Large list memo update benchmark: 10k row memos updated 100 times.
+/// `cargo test --release -p nsh-core --lib bench_list_memo_updates -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_list_memo_updates() {
+    use std::{hint::black_box, time::Instant};
+
+    const ROWS: usize = 10_000;
+    const UPDATES: usize = 100;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, (trigger, memos)) = create_root(|| {
+        let trigger = signal(0usize);
+        let memos: Vec<Memo<usize>> = (0..ROWS)
+            .map(|row| computed(move || black_box(trigger.get().wrapping_add(row))))
+            .collect();
+        (trigger, memos)
+    });
+
+    for i in 1..=5 {
+        trigger.set(black_box(i));
+    }
+
+    let start = Instant::now();
+    for i in 6..6 + UPDATES {
+        trigger.set(black_box(i));
+    }
+    let elapsed = start.elapsed();
+
+    assert_eq!(memos[ROWS - 1].get(), (5 + UPDATES) + (ROWS - 1));
+    assert!(runtime.take_failures().is_empty());
+    eprintln!(
+        "bench_list_memo_updates: {ROWS} rows x {UPDATES} updates = {:.3} ms ({:.1} ns/call)",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_nanos() as f64 / (ROWS * UPDATES) as f64,
+    );
+    owner.dispose();
 }

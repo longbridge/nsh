@@ -53,6 +53,8 @@ import BaseRichEditorContentSize from "./base-rich-editor-content-size";
 import BaseRichEditorExtensions from "./base-rich-editor-extensions";
 import BaseRichEditorAccessory from "./base-rich-editor-accessory";
 import BaseRichEditorComposition from "./base-rich-editor-composition";
+import BaseRichEditorCorrections from "./base-rich-editor-corrections";
+import BaseRichEditorDetails from "./base-rich-editor-details";
 import BaseRichEditorKit from "./base-rich-editor-kit";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
@@ -77,6 +79,7 @@ import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
 import BaseTimeFieldParts from "./base-time-field-parts";
 import BaseCalendarYears from "./base-calendar-years";
+import BaseCalendarDefaultMonth from "./base-calendar-default-month";
 import BaseDatePickerParts from "./base-date-picker-parts";
 import BaseEmojiPicker from "./base-emoji-picker";
 import BaseEmojiPickerParts from "./base-emoji-picker-parts";
@@ -147,6 +150,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-extensions": BaseRichEditorExtensions,
   "base-rich-editor-composition": BaseRichEditorComposition,
   "base-rich-editor-accessory": BaseRichEditorAccessory,
+  "base-rich-editor-corrections": BaseRichEditorCorrections,
+  "base-rich-editor-details": BaseRichEditorDetails,
   "base-rich-editor-kit": BaseRichEditorKit,
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
@@ -183,6 +188,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-date-picker": BaseDatePicker,
   "base-time-field-parts": BaseTimeFieldParts,
   "base-calendar-years": BaseCalendarYears,
+  "base-calendar-default-month": BaseCalendarDefaultMonth,
   "base-date-picker-parts": BaseDatePickerParts,
   "base-emoji-picker": BaseEmojiPicker,
   "base-emoji-picker-parts": BaseEmojiPickerParts,

@@ -199,6 +199,8 @@ pub struct Live {
     report: bool,
     /// When the indicator was last shown (ms).
     shown: f64,
+    /// [`ScrollHost::wake_after`] was asked and has not called back.
+    hold_timer: bool,
     /// The indicator's opacity.
     pub alpha: f32,
     /// The refresh spinner shows.
@@ -319,6 +321,15 @@ pub trait ScrollHost {
     fn attached(&self) -> bool;
     /// Runs [`frame`] on every frame from now until it returns false.
     fn start_ticking(&self);
+    /// Schedules [`hold_ended`] on the view's thread after `ms` milliseconds.
+    /// Returns `false` if the platform does not override this method or could
+    /// not arm a timer; the core then stays on the frame callback path to
+    /// finish fading the indicator.
+    #[doc(hidden)]
+    fn wake_after(&self, ms: u64) -> bool {
+        let _ = ms;
+        false
+    }
     /// The scroll view came to rest (its drag and momentum ended, as it
     /// sends `onScrollEnd`): the snapping animated values that follow it
     /// settle ([`crate::animation::Animator::scroll_ended`]).
@@ -414,6 +425,13 @@ pub fn snap_duration(distance: Points, velocity: f32) -> f64 {
     } else {
         ANIMATION
     }
+}
+
+/// How many ms the indicator still holds `since` ms after it was shown;
+/// `None` once it fades.
+#[doc(hidden)]
+pub fn indicator_hold_left(since: f64) -> Option<u64> {
+    (since < INDICATOR_HOLD).then(|| (INDICATOR_HOLD - since).ceil() as u64)
 }
 
 /// The indicator's opacity `since` ms after it was shown.
@@ -1217,11 +1235,99 @@ fn ensure_ticking(host: &impl ScrollHost) {
 /// One frame of the view's motion at `now` (ms); false when there is
 /// nothing left to do, and the frame callback stops.
 pub fn frame(host: &impl ScrollHost, now: f64) -> bool {
-    let busy = tick(host, now);
-    if !busy {
-        host.scroll_mut(|s, _| s.live.ticking = false);
+    let left = tick(host, now);
+    if left == Left::Busy {
+        return true;
     }
-    busy
+    let now_for_timer = (left == Left::Hold).then(|| host.now());
+    let wake = host.scroll_mut(|s, _| {
+        s.live.ticking = false;
+        match (left, now_for_timer) {
+            // Nothing changes on screen until the hold ends: no frames until
+            // then, or following the end of a stream would draw every frame.
+            // Measure remaining hold from the current clock, not the frame
+            // timestamp, because `shown` was recorded from `host.now()`.
+            (Left::Hold, Some(current)) if !std::mem::replace(&mut s.live.hold_timer, true) => {
+                Some(indicator_hold_left(current - s.live.shown))
+            }
+            _ => None,
+        }
+    });
+    match wake {
+        Some(Some(Some(ms))) => {
+            if host.wake_after(ms) {
+                return false;
+            }
+            // Timer creation failed: clear the flag and stay on the frame
+            // callback path so the indicator still fades and future holds work.
+            host.scroll_mut(|s, _| {
+                s.live.hold_timer = false;
+                s.live.ticking = true;
+            });
+            true
+        }
+        Some(Some(None)) => {
+            // The hold already elapsed by `host.now()`: keep ticking to fade.
+            host.scroll_mut(|s, _| {
+                s.live.hold_timer = false;
+                s.live.ticking = true;
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What [`hold_ended`] should do once the previous hold timer fires.
+enum HoldAction {
+    Done,
+    Rearm(u64),
+    Fade,
+}
+
+/// The wait [`frame`] asked of [`ScrollHost::wake_after`] is over: the frames
+/// that fade the indicator start, or the timer re-arms directly for the
+/// remaining hold if it was shown again since. A view out of the window gets
+/// no frames: its indicator is gone when it returns.
+#[doc(hidden)]
+pub fn hold_ended(host: &impl ScrollHost) {
+    let attached = host.attached();
+    let current = attached.then(|| host.now());
+    let action = host.scroll_mut(|s, _| {
+        s.live.hold_timer = false;
+        if !attached {
+            s.live.alpha = 0.0;
+            return HoldAction::Done;
+        }
+        if s.live.alpha <= 0.0 || s.live.ticking || matches!(s.live.phase, Phase::Thumb { .. }) {
+            return HoldAction::Done;
+        }
+        if let Some(ms) = indicator_hold_left(current.unwrap_or(0.0) - s.live.shown) {
+            s.live.hold_timer = true;
+            HoldAction::Rearm(ms)
+        } else {
+            HoldAction::Fade
+        }
+    });
+    match action {
+        Some(HoldAction::Rearm(ms)) => {
+            if !host.wake_after(ms) {
+                host.scroll_mut(|s, _| s.live.hold_timer = false);
+                ensure_ticking(host);
+            }
+        }
+        Some(HoldAction::Fade) => ensure_ticking(host),
+        _ => {}
+    }
+}
+
+/// What a scroll view has left to do after a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Done,
+    Busy,
+    /// Only the indicator's hold remains.
+    Hold,
 }
 
 /// When the view's motion next comes to something (ms, the clock
@@ -1276,11 +1382,50 @@ pub fn detached(host: &impl ScrollHost) {
     });
 }
 
-fn tick(host: &impl ScrollHost, now: f64) -> bool {
+/// Cancels an active input gesture (drag, thumb, wheel, or pinch) when its
+/// scroll view leaves the tree: returns to idle without firing release actions
+/// such as pull-to-refresh or starting a glide or zoom spring, and clamps any
+/// rubber-banded zoom or offset back within rest limits.
+///
+/// Unlike [`detached`], this leaves `live.ticking` untouched so an already
+/// registered frame callback is not duplicated if the view is re-inserted.
+pub fn cancel_input(host: &impl ScrollHost) {
+    set_phase(host, Phase::Idle);
+    let clamped = host.scroll(|s, size| {
+        let zoom = if s.zooms() {
+            limit_zoom(&s.behavior, s.zoom, false)
+        } else {
+            s.zoom
+        };
+        if zoom != s.zoom {
+            let center = Offset::new(size.width.0 / 2.0, size.height.0 / 2.0);
+            (Some((zoom, s.content_at(size, center), center)), None)
+        } else {
+            let pos = s.pos();
+            let rest = pos.clamp(s.range(size));
+            (None, (rest != pos).then_some(rest))
+        }
+    });
+    if let Some((Some((zoom, c, center)), _)) = clamped {
+        zoom_at(host, zoom, c, center);
+    } else if let Some((None, Some(rest))) = clamped {
+        moved_to(host, rest);
+    }
+    host.scroll_mut(|s, _| {
+        s.live.dismissing = false;
+        if !s.live.refreshing {
+            s.live.spin_start = None;
+            s.live.spin = Radians(0.0);
+        }
+    });
+    report(host);
+}
+
+fn tick(host: &impl ScrollHost, now: f64) -> Left {
     let Some((phase, pos, rate, (min, max))) =
         host.scroll(|s, size| (s.live.phase, s.pos(), rate(&s.behavior), s.range(size)))
     else {
-        return false;
+        return Left::Done;
     };
     match phase {
         Phase::Glide { velocity, last } => {
@@ -1390,8 +1535,9 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
         _ => {}
     }
     report(host);
-    let Some((busy, redraw)) = host.scroll_mut(|s, _| {
+    let Some((left, redraw)) = host.scroll_mut(|s, _| {
         let mut redraw = false;
+        let mut hold = None;
         let mut busy = !matches!(
             s.live.phase,
             Phase::Idle
@@ -1403,12 +1549,14 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
             // A held thumb stays until it is let go (`thumb_end`).
             s.live.shown = now;
         } else if s.live.alpha > 0.0 {
-            let alpha = indicator_alpha(now - s.live.shown);
+            let since = now - s.live.shown;
+            let alpha = indicator_alpha(since);
             if alpha != s.live.alpha {
                 s.live.alpha = alpha;
                 redraw = true;
             }
-            busy |= alpha > 0.0;
+            hold = indicator_hold_left(since);
+            busy |= alpha > 0.0 && hold.is_none();
         }
         if matches!(s.live.phase, Phase::Idle) && s.live.dismissing {
             s.live.dismissing = false;
@@ -1428,14 +1576,19 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
             redraw = true;
             busy = true;
         }
-        (busy, redraw)
+        let left = match hold {
+            _ if busy => Left::Busy,
+            Some(_) => Left::Hold,
+            None => Left::Done,
+        };
+        (left, redraw)
     }) else {
-        return false;
+        return Left::Done;
     };
     if redraw {
         host.redraw();
     }
-    busy
+    left
 }
 
 // Mount items.
@@ -3097,11 +3250,17 @@ mod tests {
     struct TestHost {
         state: std::cell::RefCell<ScrollState>,
         clock: std::cell::Cell<f64>,
+        attached: std::cell::Cell<bool>,
+        fail_wake: std::cell::Cell<bool>,
         redraws: std::cell::Cell<u32>,
+        ticks_started: std::cell::Cell<u32>,
+        /// Delays asked of [`ScrollHost::wake_after`], in order.
+        wakes: std::cell::RefCell<Vec<u64>>,
         /// What it reported, in order: `zoom <scale>` and `scroll <x> <y>`.
         reports: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
+        events: std::cell::RefCell<Vec<EventKind>>,
     }
 
     impl TestHost {
@@ -3109,9 +3268,14 @@ mod tests {
             Self {
                 state: std::cell::RefCell::new(state),
                 clock: std::cell::Cell::new(0.0),
+                attached: std::cell::Cell::new(true),
+                fail_wake: std::cell::Cell::new(false),
                 redraws: std::cell::Cell::new(0),
+                ticks_started: std::cell::Cell::new(0),
+                wakes: Default::default(),
                 reports: Default::default(),
                 key_moves: Default::default(),
+                events: Default::default(),
             }
         }
 
@@ -3134,7 +3298,9 @@ mod tests {
         fn listens(&self, _: EventKind) -> bool {
             true
         }
-        fn event(&self, _: EventKind, _: EventPayload) {}
+        fn event(&self, kind: EventKind, _: EventPayload) {
+            self.events.borrow_mut().push(kind);
+        }
         fn report(&self, offset: Point<Points>, _: u32) {
             let line = format!("scroll {} {}", offset.x.0, offset.y.0);
             self.reports.borrow_mut().push(line);
@@ -3152,9 +3318,124 @@ mod tests {
             self.redraws.set(self.redraws.get() + 1);
         }
         fn attached(&self) -> bool {
+            self.attached.get()
+        }
+        fn start_ticking(&self) {
+            self.ticks_started.set(self.ticks_started.get() + 1);
+        }
+        fn wake_after(&self, ms: u64) -> bool {
+            if self.fail_wake.get() {
+                return false;
+            }
+            self.wakes.borrow_mut().push(ms);
             true
         }
-        fn start_ticking(&self) {}
+    }
+
+    #[test]
+    fn indicator_hold_pauses_the_frame_clock_until_fade() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert_eq!(host.ticks_started.get(), 1);
+        assert_eq!(host.state.borrow().live.alpha, 1.0);
+
+        // On the first idle frame during the hold, the frame callback stops
+        // and schedules one wake-up for the remaining hold duration.
+        assert!(!host.tick(100.0));
+        assert_eq!(*host.wakes.borrow(), [(INDICATOR_HOLD - 100.0) as u64]);
+
+        // Another scroll while the wake-up is already armed restarts ticking
+        // without scheduling a duplicate wake-up when it pauses again.
+        host.clock.set(300.0);
+        scroll_by(&host, pt(0.0, 50.0));
+        assert_eq!(host.ticks_started.get(), 2);
+        assert!(!host.tick(300.0));
+        assert_eq!(*host.wakes.borrow(), [(INDICATOR_HOLD - 100.0) as u64]);
+
+        // When the original wake-up fires before the refreshed hold expires,
+        // it re-arms directly for the remaining hold without waking a frame.
+        host.clock.set(INDICATOR_HOLD);
+        hold_ended(&host);
+        assert_eq!(host.ticks_started.get(), 2);
+        assert_eq!(*host.wakes.borrow(), [(INDICATOR_HOLD - 100.0) as u64, 300]);
+
+        // Once the hold has elapsed, hold_ended resumes ticking for the fade
+        // until alpha reaches 0.
+        host.clock.set(300.0 + INDICATOR_HOLD);
+        hold_ended(&host);
+        assert_eq!(host.ticks_started.get(), 3);
+        assert!(host.tick(300.0 + INDICATOR_HOLD + INDICATOR_FADE / 2.0));
+        assert!(host.state.borrow().live.alpha > 0.0 && host.state.borrow().live.alpha < 1.0);
+        assert!(!host.tick(300.0 + INDICATOR_HOLD + INDICATOR_FADE));
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+    }
+
+    #[test]
+    fn failed_wake_timer_keeps_ticking_and_does_not_wedge_future_holds() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        host.fail_wake.set(true);
+        scroll_by(&host, pt(0.0, 100.0));
+
+        // When timer creation fails, frame() stays on the frame callback path
+        // instead of dropping ticking with hold_timer stuck true.
+        assert!(host.tick(100.0));
+        assert!(host.wakes.borrow().is_empty());
+        assert!(host.tick(INDICATOR_HOLD + INDICATOR_FADE / 2.0));
+        assert!(!host.tick(INDICATOR_HOLD + INDICATOR_FADE));
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+
+        // Once timer scheduling works again, a subsequent scroll pauses normally.
+        host.fail_wake.set(false);
+        host.clock.set(2000.0);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert!(!host.tick(2000.0));
+        assert_eq!(*host.wakes.borrow(), [INDICATOR_HOLD as u64]);
+    }
+
+    #[test]
+    fn hold_timer_uses_current_clock_when_frame_timestamp_lags_shown() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        host.clock.set(200.0);
+        scroll_by(&host, pt(0.0, 100.0));
+        // Even if the frame callback carries an earlier timestamp (100 ms),
+        // the timer delay is measured from host.now() (200 ms), not 100 ms.
+        assert!(!frame(&host, 100.0));
+        assert_eq!(*host.wakes.borrow(), [INDICATOR_HOLD as u64]);
+    }
+
+    #[test]
+    fn hold_ended_clears_indicator_when_detached_and_skips_tick_when_hidden() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert_eq!(host.state.borrow().live.alpha, 1.0);
+        assert!(!host.tick(0.0));
+        let starts = host.ticks_started.get();
+        host.attached.set(false);
+        hold_ended(&host);
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+        assert_eq!(host.ticks_started.get(), starts);
+
+        // If indicators were turned off before the timer fired, hold_ended
+        // does not wake the frame clock unnecessarily.
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert_eq!(host.state.borrow().live.alpha, 1.0);
+        assert!(!host.tick(0.0));
+        let starts = host.ticks_started.get();
+        config(&host, false, false, false, false);
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+        hold_ended(&host);
+        assert_eq!(host.ticks_started.get(), starts);
     }
 
     #[test]
@@ -3542,5 +3823,35 @@ mod tests {
         frame(&host, 0.0);
         let reports = host.reports.borrow();
         assert_eq!(reports[reports.len() - 2..], ["zoom 1", "scroll 0 0"]);
+    }
+
+    #[test]
+    fn cancel_input_clamps_overzoom_and_overscroll_without_refresh_or_duplicate_ticker() {
+        let host = zooming((300.0, 500.0));
+        host.state.borrow_mut().behavior.max_zoom = 2.0;
+        host.state.borrow_mut().behavior.bounces_zoom = true;
+        pinch_begin(&host);
+        pinch(&host, 3.0, pt(150.0, 250.0));
+        assert!(host.state.borrow().zoom > 2.0);
+        assert_eq!(host.ticks_started.get(), 1);
+
+        cancel_input(&host);
+        assert_eq!(host.state.borrow().zoom, 2.0);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert!(host.state.borrow().live.ticking);
+        assert_eq!(host.ticks_started.get(), 1);
+
+        let pull = TestHost::new(scroll_state((300.0, 1000.0), false));
+        drag_begin(&pull);
+        drag_move(&pull, pt(0.0, 250.0));
+        assert!(pull.state.borrow().y.0 < 0.0);
+        assert_eq!(pull.ticks_started.get(), 1);
+
+        cancel_input(&pull);
+        assert_eq!(pull.state.borrow().y.0, 0.0);
+        assert!(matches!(pull.state.borrow().live.phase, Phase::Idle));
+        assert!(!pull.state.borrow().live.refreshing);
+        assert!(!pull.events.borrow().contains(&EventKind::Refresh));
+        assert_eq!(pull.ticks_started.get(), 1);
     }
 }

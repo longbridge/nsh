@@ -88,6 +88,9 @@ pub struct TreeItem {
     /// expands and collapses.
     #[prop(default)]
     pub children: Vec<TreeItem>,
+    /// An empty folder, including one whose children load on expansion.
+    #[prop(default)]
+    pub expandable: bool,
     /// It cannot be selected, expanded or collapsed by the user: the keys
     /// pass over it, presses do nothing, `disabled:` styles apply and
     /// screen readers say it is dimmed. Its children stay as `expanded`
@@ -118,6 +121,12 @@ impl TreeItem {
         self
     }
 
+    /// Marks a folder whose children may be loaded later.
+    pub fn expandable(mut self, expandable: bool) -> Self {
+        self.expandable = expandable;
+        self
+    }
+
     /// Whether the user can act on it ([`TreeItem::disabled`]).
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -140,7 +149,7 @@ pub struct TreeEntry {
     /// How deep it is: 0 at the top, 1 under a top item, ... (indent the
     /// row's content by it).
     pub depth: u32,
-    /// It has children: it expands and collapses.
+    /// It is a folder (has children or `expandable` is true): it expands and collapses.
     pub folder: bool,
     /// The item's `disabled`.
     pub disabled: bool,
@@ -157,15 +166,10 @@ struct Node {
     /// The index past its subtree: its next sibling's, or its parent's
     /// next sibling's.
     end: u32,
+    folder: bool,
     disabled: bool,
     /// Its row key, hashed.
     key: u64,
-}
-
-impl Node {
-    fn folder(&self, at: usize) -> bool {
-        self.end as usize > at + 1
-    }
 }
 
 /// The items, depth first, made once per change of them.
@@ -208,6 +212,7 @@ impl Flat {
                 parent,
                 depth,
                 end: at + 1,
+                folder: item.expandable || !item.children.is_empty(),
                 disabled: item.disabled,
                 key: hash(&item.id),
             });
@@ -228,7 +233,7 @@ impl Flat {
     }
 
     fn folder(&self, node: usize) -> bool {
-        self.nodes.get(node).is_some_and(|n| n.folder(node))
+        self.nodes.get(node).is_some_and(|n| n.folder)
     }
 
     fn enabled(&self, node: usize) -> bool {
@@ -272,7 +277,7 @@ impl Flat {
             id: n.id.clone(),
             label: n.label.clone(),
             depth: n.depth,
-            folder: n.folder(node),
+            folder: n.folder,
             disabled: n.disabled,
         })
     }
@@ -1027,7 +1032,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         render_item: props.render_item,
         press,
     };
-    let rows = virtual_list(
+    let rows = nsh_core::element::list(
         move || shown.with(|s| s.rows.len()),
         move |at| row(model.clone(), at),
     )

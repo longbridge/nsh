@@ -61,11 +61,11 @@ use nsh_core::{
     Command, EventKind, EventPayload, Points, ScrollBehavior, Size, StickyCell, ViewKind,
     geometry::point,
     scroll::{
-        ease_out, indicator_alpha, indicator_span_within, projected, rate, reveal_focus_delta,
-        snap_duration, sticky_shift, thumb_scroll, wheel_glide::Glide,
+        ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
+        reveal_focus_delta, snap_duration, sticky_shift, thumb_scroll, wheel_glide::Glide,
     },
 };
-use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -365,6 +365,9 @@ pub(crate) struct Live {
     report: bool,
     /// When the indicator was last shown (ms).
     shown: f64,
+    /// A wake-up for the end of the indicator's hold is on its way
+    /// ([`wake_after_hold`]).
+    hold_timer: bool,
     /// The indicator's opacity.
     alpha: f32,
     /// The surface is dark (the indicator's color).
@@ -1470,7 +1473,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
         pin_sticky(surface, view);
         update_overlays(view);
     });
-    crate::input::content_moved(surface, true);
+    crate::input::content_moved(surface, Some(view));
     let mut fed = surface.anim.borrow_mut().scrolled(id, x, y);
     if let Some(distance) = pulled {
         fed |= surface.anim.borrow_mut().pulled(id, distance);
@@ -1643,14 +1646,99 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
             fading = !fading;
             surface.cosmetic_frame(fading);
         }
-        if left == Tick::Done
-            && let Some(s) = view.state_mut().scroll.as_mut()
-        {
+        if matches!(left, Tick::Busy | Tick::Fading) {
+            return deadline(&view).map_or(Next::Frame, |ms| Next::At(ms / 1000.0));
+        }
+        if left == Tick::Hold {
+            // Measure remaining hold from the current monotonic clock, not the
+            // display link timestamp, because `shown` comes from `now()`.
+            let wait = view
+                .state_mut()
+                .scroll
+                .as_mut()
+                .map(|s| indicator_hold_left(self::now() - s.live.shown));
+            match wait {
+                Some(Some(ms)) => {
+                    if let Some(s) = view.state_mut().scroll.as_mut() {
+                        s.live.ticking = false;
+                    }
+                    wake_after_hold(surface, &view, ms);
+                    return Next::Done;
+                }
+                Some(None) => return Next::Frame,
+                None => {}
+            }
+        }
+        if let Some(s) = view.state_mut().scroll.as_mut() {
             s.live.ticking = false;
         }
-        match left {
-            Tick::Done => Next::Done,
-            _ => deadline(&view).map_or(Next::Frame, |ms| Next::At(ms / 1000.0)),
+        Next::Done
+    });
+}
+
+/// What [`wake_after_hold`] should do when its timer fires.
+enum HoldWake {
+    Done,
+    ClearOverlay,
+    Rearm(u64),
+    Fade,
+}
+
+/// Nothing changes on screen until the indicator's hold ends: no frames until
+/// then, or following the end of a stream would run the display link all along.
+fn wake_after_hold(surface: &Rc<Surface>, view: &NshView, ms: u64) {
+    let armed = view
+        .state_mut()
+        .scroll
+        .as_mut()
+        .is_some_and(|s| !std::mem::replace(&mut s.live.hold_timer, true));
+    if !armed {
+        return;
+    }
+    let key = surface.key();
+    let view = dispatch2::MainThreadBound::new(view.clone(), view.mtm());
+    later(ms, move || {
+        let view = view.into_inner(MainThreadMarker::new().expect("main queue"));
+        let attached = mapped(&view);
+        let action = view
+            .state_mut()
+            .scroll
+            .as_mut()
+            .map_or(HoldWake::Done, |s| {
+                s.live.hold_timer = false;
+                // No frames come out of the window: the indicator is gone when it returns.
+                if !attached {
+                    let had_indicator = s.live.alpha > 0.0;
+                    s.live.alpha = 0.0;
+                    if had_indicator {
+                        HoldWake::ClearOverlay
+                    } else {
+                        HoldWake::Done
+                    }
+                } else if s.live.alpha <= 0.0
+                    || s.live.ticking
+                    || matches!(s.live.phase, Phase::Thumb { .. })
+                {
+                    HoldWake::Done
+                } else if let Some(rem) = indicator_hold_left(now() - s.live.shown) {
+                    HoldWake::Rearm(rem)
+                } else {
+                    HoldWake::Fade
+                }
+            });
+        match action {
+            HoldWake::Done => {}
+            HoldWake::ClearOverlay => update_overlays(&view),
+            HoldWake::Rearm(rem) => {
+                if let Some(surface) = Surface::with_key(key) {
+                    wake_after_hold(&surface, &view, rem);
+                }
+            }
+            HoldWake::Fade => {
+                if let Some(surface) = Surface::with_key(key) {
+                    ensure_ticking(&surface, &view);
+                }
+            }
         }
     });
 }
@@ -1702,7 +1790,16 @@ enum Tick {
     Done,
     /// Motion, input it waits for, or the refresh spinner.
     Busy,
+    /// Only the indicator's hold remains.
+    Hold,
     /// Only the indicator's fade.
+    Fading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Indicator {
+    Gone,
+    Holding,
     Fading,
 }
 
@@ -1872,18 +1969,23 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             return Tick::Done;
         };
         let resampling = s.live.resampled.is_some();
-        let mut fading = false;
+        let mut indicator = Indicator::Gone;
         let mut overlays = false;
         if matches!(s.live.phase, Phase::Thumb { .. }) {
             // A held thumb stays until it is let go (`thumb_end`).
             s.live.shown = now;
         } else if s.live.alpha > 0.0 {
-            let alpha = indicator_alpha(now - s.live.shown);
+            let since = now - s.live.shown;
+            let alpha = indicator_alpha(since);
             if alpha != s.live.alpha {
                 s.live.alpha = alpha;
                 overlays = true;
             }
-            fading = alpha > 0.0;
+            indicator = match indicator_hold_left(since) {
+                Some(_) => Indicator::Holding,
+                None if alpha > 0.0 => Indicator::Fading,
+                None => Indicator::Gone,
+            };
         }
         if matches!(s.live.phase, Phase::Idle) && s.live.dismissing {
             s.live.dismissing = false;
@@ -1905,7 +2007,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             overlays = true;
         }
         (
-            what_is_left(&s.live.phase, resampling, fading, spinning),
+            what_is_left(&s.live.phase, resampling, indicator, spinning),
             overlays,
         )
     };
@@ -1919,19 +2021,21 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
 /// (an animated scroll, a glide, a mouse wheel coming to rest, the wait
 /// for momentum), trackpad offsets still to show (`resampling`) or the
 /// refresh spinner (`spinning`) keep it busy; the phases events drive
-/// (a trackpad gesture, a held thumb) wait for them; the indicator's fade
-/// (`fading`) is all that may be left.
-fn what_is_left(phase: &Phase, resampling: bool, fading: bool, spinning: bool) -> Tick {
+/// (a trackpad gesture, a held thumb) wait for them; otherwise only the
+/// indicator's hold or fade may be left.
+fn what_is_left(phase: &Phase, resampling: bool, indicator: Indicator, spinning: bool) -> Tick {
     let moving = !matches!(
         phase,
         Phase::Idle | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. }
     );
     if moving || resampling || spinning {
         Tick::Busy
-    } else if fading {
-        Tick::Fading
     } else {
-        Tick::Done
+        match indicator {
+            Indicator::Fading => Tick::Fading,
+            Indicator::Holding => Tick::Hold,
+            Indicator::Gone => Tick::Done,
+        }
     }
 }
 
@@ -3778,17 +3882,39 @@ mod tests {
             momentum: false,
             end: true,
         };
-        assert_eq!(what_is_left(&gliding, false, true, false), Tick::Busy);
-        assert_eq!(what_is_left(&Phase::Idle, false, true, false), Tick::Fading);
-        assert_eq!(what_is_left(&Phase::Idle, false, false, false), Tick::Done);
-        assert_eq!(what_is_left(&Phase::Idle, true, true, false), Tick::Busy);
-        assert_eq!(what_is_left(&Phase::Idle, false, true, true), Tick::Busy);
+        assert_eq!(
+            what_is_left(&gliding, false, Indicator::Fading, false),
+            Tick::Busy
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Holding, false),
+            Tick::Hold
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Fading, false),
+            Tick::Fading
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Gone, false),
+            Tick::Done
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, true, Indicator::Fading, false),
+            Tick::Busy
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Fading, true),
+            Tick::Busy
+        );
         let waiting = Phase::AwaitMomentum {
             since: 0.0,
             lift: 0.0,
             speed: Offset::default(),
         };
-        assert_eq!(what_is_left(&waiting, false, true, false), Tick::Busy);
+        assert_eq!(
+            what_is_left(&waiting, false, Indicator::Fading, false),
+            Tick::Busy
+        );
         let gliding = Phase::Coast {
             start: 0.0,
             x: Motion::Still(0.0),
@@ -3798,7 +3924,10 @@ mod tests {
             },
             momentum: true,
         };
-        assert_eq!(what_is_left(&gliding, false, true, false), Tick::Busy);
+        assert_eq!(
+            what_is_left(&gliding, false, Indicator::Fading, false),
+            Tick::Busy
+        );
     }
 
     #[test]
@@ -3955,7 +4084,10 @@ mod tests {
             y: Motion::spring(0.0, 0.0, speed, 0.0),
             momentum: true,
         };
-        assert_eq!(what_is_left(&bounce, false, true, false), Tick::Busy);
+        assert_eq!(
+            what_is_left(&bounce, false, Indicator::Fading, false),
+            Tick::Busy
+        );
     }
 
     /// Past an edge a trackpad stretches content as stiffly as

@@ -49,6 +49,11 @@ pub(crate) enum PackageTarget {
     /// The web: a static site (`index.html` and files named by their
     /// content) for any web server or CDN.
     Web,
+    /// The terminal, on this machine's OS and processor: a directory with
+    /// the terminal host as the app's executable (with the app's Rust
+    /// crates, as `nsh run --target tui` runs it) and the bundle beside it,
+    /// and the same as a `.tar.gz`.
+    Tui,
     /// Packages made with the GPUI runner, which is gone: GPUI is the
     /// backend for embedding in GPUI apps. Refused with the OS's own target
     /// to use instead ([`PackageTarget::desktop`]).
@@ -91,6 +96,7 @@ impl PackageTarget {
             PackageTarget::Macos => Some(Os::MacOs),
             PackageTarget::Windows => Some(Os::Windows),
             PackageTarget::Web => Some(Os::Web),
+            PackageTarget::Tui => Some(crate::run::Target::native().os()),
             PackageTarget::Gpui => None,
         }
     }
@@ -917,6 +923,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) target: PackageTarget,
     pub(crate) out: &'a Path,
     pub(crate) config: AppConfig,
+    /// `--id`, which takes precedence over the ID in `nsh.json`.
+    pub(crate) id: Option<&'a str>,
     /// Code signing identity (iOS device builds and macOS packages).
     pub(crate) sign: Option<&'a str>,
     /// Provisioning profiles (device builds): the app's, and one for each of
@@ -1018,7 +1026,7 @@ impl AppIcon {
             PackageTarget::Macos => "macos",
             PackageTarget::Windows => "windows",
             PackageTarget::Web => "web",
-            PackageTarget::Gpui => return None,
+            PackageTarget::Tui | PackageTarget::Gpui => return None,
         };
         match self {
             AppIcon::All(icon) => Some(android::Icon::Image(icon)),
@@ -1453,6 +1461,22 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
     (name, id)
 }
 
+/// The ID for `target`, using `--id` verbatim or adapting the app ID for Android.
+pub(crate) fn configured_id(
+    config_id: Option<&str>,
+    target: Option<nsh_core::platform::Os>,
+    cli_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if target != Some(nsh_core::platform::Os::Android) {
+        return Ok(cli_id.or(config_id).map(str::to_owned));
+    }
+    if let Some(id) = cli_id {
+        android::check_application_id(id, "--id")?;
+        return Ok(Some(id.to_owned()));
+    }
+    config_id.map(android::derive_application_id).transpose()
+}
+
 /// The app's id (`nsh.json` `"id"`, else made up from its name as
 /// [`name_and_id`] does): it travels with the bundle (`app.json`, the dev
 /// server's messages) and names where the app keeps its data.
@@ -1619,6 +1643,13 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             bail!("a macOS package takes one --profile, the app's");
         }
     }
+    // The bundle's appInfo(), updater metadata and platform package all
+    // use the identity selected for this build.
+    options.config.id = configured_id(
+        options.config.id.as_deref(),
+        options.target.asset_target(),
+        options.id,
+    )?;
     let entry = dunce::canonicalize(options.entry)?;
     // What the app's crates and nshm declare for the package (an
     // `Info.plist` key, a manifest entry), under what `nsh.json` sets.
@@ -1675,7 +1706,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
         built
     };
-    if options.target != PackageTarget::Web {
+    // The terminal host does not update itself.
+    if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
         crate::updater::add_config(config, &id, options.out, &mut built)?;
     }
     // An app builds its own release runner: with only the native features
@@ -1691,6 +1723,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             &config.features,
             Default::default(),
         ));
+    }
+    if options.target == PackageTarget::Tui {
+        return package_tui(&options, config, &name, &id, &built);
     }
     let mut own_runner = false;
     if options.target != PackageTarget::Web
@@ -1770,6 +1805,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         PackageTarget::Web => {
             return crate::web::package(&options, config, &name, &id, &built);
         }
+        PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
     };
     let runner = runtime::file(platform, true)?;
@@ -1828,6 +1864,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         | PackageTarget::Macos
         | PackageTarget::Windows
         | PackageTarget::Web
+        | PackageTarget::Tui
         | PackageTarget::Gpui => "iphonesimulator",
     };
     let mut info = info_plist(&name, &id, &executable, config, sdk)?;
@@ -1862,15 +1899,25 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             // The app's signature seals its extensions': they are signed
             // first.
             crate::app_extensions::sign_ad_hoc(&extensions, options.out)?;
-            // The simulator takes the app's entitlements without a profile.
-            let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
-            config.add_links_to_entitlements(&mut entitlements)?;
-            let mut path = None;
-            if !entitlements.is_empty() {
-                let file = options.out.join(format!("{executable}.entitlements"));
-                plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
-                path = Some(file);
-            }
+            // Binaries linked through `RustApp` already embed the unified
+            // simulated entitlements in Mach-O `__TEXT,__entitlements`.
+            // Passing `--entitlements` to ad-hoc `codesign` would cause Apple
+            // Silicon AMFI to reject restricted keys (`keychain-access-groups`,
+            // `com.apple.developer.associated-domains`, `aps-environment`).
+            // Prebuilt pure-TSX runners keep signing with `--entitlements`.
+            let path = if crate::rust_app::current().is_some() {
+                None
+            } else {
+                let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
+                config.add_links_to_entitlements(&mut entitlements)?;
+                if entitlements.is_empty() {
+                    None
+                } else {
+                    let file = options.out.join(format!("{executable}.entitlements"));
+                    plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
+                    Some(file)
+                }
+            };
             codesign(&app, "-", path.as_deref())?;
             ui::done(format!("packaged {}", ui::path(&app)));
             if options.run {
@@ -1890,6 +1937,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         | PackageTarget::Macos
         | PackageTarget::Windows
         | PackageTarget::Web
+        | PackageTarget::Tui
         | PackageTarget::Gpui => {
             unreachable!("packaged above")
         }
@@ -2312,6 +2360,108 @@ fn package_linux(
         ui::done(format!("launched {name}"));
     }
     Ok(())
+}
+
+/// `<out>/<name>/`, a terminal app: the terminal host as the app's
+/// executable (lower case, as commands are typed) and the bundle and
+/// assets in `nsh/` beside it, where the host looks; `nsh/app.json` gives
+/// it the app's id, `"dataDir"` and `nsh.json` `tui.pointsPerCell`. The
+/// same as `<out>/<name>.tar.gz`. An app with Rust crates gets its own
+/// host, built optimized with them (as `nsh run --target tui` builds it);
+/// a TSX app gets the prebuilt one.
+fn package_tui(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    name: &str,
+    id: &str,
+    built: &crate::build::Built,
+) -> anyhow::Result<()> {
+    if options.sign.is_some() {
+        bail!("--sign does not apply to --target tui");
+    }
+    let host = match crate::rust_app::current() {
+        Some(app) => {
+            crate::rust_app::set_release_hosts();
+            app.test_host(Platform::Tui)?
+        }
+        None => runtime::file(Platform::Tui, false)?,
+    };
+    let executable = format!(
+        "{}{}",
+        executable_name(name).to_ascii_lowercase(),
+        std::env::consts::EXE_SUFFIX
+    );
+    let dir = options.out.join(name);
+    let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    let resources = dir.join("nsh");
+    fs::create_dir_all(&resources)?;
+    fs::copy(&host, dir.join(&executable)).with_context(|| format!("copy {}", host.display()))?;
+    // A Rust app has no bundle: the host runs its root.
+    if !built.rust_root {
+        fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
+    }
+    if let Some(json) = built.capabilities_json() {
+        fs::write(resources.join("capabilities.json"), json)?;
+    }
+    for asset in built.assets_for(options.target.asset_target()) {
+        let dest = resources.join("assets").join(&asset.path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
+    }
+    let version = config.version.as_deref().unwrap_or("1.0.0");
+    fs::write(
+        resources.join("app.json"),
+        tui_app_json(config, name, id, version).to_string(),
+    )?;
+    let archive = options.out.join(format!("{name}.tar.gz"));
+    let _ = fs::remove_file(&archive);
+    let output = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(options.out)
+        .arg(name)
+        .output()
+        .context("run tar")?;
+    if !output.status.success() {
+        bail!(
+            "creating {} failed: {}",
+            archive.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    step.done(format!(
+        "packaged {} and {}",
+        ui::path(&dir),
+        ui::path(&archive)
+    ));
+    if options.run {
+        // In this terminal, until the app exits.
+        let exe = dir.join(&executable);
+        let status = Command::new(&exe)
+            .status()
+            .with_context(|| format!("launch {}", exe.display()))?;
+        if !status.success() {
+            bail!("{name} exited with {status}");
+        }
+    }
+    Ok(())
+}
+
+/// A terminal package's `nsh/app.json`: the app's name, id and version,
+/// `"dataDir"` and `"logDir"`, and `nsh.json` `tui.pointsPerCell`.
+fn tui_app_json(config: &AppConfig, name: &str, id: &str, version: &str) -> serde_json::Value {
+    let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
+    config.add_data_dir_to_app_json(&mut info);
+    if let Some(cells) = &config.tui.points_per_cell {
+        info["tui"] = serde_json::json!({ "pointsPerCell": cells });
+    }
+    info
 }
 
 /// The file types Apple platforms play as a notification's sound.
@@ -3886,6 +4036,7 @@ mod tests {
                 target,
                 out: Path::new(".nsh/out"),
                 config: AppConfig::default(),
+                id: None,
                 sign: None,
                 profiles: &[],
                 installer_sign: None,
@@ -3927,6 +4078,7 @@ mod tests {
             target: PackageTarget::Macos,
             out: Path::new(".nsh/out"),
             config,
+            id: None,
             sign,
             profiles,
             installer_sign,
@@ -4016,6 +4168,7 @@ mod tests {
             target,
             out: Path::new(".nsh/out"),
             config: AppConfig::default(),
+            id: None,
             sign: None,
             profiles: &[],
             installer_sign: None,
@@ -4151,6 +4304,91 @@ mod tests {
             36
         );
         assert!(target(serde_json::json!({ "android": { "targetSdk": 21 } })).is_err());
+    }
+
+    #[test]
+    fn only_android_derives_an_application_id_and_the_flag_wins() {
+        let id = Some("com.my-app.1x");
+        for target in <PackageTarget as clap::ValueEnum>::value_variants() {
+            let expected = if *target == PackageTarget::Android {
+                "com.my_app.a1x"
+            } else {
+                "com.my-app.1x"
+            };
+            assert_eq!(
+                configured_id(id, target.asset_target(), None)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                configured_id(id, target.asset_target(), Some("com.acme.Flag_2"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.Flag_2"),
+            );
+        }
+    }
+
+    #[test]
+    fn android_ids_map_hyphens_and_prefix_every_digit_leading_segment() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, expected) in [
+            (
+                "io.github.duskriver.nsh-music",
+                "io.github.duskriver.nsh_music",
+            ),
+            ("1x.my-app.20-beta.3", "a1x.my_app.a20_beta.a3"),
+            ("com.acme.App_2", "com.acme.App_2"),
+        ] {
+            assert_eq!(
+                configured_id(Some(id), target, None).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(configured_id(None, target, None).unwrap(), None);
+    }
+
+    #[test]
+    fn invalid_android_ids_are_rejected_with_their_source() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, derived) in [
+            ("", ""),
+            ("app", "app"),
+            (".app", ".app"),
+            ("com.", "com."),
+            ("com..app", "com..app"),
+            ("com._app", "com._app"),
+            ("com.-app", "com._app"),
+            ("com.é", "com.é"),
+            ("com.app ", "com.app "),
+            ("com.app\n", "com.app\n"),
+            ("com.app/other", "com.app/other"),
+        ] {
+            let error = configured_id(Some(id), target, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("nsh.json id {id:?}")), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "{derived:?} is not a valid Android application ID"
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                configured_id(Some(id), target, Some("com.acme.flag"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.flag"),
+            );
+        }
+        let error = configured_id(Some("com.acme.app"), target, Some("com.my-app.1x"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("--id: \"com.my-app.1x\" is not a valid Android application ID"),
+            "{error}"
+        );
     }
 
     /// `ios.privacyManifest` is read with the rest of `nsh.json`; what is
@@ -5542,6 +5780,27 @@ mod tests {
         assert!(fs::metadata(&icns).unwrap().len() > 0);
         assert!(!dir.join("AppIcon.iconset").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tui_packages_for_this_machine() {
+        use clap::ValueEnum as _;
+
+        use super::PackageTarget;
+        assert_eq!(
+            PackageTarget::from_str("tui", false).unwrap(),
+            PackageTarget::Tui
+        );
+        assert_eq!(
+            PackageTarget::Tui.asset_target(),
+            Some(crate::run::Target::native().os())
+        );
+        let mut config = super::AppConfig::default();
+        config.tui.points_per_cell = Some("10x20".into());
+        let info = super::tui_app_json(&config, "Yoke", "com.example.yoke", "1.2.0");
+        assert_eq!(info["id"], "com.example.yoke");
+        assert_eq!(info["version"], "1.2.0");
+        assert_eq!(info["tui"]["pointsPerCell"], "10x20");
     }
 
     #[test]

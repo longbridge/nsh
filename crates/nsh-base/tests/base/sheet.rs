@@ -1531,6 +1531,66 @@ fn the_grabber_changes_the_detent_for_screen_readers_and_presses() {
     app.wait_for("text:picked:Medium").unwrap();
 }
 
+#[test]
+fn grabber_content_renders_inside_the_grabber_and_keeps_press_cycling() {
+    use nsh_base::SheetDetent;
+
+    #[component]
+    fn CustomGrabberSheet() -> impl IntoElement {
+        let picked = signal(String::from("none"));
+        view()
+            .child(text(move || format!("picked:{}", picked.get())))
+            .child(
+                sheet()
+                    .default_open(true)
+                    .detents(vec![SheetDetent::Medium, SheetDetent::Large])
+                    .on_detent_change(move |detent: &SheetDetent| picked.set(format!("{detent:?}")))
+                    .grabber(true)
+                    .grabber_style(|s| s.h(px(28.0)).items_center().justify_center())
+                    .grabber_accessibility_label("Resize")
+                    .grabber_content(view().test_id("grabber-pill").w(px(36.0)).h(px(4.0)))
+                    .child(view().h(px(60.0)).child(text("Sheet body"))),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CustomGrabberSheet>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+
+    // The decoration mounts inside the grabber node and keeps its own smaller bounds.
+    let grabber_id = app
+        .screen()
+        .press_target("label:Resize")
+        .unwrap()
+        .expect("grabber");
+    let nodes = app.screen().layout_nodes();
+    let grabber = nodes
+        .iter()
+        .find(|n| n.id == grabber_id)
+        .expect("grabber node");
+    let pill = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("grabber-pill"))
+        .expect("grabber-pill");
+    assert_eq!(pill.parent, grabber.id);
+    assert!(
+        pill.bounds.size.height < grabber.bounds.size.height,
+        "decoration height ({}) should stay separate from grabber touch frame ({})",
+        pill.bounds.size.height.0,
+        grabber.bounds.size.height.0
+    );
+
+    // Pressing the decoration inside the grabber still cycles the detent.
+    app.press("id:grabber-pill").unwrap();
+    app.wait_for("text:picked:Large").unwrap();
+    app.press("id:grabber-pill").unwrap();
+    app.wait_for("text:picked:Medium").unwrap();
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct PlainProps {
     open: bool,
@@ -1783,4 +1843,191 @@ fn the_keyboard_raises_the_sheet_to_its_largest_detent_and_back() {
     keyboard(&mut app, 0.0);
     assert_rests(&replica, 422.0);
     assert_footer_at(&app, &replica, 844.0);
+}
+
+#[component]
+fn ScrimScreen() -> impl IntoElement {
+    view().child(
+        sheet()
+            .open(|| Some(true))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// The backdrop takes the pointer's presses but is nothing for assistive
+/// technologies: every view that takes presses on screen has a name or a
+/// role, or is hidden from them, so none is an unnamed button.
+#[test]
+fn a_sheets_backdrop_is_hidden_from_assistive_technologies() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_core::{AccessibilityRole, EventKind, MountItem};
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrimScreen>())
+    })
+    .unwrap();
+    type Seen = (HashMap<u32, bool>, HashMap<u32, (bool, bool)>);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let record = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = record.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Events { id, events } => {
+                    seen.0.insert(*id, events.contains(EventKind::Press));
+                }
+                MountItem::ViewProps { id, props } => {
+                    let a = &props.accessibility;
+                    let named = a.label.is_some() || a.role != AccessibilityRole::None;
+                    seen.1.insert(*id, (named, a.hidden));
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    let (presses, props) = &*seen.lock().unwrap();
+    let unnamed: Vec<_> = presses
+        .iter()
+        .filter(|&(_, &press)| press)
+        .filter(|(id, _)| {
+            !props
+                .get(id)
+                .is_some_and(|&(named, hidden)| named || hidden)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(presses.values().any(|&p| p), "the backdrop takes presses");
+    assert!(
+        unnamed.is_empty(),
+        "unnamed views that take presses: {unnamed:?}"
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct HeardProps {
+    /// Open from the start.
+    open: bool,
+    /// When the app closes it by itself, in ms.
+    close_at: Option<u64>,
+    /// When the app opens it again by itself, in ms.
+    reopen_at: Option<u64>,
+}
+
+/// A toggle and a sheet holding `Sheet body`, writing what the sheet's
+/// lifecycle said.
+#[component]
+fn HeardScreen(props: HeardProps) -> impl IntoElement {
+    use std::time::Duration;
+    let open = signal(props.open);
+    let heard = signal(String::from("heard:"));
+    let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    if let Some(ms) = props.close_at {
+        set_timeout(Duration::from_millis(ms), move || open.set(false));
+    }
+    if let Some(ms) = props.reopen_at {
+        set_timeout(Duration::from_millis(ms), move || open.set(true));
+    }
+    view()
+        .child(text(move || heard.get()))
+        .child(
+            view()
+                .test_id("toggle")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || open.set(!open.get_untracked())),
+        )
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .on_open(move || hear("open"))
+                .on_close(move || hear("close"))
+                .child(view().h(px(200.0)).child(text("Sheet body"))),
+        )
+}
+
+/// A [`HeardScreen`] on a manual clock: its timers and the sheet's motion
+/// move together, so a close at 50 ms lands inside the 280 ms rise however
+/// busy the machine is.
+fn heard_app(props: HeardProps, reduce_motion: bool) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<HeardScreen>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.reduce_motion = reduce_motion;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+#[test]
+fn a_sheet_closed_during_its_rise_still_opens_and_closes() {
+    let mut app = heard_app(
+        HeardProps {
+            open: true,
+            close_at: Some(50),
+            reopen_at: None,
+        },
+        false,
+    );
+    app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("text:heard: open close").unwrap();
+}
+
+#[test]
+fn a_sheet_opened_and_closed_reports_each_once() {
+    for reduce_motion in [false, true] {
+        let mut app = heard_app(
+            HeardProps {
+                open: false,
+                close_at: None,
+                reopen_at: None,
+            },
+            reduce_motion,
+        );
+        app.press("id:toggle").unwrap();
+        app.wait_for("text:heard: open").unwrap();
+        app.press("id:toggle").unwrap();
+        app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
+            .unwrap();
+        app.wait_for("text:heard: open close").unwrap();
+    }
+}
+
+/// A [`HeardScreen`] open from the start, closed at `close` and opened
+/// again at `reopen` on its way out, back in for a while: it heard only
+/// `open`, neither a close nor a second open.
+fn assert_reopened_once(close: u64, reopen: u64) {
+    let mut app = heard_app(
+        HeardProps {
+            open: true,
+            close_at: Some(close),
+            reopen_at: Some(reopen),
+        },
+        false,
+    );
+    app.wait(std::time::Duration::from_millis(reopen + 900))
+        .unwrap();
+    assert!(app.shows("Sheet body"), "it is back in");
+    app.wait_for("text:heard: open").unwrap();
+}
+
+#[test]
+fn a_settled_sheet_reopened_on_its_way_out_does_not_close() {
+    assert_reopened_once(600, 650);
+}
+
+#[test]
+fn a_sheet_reopened_during_its_rise_after_closing_opens_once() {
+    assert_reopened_once(50, 80);
 }

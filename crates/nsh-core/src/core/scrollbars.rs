@@ -158,7 +158,7 @@ impl<M: TextEngine> Core<M> {
                 let bar = &mut core.nodes[bar as usize];
                 bar.decoration = true;
                 if input {
-                    bar.beside = key;
+                    bar.set_rare(key, |r| &mut r.beside);
                     bar.z_index = z_index;
                 }
             }
@@ -242,7 +242,7 @@ impl<M: TextEngine> Core<M> {
             }
             // An input's bar follows the input where it moves.
             let bar_node = &self.nodes[bar as usize];
-            let moved = (bar_node.beside != NO_KEY && bar_node.frame.origin != origin)
+            let moved = (bar_node.rare().beside != NO_KEY && bar_node.frame.origin != origin)
                 || self.layout.unrounded_layout(layout).location != at;
             if restyled || moved || self.layout.dirty(layout) {
                 self.layout_root(

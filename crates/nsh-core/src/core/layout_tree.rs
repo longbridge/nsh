@@ -27,7 +27,12 @@
 //!   layout asked of it since its cache was last cleared
 //!   ([`LayoutTree::measures_as_before`]): every layout above was computed
 //!   from those answers alone, so all of them stand. A price that keeps its
-//!   width, a wrapped paragraph that keeps its lines, cost their text.
+//!   width, a wrapped paragraph that keeps its lines, cost their text. An
+//!   answer whose scrollable overflow alone changed, inside the leaf's box,
+//!   is the same to every layout above ([`answers_alike`]): a label
+//!   stretched across a column whose text grows or shrinks within it, and a
+//!   text a scroll view makes as it comes near, measured for real where it
+//!   was estimated, cost no layout either.
 //! - **holders laid out through.** A holder of the app's JSX in a Rust
 //!   component's tree (a slot's, a render's: [`LayoutTree::set_holder`])
 //!   that nothing styles and holds one node is not a box of its own: that
@@ -37,12 +42,18 @@
 //!   node's box, and the node sits at its origin
 //!   ([`LayoutPartialTree::set_unrounded_layout`]): its native view stays
 //!   the holder's child, with the frame it would have as the parent's.
+//! - **layouts cached by what they read of the parent's size.** Taffy keys
+//!   a node's layout by its parent's size, which the node reads only for
+//!   percentages of its own size and, across, of its padding, border and
+//!   margins ([`reads_parent`]). Each row of a column whose height changed
+//!   (a row above it grew, a text a scroll view makes measured for real)
+//!   missed its cache, and all of them were laid out again; keyed without
+//!   the sides of its parent it does not read, a row keeps its layout.
 
 use std::rc::Rc;
 
-use slab::Slab;
 use taffy::{
-    AvailableSpace, BlockContext, Cache, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
+    AvailableSpace, BlockContext, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
     FlexDirection, FlexWrap, Layout, LayoutBlockContainer, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
     NodeId, RequestedAxis, RunMode, Size, SizingMode, Style, TraversePartialTree, TraverseTree,
@@ -50,7 +61,9 @@ use taffy::{
     compute_hidden_layout, compute_oof_layout, compute_root_layout,
 };
 
+use super::layout_cache::LayoutCache;
 use super::terminal_layout::{self, Grid, Role};
+use crate::chunked_slab::Slab;
 
 /// A node: its style, place in the tree, cache and layout, and what
 /// measures it when it is a leaf.
@@ -59,23 +72,23 @@ struct LayoutNode<C> {
     /// a page's views are laid out with one of a few styles, and a style is
     /// large.
     style: Rc<Style>,
-    /// What the core knows of it that its style does not say: in a
-    /// terminal a control has no border and some nodes are left out
-    /// ([`LayoutTree::set_role`]).
+    /// Whether its style reads its parent's width and height
+    /// ([`reads_parent`]): its cached layouts are keyed by those it reads
+    /// only.
+    reads_parent: Size<bool>,
+    /// What only a terminal's layout keeps of it ([`Terminal`]): boxed,
+    /// as off a terminal no node has one.
+    terminal: Option<Box<Terminal>>,
+    /// In a terminal a control has no border and some nodes are left out
+    /// ([`LayoutTree::set_role`]). Kept inline: every text has one off a
+    /// terminal too.
     role: Role,
-    /// In a terminal, the border and padding its last full layout gave it
-    /// ([`terminal_layout::Insets`]).
-    insets: terminal_layout::Insets,
-    /// In a terminal, whether its last full layout laid it out as its
-    /// accessibility label (an icon button whose icon is left out), and
-    /// how.
-    labelled: terminal_layout::Labelled,
-    parent: Option<NodeId>,
+    parent: Link,
     /// The list a cell is a row of: a cell is laid out apart, a root
     /// ([`LayoutTree::set_host`]).
-    host: Option<NodeId>,
+    host: Link,
     children: Vec<NodeId>,
-    cache: Cache,
+    cache: LayoutCache,
     unrounded: Layout,
     detailed: DetailedLayoutInfo,
     /// What measures a leaf: boxed, as only leaves have one and it is
@@ -84,7 +97,9 @@ struct LayoutNode<C> {
     /// The core's node it lays out ([`LayoutTree::set_tag`]).
     tag: Option<u32>,
     /// What its parent's last full layout gave it and what it gave back:
-    /// what a boundary is laid out again with, and compared to.
+    /// what a boundary is laid out again with, and compared to, and what
+    /// its cache answers that layout with while it stands
+    /// ([`LayoutCache::get`]), so the output is kept once.
     last: Option<(LayoutInput, LayoutOutput)>,
     /// It is a boundary waiting in [`LayoutTree::dirty_boundaries`].
     queued: bool,
@@ -93,14 +108,33 @@ struct LayoutNode<C> {
     /// Its style is a view's that nothing styles ([`unstyled`]); kept for
     /// holders only.
     unstyled: bool,
+    /// A box of its own even as an unstyled holder of one node
+    /// ([`LayoutTree::set_boxed`]).
+    boxed: bool,
     /// Its layout, its style or its children changed, or a node's under it
     /// did, since the core last emitted its frame
     /// ([`LayoutTree::mark_stale`]); a stale node's ancestors are stale.
     stale: bool,
+    /// Whether an ancestor's baseline alignment can read its first baseline,
+    /// maintained incrementally ([`LayoutTree::sync_aligned`]).
+    aligned: Aligned,
     /// A leaf's answers to the inputs the layout asked of it since its
     /// cache was last cleared, each once: what the layouts above it were
     /// computed from. `None` once there were more than [`MEASURED`] to keep.
     measured: Option<Vec<(LayoutInput, LayoutOutput)>>,
+}
+
+/// What the core knows of a node that its style does not say, for a
+/// terminal's layout.
+#[derive(Default)]
+struct Terminal {
+    /// In a terminal, the border and padding its last full layout gave it
+    /// ([`terminal_layout::Insets`]).
+    insets: terminal_layout::Insets,
+    /// In a terminal, whether its last full layout laid it out as its
+    /// accessibility label (an icon button whose icon is left out), and
+    /// how.
+    labelled: terminal_layout::Labelled,
 }
 
 /// How many answers of a leaf [`LayoutNode::measured`] keeps: a layout asks
@@ -112,14 +146,14 @@ const MEASURED: usize = 8;
 impl<C> LayoutNode<C> {
     fn new(style: Rc<Style>, context: Option<C>) -> Self {
         LayoutNode {
+            reads_parent: reads_parent(&style),
             style,
+            terminal: None,
             role: Role::default(),
-            insets: terminal_layout::Insets::default(),
-            labelled: terminal_layout::Labelled::No,
-            parent: None,
-            host: None,
+            parent: Link::NONE,
+            host: Link::NONE,
             children: Vec::new(),
-            cache: Cache::new(),
+            cache: LayoutCache::new(),
             unrounded: Layout::new(),
             stale: true,
             detailed: DetailedLayoutInfo::None,
@@ -129,8 +163,24 @@ impl<C> LayoutNode<C> {
             queued: false,
             holder: false,
             unstyled: false,
+            boxed: false,
+            aligned: Aligned::Edges,
             measured: Some(Vec::new()),
         }
+    }
+
+    fn role(&self) -> Role {
+        self.role
+    }
+
+    fn insets(&self) -> terminal_layout::Insets {
+        self.terminal
+            .as_ref()
+            .map_or_else(Default::default, |t| t.insets)
+    }
+
+    fn terminal(&mut self) -> &mut Terminal {
+        self.terminal.get_or_insert_with(Default::default)
     }
 
     /// Clears its cached layouts, and so what they were computed from.
@@ -158,6 +208,12 @@ pub(crate) struct LayoutTree<C> {
     /// The style of an unstyled view (`crate::style::unstyled_layout()`),
     /// shared directly on node creation and by text-only nodes.
     default_style: Rc<Style>,
+    /// How many nodes currently in the tree have `align-items: baseline` or
+    /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
+    baseline_nodes: usize,
+    /// How many layouts were computed rather than taken from a cache
+    /// ([`crate::WorkCounts::layouts`]).
+    pub(super) computed: u64,
 }
 
 /// How many recent styles [`LayoutTree::share`] looks among.
@@ -165,6 +221,25 @@ const SHARED: usize = 4;
 
 fn key(node: NodeId) -> usize {
     usize::from(node)
+}
+
+/// A node or none in four bytes, where an `Option<NodeId>` takes sixteen:
+/// every node keeps its parent's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Link(u32);
+
+impl Link {
+    const NONE: Link = Link(u32::MAX);
+
+    fn to(node: NodeId) -> Self {
+        let key = u32::try_from(key(node)).expect("fewer layout nodes than u32::MAX");
+        assert!(key != u32::MAX, "fewer layout nodes than u32::MAX");
+        Link(key)
+    }
+
+    fn get(self) -> Option<NodeId> {
+        (self != Link::NONE).then(|| NodeId::from(self.0 as usize))
+    }
 }
 
 impl<C> LayoutTree<C> {
@@ -176,6 +251,8 @@ impl<C> LayoutTree<C> {
             plain: Style::DEFAULT,
             shared: Vec::with_capacity(SHARED),
             default_style: Rc::new(crate::style::unstyled_layout()),
+            baseline_nodes: 0,
+            computed: 0,
         }
     }
 
@@ -199,17 +276,24 @@ impl<C> LayoutTree<C> {
     }
 
     fn insert(&mut self, style: Style, context: Option<C>, children: &[NodeId]) -> NodeId {
+        if has_baseline(&style) {
+            self.baseline_nodes += 1;
+        }
         let mut node = LayoutNode::new(self.share(style), context);
         node.children = children.to_vec();
         let id = NodeId::from(self.nodes.insert(node));
         for &child in children {
-            self.nodes[key(child)].parent = Some(id);
+            self.nodes[key(child)].parent = Link::to(id);
+        }
+        if !children.is_empty() && self.baseline_nodes > 0 {
+            self.sync_children_aligned(id);
         }
         id
     }
 
     /// A new detached node using [`Self::default_style`] without scanning [`Self::shared`].
     pub(crate) fn new_default_leaf(&mut self, context: Option<C>) -> NodeId {
+        debug_assert!(!has_baseline(&self.default_style));
         let node = LayoutNode::new(self.default_style.clone(), context);
         NodeId::from(self.nodes.insert(node))
     }
@@ -239,7 +323,10 @@ impl<C> LayoutTree<C> {
     /// icon is left out), and how; `No` off a terminal.
     pub(crate) fn labelled(&self, node: NodeId) -> terminal_layout::Labelled {
         if self.grid.is_some() {
-            self.nodes[key(node)].labelled
+            self.nodes[key(node)]
+                .terminal
+                .as_ref()
+                .map_or(terminal_layout::Labelled::No, |t| t.labelled)
         } else {
             terminal_layout::Labelled::No
         }
@@ -271,11 +358,11 @@ impl<C> LayoutTree<C> {
         };
         let n = &self.nodes[key(node)];
         let own = n.unrounded;
-        let parent = n.parent.map(|p| {
+        let parent = n.parent.get().map(|p| {
             let p = &self.nodes[key(p)];
-            (p.insets, p.unrounded.size.width)
+            (p.insets(), p.unrounded.size.width)
         });
-        terminal_layout::list_bar_room(n.role, own, parent, horizontal, grid)
+        terminal_layout::list_bar_room(n.role(), own, parent, horizontal, grid)
     }
 
     /// What the core knows of `node` (`Core::grid_role`): in a terminal a
@@ -283,7 +370,7 @@ impl<C> LayoutTree<C> {
     /// Returns whether its layout changed.
     pub(crate) fn set_role(&mut self, node: NodeId, role: Role) -> bool {
         let n = &mut self.nodes[key(node)];
-        if n.role == role {
+        if n.role() == role {
             return false;
         }
         n.role = role;
@@ -291,7 +378,7 @@ impl<C> LayoutTree<C> {
             return false;
         }
         // A role decides its parent's borders too (a box of text).
-        let parent = self.nodes[key(node)].parent;
+        let parent = self.nodes[key(node)].parent.get();
         self.mark_dirty(parent.unwrap_or(node));
         self.mark_dirty(node);
         true
@@ -305,16 +392,27 @@ impl<C> LayoutTree<C> {
     /// Frees `node`, detaching it from its parent; its children are left
     /// without one.
     pub(crate) fn remove(&mut self, node: NodeId) {
-        if let Some(parent) = self.nodes[key(node)].parent {
+        if let Some(parent) = self.nodes[key(node)].parent.get() {
             self.nodes[key(parent)].children.retain(|&c| c != node);
+            if self.baseline_nodes > 0 && self.through(parent) {
+                self.sync_children_aligned(parent);
+            }
             self.mark_dirty(parent);
         }
         if self.nodes[key(node)].queued {
             self.dirty_boundaries.retain(|&b| b != node);
         }
         let removed = self.nodes.remove(key(node));
+        if has_baseline(&removed.style) {
+            self.baseline_nodes -= 1;
+        }
         for child in removed.children {
-            self.nodes[key(child)].parent = None;
+            self.nodes[key(child)].parent = Link::NONE;
+            if self.nodes[key(child)].aligned == Aligned::Baseline
+                || (self.baseline_nodes > 0 && self.through(child))
+            {
+                self.sync_aligned(child);
+            }
         }
     }
 
@@ -323,7 +421,7 @@ impl<C> LayoutTree<C> {
     pub(crate) fn displays_none(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
         n.style.display == Display::None
-            || (self.grid.is_some() && terminal_layout::left_out(&n.style, n.role.left_out))
+            || (self.grid.is_some() && terminal_layout::left_out(&n.style, n.role().left_out))
     }
 
     /// `node`'s style.
@@ -337,8 +435,8 @@ impl<C> LayoutTree<C> {
     /// that changes.
     pub(crate) fn set_host(&mut self, cell: NodeId, list: NodeId) {
         let n = &mut self.nodes[key(cell)];
-        if n.host != Some(list) {
-            n.host = Some(list);
+        if n.host != Link::to(list) {
+            n.host = Link::to(list);
             n.clear_cache();
         }
     }
@@ -354,30 +452,126 @@ impl<C> LayoutTree<C> {
         n.holder = true;
         n.unstyled = unstyled(&n.style);
         n.clear_cache();
-        if let Some(parent) = n.parent {
+        if self.baseline_nodes > 0 && self.through(node) {
+            self.sync_children_aligned(node);
+        }
+        if let Some(parent) = self.nodes[key(node)].parent.get() {
             self.mark_dirty(parent);
         }
     }
 
-    /// Whether `node` is aligned by its baseline in its parent: the item of
-    /// a flex or grid container whose `align-self` (or, without one, the
-    /// container's `align-items`) is `baseline`. Only then does its layout
-    /// need its baseline ([`Aligned`]).
-    fn aligned(&self, node: NodeId) -> Aligned {
+    /// Keeps `node` a box of its own (`boxed`) even while it is a holder
+    /// that nothing styles and holds one node: a component's root whose
+    /// one child is its own and fills it (`flex: 1`), which laid out in the
+    /// root's place would fill the root's parent instead
+    /// ([`crate::Prop::OwnBox`]). Returns whether that changed.
+    pub(crate) fn set_boxed(&mut self, node: NodeId, boxed: bool) -> bool {
+        if self.nodes[key(node)].boxed == boxed {
+            return false;
+        }
+        let was_through = self.baseline_nodes > 0 && self.through(node);
+        let n = &mut self.nodes[key(node)];
+        n.boxed = boxed;
+        n.clear_cache();
+        let parent = n.parent.get();
+        if self.baseline_nodes > 0 && was_through != self.through(node) {
+            self.sync_children_aligned(node);
+        }
+        if let Some(parent) = parent {
+            self.mark_dirty(parent);
+        }
+        true
+    }
+
+    /// Computes whether `node`'s first baseline can be read by an ancestor's
+    /// baseline alignment from its [`Self::layout_parent`]: `node` is in flow
+    /// and displayed, and either that parent aligns it by `baseline` in a flex
+    /// row or grid container, or that parent's own baseline is read further up
+    /// without layout containment suppressing propagation.
+    fn compute_aligned(&self, node: NodeId) -> Aligned {
+        if self.baseline_nodes == 0 {
+            return Aligned::Edges;
+        }
         let Some(parent) = self.layout_parent(node) else {
             return Aligned::Edges;
         };
-        let parent = &self.nodes[key(parent)].style;
-        let align = self.nodes[key(node)]
-            .style
-            .align_self
-            .unwrap_or(parent.align_items);
-        if matches!(parent.display, Display::Flex | Display::Grid)
-            && align.keyword() == taffy::AlignItemsKeyword::Baseline
-        {
-            Aligned::Baseline
+        let child_style = &self.nodes[key(node)].style;
+        if child_style.position.is_out_of_flow() || child_style.display == Display::None {
+            return Aligned::Edges;
+        }
+        let parent_node = &self.nodes[key(parent)];
+        let parent_style = &parent_node.style;
+        let align = child_style.align_self.unwrap_or(parent_style.align_items);
+        if aligns_items_by_baseline(parent_style) && is_baseline(align) {
+            return Aligned::Baseline;
+        }
+        if parent_style.contain.suppresses_baseline() {
+            return Aligned::Edges;
+        }
+        parent_node.aligned
+    }
+
+    /// Updates `node`'s [`LayoutNode::aligned`] and propagates any change down
+    /// its children, clearing cached layouts only for nodes entering
+    /// [`Aligned::Baseline`] (whose cached [`Aligned::Edges`] layouts had no
+    /// first baseline). Returns whether `node`'s children were synced.
+    fn sync_aligned(&mut self, node: NodeId) -> bool {
+        let next = self.compute_aligned(node);
+        let prev = std::mem::replace(&mut self.nodes[key(node)].aligned, next);
+        if prev != next {
+            if next == Aligned::Baseline {
+                self.nodes[key(node)].clear_cache();
+            }
+            self.sync_children_aligned(node);
+            true
+        } else if self.through(node) {
+            // A pass-through holder's own style has no `align-self`, while the
+            // child laid out in its place may: reach past the holder even when
+            // the holder's own `aligned` stayed `Edges`.
+            self.sync_children_aligned(node);
+            true
         } else {
-            Aligned::Edges
+            false
+        }
+    }
+
+    fn sync_children_aligned(&mut self, parent: NodeId) {
+        let len = self.nodes[key(parent)].children.len();
+        for i in 0..len {
+            let child = self.nodes[key(parent)].children[i];
+            self.sync_aligned(child);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_aligned_invariants(&self) {
+        let expected_count = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| has_baseline(&n.style))
+            .count();
+        assert_eq!(self.baseline_nodes, expected_count, "baseline_nodes drift");
+        for (idx, n) in self.nodes.iter() {
+            let id = NodeId::from(idx);
+            let mut expected = Aligned::Edges;
+            let mut cur = id;
+            while let Some(parent) = self.layout_parent(cur) {
+                let child_style = &self.nodes[key(cur)].style;
+                if child_style.position.is_out_of_flow() || child_style.display == Display::None {
+                    break;
+                }
+                let parent_style = &self.nodes[key(parent)].style;
+                let align = child_style.align_self.unwrap_or(parent_style.align_items);
+                if aligns_items_by_baseline(parent_style) && is_baseline(align) {
+                    expected = Aligned::Baseline;
+                    break;
+                }
+                if parent_style.contain.suppresses_baseline() {
+                    break;
+                }
+                cur = parent;
+            }
+            assert_eq!(n.aligned, expected, "aligned mismatch on layout node {idx}");
         }
     }
 
@@ -385,7 +579,7 @@ impl<C> LayoutTree<C> {
     /// out in its place is its one child.
     fn through(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        n.holder && n.unstyled && n.children.len() == 1
+        n.holder && n.unstyled && !n.boxed && n.children.len() == 1
     }
 
     /// What is laid out in `node`'s place: `node`, or the node the holders
@@ -400,9 +594,9 @@ impl<C> LayoutTree<C> {
     /// The node whose layout lays `node` out: its parent, above the holders
     /// laid out through.
     fn layout_parent(&self, node: NodeId) -> Option<NodeId> {
-        let mut parent = self.nodes[key(node)].parent?;
+        let mut parent = self.nodes[key(node)].parent.get()?;
         while self.through(parent) {
-            parent = self.nodes[key(parent)].parent?;
+            parent = self.nodes[key(parent)].parent.get()?;
         }
         Some(parent)
     }
@@ -433,13 +627,42 @@ impl<C> LayoutTree<C> {
 
     fn apply_shared_style(&mut self, node: NodeId, style: Rc<Style>) {
         self.mark_stale(node);
+        let was_through = self.through(node);
+        let (had_baseline, has_baseline_now, new_unstyled, children_baseline_changed) = {
+            let n = &self.nodes[key(node)];
+            let old = &n.style;
+            let had = has_baseline(old);
+            let has = has_baseline(&style);
+            let new_unstyled = n.holder && unstyled(&style);
+            let children_changed = if self.baseline_nodes > 0 || has {
+                aligns_items_by_baseline(old) != aligns_items_by_baseline(&style)
+                    || is_baseline(old.align_items) != is_baseline(style.align_items)
+                    || old.contain.suppresses_baseline() != style.contain.suppresses_baseline()
+            } else {
+                false
+            };
+            (had, has, new_unstyled, children_changed)
+        };
+        if has_baseline_now && !had_baseline {
+            self.baseline_nodes += 1;
+        } else if had_baseline && !has_baseline_now {
+            self.baseline_nodes -= 1;
+        }
         let n = &mut self.nodes[key(node)];
         if n.holder {
-            n.unstyled = unstyled(&style);
+            n.unstyled = new_unstyled;
         }
+        n.reads_parent = reads_parent(&style);
         n.style = style;
         n.clear_cache();
-        if let Some(parent) = n.parent {
+        if self.baseline_nodes > 0 || had_baseline {
+            let synced_children = self.sync_aligned(node);
+            if !synced_children && (children_baseline_changed || was_through != self.through(node))
+            {
+                self.sync_children_aligned(node);
+            }
+        }
+        if let Some(parent) = self.nodes[key(node)].parent.get() {
             self.mark_dirty(parent);
         }
     }
@@ -464,7 +687,7 @@ impl<C> LayoutTree<C> {
     }
 
     pub(crate) fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes[key(node)].parent
+        self.nodes[key(node)].parent.get()
     }
 
     /// How many children `node` has.
@@ -485,10 +708,32 @@ impl<C> LayoutTree<C> {
 
     /// Inserts `child` (detached) into `parent` at `index`.
     pub(crate) fn insert_child_at_index(&mut self, parent: NodeId, index: usize, child: NodeId) {
-        self.nodes[key(child)].parent = Some(parent);
+        let was_through = self.baseline_nodes > 0 && self.through(parent);
+        self.nodes[key(child)].parent = Link::to(parent);
         self.nodes[key(parent)].children.insert(index, child);
+        if self.baseline_nodes > 0 {
+            if was_through {
+                self.sync_children_aligned(parent);
+            } else {
+                self.sync_aligned(child);
+            }
+        }
         self.mark_dirty(parent);
         self.mark_stale(child);
+    }
+
+    /// Replaces `parent`'s children with `children`, already the ones it
+    /// has in another order plus detached ones joining it. One dirty mark
+    /// covers the reorder; the children joining it are made stale as they
+    /// are placed.
+    pub(crate) fn replace_children(&mut self, parent: NodeId, children: &[NodeId]) {
+        for &child in children {
+            self.nodes[key(child)].parent = Link::to(parent);
+        }
+        let node = &mut self.nodes[key(parent)];
+        node.children.clear();
+        node.children.extend_from_slice(children);
+        self.mark_dirty(parent);
     }
 
     /// Detaches `child` from `parent`.
@@ -500,7 +745,15 @@ impl<C> LayoutTree<C> {
         if let Some(at) = children.iter().position(|&c| c == child) {
             children.remove(at);
         }
-        self.nodes[key(child)].parent = None;
+        self.nodes[key(child)].parent = Link::NONE;
+        if self.nodes[key(child)].aligned == Aligned::Baseline
+            || (self.baseline_nodes > 0 && self.through(child))
+        {
+            self.sync_aligned(child);
+        }
+        if self.baseline_nodes > 0 && self.through(parent) {
+            self.sync_children_aligned(parent);
+        }
         self.mark_dirty(parent);
     }
 
@@ -522,7 +775,7 @@ impl<C> LayoutTree<C> {
                 }
                 return;
             }
-            at = self.nodes[key(node)].parent;
+            at = self.nodes[key(node)].parent.get();
         }
     }
 
@@ -544,7 +797,7 @@ impl<C> LayoutTree<C> {
         while let Some(node) = at {
             let n = &mut self.nodes[key(node)];
             n.stale = true;
-            at = n.parent;
+            at = n.parent.get();
         }
     }
 
@@ -595,7 +848,6 @@ impl<C> LayoutTree<C> {
         {
             return true;
         }
-        let baseline = |a: taffy::AlignItems| a.keyword() == taffy::AlignItemsKeyword::Baseline;
         n.last.is_some()
             && parent.display == Display::Flex
             && style.display != Display::None
@@ -603,8 +855,7 @@ impl<C> LayoutTree<C> {
             && fixed(style.size.height)
             && style.flex_shrink == 0.0
             && style.flex_basis == taffy::Dimension::auto()
-            && !baseline(parent.align_items)
-            && !style.align_self.is_some_and(baseline)
+            && n.aligned == Aligned::Edges
     }
 
     /// What measures the leaf `node` changed (its text, say): whether it
@@ -615,11 +866,12 @@ impl<C> LayoutTree<C> {
     /// ([`LayoutTree::mark_dirty`]). A leaf never asked (new, or dirty
     /// already) measures as before: nothing was computed from it.
     /// Whether `node`'s size follows from its style alone both ways: fixed
-    /// points, or a percentage of a parent sized in fixed points that way.
-    /// What it contains, such as its text, then never changes its size.
+    /// points, or a percentage of a parent sized in fixed points that way,
+    /// without an ancestor reading its baseline. What it contains, such as
+    /// its text, then never changes what its parent's layout takes from it.
     pub(crate) fn sized_by_style(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        let Some(parent) = n.parent else {
+        let Some(parent) = n.parent.get() else {
             return false;
         };
         let parent = &self.nodes[key(parent)].style;
@@ -634,6 +886,7 @@ impl<C> LayoutTree<C> {
             && style.display != Display::None
             && axis(style.size.width, parent.size.width)
             && axis(style.size.height, parent.size.height)
+            && n.aligned == Aligned::Edges
     }
 
     pub(crate) fn measures_as_before<M>(&mut self, node: NodeId, mut measure: M) -> bool
@@ -641,18 +894,24 @@ impl<C> LayoutTree<C> {
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
         let plain = self.grid.is_some();
-        let aligned = if plain {
-            Aligned::Edges
-        } else {
-            self.aligned(node)
-        };
         let n = &mut self.nodes[key(node)];
         let Some(measured) = &n.measured else {
             return false;
         };
+        let aligned = if plain || n.context.is_none() {
+            Aligned::Edges
+        } else {
+            n.aligned
+        };
         let style = if plain { &self.plain } else { &n.style };
         measured.iter().all(|(input, output)| {
-            measure(*input, node, n.context.as_deref_mut(), style, aligned) == *output
+            let aligned = if input.run_mode == RunMode::PerformLayout {
+                aligned
+            } else {
+                Aligned::Edges
+            };
+            let now = measure(*input, node, n.context.as_deref_mut(), style, aligned);
+            answers_alike(output, &now, input, style)
         })
     }
 
@@ -690,7 +949,7 @@ impl<C> LayoutTree<C> {
         while let Some(node) = view.tree.dirty_boundaries.pop() {
             let n = &mut view.tree.nodes[key(node)];
             n.queued = false;
-            let parent = n.parent;
+            let parent = n.parent.get();
             // Moved or restyled since: no longer one on its own.
             if !view.tree.is_boundary(node) {
                 if let Some(parent) = parent {
@@ -750,8 +1009,9 @@ impl<C> LayoutTree<C> {
         input.sizing_mode = SizingMode::InherentSize;
         // Its own style, cache and recorded answers are put back: what is
         // computed with the other style is kept nowhere.
+        let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         let own = std::mem::replace(&mut n.style, Rc::new(style));
-        let cache = std::mem::replace(&mut n.cache, Cache::new());
+        let cache = std::mem::replace(&mut n.cache, LayoutCache::new());
         let measured = n.measured.take();
         let mut view = View {
             tree: self,
@@ -760,6 +1020,7 @@ impl<C> LayoutTree<C> {
         };
         let output = view.compute_child_layout(node, input, None);
         let n = &mut self.nodes[key(node)];
+        n.reads_parent = reads;
         n.style = own;
         n.cache = cache;
         n.measured = measured;
@@ -860,7 +1121,97 @@ where
             inputs.known_dimensions_are_definite.width = true;
         }
     }
+    // A column whose width comes from its content measures its items'
+    // heights in the space it was offered. When an item that cannot narrow
+    // (a wide table, a scroll of code) makes it wider than that space, its
+    // other items are laid out at the wider width, where text wraps to fewer
+    // lines, but the column kept the heights measured in the narrower space
+    // and leaves a gap below them (#4182). As in CSS, the items are laid out
+    // again at the column's final width. Its parent asks for that width
+    // too, so the answer comes from the cache.
+    if vertical
+        && inputs.axis != RequestedAxis::Horizontal
+        && inputs.known_dimensions.width.is_none()
+        && let AvailableSpace::Definite(space) = inputs.available_space.width
+    {
+        let width = view
+            .compute_child_layout(
+                node,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    axis: RequestedAxis::Horizontal,
+                    ..inputs
+                },
+                None,
+            )
+            .size
+            .width;
+        if width > space {
+            inputs.known_dimensions.width = Some(width);
+        }
+    }
     compute_flexbox_layout(view, node, inputs)
+}
+
+/// Whether a node styled `style` reads its parent's width and its parent's
+/// height: a percentage (or `calc`) in its size, minimum or maximum size
+/// that way, and for the width in its padding, border or margins, which
+/// resolve against the parent's width. Nothing else in a node's own layout
+/// reads its parent's size: what it holds is laid out in its own, and where
+/// it goes, its own inset included, its parent works out.
+fn reads_parent(style: &Style) -> Size<bool> {
+    use taffy::CompactLength;
+    let reads =
+        |v: CompactLength| !matches!(v.tag(), CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG);
+    let sides =
+        |r: taffy::Rect<CompactLength>| [r.left, r.right, r.top, r.bottom].into_iter().any(reads);
+    Size {
+        width: reads(style.size.width.into_raw())
+            || reads(style.min_size.width.into_raw())
+            || reads(style.max_size.width.into_raw())
+            || sides(style.padding.map(|v| v.into_raw()))
+            || sides(style.border.map(|v| v.into_raw()))
+            || sides(style.margin.map(|v| v.into_raw())),
+        height: reads(style.size.height.into_raw())
+            || reads(style.min_size.height.into_raw())
+            || reads(style.max_size.height.into_raw()),
+    }
+}
+
+/// Whether a leaf that answered `was` to `input` and now answers `now`
+/// leaves every layout computed from that answer standing: the same
+/// answer, or one whose scrollable overflow alone changed, inside its
+/// border box both times (a text's lines narrower or wider within the
+/// width it is given). A box adds its overflow to its parent's only where
+/// the overflow leaves the box (`compute_scrollable_overflow_contribution`
+/// in Taffy), and a leaf's own overflow is read only by a scroll view's
+/// extent, which no leaf has.
+fn answers_alike(
+    was: &LayoutOutput,
+    now: &LayoutOutput,
+    input: &LayoutInput,
+    style: &Style,
+) -> bool {
+    if was == now {
+        return true;
+    }
+    let mut same = now.clone();
+    same.scrollable_overflow_rect = was.scrollable_overflow_rect;
+    if same != *was {
+        return false;
+    }
+    use taffy::ResolveOrZero as _;
+    let border = style
+        .border
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let size = now.size;
+    let inside = |o: taffy::ScrollableOverflow| {
+        o.left() + border.left >= 0.0
+            && o.top() + border.top >= 0.0
+            && o.right() + border.left <= size.width
+            && o.bottom() + border.top <= size.height
+    };
+    inside(was.scrollable_overflow_rect) && inside(now.scrollable_overflow_rect)
 }
 
 /// Whether `style` is a view's that nothing styles: React Native's
@@ -871,12 +1222,33 @@ fn unstyled(style: &Style) -> bool {
     *style == plain
 }
 
-/// How a leaf is aligned in its parent, which its measure is told: only a
-/// leaf aligned by baseline gives its layout a baseline (a text's first
-/// line's), which would be work wasted on any other.
+fn is_baseline(align: taffy::AlignItems) -> bool {
+    align.keyword() == taffy::AlignItemsKeyword::Baseline
+}
+
+fn has_baseline(style: &Style) -> bool {
+    is_baseline(style.align_items) || style.align_self.is_some_and(is_baseline)
+}
+
+fn aligns_items_by_baseline(style: &Style) -> bool {
+    match style.display {
+        Display::Flex => matches!(
+            style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        ),
+        Display::Grid => true,
+        _ => false,
+    }
+}
+
+/// How a leaf is aligned in its layout context, which its measure is told:
+/// only a leaf whose first baseline can be read by an ancestor's baseline
+/// alignment gives its layout a baseline (a text's first line's), which
+/// would be work wasted on any other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Aligned {
-    /// By its baseline (`align-items: baseline`, `align-self: baseline`).
+    /// By its baseline (`align-items: baseline`, `align-self: baseline`, on
+    /// itself or an ancestor whose baseline comes from it).
     Baseline,
     /// By its edges or center: every other alignment.
     Edges,
@@ -905,12 +1277,12 @@ where
     /// ([`LayoutNode::measured`]).
     fn measure_leaf(&mut self, node: NodeId, inputs: LayoutInput, plain: bool) -> LayoutOutput {
         let tree = &mut *self.tree;
-        let aligned = if plain {
+        let n = &mut tree.nodes[key(node)];
+        let aligned = if plain || inputs.run_mode != RunMode::PerformLayout || n.context.is_none() {
             Aligned::Edges
         } else {
-            tree.aligned(node)
+            n.aligned
         };
-        let n = &mut tree.nodes[key(node)];
         let style = if plain { &tree.plain } else { &n.style };
         let output = (self.measure)(inputs, node, n.context.as_deref_mut(), style, aligned);
         if let Some(measured) = &mut n.measured
@@ -929,6 +1301,22 @@ where
         output
     }
 
+    /// What `node`'s layouts are cached by for `input`: what it reads of its
+    /// parent's size only (a terminal's layout reads all of it). It is laid
+    /// out with all of it.
+    fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
+        if self.tree.grid.is_none() {
+            let reads = self.node(node).reads_parent;
+            if !reads.width {
+                input.parent_size.width = None;
+            }
+            if !reads.height {
+                input.parent_size.height = None;
+            }
+        }
+        input
+    }
+
     /// What both `compute_child_layout` and `compute_block_child_layout`
     /// run (`TaffyView::compute_child_layout`).
     fn compute_child_layout(
@@ -942,7 +1330,9 @@ where
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
         }
-        let output = compute_cached_layout(self, node, inputs, |view, node, inputs| {
+        let keyed = self.keyed(node, inputs);
+        let output = compute_cached_layout(self, node, keyed, |view, node, _| {
+            view.tree.computed += 1;
             if let Some(grid) = view.tree.grid {
                 return if view.tree.displays_none(node) {
                     compute_hidden_layout(view, node)
@@ -983,7 +1373,7 @@ where
     }
 
     fn role(&self, node: NodeId) -> Role {
-        self.node(node).role
+        self.node(node).role()
     }
 
     fn child_count(&self, node: NodeId) -> usize {
@@ -995,7 +1385,7 @@ where
     }
 
     fn is_root(&self, node: NodeId) -> bool {
-        self.node(node).parent.is_none()
+        self.node(node).parent.get().is_none()
     }
 
     fn measures(&self, node: NodeId) -> bool {
@@ -1019,15 +1409,21 @@ where
     }
 
     fn insets(&self, node: NodeId) -> terminal_layout::Insets {
-        self.node(node).insets
+        self.node(node).insets()
     }
 
     fn set_insets(&mut self, node: NodeId, insets: terminal_layout::Insets) {
-        self.tree.nodes[key(node)].insets = insets;
+        let n = &mut self.tree.nodes[key(node)];
+        if n.insets() != insets {
+            n.terminal().insets = insets;
+        }
     }
 
     fn set_labelled(&mut self, node: NodeId, labelled: terminal_layout::Labelled) {
-        self.tree.nodes[key(node)].labelled = labelled;
+        let n = &mut self.tree.nodes[key(node)];
+        if n.terminal.is_some() || labelled != terminal_layout::Labelled::No {
+            n.terminal().labelled = labelled;
+        }
     }
 
     fn set_framed(&mut self, framed: bool) {
@@ -1041,7 +1437,7 @@ where
     fn backdrop(&self, node: NodeId) -> Option<crate::Color> {
         let mut at = self.tree.parent(node);
         while let Some(n) = at {
-            let fill = self.tree.nodes[key(n)].role.fill;
+            let fill = self.tree.nodes[key(n)].role().fill;
             if fill.0 & 0xff == 0xff {
                 return Some(fill);
             }
@@ -1059,7 +1455,7 @@ where
     }
 
     fn host(&self, node: NodeId) -> Option<NodeId> {
-        self.node(node).host
+        self.node(node).host.get()
     }
 }
 
@@ -1134,7 +1530,7 @@ where
         // node itself sit at the origin of the one around them.
         let mut node = node;
         let mut own = *layout;
-        while let Some(parent) = self.tree.nodes[key(node)].parent
+        while let Some(parent) = self.tree.nodes[key(node)].parent.get()
             && self.tree.through(parent)
         {
             own.location = taffy::Point::ZERO;
@@ -1186,7 +1582,14 @@ where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
     fn cache_get(&self, node: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.tree.nodes[key(node)].cache.get(input)
+        let n = &self.tree.nodes[key(node)];
+        // The output of its last full layout is kept once, in `last`.
+        let last = n
+            .last
+            .as_ref()
+            .map(|(given, output)| (self.keyed(node, *given), output));
+        n.cache
+            .get(input, last.as_ref().map(|(given, output)| (given, *output)))
     }
 
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
@@ -1284,6 +1687,6 @@ mod tests {
         // A node's style is shared, not kept in it ([`super::LayoutTree::share`]).
         let node = std::mem::size_of::<super::LayoutNode<u64>>();
         eprintln!("LayoutNode {node} B");
-        assert!(node <= 850, "LayoutNode grew to {node} bytes");
+        assert!(node <= 420, "LayoutNode grew to {node} bytes");
     }
 }

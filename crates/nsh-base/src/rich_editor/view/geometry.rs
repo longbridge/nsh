@@ -142,6 +142,10 @@ pub(crate) struct Geometry {
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
     pub(crate) insets: HashMap<u64, Point<Points>>,
+    /// Where a block's own holder sits among its parent's children, when
+    /// its frame is measured in that holder (a `details` summary, beside
+    /// its marker): added to its frame's origin.
+    pub(crate) holders: HashMap<u64, Point<Points>>,
     /// Horizontal scroll offset and visible width of each independently scrolling grid.
     pub(crate) table_scroll: HashMap<u64, (Points, Points)>,
     pub(crate) table_scroll_handles: HashMap<u64, ElementRef>,
@@ -288,6 +292,10 @@ impl Geometry {
             let (parent, frame) = self.frames.get(&current)?;
             at.x += frame.origin.x;
             at.y += frame.origin.y;
+            if let Some(holder) = self.holders.get(&current) {
+                at.x += holder.x;
+                at.y += holder.y;
+            }
             id = match parent {
                 Some(p) => {
                     // A slot is measured in its block's box, its holder's
@@ -750,6 +758,24 @@ mod tests {
         geo.insets.insert(1, Point::new(px(24.0), px(0.0)));
         assert_eq!(geo.origin(2), Some(Point::new(px(24.0), px(40.0))));
         // The item itself is in its own parent's box: no inset of its own.
+        assert_eq!(geo.origin(1), Some(Point::new(px(0.0), px(40.0))));
+    }
+
+    /// A `details` summary sits in a holder of its own beside the marker:
+    /// its frame is in the holder, so the holder's place is part of its
+    /// origin, but not of its sibling content's or of its children's twice.
+    #[test]
+    fn a_blocks_own_holder_is_part_of_its_origin() {
+        let mut geo = Geometry::default();
+        let at =
+            |x: f32, y: f32| Bounds::new(Point::new(px(x), px(y)), Size::new(px(100.0), px(20.0)));
+        geo.frames.insert(1, (Some(DOC), at(0.0, 40.0)));
+        // The summary, in its holder; the content, below the summary's row.
+        geo.frames.insert(2, (Some(1), at(0.0, 0.0)));
+        geo.frames.insert(3, (Some(1), at(0.0, 20.0)));
+        geo.holders.insert(2, Point::new(px(12.0), px(0.0)));
+        assert_eq!(geo.origin(2), Some(Point::new(px(12.0), px(40.0))));
+        assert_eq!(geo.origin(3), Some(Point::new(px(0.0), px(60.0))));
         assert_eq!(geo.origin(1), Some(Point::new(px(0.0), px(40.0))));
     }
 

@@ -90,6 +90,9 @@ struct OnceState {
     parent: Owner,
     /// The run that created it; detached for externally managed JS hosts.
     lifetime: Owner,
+    /// For a JS host: the view of the component it is placed in, which its
+    /// view cannot outlive ([`Self::adopt`]).
+    keeper: Owner,
     host: NodeId,
 }
 
@@ -103,6 +106,7 @@ impl<C: Component> OnceInstance<C> {
                 owner: None,
                 parent: Owner::detached(),
                 lifetime: Owner::detached(),
+                keeper: Owner::detached(),
                 host: 0,
             },
             _component: PhantomData,
@@ -120,7 +124,8 @@ impl OnceState {
     }
 
     /// Makes the view with `make` (given the host), once, under an owner
-    /// of its own that the creating run disposes.
+    /// of its own that goes with the creating run (for JS's, with the view
+    /// it is placed in).
     #[inline(never)]
     fn view(&mut self, make: &mut dyn FnMut(NodeId) -> ElNode) -> ElNode {
         if self.owner.is_some() {
@@ -129,9 +134,24 @@ impl OnceState {
         }
         let host = self.host;
         let (owner, node) = self.parent.run(|| super::create_root(|| make(host)));
-        // Placement can adopt another context, but the creating run owns its lifetime.
-        self.lifetime
-            .run(|| super::cleanup(move || owner.dispose()));
+        // Placement can adopt another context, but the creating run owns its
+        // lifetime: the view goes with the run, before what the run made
+        // (state its view may read), as a component a run makes goes in
+        // Solid.
+        if self.lifetime != Owner::detached() {
+            if self.lifetime.is_live() {
+                owner.dispose_with(self.lifetime);
+            } else {
+                owner.dispose();
+            }
+        } else {
+            // JS made it, and releases its node when the garbage collector
+            // finalizes it: maybe after the one of the component it is
+            // placed in (the web's collector keeps no order). Its view reads
+            // that one's context, so it goes with that one's view, before
+            // what that view made.
+            owner.dispose_with(self.keeper);
+        }
         self.owner = Some(owner);
         node
     }
@@ -145,10 +165,11 @@ impl OnceState {
         }
     }
 
-    fn adopt(&mut self, parent: Owner) {
+    fn adopt(&mut self, parent: Owner, keeper: Owner) {
         if self.owner.is_some() || !parent.is_live() {
             return;
         }
+        self.keeper = keeper;
         // Preserve a caller's more specific scope (including error boundaries)
         // when it is already under the placement owner. Otherwise the child
         // belongs under the provider where its receiving component placed it.
@@ -245,8 +266,8 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         self.state.owner.unwrap_or(self.state.parent)
     }
 
-    fn adopt(&mut self, parent: Owner) {
-        self.state.adopt(parent);
+    fn adopt(&mut self, parent: Owner, keeper: Owner) {
+        self.state.adopt(parent, keeper);
     }
 
     fn place(&mut self, host: NodeId, parent: Owner) {

@@ -91,6 +91,7 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 **原始按键事件。** 与桌面一致，获得焦点的自定义视图也能直接听到按键：`onKeyDown` / `onKeyUp`（Rust 视图的
 `on_key_down` / `on_key_up`）收到 `KeyEvent`，其中 `key` 是终端报告的逻辑按键（`a`、`A`、`ArrowLeft`、`Enter`），
 并带有终端报告的 `modifiers` 和 `repeat`。`code` 始终为空：终端不报告硬件按键身份，宿主也绝不根据按键输入的字符推断。
+`timestamp` 是宿主读到按键的时间，与触摸使用同一时钟：终端不随输入发送时间，因此宿主读到之前的延迟仍包含在内。
 `defaultPrevented` 是捕获规则（`capture_keys`）的决定，与应用 keymap 使用同一套规范快捷键匹配；被捕获的按键会被标记，
 不执行终端的默认行为，但监听者仍能听到。应用自己的快捷键保持优先，文本框和 Minibuffer 保留自己的按键。dialog（`Modal`）是
 键盘边界；sheet 是同一窗口内的浮层，其中的按键跟随声明它的视图，门户（overlay）同理，与桌面一致。
@@ -285,6 +286,18 @@ nsh test --target tui
 `open(entry, { width, height })` 以 point 设置视口（默认 390 × 844），向上取整为完整 Cell。`app.screenshot("cells.json")`
 以 UTF-8 JSON 返回屏幕内容，每个 Cell 一项，包含字符、颜色和修饰符，测试可以逐字节比较渲染结果
 （[测试](./testing-and-trace.md#在真实平台上运行)）。
+
+## 打包
+
+```sh
+nsh package my-app --target tui
+```
+
+为当前机器的系统和处理器生成终端应用：`.nsh/out/<Name>/` 中有可执行文件（应用名的小写，Windows 上为 `<name>.exe`），
+旁边的 `nsh/` 中有 bundle、资源和 `app.json`；同样内容的 `<Name>.tar.gz` 用于分发。可执行文件就是终端宿主：带 Rust
+crate 的应用（`nsh.json` `"rust"` 或 `"root"`）得到自己的宿主，与这些 crate 一起以优化模式构建，和 `nsh run --target tui`
+运行的一样；TSX 应用使用预构建的宿主。它运行旁边的 bundle（通过符号链接运行，比如放在 `~/.local/bin`，也能找到），
+命令行参数留给应用；`nsh.json` 的 `tui.pointsPerCell` 和 `"dataDir"` 生效。要分发到哪些系统和处理器，就在对应机器上各打一次包。
 
 ## 运行 bundle
 

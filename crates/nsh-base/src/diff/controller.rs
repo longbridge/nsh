@@ -167,6 +167,8 @@ pub(crate) struct State {
     syntax: Syntax,
     /// The changed ranges of paired lines, by `(old, new)` line.
     inline: HashMap<(usize, usize), Changed>,
+    /// The inline mode the cached ranges in `inline` were computed for.
+    inline_mode: DiffInline,
     /// The pairs of hunks' lines, by hunk (unified rows' words).
     pairs: HashMap<usize, Vec<Pair>>,
     /// Where the rows are (their wrapped lines, the annotations under
@@ -211,6 +213,7 @@ impl State {
             column,
             syntax: Syntax::Plain,
             inline: HashMap::new(),
+            inline_mode: DiffInline::default(),
             pairs: HashMap::new(),
             geometry: Geometry::default(),
             split: true,
@@ -487,6 +490,10 @@ impl State {
     }
 
     fn inline_of(&mut self, old: usize, new: usize, inline: DiffInline) -> Changed {
+        if self.inline_mode != inline {
+            self.inline.clear();
+            self.inline_mode = inline;
+        }
         let mode = match inline {
             DiffInline::WordAlt => InlineMode::WordAlt,
             DiffInline::Word => InlineMode::Word,
@@ -549,6 +556,23 @@ fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
         family,
         size: size * scale,
         line_height: crate::terminal::row_height(line_height * scale),
+    }
+}
+
+fn clamp_inset_side(p: Points) -> Points {
+    if p.0.is_finite() {
+        p.max(Points::ZERO)
+    } else {
+        Points::ZERO
+    }
+}
+
+pub(crate) fn clamp_inset(inset: EdgeInsets) -> EdgeInsets {
+    EdgeInsets {
+        top: clamp_inset_side(inset.top),
+        right: clamp_inset_side(inset.right),
+        bottom: clamp_inset_side(inset.bottom),
+        left: clamp_inset_side(inset.left),
     }
 }
 
@@ -727,7 +751,7 @@ pub(crate) struct Dv {
     pub(crate) rev: Signal<u64>,
     /// Highlighting progressed.
     pub(crate) hl_rev: Signal<u64>,
-    pub(crate) scroll_y: Signal<Points>,
+    pub(crate) content_scroll_y: Signal<Points>,
     pub(crate) viewport: Signal<Size<Points>>,
     highlighting: Rc<Cell<bool>>,
     /// The stats reported last (`onStatsChange`).
@@ -772,7 +796,7 @@ impl Dv {
             cx,
             rev: signal(0),
             hl_rev: signal(0),
-            scroll_y: signal(px(0.0)),
+            content_scroll_y: signal(px(0.0)),
             viewport: signal(Size::default()),
             highlighting: Rc::new(Cell::new(false)),
             reported: Rc::default(),
@@ -897,12 +921,20 @@ impl Dv {
         });
     }
 
+    pub(crate) fn content_inset(&self) -> EdgeInsets {
+        clamp_inset(self.props.content_inset.get())
+    }
+
+    pub(crate) fn content_inset_untracked(&self) -> EdgeInsets {
+        clamp_inset(self.props.content_inset.get_untracked())
+    }
+
     /// The rows in view, and a few around them.
     pub(crate) fn visible_rows(&self) -> Range<usize> {
         self.geo.get();
         let st = self.st.borrow();
         let lh = st.font.line_height.max(px(1.0));
-        let y = self.scroll_y.get().max(Points::ZERO);
+        let y = (self.content_scroll_y.get() - self.content_inset().top).max(Points::ZERO);
         let height = self.viewport.get().height.max(lh * 40.0);
         let visible = st.geometry.range(y, height, 0);
         self.rows_window.rows(visible, st.geometry.rows())
@@ -1117,9 +1149,9 @@ impl Dv {
             else {
                 return;
             };
-            st.font.line_height * row as f32
+            st.geometry.top(row)
         };
-        self.vscroll.scroll_to(point(px(0.0), y), true);
+        self.scroll_to_y(y, None);
     }
 
     // Highlighting.

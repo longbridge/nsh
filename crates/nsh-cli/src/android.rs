@@ -21,6 +21,46 @@ mod libraries;
 mod library_manifest;
 mod library_resources;
 
+/// The Android package name derived from the app's top-level `id`.
+pub(crate) fn derive_application_id(id: &str) -> anyhow::Result<String> {
+    if valid_application_id(id) {
+        return Ok(id.to_owned());
+    }
+    let mut derived = String::with_capacity(id.len());
+    for (index, segment) in id.split('.').enumerate() {
+        if index > 0 {
+            derived.push('.');
+        }
+        // aapt2 requires an ASCII letter at the start of each segment.
+        if segment.starts_with(|c: char| c.is_ascii_digit()) {
+            derived.push('a');
+        }
+        derived.extend(segment.chars().map(|c| if c == '-' { '_' } else { c }));
+    }
+    check_application_id(&derived, format_args!("derived from nsh.json id {id:?}"))?;
+    Ok(derived)
+}
+
+/// Validates an application ID, with its source in the diagnostic.
+pub(crate) fn check_application_id(id: &str, source: impl std::fmt::Display) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_application_id(id),
+        "{source}: {id:?} is not a valid Android application ID. Use at least two dot-separated segments, each starting with an ASCII letter and containing only ASCII letters, digits or underscores."
+    );
+    Ok(())
+}
+
+fn valid_application_id(id: &str) -> bool {
+    id.contains('.')
+        && id.split('.').all(|segment| {
+            let mut bytes = segment.bytes();
+            bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
 pub(crate) use libraries::{Library, file_sha256};
 
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
@@ -41,6 +81,20 @@ pub(crate) struct Sdk {
     build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -48,13 +102,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: install it and set ANDROID_HOME")?;
         let build_tools = newest(&root.join("build-tools"))
@@ -1415,7 +1463,11 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Level 9 shrinks the compressed native library by about 4% over the
+    // default level 6. Decompression speed does not depend on the level.
+    let deflate = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let lib = if compressed_libraries {
         deflate
@@ -1566,9 +1618,7 @@ fn debug_keystore() -> anyhow::Result<PathBuf> {
 
 fn resize_png(src: &Path, dest: &Path, size: u32) -> anyhow::Result<()> {
     let image = image::open(src).with_context(|| format!("read {}", src.display()))?;
-    image
-        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
-        .save(dest)?;
+    crate::icon_resize::resize_exact(&image, size, size).save(dest)?;
     Ok(())
 }
 
@@ -1937,6 +1987,21 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn default_sdk_root_follows_android_studio() {
+        let Some(root) = super::default_sdk_root() else {
+            return;
+        };
+        let expected = if cfg!(windows) {
+            "Android/Sdk"
+        } else if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        assert!(root.ends_with(expected), "{}", root.display());
+    }
     use super::{AdbDevice, Chosen, Wanted, choose_device, dev_start, parse_devices};
 
     fn devices(list: &[(&str, &str)]) -> Vec<AdbDevice> {
@@ -2144,6 +2209,24 @@ mod tests {
             .unwrap(),
             false,
         )
+    }
+
+    #[test]
+    fn the_android_id_reaches_the_manifest_and_application_id_placeholders() {
+        let id = super::derive_application_id("com.my-app.1x").unwrap();
+        let mut apk = apk(false, false);
+        apk.package = &id;
+        let application = [r#"<provider android:name="com.acme.Provider" android:authorities="${applicationId}.custom"/>"#.to_owned()];
+        apk.application = &application;
+        let manifest = manifest_of(&apk);
+        for part in [
+            r#"package="com.my_app.a1x""#,
+            r#"android:authorities="com.my_app.a1x.files""#,
+            r#"android:authorities="com.my_app.a1x.custom""#,
+            "com.my_app.a1x.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        ] {
+            assert!(manifest.contains(part), "{part}: {manifest}");
+        }
     }
 
     fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {

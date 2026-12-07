@@ -120,6 +120,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -478,7 +493,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -492,6 +507,19 @@ impl AppView {
             .native
             .set_asset_base(options.asset_base.clone());
         self.surface.start(config);
+    }
+
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app and as on macOS, rather than in an implicit
+    /// `main` window of its own (#4143). The app's `<Window>`s still open
+    /// windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
     }
 
     /// The login item of the app this view runs: the standalone app's alone
@@ -721,6 +749,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         return std::process::ExitCode::SUCCESS;
     }
     // The app to run, when it is known now (a dev server's comes later).
+    let dev_host = source.is_dev_server();
     let app = match &source {
         AppSource::Rust(root) => Some(App::Rust(root.clone())),
         AppSource::Bundle(bundle) => Some(App::Js(bundle.clone())),
@@ -751,7 +780,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         || launch
             .attributes
             .backdrop
-            .is_some_and(|b| b != Backdrop::None);
+            .is_some_and(|b| crate::shell::system_backdrop(b) != Backdrop::None);
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
     let kept = match app {
@@ -799,7 +828,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -844,10 +873,15 @@ fn content_size(hwnd: HWND) -> Option<Size<nsh_core::Points>> {
 }
 
 /// The standalone app's window shortcuts: F11 toggles full screen, as in
-/// Windows' own apps (Alt+F4, which closes the window, is the system's).
-fn install_shortcuts(view: &AppView) {
+/// Windows' own apps (Alt+F4, which closes the window, is the system's),
+/// on the window that got the key
+/// ([`full_screen_target`](crate::app_window::full_screen_target)). In a
+/// window that cannot go full screen (a dialog, a panel) F11 goes on to
+/// the app.
+pub(crate) fn install_shortcuts(view: &AppView) {
     const VK_F11: u16 = 0x7A;
-    let hwnd = view.hwnd();
+    let host = view.hwnd();
+    let surface = Rc::downgrade(view.surface());
     view.surface()
         .shortcuts
         .borrow_mut()
@@ -856,6 +890,12 @@ fn install_shortcuts(view: &AppView) {
             if event.vk != VK_F11 || m.ctrl || m.alt || m.shift || m.meta {
                 return false;
             }
+            let Some(hwnd) = surface
+                .upgrade()
+                .and_then(|surface| crate::app_window::full_screen_target(&surface, host))
+            else {
+                return false;
+            };
             // A key held down toggles once.
             if !event.repeat {
                 crate::window::toggle_full_screen(hwnd);
@@ -963,7 +1003,7 @@ mod tests {
 
     /// A development host's window is made before its app's options come
     /// (#2177): composed, with its frame, opaque until a backdrop comes,
-    /// see-through while it has one.
+    /// see-through while the system draws one.
     #[test]
     fn a_composed_window_takes_a_backdrop_that_comes_later() {
         let view = AppView::make(
@@ -982,20 +1022,23 @@ mod tests {
         assert_ne!(ex & WS_EX_NOREDIRECTIONBITMAP.0, 0, "no redirection bitmap");
         let surface = view.surface();
         assert!(!surface.transparent());
-        assert_ne!(
-            crate::system::window_background(surface),
-            nsh_core::Color::TRANSPARENT
-        );
+        let background = crate::system::window_background(surface);
+        assert_ne!(background, nsh_core::Color::TRANSPARENT);
         let backdrop = |b| {
             let mut attrs = nsh_core::desktop::WindowAttributes::default();
             attrs.backdrop = Some(b);
             attrs
         };
         crate::shell::apply(surface, hwnd, &backdrop(Backdrop::Popover));
-        assert!(surface.transparent());
+        let shows_backdrop = crate::shell::system_backdrop(Backdrop::Popover) != Backdrop::None;
+        assert_eq!(surface.transparent(), shows_backdrop);
         assert_eq!(
             crate::system::window_background(surface),
-            nsh_core::Color::TRANSPARENT
+            if shows_backdrop {
+                nsh_core::Color::TRANSPARENT
+            } else {
+                background
+            }
         );
         crate::shell::apply(surface, hwnd, &backdrop(Backdrop::None));
         assert!(!surface.transparent());
@@ -1092,7 +1135,8 @@ mod tests {
         };
         assert_eq!(rendering(), Some(true), "framed");
         zoom(true);
-        assert_eq!(rendering(), Some(false), "zoomed");
+        let shows_backdrop = crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
+        assert_eq!(rendering(), Some(!shows_backdrop), "zoomed");
         zoom(false);
         assert_eq!(rendering(), Some(true), "restored");
         // SAFETY: the test's own window.
@@ -1126,5 +1170,12 @@ mod tests {
         assert!(!unregistering(
             args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
         ));
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

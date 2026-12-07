@@ -84,6 +84,12 @@ final class StackBox extends FrameLayout implements Node {
         return id;
     }
 
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
     int depth() {
         return shown.size();
     }
@@ -252,6 +258,31 @@ final class StackBox extends FrameLayout implements Node {
     }
 
     /**
+     * Gives a sliding screen its layer ({@link #animate}), except a screen
+     * showing a web view: the GL renderer draws a WebView in a layer through
+     * an offscreen surface sized to its clip, and redraws the layer only
+     * where it changed. When that part misses the web view (a counter
+     * ticking above it while it loads), its clip is empty, the surface
+     * cannot be made and the RenderThread crashes. Such a screen slides
+     * without a layer; {@link WebBox} drops it for a web view added while
+     * the screen slides.
+     */
+    static void slideLayer(View screen) {
+        screen.setLayerType(showsWebView(screen) ? LAYER_TYPE_NONE : LAYER_TYPE_HARDWARE, null);
+    }
+
+    /** Whether `view` is a web view or has one below it. */
+    static boolean showsWebView(View view) {
+        if (view instanceof WebBox) return true;
+        if (!(view instanceof ViewGroup)) return false;
+        ViewGroup group = (ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            if (showsWebView(group.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
+    /**
      * Moves `upper` over `lower` (push) or away from it (pop), from
      * `progress` (0..1 of the way to the popped state).
      */
@@ -265,8 +296,8 @@ final class StackBox extends FrameLayout implements Node {
         // Each screen is drawn into a layer once, then the slide only moves
         // the layers: drawing both pages every frame (their paths, shadows
         // and text) takes the RenderThread longer than a frame.
-        lower.setLayerType(LAYER_TYPE_HARDWARE, null);
-        upper.setLayerType(LAYER_TYPE_HARDWARE, null);
+        slideLayer(lower);
+        slideLayer(upper);
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(push ? 1 : progress, push ? 0 : 1);
         a.setDuration(push ? 300 : Math.round(300 * (1 - progress)));
         a.setInterpolator(new DecelerateInterpolator(1.5f));
@@ -405,8 +436,8 @@ final class StackBox extends FrameLayout implements Node {
         lower.setVisibility(VISIBLE);
         lower.setAlpha(1);
         // As in `animate`: the screens follow the finger as layers.
-        lower.setLayerType(LAYER_TYPE_HARDWARE, null);
-        top().setLayerType(LAYER_TYPE_HARDWARE, null);
+        slideLayer(lower);
+        slideLayer(top());
         place(lower, top(), 0, getWidth(), false);
     }
 

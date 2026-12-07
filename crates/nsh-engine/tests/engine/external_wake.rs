@@ -199,3 +199,77 @@ fn external_wake_is_not_called_for_what_a_pump_wakes() {
         "a pump asks for no pump for what it runs itself"
     );
 }
+
+/// Holds each request's events for the test to answer later, as a test's
+/// stubbed route answers from the host's callbacks (#4702).
+#[derive(Default)]
+struct HeldNetwork(Arc<Mutex<Vec<nsh_engine::FetchEvents>>>);
+
+struct HeldTask;
+
+impl nsh_engine::FetchTask for HeldTask {
+    fn send(&mut self, _: Vec<u8>) {}
+    fn finish(&mut self) {}
+    fn pause(&mut self, _: bool) {}
+    fn cancel(self: Box<Self>) {}
+}
+
+impl nsh_engine::Network for HeldNetwork {
+    fn fetch(
+        &self,
+        _: nsh_engine::HttpRequest,
+        events: nsh_engine::FetchEvents,
+    ) -> Box<dyn nsh_engine::FetchTask> {
+        self.0.lock().unwrap().push(events);
+        Box::new(HeldTask)
+    }
+}
+
+#[component]
+fn Fetching() -> impl IntoElement {
+    let shown = signal(String::from("waiting"));
+    spawn(async move {
+        if let Ok(response) = fetch("https://example.com/answer").await {
+            shown.set(String::from_utf8_lossy(&response.body).into_owned());
+        }
+    });
+    text(move || shown.get())
+}
+
+#[test]
+fn a_response_arriving_outside_a_pump_wakes_the_host() {
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        network: Some(Arc::new(HeldNetwork(held.clone()))),
+        ..EngineConfig::new(App::Rust(Root::of::<Fetching>()))
+    };
+    let mut engine = LocalEngine::start(config, ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counted = wakes.clone();
+    engine.set_wake(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    engine.pump();
+    engine.pump();
+    assert_eq!(texts(&rx).last().map(String::as_str), Some("waiting"));
+    let mut events = held
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("the request reached the network");
+    // Nothing is due; the response comes from the host's callback.
+    let before = wakes.load(Ordering::SeqCst);
+    events(nsh_engine::FetchEvent::Head(nsh_engine::HttpHead {
+        status: 200,
+        ..Default::default()
+    }));
+    events(nsh_engine::FetchEvent::Data(b"answered".to_vec()));
+    events(nsh_engine::FetchEvent::End);
+    assert!(
+        wakes.load(Ordering::SeqCst) > before,
+        "the host learns the response arrived"
+    );
+    engine.pump();
+    assert_eq!(texts(&rx).last().map(String::as_str), Some("answered"));
+}

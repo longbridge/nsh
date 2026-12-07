@@ -114,6 +114,9 @@ struct WindowPress {
 /// Pointer state of one surface.
 #[derive(Default)]
 pub(crate) struct Input {
+    /// The last GDK event time read ([`event_time`]): later times count
+    /// on from it.
+    event_clock: Cell<Option<GdkTime>>,
     /// A draggable background press waiting to become a click or native drag.
     window_press: RefCell<Option<WindowPress>>,
     /// The root view of the window the event being handled happened in:
@@ -258,15 +261,8 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     let window = window.map(|w| w.downgrade());
     legacy.connect_event(move |_, event| match weak.upgrade() {
         Some(surface) => {
-            if surface.testing() && real_pointer(event.event_type()) {
-                // Under `nsh test --target linux` the agent's pointer
-                // (`simulate`) is the only one: the user's, moving over the
-                // window or resting on it, never changes what a test hovers
-                // or presses, and hosted widgets do not see it either.
-                return glib::Propagation::Stop;
-            }
-            *surface.input.window_root.borrow_mut() = window.as_ref().and_then(|w| w.upgrade());
-            handle(&surface, event)
+            let window = window.as_ref().and_then(|w| w.upgrade());
+            popup_event(&surface, window.as_ref(), event)
         }
         None => glib::Propagation::Proceed,
     });
@@ -276,15 +272,96 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     let motion = gtk::EventControllerMotion::new();
     let weak = Rc::downgrade(surface);
     motion.connect_leave(move |_| {
-        // The real pointer leaving says nothing of the agent's.
-        if let Some(surface) = weak.upgrade().filter(|s| !s.testing()) {
-            // Where the mouse was last: GTK's leave carries no position.
-            let (x, y) = surface.input.last.get().unwrap_or_default();
-            set_hovered(&surface, Vec::new(), x, y);
-            hover_link(&surface, None, x, y);
+        if let Some(surface) = weak.upgrade() {
+            pointer_left(&surface);
         }
     });
     root.add_controller(motion);
+}
+
+/// Handles `event` of the window whose root view is `window` (`None`: the
+/// surface's root): one on that window, or on a popup of one of its
+/// overlays ([`crate::popup`]), which is the window's at the same point.
+pub(crate) fn popup_event(
+    surface: &Rc<Surface>,
+    window: Option<&NshView>,
+    event: &gdk::Event,
+) -> glib::Propagation {
+    if surface.testing() && real_pointer(event.event_type()) {
+        // Under `nsh test --target linux` the agent's pointer
+        // (`simulate`) is the only one: the user's, moving over the
+        // window or resting on it, never changes what a test hovers
+        // or presses, and hosted widgets do not see it either.
+        return glib::Propagation::Stop;
+    }
+    *surface.input.window_root.borrow_mut() = window.cloned();
+    let propagation = handle(surface, event);
+    if gives_input(event.event_type())
+        && let Some(clock) = event.surface().map(|s| s.frame_clock())
+    {
+        surface.input_given(&clock);
+    }
+    use gdk::EventType as T;
+    let ty = event.event_type();
+    if !matches!(
+        ty,
+        T::ButtonPress | T::ButtonRelease | T::TouchBegin | T::TouchEnd
+    ) {
+        return propagation;
+    }
+    // A press anywhere but on one of nsh's popups (the window itself, a
+    // hosted widget's own popover) goes on as `handle` decided: hosted
+    // native widgets (a button, a text field, a drawing area, a drop-down's
+    // list) get their clicks. Presses on nsh's popups stop here (below).
+    // The popovers are children of the root view, so the window's capture
+    // controller sees their events too.
+    if !crate::popup::on_popup_of(&event_root(surface), event) {
+        return propagation;
+    }
+    // The overlay's hosted widgets (a text field) are in the window, not
+    // under the popup, so GTK cannot give them a press on the popup: a
+    // release on one focuses it, as a click into it does. GTK's own
+    // handling of the press on the popover would take the focus into the
+    // popover, deactivating the window, which closes the overlay
+    // (`popup::watch_focus`): nsh has handled it, so it stops here.
+    if matches!(ty, T::ButtonRelease | T::TouchEnd)
+        && let Some((x, y)) = root_point(&event_root(surface), event)
+        && let Some(native) = pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+    {
+        focus_native(&native);
+    }
+    glib::Propagation::Stop
+}
+
+/// Whether an event of `ty` is the user's input, whose answer the frame
+/// after it waits for ([`Surface::input_given`]).
+fn gives_input(ty: gdk::EventType) -> bool {
+    use gdk::EventType as T;
+    matches!(
+        ty,
+        T::MotionNotify
+            | T::ButtonPress
+            | T::ButtonRelease
+            | T::KeyPress
+            | T::KeyRelease
+            | T::Scroll
+            | T::TouchBegin
+            | T::TouchUpdate
+            | T::TouchEnd
+    )
+}
+
+/// The pointer left a window (or a popup of one of its overlays): nothing
+/// is hovered.
+pub(crate) fn pointer_left(surface: &Surface) {
+    // The real pointer leaving says nothing of the agent's.
+    if surface.testing() {
+        return;
+    }
+    // Where the mouse was last: GTK's leave carries no position.
+    let (x, y) = surface.input.last.get().unwrap_or_default();
+    set_hovered(surface, Vec::new(), x, y);
+    hover_link(surface, None, x, y);
 }
 
 /// Whether events of type `ty` come from a real pointing device (mouse,
@@ -444,7 +521,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 }
                 if *block && let Mode::Pan(view) = &p.mode {
                     let view = view.clone();
-                    pan_end(surface, &view, p, false);
+                    pan_end(surface, &view, p, false, false);
                     p.mode = Mode::Free;
                 }
             }
@@ -478,6 +555,16 @@ fn cursor_name(cursor: Cursor) -> Option<&'static str> {
         Cursor::RowResize => "row-resize",
         Cursor::NwseResize => "nwse-resize",
         Cursor::NeswResize => "nesw-resize",
+        Cursor::EwResize => "ew-resize",
+        Cursor::NsResize => "ns-resize",
+        Cursor::NResize => "n-resize",
+        Cursor::EResize => "e-resize",
+        Cursor::SResize => "s-resize",
+        Cursor::WResize => "w-resize",
+        Cursor::NeResize => "ne-resize",
+        Cursor::NwResize => "nw-resize",
+        Cursor::SeResize => "se-resize",
+        Cursor::SwResize => "sw-resize",
         Cursor::None => "none",
     })
 }
@@ -670,7 +757,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
     let Some((x, y)) = point else {
         return glib::Propagation::Proceed;
     };
-    let time = event.time() as f64;
+    let time = event_time(surface, Some(event));
     let button = || event.downcast_ref::<gdk::ButtonEvent>().map(|b| b.button());
     match ty {
         // Touchscreens report touches; pointer events emulated from them
@@ -729,7 +816,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
                     Key::Mouse,
                     press.x,
                     press.y,
-                    press.event.time() as f64,
+                    event_time(surface, Some(&press.event)),
                     press.event.modifier_state(),
                 );
                 up(surface, Key::Mouse, x, y, time, false);
@@ -860,6 +947,22 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
             let target = crate::selectable_view::area_of(v).unwrap_or_else(|| v.clone());
             edit_menu(surface, &target, x, y)
         }
+        Some(ContextMenuTarget::Dismiss(i)) => {
+            // Outside the open overlays: it only closes them.
+            let at = point(Points(x), Points(y));
+            let event = nsh_core::ContextMenuEvent::new(
+                at,
+                at,
+                modifiers(state),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            surface.event(
+                views[i].state().id,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(event),
+            );
+            true
+        }
         Some(ContextMenuTarget::Field(_)) | None => false,
     }
 }
@@ -871,6 +974,7 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
         field: state.kind == ViewKind::Input,
         selectable_text: crate::text::selectable(state),
         selectable_view: state.props.selectable_view,
+        press_outside: state.events.contains(EventKind::PressOutside),
     }
 }
 
@@ -1071,13 +1175,14 @@ fn edit_menu_model(selected: bool) -> gio::Menu {
     menu
 }
 
-/// The event's position in the root's coordinates (`None` for events of
-/// other surfaces, such as popovers of hosted widgets).
+/// The event's position in the root's coordinates: on the root's window,
+/// or on a popup of one of its overlays ([`crate::popup`]); `None` for
+/// events of other surfaces, such as popovers of hosted widgets.
 fn root_point(root: &NshView, event: &gdk::Event) -> Option<(f32, f32)> {
     let (x, y) = event.position()?;
     let native = root.native()?;
     if event.surface() != native.surface() {
-        return None;
+        return crate::popup::root_point(root, event);
     }
     let (sx, sy) = native.surface_transform();
     let p = native.compute_point(
@@ -1105,6 +1210,28 @@ enum WheelInput {
     Stop,
 }
 
+/// A wheel event's notches along each axis (positive: down / right).
+/// High-resolution wheels (on Wayland, `value120`) report a fraction of a
+/// notch as an event in the direction with that fraction as its deltas:
+/// an eighth of a notch per event for a free-spinning wheel, which would
+/// scroll eight notches a notch if taken as whole ones. The deltas keep
+/// the protocol's sign (GTK names a rightward `value120` Left), and
+/// discrete events carry ±1, a whole notch; the direction is only the
+/// fallback for an event without deltas.
+fn notch_deltas(direction: gdk::ScrollDirection, deltas: (f64, f64)) -> (f32, f32) {
+    let (dx, dy) = (deltas.0 as f32, deltas.1 as f32);
+    if dx != 0.0 || dy != 0.0 {
+        return (dx, dy);
+    }
+    match direction {
+        gdk::ScrollDirection::Up => (0.0, -1.0),
+        gdk::ScrollDirection::Down => (0.0, 1.0),
+        gdk::ScrollDirection::Left => (-1.0, 0.0),
+        gdk::ScrollDirection::Right => (1.0, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
 fn scroll_event(
     surface: &Rc<Surface>,
     event: &gdk::ScrollEvent,
@@ -1114,10 +1241,13 @@ fn scroll_event(
 ) -> glib::Propagation {
     let notches = WheelInput::Step { notches: true };
     let (kind, mut dx, mut dy) = match event.direction() {
-        gdk::ScrollDirection::Up => (notches, 0.0, -1.0),
-        gdk::ScrollDirection::Down => (notches, 0.0, 1.0),
-        gdk::ScrollDirection::Left => (notches, -1.0, 0.0),
-        gdk::ScrollDirection::Right => (notches, 1.0, 0.0),
+        direction @ (gdk::ScrollDirection::Up
+        | gdk::ScrollDirection::Down
+        | gdk::ScrollDirection::Left
+        | gdk::ScrollDirection::Right) => {
+            let (dx, dy) = notch_deltas(direction, event.deltas());
+            (notches, dx, dy)
+        }
         _ => {
             let (dx, dy) = event.deltas();
             let kind = if event.is_stop() {
@@ -1214,6 +1344,65 @@ fn pointer_input(surface: &Surface) {
     surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Pointer));
 }
 
+/// When `event` happened, in milliseconds: the clock of the touches' and
+/// keys' timestamps. GDK's event time is the display's milliseconds in a
+/// `u32`, which wraps after 49.7 days. The first is placed where those low
+/// bits fall nearest GLib's monotonic clock (the clock the display uses
+/// on Linux), and each later one counts on from the last by the difference
+/// of their low bits, so the times keep counting past the wrap and never
+/// jump by one. An event without a time (none, or `GDK_CURRENT_TIME`, a
+/// synthetic one) is timed now on the monotonic clock.
+pub(crate) fn event_time(surface: &Surface, event: Option<&gdk::Event>) -> f64 {
+    let now = glib::monotonic_time() as f64 / 1000.0;
+    let Some(time) = event.map(|event| event.time()).filter(|&time| time != 0) else {
+        return now;
+    };
+    let at = count_on(surface.input.event_clock.get(), now, time);
+    surface.input.event_clock.set(Some(GdkTime {
+        raw: time,
+        at,
+        read: now,
+    }));
+    at
+}
+
+/// The last GDK event time read ([`event_time`]).
+#[derive(Clone, Copy)]
+struct GdkTime {
+    /// GDK's `u32`.
+    raw: u32,
+    /// It unwrapped.
+    at: f64,
+    /// When it was read, on GLib's monotonic clock.
+    read: f64,
+}
+
+/// The unwrapped time of GDK's `time`, read at `now` (GLib's monotonic
+/// clock), after the `last` one: counted on from it by the difference of
+/// their low bits, or placed near `now` when there is none or too long
+/// has passed since for the low bits to tell (12 days and more, read on
+/// the monotonic clock).
+fn count_on(last: Option<GdkTime>, now: f64, time: u32) -> f64 {
+    const TELLS: f64 = (1u32 << 30) as f64;
+    match last {
+        Some(last) if (now - last.read).abs() < TELLS => {
+            let since = time.wrapping_sub(last.raw) as i32;
+            last.at + f64::from(since)
+        }
+        _ => unwrap_event_time(now, time),
+    }
+}
+
+/// `time`, GDK's milliseconds in a `u32`, on the clock `now` reads in
+/// full: the moment with those low 32 bits nearest `now`.
+fn unwrap_event_time(now: f64, time: u32) -> f64 {
+    let whole = now.floor();
+    // The difference in the low bits, as signed: an event is never weeks
+    // away from when it is handled.
+    let ago = (whole as u64 as u32).wrapping_sub(time) as i32;
+    whole - f64::from(ago)
+}
+
 /// Feeds a simulated pointer action through the same path as real input.
 #[cfg(feature = "dev")]
 pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
@@ -1287,8 +1476,8 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// field keeps its selection and caret, as a click into it does: its
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
 /// the keys typed next would replace.
-#[cfg(feature = "dev")]
 fn focus_native(widget: &gtk::Widget) {
+    crate::text_input::choose_focus(widget);
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
     {
@@ -1314,7 +1503,6 @@ fn focus_native(widget: &gtk::Widget) {
 /// (`get_effective_can_focus`), which NSH turns off on the views a modal
 /// keeps the keyboard from (`ScreenNav::scope_focus`), and a press focuses
 /// the field it lands in regardless.
-#[cfg(feature = "dev")]
 fn focus_text(widget: &gtk::Widget) -> bool {
     if let Some(line) = widget.downcast_ref::<gtk::Text>() {
         return line.grab_focus_without_selecting();
@@ -1333,7 +1521,6 @@ fn focus_text(widget: &gtk::Widget) -> bool {
 
 /// The text field in `widget`: a line's `GtkText`, an area's
 /// `GtkTextView`, or the first of either inside it.
-#[cfg(feature = "dev")]
 fn text_inside(widget: &gtk::Widget) -> Option<gtk::Widget> {
     if widget.is::<gtk::Text>() || widget.is::<gtk::TextView>() {
         return Some(widget.clone());
@@ -1467,7 +1654,10 @@ fn pick_in(view: &NshView, p: graphene::Point) -> Option<Hit> {
         let mut child = view.last_child();
         while let Some(widget) = child {
             child = widget.prev_sibling();
-            if !takes_pointer(&widget) {
+            // A popup of an overlay shown beyond the window (`crate::popup`)
+            // is a child of its root view but a surface of its own: its
+            // overlay's view, not the popover, takes the press.
+            if !takes_pointer(&widget) || widget.is::<gtk::Native>() {
                 continue;
             }
             let Some(cp) = view.compute_point(&widget, &p) else {
@@ -1612,9 +1802,11 @@ fn rects_in(
         child = widget.next_sibling();
         match widget.downcast_ref::<NshView>() {
             Some(child) => rects_in(child, root, limit, out),
-            // A hosted native widget.
+            // A hosted native widget; an overlay's popup is a surface of
+            // its own, outside this window's input region.
             None => {
                 if takes_pointer(&widget)
+                    && !widget.is::<gtk::Native>()
                     && let Some(b) = widget.compute_bounds(root)
                     && let Some(r) = within(b, limit)
                 {
@@ -1683,14 +1875,28 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
     let state = input.last_state.get().unwrap_or(gdk::ModifierType::empty());
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((view, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             let (lx, ly) = local(surface, &view, x, y);
             let event = nsh_core::MouseEvent::new(
@@ -2048,7 +2254,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
         Mode::TwoFinger => end_two_finger(surface),
         Mode::Pan(view) => {
             pan_move(surface, &view, p.x - p.start.0, p.y - p.start.1);
-            pan_end(surface, &view, &p, true);
+            pan_end(surface, &view, &p, true, cancelled);
         }
         Mode::Scroll(view, _) => {
             let (vx, vy) = p.velocity.velocity();
@@ -2385,16 +2591,55 @@ fn released_inside(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
 
 // --- Pans ---------------------------------------------------------------------------
 
-fn pan_payload(surface: &Surface, id: NodeId, p: &Pointer, t: (f32, f32)) -> EventPayload {
+fn pan_payload(
+    surface: &Surface,
+    id: NodeId,
+    p: &Pointer,
+    t: (f32, f32),
+    cancelled: bool,
+) -> EventPayload {
     let (value_x, value_y) = surface.anim.borrow().pan_values(id);
-    let v = p.velocity.velocity();
-    EventPayload::Pan {
-        origin: point(Points(p.start.0), Points(p.start.1)),
-        translation: point(Points(t.0), Points(t.1)),
-        velocity_x: v.0,
-        velocity_y: v.1,
-        value_x: value_x.map(Points),
-        value_y: value_y.map(Points),
+    pan_event(
+        p.start,
+        t,
+        p.velocity.velocity(),
+        value_x,
+        value_y,
+        cancelled,
+    )
+}
+
+fn pan_event(
+    origin: (f32, f32),
+    translation: (f32, f32),
+    velocity: (f32, f32),
+    value_x: Option<f32>,
+    value_y: Option<f32>,
+    cancelled: bool,
+) -> EventPayload {
+    let origin = point(Points(origin.0), Points(origin.1));
+    let translation = point(Points(translation.0), Points(translation.1));
+    let (velocity_x, velocity_y) = velocity;
+    let value_x = value_x.map(Points);
+    let value_y = value_y.map(Points);
+    if cancelled {
+        EventPayload::PanCancelled {
+            origin,
+            translation,
+            velocity_x,
+            velocity_y,
+            value_x,
+            value_y,
+        }
+    } else {
+        EventPayload::Pan {
+            origin,
+            translation,
+            velocity_x,
+            velocity_y,
+            value_x,
+            value_y,
+        }
     }
 }
 
@@ -2405,7 +2650,7 @@ fn pan_start(surface: &Rc<Surface>, view: &NshView, p: &Pointer) {
     };
     surface.anim.borrow_mut().pan_began(id);
     if events.contains(EventKind::PanStart) {
-        let payload = pan_payload(surface, id, p, (0.0, 0.0));
+        let payload = pan_payload(surface, id, p, (0.0, 0.0), false);
         surface.event(id, EventKind::PanStart, payload);
     }
 }
@@ -2419,7 +2664,7 @@ fn pan_move(surface: &Rc<Surface>, view: &NshView, tx: f32, ty: f32) {
 
 /// Reports the end of a pan (`write`: the values may be written now; not
 /// while a batch is applied).
-fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool) {
+fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool, cancelled: bool) {
     let (id, events) = {
         let s = view.state();
         (s.id, s.events)
@@ -2429,7 +2674,7 @@ fn pan_end(surface: &Rc<Surface>, view: &NshView, p: &Pointer, write: bool) {
     }
     if events.contains(EventKind::PanEnd) {
         let t = (p.x - p.start.0, p.y - p.start.1);
-        let payload = pan_payload(surface, id, p, t);
+        let payload = pan_payload(surface, id, p, t, cancelled);
         surface.event(id, EventKind::PanEnd, payload);
     }
 }
@@ -2533,7 +2778,7 @@ fn start_two_finger(surface: &Rc<Surface>, p: &mut Pointer) -> bool {
         release_pressed(surface, q);
     }
     match std::mem::replace(&mut o.mode, Mode::TwoFinger) {
-        Mode::Pan(pan) => pan_end(surface, &pan, &o, true),
+        Mode::Pan(pan) => pan_end(surface, &pan, &o, true, false),
         Mode::Scroll(scroll, _) => crate::scroll::drag_end(surface, &scroll, 0.0, 0.0),
         _ => {}
     }
@@ -3229,6 +3474,89 @@ pub(crate) fn file_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notch_deltas_take_high_resolution_fractions() {
+        use gdk::ScrollDirection as D;
+        // An eighth of a notch (value120 15) scrolls an eighth, not a notch.
+        assert_eq!(super::notch_deltas(D::Down, (0.0, 0.125)), (0.0, 0.125));
+        assert_eq!(super::notch_deltas(D::Up, (0.0, -0.125)), (0.0, -0.125));
+        // GTK names value120 x > 0 Left; its delta keeps Wayland's sign.
+        assert_eq!(super::notch_deltas(D::Left, (0.25, 0.0)), (0.25, 0.0));
+        // A tilt and a turn in one frame keep both axes.
+        assert_eq!(super::notch_deltas(D::Right, (0.25, 0.5)), (0.25, 0.5));
+        // Events without deltas are a whole notch.
+        assert_eq!(super::notch_deltas(D::Down, (0.0, 0.0)), (0.0, 1.0));
+        assert_eq!(super::notch_deltas(D::Up, (0.0, 0.0)), (0.0, -1.0));
+        assert_eq!(super::notch_deltas(D::Right, (0.0, 0.0)), (1.0, 0.0));
+        assert_eq!(super::notch_deltas(D::Left, (0.0, 0.0)), (-1.0, 0.0));
+    }
+
+    #[test]
+    fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
+        use super::*;
+
+        let payload = pan_event(
+            (12.0, 30.0),
+            (4.0, 150.0),
+            (0.0, 900.0),
+            None,
+            Some(150.0),
+            true,
+        );
+        assert_eq!(
+            payload,
+            EventPayload::PanCancelled {
+                origin: point(Points(12.0), Points(30.0)),
+                translation: point(Points(4.0), Points(150.0)),
+                velocity_x: 0.0,
+                velocity_y: 900.0,
+                value_x: None,
+                value_y: Some(Points(150.0)),
+            }
+        );
+        assert!(matches!(
+            pan_event((0.0, 0.0), (1.0, 2.0), (3.0, 4.0), None, None, false),
+            EventPayload::Pan { .. }
+        ));
+    }
+
+    #[test]
+    fn later_gdk_times_count_on_from_the_last_across_the_wrap() {
+        use super::{GdkTime, count_on};
+        const WRAP: f64 = 4_294_967_296.0;
+        let last = |raw, at, read| Some(GdkTime { raw, at, read });
+        // The first time is placed near now.
+        assert_eq!(count_on(None, 1000.0, 990), 990.0);
+        // Later ones count on from it, past the wrap.
+        assert_eq!(
+            count_on(last(u32::MAX - 4, WRAP - 5.0, WRAP), WRAP + 12.0, 10),
+            WRAP + 10.0
+        );
+        // One a little older than the last (a key behind a touch).
+        assert_eq!(count_on(last(1000, 5000.0, 5001.0), 5002.0, 990), 4990.0);
+        // 44 days on, the low bits look 5.7 days back: placed near now.
+        let gap = 44.0 * 86_400_000.0;
+        let now = 5000.0 + gap;
+        assert_eq!(
+            count_on(last(5000, 5000.0, 5000.0), now, now as u64 as u32),
+            now
+        );
+    }
+
+    #[test]
+    fn gdk_event_times_keep_counting_past_their_wrap() {
+        use super::unwrap_event_time;
+        const WRAP: f64 = 4_294_967_296.0;
+        // Before the wrap, the event's own milliseconds, a moment ago.
+        assert_eq!(unwrap_event_time(1000.7, 990), 990.0);
+        // A clock tick ahead of now is not weeks back.
+        assert_eq!(unwrap_event_time(1000.0, 1002), 1002.0);
+        // After 49.7 days the `u32` starts over; the time goes on.
+        assert_eq!(unwrap_event_time(WRAP + 100.0, 50), WRAP + 50.0);
+        // An event from just before the wrap, handled just after it.
+        assert_eq!(unwrap_event_time(WRAP + 5.0, u32::MAX - 4), WRAP - 5.0);
+    }
+
     #[test]
     fn release_velocity_ignores_the_stop() {
         use super::*;

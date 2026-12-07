@@ -34,7 +34,7 @@ impl Ledger {
     /// TS's.
     pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
         let count = text.chars().count() as u32;
-        drop(cx.set_clipboard(text));
+        drop(cx.set_clipboard_text(text));
         global::<Copies>().update(|copies| copies.count += 1);
         count
     }

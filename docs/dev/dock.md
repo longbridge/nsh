@@ -98,7 +98,7 @@ platform: a press from a pointer (a mouse, a trackpad, a pen hovering: anything 
 it), and every press on the desktop OSes (a touchscreen laptop's finger too), drags once it moves `DRAG_SLOP` (4
 points) from where it went down; a finger's press on iOS and Android only after a long press armed it, so a swipe
 over the tabs scrolls them: a bar's tabs are a row in a horizontal scroll view (`tab_group.rs` `tab_strip`), and the
-tab that becomes the displayed one reveals itself there. An iPad with a trackpad, or a phone-width browser window driven by a mouse, drags as a
+tab that becomes the displayed one reveals itself there, and again when the strip narrows (the strip's laid-out width is a signal its tabs track; a strip that widens is left where the user scrolled it). An iPad with a trackpad, or a phone-width browser window driven by a mouse, drags as a
 desktop does. In a terminal a tab also claims with `TouchClaim::on_pan`, and only there: a terminal's pointer scrolls a
 scroll view by dragging it and would take the tabs' before the `claim_touches(on_move)` above is answered, so the
 platform has to recognize the drag itself. The desktops' pointers do not drag a scroll view, so they keep the one
@@ -219,7 +219,8 @@ panel where it was, and the app persists one layout.
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
   their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;
   only drag ends and screen readers' steps report (`onResize`), never a resize of the group or a panel shown or
-  hidden.
+  hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
+  sizes).
 - `ResizeHandle` (Rust only) is the same band on a container's edge (`HandleEdge::Leading` / `Trailing` hug it from
   inside, as a clipping dock frame needs), reporting `on_drag_start`, `on_drag_move(offset)` and
   `on_drag_end(offset)`; the dock's edges use it.

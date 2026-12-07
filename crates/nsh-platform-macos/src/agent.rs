@@ -233,11 +233,11 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
     };
     match kind {
         NSEventType::LeftMouseDown => {
-            let focused = window
+            let focused = crate::popup::focus_window(window)
                 .firstResponder()
                 .is_some_and(|f| std::ptr::eq(Retained::as_ptr(&f).cast(), Retained::as_ptr(&web)));
             if !focused {
-                window.makeFirstResponder(Some(&web));
+                crate::popup::make_first_responder(window, Some(&web));
             }
             web.mouseDown(&event);
         }
@@ -299,9 +299,14 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     if ns.isHiddenOrHasHiddenAncestor() {
         return None;
     }
-    // Window coordinates (from the bottom left), as the content view's are.
-    let rect = ns.convertRect_toView(rect, None);
-    let height = window.contentView()?.frame().size.height;
+    // Window coordinates (from the bottom left), as the content view's are;
+    // a view of an overlay's panel, in its window's ([`crate::popup`]).
+    let mut rect = ns.convertRect_toView(rect, None);
+    let owner = crate::popup::key_window(window.clone());
+    if owner != window {
+        rect = owner.convertRectFromScreen(window.convertRectToScreen(rect));
+    }
+    let height = owner.contentView()?.frame().size.height;
     Some(Bounds::new(
         point(
             Points(rect.origin.x as f32),
@@ -640,15 +645,20 @@ impl Native for MacNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // Escape, as a user goes back: in a focused field it only leaves
-        // it, so then once more.
+        // Escape, as a user goes back: in a focused field of a window without
+        // `closeOnEscape`, the first Escape only leaves the field, so send a
+        // second one if—and only if—the first actually ended editing (not when
+        // IME composition or a key binding consumed Escape and kept focus).
         self.on_key(|surface, window| {
             // The field of the window the keys go to: the input's window is
             // where the pointer last was (a hover elsewhere included).
-            if crate::text_input::editing_in(&crate::input::root_in(surface, window)) {
+            let root = crate::input::root_in(surface, window);
+            let blur_only = crate::text_input::editing_in(&root)
+                && !crate::window::closes_on_escape(surface, &root);
+            synth::key(surface, window, "Escape");
+            if blur_only && !crate::text_input::editing_in(&root) {
                 synth::key(surface, window, "Escape");
             }
-            synth::key(surface, window, "Escape");
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
@@ -727,6 +737,10 @@ impl Native for MacNative {
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
+        // As with the main window: the window server shows a commit a
+        // frame or two after it is made.
+        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
+        std::thread::sleep(PRESENT);
         self.on_main(move |surface, _| {
             let window =
                 crate::window::window_of(surface, window).ok_or("no such window is open")?;

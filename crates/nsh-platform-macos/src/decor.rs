@@ -595,7 +595,6 @@ impl Decor {
             layer.setShadowPath(None);
         }
         let covered = covers_shadows && kind != Kind::Text;
-        let text = kind == Kind::Text;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
         // under this one.
@@ -623,12 +622,12 @@ impl Decor {
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
             Some(visual) => visual.apply(
-                view, layer, style, local, radii, text, covered, corner, heading,
+                view, layer, style, local, radii, kind, covered, corner, heading,
             ),
             None => {
                 let mut visual = crate::visual::Visual::default();
                 visual.apply(
-                    view, layer, style, local, radii, text, covered, corner, heading,
+                    view, layer, style, local, radii, kind, covered, corner, heading,
                 );
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
@@ -877,18 +876,13 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && s.gpu.is_none()
 }
 
-/// [`bare`] but for a clip to its rectangle (no radii), which a cell
-/// leaf's box does itself (#2066).
-pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
+/// [`bare`] but for what a leaf's box draws itself (#2066): a clip, a
+/// solid background and corners sharing one radius, which its `CALayer`
+/// carries as `masksToBounds`, `backgroundColor` and `cornerRadius`
+/// ([`box_paint`]). Borders, shadows, gradients and the rest need its view.
+pub(crate) fn boxable(s: &ViewState) -> bool {
     let style = &s.style;
-    let rect = {
-        let r = style.radii();
-        r.top_left.0 <= 0.0
-            && r.top_right.0 <= 0.0
-            && r.bottom_left.0 <= 0.0
-            && r.bottom_right.0 <= 0.0
-    };
-    rect && s.background().is_transparent()
+    shared(&style.radii()).is_some()
         && !s.borders().is_visible()
         && style.outline.width.0 <= 0.0
         && style.effects.is_none()
@@ -901,6 +895,40 @@ pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
         && s.anim.border_color.is_none()
         && s.shader.is_none()
         && s.gpu.is_none()
+}
+
+/// What a leaf's box shows of a [`boxable`] view `w` × `h` points large:
+/// its background and its corner radius, circular or continuous, as
+/// [`Decor::shape`] sets them on a view's own layer.
+pub(crate) fn box_paint(s: &ViewState, w: f32, h: f32) -> BoxPaint {
+    let raw = s.style.radii();
+    let half = w.min(h).max(0.0) / 2.0;
+    let r = shared(&raw).map_or(0.0, |r| r.min(half).max(0.0));
+    BoxPaint {
+        background: s.style.background_color,
+        radius: r,
+        continuous: raw.continuous && r * 1.528 <= half,
+    }
+}
+
+/// What [`box_paint`] gives a box (a new layer shows the default: nothing).
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub(crate) struct BoxPaint {
+    pub(crate) background: Color,
+    pub(crate) radius: f32,
+    pub(crate) continuous: bool,
+}
+
+impl BoxPaint {
+    /// Sets what changed from `old` on `layer`.
+    pub(crate) fn write(self, old: BoxPaint, layer: &CALayer) {
+        if self.background != old.background {
+            layer.setBackgroundColor(cg_color(self.background).as_deref());
+        }
+        if self.radius != old.radius || self.continuous != old.continuous {
+            set_corners(layer, self.radius as CGFloat, self.continuous);
+        }
+    }
 }
 
 /// What shapes `s`'s layers.

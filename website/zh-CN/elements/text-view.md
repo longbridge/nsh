@@ -97,7 +97,7 @@ fn release_notes() -> impl IntoElement {
 
 内容来自以下三个属性之一，按此顺序读取：
 
-- **`markdown`**：CommonMark 加上 GitHub 的扩展（表格、任务列表、删除线、自动链接、脚注、提示块）、公式（`$…$` 和 `$$…$$`）以及 Markdown 中的 HTML。中日韩文字旁的强调按 CommonMark 的 CJK 友好修订判定，`**涨幅：**5%` 会加粗到冒号为止；裸网址遇到中日韩文字或弯引号即结束：`https://example.com。下一句` 只链接 `https://example.com`。写在尖括号里（`<https://zh.wikipedia.org/wiki/中文>`）或写成链接的网址保留全部字符。标签名既不是 HTML 元素、也不是 `tag` 扩展时（`<US tech>`、`<公司名>`），按原样显示为文字。
+- **`markdown`**：CommonMark 加上 GitHub 的扩展（表格、任务列表、删除线、自动链接、脚注、提示块）、公式（`$…$` 和 `$$…$$`）以及 Markdown 中的 HTML。中日韩文字旁的强调按 CommonMark 的 CJK 友好修订判定，`**涨幅：**5%` 会加粗到冒号为止；裸网址遇到中日韩文字或弯引号即结束：`https://example.com。下一句` 只链接 `https://example.com`。写在尖括号里（`<https://zh.wikipedia.org/wiki/中文>`）或写成链接的网址保留全部字符。标签名既不是 HTML 元素、也不是 `tag` 扩展时（`<US tech>`、`<公司名>`），按原样显示为文字。删除线使用双波浪线（`~~旧价~~`）。单个波浪线按原样显示，例如 `~1.1M` 和 `100~200`。
 - **`html`**：按阅读模式的方式显示 HTML。文本、结构和行内格式都会保留，文字颜色也会保留（`<span style="color: …">` 和 `<font color="…">` 读成带该颜色的 `textStyle`）；脚本、样式、表单控件和隐藏元素不会显示。片段和完整页面都可以（完整页面显示其 body）。只有标明了表头的表格才有表头行（`<thead>`，或第一行全是 `<th>` 单元格）；邮件里用 `<td>` 排版的表格没有表头。加载不了的图片（邮件的 `cid:` 部件、下载失败）在原位显示 alt 文本，不再留出一块同样大小的空白。
 - **`document`**：应用构建或保存的文档块：TSX 中是普通对象，Rust 中是 `nsh_base::text_view::Document`（[文档模型](#the-document-model)）。
 
@@ -114,7 +114,7 @@ fn release_notes() -> impl IntoElement {
 
 ```rust tabs
 use nsh_base::text_view;
-use nsh_base::text_view::{Block, Document, Inline};
+use nsh_base::text_view::{Block, ColumnAlign, Document, Inline};
 use nsh_core::prelude::*;
 
 fn shipping() -> impl IntoElement {
@@ -123,7 +123,12 @@ fn shipping() -> impl IntoElement {
 
 fn total() -> impl IntoElement {
     text_view().document(Document::new(vec![
-        Block::Heading { level: 2, content: vec![Inline::text("Total")], anchor: None },
+        Block::Heading {
+            level: 2,
+            content: vec![Inline::text("Total")],
+            anchor: None,
+            align: ColumnAlign::None,
+        },
         Block::paragraph(vec![Inline::Strong { content: vec![Inline::text("$42.00")] }]),
     ]))
 }
@@ -617,18 +622,19 @@ fn message() -> impl IntoElement {
 | `images` | `boolean` | `true` | 图片：`![alt](src)` 和 `<img>`；`false` 时显示其 `alt` 文字。 |
 | `frontmatter` | `boolean` | `false` | 开头的 YAML front matter（`---` … `---`）成为名为 `frontmatter` 的自定义节点，其 `text` 是 YAML。 |
 | `mdx` | `boolean` | `false` | MDX：JSX 元素成为以标签命名的自定义节点，`{expressions}` 成为名为 `expression` 的自定义节点；此时原始 HTML 按文本读取。 |
+| `preserveLineBreaks` | `boolean` | `false` | 保留段落中（以及未解析引用、`html: false` 时的原始标签等字面量回退中）的单个换行作为换行符，而不是合并为空格；标题仍保持默认折叠。 |
 | `streaming` | `boolean` | `false` | 文本仍在到达：末尾未闭合的语法显示成闭合后的样子。 |
 
 <a id="the-document-model"></a>
 
 ## 文档模型
 
-`document` 属性和渲染函数收到的值都是普通对象，每个节点以 `type` 标明种类。类型从 `nsh/base` 导入：`TextViewDocument`、`TextViewBlock`、`TextViewInline`、`TextViewCodeBlock`、`TextViewTable`、`TextViewListItem`、`TextViewImage`、`TextViewFootnote`、`TextViewAlert` 和 `TextViewCustomNode`。在 Rust 中它们是 `nsh_base::text_view` 的类型（`Document`、`Block`、`Inline`、`CodeBlock`、`Table`、`ListItem`、`Image`、`Footnote`、`Alert`、`CustomNode`）：`Block` 和 `Inline` 是枚举，其变体是下表的类型改为 PascalCase（`Block::Heading { level, content, anchor }`、`Inline::Strong { content }`），字段相同，改为 snake case。
+`document` 属性和渲染函数收到的值都是普通对象，每个节点以 `type` 标明种类。类型从 `nsh/base` 导入：`TextViewDocument`、`TextViewBlock`、`TextViewInline`、`TextViewCodeBlock`、`TextViewTable`、`TextViewListItem`、`TextViewImage`、`TextViewFootnote`、`TextViewAlert` 和 `TextViewCustomNode`。在 Rust 中它们是 `nsh_base::text_view` 的类型（`Document`、`Block`、`Inline`、`CodeBlock`、`Table`、`ListItem`、`Image`、`Footnote`、`Alert`、`CustomNode`）：`Block` 和 `Inline` 是枚举，其变体是下表的类型改为 PascalCase（`Block::Heading { level, content, anchor, align }`、`Inline::Strong { content }`），字段相同，改为 snake case。
 
 | 块 `type` | 字段 |
 |---|---|
-| `paragraph` | `content` |
-| `heading` | `level`（1–6）、`content`、`anchor?` |
+| `paragraph` | `content`、`align?`（`"left"`、`"center"`、`"right"`，HTML 的 `<p align="center">` 或 `<div align="center">` 内的块） |
+| `heading` | `level`（1–6）、`content`、`anchor?`、`align?`（同段落） |
 | `blockquote` | `children`、`alert?`（`"note"`、`"tip"`、`"important"`、`"warning"`、`"caution"`） |
 | `list` | `ordered?`、`start?`、`loose?`、`items`（`{ checked?, children }`） |
 | `codeBlock` | `language?`、`meta?`、`code`、`id?`、`content?`、`wrap?` |
@@ -684,7 +690,7 @@ fn copy_reply(reply: Signal<SharedString>) -> impl IntoElement {
     button()
         .on_press(move || {
             let document = TextView::parse(reply.get().to_string(), None, None);
-            set_clipboard(TextView::plain_text(document));
+            set_clipboard_text(TextView::plain_text(document));
         })
         .child(text("Copy"))
 }
@@ -866,7 +872,7 @@ impl Abbreviations {
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | 链接被点击：`{ url, modifiers }`，其 URL（标题为 `#anchor`，脚注为 `#footnote-<label>`）和按住的修饰键。 |
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | 右键菜单中的一项被选中（内置项先完成自己的操作）：`{ id, url? }`，在链接上打开时带链接的 URL。 |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | 代码块的操作被按下（`copy` 会在复制后报告）。 |
-| `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | 设置了 `selectable` 的 `TextView` 的选区变化：`{ text, start, bounds, pageBounds }`，与复制得到的内容相同的选中文字、其起始位置及其外框；不再有选中内容时为 `""`（[读取选中的文字](./text-selection.md#读取选中的文字)）。放在可选择视图里时改由外层视图报告。 |
+| `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | 设置了 `selectable` 的 `TextView` 的选区变化：`{ text, start, bounds, pageBounds, dragging }`，与复制得到的内容相同的选中文字、其起始位置、外框以及是否仍在拖拽中；不再有选中内容时为 `""`（[读取选中的文字](./text-selection.md#读取选中的文字)）。放在可选择视图里时改由外层视图报告。 |
 
 ## 方法
 

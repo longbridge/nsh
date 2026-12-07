@@ -39,7 +39,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::Ordering,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -463,6 +463,106 @@ struct Variant {
     matrix: Option<[u32; 20]>,
 }
 
+/// Budget-cache key for [`variants()`]: static filtered pictures share their
+/// LRU slot by [`Variant`], while each live transient (RGBA) generation owns a
+/// distinct budget key so a retiring lease can never release a successor's
+/// charge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum VariantKey {
+    Static(Variant),
+    Transient(u64),
+}
+
+struct LiveTransientVariant {
+    key: Variant,
+    id: u64,
+    picture: Picture,
+    _lease: Lease,
+}
+
+impl Drop for LiveTransientVariant {
+    fn drop(&mut self) {
+        let mut map = transient_variants()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            map.remove(&self.key);
+        }
+        drop(map);
+        variants().remove(&VariantKey::Transient(self.id));
+    }
+}
+
+/// Live transient (RGBA) filtered variants keyed by their normal [`Variant`]
+/// identity, so multiple views displaying the same filtered RGBA source share
+/// one published picture and one budget charge and evict it when the last view
+/// lets go.
+type TransientVariants = FxHashMap<Variant, (u64, std::sync::Weak<LiveTransientVariant>)>;
+
+fn transient_variants() -> &'static Mutex<TransientVariants> {
+    static LIVE: LazyLock<Mutex<TransientVariants>> = LazyLock::new(Mutex::default);
+    &LIVE
+}
+
+fn get_live_transient_variant(key: &Variant) -> Option<(Picture, DisplayLease)> {
+    let map = transient_variants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let live = map.get(key).and_then(|(_, weak)| weak.upgrade())?;
+    Some((
+        live.picture.clone(),
+        DisplayLease::Transient { _live: live },
+    ))
+}
+
+fn publish_transient_variant(key: Variant, picture: Picture) -> (Picture, DisplayLease) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let mut map = transient_variants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(live) = map.get(&key).and_then(|(_, weak)| weak.upgrade()) {
+        return (
+            live.picture.clone(),
+            DisplayLease::Transient { _live: live },
+        );
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let cost = picture.cost();
+    let lease = variants().insert(VariantKey::Transient(id), picture.clone(), cost);
+    let live = Arc::new(LiveTransientVariant {
+        key: key.clone(),
+        id,
+        picture: picture.clone(),
+        _lease: lease,
+    });
+    map.insert(key, (id, Arc::downgrade(&live)));
+    (picture, DisplayLease::Transient { _live: live })
+}
+
+/// Holds a picture's budget reservation while displayed; transient filtered
+/// variants drop from [`variants()`] as soon as their last display lease ends.
+#[derive(Clone, Default)]
+enum DisplayLease {
+    #[default]
+    None,
+    Static {
+        _lease: Lease,
+    },
+    Transient {
+        _live: Arc<LiveTransientVariant>,
+    },
+}
+
+impl DisplayLease {
+    fn none() -> Self {
+        Self::None
+    }
+
+    fn from_lease(lease: Lease) -> Self {
+        Self::Static { _lease: lease }
+    }
+}
+
 impl Look {
     /// It changes nothing.
     fn plain(&self) -> bool {
@@ -511,8 +611,8 @@ fn images() -> &'static Images<Picture> {
 }
 
 /// Pictures with a look, in the same budget.
-fn variants() -> &'static MemoryCache<Variant, Picture> {
-    static VARIANTS: LazyLock<MemoryCache<Variant, Picture>> =
+fn variants() -> &'static MemoryCache<VariantKey, Picture> {
+    static VARIANTS: LazyLock<MemoryCache<VariantKey, Picture>> =
         LazyLock::new(|| MemoryCache::new(nsh_core::image::budget()));
     &VARIANTS
 }
@@ -531,7 +631,7 @@ fn on_main_queue(f: impl FnOnce() + Send + 'static) {
 }
 
 /// Called with a load's picture (and the lease that keeps it) or error.
-type Done = Box<dyn FnOnce(Result<(Picture, Lease), String>)>;
+type Done = Box<dyn FnOnce(Result<(Picture, DisplayLease), String>)>;
 
 /// Called with a download's bytes so far and its size (0: unknown).
 type Progress = Box<dyn Fn(u64, u64)>;
@@ -640,11 +740,31 @@ fn fetch(
         priority,
         progress,
     };
+    let rgba_natural = source
+        .data
+        .as_ref()
+        .and_then(|d| d.rgba())
+        .map(|(w, h, _)| Natural::Pixels(w, h));
+    let transient = rgba_natural.is_some();
     // In memory: here and now, as the callers expect.
+    if let Some(natural) = rgba_natural
+        && !look.plain()
+        && let Some(hit) =
+            get_live_transient_variant(&look.variant(images().key_of(&request, natural)))
+    {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        done(Ok(hit));
+        return None;
+    }
     if let Some((decoded, lease)) = images().cached(&request) {
         let hit = match look.plain() {
-            true => Some((decoded.value, lease)),
-            false => variants().get(&look.variant(images().key_of(&request, decoded.natural))),
+            true => Some((decoded.value, DisplayLease::from_lease(lease))),
+            false if !transient => variants()
+                .get(&VariantKey::Static(
+                    look.variant(images().key_of(&request, decoded.natural)),
+                ))
+                .map(|(picture, lease)| (picture, DisplayLease::from_lease(lease))),
+            false => None,
         };
         if let Some(hit) = hit {
             PROGRESS.with_borrow_mut(|p| p.remove(&listener));
@@ -665,20 +785,34 @@ fn fetch(
                 Err(e) => return done(Err(e)),
             };
             if look.plain() {
-                return done(Ok((decoded.value, lease)));
+                return done(Ok((decoded.value, DisplayLease::from_lease(lease))));
             }
             let key = look.variant(images().key_of(&keyed, decoded.natural));
-            if let Some(hit) = variants().get(&key) {
-                return done(Ok(hit));
+            if transient {
+                if let Some(hit) = get_live_transient_variant(&key) {
+                    return done(Ok(hit));
+                }
+            } else if let Some((picture, lease)) = variants().get(&VariantKey::Static(key.clone()))
+            {
+                return done(Ok((picture, DisplayLease::from_lease(lease))));
             }
             // Baked off the decoding threads, the decoded picture kept
             // meanwhile.
             in_background(move || {
                 let picture = look.apply(&decoded.value);
                 drop(lease);
-                let cost = picture.cost();
-                let lease = variants().insert(key, picture.clone(), cost);
-                done(Ok((picture, lease)));
+                let result = if transient {
+                    publish_transient_variant(key, picture)
+                } else {
+                    let cost = picture.cost();
+                    let lease = DisplayLease::from_lease(variants().insert(
+                        VariantKey::Static(key),
+                        picture.clone(),
+                        cost,
+                    ));
+                    (picture, lease)
+                };
+                done(Ok(result));
             });
         }),
     );
@@ -950,8 +1084,9 @@ pub(crate) fn load(
     done: impl FnOnce(Result<CanvasBitmap, String>) + 'static,
 ) {
     let name = uri.to_owned();
-    let done =
-        move |r: Result<(Picture, Lease), String>| done(r.and_then(|(p, _)| bitmap(&name, p)));
+    let done = move |r: Result<(Picture, DisplayLease), String>| {
+        done(r.and_then(|(p, _)| bitmap(&name, p)))
+    };
     let source = ImageSource {
         uri: uri.into(),
         size: None,
@@ -1000,7 +1135,7 @@ pub(crate) fn load_icon(
     want: Want,
     done: impl FnOnce(Result<MenuIcon, String>) + 'static,
 ) -> Option<Load> {
-    let done = move |result: Result<(Picture, Lease), String>| {
+    let done = move |result: Result<(Picture, DisplayLease), String>| {
         done(result.map(|(picture, _)| MenuIcon {
             image: picture.frames[0].clone(),
             template: matches!(picture.natural, Natural::Vector(_)),
@@ -1113,11 +1248,11 @@ pub(crate) struct ImageState {
     /// The source's picture (not the placeholder) shown, and the lease that
     /// keeps it.
     image: Option<Picture>,
-    lease: Lease,
+    lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
     /// The placeholder's lease and load, until the image shows.
-    placeholder_lease: Lease,
+    placeholder_lease: DisplayLease,
     placeholder_load: Option<Load>,
     /// Waiting for a size to decode at.
     pending: bool,
@@ -1154,9 +1289,9 @@ pub(crate) fn set(
             image.generation += 1;
             image.placeholder_epoch += 1;
             image.image = None;
-            image.lease = Lease::none();
+            image.lease = DisplayLease::none();
             image.load = None;
-            image.placeholder_lease = Lease::none();
+            image.placeholder_lease = DisplayLease::none();
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
@@ -1311,7 +1446,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             let surface = Rc::downgrade(surface);
             let weak = weak.clone();
             let waited = waited.clone();
-            move |result: Result<(Picture, Lease), String>| {
+            move |result: Result<(Picture, DisplayLease), String>| {
                 let view = weak.load().and_then(|v| NshView::from_ns(&v));
                 if let (Some(view), Some(surface)) = (view, surface.upgrade()) {
                     loaded(&surface, &view, generation, result, waited.get());
@@ -1349,7 +1484,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     let Some(placeholder) = placeholder.filter(|_| !shown) else {
         return;
     };
-    let done = move |result: Result<(Picture, Lease), String>| {
+    let done = move |result: Result<(Picture, DisplayLease), String>| {
         let Some(view) = weak.load().and_then(|v| NshView::from_ns(&v)) else {
             return;
         };
@@ -1393,6 +1528,27 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// The larger decode `image` needs at `want`, if it needs one.
+fn resize_upgrade(
+    image: &ImageState,
+    want: Want,
+    density: impl FnOnce(&ImageSource) -> f32,
+) -> Option<(u64, ImageSource)> {
+    let (Some(picture), Some(source)) = (&image.image, &image.source) else {
+        return None;
+    };
+    if image.load.is_some() || image.pending {
+        return None;
+    }
+    // An empty box asks for natural size in `Want` so a first load cannot
+    // starve, but for an image already decoded it means the view is hidden.
+    if want.size.width.0 <= 0.0 && want.size.height.0 <= 0.0 {
+        return None;
+    }
+    let longest = want.longest(picture.natural, density(source), source.size);
+    (longest > picture.pixel_longest()).then(|| (image.generation, source.clone()))
+}
+
 /// `view`'s frame changed: an image now shown larger than it was decoded
 /// loads the larger size, showing the smaller one meanwhile.
 fn resized(surface: &Surface, view: &NshView) {
@@ -1402,23 +1558,17 @@ fn resized(surface: &Surface, view: &NshView) {
         let Some(image) = s.image.as_ref() else {
             return;
         };
-        let (Some(picture), Some(source)) = (&image.image, &image.source) else {
+        let Some(upgrade) = resize_upgrade(image, want, |source| {
+            context(surface, &source.uri)
+                .locate(source)
+                .map_or(1.0, |l| l.density())
+        }) else {
             return;
         };
-        if image.load.is_some() || image.pending {
-            return;
-        }
-        let density = context(surface, &source.uri)
-            .locate(source)
-            .map_or(1.0, |l| l.density());
-        let longest = want.longest(picture.natural, density, source.size);
-        if longest <= picture.pixel_longest() {
-            return;
-        }
-        (image.generation, source.clone())
+        upgrade
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
-    let done = move |result: Result<(Picture, Lease), String>| {
+    let done = move |result: Result<(Picture, DisplayLease), String>| {
         let Some(view) = weak.load().and_then(|v| NshView::from_ns(&v)) else {
             return;
         };
@@ -1462,7 +1612,7 @@ fn loaded(
     surface: &Surface,
     view: &NshView,
     generation: u64,
-    result: Result<(Picture, Lease), String>,
+    result: Result<(Picture, DisplayLease), String>,
     waited: bool,
 ) {
     let (events, id) = {
@@ -1478,7 +1628,7 @@ fn loaded(
                 image.image = Some(picture.clone());
                 image.lease = lease.clone();
                 // The image shows: the placeholder is no longer needed.
-                image.placeholder_lease = Lease::none();
+                image.placeholder_lease = DisplayLease::none();
                 image.placeholder_load = None;
                 let natural = natural(picture.natural, image.source.as_ref());
                 let fade = match image.options.fade_ms {
@@ -1796,6 +1946,162 @@ mod tests {
         assert_eq!(reported(huge), Some((i32::MAX, 1)));
     }
 
+    /// A blank PNG of `width` × `height` pixels.
+    fn png_of_size(width: usize, height: usize) -> Vec<u8> {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::{bitmap_context, encode};
+        use objc2_core_graphics::CGBitmapContextCreateImage;
+
+        let context = bitmap_context(width, height).unwrap();
+        let image = CGBitmapContextCreateImage(Some(&context)).unwrap();
+        encode(&image, ImageFormat::Png).unwrap()
+    }
+
+    /// A 2048 × 1536 bitmap, large enough that a small box downsamples it.
+    fn large_photo() -> &'static [u8] {
+        static PNG: std::sync::LazyLock<Vec<u8>> =
+            std::sync::LazyLock::new(|| png_of_size(2048, 1536));
+        PNG.as_slice()
+    }
+
+    fn want_at(width: f32, height: f32, scale: f32) -> Want {
+        Want {
+            size: Size::new(Points(width), Points(height)),
+            scale,
+            mode: ResizeMode::Contain,
+        }
+    }
+
+    fn photo_source() -> ImageSource {
+        ImageSource {
+            uri: "data:image/png;nsh-key=zero-box-upgrade-test".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The small bucket a 120 × 120 point box at 2× decodes the photo at.
+    fn small_photo() -> (Picture, Natural) {
+        let bytes = large_photo();
+        let natural = Natural::of(bytes).unwrap();
+        assert_eq!(natural, Natural::Pixels(2048, 1536));
+        let small = want_at(120.0, 120.0, 2.0);
+        let longest = small.longest(natural, 1.0, None);
+        assert_eq!(longest, 256);
+        let picture = decoded(bytes, longest).unwrap();
+        assert_eq!(picture.pixel_longest(), 256);
+        (picture, natural)
+    }
+
+    #[test]
+    fn a_shown_downsampled_image_does_not_upgrade_when_its_box_collapses() {
+        let (picture, natural) = small_photo();
+        let small = want_at(120.0, 120.0, 2.0);
+        let zero = want_at(0.0, 0.0, 2.0);
+        let mut image = ImageState {
+            generation: 17,
+            source: Some(photo_source()),
+            image: Some(picture),
+            ..Default::default()
+        };
+        let frames = image.image.as_ref().unwrap().frames.clone();
+
+        assert!(
+            resize_upgrade(&image, zero, |_| 1.0).is_none(),
+            "a 0×0 box must not start a natural-size decode"
+        );
+        let shown = image.image.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&frames, &shown.frames));
+        assert_eq!(shown.pixel_longest(), 256);
+        assert!(image.load.is_none() && !image.pending);
+        assert_eq!(image.generation, 17, "a resize is not another load");
+
+        assert!(
+            resize_upgrade(&image, small, |_| 1.0).is_none(),
+            "the original box reuses its original bucket"
+        );
+        let large = want_at(800.0, 800.0, 2.0);
+        let Some((generation, source)) = resize_upgrade(&image, large, |_| 1.0) else {
+            panic!("a genuinely larger box upgrades");
+        };
+        assert_eq!(generation, 17);
+        assert_eq!(source.uri.as_ref(), photo_source().uri.as_ref());
+        let longest = large.longest(natural, 1.0, None);
+        assert_eq!(longest, 2048);
+
+        // The resize completion shows the larger decode, still under the
+        // first load's generation (no second `load` event).
+        image.image = Some(decoded(large_photo(), longest).unwrap());
+        let shown = image.image.as_ref().unwrap();
+        assert_eq!(shown.pixel_longest(), 2048);
+        assert_eq!(image.generation, 17);
+        assert!(resize_upgrade(&image, large, |_| 1.0).is_none());
+    }
+
+    #[test]
+    fn a_load_landing_after_its_box_collapsed_does_not_upgrade_to_natural() {
+        let (picture, _) = small_photo();
+        let zero = want_at(0.0, 0.0, 2.0);
+        let mut image = ImageState {
+            generation: 23,
+            source: Some(photo_source()),
+            load: Some(Load {
+                ticket: None,
+                ids: (0, 0),
+            }),
+            ..Default::default()
+        };
+        assert!(resize_upgrade(&image, zero, |_| 1.0).is_none());
+
+        // The small decode lands after the collapse, as `loaded` puts it on
+        // screen and rechecks the current size.
+        image.load = None;
+        image.image = Some(picture);
+        assert!(
+            resize_upgrade(&image, zero, |_| 1.0).is_none(),
+            "the post-load recheck must keep the small bucket at 0×0"
+        );
+        assert_eq!(image.image.as_ref().unwrap().pixel_longest(), 256);
+        assert!(image.load.is_none() && !image.pending);
+        assert_eq!(image.generation, 23, "the first load ended only once");
+    }
+
+    #[test]
+    fn zero_initial_loads_and_single_axis_boxes_keep_their_own_meaning() {
+        let bytes = large_photo();
+        let natural = Natural::of(bytes).unwrap();
+        let zero = want_at(0.0, 0.0, 2.0);
+        assert_eq!(
+            zero.longest(natural, 1.0, None),
+            2048,
+            "a first load still uses natural size after a frame at 0×0"
+        );
+
+        let (picture, _) = small_photo();
+        let image = ImageState {
+            generation: 29,
+            source: Some(photo_source()),
+            image: Some(picture),
+            ..Default::default()
+        };
+        assert!(
+            resize_upgrade(&image, zero, |_| 1.0).is_none(),
+            "only a pending first load may treat 0×0 as natural size"
+        );
+
+        let wide = want_at(200.0, 0.0, 2.0);
+        assert_eq!(wide.longest(natural, 1.0, None), 512);
+        assert!(
+            resize_upgrade(&image, wide, |_| 1.0).is_some(),
+            "a known width alone is not a collapsed box"
+        );
+        let tall = want_at(0.0, 200.0, 2.0);
+        assert_eq!(tall.longest(natural, 1.0, None), 724);
+        assert!(
+            resize_upgrade(&image, tall, |_| 1.0).is_some(),
+            "a known height alone is not a collapsed box"
+        );
+    }
+
     /// A 1 × 1 PNG.
     fn png_pixel() -> Vec<u8> {
         nsh_core::image::decode_data_uri("data:;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==").unwrap().1
@@ -1901,5 +2207,95 @@ mod tests {
             natural(Natural::Pixels(200, 100), Some(&source)),
             (100.0, 50.0)
         );
+    }
+
+    #[test]
+    fn transient_filtered_variant_shares_live_entry_and_evicts_after_last_view() {
+        let data = pixel_source(4, 4, Arc::from(vec![255u8; 4 * 4 * 4]));
+        let picture = from_rgba(&data).unwrap();
+        let look = Look {
+            blur: 4.0,
+            matrix: None,
+        };
+        let filtered_a = look.apply(&picture);
+        let filtered_c = look.apply(&picture);
+        let cost = filtered_a.cost();
+        let request = Request {
+            location: nsh_core::image::loader::Location::Memory(
+                Arc::from("data:image/png;nsh-key=transient-variant-test"),
+                data,
+            ),
+            context: Context::default(),
+            declared: None,
+            want: Want::natural(1.0),
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        };
+        let key = look.variant(images().key_of(&request, filtered_a.natural));
+
+        // View A publishes the live filtered RGBA variant.
+        let before_cost = variants().cost();
+        let (pic_a, lease_a) = publish_transient_variant(key.clone(), filtered_a);
+        let id_a = match &lease_a {
+            DisplayLease::Transient { _live } => _live.id,
+            _ => panic!("expected transient lease"),
+        };
+        assert!(variants().contains(&VariantKey::Transient(id_a)));
+        assert_eq!(variants().cost(), before_cost + cost);
+
+        // View B requesting the same live source+look hits the live variant
+        // directly: same Picture, single budget charge.
+        let (pic_b, lease_b) =
+            get_live_transient_variant(&key).expect("second view should hit live variant");
+        assert!(Arc::ptr_eq(&pic_a.frames, &pic_b.frames));
+        assert_eq!(variants().cost(), before_cost + cost);
+
+        // A racing publish for the same key also shares the live variant.
+        let (pic_c, lease_c) = publish_transient_variant(key.clone(), filtered_c);
+        assert!(Arc::ptr_eq(&pic_a.frames, &pic_c.frames));
+        assert_eq!(variants().cost(), before_cost + cost);
+
+        // Dropping View A and View C keeps the variant alive for View B.
+        drop(lease_a);
+        drop(lease_c);
+        assert!(variants().contains(&VariantKey::Transient(id_a)));
+        assert_eq!(variants().cost(), before_cost + cost);
+
+        // Dropping the last view evicts the variant and releases its charge.
+        drop(lease_b);
+        assert!(!variants().contains(&VariantKey::Transient(id_a)));
+        assert!(get_live_transient_variant(&key).is_none());
+        assert_eq!(variants().cost(), before_cost);
+
+        // Handoff regression: if generation 1 retires from the registry and a
+        // successor publishes for the same Variant before generation 1 drops
+        // its underlying cache lease, generation 1 must not release generation
+        // 2's lease count (so clearing unused entries still keeps generation 2).
+        let (pic_1, lease_1) = publish_transient_variant(key.clone(), look.apply(&picture));
+        let id_1 = match &lease_1 {
+            DisplayLease::Transient { _live } => _live.id,
+            _ => panic!("expected transient lease"),
+        };
+        transient_variants().lock().unwrap().remove(&key);
+        let (pic_2, lease_2) = publish_transient_variant(key.clone(), look.apply(&picture));
+        let id_2 = match &lease_2 {
+            DisplayLease::Transient { _live } => _live.id,
+            _ => panic!("expected transient lease"),
+        };
+        assert_ne!(id_1, id_2);
+        assert!(!Arc::ptr_eq(&pic_1.frames, &pic_2.frames));
+        drop(lease_1);
+        variants().clear();
+        assert!(!variants().contains(&VariantKey::Transient(id_1)));
+        assert!(variants().contains(&VariantKey::Transient(id_2)));
+        assert_eq!(variants().cost(), before_cost + cost);
+        let (pic_2_hit, lease_2_hit) =
+            get_live_transient_variant(&key).expect("generation 2 must stay findable");
+        assert!(Arc::ptr_eq(&pic_2.frames, &pic_2_hit.frames));
+        drop(lease_2_hit);
+        drop(lease_2);
+        assert!(!variants().contains(&VariantKey::Transient(id_2)));
+        assert_eq!(variants().cost(), before_cost);
     }
 }

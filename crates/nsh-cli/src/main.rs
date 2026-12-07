@@ -14,6 +14,7 @@ mod component;
 mod dev;
 mod dev_port;
 mod entry;
+mod icon_resize;
 mod init;
 mod linux_pkg;
 mod linux_store;
@@ -74,6 +75,19 @@ pub(crate) fn own_sets() -> &'static [Registry] {
 /// The UI sets of the command's app, as data ([`set_app_sets`]).
 static UI_SETS: RwLock<Option<Arc<[SetDescription]>>> = RwLock::new(None);
 
+/// How the app's own UI sets are split ([`set_app_sets`]).
+static APP_SPLITS: RwLock<Option<Arc<[web::SetSplit]>>> = RwLock::new(None);
+
+/// How the app's own UI sets are split, as their describe program found
+/// ([`set_app_sets`]); none before.
+pub(crate) fn app_splits() -> Arc<[web::SetSplit]> {
+    APP_SPLITS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::new([]))
+}
+
 /// The UI sets the hosts serve, as data: what bundles import natively,
 /// what bytecode links against, what `.nsh/types` declares. `nsh/base`,
 /// then an app's own sets ([`set_app_sets`]).
@@ -91,8 +105,10 @@ pub(crate) fn ui_sets() -> Arc<[SetDescription]> {
 }
 
 /// Makes [`ui_sets`] `nsh/base` and `app`, the sets of the app's crates
-/// (described again after a change to its Rust code).
-pub(crate) fn set_app_sets(app: Vec<SetDescription>) {
+/// (described again after a change to its Rust code), split as `splits`
+/// say ([`app_splits`]).
+pub(crate) fn set_app_sets(app: Vec<SetDescription>, splits: Vec<web::SetSplit>) {
+    *APP_SPLITS.write().unwrap_or_else(|e| e.into_inner()) = Some(splits.into());
     let sets: Arc<[SetDescription]> = own_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -182,6 +198,10 @@ enum Command {
         /// runner and development hosts optimized (`--release`).
         #[arg(long)]
         release: bool,
+        /// Write an LCOV report for the app's JavaScript and TypeScript
+        /// sources used by headless tests.
+        #[arg(long)]
+        coverage: bool,
         /// Print every mount batch of the apps the tests open, under the
         /// step it came in, and the time of every commit.
         #[arg(long)]
@@ -718,7 +738,7 @@ struct PackageArgs {
     /// Display name.
     #[arg(long)]
     name: Option<String>,
-    /// Bundle identifier, e.g. `com.example.app`.
+    /// Bundle identifier or Android application ID, e.g. `com.example.app`.
     #[arg(long)]
     id: Option<String>,
     /// Version, e.g. `1.2.0`.
@@ -878,7 +898,7 @@ fn main() -> ExitCode {
     // no news.
     ui::exit_if_stopped();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             ui::report(&e);
             ExitCode::FAILURE
@@ -942,7 +962,7 @@ fn no_limits_for_rust(
     Ok(())
 }
 
-fn run(mut command: Command) -> anyhow::Result<()> {
+fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     if let Command::Publish {
         store: Some(store), ..
     } = command
@@ -989,7 +1009,8 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             PublishStore::Doctor {
                 store: DoctorStore::Windows(app),
             } => publish_windows::doctor(&app),
-        };
+        }
+        .map(|()| ExitCode::SUCCESS);
     }
     // A package given to `nsh publish` has no app to resolve or build.
     if let Command::Publish {
@@ -1020,11 +1041,30 @@ fn run(mut command: Command) -> anyhow::Result<()> {
                 "{flag} applies to a build: a package signed again keeps its contents as they are"
             );
         }
-        return sign::resign(entry, key, cert, out.clone());
+        return sign::resign(entry, key, cert, out.clone()).map(|()| ExitCode::SUCCESS);
     }
     let mut types = true;
     // The app a test's path is part of.
-    if let Command::Test { path, entry, .. } = &mut command {
+    if let Command::Test {
+        path,
+        entry,
+        coverage,
+        release,
+        target,
+        attach,
+        ..
+    } = &mut command
+    {
+        if *coverage {
+            let conflicts = [
+                ("--release", *release),
+                ("--target", target.is_some()),
+                ("--attach", attach.is_some()),
+            ];
+            if let Some((flag, _)) = conflicts.iter().find(|(_, set)| *set) {
+                anyhow::bail!("--coverage cannot be used with {flag}");
+            }
+        }
         *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
         *entry = test::app_entry(path)?;
     }
@@ -1111,22 +1151,13 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             ui::path(entry)
         );
     }
-    // Only commands that build this machine's headless runner, host or
-    // runner after the describing program share one build with it; the
-    // others (a bundle, a check, a package or a host for another target)
-    // build only the describing program for this machine.
-    let here = |target: run::Target| target == run::Target::native() && target != run::Target::Web;
-    let unify = match &command {
-        Command::Test { .. } => true,
-        Command::Run { target, .. } => here(*target),
-        Command::Dev {
-            target,
-            server_only: false,
-            ..
-        } => here(*target),
-        Command::Package(args) => Some(args.target) == package::PackageTarget::desktop(),
-        _ => false,
-    };
+    // Only commands that also build a `dev` program for this machine
+    // (the headless runner, this machine's development host, or a Rust
+    // app's debug runner) share one build with the describing program;
+    // the others (`nsh build`, `nsh check`, `nsh package`, whose runners
+    // use `runner` rather than `dev`, or a host for another target)
+    // build only the describing program (with `DESCRIBE_PROFILE`).
+    let unify = shares_dev_build(&command);
     // A Rust app's root reports what the package names and versions it.
     if let Command::Package(args) = &command {
         rust_app::set_package_identity(rust_app::PackageIdentity {
@@ -1181,20 +1212,20 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     if let Command::Check { entry, .. } = &command {
         check::cargo_check(&app)?;
         if !check::has_typescript(entry) {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     }
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         // A restart follows a change to the app's Rust, its `Cargo.toml`
         // among what a session watches: what its crates declare is read
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
         match app.describe() {
-            Ok(sets) => set_app_sets(sets),
+            Ok((sets, splits)) => set_app_sets(sets, splits),
             // Its build failed and waited for the next change already.
             Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
             // The code just saved does not describe: wait for the fix.
@@ -1218,7 +1249,21 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     }
 }
 
-fn dispatch(command: Command) -> anyhow::Result<()> {
+fn shares_dev_build(command: &Command) -> bool {
+    let here = |target: run::Target| target == run::Target::native() && target != run::Target::Web;
+    match command {
+        Command::Test { .. } => true,
+        Command::Run { target, .. } => here(*target),
+        Command::Dev {
+            target,
+            server_only: false,
+            ..
+        } => here(*target),
+        _ => false,
+    }
+}
+
+fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
     match command {
         Command::Init {
             dir,
@@ -1244,6 +1289,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             entry,
             filter,
             release,
+            coverage,
             trace,
             fps,
             junit,
@@ -1255,23 +1301,26 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             display,
             foreground,
             attach,
-        } => test::test(
-            &path,
-            &entry,
-            filter,
-            release,
-            trace,
-            fps,
-            junit.as_deref(),
-            jobs,
-            target,
-            browser.as_deref(),
-            web_host,
-            device.as_deref(),
-            display.map(|n| n as usize),
-            foreground,
-            attach,
-        ),
+        } => {
+            return test::test(
+                &path,
+                &entry,
+                filter,
+                release,
+                coverage,
+                trace,
+                fps,
+                junit.as_deref(),
+                jobs,
+                target,
+                browser.as_deref(),
+                web_host,
+                device.as_deref(),
+                display.map(|n| n as usize),
+                foreground,
+                attach,
+            );
+        }
         Command::Dev {
             entry,
             port,
@@ -1285,7 +1334,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             no_limits_for_rust(&entry, limits)?;
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
-                let session = dev::DevSession::start(&entry, listen, release, limits)?;
+                let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
                 session.print_urls();
                 session.watch(|| Ok(false))
             } else {
@@ -1332,7 +1381,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             } = *args;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
-            config.id = id.or(config.id);
             config.version = version.or(config.version);
             config.build = build.or(config.build);
             config.icon = icon.map(package::AppIcon::All).or(config.icon);
@@ -1341,6 +1389,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 target,
                 out: &out,
                 config,
+                id: id.as_deref(),
                 sign: sign.as_deref(),
                 profiles: &profile,
                 installer_sign: installer_sign.as_deref(),
@@ -1492,7 +1541,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             packages,
             out,
         } => sign::revoke_list(&root, extend.as_deref(), sequence, &keys, &packages, &out),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -1919,5 +1969,26 @@ mod command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn packages_do_not_share_a_dev_build_with_describe() {
+        for target in ["macos", "linux", "windows", "ios", "android", "web"] {
+            let cli = Cli::try_parse_from(["nsh", "package", "--target", target]).unwrap();
+            assert!(
+                !super::shares_dev_build(&cli.command),
+                "nsh package --target {target} builds with --profile runner, not dev"
+            );
+        }
+        let test = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(super::shares_dev_build(&test.command));
+        let dev = Cli::try_parse_from(["nsh", "dev"]).unwrap();
+        assert!(super::shares_dev_build(&dev.command));
+        let run = Cli::try_parse_from(["nsh", "run"]).unwrap();
+        assert!(super::shares_dev_build(&run.command));
+        let run_web = Cli::try_parse_from(["nsh", "run", "--target", "web"]).unwrap();
+        assert!(!super::shares_dev_build(&run_web.command));
+        let server_only = Cli::try_parse_from(["nsh", "dev", "--server-only"]).unwrap();
+        assert!(!super::shares_dev_build(&server_only.command));
     }
 }

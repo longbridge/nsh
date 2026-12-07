@@ -124,6 +124,7 @@ The content is one of three props, read in this order:
   URL ends where CJK text or a curly quote starts: `https://example.com。下一句` links `https://example.com`. A URL
   written in angle brackets (`<https://zh.wikipedia.org/wiki/中文>`) or as a link keeps every character.
   A tag that names no HTML element and no `tag` extension (`<US tech>`, `<公司名>`) shows as written.
+  Strikethrough takes two tildes (`~~gone~~`); one is text, as in `~1.1M` or `100~200`.
 - **`html`**: HTML as a reader shows it. Text, structure and inline formatting come through, text colors too (a
   `<span style="color: …">` or a `<font color="…">` is a `textStyle` in its color); scripts, styles, form
   controls and hidden elements stay out. A fragment or a whole page both work (a page shows its body). A table has
@@ -146,7 +147,7 @@ The content is one of three props, read in this order:
 
 ```rust tabs
 use nsh_base::text_view;
-use nsh_base::text_view::{Block, Document, Inline};
+use nsh_base::text_view::{Block, ColumnAlign, Document, Inline};
 use nsh_core::prelude::*;
 
 fn shipping() -> impl IntoElement {
@@ -155,7 +156,12 @@ fn shipping() -> impl IntoElement {
 
 fn total() -> impl IntoElement {
     text_view().document(Document::new(vec![
-        Block::Heading { level: 2, content: vec![Inline::text("Total")], anchor: None },
+        Block::Heading {
+            level: 2,
+            content: vec![Inline::text("Total")],
+            anchor: None,
+            align: ColumnAlign::None,
+        },
         Block::paragraph(vec![Inline::Strong { content: vec![Inline::text("$42.00")] }]),
     ]))
 }
@@ -710,6 +716,7 @@ same fields (`MarkdownOptions { streaming: true, ..Default::default() }`):
 | `images` | `boolean` | `true` | Images: `![alt](src)` and `<img>`; `false` shows their `alt` text. |
 | `frontmatter` | `boolean` | `false` | YAML front matter (`---` … `---` first) becomes a custom node `frontmatter` whose `text` is the YAML. |
 | `mdx` | `boolean` | `false` | MDX: JSX elements are custom nodes named by their tag, `{expressions}` custom nodes `expression`; raw HTML is then read as text. |
+| `preserveLineBreaks` | `boolean` | `false` | Keep single line breaks in paragraphs (and literal inline fallbacks such as unresolved references or raw HTML when `html` is `false`) as line breaks instead of flowing them as spaces; headings keep default folding. |
 | `streaming` | `boolean` | `false` | The text is still arriving: syntax its end leaves open shows as if it were closed. |
 
 ## The document model
@@ -719,12 +726,12 @@ come from `nsh/base`: `TextViewDocument`, `TextViewBlock`, `TextViewInline`, `Te
 `TextViewListItem`, `TextViewImage`, `TextViewFootnote`, `TextViewAlert` and `TextViewCustomNode`. In Rust they are
 the types of `nsh_base::text_view` (`Document`, `Block`, `Inline`, `CodeBlock`, `Table`, `ListItem`, `Image`,
 `Footnote`, `Alert`, `CustomNode`): `Block` and `Inline` are enums whose variants are the types below in PascalCase
-(`Block::Heading { level, content, anchor }`, `Inline::Strong { content }`), with the same fields in snake case.
+(`Block::Heading { level, content, anchor, align }`, `Inline::Strong { content }`), with the same fields in snake case.
 
 | Block `type` | Fields |
 |---|---|
-| `paragraph` | `content` |
-| `heading` | `level` (1–6), `content`, `anchor?` |
+| `paragraph` | `content`, `align?` (`"left"`, `"center"`, `"right"`: HTML's `<p align="center">`, or a block in a `<div align="center">`) |
+| `heading` | `level` (1–6), `content`, `anchor?`, `align?` (as a paragraph's) |
 | `blockquote` | `children`, `alert?` (`"note"`, `"tip"`, `"important"`, `"warning"`, `"caution"`) |
 | `list` | `ordered?`, `start?`, `loose?`, `items` (`{ checked?, children }`) |
 | `codeBlock` | `language?`, `meta?`, `code`, `id?`, `content?`, `wrap?` |
@@ -780,7 +787,7 @@ fn copy_reply(reply: Signal<SharedString>) -> impl IntoElement {
     button()
         .on_press(move || {
             let document = TextView::parse(reply.get().to_string(), None, None);
-            set_clipboard(TextView::plain_text(document));
+            set_clipboard_text(TextView::plain_text(document));
         })
         .child(text("Copy"))
 }
@@ -976,7 +983,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | A link was pressed: `{ url, modifiers }`: its URL, `#anchor` for a heading, `#footnote-<label>` for a footnote, and the modifier keys held. |
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
-| `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds }`, the selected text as Copy takes it and its box, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
+| `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds, dragging }`, the selected text as Copy takes it, its box, and whether a drag is still active, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
 
 ## Methods
 

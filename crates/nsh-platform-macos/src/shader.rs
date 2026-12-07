@@ -446,14 +446,17 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         let pictures = layer
             .as_ref()
             .is_some_and(|l| !l.shader.inputs().is_empty() || l.role != ShaderRole::Fill);
-        shader.backdrop_stale = layer
-            .as_ref()
-            .is_some_and(|l| l.shader.inputs().contains(ShaderInput::Backdrop));
-        shader.stale = pictures;
         // The new layer's backdrop is given whether or not it changed.
         shader.backdrop_hash = 0;
         shader.role = role;
         shader.view.set_layer(layer.clone());
+        let active = !matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition)
+            || shader.view.has_transition();
+        shader.backdrop_stale = active
+            && layer
+                .as_ref()
+                .is_some_and(|l| l.shader.inputs().contains(ShaderInput::Backdrop));
+        shader.stale = active && pictures;
         track(surface, view, pictures);
     }
     let (role, on) = {
@@ -661,6 +664,17 @@ pub(crate) fn start_transition(
     let host = host(surface, view, role);
     let scale = crate::view::backing_scale_of(host.ns());
     let size = host.state().frame.size;
+    sync_size(surface, view, size, scale as f32);
+    if size.width.0 <= 0.0
+        || size.height.0 <= 0.0
+        || view
+            .state()
+            .shader
+            .as_ref()
+            .is_none_or(|s| s.view.is_collapsed())
+    {
+        return;
+    }
     // From what shows: the running transition's frame (copied on the
     // GPU), or the children.
     let (from_frame, mut canvas) = {
@@ -687,7 +701,13 @@ pub(crate) fn start_transition(
                 .set_input(renderer, ShaderInput::From, Some(from));
         }
         shader.view.start_transition(duration, now);
-        shader.stale = true;
+        if shader.view.has_transition() {
+            shader.stale = true;
+            shader.backdrop_stale |= shader
+                .view
+                .layer()
+                .is_some_and(|l| l.shader.inputs().contains(ShaderInput::Backdrop));
+        }
         shader.canvas = canvas;
     }
     refresh_mask(surface, view, now);
@@ -1436,21 +1456,92 @@ pub(crate) fn deleted(surface: &Surface, view: &NshView) {
     }
 }
 
-/// Its size changed: a frame of the new size is rendered.
-pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    {
+fn sync_size(surface: &Surface, view: &NshView, size: Size<Points>, scale: f32) {
+    let unmask = {
         let mut state = view.state_mut();
-        let size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
-        // Screen shaders take their size from the window root in show_frame.
-        if !is_screen(shader.role) {
-            let scale = crate::view::backing_scale_of(view.ns()) as f32;
-            shader.view.set_size(size, scale);
+        let role = shader.role;
+        match shader.view.update_size(size, scale) {
+            nsh_engine::shader::SizeChange::Unchanged => None,
+            nsh_engine::shader::SizeChange::Collapsed => {
+                shader.stale = false;
+                shader.backdrop_stale = false;
+                // SAFETY: clearing the contents.
+                crate::surface::quiet(|| unsafe { shader.layer.setContents(None) });
+                if shader.masked && !shader.view.replaces_children(Instant::now()) {
+                    shader.masked = false;
+                    Some(host(surface, view, role))
+                } else {
+                    None
+                }
+            }
+            nsh_engine::shader::SizeChange::Resized => {
+                let active = !matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition)
+                    || shader.view.has_transition();
+                if active {
+                    shader.stale |= shader.reads_children();
+                    shader.backdrop_stale |= shader
+                        .view
+                        .layer()
+                        .is_some_and(|l| l.shader.inputs().contains(ShaderInput::Backdrop));
+                }
+                None
+            }
         }
+    };
+    if let Some(host_view) = unmask {
+        sync_mask(surface, &host_view);
+    }
+}
+
+/// Its size changed: a frame of the new size is rendered, or retired
+/// synchronously when collapsed to zero area.
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    let (size, screen) = {
+        let state = view.state();
+        let Some(shader) = state.shader.as_ref() else {
+            return;
+        };
+        (state.frame.size, is_screen(shader.role))
+    };
+    // Screen shaders take their size from their window root (`root_resized`).
+    if !screen {
+        let scale = crate::view::backing_scale_of(view.ns()) as f32;
+        sync_size(surface, view, size, scale);
     }
     if tick(view) {
+        start(surface);
+    }
+}
+
+/// A window root's size changed: screen shaders hosted on `root` follow it.
+pub(crate) fn root_resized(surface: &Rc<Surface>, root: &NshView) {
+    let views: Vec<NshView> = surface
+        .shaders
+        .pictured
+        .borrow()
+        .iter()
+        .filter(|view| {
+            view.state()
+                .shader
+                .as_ref()
+                .is_some_and(|s| is_screen(s.role) && host(surface, view, s.role) == *root)
+        })
+        .cloned()
+        .collect();
+    if views.is_empty() {
+        return;
+    }
+    let size = root.state().frame.size;
+    let scale = crate::view::backing_scale_of(root.ns()) as f32;
+    let mut queued = false;
+    for view in &views {
+        sync_size(surface, view, size, scale);
+        queued |= tick(view);
+    }
+    if queued {
         start(surface);
     }
 }
@@ -1525,24 +1616,15 @@ fn tick_due(view: &NshView) -> bool {
     tick_if(view, true)
 }
 
-fn collapsed(size: Size<Points>) -> bool {
-    size.width.0 <= 0.0 || size.height.0 <= 0.0
-}
-
 fn tick_if(view: &NshView, pictures_due: bool) -> bool {
     let surface = {
         let mut state = view.state_mut();
-        let size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return false;
         };
-        // A collapsed view can be out of sight and still have a frame to clear.
-        let clear = collapsed(size)
-            && !is_screen(shader.role)
-            && (shader.view.surface().is_some() || shader.view.frame().width != 0);
         let due =
             shader.view.wants_frame() || (pictures_due && (shader.stale || shader.backdrop_stale));
-        if shader.ticking || (!clear && (shader.hidden || !due)) {
+        if shader.ticking || shader.hidden || !due {
             return false;
         }
         let Some(surface) = shader.surface.upgrade() else {
@@ -1696,9 +1778,7 @@ fn frame(surface: &Rc<Surface>) {
         if !deleted && !hidden {
             take_pictures(surface, &view, renderer, now);
         }
-        let more = !deleted
-            && (!hidden || collapsed(view.state().frame.size))
-            && render_view(surface, &view, renderer, now);
+        let more = !deleted && !hidden && render_view(surface, &view, renderer, now);
         if more && !hidden {
             kept.push(view);
             continue;
@@ -1754,10 +1834,14 @@ fn show_frame(
     let scale = crate::view::backing_scale_of(host.ns()) as f32;
     let size = host.state().frame.size;
     let mut state = view.state_mut();
+    let id = state.id;
     let Some(shader) = state.shader.as_mut() else {
         return (false, false);
     };
-    shader.view.set_size(size, scale);
+    let collapsed = matches!(
+        shader.view.update_size(size, scale),
+        nsh_engine::shader::SizeChange::Collapsed
+    );
     if role != ShaderRole::Fill {
         // Over the box, `overflow` points beyond it.
         let o = shader.view.overflow().0 as f64;
@@ -1771,8 +1855,20 @@ fn show_frame(
             ));
         });
     }
-    let showed = shader.view.render(renderer, now);
-    if showed {
+    if collapsed {
+        shader.stale = false;
+        shader.backdrop_stale = false;
+        // SAFETY: clearing the contents.
+        crate::surface::quiet(|| unsafe { shader.layer.setContents(None) });
+    }
+    let showed = shader
+        .view
+        .render_with_refusal(renderer, now, &mut |revision| {
+            surface.control(|control| control.shader_pipeline_refused(id, revision));
+        });
+    let transition = matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition);
+    // A frame can complete after a transition has already revealed its children.
+    if showed && (!transition || shader.view.has_transition()) {
         display_frame(&shader.layer, &shader.view);
     }
     // A transition that ended: its children show as they are (unless a

@@ -239,6 +239,18 @@ pub(crate) enum Cursor {
     ResizeNwse,
     /// Resize northeast and southwest.
     ResizeNesw,
+    /// A column divider (arrows on both sides of a bar).
+    ResizeColumn,
+    /// A row divider.
+    ResizeRow,
+    /// Move the top edge up.
+    ResizeUp,
+    /// Move the bottom edge down.
+    ResizeDown,
+    /// Move the left edge left.
+    ResizeLeft,
+    /// Move the right edge right.
+    ResizeRight,
     /// Busy.
     Wait,
     /// Working in the background.
@@ -490,7 +502,7 @@ impl Wheel {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds.
 fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
-    crate::rt::after_ms(ms, f);
+    let _ = crate::rt::after_ms(ms, f);
 }
 
 // --- The views' hooks ---------------------------------------------------------------
@@ -693,10 +705,17 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
-        C::ColResize => Cursor::ResizeEw,
-        C::RowResize => Cursor::ResizeNs,
-        C::NwseResize => Cursor::ResizeNwse,
-        C::NeswResize => Cursor::ResizeNesw,
+        C::ColResize => Cursor::ResizeColumn,
+        C::RowResize => Cursor::ResizeRow,
+        C::EwResize => Cursor::ResizeEw,
+        C::NsResize => Cursor::ResizeNs,
+        C::NResize => Cursor::ResizeUp,
+        C::SResize => Cursor::ResizeDown,
+        C::WResize => Cursor::ResizeLeft,
+        C::EResize => Cursor::ResizeRight,
+        // GPUI has no single-arrow diagonal cursors.
+        C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
+        C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
 }
@@ -1533,6 +1552,9 @@ pub(crate) fn notify_raw(surface: &Surface, raw: &crate::keys::RawKey) -> bool {
     // the platform's default, so the mounted rules are read here.
     let captured = captures(surface, &view, raw.stroke());
     event.default_prevented = captured;
+    // GPUI gives a key no time of its own: it is timed as it arrives, on
+    // the clock of the pointer's touches.
+    event.timestamp = surface.clock() * 1000.0;
     let kind = if raw.down {
         EventKind::KeyDown
     } else {
@@ -3001,13 +3023,27 @@ fn hover_link(
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((view, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             let (lx, ly) = local(&view, x, y);
             let event = nsh_core::MouseEvent::new(
@@ -4099,6 +4135,13 @@ mod tests {
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
+        // Dividers keep their barred cursors; edges get plain arrows (#4535).
+        assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
+        assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));
+        assert_eq!(css_cursor(C::EwResize), Some(Cursor::ResizeEw));
+        assert_eq!(css_cursor(C::NsResize), Some(Cursor::ResizeNs));
+        assert_eq!(css_cursor(C::EResize), Some(Cursor::ResizeRight));
+        assert_eq!(css_cursor(C::NResize), Some(Cursor::ResizeUp));
     }
 
     #[test]

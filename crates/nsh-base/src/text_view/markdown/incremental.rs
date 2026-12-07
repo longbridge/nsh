@@ -71,14 +71,18 @@
 //! costs more than its length does, a read from the boundary on what its
 //! tail's does. A text the boundary cannot cross is read about as one parse
 //! reads it, and one that may define a link or a footnote is read whole.
-//! The exception is a strict GFM pipe table: unindented, explicit leading
-//! pipes at the start of every row, no other block after it, no `$` or
-//! private marker
-//! characters, and no plugins. GFM reads a body row as a row of the same
-//! table wherever it is, so bounded groups of rows are parsed with the same
-//! header and delimiter and stitched; rows that ended are kept while the
-//! table grows. A lazy row, a changed delimiter, a definition, trailing
-//! Markdown or anything else outside those rules takes the general parse.
+//! The exceptions are strict single blocks whose finished parts cannot be
+//! read differently. A strict GFM pipe table is unindented, has explicit
+//! leading pipes at the start of every row, no other block after it, no `$`
+//! or private marker characters, and no plugins. GFM reads a body row as a
+//! row of the same table wherever it is, so bounded groups of rows are parsed
+//! with the same header and delimiter and stitched; rows that ended are kept
+//! while the table grows. A strict fenced code block is the whole tail, open
+//! or closed, with spaces alone indenting its fence; its content is literal,
+//! so complete lines are kept and only the suffix is scanned. A lazy row, a
+//! changed delimiter, a trailing block, a definition, a tab where indentation
+//! is significant or anything else outside those rules takes the general
+//! parse.
 //!
 //! Plugins are shown what one parse shows them: the whole text as parsed
 //! (`ParseContext::source`) and positions in it, in the order one parse
@@ -225,6 +229,151 @@ pub(crate) struct Incremental {
     prefix: Prefix,
     /// The text read whole, kept for a replacement of a part of it.
     edit: Option<Edit>,
+    /// What the scan for private-character coupling read of the text.
+    coupling: Coupling,
+}
+
+/// The scan of a text for private-character coupling (`private_coupling`).
+/// The signals are monotone as a text grows: once there, they stay. So an
+/// append-only text only needs what was added scanned, with a window before
+/// the growth point read again for an entity sequence split there.
+#[derive(Default)]
+struct Coupling {
+    /// How much of the text was scanned (its length then).
+    len: usize,
+    /// In streaming, the scan's tail before `len` with the brackets the
+    /// repair may delete left out. What the scan looks for is ten bytes at
+    /// most (a numeric reference) or four (a URL start), so this much of a
+    /// tail assembles whatever an append split — no matter how many
+    /// brackets were typed in between.
+    filtered: [u8; 16],
+    /// How much of `filtered` is the tail.
+    filtered_len: u8,
+    /// Private characters, or references decoding to them, found so far.
+    private: bool,
+    /// Non-ASCII text found.
+    non_ascii: bool,
+    /// A character preprocessing can start an insertion from.
+    trigger: bool,
+}
+
+impl Coupling {
+    /// Whether private characters or references that decode to them can
+    /// meet a preprocessing insertion anywhere in `text`, which the scanned
+    /// text grew into (`grew`) or replaced. The insertion is what makes the
+    /// general pipeline strip private characters from values; when both may
+    /// be present, splitting the text must not decide whether stripping
+    /// happens. The insertion check is intentionally broad (CJK-friendly
+    /// emphasis needs non-ASCII text with `*` or `~`, URL preprocessing
+    /// with `h` or `w`).
+    fn coupling(&mut self, text: &str, grew: bool, streaming: bool) -> bool {
+        if !grew {
+            *self = Self::default();
+        }
+        if self.private && self.non_ascii && self.trigger {
+            // Confirmed already: the signals are monotone as the text
+            // grows, so there is nothing to scan.
+            return true;
+        }
+        if streaming {
+            // In streaming the repair may delete brackets left open, so
+            // the text it reads is the source with those brackets out:
+            // scan exactly that. What it assembles (`&#[xFDD0;` read as
+            // `&#xFDD0;`, `http:[//` as `http://`) then shows up as the
+            // text it makes rather than having to be guessed. Matched
+            // brackets are filtered with the rest: reading into being what
+            // is not there is a whole read at worst.
+            let new = &text[self.len..];
+            let tlen = self.filtered_len as usize;
+            let mut tail = [0u8; 16];
+            tail[..tlen].copy_from_slice(&self.filtered[..tlen]);
+            if !new.contains(['[', ']']) {
+                // No brackets, nothing filtered: the common case allocates
+                // nothing. The junction of the tail and the new text is
+                // scanned in a small buffer on the stack — what the scan
+                // looks for is ten bytes at most, so this much of both
+                // sides covers every sequence split over the growth.
+                let mut junction = [0u8; 32];
+                let mut len = 0;
+                for b in tail[..tlen].iter().copied().chain(new.bytes()).take(32) {
+                    junction[len] = b;
+                    len += 1;
+                }
+                // The right end may cut a wide character: the valid prefix
+                // is still scanned, never the empty string.
+                let junction = match std::str::from_utf8(&junction[..len]) {
+                    Ok(valid) => valid,
+                    Err(error) => {
+                        std::str::from_utf8(&junction[..error.valid_up_to()]).unwrap_or_default()
+                    }
+                };
+                self.scan_one(junction);
+                self.scan_one(new);
+                // The rolling tail: the last bytes of the tail and the new
+                // text together — not of the new text alone, so a split
+                // sequence survives appends of one byte.
+                let mut kept = [0u8; 16];
+                let mut n = 0;
+                let mut left = tlen + new.len();
+                for b in tail[..tlen].iter().copied().chain(new.bytes()) {
+                    if left > 16 {
+                        left -= 1;
+                        continue;
+                    }
+                    if n == 0 && (b & 0xC0) == 0x80 {
+                        // Forward to a character's start: the scan's
+                        // patterns are ASCII, a wide character only breaks
+                        // one.
+                        continue;
+                    }
+                    if n < 16 {
+                        kept[n] = b;
+                        n += 1;
+                    }
+                }
+                self.filtered = kept;
+                self.filtered_len = n as u8;
+            } else {
+                let filtered: Vec<u8> = new.bytes().filter(|b| !matches!(b, b'[' | b']')).collect();
+                let filtered = std::str::from_utf8(&filtered).unwrap_or_default();
+                let mut joined = String::with_capacity(tlen + filtered.len());
+                joined.push_str(std::str::from_utf8(&tail[..tlen]).unwrap_or_default());
+                joined.push_str(filtered);
+                self.scan_one(&joined);
+                let bytes = joined.as_bytes();
+                let keep = bytes.len().min(16);
+                let mut at = bytes.len() - keep;
+                while at < bytes.len() && !joined.is_char_boundary(at) {
+                    // Forward, never past the tail the inline buffer holds:
+                    // the scan's patterns are ASCII, so a wide character
+                    // only ever breaks one.
+                    at += 1;
+                }
+                let end = &bytes[at..];
+                self.filtered[..end.len()].copy_from_slice(end);
+                self.filtered_len = end.len() as u8;
+            }
+        } else {
+            // No repair without streaming: the text is read as written,
+            // and what the scan looks for is bounded, so a window over the
+            // growth point covers a sequence split there.
+            let mut start = self.len.saturating_sub(16);
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            self.scan_one(&text[start..]);
+        }
+        self.len = text.len();
+        self.private && self.non_ascii && self.trigger
+    }
+
+    /// Adds what one part of the scanned text (as filtered) shows.
+    fn scan_one(&mut self, scan: &str) {
+        self.private |=
+            scan.contains('\u{fdd0}') || scan.contains('\u{85}') || private_entity(scan);
+        self.non_ascii |= !scan.is_ascii();
+        self.trigger |= insertion_trigger(scan);
+    }
 }
 
 /// The part of a text that is final.
@@ -248,6 +397,10 @@ struct Prefix {
     edit: Option<Edit>,
     /// Complete GFM rows at the start of the open block.
     table: Option<TablePrefix>,
+    /// Complete lines of the open block of fenced code.
+    code: Option<CodePrefix>,
+    /// A cached fenced block proved not to be the strict tail block.
+    code_failed: bool,
 }
 
 impl Incremental {
@@ -278,6 +431,23 @@ impl Incremental {
         let grew = parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
             && text.starts_with(self.text.as_str());
+        // Private characters are stripped from values only when a parse inserted
+        // CJK or autolink markers. Whether that flag is on must not depend on
+        // where the text is split, so a text coupling the two is read whole.
+        if self
+            .coupling
+            .coupling(&text, grew, parser.options.streaming)
+        {
+            // The text is read whole while the signals hold. They are
+            // monotone in append-only growth, so the text chain and the
+            // scan state stay: the next append scans only what was added.
+            // The parse state itself may not be reused either way.
+            self.prefix = Prefix::default();
+            self.edit = None;
+            self.parser = Some(parser.clone());
+            self.text = text.clone();
+            return parse_whole_in(parser, &text, conversion).into();
+        }
         // A text that does not start with the last one, read whole last
         // time (it defines a link or a footnote): only the blocks around
         // what changed are read (`Edit`).
@@ -604,49 +774,346 @@ impl TablePrefix {
     }
 }
 
+/// The opening line of a fenced code block, read with the strict shape the
+/// incremental scanner can reproduce exactly.
+struct FenceOpen {
+    /// The fence character, '`' or '~'.
+    marker: u8,
+    /// How many of it the opening fence has.
+    len: usize,
+    /// How many spaces precede it (0 to 3); that much may be stripped from
+    /// each content line.
+    indent: usize,
+    /// The end of the line, without its newline.
+    end: usize,
+    /// Where the next line starts.
+    next: usize,
+}
+
+impl FenceOpen {
+    fn read(source: &str) -> Option<Self> {
+        let end = source.find('\n').unwrap_or(source.len());
+        let line = &source[..end];
+        let bytes = line.as_bytes();
+        let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+        if indent > 3 || bytes.get(indent) == Some(&b'\t') {
+            return None;
+        }
+        let &marker = bytes.get(indent)?;
+        if marker != b'`' && marker != b'~' {
+            return None;
+        }
+        let len = bytes[indent..].iter().take_while(|&&b| b == marker).count();
+        let info = &line[indent + len..];
+        // A backtick anywhere in a backtick fence's info or meta makes the
+        // line code in a paragraph, not a fence. Tilde fences may hold it.
+        if len < 3 || (marker == b'`' && info.contains('`')) {
+            return None;
+        }
+        Some(Self {
+            marker,
+            len,
+            indent,
+            end,
+            next: (end + 1).min(source.len()),
+        })
+    }
+
+    /// Whether the line ended. Until then appending to it can change its
+    /// info string, so it cannot enter a checkpoint.
+    fn ended(&self, source: &str) -> bool {
+        self.end < source.len()
+    }
+}
+
+/// The canonical source and content through the last complete line of a
+/// strict fenced code block. The opening line is parsed once by the Markdown
+/// parser, so its string decoding, language extensions and `math` conversion
+/// stay exactly the general parser's; completed content lines are literal and
+/// are copied after their opening indentation is stripped.
+struct CodePrefix {
+    /// Canonical lines of the tail as repaired and rewritten, ending at a
+    /// line boundary. Edits and repairs reaching it reject the reuse.
+    source: String,
+    /// The block with an empty body, converted from the opening line.
+    block: Block,
+    marker: u8,
+    fence: usize,
+    indent: usize,
+    /// Whether a closing fence ended in the canonical prefix.
+    closed: bool,
+    /// Content of complete lines, with their line endings but before the
+    /// final line ending is trimmed for the block.
+    content: String,
+}
+
+/// What the strict fenced-code reader makes of the start of a tail.
+enum CodeRead {
+    /// No settled strict opening fence there: a general block, or a fence
+    /// line whose shape is not decided yet.
+    NoFence,
+    /// A strict fenced block, with its checkpoint unless its opening line
+    /// can still change.
+    Block(Box<Block>, Option<Box<CodePrefix>>),
+    /// An opening fence whose tail is outside the strict one-block shape,
+    /// which append-only growth cannot undo: the tail is not scanned again
+    /// until the boundary leaves the fence behind.
+    Mixed,
+}
+
+impl CodePrefix {
+    /// `source` read as one strict fenced code block: an opening fence at its
+    /// start, then content, optionally a closing fence and blank lines only.
+    /// Anything after the closing fence is for the general parser.
+    fn parse(parser: &Parser, conversion: ConversionId, source: &str) -> CodeRead {
+        let Some(open) = FenceOpen::read(source) else {
+            return CodeRead::NoFence;
+        };
+        // What a strict tail may not hold is there for good: appending
+        // never drops a byte.
+        if !Self::local(source) {
+            return CodeRead::Mixed;
+        }
+        let ended = open.ended(source);
+        let block = match Self::read_open(parser, conversion, &source[..open.end], &open) {
+            Some(block) => block,
+            // The opening line decides this once it ends; while it is still
+            // arriving its conversion can change with it.
+            None if ended => return CodeRead::Mixed,
+            None => return CodeRead::NoFence,
+        };
+        if !ended {
+            // A fence opening at the end of the input is an empty block, but
+            // its line is still mutable in a stream.
+            return match Self::with_content(&block, String::new()) {
+                Some(block) => CodeRead::Block(Box::new(block), None),
+                None => CodeRead::NoFence,
+            };
+        }
+        let mut cache = Self {
+            source: source[..open.next].to_owned(),
+            block,
+            marker: open.marker,
+            fence: open.len,
+            indent: open.indent,
+            closed: false,
+            content: String::new(),
+        };
+        match cache.append(source) {
+            Some(block) => CodeRead::Block(Box::new(block), Some(Box::new(cache))),
+            None => CodeRead::Mixed,
+        }
+    }
+
+    /// The opening line's block, as one parse converts it. Parsing the fence
+    /// with its closer gives the exact `lang` and `meta` strings (escapes and
+    /// character references included) and the parser's language extensions.
+    fn read_open(
+        parser: &Parser,
+        conversion: ConversionId,
+        line: &str,
+        open: &FenceOpen,
+    ) -> Option<Block> {
+        let close: String = std::iter::repeat_n(open.marker as char, open.len).collect();
+        let fragment = format!("{line}\n{close}");
+        let tree = tree(parser, &fragment, false);
+        let nodes = tree.root.children()?.as_slice();
+        if !matches!(nodes, [Node::Code(_)]) {
+            return None;
+        }
+        let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
+        converter.source = tree.source;
+        let mut blocks = Vec::new();
+        converter.blocks_into(nodes, &mut blocks);
+        if blocks.len() != 1 {
+            return None;
+        }
+        blocks.pop()
+    }
+
+    /// Never elide source that can affect the converter's private character
+    /// offsets. Unlike a table, code is literal: `$` cannot start TeX inside
+    /// a fence, so it need not reject the block. A byte-order mark is left to
+    /// the general parser rather than reproduced here.
+    fn local(text: &str) -> bool {
+        !text.contains(['\u{feff}', super::cjk::MARK, super::autolink::END])
+            && !private_entity(text)
+    }
+
+    /// The block grown to `source`, reusing the complete lines read before.
+    /// Only lines ending in a newline enter the checkpoint: the last line can
+    /// still turn from content into a closing fence (or the other way) as
+    /// bytes arrive.
+    fn append(&mut self, source: &str) -> Option<Block> {
+        let suffix = source.strip_prefix(&self.source)?;
+        if !Self::local(suffix) {
+            return None;
+        }
+        // A mixed tail can never become the strict one-block shape again.
+        // Reject it before copying the completed content.
+        let mut scan_closed = self.closed;
+        for part in suffix.split_inclusive('\n') {
+            let line = part.strip_suffix('\n').unwrap_or(part);
+            if scan_closed {
+                if !blank(line) {
+                    return None;
+                }
+            } else if fence_closes(line, self.marker, self.fence) {
+                scan_closed = true;
+            }
+        }
+        let mut content = self.content.clone();
+        let mut closed = self.closed;
+        let mut at = 0;
+        while at < suffix.len() {
+            let end = suffix[at..].find('\n').map_or(suffix.len(), |i| at + i);
+            let next = (end + 1).min(suffix.len());
+            let ended = end < suffix.len();
+            let line = &suffix[at..end];
+            let mut stripped = None;
+            if closed {
+                if !blank(line) {
+                    return None;
+                }
+            } else if fence_closes(line, self.marker, self.fence) {
+                closed = true;
+            } else {
+                let body = self.strip_indent(line)?;
+                content.push_str(body);
+                if ended {
+                    content.push('\n');
+                }
+                stripped = Some(body);
+            }
+            if ended {
+                self.source.push_str(&suffix[at..next]);
+                self.closed = closed;
+                if let Some(body) = stripped {
+                    self.content.push_str(body);
+                    self.content.push('\n');
+                }
+            }
+            at = next;
+        }
+        Self::with_content(&self.block, content)
+    }
+
+    /// A content line without up to the opening fence's indentation. Tabs in
+    /// leading whitespace are outside the strict shape: Markdown expands them
+    /// against the opening indent, which a byte-wise copy cannot reproduce.
+    fn strip_indent<'a>(&self, line: &'a str) -> Option<&'a str> {
+        if self.indent == 0 {
+            return Some(line);
+        }
+        let leading = line
+            .bytes()
+            .take_while(|&b| matches!(b, b' ' | b'\t'))
+            .count();
+        if line[..leading].contains('\t') {
+            return None;
+        }
+        Some(&line[self.indent.min(leading)..])
+    }
+
+    /// `block` with its code, formula or extension text set to `content`,
+    /// without one final line ending.
+    fn with_content(block: &Block, mut content: String) -> Option<Block> {
+        if content.ends_with('\n') {
+            content.pop();
+        }
+        let mut block = block.clone();
+        match &mut block {
+            Block::CodeBlock(code) => code.code = content,
+            Block::Math { tex } => *tex = content,
+            Block::Custom(node) => node.text = content,
+            _ => return None,
+        }
+        Some(block)
+    }
+}
+
+/// Whether `line` closes a fence of `len` characters `ch`: up to three
+/// spaces, the same character at least `len` times, then spaces or tabs only.
+/// A tab before the sequence expands past three spaces, so the line is
+/// content.
+fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 || bytes.get(indent) != Some(&ch) {
+        return false;
+    }
+    let rest = &bytes[indent..];
+    let run = rest.iter().take_while(|&&b| b == ch).count();
+    run >= len && rest[run..].iter().all(|&b| matches!(b, b' ' | b'\t'))
+}
+
+/// Whether `line` is blank in Markdown: spaces and tabs at most.
+fn blank(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t'))
+}
+
 /// Whether `text` holds a numeric character reference that Markdown decodes
 /// to the private emphasis mark. A fragment cannot tell that character from
 /// one inserted before parsing, so the strict table path leaves such source
 /// to the general parser. (Numeric references to the URL end, a C1 control,
-/// decode to the replacement character instead.)
+/// decode to the replacement character instead.) With `streaming`, `[` and
+/// `]` may come between the reference's parts: the repair deletes brackets
+/// left open, so `&#[xFDD0;` reads as the reference once repaired.
 fn private_entity(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    while at + 2 < bytes.len() {
-        if bytes[at] != b'&' || bytes[at + 1] != b'#' {
-            at += 1;
-            continue;
-        }
-        let mut i = at + 2;
-        let (radix, max) = match bytes.get(i) {
-            Some(b'x' | b'X') => {
-                i += 1;
-                (16, 6)
-            }
-            Some(b'0'..=b'9') => (10, 7),
-            _ => {
-                at += 2;
-                continue;
-            }
-        };
-        let start = i;
-        let mut value = 0;
-        while i < bytes.len() && i - start < max {
-            let digit = match bytes[i] {
-                b @ b'0'..=b'9' => u32::from(b - b'0'),
-                b @ b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
-                b @ b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
-                _ => break,
-            };
-            value = value * radix + digit;
-            i += 1;
-        }
-        if i > start && bytes.get(i) == Some(&b';') && value == super::cjk::MARK as u32 {
-            return true;
-        }
-        at += 2;
+    if !text.contains('&') {
+        return false;
     }
-    false
+    let bytes = text.as_bytes();
+    text.match_indices('&')
+        .any(|(at, _)| reference_is_mark(bytes, at))
+}
+
+/// Whether a numeric character reference decoding to the private emphasis
+/// mark starts at `at` (whose byte is `&`): `&#`, an optional `x`, digits
+/// and `;`. With `streaming`, brackets the repair may delete are allowed
+/// between its parts.
+fn reference_is_mark(bytes: &[u8], at: usize) -> bool {
+    let mut i = at + 1;
+    if bytes.get(i) != Some(&b'#') {
+        return false;
+    }
+    i += 1;
+    let (radix, max) = match bytes.get(i) {
+        Some(b'x' | b'X') => {
+            i += 1;
+            (16, 6)
+        }
+        Some(b'0'..=b'9') => (10, 7),
+        _ => return false,
+    };
+    let mut digits = 0;
+    let mut value = 0u32;
+    while digits < max {
+        let digit = match bytes.get(i) {
+            Some(b @ b'0'..=b'9') => u32::from(b - b'0'),
+            Some(b @ b'a'..=b'f') if radix == 16 => u32::from(b - b'a') + 10,
+            Some(b @ b'A'..=b'F') if radix == 16 => u32::from(b - b'A') + 10,
+            _ => break,
+        };
+        value = value * radix + digit;
+        digits += 1;
+        i += 1;
+    }
+    digits > 0 && bytes.get(i) == Some(&b';') && value == super::cjk::MARK as u32
+}
+
+/// Whether `text` holds what the preprocessing can start an insertion
+/// from: an emphasis delimiter (`*`, `~`) the CJK-friendly rule may move
+/// or the start of a bare URL (`<scheme>://`, `www.`) CJK text can stop.
+/// Broad on purpose — what is really inserted is decided in the parse —
+/// but narrow enough that plain words never qualify.
+fn insertion_trigger(text: &str) -> bool {
+    if text.contains(['*', '~']) || text.contains("://") {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    text.match_indices('.')
+        .any(|(i, _)| i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"www"))
 }
 
 /// What a read of a text gives besides the blocks before the boundary.
@@ -707,14 +1174,14 @@ impl Prefix {
             // a blank line. Lines with none between them (a long list, a
             // table, code) are not read for nothing. When there is no such
             // line ahead, one bounded look behind the step may still find
-            // the start of a strict table, whose own reader can keep what it
-            // reads. It happens once: probing again where the boundary did
-            // not move would defeat the doubling below.
+            // the start of a strict table or fenced block, whose own reader
+            // can keep what it reads. It happens once: probing again where
+            // the boundary did not move would defeat the doubling below.
             let next = match after_blank(text, to) {
                 Some(next) => Some(next),
                 None if !probed => {
                     probed = true;
-                    table_probe(text, cut, to)
+                    block_probe(text, cut, to)
                 }
                 None => None,
             };
@@ -779,6 +1246,9 @@ impl Prefix {
             .zip(repaired.bytes())
             .take_while(|(a, b)| a == b)
             .count();
+        // Nothing rewritten anywhere: what a strict-shape failure means
+        // here cannot be undone by a later repair, so it may be latched.
+        let repair_clean = matches!(repaired, Cow::Borrowed(_));
         // The same for the rewrite's scan, with where each is in what it
         // wrote.
         let mut written = Vec::new();
@@ -795,15 +1265,44 @@ impl Prefix {
             *self = Self::default();
             return self.settle(parser, conversion, text, whole, open);
         }
-        // A strict pipe table is the one large block whose rows can be read
-        // independently with confidence: its delimiter is fixed, every row
-        // is one line with an explicit leading pipe, no other block follows,
-        // and no definition or plugin can change what a row means. Anything
-        // outside that shape falls through to the tree of the whole tail.
-        // A checkpoint is append-only state, so it is reused while moving the
-        // boundary too; fragmenting an unconfirmed tail is for the final read,
-        // where its table is converted.
+        // Strict pipe tables and fenced code are the large blocks whose
+        // finished parts can be kept with confidence: a table row is one
+        // explicit line of a fixed table, code is literal until its closing
+        // fence, and no other block follows either shape. Anything outside
+        // them falls through to the tree of the whole tail. A checkpoint is
+        // append-only state, so it is reused while moving the boundary too.
         if parser.plugins.is_empty() {
+            let mut cached_code = self.code.take();
+            if let Some(cache) = &mut cached_code
+                && let Some(block) = cache.append(&source)
+            {
+                self.code = cached_code;
+                return Some(Read::Open(if open { vec![block] } else { Vec::new() }));
+            }
+            // A cache that failed while the tail still starts with its
+            // canonical lines proved the tail mixed for good (a repair or
+            // edit reaching the cached lines only means this cache is
+            // unusable, not that the shape is wrong).
+            if let Some(cache) = &cached_code
+                && source.starts_with(cache.source.as_str())
+                && repair_clean
+            {
+                self.code_failed = true;
+            }
+            if !self.code_failed {
+                match CodePrefix::parse(parser, conversion, &source) {
+                    CodeRead::Block(block, cache) => {
+                        self.code = cache.map(|cache| *cache);
+                        return Some(Read::Open(if open { vec![*block] } else { Vec::new() }));
+                    }
+                    // A tail the repair rewrote is transient: what it
+                    // fails for now may be valid once the constructs the
+                    // repair closes are written. Only a failure in text
+                    // read exactly as written is latched.
+                    CodeRead::Mixed => self.code_failed |= repair_clean,
+                    CodeRead::NoFence => {}
+                }
+            }
             let mut cached_table = self.table.take();
             if let Some(cache) = &mut cached_table
                 && let Some(table) = cache.append(parser, conversion, &source)
@@ -855,9 +1354,10 @@ impl Prefix {
         }
         // Front matter is the first lines up to its closing line: until
         // that arrives they are a rule and text.
+        let matter = tail.strip_prefix('\u{feff}').unwrap_or(tail);
         let frontmatter = first
             && parser.options.frontmatter
-            && (tail.starts_with("---") || tail.starts_with("+++"))
+            && (matter.starts_with("---") || matter.starts_with("+++"))
             && !matches!(nodes.first(), Some(Node::Yaml(_) | Node::Toml(_)));
         let boundary = if frontmatter {
             None
@@ -913,6 +1413,9 @@ impl Prefix {
         }
         self.slugger = std::mem::take(&mut converter.slugger);
 
+        if at != 0 {
+            self.code_failed = false;
+        }
         self.end += at;
         self.parsed += to;
         self.lines += lines;
@@ -1403,37 +1906,87 @@ fn after_blank(text: &str, from: usize) -> Option<usize> {
     }
 }
 
-/// The end of the header line of what looks like a pipe table, found after
-/// a blank line no further than `before`; `None` for the ordinary blocks
-/// the exponential scan alone reads. This is a cheap syntactic probe only:
-/// the Markdown parse still decides whether the lines are a table, and the
-/// strict table reader decides whether their rows can be fragmented.
-fn table_probe(text: &str, from: usize, before: usize) -> Option<usize> {
-    let mut from = from;
-    while let Some(end) = after_blank(text, from) {
-        if end > before {
-            return None;
+/// Whether a pipe table starting with its header ending at `at` is still
+/// open at `before` (or at the end of the text). This is only a probe shape:
+/// the strict reader and markdown-rs make the real decision later.
+fn table_reaches(text: &str, at: usize, before: usize) -> bool {
+    let mut at = at;
+    while at < before && at < text.len() {
+        let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let line = &text[at..end];
+        if blank(line) || !line.starts_with('|') {
+            return false;
         }
-        let newline = end.checked_sub(1)?;
-        let start = text[..newline].rfind('\n').map_or(0, |i| i + 1);
-        if text[start..newline].starts_with('|')
-            && let Some(rule_end) = text[end..].find('\n').map(|i| end + i)
+        at = (end + 1).min(text.len());
+    }
+    true
+}
+
+/// The end of the first line of what looks like a pipe table or a strict
+/// fenced code block, found after a blank line no further than `before`;
+/// `None` for the ordinary blocks the exponential scan alone reads. This is
+/// a cheap syntactic probe only: the Markdown parse still decides what the
+/// lines are, and the strict readers decide whether they can be kept.
+fn block_probe(text: &str, from: usize, before: usize) -> Option<usize> {
+    let mut fence: Option<(FenceOpen, usize)> = None;
+    let mut blank_before = true;
+    let mut at = from;
+    while at < text.len() && at < before {
+        let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let line = &text[at..end];
+        let next = (end + 1).min(text.len());
+        // Lines are read in order, tracking whether a fence is open: a
+        // fence may start the text or interrupt a paragraph, so it is seen
+        // whatever is before it, and its content lines and closing fence
+        // are the fence state's to read — a closing fence on a blank line
+        // never reads as a new opening one.
+        let in_fence = fence.is_some();
+        if let Some((open, opener_next)) = fence.take() {
+            if fence_closes(line, open.marker, open.len) {
+                at = next;
+                continue;
+            }
+            fence = Some((open, opener_next));
+        }
+        if blank(line) {
+            blank_before = true;
+            at = next;
+            continue;
+        }
+        if !in_fence && let Some(open) = FenceOpen::read(line) {
+            fence = Some((open, next));
+            blank_before = false;
+            at = next;
+            continue;
+        }
+        // A table candidate is checked even inside a fence that has not
+        // closed yet: the fence is only a guess (the scan cannot tell a
+        // fence indented into a list item, or its closing fence read as an
+        // opening one, from the real thing), while a table reaching the
+        // step is exact. A real fence's content rarely shapes a table —
+        // and a wrong guess costs only the checkpoint, never the parse.
+        if blank_before
+            && line.starts_with('|')
+            && end < text.len()
+            && let Some(rule_end) = text[end + 1..].find('\n').map(|i| end + 1 + i)
         {
-            let rule = &text[end..rule_end];
+            let rule = &text[end + 1..rule_end];
             if rule.contains('-')
                 && rule
                     .trim()
                     .bytes()
                     .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
+                && table_reaches(text, end + 1, before)
             {
-                return Some(end);
+                return Some(end + 1);
             }
         }
-        // Stay on the candidate's newline: the scan after it must see a
-        // blank line that immediately follows it.
-        from = end.saturating_sub(1);
+        blank_before = false;
+        at = next;
     }
-    None
+    // Still inside a fence when the step is reached: the fence is the
+    // large block the probe was for, read from its opening line's end.
+    fence.map(|(_, opener_next)| opener_next)
 }
 
 /// `line` after the marker of a list item it starts with, if any.
@@ -1583,7 +2136,7 @@ mod tests {
             first.find("Last paragraph").unwrap()
         );
         let stable = stream.state.prefix.blocks[0].clone();
-        let Block::Paragraph { content } = &mut document.blocks[0] else {
+        let Block::Paragraph { content, .. } = &mut document.blocks[0] else {
             panic!("expected the settled paragraph");
         };
         content.clear();
@@ -1915,6 +2468,303 @@ mod tests {
         }
     }
 
+    /// Fenced code whose strict shape is unchanged while it grows is checked
+    /// against full reparses byte by byte: backtick and tilde fences, nested
+    /// shorter fences, opening indentation, blank lines, TeX-looking text and
+    /// strings that only look like definitions inside the code.
+    #[test]
+    fn strict_fenced_code_matches_whole_parses() {
+        let mut cases = vec![
+            "```rust\nlet a = 1;\nif seen[key]:\n    pass\nlet t = \"\\(x\\) $wise\";\n```\n"
+                .to_owned(),
+            "~~~rs`x meta\nprint('x')\n```\nstill code\n~~~\n".to_owned(),
+            "````rust\n```\nnested\n```\n````\n".to_owned(),
+            "```math\nx^2 + y^2\n```\n".to_owned(),
+            "```rust\nlet url = \"https://example.com。下一句\";\n// **涨幅：**5%\n```\n"
+                .to_owned(),
+            "```rust&amp;x meta&amp;y\na\n```\n".to_owned(),
+            "```rust\n\na\n\n\n```\n".to_owned(),
+            "```rust\nnever closed\nlet x = 1;\n".to_owned(),
+            "```rust\nclose at eof\n```".to_owned(),
+        ];
+        for spaces in 0..=3 {
+            let pad = " ".repeat(spaces);
+            cases.push(format!(
+                "{pad}```rust meta\n{pad}a\n{pad} b\n{pad}  c\n{pad}``` \t\n"
+            ));
+        }
+        for source in cases {
+            for streaming in [false, true] {
+                let parser = parser(streaming);
+                for step in [1, 7, 24] {
+                    let read = grow_whole(&parser, &source, step);
+                    assert!(
+                        read.prefix.code.is_some(),
+                        "streaming {streaming}, step {step}: the strict block did not checkpoint"
+                    );
+                }
+                grow(&parser.clone().plugin(Where), &source, 7);
+            }
+        }
+    }
+
+    /// Appends through a partial closing fence: streaming repair holds the
+    /// incomplete line back, then the same checkpoint reads the completed one.
+    #[test]
+    fn fenced_code_appends_match_fresh_parses() {
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            let mut text = String::from("Earlier **paragraph**.\n\n```rust meta\n");
+            for part in [
+                "fn",
+                " main() {}\n",
+                "  indented\n",
+                "`",
+                "`",
+                "`\n",
+                "  \t\n",
+            ] {
+                assert_eq!(
+                    read.parse(&parser, &shared(&text)).document(),
+                    parse_whole(&parser, &text),
+                    "streaming {streaming}: {text:?}"
+                );
+                text.push_str(part);
+            }
+            assert_eq!(
+                read.parse(&parser, &shared(&text)).document(),
+                parse_whole(&parser, &text),
+                "streaming {streaming}: {text:?}"
+            );
+            assert!(read.prefix.code.is_some(), "streaming {streaming}");
+        }
+    }
+
+    /// Opening indentation is zero to three spaces; a tab there expands too
+    /// far, and a tab before a closing fence makes that line content. The
+    /// strict reader is checked byte by byte through space indentation,
+    /// longer closers, mismatched fences and closers whose trailing text or
+    /// leading tab makes them content.
+    #[test]
+    fn fenced_code_indentation_and_closers_match_whole_parses() {
+        let open_indents = ["", " ", "   "];
+        let close_indents = ["", " ", "   "];
+        for open in open_indents {
+            for close in close_indents {
+                let source = format!(
+                    "{open}```rust meta\n{open}a\n{open} b\n    c\n{open}\n{open} \n{close}```` \t\n"
+                );
+                for streaming in [false, true] {
+                    let read = grow_whole(&parser(streaming), &source, 7);
+                    assert!(
+                        read.prefix.code.is_some(),
+                        "streaming {streaming}: {source:?} did not checkpoint"
+                    );
+                }
+            }
+        }
+        let content_closers = [
+            "```rust\na\n~~`\n```\n",
+            "```rust\na\n`` too short? no, two\n```\n",
+            "````rust\na\n```\n````\n",
+            "```rust\na\n``` trailing\n```\n",
+            "```rust\na\n```\u{a0}\n```\n",
+            "```rust\na\n\t```\n```\n",
+            "```rust\na\n \t```\n```\n",
+            "~~~rust\na\n```\n~~~\n",
+        ];
+        for source in content_closers {
+            for streaming in [false, true] {
+                let read = grow_whole(&parser(streaming), source, 11);
+                assert!(
+                    read.prefix.code.is_some(),
+                    "streaming {streaming}: {source:?} did not checkpoint"
+                );
+            }
+        }
+    }
+
+    /// Valid Markdown outside the strict one-block shape falls back to the
+    /// general parser: blocks and definitions after an early close, invalid
+    /// backtick info strings, indentation past the fence limit and byte-order marks.
+    /// CRLF is normalized before either reader sees it.
+    #[test]
+    fn fenced_code_fallbacks_match_whole_parses() {
+        let cases = [
+            "```rust\na\n```\nAfter **there**.\n",
+            "```rust\na\n```\n\n# After there\n",
+            "```rust\na\n```\n\n[docs]: /guide\n\nAfter [docs].\n",
+            "```ru`st\na\n```\n",
+            "```rust `meta`\na\n```\n",
+            "\t```rust\na\n```\n",
+            " \t```rust\na\n```\n",
+            "  ```rust\n\ta\n```\n",
+            "\u{feff}```rust\na\n```\n",
+            "```rust\r\na\r\n b\r\n```\r\n",
+            "```rust\na\n```\n\u{00a0}\n",
+        ];
+        for source in cases {
+            for streaming in [false, true] {
+                grow_whole(&parser(streaming), source, 13);
+            }
+        }
+    }
+
+    /// Private preprocessing characters and entities that decode to them are
+    /// literal in code but ambiguous with characters the general pipeline
+    /// inserts itself, so these blocks conservatively stay on that pipeline.
+    #[test]
+    fn private_markers_in_fenced_code_fall_back() {
+        for marked in ["\u{fdd0}", "\u{85}", "&#xFDD0;", "\u{feff}"] {
+            let source = format!("```rust\nlet marker = \"{marked}\";\n```\n");
+            for streaming in [false, true] {
+                let parser = parser(streaming);
+                let mut read = Incremental::default();
+                assert_eq!(
+                    read.parse(&parser, &shared(&source)).document(),
+                    parse_whole(&parser, &source),
+                    "streaming {streaming}: {marked:?}"
+                );
+                assert!(
+                    read.prefix.code.is_none(),
+                    "streaming {streaming}: {marked:?} entered the strict checkpoint"
+                );
+            }
+        }
+    }
+
+    /// A language extension, GitHub's `math` fence conversion and a plugin
+    /// (which conservatively reads whole texts) all keep the full parse's
+    /// document through the same growing source.
+    #[test]
+    fn fenced_code_extensions_and_plugins_match_whole_parses() {
+        let source = "```chart {\"w\":1}\nbar 1 2\n```\n\n```math\nx^2\n```\n";
+        let with = parser(true).extension(MarkdownExtension::language("chart", "chart"));
+        for step in [1, 9] {
+            grow_whole(&with, source, step);
+            grow(&with.clone().plugin(Where), source, step);
+        }
+        let strict = "```chart {\"w\":1}\nbar 1 2\n```\n";
+        let mut read = Incremental::default();
+        assert_eq!(
+            read.parse(&with, &shared(strict)).document(),
+            parse_whole(&with, strict)
+        );
+        assert!(read.prefix.code.is_some());
+    }
+
+    /// Replacing the opener, an old content line or the closing fence is not
+    /// an append: the checkpoint is dropped and the replacement is read as a
+    /// whole. Appending after each replacement still matches a fresh parse.
+    #[test]
+    fn fenced_code_edits_match_whole_parses() {
+        let with_intro = program(40);
+        let original = with_intro[with_intro.find("```rust").unwrap()..].to_owned();
+        let replacements = [
+            original.replacen("```rust", "```python", 1),
+            original.replacen("let value_8", "let changed", 1),
+            original.replacen("Some(\"x\")", "Some(\"y\")", 1),
+            original.replacen("```\n", "```\n\nAfter.\n", 1),
+            "plain text".to_owned(),
+        ];
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&original)).document(),
+                parse_whole(&parser, &original)
+            );
+            assert!(read.prefix.code.is_some(), "streaming {streaming}");
+            for replacement in &replacements {
+                assert_eq!(
+                    read.parse(&parser, &shared(replacement)).document(),
+                    parse_whole(&parser, replacement),
+                    "streaming {streaming}: {replacement:?}"
+                );
+                let appended = format!("{replacement}// after the edit\n");
+                assert_eq!(
+                    read.parse(&parser, &shared(&appended)).document(),
+                    parse_whole(&parser, &appended),
+                    "streaming {streaming}: {appended:?}"
+                );
+            }
+        }
+    }
+
+    /// TeX rewrites before and inside a fence, declared containers and MDX.
+    /// The first stays byte-for-byte equal with the rewrite pipeline; the
+    /// latter two read whole sources, as their parsers already require.
+    #[test]
+    fn fenced_code_tex_containers_and_mdx_match_whole_parses() {
+        let inline = "Before \\(x+y\\).\n\n```rust\nlet s = \"\\(not_tex\\)\";\n```\n";
+        let display = "Before.\n\n\\[\nz^2\n\\]\n\n```rust\nlet s = \"\\(not_tex\\)\";\n```\n";
+        for streaming in [false, true] {
+            let read = grow_whole(&parser(streaming), inline, 9);
+            assert!(
+                read.prefix.code.is_some(),
+                "streaming {streaming}: TeX before code prevented the checkpoint"
+            );
+            // A display formula is not a paragraph, so the conservative
+            // boundary stays before it; equality still holds without the checkpoint.
+            grow_whole(&parser(streaming), display, 9);
+        }
+        let source = "```rust\nlet a = 1;\n```\n";
+        for streaming in [false, true] {
+            let container =
+                parser(streaming).extension(MarkdownExtension::container("note", "note"));
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&container, &shared(source)).document(),
+                parse_whole(&container, source)
+            );
+            assert!(
+                read.prefix.code.is_none(),
+                "a declared container checkpointed"
+            );
+            let mdx = Parser::new().options(MarkdownOptions {
+                streaming,
+                mdx: true,
+                ..MarkdownOptions::default()
+            });
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&mdx, &shared(source)).document(),
+                parse_whole(&mdx, source)
+            );
+            assert!(read.prefix.code.is_none(), "MDX checkpointed");
+        }
+    }
+
+    /// A long strict block after prose is reached through the ordinary
+    /// boundary at its opening fence, then read by its own checkpoint even
+    /// though it has no blank line the boundary scan can use.
+    #[test]
+    fn long_fenced_code_after_prose_uses_checkpoint() {
+        let source = program(2_000);
+        let fence_at = source.find("```rust").unwrap();
+        use super::super::LONGEST_PARSE;
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            let mut read = Incremental::default();
+            LONGEST_PARSE.with(|longest| longest.set(0));
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                whole,
+                "streaming {streaming}"
+            );
+            let longest = LONGEST_PARSE.with(|longest| longest.get());
+            assert!(
+                longest < STEP,
+                "streaming {streaming}: one Markdown parse read {longest} of {} bytes",
+                source.len()
+            );
+            assert_eq!(read.boundary(), fence_at, "streaming {streaming}");
+            assert!(read.prefix.code.is_some(), "streaming {streaming}");
+        }
+    }
+
     /// A plugin that shows what it is given. Paragraphs, headings, code,
     /// formulas and tables are custom nodes, inline code and formulas too,
     /// of the node's source as the context gives it, where the node starts
@@ -1928,7 +2778,7 @@ mod tests {
         }
 
         fn configure(&self, options: &mut markdown::ParseOptions) {
-            options.gfm_strikethrough_single_tilde = false;
+            options.gfm_strikethrough_single_tilde = true;
         }
 
         fn block(&self, node: &mdast::Node, cx: &mut ParseContext<'_>) -> Option<Block> {
@@ -2048,7 +2898,7 @@ mod tests {
 
     const CJK: &str = "# 标题\n\n这是**涨幅：**5%，还有*强调*和`代码`。\n\n## 标题\n\n链接 https://example.com。下一句，和 https://zh.wikipedia.org/wiki/中文 以及 www.example.com，结束。\n\n- 列表项一\n- 列表项二：**重点**内容\n\n| 名称 | 说明 |\n|---|---|\n| 甲 | 第一个 |\n\n> 引用的文字，～～不是删除～～，~~是删除~~。\n\n日本語のテキストと한국어 텍스트。\n\n## 标题\n\n公式 \\[注\\] 与 \\(x\\) 结束\n";
 
-    const INLINE: &str = "A [link](https://example.com \"title\"), an ![image](a.png), <https://auto.link> and https://bare.link/path.\n\nHard  \nbreak and a\\\nbackslash break.\n\n***\n\n***bold italic*** and ~~gone~~ and a*b and _under_score.\n\n---\n\n1986\\. A great year.\n\n- \n\ntext\n- item after text\n\n2. starts at two\n\nline one\n===\n\n* * *\n\nEnd with an open **bold and `code\n";
+    const INLINE: &str = "A [link](https://example.com \"title\"), an ![image](a.png), <https://auto.link> and https://bare.link/path.\n\nHard  \nbreak and a\\\nbackslash break.\n\n***\n\n***bold italic*** and ~~gone~~ and ~old~ and a*b and _under_score.\n\n---\n\n1986\\. A great year.\n\n- \n\ntext\n- item after text\n\n2. starts at two\n\nline one\n===\n\n* * *\n\nEnd with an open **bold and `code\n";
 
     const TYPICAL: &str = "## Section\n\nSome **bold** text with `code`, a [link](https://example.com) and $x^2$.\n\n- item one\n- item two with *emphasis*\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!NOTE]\n> A note.\n\n## Section\n\nSome **bold** text with `code`, a [link](https://example.com) and $x^2$.\n\n1. first\n2. second\n\nThe last paragraph, still being written";
 
@@ -2653,20 +3503,459 @@ mod tests {
         }
     }
 
-    /// Blank lines inside a fenced block are no boundaries. Probing behind
-    /// the exponential scan for a table must not turn their parse attempts
-    /// back into a linear walk of the block.
+    /// A short closed fence before a large table must not use the one
+    /// backward probe the table needs. The largest markdown-rs parse stays
+    /// bounded even though the mixed document itself is long.
     #[test]
-    fn blanked_code_keeps_exponential_backoff() {
-        use super::super::PARSED_BYTES;
-        let mut source = String::from("Intro.\n\n```rust\n");
-        for _ in 0..600 {
+    fn short_fence_does_not_hide_a_long_table_probe() {
+        use super::super::LONGEST_PARSE;
+        let source = format!("Intro.\n\n```rust\nshort();\n```\n\n{}", table(5_000));
+        assert!(source.len() > 2 * STEP);
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            LONGEST_PARSE.with(|longest| longest.set(0));
+            let document = super::super::parse(&parser, &source);
+            assert_eq!(document, whole, "streaming {streaming}");
+            let longest = LONGEST_PARSE.with(|longest| longest.get());
+            assert!(
+                longest <= 4 * STEP,
+                "streaming {streaming}: one parse read {longest} of {} bytes",
+                source.len()
+            );
+        }
+    }
+
+    /// A byte-order mark before front matter is still the document start:
+    /// the unclosed front matter must hold the boundary rather than expose
+    /// its inner fence-looking lines as blocks.
+    #[test]
+    fn byte_order_mark_before_frontmatter_holds_the_boundary() {
+        let source = format!(
+            "\u{feff}---\nexample: |\n\n  ~~~\n{}---\n",
+            "  x=100;\n".repeat(8_000)
+        );
+        for streaming in [false, true] {
+            let base = parser(streaming);
+            let options = MarkdownOptions {
+                frontmatter: true,
+                ..base.options
+            };
+            let parser = base.options(options);
+            let document = super::super::parse(&parser, &source);
+            assert_eq!(
+                document,
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert!(
+                matches!(
+                    document.blocks.as_slice(),
+                    [Block::Custom(node)] if node.name == "frontmatter"
+                ),
+                "streaming {streaming}: {:?}",
+                document.blocks
+            );
+        }
+    }
+
+    /// Private characters decoded or written in one block and preprocessing
+    /// insertions triggered in another cannot depend on where the text was
+    /// split. Both coupling directions are read whole.
+    #[test]
+    fn private_markers_coupled_across_blocks_read_whole() {
+        let entity_in_code = format!(
+            "See https://a。b\n\n```math&#xFDD0;\nx\n{}```\n",
+            "x=100;\n".repeat(11_000)
+        );
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let document = super::super::parse(&parser, &entity_in_code);
+            assert_eq!(
+                document,
+                parse_whole(&parser, &entity_in_code),
+                "streaming {streaming}"
+            );
+            assert!(
+                matches!(document.blocks.last(), Some(Block::Math { .. })),
+                "streaming {streaming}: {:?}",
+                document.blocks
+            );
+        }
+
+        // The other direction: a raw private character in a block settled
+        // before any insertion, then the trigger arrives in appended code.
+        // Read whole, the insertion strips the character; kept apart, the
+        // settled block was converted without stripping.
+        // No `h`/`w`/`*`/`~` in the prefix: as yet nothing can insert, so
+        // it is read in parts and its first block settles.
+        let prefix = "\u{fdd0} first.\n\n```\nx=100;\n";
+        let inserted_in_code = format!("{prefix}https://a。b\nx=1;\n```\n");
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(prefix)).document(),
+                parse_whole(&parser, prefix),
+                "streaming {streaming}: prefix"
+            );
+            assert!(
+                read.boundary() > 0,
+                "streaming {streaming}: the first block is settled"
+            );
+            assert_eq!(
+                read.parse(&parser, &shared(&inserted_in_code)).document(),
+                parse_whole(&parser, &inserted_in_code),
+                "streaming {streaming}: coupled append"
+            );
+        }
+    }
+
+    /// Once a closed code block is followed by text, the tail is mixed for
+    /// good: later appends neither resurrect nor reuse a code checkpoint.
+    #[test]
+    fn mixed_tail_after_closed_code_stays_off_the_checkpoint() {
+        let bare = |lines: usize| {
+            let mut text = String::from("```rust\n");
+            for n in 0..lines {
+                text.push_str(&format!("    let value_{n} = compute();\n"));
+            }
+            text.push_str("```\n");
+            text
+        };
+        let mut source = bare(80);
+        source.push_str("\nAfter the code.\n");
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            let strict = bare(80);
+            assert_eq!(
+                read.parse(&parser, &shared(&strict)).document(),
+                parse_whole(&parser, &strict),
+                "streaming {streaming}: strict prefix"
+            );
+            assert!(read.prefix.code.is_some(), "streaming {streaming}");
+            for end in [source.len() - 5, source.len()] {
+                let text = &source[..end];
+                assert_eq!(
+                    read.parse(&parser, &shared(text)).document(),
+                    parse_whole(&parser, text),
+                    "streaming {streaming}: {end}"
+                );
+                assert!(read.prefix.code.is_none(), "streaming {streaming}");
+                assert!(read.prefix.code_failed, "streaming {streaming}");
+            }
+        }
+    }
+
+    /// A closed fence is skipped whole by the backward probe: neither its
+    /// content lines (a blank line, another fence's marker) nor its closing
+    /// line may cost the probe a large table behind it needs.
+    #[test]
+    fn closed_fence_lines_do_not_hide_a_long_table_probe() {
+        use super::super::LONGEST_PARSE;
+        // A blank line before the closing fence; the closing line itself
+        // reads as an opening fence unless the closed block is skipped.
+        let blank_before_close = format!("Intro.\n\n~~~rs\nx\n\n~~~\n\n{}", table(5_000));
+        // A different fence's marker after a blank line in the content.
+        let marker_in_content = format!("Intro.\n\n~~~rs\nx\n\n```\n\n~~~\n\n{}", table(5_000));
+        for source in [blank_before_close, marker_in_content] {
+            assert!(source.len() > 2 * STEP);
+            for streaming in [false, true] {
+                let parser = parser(streaming);
+                let whole = parse_whole(&parser, &source);
+                LONGEST_PARSE.with(|longest| longest.set(0));
+                let document = super::super::parse(&parser, &source);
+                assert_eq!(document, whole, "streaming {streaming}");
+                let longest = LONGEST_PARSE.with(|longest| longest.get());
+                assert!(
+                    longest <= 4 * STEP,
+                    "streaming {streaming}: one parse read {longest} of {} bytes",
+                    source.len()
+                );
+            }
+        }
+    }
+
+    /// The streaming repair deletes brackets left open, which can assemble
+    /// a numeric reference to a private character (`&#[xFDD0;`). Coupling
+    /// is decided on the text as read, brackets or not.
+    #[test]
+    fn repair_assembled_private_entity_reads_whole() {
+        let parser = parser(true);
+        let first = "See https://a。b\n\n~~~rs\na\n~~~\n";
+        let mut read = Incremental::default();
+        assert_eq!(
+            read.parse(&parser, &shared(first)).document(),
+            parse_whole(&parser, first),
+            "prefix"
+        );
+        let text = format!("{first}&#[xFDD0;");
+        let document = read.parse(&parser, &shared(&text)).document();
+        assert_eq!(document, parse_whole(&parser, &text), "assembled entity");
+
+        // The same assembly in a text long enough to be read in steps.
+        let long = format!(
+            "See https://a。b\n\n~~~rs\n{}\n~~~\n&#[xFDD0;",
+            "x=100;\n".repeat(11_500)
+        );
+        assert!(long.len() > 2 * STEP);
+        assert_eq!(
+            super::super::parse(&parser, &long),
+            parse_whole(&parser, &long),
+            "one-shot long text"
+        );
+    }
+
+    /// A strict-shape failure in text the streaming repair rewrote is
+    /// transient: once the bracket is finished the repair changes nothing
+    /// and the checkpoint engages again.
+    #[test]
+    fn transient_repair_failure_does_not_latch_the_checkpoint_off() {
+        let parser = parser(true);
+        let mut read = Incremental::default();
+        let one = "  ~~~rs\none\n    ~~~\n";
+        let two = format!("{one}[\tx");
+        let three = format!("{two}](u)\n    ~~~rs\n");
+        for text in [one, &two, &three] {
+            assert_eq!(
+                read.parse(&parser, &shared(text)).document(),
+                parse_whole(&parser, text),
+                "step: {text:?}"
+            );
+        }
+        // The link complete, more literal lines stream in: the checkpoint
+        // is rebuilt rather than latched off by the transient failure.
+        let mut text = three.clone();
+        for n in 0..400 {
+            text.push_str(&format!("    let value_{n} = compute();\n"));
+            if n % 40 == 39 {
+                assert_eq!(
+                    read.parse(&parser, &shared(&text)).document(),
+                    parse_whole(&parser, &text),
+                    "line {n}"
+                );
+            }
+        }
+        assert_eq!(
+            read.parse(&parser, &shared(&text)).document(),
+            parse_whole(&parser, &text)
+        );
+        assert!(
+            read.prefix.code.is_some(),
+            "the checkpoint engages again: code_failed {}",
+            read.prefix.code_failed
+        );
+    }
+
+    /// Plain words (`with` and its `h`/`w`) are no insertion trigger: a raw
+    /// private character in prose does not read a long ASCII table whole.
+    #[test]
+    fn plain_words_do_not_couple_private_characters() {
+        use super::super::LONGEST_PARSE;
+        let source = format!("C\u{85}D with me.\n\n{}", table(5_000));
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            LONGEST_PARSE.with(|longest| longest.set(0));
+            let document = super::super::parse(&parser, &source);
+            assert_eq!(document, whole, "streaming {streaming}");
+            let longest = LONGEST_PARSE.with(|longest| longest.get());
+            assert!(
+                longest <= 4 * STEP,
+                "streaming {streaming}: one parse read {longest} of {} bytes",
+                source.len()
+            );
+        }
+    }
+
+    /// An entity the repair assembles is caught however the appends split
+    /// it and however many brackets are typed inside it: the scan reads
+    /// the text the repair makes of the source.
+    #[test]
+    fn repair_assembled_entity_is_caught_across_brackets() {
+        let parser = parser(true);
+        let mut read = Incremental::default();
+        let a = format!(
+            "See https://a。b\n\n~~~rs\na\n~~~\n&#{}xFDD0",
+            "[".repeat(16)
+        );
+        assert_eq!(
+            read.parse(&parser, &shared(&a)).document(),
+            parse_whole(&parser, &a),
+            "before the semicolon"
+        );
+        let b = format!("{a};");
+        assert_eq!(
+            read.parse(&parser, &shared(&b)).document(),
+            parse_whole(&parser, &b),
+            "semicolon appended"
+        );
+    }
+
+    /// What the repair deletes also assembles URL starts the preprocessing
+    /// inserts at: `http:[//` reads as `http://`, `www[.` as `www.`.
+    #[test]
+    fn repair_assembled_url_starts_are_coupling_triggers() {
+        let parser = parser(true);
+        for tail in ["http:[//a。b", "www[.a。b"] {
+            let mut read = Incremental::default();
+            let first = "A\u{fdd0}B.\n\n```rs\na\n```\n";
+            assert_eq!(
+                read.parse(&parser, &shared(first)).document(),
+                parse_whole(&parser, first),
+                "{tail}: prefix"
+            );
+            let text = format!("{first}{tail}");
+            assert_eq!(
+                read.parse(&parser, &shared(&text)).document(),
+                parse_whole(&parser, &text),
+                "{tail}: assembled"
+            );
+        }
+    }
+
+    /// A fence at the text start, or one interrupting a paragraph, is
+    /// tracked by the probe: its closing fence never reads as a new
+    /// opening one and the large table behind it keeps its probe.
+    #[test]
+    fn leading_and_interrupting_fences_do_not_hide_a_table_probe() {
+        use super::super::LONGEST_PARSE;
+        let leading = format!("~~~rs\nx\n\n~~~\n\n{}", table(5_000));
+        let interrupting = format!("Intro.\n~~~rs\nx\n\n~~~\n\n{}", table(5_000));
+        for source in [leading, interrupting] {
+            assert!(source.len() > 2 * STEP);
+            for streaming in [false, true] {
+                let parser = parser(streaming);
+                let whole = parse_whole(&parser, &source);
+                LONGEST_PARSE.with(|longest| longest.set(0));
+                let document = super::super::parse(&parser, &source);
+                assert_eq!(document, whole, "streaming {streaming}");
+                let longest = LONGEST_PARSE.with(|longest| longest.get());
+                assert!(
+                    longest <= 4 * STEP,
+                    "streaming {streaming}: one parse read {longest} of {} bytes",
+                    source.len()
+                );
+            }
+        }
+    }
+
+    /// A fence the scan cannot confirm (a closing fence at the scan's
+    /// start, or one indented into a list item) does not hide the large
+    /// table behind it.
+    #[test]
+    fn unconfirmed_fences_do_not_hide_a_table_probe() {
+        use super::super::LONGEST_PARSE;
+        for source in [
+            format!("Intro.\n\n~~~rs\nx\n~~~\n\n{}", table(5_000)),
+            format!("- ~~~rs\n  x\n  ~~~\n\n{}", table(5_000)),
+        ] {
+            for streaming in [false, true] {
+                let parser = parser(streaming);
+                let whole = parse_whole(&parser, &source);
+                LONGEST_PARSE.with(|longest| longest.set(0));
+                let document = super::super::parse(&parser, &source);
+                assert_eq!(document, whole, "streaming {streaming}");
+                let longest = LONGEST_PARSE.with(|longest| longest.get());
+                assert!(
+                    longest <= 4 * STEP,
+                    "streaming {streaming}: one parse read {longest} of {} bytes",
+                    source.len()
+                );
+                // The fragmented shape of the first case: the closing
+                // fence arrives at the start of a scan.
+                let mut read = Incremental::default();
+                let first = source.find("~~~\n\n").unwrap_or(0);
+                if first > 0 && first < source.len() {
+                    // Cut right before the closing fence: it arrives at
+                    // the start of a scan.
+                    let text = source[..first].to_string();
+                    assert_eq!(
+                        read.parse(&parser, &shared(&text)).document(),
+                        parse_whole(&parser, &text),
+                        "fragmented prefix"
+                    );
+                    LONGEST_PARSE.with(|longest| longest.set(0));
+                    assert_eq!(
+                        read.parse(&parser, &shared(&source)).document(),
+                        whole,
+                        "fragmented whole"
+                    );
+                    let longest = LONGEST_PARSE.with(|longest| longest.get());
+                    assert!(
+                        longest <= 4 * STEP,
+                        "streaming {streaming}: fragmented read parsed {longest} at once",
+                    );
+                }
+            }
+        }
+    }
+
+    /// The scan's tail rolls over the old tail and the new text together:
+    /// a sequence split byte by byte over appends is still caught.
+    #[test]
+    fn coupling_tail_rolls_over_single_byte_appends() {
+        let parser = parser(true);
+        let mut read = Incremental::default();
+        let a = "See https://a。b\n\n```rs\na\n```\n&#xFD";
+        assert_eq!(
+            read.parse(&parser, &shared(a)).document(),
+            parse_whole(&parser, a),
+            "prefix"
+        );
+        let b = format!("{a}D");
+        assert_eq!(
+            read.parse(&parser, &shared(&b)).document(),
+            parse_whole(&parser, &b),
+            "one byte"
+        );
+        let c = format!("{a}D0;");
+        assert_eq!(
+            read.parse(&parser, &shared(&c)).document(),
+            parse_whole(&parser, &c),
+            "completed"
+        );
+    }
+
+    /// A junction window cut inside a wide character still scans its valid
+    /// prefix: the `://` in it is not lost with the cut bytes.
+    #[test]
+    fn junction_cut_in_a_wide_character_keeps_its_valid_prefix() {
+        let parser = parser(true);
+        let mut read = Incremental::default();
+        let a = "A\u{fdd0}B.\n\n```rs\na\n```\nhttp:";
+        assert_eq!(
+            read.parse(&parser, &shared(a)).document(),
+            parse_whole(&parser, a),
+            "prefix"
+        );
+        let b = format!("{a}//a{}。b", "x".repeat(12));
+        assert_eq!(
+            read.parse(&parser, &shared(&b)).document(),
+            parse_whole(&parser, &b),
+            "wide character at the cut"
+        );
+    }
+
+    fn blanked_code(start: &str) -> String {
+        let mut source = format!("{start}```rust\n");
+        for _ in 0..3_000 {
             source.push_str("    value += compute();\n\n");
         }
         for _ in 0..4_500 {
             source.push_str("    xx += 1;\n");
         }
         source.push_str("```\n");
+        source
+    }
+
+    /// Blank lines inside a strict fenced block are no boundaries either:
+    /// its checkpoint reads the completed lines without parsing them again.
+    #[test]
+    fn blanked_strict_code_uses_checkpoint() {
+        use super::super::PARSED_BYTES;
+        let source = blanked_code("Intro.\n\n");
         assert!(source.len() > 2 * STEP, "{} bytes", source.len());
         for streaming in [false, true] {
             let parser = parser(streaming);
@@ -2678,6 +3967,58 @@ mod tests {
                 parsed <= 4 * source.len(),
                 "streaming {streaming}: parses read {parsed} of {} bytes in all",
                 source.len()
+            );
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                whole,
+                "streaming {streaming}"
+            );
+            assert!(
+                read.prefix.code.is_some(),
+                "streaming {streaming}: the strict block did not checkpoint"
+            );
+        }
+    }
+
+    /// Blank lines inside a fenced block are no boundaries. This block is
+    /// outside the strict checkpoint shape (its byte-order mark needs the
+    /// general parser), so probing behind the exponential scan must not turn
+    /// the parse attempts back into a linear walk of the block.
+    #[test]
+    fn blanked_code_keeps_exponential_backoff() {
+        use super::super::PARSED_BYTES;
+        let source = blanked_code("\u{feff}");
+        assert!(source.len() > 2 * STEP, "{} bytes", source.len());
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            assert!(
+                matches!(whole.blocks.as_slice(), [Block::CodeBlock(_)]),
+                "streaming {streaming}: {:?}",
+                whole.blocks
+            );
+            PARSED_BYTES.with(|bytes| bytes.set(0));
+            assert_eq!(super::super::parse(&parser, &source), whole);
+            let parsed = PARSED_BYTES.with(|bytes| bytes.get());
+            assert!(
+                parsed > source.len(),
+                "streaming {streaming}: no intermediate boundary was parsed"
+            );
+            assert!(
+                parsed <= 4 * source.len(),
+                "streaming {streaming}: parses read {parsed} of {} bytes in all",
+                source.len()
+            );
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                whole,
+                "streaming {streaming}"
+            );
+            assert!(
+                read.prefix.code.is_none(),
+                "streaming {streaming}: the byte-order mark entered the strict checkpoint"
             );
         }
     }
@@ -2719,10 +4060,10 @@ mod tests {
         assert_eq!(after_blank("a\n\nc", 0), None);
         let table_text = "One.\n\nTwo.\n\n| a |\n|---|\n| 1 |\n";
         assert_eq!(
-            table_probe(table_text, 0, table_text.len()),
+            block_probe(table_text, 0, table_text.len()),
             Some(table_text.find("|---|").unwrap())
         );
-        assert_eq!(table_probe("One.\n\nTwo.\n\nThree.\n", 0, 24), None);
+        assert_eq!(block_probe("One.\n\nTwo.\n\nThree.\n", 0, 24), None);
         let parser = parser(false);
         let typical = TYPICAL.repeat(4);
         let step = typical.len() / 3;
@@ -3469,6 +4810,10 @@ mod tests {
             ("one table, 20,000 rows".to_owned(), table(20_000)),
             ("one list, 20,000 items".to_owned(), list(20_000)),
             ("one code block, 20,000 lines".to_owned(), program(20_000)),
+            (
+                "short code, then 20,000 rows".to_owned(),
+                format!("Intro.\n\n```rust\nshort();\n```\n\n{}", table(20_000)),
+            ),
         ]);
         for (name, source) in cases {
             let time = |read: &dyn Fn() -> Document| {

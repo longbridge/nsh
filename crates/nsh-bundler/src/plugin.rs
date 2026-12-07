@@ -18,7 +18,10 @@ use rolldown::{
     },
 };
 
-use crate::compile::{NativeModules, compile_native};
+use crate::{
+    compile::{Instrumentation, NativeModules, compile_native},
+    coverage,
+};
 
 /// Compiles the app's modules with nsh's JSX compiler against the native
 /// modules (kept as imports) and loads its assets.
@@ -40,6 +43,7 @@ pub(crate) struct NshPlugin {
     /// Development bundle with hot module replacement: components and
     /// contexts of app modules are registered with the hot runtime.
     pub(crate) hot: bool,
+    pub(crate) coverage: Option<coverage::Modules>,
     /// The app's themes (`nsh.json`).
     pub(crate) tailwind: Arc<ThemeSetup>,
     /// The entry module (it sets up the themes), canonical.
@@ -548,6 +552,14 @@ impl Plugin for NshPlugin {
         if spec == APP_MODULE && !self.tailwind.app.is_empty() {
             return Ok(Some(HookResolveIdOutput::from_id(APP_ID)));
         }
+        if spec.starts_with(coverage::PREFIX)
+            && self
+                .coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.sources.lock().unwrap().contains_key(spec))
+        {
+            return Ok(Some(HookResolveIdOutput::from_id(format!("\0{spec}"))));
+        }
         if self.modules.contains(spec) {
             // Hot factories keep external import() expressions. Preloading
             // their namespaces would turn an optional native API into an
@@ -638,6 +650,16 @@ impl Plugin for NshPlugin {
     }
 
     async fn load(&self, _cx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if let Some(coverage) = &self.coverage
+            && let Some(spec) = args.id.strip_prefix('\0')
+            && let Some(code) = coverage.sources.lock().unwrap().get(spec).cloned()
+        {
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(ModuleType::Js),
+                ..Default::default()
+            }));
+        }
         if args.id == I18N_ID
             && let Some(json) = &self.tailwind.i18n
         {
@@ -655,8 +677,12 @@ impl Plugin for NshPlugin {
             // The release the app is built for (`target`) comes first, before
             // any module of the app runs; `setup`'s fifth argument hands over
             // the app's information. A runtime that predates either ignores it.
+            // `target` is called without the namespace as its receiver and
+            // `setup` is a named import, so the bundler still sees which
+            // exports of `nsh:rt` the app uses and links its modules on demand:
+            // a namespace receiver takes `nsh:rt` whole (#4085).
             let code = format!(
-                "import * as rt from \"nsh:rt\";\nrt.target?.({:?});\nrt.setup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup(null, null, null, null, {});",
                 TARGET,
                 serde_json::Value::String(self.tailwind.app.clone())
             );
@@ -758,7 +784,23 @@ impl Plugin for NshPlugin {
         // A module that reads `import.meta` gets its own URL (`metaUrl`).
         // (JSON, text and CSS modules are not code, whatever they say.)
         let meta = script && args.code.contains("import.meta");
-        if !(jsx_module || entry || self.hot && script || meta) {
+        let covered = self
+            .coverage
+            .as_ref()
+            .filter(|_| script || jsx_module)
+            .and_then(|coverage| coverage.path(path).map(|path| (coverage, path)));
+        let compile_in_nsh = jsx_module || entry || self.hot && script || meta;
+        if !compile_in_nsh && covered.is_none() {
+            // Rolldown compiles it; its imports and re-exports of native
+            // modules are checked all the same.
+            if script {
+                let source_type = match args.module_type {
+                    ModuleType::Ts => SourceType::ts(),
+                    _ => SourceType::mjs(),
+                };
+                crate::compile::check_module(source_type, args.code, &self.modules)
+                    .map_err(|detail| self.fail(path, &detail))?;
+            }
             return Ok(None);
         }
         let hot_key = self.hot.then(|| self.rel(path));
@@ -776,16 +818,34 @@ impl Plugin for NshPlugin {
             }
         }
         let prologue = if entry { self.prologue() } else { None };
+        let mut points = Vec::new();
+        let specifier = covered
+            .as_ref()
+            .map(|(_, path)| format!("{}{path}", coverage::PREFIX));
+        let instrumentation = match &specifier {
+            Some(specifier) => Instrumentation::Coverage {
+                module: specifier,
+                points: &mut points,
+                // Rolldown accepts a top-level return in the scripts it parses.
+                allow_top_level_return: !compile_in_nsh,
+            },
+            None => Instrumentation::Build {
+                hot_key: hot_key.as_deref(),
+            },
+        };
         let compiled = compile_native(
             path,
             source_type,
             args.code,
             prologue.as_deref(),
-            hot_key.as_deref(),
+            instrumentation,
             Some(&self.rel(path)),
             &self.modules,
         )
         .map_err(|detail| self.fail(path, &detail))?;
+        if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
+            coverage.add(specifier, &path, &points);
+        }
         if !compiled.destructured.is_empty() {
             let rel = self.rel(path);
             for d in &compiled.destructured {
@@ -932,9 +992,21 @@ mod tests {
         for development in [true, false] {
             let code = bundle(&options(development)).unwrap().code;
             // Quoted as the minifier quotes it (`"…"` or `` `…` ``).
-            let target = code.find(".target?.(").expect(&code);
-            assert_eq!(&code[target + 11..][..TARGET.len()], TARGET, "{code}");
-            assert!(target < code.find("setup(").expect(&code), "{code}");
+            let target = code.find(".target)?.(").expect(&code);
+            assert_eq!(&code[target + 12..][..TARGET.len()], TARGET, "{code}");
+            let setup = code.find("(null,").or_else(|| code.find("(null, "));
+            assert!(target < setup.expect(&code), "{code}");
+            // Only the exports called are used: `nsh:rt` taken whole would
+            // need a looser CSP on the web (#4085).
+            let mut uses = crate::natives::NativeUse::default();
+            uses.add(&code, |s| s == "nsh:rt");
+            assert!(
+                matches!(
+                    uses.imports.get("nsh:rt"),
+                    Some(crate::natives::Imported::Names(_))
+                ),
+                "{code}"
+            );
         }
         assert_eq!(
             development,

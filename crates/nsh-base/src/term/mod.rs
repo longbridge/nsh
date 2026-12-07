@@ -204,6 +204,10 @@ struct SinkText {
     /// was sent before it is never erased (an input method rewriting more
     /// than its composition, a suggestion for the whole input).
     composed_from: usize,
+    /// The input is being emptied after a line was sent
+    /// ([`Term::clear_input`]): its next change is that reset, not an
+    /// edit for the program.
+    clearing: bool,
 }
 
 /// What erases a character before the cursor (the Backspace key's byte).
@@ -261,12 +265,27 @@ impl SinkText {
     }
 
     /// The input's committed text is `text`: what the program does not
-    /// have yet. The input is never emptied (setting its text would end a
-    /// composition), so its text grows as the user types (the keys that
-    /// delete are bound and send their bytes); a text that does not start
-    /// with what was sent (a character deleted natively, the platform's
-    /// own reset) sends what follows the part they share.
+    /// have yet. A hardware key that deletes is bound and sends its bytes;
+    /// a software keyboard's Delete edits the text, a backspace for each
+    /// character taken off its end. Any other text that does not start
+    /// with what was sent (the platform's own reset) sends what follows
+    /// the part they share.
     fn commit(&mut self, text: &str) -> String {
+        // The emptying lands as a change that drops the line (what was
+        // typed after it was sent already); typing before it lands goes on
+        // as usual.
+        if self.clearing && !text.starts_with(self.sent.as_str()) {
+            self.clearing = false;
+            text.clone_into(&mut self.sent);
+            return String::new();
+        }
+        // A software keyboard's Delete edits the text natively: one
+        // backspace for each character it took off the end.
+        if text.len() < self.sent.len() && self.sent.starts_with(text) {
+            let removed = self.sent[text.len()..].chars().count();
+            text.clone_into(&mut self.sent);
+            return std::iter::repeat_n(BACKSPACE, removed).collect();
+        }
         let shared: usize = self
             .sent
             .chars()
@@ -390,8 +409,22 @@ impl Term {
     fn clear_input(&self) {
         let typed = self.sink_text.borrow().sent.encode_utf16().count() as u32;
         if typed > 0 {
+            self.sink_text.borrow_mut().clearing = true;
             self.sink.set_selection(0, typed);
             self.sink.insert_text("");
+        }
+    }
+
+    /// A key the hidden input reported (a software keyboard's Delete on an
+    /// empty input changes no text): a Backspace there erases on the
+    /// program's side, unless it edits a composition.
+    fn sink_key(&self, key: &str) {
+        let empty = {
+            let sink = self.sink_text.borrow();
+            sink.sent.is_empty() && !sink.composing
+        };
+        if key == "Backspace" && empty {
+            self.send(&BACKSPACE.to_string());
         }
     }
 
@@ -456,6 +489,32 @@ fn font_family(family: Option<SharedString>) -> SharedString {
         .unwrap_or_else(|| "monospace".into())
 }
 
+/// How much the core grows the terminal's font sizes: the user's text size
+/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
+fn text_scale() -> f32 {
+    match crate::terminal::is_terminal() {
+        true => 1.0,
+        false => nsh_core::element::font_scale(),
+    }
+}
+
+fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
+    if frame.size.width.0 <= 0.0
+        || frame.size.height.0 <= 0.0
+        || cell_width.0 <= 0.0
+        || line_height.0 <= 0.0
+    {
+        return;
+    }
+    let cols = (frame.size.width.0 / cell_width.0)
+        .floor()
+        .clamp(1.0, u16::MAX as f32) as u16;
+    let rows = (frame.size.height.0 / line_height.0)
+        .floor()
+        .clamp(1.0, u16::MAX as f32) as u16;
+    term.resize(TerminalSize::new(cols, rows));
+}
+
 /// A terminal: a program's output drawn with the platform's text engine,
 /// the user's keys sent back to it. It owns the emulation, the scrollback
 /// (scrolled like a list, following the end while the user is there), the
@@ -492,12 +551,17 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     term.bind_keys();
 
     let family = move || font_family(props.font_family.get());
-    let font = computed(move || font_css(&family(), props.font_size.get()));
-    let cell_width = computed(move || {
-        let css = font_css(&family(), props.font_size.get());
-        measure_text(&css, "0000000000") / 10.0
-    });
-    let lh = move || props.line_height.get();
+    let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
+    let cell_width = computed(move || measure_text(&font.get(), "0000000000") / 10.0);
+    let lh = computed(move || crate::terminal::row_height(props.line_height.get() * text_scale()));
+
+    {
+        let term = term.clone();
+        effect(move || {
+            let (cw, lh) = (cell_width.get(), lh.get());
+            fit_cells(&term, term.rows_frame.get_untracked(), cw, lh);
+        });
+    }
 
     let count = {
         let term = term.clone();
@@ -507,11 +571,11 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         }
     };
     let row_term = term.clone();
-    let rows = virtual_list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, at)
+    let rows = list(count, move |at| {
+        row(row_term.clone(), props, font, cell_width, lh, at)
     })
     .alignment(ListAlignment::Bottom)
-    .estimated_item_size(props.line_height.get_untracked());
+    .estimated_item_size(lh.get_untracked());
 
     let (layout_term, press_term) = (term.clone(), term.clone());
     view()
@@ -532,16 +596,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     if layout_term.rows_frame.get_untracked() != *b {
                         layout_term.rows_frame.set(*b);
                     }
-                    let (cw, lh) = (
+                    fit_cells(
+                        &layout_term,
+                        *b,
                         cell_width.get_untracked(),
-                        props.line_height.get_untracked(),
+                        lh.get_untracked(),
                     );
-                    if cw.0 <= 0.0 || lh.0 <= 0.0 {
-                        return;
-                    }
-                    let cols = (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let rows = (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    layout_term.resize(TerminalSize::new(cols, rows));
                 }),
         )
         .child(sink(term, props, cell_width, lh))
@@ -553,6 +613,7 @@ fn row(
     props: TerminalProps,
     font: Memo<String>,
     cell_width: Memo<Points>,
+    lh: Memo<Points>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -598,7 +659,7 @@ fn row(
     });
     let backgrounds = line;
     view()
-        .h(move || Length::from(props.line_height.get()))
+        .h(move || Length::from(lh.get()))
         .justify_center()
         // The cells' backgrounds fill the whole row, as a terminal's do
         // (a span's background would only cover the glyphs' ink).
@@ -660,6 +721,7 @@ fn row(
                         .map(|(i, part)| {
                             text("")
                                 .select_text()
+                                .whitespace_nowrap()
                                 .when(i > 0, |t| t.continues_text(true))
                                 .absolute()
                                 .left(px(part.x))
@@ -909,9 +971,10 @@ fn sink(
     term: Term,
     props: TerminalProps,
     cell_width: Memo<Points>,
-    lh: impl Fn() -> Points + 'static,
+    lh: Memo<Points>,
 ) -> impl IntoElement {
-    let (change, compose, paste, focus, blur, submit) = (
+    let (change, compose, paste, focus, blur, submit, key) = (
+        term.clone(),
         term.clone(),
         term.clone(),
         term.clone(),
@@ -928,7 +991,7 @@ fn sink(
             term.rev.get();
             let at = term.emu.borrow().cursor_position();
             let frame = term.rows_frame.get();
-            let lh = props.line_height.get();
+            let lh = lh.get();
             let rows = term.size.get().unwrap_or_default().rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
@@ -943,7 +1006,7 @@ fn sink(
         .left(move || Length::from(place.get().x))
         .top(move || Length::from(place.get().y))
         .w(px(1.0))
-        .h(move || Length::from(lh()))
+        .h(move || Length::from(lh.get()))
         .pointer_events(PointerEvents::None)
         .p_0()
         .border(px(0.0))
@@ -976,6 +1039,7 @@ fn sink(
             compose.sink_composed(c, props.send_composing.get_untracked())
         })
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
+        .on_key_press(move |k: &str| key.sink_key(k))
         .on_submit(move |_: &str| {
             submit.send("\r");
             submit.clear_input();
@@ -1122,11 +1186,27 @@ mod tests {
         );
         // The input emptied, then typed into again.
         assert_eq!(sent(&[Change("ab"), Change("c")]), ["ab", "c"]);
-        // A change that only deletes sends nothing (the key sent its bytes).
+        // A software keyboard's Delete edits the text natively: a
+        // backspace for each character it took off.
         assert_eq!(
-            sent(&[Change("ab"), Change("a"), Change("ac")]),
-            ["ab", "c"]
+            sent(&[Change("ab"), Change("a"), Change("ac"), Change("")]),
+            ["ab", "\u{7f}", "c", "\u{7f}\u{7f}"]
         );
+    }
+
+    #[test]
+    fn the_inputs_emptying_after_a_line_sends_nothing() {
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ls"), "ls");
+        sink.clearing = true;
+        // Typed before the emptying landed.
+        assert_eq!(sink.changed("lsa"), "a");
+        // The emptying: the line dropped, what follows was sent.
+        assert_eq!(sink.changed("a"), "");
+        // Deleting afterwards reaches the program again.
+        assert_eq!(sink.changed(""), "\u{7f}");
+        sink.clearing = true;
+        assert_eq!(sink.changed(""), "");
     }
 
     #[test]

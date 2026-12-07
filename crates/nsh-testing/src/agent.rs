@@ -114,6 +114,12 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// (the gallery's home at 640x480 needs about 30) takes many.
 const SCROLLS_INTO_VIEW: usize = 100;
 
+/// How far from its window's origin, in points, a view in an overlay shown
+/// beyond its window counts as on screen: farther than any display reaches,
+/// so only its scroll views hide it (the core keeps the overlay on the
+/// window's display).
+const BEYOND_ROOT_REACH: f32 = 100_000.0;
+
 /// What a host's app shows, as test steps see it: the batches the host
 /// applied and the errors the app reported.
 #[derive(Default)]
@@ -289,6 +295,17 @@ impl Model {
     /// host hands the engine back once it started
     /// ([`Model::engine_started`]).
     pub fn set_up_engine(&self, config: &mut nsh_engine::EngineConfig) {
+        // The views of the app it replaces are gone: an app reloaded in a
+        // development session starts on a fresh screen, in the same window.
+        // Before the engine starts, not once it has: a host whose engine
+        // runs on the host's own thread (the web's) gets the app's first batch
+        // while starting it.
+        {
+            let mut state = self.lock();
+            if state.batches > 0 {
+                state.screen = state.screen.restarted();
+            }
+        }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
         config.network = Some(Arc::new(forward::ForwardNetwork {
@@ -348,14 +365,6 @@ impl Model {
     /// The engine [`Model::set_up_engine`] set up started: the test moves
     /// its clock through it.
     pub fn engine_started(&self, engine: nsh_engine::EngineControl) {
-        // The views of the app it replaced are gone: an app reloaded in a
-        // development session starts on a fresh screen, in the same window.
-        {
-            let mut state = self.lock();
-            if state.batches > 0 {
-                state.screen = state.screen.restarted();
-            }
-        }
         if let Some(setup) = &mut *self.setup.lock().unwrap_or_else(|e| e.into_inner()) {
             // A test's steps reach every view of a page, below its fold
             // too, as the headless driver's do; an attached session leaves
@@ -404,12 +413,19 @@ impl Model {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            engine.advance_clock(by, move || {
+            let advance = engine.advance_clock_withdrawable(by, move || {
                 let _ = tx.send(());
             });
             rx.recv_timeout(CLOCK_TIMEOUT).map_err(|_| {
+                // Withdrawn, a move the engine has not taken up yet cannot
+                // move the clock later, under the next change.
+                let late = if advance.withdraw() {
+                    ""
+                } else {
+                    " (it may still get there later)"
+                };
                 format!(
-                    "the app's clock did not get there in {} s",
+                    "the app's clock did not get there in {} s{late}",
                     CLOCK_TIMEOUT.as_secs()
                 )
             })
@@ -460,6 +476,19 @@ pub struct Activity {
     pub since_last: Option<Duration>,
 }
 
+/// Waits until `engine` ran what was sent to it before this call (an
+/// event, an answer) and submitted the batches it made, `timeout` at most:
+/// messages reach the engine in order, so its flush answers after them.
+/// False when the timeout ran out (the engine is busy, or stopped).
+#[cfg(not(target_arch = "wasm32"))]
+fn engine_flushed(engine: &nsh_engine::EngineControl, timeout: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.flush(move |_| {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(timeout).is_ok()
+}
+
 /// The app as an [`Agent`] sees it: the host's [`Model`] (the agent runs on
 /// the host), or one asked about through the host ([`RemoteScene`]: the
 /// web, whose agent runs in `nsh`).
@@ -477,6 +506,12 @@ pub trait Scene: Send + Sync {
             }
         }
     }
+    /// Waits until the engine handled everything sent to it so far (the
+    /// events the step's input made) and submitted the batches that made,
+    /// `timeout` at most. A scene without the engine at hand (the web's,
+    /// asked through the host) returns at once, leaving the step to the
+    /// quiet window.
+    fn engine_caught_up(&self, _timeout: Duration) {}
     /// The app's errors since the last time, taken.
     fn take_errors(&self) -> Result<Vec<String>, String>;
     /// The semantic text of a composite input, when its native field is a sink.
@@ -594,6 +629,13 @@ pub trait Scene: Send + Sync {
         let _ = id;
         Ok(nsh_core::ROOT_ID)
     }
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        let _ = id;
+        Ok(false)
+    }
 }
 
 impl Scene for Model {
@@ -621,6 +663,9 @@ impl Scene for Model {
     fn window_of(&self, id: NodeId) -> Result<NodeId, String> {
         Ok(self.lock().screen.window_of(id))
     }
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        Ok(self.lock().screen.beyond_root(id))
+    }
     fn canvas_node(&self, selector: &str) -> Result<Option<(NodeId, Point<Points>)>, String> {
         Ok(self.lock().screen.canvas_node(&Selector::parse(selector)?))
     }
@@ -636,6 +681,23 @@ impl Scene for Model {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
         })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn engine_caught_up(&self, timeout: Duration) {
+        let engine = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|setup| setup.engine.clone());
+        if let Some(engine) = engine
+            && !engine_flushed(&engine, timeout)
+        {
+            log::info!(
+                "test agent: the engine was still busy after {} ms; the step waits for its batches to stop",
+                timeout.as_millis()
+            );
+        }
     }
     fn wait_for_batch(&self, seen: u64, timeout: Duration) {
         let state = self.lock();
@@ -1328,7 +1390,7 @@ pub trait Native: Send + Sync {
     /// ends with nothing committed.
     fn compose(&self, text: &str) -> Result<(), String> {
         let _ = text;
-        Err("`compose` runs headless and on macOS for now".into())
+        Err("`compose` runs headless, on macOS, iOS and Android for now".into())
     }
     /// Chooses the action of the open context menu (`Menu.popup`) at the
     /// end of `path`: the labels of the submenus on the way, then its own.
@@ -2298,6 +2360,13 @@ impl Agent {
                 _ => id,
             };
             let at = self.scroll_into_view(view, selector)?;
+            // A match the core draws without a native view of its own (a
+            // cell's text in a row) is pressed at its middle as laid out,
+            // not at the middle of the view that takes the press.
+            let at = match inner {
+                Some(_) if view == id => self.drawn_match_center(id, selector).unwrap_or(at),
+                _ => at,
+            };
             if matches!(target, PickTarget::Input) {
                 // Scrolling can bring the field underneath another view.
                 self.scene.pick(selector, target)?;
@@ -2319,6 +2388,20 @@ impl Agent {
                 )
             })?;
         Ok((text, at.center()))
+    }
+
+    /// The middle of what `selector` matches as laid out, when it lies in
+    /// view `id` on screen (the view a press of it goes to).
+    fn drawn_match_center(&self, id: NodeId, selector: &str) -> Option<Point<Points>> {
+        let layout = self.scene.layout(selector).ok().flatten()?;
+        if layout.hidden || layout.width <= 0.0 || layout.height <= 0.0 {
+            return None;
+        }
+        let at = point(
+            px(layout.x + layout.width / 2.0),
+            px(layout.y + layout.height / 2.0),
+        );
+        self.native.bounds(id)?.contains(&at).then_some(at)
     }
 
     /// The middle of view `id` on screen, scrolled into view first when it
@@ -2373,6 +2456,20 @@ impl Agent {
             .window_size(window_root)
             .unwrap_or_else(|| self.native.viewport());
         let window = Bounds::new(Point::new(Points(0.0), Points(0.0)), window);
+        // An overlay shown beyond its window (a desktop's popup window) is
+        // where the core placed it on the display, whatever the window's
+        // bounds: only its scroll views hide what is in it.
+        let window = if self.scene.beyond_root(id)? {
+            Bounds::new(
+                Point::new(Points(-BEYOND_ROOT_REACH), Points(-BEYOND_ROOT_REACH)),
+                Size::new(
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                ),
+            )
+        } else {
+            window
+        };
         // Where a scroll view shows its content: its bounds clear of what
         // draws over its edges ([`Native::scroll_insets`]). A view under
         // those is hidden as one outside it is, and a finger scrolling it
@@ -2920,6 +3017,14 @@ impl Agent {
     /// fails if it threw meanwhile.
     fn settled(&self) -> Result<(), String> {
         self.clear_quiet();
+        // The input the step gave the app was sent to the engine, but the
+        // engine may take longer than the quiet window to handle it (JS of
+        // a debug build on a busy machine): a window that starts before it
+        // is done ends the step before its batch came. The window starts
+        // once the engine handled what was sent and submitted its batches;
+        // what is left is the platform applying them, and what the app
+        // does by itself after.
+        self.scene.engine_caught_up(SETTLE);
         let start = Instant::now();
         // When an animation last ran or a window last waited to show: what
         // it ends with (a screen popped once it slid out, what a window
@@ -3144,6 +3249,8 @@ mod tests {
         bar: f32,
         /// Where each press landed, down the window.
         pressed: Arc<Mutex<Vec<f32>>>,
+        /// Where each press landed, across the window.
+        pressed_x: Arc<Mutex<Vec<f32>>>,
     }
 
     impl Page {
@@ -3188,6 +3295,7 @@ mod tests {
         }
         fn press(&self, at: Point<Points>) {
             self.pressed.lock().unwrap().push(at.y.0);
+            self.pressed_x.lock().unwrap().push(at.x.0);
         }
         fn long_press(&self, _: Point<Points>, _: Duration) {}
         fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -3417,6 +3525,53 @@ mod tests {
     }
 
     #[test]
+    fn a_press_of_a_text_drawn_without_a_native_view_lands_on_the_text() {
+        use nsh_core::{MountItem, ViewKind};
+        // A row that takes presses, with a cell's text the core draws in
+        // it (no native view, as a data table's): a press of the text goes
+        // to its middle, not to the row's.
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: 4,
+                    child: 5,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 5,
+                    frame: Bounds::new(point(px(200.0), px(0.0)), size(px(60.0), px(40.0))),
+                },
+                MountItem::Text {
+                    id: 5,
+                    text: Arc::new(nsh_core::AttributedText {
+                        text: "Oslo".into(),
+                        ..Default::default()
+                    }),
+                    layout: nsh_core::TextLayout(Arc::new(())),
+                    content: Bounds::default(),
+                },
+            ],
+        });
+        let page = Page {
+            target: 0.0,
+            ..Page::default()
+        };
+        let (pressed, pressed_x) = (page.pressed.clone(), page.pressed_x.clone());
+        let agent = Agent::new(model, Box::new(page));
+        let outcome = agent.take(TestStep::Press {
+            selector: "text:Oslo".into(),
+        });
+        assert!(matches!(outcome, StepOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(*pressed_x.lock().unwrap(), vec![230.0]);
+        assert_eq!(*pressed.lock().unwrap(), vec![20.0]);
+    }
+
+    #[test]
     fn layout_places_a_view_where_its_natively_scrolled_scroll_view_shows_it() {
         use nsh_core::{MountItem, ViewProps};
         // The scroll view was scrolled down 200 points natively (a wheel, a
@@ -3562,6 +3717,41 @@ mod tests {
             "{outcome:?}"
         );
         assert!(pressed.is_empty());
+    }
+
+    #[test]
+    fn an_app_keeps_the_batch_it_sends_while_its_engine_starts() {
+        // The web's engine runs on the page's thread: a Rust app's first
+        // batch comes while the engine starts, before the host hands the
+        // engine over. The views of the app before it are gone; its own
+        // stay (#4087).
+        let model = Model::default();
+        let first = |_: &Model| {
+            let (engine, batches) =
+                crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+            let batch = batches
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (engine, batch)
+        };
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let (old, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(old.control());
+        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        // The app reloads: the next engine's first batch comes before it
+        // started, as on the web.
+        model.set_up_engine(&mut config);
+        let (new, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(new.control());
+        let texts = model.texts().unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Count: 0").count(),
+            1,
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -4068,6 +4258,8 @@ mod tests {
         inner: Arc<Model>,
         waits: std::sync::atomic::AtomicUsize,
         manual_clock: bool,
+        /// The app's engine, as a host's model has it once it started.
+        engine: Option<EngineControl>,
     }
 
     impl CountingScene {
@@ -4076,7 +4268,13 @@ mod tests {
                 inner,
                 waits: std::sync::atomic::AtomicUsize::new(0),
                 manual_clock,
+                engine: None,
             }
+        }
+
+        fn with_engine(mut self, engine: EngineControl) -> Self {
+            self.engine = Some(engine);
+            self
         }
 
         fn take_waits(&self) -> usize {
@@ -4087,6 +4285,11 @@ mod tests {
     impl Scene for CountingScene {
         fn activity(&self) -> Result<Activity, String> {
             self.inner.activity()
+        }
+        fn engine_caught_up(&self, timeout: Duration) {
+            if let Some(engine) = &self.engine {
+                engine_flushed(engine, timeout);
+            }
         }
         fn wait_for_batch(&self, seen: u64, timeout: Duration) {
             self.waits
@@ -4420,6 +4623,61 @@ mod tests {
             Ok(())
         }
         fn quit(&self) {}
+    }
+
+    /// [`Tally`], whose press takes the app longer than the quiet window
+    /// to handle: JS of a debug build on a busy machine.
+    #[component]
+    fn SlowTally() -> impl IntoElement {
+        let count = signal(0_u32);
+        view()
+            .child(text(move || format!("Count: {}", count.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        std::thread::sleep(QUIET * 3);
+                        count.update(|c| *c += 1);
+                    })
+                    .child(text("Add")),
+            )
+    }
+
+    #[test]
+    fn a_step_ends_once_the_engine_handled_its_input() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<SlowTally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let scene =
+            Arc::new(CountingScene::new(model.clone(), false).with_engine(engine.control()));
+        let agent = Agent::new(
+            scene,
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        // Nothing comes back for longer than the quiet window after the
+        // press: the step still ends with what the press made.
+        assert_eq!(
+            agent.take(TestStep::Press {
+                selector: "Add".into(),
+            }),
+            ok
+        );
+        assert_eq!(
+            agent.take(TestStep::Texts),
+            StepOutcome::Done {
+                value: serde_json::json!(["Count: 1", "Add"])
+            }
+        );
+        drop(engine);
     }
 
     #[test]

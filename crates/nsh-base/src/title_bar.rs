@@ -61,7 +61,18 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     // Where the bar is across the window: left edge and width.
     let place = signal((Points::ZERO, Points::ZERO));
     let window = current_window();
-    let area = computed(move || window.title_bar());
+    let area = {
+        let window = window.clone();
+        computed(move || window.title_bar())
+    };
+    // The width of the window the bar is in: its own content, not the
+    // surface's (which follows the app's primary window).
+    let content_width = computed(move || {
+        window
+            .state()
+            .map(|state| state.content_bounds.size.width)
+            .unwrap_or_else(|| nsh_core::prelude::window().width)
+    });
     let measure = move || {
         spawn(async move {
             if let Some(m) = me.measure().await {
@@ -70,9 +81,22 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         });
     };
     // A change of the window's width or of its controls moves the bar.
+    // A platform may report the window's new state (Windows: maximize,
+    // restore) before the surface's new size is laid out, so the bar is
+    // measured again when the laid out size changes and once more on the
+    // next frame: a bar in a fixed-width pane keeps its frame in its
+    // parent, so no `on_layout` of its own corrects a stale place.
     effect(move || {
-        let _ = (nsh_core::prelude::window(), area.get());
+        let _ = (
+            content_width.get(),
+            area.get(),
+            nsh_core::prelude::window().width,
+        );
         untracked(measure);
+        spawn(async move {
+            next_frame().await;
+            measure();
+        });
     });
     // The controls coming into or out of a bar of the same height move
     // its content: in the commit that moves it.
@@ -88,7 +112,7 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     });
     let insets = computed(move || {
         let (left, width) = place.get();
-        title_bar_insets(area.get(), left, width, nsh_core::prelude::window().width)
+        title_bar_insets(area.get(), left, width, content_width.get())
     });
     view()
         .element_ref(&me)

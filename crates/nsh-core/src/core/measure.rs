@@ -3,9 +3,9 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use super::{Core, Key, Kind, NO_KEY, ScrollState, list::ListState};
+use super::{Core, Key, Kind, NO_KEY, list::ListState};
 use crate::{
-    EventPayload, JsonValue, PayloadValue,
+    EventPayload, HeaderSlot, JsonValue, PayloadValue,
     geometry::{Bounds, Point, Points, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
@@ -179,7 +179,7 @@ impl<M: TextEngine> Core<M> {
         }
         let inner = match node.scroll.as_deref() {
             Some(scroll) => {
-                let (sx, sy) = self.content_offset(scroll, node.list.as_deref());
+                let (sx, sy) = self.content_offset(node, scroll);
                 point(
                     Points((p.x.0 + sx) / scroll.zoom),
                     Points((p.y.0 + sy) / scroll.zoom),
@@ -360,13 +360,14 @@ impl<M: TextEngine> Core<M> {
     /// last report, plus the instant scrolls the core sent or queued which
     /// that report does not count yet. An animated scroll not applied yet
     /// has not moved the content; its movement is what the platform
-    /// reports while it runs. The cross axis is the reported one. `list`
-    /// is the node's own list (`None` for a plain scroll view).
+    /// reports while it runs. The cross axis is the reported one. Uses
+    /// `node.list` when `node` is a list (plain scroll views have `None`).
     pub(super) fn content_offset(
         &self,
-        scroll: &ScrollState,
-        list: Option<&ListState>,
+        node: &super::Node,
+        scroll: &super::ScrollState,
     ) -> (f32, f32) {
+        let list = node.list.as_deref();
         // Nothing sent or queued is unreported: what shows is the report.
         // A list keeps the scrolls it issued in its own `pending`.
         if list.is_none_or(ListState::settled)
@@ -384,14 +385,32 @@ impl<M: TextEngine> Core<M> {
             Some(list) => list.shown_offset(reported),
             None => super::list::replay_shown(reported, &scroll.pending),
         };
-        let shown = scroll
-            .asked
-            .as_ref()
-            .map_or(shown, |asked| asked.shown(shown));
+        let shown = scroll.asked.as_ref().map_or(shown, |asked| {
+            asked.shown(shown, super::parent_viewport::scroll_bounds(node))
+        });
         if scroll.horizontal {
             (shown, scroll.offset.1)
         } else {
             (scroll.offset.0, shown)
+        }
+    }
+
+    /// Whether view `key` is a root view of its own, so positions in it do
+    /// not add its ancestors': modals, input accessories and the header
+    /// items a native header places. A screen's drawn `header` slot (no
+    /// native header, as on desktop) is a view in its screen.
+    fn own_root_view(&self, key: Key) -> bool {
+        let n = &self.nodes[key as usize];
+        match n.kind {
+            Kind::Modal | Kind::InputAccessory => true,
+            Kind::HeaderItem => {
+                self.native_header()
+                    || !n
+                        .root
+                        .as_ref()
+                        .is_some_and(|r| r.slot == HeaderSlot::Header)
+            }
+            _ => false,
         }
     }
 
@@ -413,10 +432,7 @@ impl<M: TextEngine> Core<M> {
             let n = &self.nodes[k as usize];
             // Modals (and the views UIKit places) are root views of their
             // own: positions are in them. A screen fills its stack.
-            if matches!(
-                n.kind,
-                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
-            ) {
+            if self.own_root_view(k) {
                 break;
             }
             // Spans and raw text have no view; text attachments are placed
@@ -437,7 +453,7 @@ impl<M: TextEngine> Core<M> {
             // this batch (`Core::content_offset`).
             let parent_node = &self.nodes[parent as usize];
             if let Some(scroll) = parent_node.scroll.as_deref() {
-                let (sx, sy) = self.content_offset(scroll, parent_node.list.as_deref());
+                let (sx, sy) = self.content_offset(parent_node, scroll);
                 x = x * scroll.zoom - sx;
                 y = y * scroll.zoom - sy;
             }
@@ -499,10 +515,7 @@ impl<M: TextEngine> Core<M> {
         let (mut width, mut height) = (size.width.0, size.height.0);
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
-            if matches!(
-                n.kind,
-                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
-            ) {
+            if self.own_root_view(k) {
                 break;
             }
             if n.layout.is_some() && valid(&n.frame) {
@@ -739,7 +752,7 @@ impl<M: TextEngine> Core<M> {
                     x1 = x1.max(sx1);
                     y1 = y1.max(sy1);
                 }
-                if let Some(e) = c.overflow {
+                if let Some(e) = c.rare().overflow {
                     x0 = x0.min(f.origin.x.0 + e.origin.x.0);
                     y0 = y0.min(f.origin.y.0 + e.origin.y.0);
                     x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);
@@ -753,10 +766,10 @@ impl<M: TextEngine> Core<M> {
             out.then_some(rect(x0, y0, x1 - x0, y1 - y0))
         };
         let node = &mut self.nodes[key as usize];
-        if node.overflow == extent {
+        if node.rare().overflow == extent {
             return false;
         }
-        node.overflow = extent;
+        node.set_rare(extent, |r| &mut r.overflow);
         let id = node.id;
         self.mount.push(MountItem::Overflow { id, extent });
         true

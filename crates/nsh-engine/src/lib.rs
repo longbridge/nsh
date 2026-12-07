@@ -83,6 +83,9 @@ pub use nsh_js::BYTECODE_VERSION;
 #[cfg(feature = "js-core")]
 #[doc(hidden)]
 pub use nsh_js::with_inline_root;
+#[cfg(feature = "js-core")]
+#[doc(hidden)]
+pub use nsh_js::{CoverageSink, CoverageSnapshot};
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "js-core")]
 pub use nsh_package as package;
@@ -111,9 +114,16 @@ const ENGINE_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// How often the performance monitor is read for `perfStats()` while it
 /// measures.
 const PERF_STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the performance monitor reads what the app holds (a walk of
+/// the JS heap) when no idle collection read it: an app that only changes
+/// what its nodes show collects nothing.
+const PERF_MEMORY_INTERVAL: Duration = IDLE_GC_LONGEST;
 /// Minimum time between idle cycle collections. QuickJS frees acyclic
 /// garbage immediately; only cycles (such as detached node subtrees, whose
-/// parent/child links reference each other) wait for the collector.
+/// parent/child links reference each other) wait for the collector. The
+/// engine collects only after commits that made or detached nodes
+/// ([`State::nodes_changed_since_gc`]): other garbage holds no native view
+/// and is left to QuickJS's own collections, which run as the heap grows.
 const IDLE_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the engine has had nothing to do (no message, no timer due)
@@ -139,6 +149,13 @@ const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 /// How long after a display frame frames still count as continuous: a few
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
+
+/// How long the loop goes on taking messages already queued before it turns
+/// ([`drive`]): what arrived together is coalesced into one turn, but a
+/// stream of messages each handled more slowly than the next arrives, so
+/// that the queue never empties, no longer holds the turn off (its timers,
+/// its commit, its collection) for as long as the stream lasts.
+const COALESCE_LONGEST: Duration = nsh_core::time::FRAME;
 
 /// The shortest time between two deliveries of mouse motion: a frame at
 /// 120 Hz. Mice report moves far more often (up to 1000 Hz), and a handler
@@ -278,6 +295,8 @@ pub struct Bundle {
     /// `app.json`, the dev server's app info): the engine sets the quit
     /// policy before the app's code runs.
     pub application: Option<nsh_core::desktop::ApplicationOptions>,
+    #[cfg(feature = "js-core")]
+    coverage: Option<CoverageSink>,
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
@@ -411,6 +430,8 @@ impl Bundle {
         Self {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
+            #[cfg(feature = "js-core")]
+            coverage: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -430,6 +451,8 @@ impl Bundle {
         Self {
             code: BundleCode::Source(code),
             source_map: None,
+            #[cfg(feature = "js-core")]
+            coverage: None,
             policy: Policy::default(),
             base_url: None,
             chunks: Arc::default(),
@@ -615,6 +638,13 @@ impl Bundle {
 
 #[cfg(feature = "js-core")]
 impl Bundle {
+    /// Receives the counters when each VM that runs this instrumented bundle stops.
+    #[doc(hidden)]
+    pub fn with_coverage_sink(mut self, sink: Option<CoverageSink>) -> Self {
+        self.coverage = sink;
+        self
+    }
+
     /// The bundle of a verified package: its bytecode when it was compiled
     /// for this runtime (else its source), its source map and its declared
     /// capabilities. What a newer signer wrote that this runtime does not
@@ -1615,14 +1645,29 @@ enum Message {
     /// The platform found no GPU to draw shader views with
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
+    ShaderPipelineRefused(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
     /// Where the root view's anchored overlays may go
     /// ([`EngineControl::set_overlay_area`]).
     OverlayArea(Option<nsh_core::Bounds<Points>>),
+    /// The same for root view `id` ([`EngineControl::set_root_overlay_area`]).
+    RootOverlayArea(NodeId, Option<nsh_core::Bounds<Points>>),
+    /// Root view `id`'s platform places its overlays itself
+    /// ([`EngineControl::set_root_overlay_room`]).
+    RootOverlayRoom(NodeId, Option<Size<Points>>),
+    /// Where the platform placed an overlay ([`EngineControl::set_overlay_placed`]).
+    OverlayPlaced(
+        NodeId,
+        nsh_core::Point<Points>,
+        nsh_core::overlay::Placement,
+        Size<Points>,
+    ),
     /// A press beyond the root view ([`EngineControl::press_beyond_root`]).
     PressBeyondRoot(nsh_core::Point<Points>),
+    /// A press beyond root view `id` ([`EngineControl::press_beyond_root_of`]).
+    PressBeyondRootOf(NodeId, nsh_core::Point<Points>),
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
@@ -1668,12 +1713,16 @@ enum Message {
         url: String,
         handled: bool,
     },
-    /// Moves a manual clock forward by this much, then calls back.
-    Advance(std::time::Duration, Box<dyn FnOnce() + Send>),
+    /// Moves a manual clock forward by this much, then calls back; unless
+    /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
+    Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
-    /// engine is idle and when the next timer is due
-    /// ([`EngineControl::flush_until_due`]).
-    Flush(Box<dyn FnOnce(bool, Option<Instant>) + Send>),
+    /// engine is idle, when the next timer is due and whether it is
+    /// reading a bundled file ([`EngineControl::flush_until_due`]).
+    Flush(Box<dyn FnOnce(bool, Option<Instant>, bool) + Send>),
+    /// Calls back with the core's work so far
+    /// ([`EngineControl::work_counts`]).
+    WorkCounts(Box<dyn FnOnce(nsh_core::WorkCounts) + Send>),
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
@@ -1706,6 +1755,60 @@ const MAX_LIST_ROUNDS: usize = 8;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A move of a manual clock sent to the engine
+/// ([`EngineControl::advance_clock_withdrawable`]), which its sender can
+/// withdraw until the engine takes it up.
+///
+/// A driver that stops waiting for the move withdraws it, so an engine
+/// that was stalled cannot move the clock later, under a step meant to
+/// hold it still. Once the engine took the move up, it cannot be stopped:
+/// the clock moves when the engine gets there.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ClockAdvance(Arc<std::sync::atomic::AtomicU8>);
+
+impl ClockAdvance {
+    /// Sent, not taken up yet.
+    const QUEUED: u8 = 0;
+    /// The engine took it up: the clock moves, or moved.
+    const TAKEN: u8 = 1;
+    /// Withdrawn before the engine took it up: the clock never moves for it.
+    const WITHDRAWN: u8 = 2;
+
+    fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(Self::QUEUED)))
+    }
+
+    /// Withdraws the move: true when the engine had not taken it up, so it
+    /// never moves the clock and its callback never runs; false when the
+    /// engine took it up (it moves, or moved, the clock).
+    pub fn withdraw(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.0.compare_exchange(
+            Self::QUEUED,
+            Self::WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::WITHDRAWN,
+        }
+    }
+
+    /// The engine takes the move up: false when it was withdrawn.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                Self::QUEUED,
+                Self::TAKEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 /// A cheap, cloneable handle for sending input to the engine from any thread.
 #[derive(Clone)]
@@ -1824,6 +1927,14 @@ impl EngineControl {
         let _ = self.tx.send(Message::ShadersUnavailable);
     }
 
+    /// Reports the device's confirmed pipeline refusal for a fill's mounted
+    /// [source revision](nsh_core::shader::ShaderLayer::source_revision).
+    pub fn shader_pipeline_refused(&self, id: NodeId, source_revision: u64) {
+        let _ = self
+            .tx
+            .send(Message::ShaderPipelineRefused(id, source_revision));
+    }
+
     /// Reports the displays (desktops: on start, in
     /// [`Engine::start_with`]'s setup, so the app reads them as it first
     /// renders, then whenever they change).
@@ -1846,12 +1957,58 @@ impl EngineControl {
         let _ = self.tx.send(Message::OverlayArea(area));
     }
 
+    /// Where root view `id`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond it (a desktop's
+    /// popup windows: the work area of the window's display); `None` keeps
+    /// them to the root view ([`nsh_core::Core::set_root_overlay_area`]).
+    #[doc(hidden)]
+    pub fn set_root_overlay_area(&self, id: NodeId, area: Option<nsh_core::Bounds<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayArea(id, area));
+    }
+
+    /// Root view `id`'s platform shows its anchored overlays beyond it
+    /// and places them itself, laid out in `room` (a Wayland compositor:
+    /// the display's size); `None` keeps them to the root view
+    /// ([`nsh_core::Core::set_root_overlay_room`]).
+    #[doc(hidden)]
+    pub fn set_root_overlay_room(&self, id: NodeId, room: Option<Size<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayRoom(id, room));
+    }
+
+    /// Where the platform placed overlay `id` of a root view it places
+    /// overlays for: its origin in the root view's coordinates, the side
+    /// of its anchor it went on and the size it shows it at, less than the
+    /// overlay's where the screen had no room for all of it
+    /// ([`nsh_core::Core::set_overlay_placed`]).
+    #[doc(hidden)]
+    pub fn set_overlay_placed(
+        &self,
+        id: NodeId,
+        origin: nsh_core::Point<Points>,
+        placement: nsh_core::overlay::Placement,
+        size: Size<Points>,
+    ) {
+        let _ = self
+            .tx
+            .send(Message::OverlayPlaced(id, origin, placement, size));
+    }
+
     /// A press at `page` (in the root view's coordinates) beyond the root
     /// view, where the platform shows its anchored overlays too (the web
     /// page around the player): the overlays watching presses hear
     /// `onPressOutside` ([`nsh_core::Core::presses_beyond_root`]).
     pub fn press_beyond_root(&self, page: nsh_core::Point<Points>) {
         let _ = self.tx.send(Message::PressBeyondRoot(page));
+    }
+
+    /// A press at `page` (in root view `id`'s coordinates) beyond that root
+    /// view, where the platform shows its anchored overlays too (a desktop
+    /// window's frame, another app): the overlays shown in it that watch
+    /// presses hear `onPressOutside`, the app's other windows' do not
+    /// ([`nsh_core::Core::presses_beyond_root_of`]).
+    #[doc(hidden)]
+    pub fn press_beyond_root_of(&self, id: NodeId, page: nsh_core::Point<Points>) {
+        let _ = self.tx.send(Message::PressBeyondRootOf(id, page));
     }
 
     /// A press at `page` (root view coordinates) that view `id`'s native
@@ -1899,7 +2056,25 @@ impl EngineControl {
     /// `done` runs, after the batches of what ran were submitted. With the
     /// system's clock it only runs `done`.
     pub fn advance_clock(&self, by: std::time::Duration, done: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Message::Advance(by, Box::new(done)));
+        self.advance_clock_withdrawable(by, done);
+    }
+
+    /// [`EngineControl::advance_clock`], with a handle that withdraws the
+    /// move while the engine has not taken it up yet (it is busy, or
+    /// stalled): then neither the clock moves nor `done` runs. A driver
+    /// that stops waiting for the move withdraws it, so it does not land
+    /// under a later step.
+    #[doc(hidden)]
+    pub fn advance_clock_withdrawable(
+        &self,
+        by: std::time::Duration,
+        done: impl FnOnce() + Send + 'static,
+    ) -> ClockAdvance {
+        let advance = ClockAdvance::new();
+        let _ = self
+            .tx
+            .send(Message::Advance(by, advance.clone(), Box::new(done)));
+        advance
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -1912,17 +2087,30 @@ impl EngineControl {
     /// elsewhere. A headless driver on a manual clock settles a step with
     /// it, instead of waiting for the batches to stop for a while.
     pub fn flush(&self, done: impl FnOnce(bool) + Send + 'static) {
-        self.flush_until_due(move |idle, _| done(idle));
+        self.flush_until_due(move |idle, _, _| done(idle));
     }
 
     /// [`EngineControl::flush`], also telling when the next thing the
     /// engine runs by itself is due (a timer, a held-back event, a state
     /// timer): `None` when nothing is scheduled. A headless driver on the
     /// system's clock settles a step with it: idle with nothing due soon
-    /// means no batch is coming, without waiting to see none come.
+    /// means no batch is coming, without waiting to see none come. Its
+    /// arguments are `(idle, due, reading)`: `reading` tells whether the
+    /// engine is reading a bundled file (`fetch("asset:/…")`), work that
+    /// ends by itself, which a driver on a manual clock waits for rather
+    /// than calling the app done.
     #[doc(hidden)]
-    pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>) + Send + 'static) {
+    pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>, bool) + Send + 'static) {
         let _ = self.tx.send(Message::Flush(Box::new(done)));
+    }
+
+    /// Calls back on the engine thread with the work its core did so far
+    /// ([`nsh_core::WorkCounts`]), once the messages sent before this one
+    /// are handled: what a test (`nsh/test`'s `App.workCounts()`) holds to
+    /// a number.
+    #[doc(hidden)]
+    pub fn work_counts(&self, done: impl FnOnce(nsh_core::WorkCounts) + Send + 'static) {
+        let _ = self.tx.send(Message::WorkCounts(Box::new(done)));
     }
 
     /// The user gave the surface input with `modality`: a pointer, finger
@@ -2243,11 +2431,15 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
         let running = with_autorelease_pool(|| {
             let started = driver.state.perf.is_some().then(Instant::now);
             if let Some(message) = message {
+                let until = Instant::now() + COALESCE_LONGEST;
                 if !driver.handle(message, rx) {
                     return false;
                 }
-                // Coalesce everything already queued into this frame.
-                while let Ok(message) = rx.try_recv() {
+                // Coalesce what is already queued into this turn, for a frame
+                // at most: what is still queued then comes after the turn.
+                while Instant::now() < until
+                    && let Ok(message) = rx.try_recv()
+                {
                     if !driver.handle(message, rx) {
                         return false;
                     }
@@ -2256,7 +2448,9 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
             driver.turn();
             driver.state.record_perf(started);
             driver.read_perf_stats();
-            if rx.is_empty() {
+            // A quiet moment collects only with nothing queued; a queue that
+            // never empties still collects once the longest wait is over.
+            if rx.is_empty() || driver.collection_overdue() {
                 driver.collect_if_idle();
             }
             true
@@ -2354,6 +2548,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             }
         });
         self.driver.state.core.set_task_notify(notify.clone());
+        self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
         self.wake = Some(wake);
     }
@@ -2509,6 +2704,9 @@ struct Driver<M: TextEngine + 'static> {
     /// once; its views stay as they were and no JS runs any more.
     stopped: bool,
     last_gc: Instant,
+    /// When the performance monitor last read what the app holds
+    /// ([`PERF_MEMORY_INTERVAL`]).
+    last_memory: Instant,
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
@@ -2655,6 +2853,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         let runtime = config.runtime.clone().unwrap_or_else(shared_runtime);
         #[cfg(not(target_arch = "wasm32"))]
         core.set_task_runtime(runtime.clone());
+        // Where the fonts below report a failure that comes after the WOFF
+        // decoder they waited for.
+        let late_fonts = LateFontErrors::default();
         // A Rust app's theme and fonts come with its root (a JS app's from
         // its bundle).
         if let App::Rust(root) = &config.app {
@@ -2668,7 +2869,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                 core.set_translations(translations.clone());
             }
             for font in root.fonts() {
-                if let Err(err) = core.register_font(font) {
+                let report = late_fonts.reporter(|err| LateFontError::App {
+                    message: format!("font failed: {err}"),
+                    package: None,
+                });
+                if let Err(err) = core.register_font_or_report(font, report) {
                     log::error!("font failed: {err}");
                     sink.report(&AppError::new(
                         AppErrorKind::Asset,
@@ -2687,20 +2892,28 @@ impl<M: TextEngine + 'static> Driver<M> {
             .filter(|(targets, _)| targets.is_empty() || targets.contains(&os))
             .map(|(_, file)| file)
             .filter(|file| file.kind == nsh_core::element::AssetKind::Font);
+        let package = match &config.app {
+            App::Js(bundle) => bundle.package.clone(),
+            App::Rust(_) => None,
+        };
         for font in fonts {
+            let uri = font.uri;
+            let late = package.clone();
+            let report = late_fonts.reporter(move |err| LateFontError::App {
+                message: format!("font failed: {uri}: {err}"),
+                package: late,
+            });
             let result = match config.assets.as_deref() {
                 Some(assets) => assets.read(font.uri),
                 None => Err("this host cannot load assets".to_owned()),
             }
-            .and_then(|data| core.register_font(&data));
+            .and_then(|data| core.register_font_or_report(&data, report));
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
-                let package = match &config.app {
-                    App::Js(bundle) => bundle.package.clone(),
-                    App::Rust(_) => None,
-                };
-                sink.report(&AppError::new(AppErrorKind::Asset, &message).with_package(package));
+                sink.report(
+                    &AppError::new(AppErrorKind::Asset, &message).with_package(package.clone()),
+                );
             }
         }
         // A task woken on any thread wakes the loop, and so does a JS call
@@ -2742,6 +2955,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let js_tokens = core.tokens().clone();
         let state = State {
             core,
+            late_fonts,
             published_content_height: None,
             js_tokens,
             frame_requested: false,
@@ -2754,7 +2968,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             perf: None,
             perf_stats_at: None,
             perf_commit: perf::CommitTiming::default(),
-            committed_since_gc: false,
+            nodes_changed_since_gc: false,
             hot: Vec::new(),
             scroll_events: FxHashMap::default(),
             touch_move: None,
@@ -2781,6 +2995,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             net: Net {
                 network: config.network.clone(),
                 tx,
+                notify: NetNotify::default(),
                 queue: NetworkQueue::default(),
                 inflight: FxHashMap::default(),
                 tasks: Vec::new(),
@@ -2803,6 +3018,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             assets: config.assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
+            last_memory: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
             posts: posts.clone(),
@@ -2942,7 +3158,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// idle collection (the system's time, whatever the clock).
     fn deadline(&self) -> Option<Instant> {
         let gc_deadline =
-            (self.script.is_some() && self.state.committed_since_gc).then(|| self.next_gc());
+            (self.script.is_some() && self.state.nodes_changed_since_gc).then(|| self.next_gc());
         let due = if self.clock.is_manual() {
             None
         } else {
@@ -2955,7 +3171,8 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// Reads the performance monitor for `perfStats()` when a reading is
-    /// due, once a second while it measures.
+    /// due, once a second while it measures, and what the app holds when
+    /// no idle collection read it for [`PERF_MEMORY_INTERVAL`].
     fn read_perf_stats(&mut self) {
         let Some(at) = self.state.perf_stats_at else {
             return;
@@ -2965,6 +3182,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             return;
         }
         self.state.perf_stats_at = Some(now + PERF_STATS_INTERVAL);
+        if now >= self.last_memory + PERF_MEMORY_INTERVAL {
+            self.read_memory();
+        }
         let Some(stats) = self.state.perf.as_ref().map(|m| m.snapshot().stats()) else {
             return;
         };
@@ -2989,6 +3209,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.state.core.download_deadline(),
             self.state.resize_burst_ends,
             self.state.window_state.settles,
+            // A commit that ran out of rounds with work left (an answer
+            // whose continuation asked again, #4762) goes on in a turn now:
+            // nothing else may come to run it.
+            (self.state.rounds_left_over() || self.script.as_ref().is_some_and(Script::has_posted))
+                .then(|| self.clock.now()),
         ]
         .into_iter()
         .flatten()
@@ -3002,7 +3227,30 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::Advance(by, done) => {
+            Message::ShaderPipelineRefused(id, revision) => {
+                // A preceding handler may have replaced the source in this same
+                // turn. Apply its JS ops and Rust bindings before checking the result.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
+                    self.state
+                        .events
+                        .push(JsEvent::Event(id, EventKind::Error, payload));
+                    self.state.deliver_events(script);
+                }
+                true
+            }
+            Message::Advance(by, advance, done) => {
+                // Withdrawn, the move came too late for its sender: moving
+                // the clock now would move it under a later step.
+                if !advance.take() {
+                    return true;
+                }
                 let running = self.advance(by, rx, self.clock.moves_with_frames());
                 done();
                 running
@@ -3013,7 +3261,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                     .into_iter()
                     .flatten()
                     .min();
-                done(running && self.idle(rx), due);
+                let idle = running && self.idle(rx);
+                done(idle, due, !idle && self.state.net.reading());
                 running
             }
             // A test's clock on a real platform: the display's frame moves it
@@ -3292,53 +3541,76 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`]
     /// while display frames come one after another).
     fn next_gc(&self) -> Instant {
-        let animating = self
-            .last_display_frame
-            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        let longest = if animating {
-            IDLE_GC_LONGEST_ANIMATING
-        } else {
-            IDLE_GC_LONGEST
-        };
+        let longest = self.gc_longest();
         let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
         (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
     }
 
-    /// Collects cycles when the engine has been idle long enough, so
-    /// released nodes free their views.
-    fn collect_if_idle(&mut self) {
-        if let Some(script) = &self.script
-            && self.state.committed_since_gc
-            && Instant::now() >= self.next_gc()
-        {
-            let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
-            script.collect_garbage();
-            if let Some(start) = start {
-                let pause = start.elapsed();
-                if self.state.trace {
-                    log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
-                }
-                if let Some(monitor) = &self.state.perf {
-                    monitor.record_gc(pause);
-                }
-            }
-            // What the app holds, for the performance monitor: read here,
-            // when the heap was just walked and nothing waits.
-            if let Some(monitor) = &self.state.perf {
-                let (js_heap, js_objects) = script.heap_usage();
-                monitor.set_memory(perf::MemorySample {
-                    js_heap,
-                    js_objects,
-                    nodes: self.state.core.node_count() as u64,
-                    node_ids: self.state.core.node_id_room() as u64,
-                });
-            }
-            self.last_gc = Instant::now();
-            self.state.committed_since_gc = false;
-            let batch = self.state.commit(Some(script));
-            self.state.submit_mount(&*self.sink, batch);
-            self.state.run_on_main_thread(&*self.sink);
+    /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
+    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
+    /// another.
+    fn gc_longest(&self) -> Duration {
+        let animating = self
+            .last_display_frame
+            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
+        if animating {
+            IDLE_GC_LONGEST_ANIMATING
+        } else {
+            IDLE_GC_LONGEST
         }
+    }
+
+    /// Whether the longest wait since the last idle collection is over, so
+    /// that one is due even with messages queued ([`drive`]): a quiet
+    /// moment waits for an empty queue, and a queue that never empties
+    /// would otherwise never collect.
+    fn collection_overdue(&self) -> bool {
+        self.last_gc.elapsed() >= self.gc_longest()
+    }
+
+    /// Collects cycles when the engine has been idle long enough after
+    /// nodes were made or detached, so released nodes free their views.
+    fn collect_if_idle(&mut self) {
+        let Some(script) = &self.script else {
+            return;
+        };
+        if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
+            return;
+        }
+        let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
+        script.collect_garbage();
+        if let Some(start) = start {
+            let pause = start.elapsed();
+            if self.state.trace {
+                log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
+            }
+            if let Some(monitor) = &self.state.perf {
+                monitor.record_gc(pause);
+            }
+        }
+        // Read here, when the heap was just walked and nothing waits.
+        self.read_memory();
+        self.last_gc = Instant::now();
+        self.state.nodes_changed_since_gc = false;
+        let batch = self.state.commit(self.script.as_ref());
+        self.state.submit_mount(&*self.sink, batch);
+        self.state.run_on_main_thread(&*self.sink);
+    }
+
+    /// What the app holds, for the performance monitor (a walk of the JS
+    /// heap); nothing without one.
+    fn read_memory(&mut self) {
+        let (Some(script), Some(monitor)) = (&self.script, &self.state.perf) else {
+            return;
+        };
+        let (js_heap, js_objects) = script.heap_usage();
+        monitor.set_memory(perf::MemorySample {
+            js_heap,
+            js_objects,
+            nodes: self.state.core.node_count() as u64,
+            node_ids: self.state.core.node_id_room() as u64,
+        });
+        self.last_memory = Instant::now();
     }
 
     fn check_stopped(&mut self) {
@@ -3365,8 +3637,45 @@ struct ScrollEvent {
     pending: bool,
 }
 
+/// Fonts the engine registered for the app that waited for a web runtime's
+/// WOFF decoder and then failed (`Core::register_font_or_report`): reported
+/// as a font that fails at once is, in the next turn
+/// ([`State::report_late_fonts`]).
+#[derive(Clone, Default)]
+struct LateFontErrors(Rc<std::cell::RefCell<Vec<LateFontError>>>);
+
+/// How [`LateFontErrors`] reports a font that failed.
+enum LateFontError {
+    /// A Rust app's or a UI set's font: an error of the app, as it is.
+    App {
+        message: String,
+        package: Option<Arc<PackageInfo>>,
+    },
+    /// A font JS imported (`uri: error`): reported by the script.
+    Script(String),
+}
+
+impl LateFontErrors {
+    /// What gives a failure to these, as `make` makes it.
+    fn reporter(
+        &self,
+        make: impl FnOnce(String) -> LateFontError + 'static,
+    ) -> impl FnOnce(String) + 'static {
+        let errors = self.clone();
+        move |err| errors.0.borrow_mut().push(make(err))
+    }
+
+    /// The failures given since the last call.
+    fn take(&self) -> Vec<LateFontError> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
 struct State<M: TextEngine> {
     core: Core<M>,
+    /// Fonts registered for the app that waited for the WOFF decoder and
+    /// then failed, to report ([`State::report_late_fonts`]).
+    late_fonts: LateFontErrors,
     published_content_height: Option<Points>,
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
@@ -3404,7 +3713,10 @@ struct State<M: TextEngine> {
     /// The core's share of the wake-up being measured (`layout`, `ops`,
     /// `items`; `js` is the rest of the wake-up).
     perf_commit: perf::CommitTiming,
-    committed_since_gc: bool,
+    /// Whether a commit since the last idle collection made or detached
+    /// nodes ([`changes_nodes`]): only then can JS hold node cycles that
+    /// wait for the collector to free their views.
+    nodes_changed_since_gc: bool,
     /// The embedding app's channel: its URL handler sees the app's URLs
     /// first.
     host: HostChannel,
@@ -3462,6 +3774,11 @@ enum Requester {
 struct Net {
     network: Option<Arc<dyn Network>>,
     tx: Sender<Message>,
+    /// Wakes an in-process host ([`LocalEngine::set_wake`]) when a
+    /// response's event arrives outside a pump: a test's stubbed route
+    /// answers from the host's own callbacks, and nothing else may pump
+    /// before the app's next input.
+    notify: NetNotify,
     queue: NetworkQueue,
     inflight: FxHashMap<Requester, Inflight>,
     /// The tasks' requests taken from the core, and those they gave up
@@ -3479,6 +3796,27 @@ struct Net {
     /// tasks').
     #[cfg(not(target_arch = "wasm32"))]
     runtime: tokio::runtime::Handle,
+}
+
+/// The host's wake-up for what the network reports from outside a pump
+/// (`None`: a host that blocks on the engine's queue needs none).
+#[derive(Clone, Default)]
+struct NetNotify(Arc<std::sync::Mutex<Option<Wake>>>);
+
+/// A host's wake-up ([`LocalEngine::set_wake`]).
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl NetNotify {
+    fn set(&self, notify: Wake) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
+    fn wake(&self) {
+        let notify = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
 }
 
 /// The task of a request for a bundled file while it is read: the read
@@ -3526,14 +3864,26 @@ struct Inflight {
     followed: Option<access::Followed>,
     /// The `asset:/` URL a download of a bundled file answers at
     /// ([`asset_response_url`]): a status other than a success fails it, as
-    /// a file the host does not have does.
+    /// a file the host does not have does. The download is a request to
+    /// the network ([`Assets::url`]), unlike a read (`reading`).
     asset: Option<String>,
+    /// Whether this is the engine's own read of a bundled file
+    /// ([`Net::asset`], on the blocking pool): it ends by itself, without
+    /// the network or the clock. A download that replaces it is not.
+    reading: bool,
 }
 
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
         self.inflight.is_empty()
+    }
+
+    /// Whether a bundled file is being read. A file the host serves at a
+    /// URL instead ([`Assets::url`]) is downloaded by a request of its own,
+    /// which waits for the network.
+    fn reading(&self) -> bool {
+        self.inflight.values().any(|i| i.reading)
     }
 
     /// Hands what JS and the components' tasks asked of their requests to
@@ -3626,8 +3976,10 @@ impl Net {
             return;
         };
         let tx = self.tx.clone();
+        let notify = self.notify.clone();
         let events: FetchEvents = Box::new(move |event| {
             let _ = tx.send(Message::Fetch(id, hop, event));
+            notify.wake();
         });
         let task = network.fetch(request, events);
         self.inflight.insert(
@@ -3637,6 +3989,7 @@ impl Net {
                 hop,
                 followed,
                 asset: None,
+                reading: false,
             },
         );
     }
@@ -3657,6 +4010,7 @@ impl Net {
                 hop,
                 followed: None,
                 asset: None,
+                reading: true,
             },
         );
         // Failed here, before any host reads the file or serves it
@@ -3689,10 +4043,12 @@ impl Net {
         {
             let assets = assets.clone();
             let tx = self.tx.clone();
+            let notify = self.notify.clone();
             // The read reports itself; nothing awaits its handle.
             drop(self.runtime.spawn_blocking(move || {
                 let bytes = assets.read(&file);
                 let _ = tx.send(Message::AssetRead(who, hop, request, bytes));
+                notify.wake();
             }));
         }
         #[cfg(target_arch = "wasm32")]
@@ -3768,7 +4124,10 @@ impl Net {
         hop: u64,
         event: FetchEvent,
     ) -> Option<Result<FetchEvent, access::Refused>> {
-        if self.network.is_none() {
+        // With no network stack, a request that never started (`start`
+        // fails it at once) has no entry; a bundled file's read has one,
+        // which its end removes below.
+        if self.network.is_none() && !self.inflight.contains_key(&id) {
             return Some(Ok(event));
         }
         let inflight = self.inflight.get_mut(&id).filter(|i| i.hop == hop)?;
@@ -3834,6 +4193,65 @@ impl Net {
 }
 
 impl<M: TextEngine> State<M> {
+    /// Hands the events taken from the core (`self.events`) out, in order:
+    /// those on a Rust component's nodes to the component, the rest to JS.
+    fn deliver_events(&mut self, script: Option<&Script>) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                JsEvent::Event(id, event, payload) => {
+                    if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
+                        dispatch_key(
+                            script,
+                            &mut self.core,
+                            &mut self.key_path,
+                            id,
+                            event,
+                            &payload,
+                        );
+                    } else if !self.core.component_event(id, event, &payload)
+                        && let Some(script) = script
+                    {
+                        script.dispatch_event(id, event, &payload);
+                    }
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    self.core.component_layout(host, id, &listener, frame);
+                }
+                // Without JS nothing waits for them.
+                other => {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                }
+            }
+        }
+        // Keep the buffer's capacity; what delivering queued stays queued.
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// What earlier input in this batch made the core queue for JS (a Rust
+    /// component's `onPress` from a key, ...) reaches JS before the next
+    /// input's handlers run, so JS hears events in the order they happened
+    /// (#4256). Without this, a plain view's event, handed to JS at once,
+    /// would overtake them: they wait for the commit.
+    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+        if !self.core.has_events() {
+            return;
+        }
+        // A task's posts come before its result, as in `commit`.
+        if let Some(script) = script {
+            script.run_posted();
+        }
+        self.core.take_events(&mut self.events);
+        self.deliver_events(script);
+    }
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {
@@ -3970,12 +4388,21 @@ impl<M: TextEngine> State<M> {
 
     /// Asks the platform for a frame when JS or a component's task waits
     /// for one.
+    /// Whether the last commit stopped at [`MAX_LIST_ROUNDS`] with events
+    /// (calls' answers among them) or posts still to run, which the next
+    /// round would have run. Posts are the script's; lists' binds left
+    /// over wait for a frame.
+    fn rounds_left_over(&self) -> bool {
+        !self.events.is_empty() || self.core.has_due_answers()
+    }
+
     fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
         if !self.frame_requested
             && (script.is_some_and(Script::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
-                || (script.is_some() && self.core.has_paced_list_binds()))
+                || (script.is_some()
+                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -3990,6 +4417,28 @@ impl<M: TextEngine> State<M> {
         }
     }
 
+    /// Reports the fonts that waited for the WOFF decoder and then failed
+    /// ([`LateFontErrors`]) as those that fail at once are.
+    fn report_late_fonts(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
+        for error in self.late_fonts.take() {
+            match (error, script) {
+                (LateFontError::Script(message), Some(script)) => {
+                    script.report(sink, AppErrorKind::Asset, "font failed", &message);
+                }
+                (LateFontError::Script(message), None) => {
+                    let message = format!("font failed: {message}");
+                    log::error!("{message}");
+                    sink.report(&AppError::new(AppErrorKind::Asset, &message));
+                }
+                (LateFontError::App { message, package }, _) => {
+                    log::error!("{message}");
+                    let error = AppError::new(AppErrorKind::Asset, &message);
+                    sink.report(&error.with_package(package));
+                }
+            }
+        }
+    }
+
     /// Registers fonts imported by JS. Blocking: text using them must not be
     /// measured with a fallback font first.
     fn load_fonts(
@@ -3998,15 +4447,20 @@ impl<M: TextEngine> State<M> {
         assets: Option<&dyn Assets>,
         sink: &dyn MountSink,
     ) {
+        self.report_late_fonts(script, sink);
         let Some(script) = script else { return };
         let mut fonts = Vec::new();
         script.take_fonts(&mut fonts);
         for uri in fonts {
+            let late = uri.clone();
+            let report = self
+                .late_fonts
+                .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
             let result = match assets {
                 Some(assets) => assets.read(&uri),
                 None => Err("this host cannot load assets".to_owned()),
             }
-            .and_then(|data| self.core.register_font(&data));
+            .and_then(|data| self.core.register_font_or_report(&data, report));
             if let Err(err) = result {
                 script.report(
                     sink,
@@ -4116,40 +4570,7 @@ impl<M: TextEngine> State<M> {
             // The core's events (layouts, ends reached, ...) on a Rust
             // component's nodes are the component's; the rest are JS's, in
             // order with Rust components' events and calls' results.
-            for event in self.events.drain(..) {
-                match event {
-                    JsEvent::Event(id, event, payload) => {
-                        if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
-                            dispatch_key(
-                                script,
-                                &mut self.core,
-                                &mut self.key_path,
-                                id,
-                                event,
-                                &payload,
-                            );
-                        } else if !self.core.component_event(id, event, &payload)
-                            && let Some(script) = script
-                        {
-                            script.dispatch_event(id, event, &payload);
-                        }
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        self.core.component_layout(host, id, &listener, frame);
-                    }
-                    // Without JS nothing waits for them.
-                    other => {
-                        if let Some(script) = script {
-                            script.deliver(other);
-                        }
-                    }
-                }
-            }
+            self.deliver_events(script);
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
@@ -4159,6 +4580,7 @@ impl<M: TextEngine> State<M> {
             // for Rust classes.
             let mut ops = self.ops.drain(..);
             while let Some(op) = ops.next() {
+                self.nodes_changed_since_gc |= changes_nodes(&op);
                 match self.core.apply(op) {
                     Ok(()) => {}
                     Err(err) if err.is_fatal() => {
@@ -4241,7 +4663,6 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
-        self.committed_since_gc |= op_count > 0;
         if self.perf.is_some() && (op_count > 0 || merged.is_some()) {
             let c = &mut self.perf_commit;
             c.layout += start.elapsed().saturating_sub(js);
@@ -4258,6 +4679,12 @@ impl<M: TextEngine> State<M> {
                 self.core.node_count(),
             );
         }
+        self.core.reattach_shader_refusals(|id, revision| {
+            let _ = self
+                .net
+                .tx
+                .send(Message::ShaderPipelineRefused(id, revision));
+        });
         merged
     }
 
@@ -4345,7 +4772,8 @@ fn class_environment(env: &Environment) -> nsh_core::tailwind::ClassEnvironment 
         platform: match env.os {
             Os::Web => nsh_core::tailwind::Platform::Web,
             Os::Android => nsh_core::tailwind::Platform::Android,
-            _ => nsh_core::tailwind::Platform::Ios,
+            Os::Ios => nsh_core::tailwind::Platform::Ios,
+            Os::MacOs | Os::Windows | Os::Linux => nsh_core::tailwind::Platform::Other,
         },
         reduce_motion: env.reduce_motion,
         pointer: if env.desktop() {
@@ -4512,6 +4940,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
+            // Events earlier input queued for JS go before this one's.
+            state.deliver_queued_events(script);
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
@@ -4542,12 +4972,18 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.limit_paste(id, &mut payload);
             }
             // A secondary click goes down as a press does: the overlays it
-            // is outside of hear `onPressOutside` first, then the view its
-            // `onContextMenu`, so a context menu open on the view closes
-            // before the view asks for one again where the pointer is.
+            // is outside of hear `onPressOutside`. When one of them closes
+            // on it, it is done: a click that closes an open menu opens no
+            // other one, as with the platforms' own menus.
             if let EventPayload::ContextMenu(menu) = &payload {
                 let pressed = state.core.context_menu_presses_outside(id, menu);
+                let dismiss = pressed
+                    .iter()
+                    .any(|&(overlay, _)| state.core.closes_on_press_outside(overlay));
                 press_outside(script, &mut state.core, pressed);
+                if dismiss {
+                    return true;
+                }
             }
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
@@ -4652,6 +5088,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             let env = state.window_state.report(*env, nsh_core::time::now());
             apply_environment(script, state, env);
         }
+        // Only the startup drain bypasses the driver's refusal handling:
+        // before the first mount there is no fill that could be refused.
+        Message::ShaderPipelineRefused(..) => {}
         Message::ShadersUnavailable => {
             state.shaders_unavailable = true;
             if state.environment.shaders {
@@ -4676,8 +5115,17 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
+        Message::RootOverlayArea(id, area) => state.core.set_root_overlay_area(id, area),
+        Message::RootOverlayRoom(id, room) => state.core.set_root_overlay_room(id, room),
+        Message::OverlayPlaced(id, origin, placement, size) => {
+            state.core.set_overlay_placed(id, origin, placement, size)
+        }
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);
+            press_outside(script, &mut state.core, pressed);
+        }
+        Message::PressBeyondRootOf(root, page) => {
+            let pressed = state.core.presses_beyond_root_of(root, page);
             press_outside(script, &mut state.core, pressed);
         }
         Message::PressOnNative(id, page) => {
@@ -4788,6 +5236,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.open_url_on_platform(id, url);
             }
         }
+        Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),
@@ -4887,6 +5336,17 @@ fn sets_whole(item: &nsh_core::MountItem, run: u32) -> Option<(u8, nsh_core::Nod
 /// The most ops an emptied op buffer keeps room for.
 const RETAINED_OPS: usize = 16 * 1024;
 
+/// Whether `op` may leave JS node objects that only the cycle collector
+/// frees: a node made (perhaps never inserted) or detached. `Insert` moves
+/// a node that stays reachable, a `Placeholder` follows its own `Create`,
+/// and the rest change what live nodes show.
+fn changes_nodes(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Create { .. } | Op::CreateText { .. } | Op::Remove { .. }
+    )
+}
+
 /// Gives back what a large commit (a screen made at once, a long list
 /// bound) grew the emptied op buffer to: it and the runtime's take turns
 /// ([`Script::take_ops`] swaps them), and each would otherwise hold the
@@ -4934,6 +5394,27 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_class_variants_match_only_their_own_os() {
+        use super::{Environment, Os};
+        use nsh_core::tailwind::Platform;
+        // iOS covers Mac Catalyst (it runs as `Os::Ios`).
+        for (os, expected) in [
+            (Os::Ios, Platform::Ios),
+            (Os::Android, Platform::Android),
+            (Os::Web, Platform::Web),
+            (Os::MacOs, Platform::Other),
+            (Os::Windows, Platform::Other),
+            (Os::Linux, Platform::Other),
+        ] {
+            let env = Environment {
+                os,
+                ..Environment::default()
+            };
+            assert_eq!(super::class_environment(&env).platform, expected, "{os:?}");
+        }
+    }
+
     #[cfg(feature = "js-core")]
     #[test]
     fn an_apps_directory_is_its_own_or_the_one_named_by_its_id() {

@@ -16,7 +16,7 @@ use nsh_core::{
 use nsh_platform_apple::core_text::{
     background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
     run_visual_span, slant_fallbacks, strikethrough_key, stroke_decoration, truncated_line_growth,
-    underline_key,
+    underline_key, with_weights,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -37,14 +37,14 @@ use objc2_core_text::{
     kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
     kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
     kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorFromContextAttributeName,
-    kCTKernAttributeName, kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName,
-    kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
+    kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
+    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
 };
 use rustc_hash::FxHashMap;
 
 mod raster;
 
-pub(crate) use raster::{Rasters, State as RasterState, prerender};
+pub(crate) use raster::{Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
 type FontKey = (u32, u16, Option<FontFamily>, bool, u8);
@@ -101,7 +101,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
         .font_family
         .and_then(|family| listed_fonts(&family.name(), size, style.font_weight))
         .unwrap_or_else(|| (system_font(size, style.font_weight), Vec::new()));
-    let (font, fallbacks) = if style.italic {
+    let (font, mut fallbacks) = if style.italic {
         // The listed families' italic faces. A family without one leans
         // ([`italic`]); as a fallback it stays upright here, where CoreText
         // would ignore the lean, and `slant_fallbacks` leans its runs.
@@ -113,6 +113,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
     } else {
         (font, fallbacks)
     };
+    let font = with_weights(font, &mut fallbacks, style.font_weight);
     with_cascade(with_features(font, style.font_variant), &fallbacks)
 }
 
@@ -325,7 +326,9 @@ pub struct Prepared {
     /// a new width while the main thread lays it out at the old one
     /// ([`CoreTextLayout`]), and a framesetter is not documented safe for
     /// that. Uncontended but for that text, for the time of one layout.
-    typesetting: std::sync::Arc<std::sync::Mutex<()>>,
+    /// It keeps the frame the last measure typeset, which laying the text
+    /// out in the box it measured takes instead of typesetting it again.
+    typesetting: std::sync::Arc<std::sync::Mutex<Option<Measured>>>,
     string: CFRetained<CFMutableAttributedString>,
     /// String length in UTF-16 units.
     length: CFIndex,
@@ -345,6 +348,44 @@ pub struct Prepared {
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
     attachments: Vec<(CFIndex, CGFloat)>,
+    /// `textIndent` of each paragraph's first line (0: none).
+    indent: CGFloat,
+    /// Every line starts at the left edge whatever the box's width: left
+    /// aligned, left to right, with no right-to-left character to start a
+    /// right-to-left paragraph.
+    flush_left: bool,
+}
+
+/// How far down a measuring frame reaches: taller than any text (a text
+/// that does not fit is measured by CoreText instead).
+const MEASURE_HEIGHT: CGFloat = 1.0e6;
+
+/// The widest box a measuring frame is typeset in: CoreText suggests
+/// sizes within one this wide.
+const MEASURE_WIDTH: CGFloat = 1.0e7;
+
+/// The frame a measure typeset, all of the text in a box `width` wide and
+/// [`MEASURE_HEIGHT`] tall, and the size it measured.
+struct Measured {
+    frame: CFRetained<CTFrame>,
+    width: CGFloat,
+    size: CGSize,
+}
+
+// SAFETY: an immutable frame, only read, under the `typesetting` lock.
+unsafe impl Send for Measured {}
+
+impl Measured {
+    /// Whether laying the text out `width` wide and `height` tall breaks
+    /// and places its lines as this frame did: as wide (or, for lines
+    /// that all start at the left edge, at least as wide as its widest
+    /// line and no wider than it was measured: the same lines), and tall
+    /// enough for all of them.
+    fn fits(&self, width: CGFloat, height: CGFloat, flush_left: bool) -> bool {
+        let same_lines =
+            width == self.width || (flush_left && self.size.width <= width && width <= self.width);
+        same_lines && height >= self.size.height
+    }
 }
 
 /// A finished line and its origin (CoreText's y-up space, from the bottom of
@@ -372,7 +413,7 @@ pub(crate) struct LaidLine {
 pub(crate) struct CoreTextLayout {
     laid: std::sync::OnceLock<LaidLines>,
     framesetter: CFRetained<CTFramesetter>,
-    typesetting: std::sync::Arc<std::sync::Mutex<()>>,
+    typesetting: std::sync::Arc<std::sync::Mutex<Option<Measured>>>,
     string: CFRetained<CFMutableAttributedString>,
     length: CFIndex,
     max_lines: u32,
@@ -383,6 +424,8 @@ pub(crate) struct CoreTextLayout {
     strut_up: Option<CGFloat>,
     strut_size: CGFloat,
     placeholders: Vec<(CFIndex, CGFloat)>,
+    indent: CGFloat,
+    flush_left: bool,
     size: Size<Points>,
 }
 
@@ -404,6 +447,8 @@ impl std::ops::Deref for CoreTextLayout {
                 strut_up: self.strut_up,
                 strut_size: self.strut_size,
                 attachments: self.placeholders.clone(),
+                indent: self.indent,
+                flush_left: self.flush_left,
             };
             lay_out(&prepared, self.size)
         })
@@ -610,6 +655,29 @@ impl CoreTextEngine {
             unsafe { kCTParagraphStyleAttributeName },
             paragraph.as_ref(),
         );
+        // Only where the language changes the glyphs or line breaking:
+        // CoreText opens a line break iterator per line in tagged text
+        // (`nsh_platform_apple::core_text::language_ranges`).
+        if let Some(locale) = text.locale {
+            let language = CFString::from_str(locale.as_str());
+            for range in
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
+            {
+                let end = (range.end as CFIndex).min(length);
+                let location = range.start as CFIndex;
+                if location >= end {
+                    break;
+                }
+                set(
+                    CFRange {
+                        location,
+                        length: end - location,
+                    },
+                    unsafe { kCTLanguageAttributeName },
+                    language.as_ref(),
+                );
+            }
+        }
         for span in &text.spans {
             let range = CFRange {
                 location: span.start as CFIndex,
@@ -904,6 +972,62 @@ impl ParagraphStyles {
 }
 
 impl Prepared {
+    /// Typesets the text in a box `width` wide and [`MEASURE_HEIGHT`] tall,
+    /// and the size `CTFramesetterSuggestFrameSizeWithConstraints` gives
+    /// it, read from that frame's lines: its widest line without trailing
+    /// white space (a paragraph's first line with its indent), and down to
+    /// the last line's descent, rounded up to a whole point. `None` when
+    /// the box does not hold all of the text.
+    fn frame_size(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
+        // CoreText suggests sizes in a box at most 1e7 wide: a line ending
+        // in U+2028 measures as wide as that box.
+        let rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width.min(MEASURE_WIDTH), MEASURE_HEIGHT),
+        );
+        // SAFETY: a valid rectangle path and whole-string range; the
+        // frame's own line array (of CTLines) and origins.
+        unsafe {
+            let path = CGPath::with_rect(rect, std::ptr::null());
+            let frame = self.framesetter.frame(WHOLE, &path, None);
+            if self.length > 0 && frame.visible_string_range().length < self.length {
+                return None;
+            }
+            let lines = frame.lines();
+            let count = lines.count();
+            if count == 0 {
+                return Some((frame, CGSize::new(0.0, 0.0)));
+            }
+            let last = count - 1;
+            let mut widest: CGFloat = 0.0;
+            let mut starts_paragraph = true;
+            for i in 0..count {
+                let line = &*lines.value_at_index(i).cast::<CTLine>();
+                let width = line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) - line.trailing_whitespace_width();
+                let indent = if starts_paragraph { self.indent } else { 0.0 };
+                widest = widest.max(width + indent);
+                starts_paragraph = line_ends_paragraph(&self.string, line.string_range());
+            }
+            let line = &*lines.value_at_index(last).cast::<CTLine>();
+            let mut descent = 0.0;
+            line.typographic_bounds(std::ptr::null_mut(), &mut descent, std::ptr::null_mut());
+            let mut origin = CGPoint::new(0.0, 0.0);
+            frame.line_origins(
+                CFRange {
+                    location: last,
+                    length: 1,
+                },
+                NonNull::from(&mut origin),
+            );
+            let height = (MEASURE_HEIGHT - origin.y + descent).ceil();
+            Some((frame, CGSize::new(widest, height)))
+        }
+    }
+
     fn typesetter(&self) -> CFRetained<CTTypesetter> {
         // SAFETY: a valid framesetter.
         unsafe { self.framesetter.typesetter() }
@@ -1213,7 +1337,21 @@ fn prepare_options(
                 )
             })
             .collect(),
+        indent: indent.map_or(0.0, |indent| indent.0 as CGFloat),
+        flush_left: matches!(text.align, TextAlign::Auto | TextAlign::Left)
+            && !text.rtl
+            && text.writing_direction != Some(true)
+            && !text.text.chars().any(starts_rtl),
     }
+}
+
+/// A strong right-to-left character (Hebrew, Arabic and the scripts near
+/// them), or one in a block that may hold one: a paragraph it starts lays
+/// out right to left.
+fn starts_rtl(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x08FF | 0x200F | 0x202B | 0x202E | 0x2067 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
 }
 
 impl TextEngine for CoreTextEngine {
@@ -1241,25 +1379,44 @@ impl TextEngine for CoreTextEngine {
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
-        let _typesetting = prepared
+        let mut typesetting = prepared
             .typesetting
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
         let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
-        let range = last.as_ref().map_or(WHOLE, |last| CFRange {
+        // Lines cut by `numberOfLines` are measured by CoreText alone (a
+        // frame of them sets its last line apart from the rest), and laying
+        // them out typesets all of the text again.
+        let cut = last.as_ref().filter(|last| last.end < prepared.length);
+        let range = cut.map_or(WHOLE, |last| CFRange {
             location: 0,
             length: last.end,
         });
-        // SAFETY: a range within the string, no frame attributes, no fit
-        // range out-param.
-        let size = unsafe {
-            prepared.framesetter.suggest_frame_size_with_constraints(
-                range,
-                None,
-                CGSize::new(width, CGFloat::MAX),
-                std::ptr::null_mut(),
-            )
+        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
+        let size = match measured {
+            Some((frame, size)) => {
+                // The width the frame was typeset at (`frame_size` caps it).
+                *typesetting = Some(Measured {
+                    frame,
+                    width: width.min(MEASURE_WIDTH),
+                    size,
+                });
+                size
+            }
+            None => {
+                *typesetting = None;
+                // SAFETY: a range within the string, no frame attributes,
+                // no fit range out-param.
+                unsafe {
+                    prepared.framesetter.suggest_frame_size_with_constraints(
+                        range,
+                        None,
+                        CGSize::new(width, CGFloat::MAX),
+                        std::ptr::null_mut(),
+                    )
+                }
+            }
         };
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
@@ -1304,6 +1461,8 @@ impl TextEngine for CoreTextEngine {
             strut_up: prepared.strut_up,
             strut_size: prepared.strut_size,
             placeholders: prepared.attachments.clone(),
+            indent: prepared.indent,
+            flush_left: prepared.flush_left,
             size,
         };
         if !prepared.attachments.is_empty() {
@@ -1490,18 +1649,32 @@ fn reaches_past_strut(line: &CTLine, strut_size: CGFloat) -> bool {
 
 /// Typesets a text at its final size ([`CoreTextLayout`]).
 fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
-    let _typesetting = prepared
+    let mut typesetting = prepared
         .typesetting
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let (width, height) = (size.width.0 as CGFloat, size.height.0 as CGFloat);
-    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
-    // SAFETY: a valid rectangle path and whole-string range.
-    let mut frame: CFRetained<CTFrame> = unsafe {
-        let path = CGPath::with_rect(rect, std::ptr::null());
-        prepared.framesetter.frame(WHOLE, &path, None)
-    };
-    let mut frame_height = height;
+    // The frame the text measured this box with: its lines are the same,
+    // a constant way further from the bottom of its taller box.
+    let measured = typesetting
+        .as_ref()
+        .filter(|m| m.fits(width, height, prepared.flush_left))
+        .map(|m| m.frame.clone());
+    // A frame this box cannot take is not kept: a text laid out holds its
+    // own lines (the taken frame's, shared with it).
+    if measured.is_none() {
+        *typesetting = None;
+    }
+    let reused = measured.is_some();
+    let mut frame_height = if reused { MEASURE_HEIGHT } else { height };
+    let mut frame: CFRetained<CTFrame> = measured.unwrap_or_else(|| {
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
+        // SAFETY: a valid rectangle path and whole-string range.
+        unsafe {
+            let path = CGPath::with_rect(rect, std::ptr::null());
+            prepared.framesetter.frame(WHOLE, &path, None)
+        }
+    });
     // CoreText drops the first line when its metrics exceed an explicit box
     // height, even by a fraction of a point (a box rounded to device pixels
     // around a line whose ascent reaches above its measured height). Keep
@@ -1509,7 +1682,12 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     // drawing and clipping.
     // SAFETY: valid framesetter, frame and a range within the string.
     unsafe {
-        if width > 0.0 && height > 0.0 && prepared.length > 0 && frame.lines().count() == 0 {
+        if !reused
+            && width > 0.0
+            && height > 0.0
+            && prepared.length > 0
+            && frame.lines().count() == 0
+        {
             let range = CFRange {
                 location: 0,
                 length: prepared.lines_length(1, width),
@@ -1921,6 +2099,31 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     true
 }
 
+/// Gives `view` the picture of its text the engine thread painted again
+/// into a new atlas ([`Rasters::take_moved`]), for its content `layer`,
+/// which shows the text's place in an old one, to show instead; whether it
+/// does. Not when the view's text changed since, or has a picture of a
+/// later batch still to show.
+pub(crate) fn show_moved(
+    view: &crate::view::NshView,
+    layer: &objc2_quartz_core::CALayer,
+    moved: raster::Raster,
+) -> bool {
+    {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return false;
+        };
+        let pending = drawn.raster.take();
+        if pending.is_some() || !moved.shows(&drawn.text, &drawn.layout) {
+            drawn.raster.set(pending);
+            return false;
+        }
+        drawn.raster.set(Some(moved));
+    }
+    show_raster(view, layer)
+}
+
 /// Drops the picture of `view`'s text painted off the main thread: it is
 /// out of sight, and is drawn when it shows.
 pub(crate) fn drop_raster(view: &crate::view::NshView) {
@@ -1953,6 +2156,28 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         range.or(drawn.area_range.get()),
         color,
     );
+}
+
+/// The width of the layer a text whose view is `width` wide draws in: a
+/// `whitespace-nowrap` line the core laid out past the view's box
+/// (`content`) shows past it, as `overflow` is visible, unless the view
+/// clips.
+pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
+    overflow_width(&drawn.text, drawn.content, width, clips)
+}
+
+/// [`drawn_width`] of `text` in its box `content`.
+pub(crate) fn overflow_width(
+    text: &AttributedText,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    width: CGFloat,
+    clips: bool,
+) -> CGFloat {
+    if !text.no_wrap || clips {
+        return width;
+    }
+    let reach = (content.origin.x.0 + content.size.width.0) as CGFloat;
+    width.max(reach.ceil())
 }
 
 /// Whether a picture drawn in a layer of `layer`'s size misses some of a
@@ -2342,6 +2567,18 @@ impl<'a> LineBox<'a> {
 /// The lines of `layout` in its content box.
 fn line_boxes(layout: &CoreTextLayout) -> impl Iterator<Item = LineBox<'_>> {
     layout.lines.iter().map(|l| LineBox::of(layout, l))
+}
+
+/// Whether the characters `range` of `string` end with a paragraph
+/// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
+/// its paragraph).
+fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
+    let end = range.location + range.length;
+    end > range.location.max(0)
+        && string.string().is_some_and(|chars| {
+            // SAFETY: an index within the string.
+            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
+        })
 }
 
 /// How many UTF-16 units of a hard line break (`\n`, `\r\n`, ...) end the
@@ -2923,21 +3160,38 @@ pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String
     })
 }
 
-/// A secondary click on selectable text or in a selectable view: Copy
-/// (with a selection), Select All and, for selected text, Look Up, titled
-/// in AppKit's own words ([`appkit_title`]). The root view is a Services
-/// requestor for the selection (`validRequestorForSendType:returnType:`),
-/// available to AppKit Services. The items of the selectable view `area`'s
-/// `selectionMenu` follow, after a separator. Context-menu plugins are enabled by
-/// default; their presentation depends on AppKit. Translate is not
-/// offered: `NSTextView`'s comes from a private framework, and the public
+/// Tells AppKit the Services may ask for the selection as plain text
+/// (`validRequestorForSendType:returnType:` on the root view). AppKit
+/// matches the services against these types when it builds the Services
+/// menu and a context menu's service items, so they are registered at
+/// launch ([`crate::run_app`]), as `NSTextView` does in `+initialize`,
+/// not first as a context menu opens.
+pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
+    use objc2_foundation::NSArray;
+    // SAFETY: an immutable AppKit constant.
+    let kind = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+}
+
+/// A secondary click on selectable text or in a selectable view: the
+/// items `NSTextView` shows for read-only text, in its order and AppKit's
+/// own words ([`appkit_title`], [`text_view_titles`]): Look Up for
+/// selected text; Cut, Copy, Paste (Cut and Paste disabled: nothing here is
+/// editable) and Select All; Share… for selected text; and Speech (Start
+/// and Stop Speaking). The root view is a Services requestor for the
+/// selection (`validRequestorForSendType:returnType:`), and the app menu
+/// holds the Services menu ([`crate::chrome`]), so AppKit can add the
+/// selection's services (Search With Google, the Services submenu) as it
+/// shows the menu. The items of the selectable view `area`'s
+/// `selectionMenu` follow, after a separator. Translate is not offered:
+/// `NSTextView`'s comes from a private framework, and the public
 /// translation UI is SwiftUI's only (`translationPresentation`). Returns
 /// once the menu closed.
 pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
-    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSPasteboardTypeString};
-    use objc2_foundation::{NSArray, NSString};
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -2946,49 +3200,83 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let Some(event) = app.currentEvent() else {
         return;
     };
-    // SAFETY: an immutable AppKit constant.
-    let kind = unsafe { NSPasteboardTypeString };
-    // What the Services in the menu may ask the root view for.
-    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+    // An app NSH is embedded in did not start with `run_app`: its types
+    // are registered here, from the first context menu on.
+    register_services(&app);
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    for (role, action, enabled) in [
-        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
-        (MenuRole::SelectAll, sel!(selectAll:), true),
-    ] {
-        let title = appkit_title(role.label(), role.label());
-        // SAFETY: a new item with a valid selector.
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(&title),
-                Some(action),
-                &NSString::new(),
-            )
-        };
-        // SAFETY: the root view answers both actions and outlives the menu.
-        unsafe { item.setTarget(Some(root.ns())) };
-        item.setEnabled(enabled);
-        menu.addItem(&item);
-    }
-    // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
-    // Force Click / Ctrl+Cmd+D.
-    if let Some(text) = selection_text(surface).filter(|t| !t.trim().is_empty()) {
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let add = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel, enabled: bool| {
         // SAFETY: a new item with a selector the root view implements.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(&look_up_title(&text, appkit_title)),
-                Some(sel!(nshLookUp:)),
+                &NSString::from_str(title),
+                Some(action),
                 &NSString::new(),
             )
         };
         // SAFETY: the root view answers the action and outlives the menu.
         unsafe { item.setTarget(Some(root.ns())) };
+        item.setEnabled(enabled);
         menu.addItem(&item);
+    };
+    let text = selection_text(surface).filter(|t| !t.trim().is_empty());
+    // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
+    // Force Click / Ctrl+Cmd+D.
+    if let Some(text) = &text {
+        add(
+            &menu,
+            &look_up_title(text, appkit_title),
+            sel!(nshLookUp:),
+            true,
+        );
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
+    for (role, action, enabled) in [
+        (MenuRole::Cut, sel!(cut:), false),
+        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
+        (MenuRole::Paste, sel!(paste:), false),
+        (MenuRole::SelectAll, sel!(selectAll:), true),
+    ] {
+        add(
+            &menu,
+            &appkit_title(role.label(), role.label()),
+            action,
+            enabled,
+        );
+    }
+    let titles = text_view_titles();
+    if text.is_some() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add(&menu, &titles.share, sel!(nshShare:), true);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let speech = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&titles.speech));
+    speech.setAutoenablesItems(false);
+    add(
+        &speech,
+        &titles.start_speaking,
+        sel!(startSpeaking:),
+        text.is_some(),
+    );
+    add(
+        &speech,
+        &titles.stop_speaking,
+        sel!(stopSpeaking:),
+        is_speaking(),
+    );
+    // SAFETY: an item without an action, holding the submenu.
+    let holder = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(&titles.speech),
+            None,
+            &NSString::new(),
+        )
+    };
+    holder.setSubmenu(Some(&speech));
+    menu.addItem(&holder);
     // The app's items (`selectionMenu`), built as its menus are: chosen,
     // each reports its id as the root's `Menu` event.
     let items = area.map(|a| a.state().props.selection_menu.clone());
@@ -3004,6 +3292,141 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
     drop(loads);
+}
+
+/// The titles of the selection menu's items `MenuCommands` lacks, in the
+/// language AppKit shows the app's menus in.
+struct TextViewTitles {
+    share: String,
+    speech: String,
+    start_speaking: String,
+    stop_speaking: String,
+}
+
+/// [`TextViewTitles`] as `NSTextView`'s own menu titles them: Speech and
+/// its items from `+[NSTextView defaultMenu]` (found by their actions),
+/// Share… from AppKit's `Share` and an ellipsis; English where AppKit has
+/// none.
+fn text_view_titles() -> TextViewTitles {
+    use objc2::{ClassType, msg_send, rc::Retained, sel};
+    use objc2_app_kit::{NSMenu, NSTextView};
+    let mut titles = TextViewTitles {
+        share: format!("{}\u{2026}", appkit_title("Share", "Share")),
+        speech: "Speech".to_owned(),
+        start_speaking: "Start Speaking".to_owned(),
+        stop_speaking: "Stop Speaking".to_owned(),
+    };
+    if objc2::MainThreadMarker::new().is_none() {
+        return titles;
+    }
+    // SAFETY: `+[NSView defaultMenu]` as NSTextView overrides it, on the
+    // main thread; it returns an autoreleased NSMenu or nil.
+    let menu: Option<Retained<NSMenu>> = unsafe { msg_send![NSTextView::class(), defaultMenu] };
+    let Some(menu) = menu else {
+        return titles;
+    };
+    for item in menu.itemArray().iter() {
+        let Some(sub) = item.submenu() else {
+            continue;
+        };
+        let actions: Vec<_> = sub
+            .itemArray()
+            .iter()
+            .map(|i| (i.action(), i.title()))
+            .collect();
+        if !actions
+            .iter()
+            .any(|(a, _)| *a == Some(sel!(startSpeaking:)))
+        {
+            continue;
+        }
+        titles.speech = item.title().to_string();
+        for (action, title) in actions {
+            if action == Some(sel!(startSpeaking:)) {
+                titles.start_speaking = title.to_string();
+            } else if action == Some(sel!(stopSpeaking:)) {
+                titles.stop_speaking = title.to_string();
+            }
+        }
+    }
+    titles
+}
+
+thread_local! {
+    /// The synthesizer reading a selection aloud (Speech > Start Speaking),
+    /// kept while it speaks.
+    static SPEAKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The share picker on screen, kept while it shows.
+    static SHARE_PICKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reads `text` aloud with the system voice (`NSSpeechSynthesizer`, which
+/// `NSTextView`'s Start Speaking uses), stopping what it was reading.
+pub(crate) fn start_speaking(text: &str) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    stop_speaking();
+    let string = objc2_foundation::NSString::from_str(text);
+    // SAFETY: AppKit's NSSpeechSynthesizer, made with the default voice
+    // (nil) on the main thread; `startSpeakingString:` takes an NSString.
+    let speaker: Option<Retained<AnyObject>> = unsafe {
+        let new: *mut AnyObject = msg_send![objc2::class!(NSSpeechSynthesizer), alloc];
+        let new: *mut AnyObject = msg_send![new, initWithVoice: std::ptr::null::<AnyObject>()];
+        Retained::from_raw(new)
+    };
+    let Some(speaker) = speaker else {
+        return;
+    };
+    // SAFETY: as above.
+    let _: bool = unsafe { msg_send![&*speaker, startSpeakingString: &*string] };
+    SPEAKER.with_borrow_mut(|s| *s = Some(speaker));
+}
+
+/// Stops reading aloud (Speech > Stop Speaking).
+pub(crate) fn stop_speaking() {
+    use objc2::msg_send;
+    if let Some(speaker) = SPEAKER.with_borrow_mut(Option::take) {
+        // SAFETY: an NSSpeechSynthesizer kept by [`start_speaking`].
+        let _: () = unsafe { msg_send![&*speaker, stopSpeaking] };
+    }
+}
+
+/// Whether a selection is being read aloud (enables Stop Speaking).
+fn is_speaking() -> bool {
+    use objc2::msg_send;
+    SPEAKER.with_borrow(|s| {
+        s.as_ref().is_some_and(|speaker| {
+            // SAFETY: an NSSpeechSynthesizer kept by [`start_speaking`].
+            unsafe { msg_send![&**speaker, isSpeaking] }
+        })
+    })
+}
+
+/// Shows the system share picker (`NSSharingServicePicker`) for `text` at
+/// `at` in `view` (Share… in a selection's context menu).
+pub(crate) fn share(view: &objc2_app_kit::NSView, text: &str, at: objc2_foundation::NSPoint) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::{NSArray, NSRect, NSSize, NSString};
+    let string = NSString::from_str(text);
+    let items = NSArray::from_slice(&[&*string]);
+    // SAFETY: AppKit's NSSharingServicePicker with an array of one NSString,
+    // shown on the main thread next to a rect in `view`'s coordinates
+    // (NSRectEdgeMinY = 1).
+    let picker: Option<Retained<AnyObject>> = unsafe {
+        let new: *mut AnyObject = msg_send![objc2::class!(NSSharingServicePicker), alloc];
+        let new: *mut AnyObject = msg_send![new, initWithItems: &*items];
+        Retained::from_raw(new)
+    };
+    let Some(picker) = picker else {
+        return;
+    };
+    let rect = NSRect::new(at, NSSize::new(1.0, 1.0));
+    // SAFETY: as above.
+    let _: () = unsafe {
+        msg_send![&*picker, showRelativeToRect: rect, ofView: view, preferredEdge: 1usize]
+    };
+    SHARE_PICKER.with_borrow_mut(|p| *p = Some(picker));
 }
 
 /// The characters of a selection a Look Up title quotes, as many as
@@ -5573,5 +5996,319 @@ mod truncated_tail {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overflow_regressions {
+    use super::*;
+
+    /// A `whitespace-nowrap` line laid out past its 160pt box (#4205).
+    fn nowrap(no_wrap: bool) -> (AttributedText, nsh_core::Bounds<Points>) {
+        let mut text = AttributedText {
+            no_wrap,
+            ..AttributedText::default()
+        };
+        text.push(
+            "hello world this is a long title",
+            ResolvedTextStyle::default(),
+        );
+        let content = nsh_core::Bounds::new(
+            nsh_core::Point::new(Points(4.0), Points(0.0)),
+            Size::new(Points(230.4), Points(20.0)),
+        );
+        (text, content)
+    }
+
+    #[test]
+    fn nowrap_line_past_the_box_draws_past_it_unless_the_view_clips() {
+        let (text, content) = nowrap(true);
+        // `overflow` visible: its layer reaches the line's end.
+        assert_eq!(overflow_width(&text, content, 160.0, false), 235.0);
+        // `overflow-hidden`: cut at the box.
+        assert_eq!(overflow_width(&text, content, 160.0, true), 160.0);
+        // A box wider than the line keeps its own width.
+        assert_eq!(overflow_width(&text, content, 300.0, false), 300.0);
+    }
+
+    #[test]
+    fn wrapping_text_keeps_its_box() {
+        // Lines that wrap (or ellipsize) stay in the box, whatever their
+        // box says.
+        let (text, content) = nowrap(false);
+        assert_eq!(overflow_width(&text, content, 160.0, false), 160.0);
+    }
+}
+
+#[cfg(test)]
+mod cjk_locale_shaping {
+    use super::*;
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
+
+    fn rasterize_line(tag: &str, sample: &str) -> Vec<u8> {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse(tag),
+            ..Default::default()
+        };
+        text.push(sample, ResolvedTextStyle::default());
+        let attr =
+            engine.attributed_string(&text, &nsh_core::AttachmentAlignments::default(), None);
+        // SAFETY: valid attributed string built by CoreTextEngine.
+        let line = unsafe { CTLine::with_attributed_string(attr.as_ref()) };
+        let width = 128usize;
+        let height = 32usize;
+        let mut pixels = vec![0u8; width * height];
+        let space = CGColorSpace::new_device_gray().expect("gray colorspace");
+        // SAFETY: `pixels` is valid for `width * height` 8-bit grayscale bytes.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width,
+                Some(&space),
+                0,
+            )
+        }
+        .expect("bitmap context");
+        CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+        CGContext::set_text_position(Some(&ctx), 4.0, 8.0);
+        // SAFETY: valid CTLine and CGContext.
+        unsafe { line.draw(&ctx) };
+        pixels
+    }
+
+    #[test]
+    fn cjk_locales_render_distinct_han_variant_glyph_bitmaps() {
+        let renders: Vec<(&str, Vec<u8>)> = ["zh-CN", "zh-TW", "zh-HK", "ja", "ko"]
+            .into_iter()
+            .map(|tag| {
+                let pixels = rasterize_line(tag, "直骨海刃");
+                assert!(
+                    pixels.iter().any(|&p| p > 0),
+                    "{tag} rendered an empty bitmap"
+                );
+                (tag, pixels)
+            })
+            .collect();
+        let by_tag = |target: &str| {
+            renders
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, p)| p.as_slice())
+                .unwrap()
+        };
+        assert_ne!(by_tag("zh-CN"), by_tag("zh-TW"));
+        assert_ne!(by_tag("zh-TW"), by_tag("zh-HK"));
+        assert_ne!(by_tag("zh-CN"), by_tag("ja"));
+        assert_ne!(by_tag("ja"), by_tag("ko"));
+    }
+
+    /// Only the CJK characters carry the language
+    /// (`core_text::language_ranges`): next to Latin text they keep their
+    /// variants.
+    #[test]
+    fn cjk_variants_hold_in_mixed_text() {
+        let sample = "Hi 直骨海";
+        assert_ne!(
+            rasterize_line("zh-CN", sample),
+            rasterize_line("zh-TW", sample)
+        );
+        assert_ne!(
+            rasterize_line("zh-CN", sample),
+            rasterize_line("ja", sample)
+        );
+    }
+}
+
+#[cfg(test)]
+mod frame_measure {
+    use nsh_core::{AttachmentAlignments, TextAlign, VerticalAlign};
+
+    use super::*;
+
+    /// The measure before it read the size from a frame: CoreText's own
+    /// suggestion.
+    fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
+        let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
+        let last = (p.max_lines > 0).then(|| p.last_line(p.max_lines, width));
+        let range = last.as_ref().map_or(WHOLE, |last| CFRange {
+            location: 0,
+            length: last.end,
+        });
+        // SAFETY: a range within the string, no frame attributes.
+        let size = unsafe {
+            p.framesetter.suggest_frame_size_with_constraints(
+                range,
+                None,
+                CGSize::new(width, CGFloat::MAX),
+                std::ptr::null_mut(),
+            )
+        };
+        let (up, down) = last.map_or((0.0, 0.0), |last| {
+            p.truncation_growth(last, size.width as f32 as CGFloat)
+        });
+        Size::new(
+            Points(size.width as f32),
+            Points((size.height as f32) + (up + down) as f32),
+        )
+    }
+
+    /// What a layout shows: each line's characters, place and width, and
+    /// where the attachments go.
+    fn shown(laid: &LaidLines) -> Vec<String> {
+        let mut out: Vec<String> = laid
+            .lines
+            .iter()
+            .map(|l| {
+                // SAFETY: a valid line and null out-params.
+                let width = unsafe {
+                    l.line.typographic_bounds(
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                format!(
+                    "{:?} {:?} {:?} {} {} {width}",
+                    l.range, l.origin, l.strut_ascent, l.break_len, l.hit_end
+                )
+            })
+            .collect();
+        out.push(format!("{} {:?}", laid.height, laid.attachments));
+        out
+    }
+
+    /// Measuring from a frame's lines gives CoreText's suggested size,
+    /// and laying the text out in a box that frame holds reuses it with
+    /// the same lines in the same places as typesetting it again.
+    #[test]
+    fn a_measuring_frame_sizes_and_lays_out_as_coretext() {
+        let engine = CoreTextEngine::default();
+        let texts = [
+            "",
+            "a",
+            "\n",
+            "The quick brown fox jumps over the lazy dog, and keeps running through the long grass.",
+            "first line\nsecond line that is rather longer\n\nafter a blank line\n",
+            "trailing spaces     ",
+            "第 12 条消息：开始处理 T-1012，很快完成。窗口尺寸变化时每一段文字都要按新的宽度重新折行。",
+            "مرحبا بالعالم هذا نص عربي طويل بما يكفي ليلتف على عدة أسطر",
+            "mixed English and עברית text 😀 with emoji 👍🏽 and https://example.com/a/very/long/path",
+            "short\u{2028}a much longer line after a line separator\u{2029}and a paragraph",
+        ];
+        let (mut cases, mut reused) = (0, 0);
+        for text in texts {
+            for (lh, multiple, spacing) in [(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (0.0, 1.5, 0.3)] {
+                for align in [
+                    TextAlign::Auto,
+                    TextAlign::Center,
+                    TextAlign::Right,
+                    TextAlign::Justify,
+                ] {
+                    for end in 0..3 {
+                        for (rtl, direction) in [(false, None), (true, Some(true))] {
+                            for indent in [None, Some(Points(13.5))] {
+                                for (max_lines, ellipsize) in [
+                                    (0, EllipsizeMode::Tail),
+                                    (2, EllipsizeMode::Tail),
+                                    (1, EllipsizeMode::Middle),
+                                ] {
+                                    let style = ResolvedTextStyle {
+                                        font_size: Points(14.0),
+                                        line_height: Points(lh),
+                                        line_height_multiple: multiple,
+                                        letter_spacing: Points(spacing),
+                                        ..Default::default()
+                                    };
+                                    let mut t = AttributedText {
+                                        align,
+                                        rtl,
+                                        writing_direction: direction,
+                                        max_lines,
+                                        ellipsize,
+                                        paragraph_strut: (lh == 20.0).then_some(style),
+                                        ..Default::default()
+                                    };
+                                    let mut a = AttachmentAlignments::default();
+                                    t.push(text, style);
+                                    if end == 1 {
+                                        t.push(
+                                            " BIG",
+                                            ResolvedTextStyle {
+                                                font_size: Points(30.0),
+                                                ..style
+                                            },
+                                        );
+                                        a.push(
+                                            &mut t,
+                                            Size::new(Points(20.0), Points(40.0)),
+                                            VerticalAlign::Middle,
+                                            style,
+                                        );
+                                    } else if end == 2 {
+                                        t.push(
+                                            " small",
+                                            ResolvedTextStyle {
+                                                font_size: Points(9.0),
+                                                ..style
+                                            },
+                                        );
+                                    }
+                                    let p = prepare_options(&engine, &t, &a, indent);
+                                    for width in
+                                        [None, Some(37.0), Some(80.5), Some(150.0), Some(333.0)]
+                                    {
+                                        let width = width.map(Points);
+                                        cases += 1;
+                                        let measured = engine.measure(&p, width);
+                                        assert_eq!(
+                                            measured,
+                                            suggested(&p, width),
+                                            "{text:?} {t:?} at {width:?}"
+                                        );
+                                        let full = width.unwrap_or(measured.width);
+                                        let boxes = [
+                                            measured,
+                                            Size::new(full, measured.height),
+                                            Size::new(
+                                                Points((measured.width.0 * 2.0).ceil() / 2.0),
+                                                measured.height + Points(0.3),
+                                            ),
+                                        ];
+                                        for size in boxes {
+                                            engine.measure(&p, width);
+                                            reused +=
+                                                p.typesetting.lock().unwrap().as_ref().is_some_and(
+                                                    |m| {
+                                                        m.fits(
+                                                            size.width.0 as CGFloat,
+                                                            size.height.0 as CGFloat,
+                                                            p.flush_left,
+                                                        )
+                                                    },
+                                                )
+                                                    as usize;
+                                            let laid = shown(&lay_out(&p, size));
+                                            *p.typesetting.lock().unwrap() = None;
+                                            let fresh = shown(&lay_out(&p, size));
+                                            assert_eq!(
+                                                laid, fresh,
+                                                "{text:?} {t:?} at {width:?} in {size:?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Left-aligned text not cut by `numberOfLines` takes the measured
+        // frame.
+        assert!(reused * 5 > cases * 3, "{reused} of {} boxes", cases * 3);
     }
 }

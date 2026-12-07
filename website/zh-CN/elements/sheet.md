@@ -92,7 +92,9 @@ Android、桌面和 Web 使用已有的原生 pan 支持拖动条及滚动区域
 面板的高度等于最大的停靠高度，停在较小的高度时位置更低，只露出上面一部分。拖动时面板跟随手指在各高度之间移动；
 松手后弹簧动画把它送到最近的停靠高度，快速甩动时则继续到甩动方向上的下一个。拖到最小高度以下时，
 `closeOnSwipe` 与没有停靠高度时一样关闭面板；没有 `closeOnSwipe` 则回弹。iOS 中，内部滚动到顶部后把下拉交给面板，
-因此最大高度下的列表先滚动，再把面板拉下来。在桌面平台和 Web 上，鼠标拖动同样有效。
+因此最大高度下的列表先滚动，再把面板拉下来。Android 中，在竖向 `Scroll` 或 `List` 内上滑时，面板先升到最大高度，
+剩余位移再滚动内容；下滑时，内容先回到顶部，剩余位移再下拉面板。交接在同一次拖动中发生，滚动惯性不会带动面板。
+在桌面平台和 Web 上，鼠标也可以拖动面板。
 
 没有 `detent` 时，面板自己记住停靠高度，从 `defaultDetent`（默认是最小的）开始。设置 `detent` 后由应用控制：
 在 `onDetentChange({ detent })` 中更新它，每次用户把面板移到另一个高度都会报告；应用保持原值时面板会回到原来的高度。
@@ -179,6 +181,7 @@ Sheet 由 NSH 在应用的窗口中绘制，样式由应用决定。要使用平
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | 最小的 | 没有 `detent` 时，初始的停靠高度。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 在面板顶部显示拖动条。 |
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 拖动条的外观。 |
+| `grabberContent` | `grabber_content` | `JSX.Element` | 无 | 拖动条内部渲染的视觉内容，与其触控和无障碍热区分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 读屏软件对拖动条的称呼。 |
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在面板底部的内容；有停靠高度时显示在可见部分的底部。 |
 | `footerClass`、`footerStyle` | `footer_class`、`footer_style` | `string`、`StyleProp<ViewStyle>` | 无 | 底栏的外观。 |
