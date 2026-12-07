@@ -9545,3 +9545,35 @@ test("a range widget keeps aria-value* and no description; an input's field hold
     restore();
   }
 });
+
+test("an insert above a container leaving in the same batch leaves its modals gone", () => {
+  // Views with just a parent: `contains` walks up as the DOM's does.
+  const node = (parentNode) => ({
+    parentNode,
+    contains(other) {
+      for (let n = other; n; n = n.parentNode) if (n === this) return true;
+      return false;
+    },
+  });
+  const root = node(null);
+  const page = node(root);
+  const container = node(page);
+  const host = node(container);
+  const modal = { _kind: "modal", _host: host };
+  const presented = [];
+  const player = Object.create(Player.prototype);
+  Object.assign(player, { root, goneModals: new Set([modal]), present: (m) => presented.push(m) });
+
+  // The container was removed by this batch and stays on the page until
+  // `finishRemovals`; a new page's view goes in above it.
+  container._removing = true;
+  player.showHosted(page);
+  assert.deepEqual(presented, []);
+  assert.ok(player.goneModals.has(modal));
+
+  // The container itself back in the tree: its modal comes back.
+  container._removing = false;
+  player.showHosted(container);
+  assert.deepEqual(presented, [modal]);
+  assert.ok(!player.goneModals.has(modal));
+});
