@@ -1234,9 +1234,8 @@ fn FadingToolbarScreen() -> impl IntoElement {
             .h(px(30.0))
             .tooltip(
                 tooltip()
-                    .class("transition-opacity duration-200")
-                    .starting_class("opacity-0")
-                    .ending_class("opacity-0")
+                    .starting_class("transition-opacity duration-200 opacity-0")
+                    .ending_class("transition-opacity duration-200 opacity-0")
                     .child(view().test_id(tip).child(text(tip))),
             )
             .child(text(id))
@@ -1269,12 +1268,11 @@ fn a_tooltip_shown_within_the_grace_period_skips_its_starting_look() {
     app.app.hover("id:pen").unwrap();
     app.app.run_for(Duration::from_millis(20)).unwrap();
     assert!(app.app.shows("pen-tip"), "at once");
+    let styles = app.popup_styles("pen-tip");
     assert!(
-        !app.popup_styles("pen-tip").contains(&0.0),
-        "no starting look: {:?}",
-        app.popup_styles("pen-tip")
+        styles.iter().all(|&opacity| opacity == 1.0),
+        "in its look from its first frame, no starting look: {styles:?}"
     );
-    assert_eq!(app.popup_opacity("pen-tip"), 1.0);
 }
 
 #[test]
