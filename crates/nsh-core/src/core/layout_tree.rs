@@ -588,7 +588,7 @@ impl<C> LayoutTree<C> {
     /// are placed.
     pub(crate) fn replace_children(&mut self, parent: NodeId, children: &[NodeId]) {
         for &child in children {
-            self.nodes[key(child)].parent = Some(parent);
+            self.nodes[key(child)].parent = Link::to(parent);
         }
         let node = &mut self.nodes[key(parent)];
         node.children.clear();
