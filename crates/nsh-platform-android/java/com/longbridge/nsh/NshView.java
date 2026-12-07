@@ -1424,9 +1424,18 @@ public class NshView extends FrameLayout {
         super.dispatchDraw(canvas);
     }
 
-    /** JS waits for a display frame (`requestAnimationFrame`). */
+    private final Runnable postJsFrame = () -> Choreographer.getInstance().postFrameCallback(jsFrame);
+
+    /**
+     * JS waits for a display frame (`requestAnimationFrame`). The request is an
+     * asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until the next traversal, so a
+     * plain post would register the callback one vsync late and drop a frame.
+     */
     void requestJsFrame() {
-        main.post(() -> Choreographer.getInstance().postFrameCallback(jsFrame));
+        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
