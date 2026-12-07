@@ -1403,6 +1403,9 @@ impl Ed {
     pub(crate) fn replace_current(&self, with: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return;
+            }
             let Some(index) = st.current_match() else {
                 drop(st);
                 self.find(true);
@@ -1418,23 +1421,46 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        self.find(true);
+        // Advance from the end of the replaced range rather than calling
+        // `find(true)`: when the replacement itself contains the query, the
+        // selection spans the whole replacement so `current_match()` is `None`,
+        // and `find(true)` would search from `primary.start()` and re-select
+        // the match inside the replacement. Reading the post-edit primary
+        // selection's end also handles no-op replacements (where `e.replace`
+        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
+        // `\n`.
+        {
+            let mut st = self.st.borrow_mut();
+            let from = st.selections.primary().end();
+            let Some(index) = search::next_match(&st.matches, from) else {
+                return;
+            };
+            let range = st.matches[index].clone();
+            st.selections = Selections::single(Selection::new(range.start, range.end));
+        }
+        self.after(Outcome::Moved);
     }
 
     pub(crate) fn replace_all(&self, with: &str) -> u32 {
-        let (count, outcome) = {
+        let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return 0;
+            }
             let Some(search) = st.search.clone() else {
                 return 0;
             };
             let st = &mut *st;
             let ranges =
                 search::replace_all(&st.buffer, &st.matches, &search, &mut st.compiled, with);
-            let count = ranges.len() as u32;
             if ranges.is_empty() {
                 return 0;
             }
-            (count, st.editing(1, |e| e.replace(ranges)))
+            st.editing(1, |e| e.replace(ranges))
+        };
+        let count = match &outcome {
+            Outcome::Edited(changes) => changes.len() as u32,
+            _ => 0,
         };
         self.after(outcome);
         count
