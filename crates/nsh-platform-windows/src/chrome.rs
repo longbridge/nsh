@@ -65,7 +65,8 @@ use windows::{
                 CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_HIDEPREFIX,
                 DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect, GetMonitorInfoW,
                 GetSysColor, GetWindowDC, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-                MonitorFromWindow, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
+                MonitorFromRect, MonitorFromWindow, ReleaseDC, SetBkMode, SetTextColor,
+                TRANSPARENT,
             },
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -807,41 +808,45 @@ pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
     Some(LRESULT(0))
 }
 
-/// `WM_GETMINMAXINFO`: a frameless window's maximized rect is its
-/// monitor's work area grown by the frame border, which `WM_NCCALCSIZE`
-/// insets back out when zoomed. The client then lands on the work area
-/// and the taskbar keeps its strip; left to the system, a frameless
-/// window's maximized rect covers the whole monitor.
-pub(crate) fn nc_max_size(hwnd: HWND, info: &mut MINMAXINFO) {
-    if !frameless(hwnd) {
+/// Fit a frameless window's maximized position to the target work area.
+/// Windows has already adjusted its proposed rectangle for the target
+/// monitor by `WM_WINDOWPOSCHANGING`. The outer rectangle includes the frame
+/// border that `WM_NCCALCSIZE` insets when maximized.
+pub(crate) fn fit_maximized_frame(hwnd: HWND, pos: &mut WINDOWPOS) {
+    if pos.flags.contains(SWP_NOSIZE) || !zoomed(hwnd) || !frameless(hwnd) {
         return;
     }
+    let no_move = pos.flags.contains(SWP_NOMOVE);
     let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain calls with a local out value.
+    // SAFETY: plain calls with local input and output rectangles.
     let ok = unsafe {
-        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let m = if no_move {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let proposed = RECT {
+                left: pos.x,
+                top: pos.y,
+                right: pos.x + pos.cx,
+                bottom: pos.y + pos.cy,
+            };
+            MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST)
+        };
         GetMonitorInfoW(m, &mut monitor).as_bool()
     };
     if !ok {
         return;
     }
-    let (work, origin) = (monitor.rcWork, monitor.rcMonitor);
+    let work = monitor.rcWork;
     let inset = frame_thickness(hwnd);
-    // `ptMaxPosition` is relative to the monitor's origin, not the
-    // virtual screen: the system places it on the monitor the window
-    // maximizes on. The track sizes stay `track_sizes`', so a user can
-    // still drag the window across monitors.
-    info.ptMaxPosition = POINT {
-        x: work.left - origin.left - inset,
-        y: work.top - origin.top - inset,
-    };
-    info.ptMaxSize = POINT {
-        x: (work.right - work.left) + inset * 2,
-        y: (work.bottom - work.top) + inset * 2,
-    };
+    if !no_move {
+        pos.x = work.left - inset;
+        pos.y = work.top - inset;
+    }
+    pos.cx = work.right - work.left + inset * 2;
+    pos.cy = work.bottom - work.top + inset * 2;
 }
 
 /// What the system's frame of `hwnd` leaves invisible around a window in
@@ -2623,7 +2628,12 @@ fn choose(
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
         }
         Some(MenuRole::Zoom) => toggle_maximize(hwnd),
-        Some(MenuRole::ToggleFullScreen) => crate::window::toggle_full_screen(hwnd),
+        // A window that cannot go full screen (a dialog) stays as it is.
+        Some(MenuRole::ToggleFullScreen) => {
+            if crate::app_window::full_screen_eligible(hwnd) {
+                crate::window::toggle_full_screen(hwnd);
+            }
+        }
         // The area the app's menu is for, as its own menu would.
         Some(role)
             if area.is_some_and(|area| crate::selectable_view::menu_role(surface, area, role)) => {}
@@ -2821,7 +2831,8 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
 
 /// A key pressed: the application menu's item with that shortcut is
 /// chosen (true), before the app gets the key; its role acts on the window
-/// the key was pressed in.
+/// the key was pressed in. Full screen's, in a window that cannot go full
+/// screen, chooses nothing: the key goes on to the app.
 pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(key) = shortcut_key(event.vk) else {
         return false;
@@ -2847,6 +2858,11 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     match found {
         Some((id, role)) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
+            if role == Some(MenuRole::ToggleFullScreen)
+                && !crate::app_window::full_screen_eligible(hwnd)
+            {
+                return false;
+            }
             choose(surface, hwnd, id, role, None);
             true
         }

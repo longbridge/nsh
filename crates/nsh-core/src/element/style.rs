@@ -1008,6 +1008,12 @@ impl StyleRefinement {
         out
     }
 
+    /// Whether it holds the same declarations as `other`, not a copy.
+    #[cfg(test)]
+    pub(crate) fn shares_declarations(&self, other: &Self) -> bool {
+        matches!((&self.entries.0, &other.entries.0), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+    }
+
     /// Itself with no room kept past its declarations: what a view keeps of
     /// an element for as long as the element lives.
     pub(crate) fn shrunk(mut self) -> Self {

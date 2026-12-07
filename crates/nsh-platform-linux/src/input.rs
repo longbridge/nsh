@@ -1327,6 +1327,28 @@ enum WheelInput {
     Stop,
 }
 
+/// A wheel event's notches along each axis (positive: down / right).
+/// High-resolution wheels (on Wayland, `value120`) report a fraction of a
+/// notch as an event in the direction with that fraction as its deltas:
+/// an eighth of a notch per event for a free-spinning wheel, which would
+/// scroll eight notches a notch if taken as whole ones. The deltas keep
+/// the protocol's sign (GTK names a rightward `value120` Left), and
+/// discrete events carry ±1, a whole notch; the direction is only the
+/// fallback for an event without deltas.
+fn notch_deltas(direction: gdk::ScrollDirection, deltas: (f64, f64)) -> (f32, f32) {
+    let (dx, dy) = (deltas.0 as f32, deltas.1 as f32);
+    if dx != 0.0 || dy != 0.0 {
+        return (dx, dy);
+    }
+    match direction {
+        gdk::ScrollDirection::Up => (0.0, -1.0),
+        gdk::ScrollDirection::Down => (0.0, 1.0),
+        gdk::ScrollDirection::Left => (-1.0, 0.0),
+        gdk::ScrollDirection::Right => (1.0, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
 fn scroll_event(
     surface: &Rc<Surface>,
     event: &gdk::ScrollEvent,
@@ -1336,10 +1358,13 @@ fn scroll_event(
 ) -> glib::Propagation {
     let notches = WheelInput::Step { notches: true };
     let (kind, mut dx, mut dy) = match event.direction() {
-        gdk::ScrollDirection::Up => (notches, 0.0, -1.0),
-        gdk::ScrollDirection::Down => (notches, 0.0, 1.0),
-        gdk::ScrollDirection::Left => (notches, -1.0, 0.0),
-        gdk::ScrollDirection::Right => (notches, 1.0, 0.0),
+        direction @ (gdk::ScrollDirection::Up
+        | gdk::ScrollDirection::Down
+        | gdk::ScrollDirection::Left
+        | gdk::ScrollDirection::Right) => {
+            let (dx, dy) = notch_deltas(direction, event.deltas());
+            (notches, dx, dy)
+        }
         _ => {
             let (dx, dy) = event.deltas();
             let kind = if event.is_stop() {
@@ -3566,6 +3591,23 @@ pub(crate) fn file_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notch_deltas_take_high_resolution_fractions() {
+        use gdk::ScrollDirection as D;
+        // An eighth of a notch (value120 15) scrolls an eighth, not a notch.
+        assert_eq!(super::notch_deltas(D::Down, (0.0, 0.125)), (0.0, 0.125));
+        assert_eq!(super::notch_deltas(D::Up, (0.0, -0.125)), (0.0, -0.125));
+        // GTK names value120 x > 0 Left; its delta keeps Wayland's sign.
+        assert_eq!(super::notch_deltas(D::Left, (0.25, 0.0)), (0.25, 0.0));
+        // A tilt and a turn in one frame keep both axes.
+        assert_eq!(super::notch_deltas(D::Right, (0.25, 0.5)), (0.25, 0.5));
+        // Events without deltas are a whole notch.
+        assert_eq!(super::notch_deltas(D::Down, (0.0, 0.0)), (0.0, 1.0));
+        assert_eq!(super::notch_deltas(D::Up, (0.0, 0.0)), (0.0, -1.0));
+        assert_eq!(super::notch_deltas(D::Right, (0.0, 0.0)), (1.0, 0.0));
+        assert_eq!(super::notch_deltas(D::Left, (0.0, 0.0)), (-1.0, 0.0));
+    }
+
     #[test]
     fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
         use super::*;

@@ -73,6 +73,14 @@ pub struct RichEditorProps {
     /// By default files of any size are read, as for an `Input`.
     #[prop(default = u64::MAX)]
     pub paste_max_size: Prop<u64>,
+    /// Room kept between the selection and the editor's edges when it is
+    /// scrolled into view, as ProseMirror's `scrollMargin`: one number for
+    /// every side, or the sides named (each left out 0). An app with a
+    /// toolbar floating over the editor's top keeps the caret clear of it
+    /// with `{ top: <the toolbar's height> }`. Default 0: the selection
+    /// scrolls just into the visible area. The layout does not change.
+    #[prop(default)]
+    pub scroll_margin: Prop<EdgeInsets>,
     /// Shown in an empty textblock while the document has no content
     /// (Tiptap's placeholder extension): the one the selection is in, at
     /// the document's top level, while the document can be edited (`showOnlyCurrent`, `includeChildren`,

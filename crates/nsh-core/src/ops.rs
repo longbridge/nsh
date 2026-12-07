@@ -2731,6 +2731,13 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Closing(false))]
     Closing(bool),
+    /// Internal (components): it hears Escape but not the back button or
+    /// VoiceOver's escape gesture (`nsh-base`'s toast stack, which the app
+    /// shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::EscapeOnly(false))]
+    EscapeOnly(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the

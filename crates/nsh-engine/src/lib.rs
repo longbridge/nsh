@@ -150,6 +150,13 @@ const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
 
+/// How long the loop goes on taking messages already queued before it turns
+/// ([`drive`]): what arrived together is coalesced into one turn, but a
+/// stream of messages each handled more slowly than the next arrives, so
+/// that the queue never empties, no longer holds the turn off (its timers,
+/// its commit, its collection) for as long as the stream lasts.
+const COALESCE_LONGEST: Duration = nsh_core::time::FRAME;
+
 /// The shortest time between two deliveries of mouse motion: a frame at
 /// 120 Hz. Mice report moves far more often (up to 1000 Hz), and a handler
 /// that redraws a crosshair needs no more than one per frame.
@@ -2424,11 +2431,15 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
         let running = with_autorelease_pool(|| {
             let started = driver.state.perf.is_some().then(Instant::now);
             if let Some(message) = message {
+                let until = Instant::now() + COALESCE_LONGEST;
                 if !driver.handle(message, rx) {
                     return false;
                 }
-                // Coalesce everything already queued into this frame.
-                while let Ok(message) = rx.try_recv() {
+                // Coalesce what is already queued into this turn, for a frame
+                // at most: what is still queued then comes after the turn.
+                while Instant::now() < until
+                    && let Ok(message) = rx.try_recv()
+                {
                     if !driver.handle(message, rx) {
                         return false;
                     }
@@ -2437,7 +2448,9 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
             driver.turn();
             driver.state.record_perf(started);
             driver.read_perf_stats();
-            if rx.is_empty() {
+            // A quiet moment collects only with nothing queued; a queue that
+            // never empties still collects once the longest wait is over.
+            if rx.is_empty() || driver.collection_overdue() {
                 driver.collect_if_idle();
             }
             true
@@ -3521,16 +3534,31 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`]
     /// while display frames come one after another).
     fn next_gc(&self) -> Instant {
+        let longest = self.gc_longest();
+        let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
+        (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
+    }
+
+    /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
+    /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
+    /// another.
+    fn gc_longest(&self) -> Duration {
         let animating = self
             .last_display_frame
             .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        let longest = if animating {
+        if animating {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
-        };
-        let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
-        (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
+        }
+    }
+
+    /// Whether the longest wait since the last idle collection is over, so
+    /// that one is due even with messages queued ([`drive`]): a quiet
+    /// moment waits for an empty queue, and a queue that never empties
+    /// would otherwise never collect.
+    fn collection_overdue(&self) -> bool {
+        self.last_gc.elapsed() >= self.gc_longest()
     }
 
     /// Collects cycles when the engine has been idle long enough after

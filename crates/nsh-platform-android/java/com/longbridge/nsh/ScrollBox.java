@@ -228,6 +228,13 @@ final class ScrollBox extends FrameLayout implements Node {
             if (x != ox || y != oy) for (NshScrollListener l : hostListeners) l.onScroll(x, y, x - ox, y - oy);
         });
         addView(scroller, 0, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        // Built again after this view was placed (its axis changed): Box.place
+        // runs only for a new frame, so nothing lays the new scroll view out
+        // and it stays zero-sized, hiding the content. Place it now.
+        if (getWidth() > 0 && getHeight() > 0) {
+            scroller.measure(MeasureSpec.makeMeasureSpec(getWidth(), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(getHeight(), MeasureSpec.EXACTLY));
+            scroller.layout(0, 0, getWidth(), getHeight());
+        }
     }
 
     void configure(boolean horizontal, boolean indicator, int dismissMode) {

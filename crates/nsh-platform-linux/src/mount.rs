@@ -216,7 +216,18 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, &old);
                 crate::access::style_changed(view, &old);
                 crate::key_focus::changed(view);
-                view.moved();
+                // Only a transform places the view anew (`size_allocate`);
+                // any other style (a hover background) only redraws it, so
+                // its siblings are not allocated again on every change.
+                let placed = {
+                    let s = &view.state().style;
+                    s.transform != old.transform || s.transform_origin != old.transform_origin
+                };
+                if placed {
+                    view.moved();
+                } else {
+                    view.changed();
+                }
             }
             MountItem::Text {
                 id,
