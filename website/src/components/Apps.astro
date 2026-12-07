@@ -344,7 +344,7 @@ const data = JSON.stringify({
 
 <style is:global>
   .apps-page {
-    max-width: 1200px;
+    max-width: 1440px;
     margin: 0 auto;
     padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem;
     color: var(--foreground);
@@ -382,12 +382,13 @@ const data = JSON.stringify({
   .apps-pagination[hidden] { display: none; }
   .apps-pagination__status { margin-right: auto; color: var(--muted-foreground); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
 
-  .apps-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(20rem, 100%), 1fr)); gap: 1rem; }
+  /* Two cards a row at full width so each screenshot shows the app at a readable size; one on narrow screens. */
+  .apps-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(28rem, 100%), 1fr)); gap: 1.5rem; }
   .app-card { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--card); }
   .app-card[hidden] { display: none; }
   .app-card:hover { border-color: var(--brand-line); }
   .app-card__shot { display: block; flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--secondary); }
-  .app-card__shot img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; object-position: top center; }
+  .app-card__shot img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top center; }
   .app-card__body { display: flex; flex: 1; flex-direction: column; min-width: 0; padding: 1rem 1rem 0.5rem; overflow-wrap: anywhere; }
   .app-card__header { display: flex; align-items: start; justify-content: space-between; gap: 0.75rem; }
   .app-card__identity { min-width: 0; }

@@ -107,12 +107,14 @@ describe('selectShowcases', () => {
     }
   });
 
-  test('pages six Featured apps and nine of all, clamping the page', () => {
+  test('pages six Featured apps and eight of all, clamping the page', () => {
     const many = Array.from({ length: 20 }, (_, i) => app(`a${i}`, { featured: i < 8 }));
     expect(paginateFeatured(many, 2)).toMatchObject({ page: 2, totalPages: 2, total: 8 });
     expect(paginateFeatured(many, 2).apps).toHaveLength(2);
     expect(paginateAll(many, 9)).toMatchObject({ page: 3, totalPages: 3, total: 20 });
     expect(paginateAll(many, 0).apps.map((a) => a.id)[0]).toBe('a0');
+    expect(paginateAll(many, 1).apps).toHaveLength(8);
+    expect(paginateAll(many, 3).apps).toHaveLength(4);
   });
 });
 
