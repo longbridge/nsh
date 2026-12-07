@@ -1275,7 +1275,7 @@ impl GatePlan {
 /// the native modules keeps: `nsh/base`'s core, the part of each other
 /// name it imports from `nsh/base` (`nsh/base/plot` is the plot part's),
 /// `zlib`'s operations when it imports `zlib`, and shaders when it may
-/// make a shader view (`NativeUse::shader`, or an import of one of
+/// make a shader or GPU view (`NativeUse::shader`, or an import of one of
 /// [`SHADER_EXPORTS`]). What the bundler cannot tell apart (no analysis,
 /// `import * as` of a namespace used other than by reading its members by
 /// name, an `import()` of a computed specifier) keeps everything,
@@ -1550,7 +1550,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             "crypto" | "node:crypto" => add("nsh_std_crypto".into()),
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
-            // Shaders are `nsh`'s shader elements.
+            // Shaders and GPU views are `nsh`'s elements.
             "nsh" => match imported {
                 nsh_bundler::Imported::All => add("nsh_feature_shader".into()),
                 nsh_bundler::Imported::Names(names) => {
@@ -1597,14 +1597,15 @@ fn needs_base_core(uses: &nsh_bundler::NativeUse, app_sets: &[AppSet]) -> bool {
         })
 }
 
-/// `nsh`'s exports whose views a shader draws: an import of one keeps the
-/// shader compiler.
+/// `nsh`'s exports whose views the GPU draws, on the shader feature: an
+/// import of one keeps the shader compiler.
 const SHADER_EXPORTS: &[&str] = &[
     "Shader",
     "ShaderEffect",
     "ShaderTransition",
     "ScreenEffect",
     "ScreenTransition",
+    "gpuView",
 ];
 
 /// Whether code that uses `uses` may register a font while it runs, which
@@ -3394,6 +3395,11 @@ mod tests {
         );
         assert_eq!(
             gates(&[("nsh", Some(&["mount", "Shader"]))]),
+            ["nsh_feature_shader"]
+        );
+        // GPU views run on the shader feature too (`nsh_engine::gpu`).
+        assert_eq!(
+            gates(&[("nsh", Some(&["mount", "gpuView"]))]),
             ["nsh_feature_shader"]
         );
         // The parts, the three standard modules, shaders and the WOFF
