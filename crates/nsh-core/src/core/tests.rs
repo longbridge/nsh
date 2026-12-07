@@ -28039,6 +28039,57 @@ mod views {
         );
     }
 
+    /// Rows that look alike.
+    #[derive(Default)]
+    struct AlikeRows;
+
+    impl Component for AlikeRows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(_: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let items = signal(vec![1, 2, 3]);
+            ITEMS.with(|i| i.set(Some(items)));
+            view().child(each(
+                items,
+                |n| *n,
+                |item, _| {
+                    view()
+                        .h(px(20.0))
+                        .flex_row()
+                        .child(text(item.get_untracked().to_string()))
+                },
+            ))
+        }
+    }
+
+    #[test]
+    fn rows_that_look_alike_keep_one_set_of_declarations() {
+        let mut c = core();
+        c.mount_root(&Root::new::<AlikeRows>(|| RowsProps {}));
+        c.commit().unwrap();
+        let kept = |c: &Core<FakeEngine>| {
+            c.components
+                .kept_styles()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let styles = kept(&c);
+        assert_eq!(styles.len(), 3, "one style per row");
+        assert!(styles.iter().all(|s| s.shares_declarations(&styles[0])));
+        // Rows made after the first commit share them too.
+        let items = ITEMS.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            items.set(vec![1, 2, 3, 4]);
+        }
+        c.commit().unwrap();
+        let styles = kept(&c);
+        assert_eq!(styles.len(), 4);
+        assert!(styles.iter().all(|s| s.shares_declarations(&styles[0])));
+    }
+
     /// A list whose rows are regions: row 2 shows nothing until `LATE`.
     #[derive(Default)]
     struct RegionRows;
@@ -63043,7 +63094,7 @@ mod positional_regressions {
                         &n.view_style,
                         &n.text_style,
                         &n.class_props,
-                        &n.base_layout,
+                        &n.rare().base_layout,
                         n.direction,
                         n.rtl,
                         n.z_index,
@@ -63524,7 +63575,7 @@ fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
     let node = std::mem::size_of::<super::Node>();
     eprintln!("Node {node} B");
-    assert!(node <= 600, "Node grew to {node} bytes");
+    assert!(node <= 320, "Node grew to {node} bytes");
 }
 
 #[test]
@@ -64535,7 +64586,7 @@ mod resolved_style_cache {
                 &n.rare().paint,
                 &n.class_props,
                 &layout,
-                &n.base_layout,
+                &n.rare().base_layout,
                 &n.rare().sticky,
             ),
             (
