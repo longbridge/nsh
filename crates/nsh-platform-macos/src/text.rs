@@ -3160,6 +3160,19 @@ pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String
     })
 }
 
+/// Tells AppKit the Services may ask for the selection as plain text
+/// (`validRequestorForSendType:returnType:` on the root view). AppKit
+/// matches the services against these types when it builds the Services
+/// menu and a context menu's service items, so they are registered at
+/// launch ([`crate::run_app`]), as `NSTextView` does in `+initialize`,
+/// not first as a context menu opens.
+pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
+    use objc2_foundation::NSArray;
+    // SAFETY: an immutable AppKit constant.
+    let kind = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+}
+
 /// A secondary click on selectable text or in a selectable view: the
 /// items `NSTextView` shows for read-only text, in its order and AppKit's
 /// own words ([`appkit_title`], [`text_view_titles`]): Look Up for
@@ -3177,8 +3190,8 @@ pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String
 pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
-    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSPasteboardTypeString};
-    use objc2_foundation::{NSArray, NSString};
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -3187,10 +3200,9 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let Some(event) = app.currentEvent() else {
         return;
     };
-    // SAFETY: an immutable AppKit constant.
-    let kind = unsafe { NSPasteboardTypeString };
-    // What the Services in the menu may ask the root view for.
-    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+    // An app NSH is embedded in did not start with `run_app`: its types
+    // are registered here, from the first context menu on.
+    register_services(&app);
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);

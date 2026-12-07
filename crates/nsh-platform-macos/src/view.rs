@@ -1084,8 +1084,11 @@ define_class!(
         ) -> *mut AnyObject {
             // SAFETY: an immutable AppKit constant.
             let text = unsafe { objc2_app_kit::NSPasteboardTypeString };
+            // AppKit asks for each type by its legacy name too, for the
+            // services that declare `NSStringPboardType`.
+            let legacy = objc2_foundation::ns_string!("NSStringPboardType");
             if ret.is_none()
-                && send.is_some_and(|t| t.isEqualToString(text))
+                && send.is_some_and(|t| t.isEqualToString(text) || t.isEqualToString(legacy))
                 && self.content_surface().is_some_and(|s| crate::text::can_copy(&s))
             {
                 return self as *const Self as *mut AnyObject;
