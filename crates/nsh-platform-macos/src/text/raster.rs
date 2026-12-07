@@ -338,11 +338,12 @@ const ATLAS_GAP: usize = 2;
 /// has surfaces of a few sizes to reuse rather than one per batch.
 const ATLAS_STEP: usize = 64;
 
-/// A text's own surface is this many pixels wider than its picture at
-/// most, and [`ATLAS_STEP`] taller: few enough sizes for the pool to reuse
-/// while a window is resized, at most about an eighth more pixels for a
-/// text too large for an atlas ([`ATLAS_ITEM_WIDTH`]); a short text alone
-/// in its batch takes at most 32 KiB more at 128 × 64.
+/// A text's own surface is up to this many pixels wider than its picture
+/// (and its [`ATLAS_GAP`]), and up to [`ATLAS_STEP`] taller: few enough
+/// sizes for the pool to reuse while a window is resized. The extra rows
+/// and columns are at most `128 × h + 64 × w` pixels: an eighth more for a
+/// paragraph 1024 pixels wide, up to about three times the pixels of a
+/// single wide line (1100 × 20 takes 1152 × 64, 288 KiB).
 const SURFACE_STEP_X: usize = 128;
 
 /// `side` pixels and the [`ATLAS_GAP`] to clear past them, rounded up to a
