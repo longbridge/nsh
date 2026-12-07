@@ -455,13 +455,13 @@ Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7�
 
 ### 内存
 
-启动 3 秒后的静止内存（release 运行时）。*占用（footprint）*是 macOS 计入这个进程的内存（活动监视器显示的值）；*常驻内存*还包含系统共享库的页面。TSX 计数器和 AppKit 窗口在 Mac mini 上用 0.8.1 重测，Rust 应用没有重测：
+启动 3 秒后的静止内存（release 运行时）。*占用（footprint）*是 macOS 计入这个进程的内存（活动监视器显示的值）；*常驻内存*还包含系统共享库的页面。TSX 计数器和 AppKit 窗口在 Mac mini 上用 0.8.1 重测，Rust 应用于 2026-12-07 重测（crates.io 上的 0.8.1，`cargo build --release`，footprint 用 `top` 读取）：
 
 <div class="data-table">
 
 | 应用 | 窗口 | 占用 | 常驻内存（RSS） |
 |---|---|---|---|
-| Rust 应用（`nsh init --template rust`），0.8.1 之前 | 1200 × 800 | ~19 MB | ~86 MB |
+| Rust 应用（`nsh init --template rust`） | 480 × 640 | ~22 MB | ~100 MB |
 | TSX 计数器（`examples/counter`） | 应用自己的窗口 | ~26.5 MB | ~108 MB |
 | 只有一个 label 的 AppKit 窗口，作为参照 | 480 × 640 | ~18.8 MB | ~80 MB |
 

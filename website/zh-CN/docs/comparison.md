@@ -120,7 +120,7 @@ GPUI 与 GPUI Fast 合为一列：两者运行的平台相同，GPUI Fast 在 GP
 | TSX 计数器应用从启动进程到窗口上屏（macOS） | 146–165 ms，AppKit 窗口为 132–139 ms（[和原生窗口比](./performance-report.md#和原生窗口比启动内存与-cpu)） |
 | 计数器应用首帧（Mac Catalyst） | ~1.05–1.15 ms |
 | 一次点击（JS 加 commit） | ~0.12 ms |
-| Rust 应用在 macOS 上的内存 | ~19 MB，只有一个 label 的 AppKit 窗口为 ~17 MB |
+| Rust 应用在 macOS 上的内存 | ~22 MB，只有一个 label 的 AppKit 窗口为 ~19 MB |
 | Rust 模块对 10 万行排序（由 TSX 调用） | ~3 ms，与纯 Rust 相当 |
 | 500 行行情表，每秒 1,000 条更新（Linux） | NSH Rust 18% 单核 CPU，GPUI Fast 20% |
 | Stocks 演示：22 条实时走势线、分时图、盘口、逐笔成交（Linux） | 117–120 FPS，25–29% CPU |
@@ -140,7 +140,7 @@ Electron 的成功毋庸置疑：HTML、CSS、JavaScript、React 和成熟的 We
 
 代价在这里：
 
-- **体积和内存。** 应用还没画任何东西，浏览器引擎和 JavaScript 运行时就已经随每个应用、每个窗口带上了。实际中，一个典型的 Electron 应用安装包起步就在 150 MB 左右，用起来内存常常到 1 GB 甚至更多（典型情况的经验数字，不是基准测试）；桌面上开着几个 Electron 应用，就是开着几个浏览器。作为对比，NSH 在 Linux 上实测的发布包只有 9.7–11.7 MB（hello world 以及 sysmon、Omasend 等真实应用），macOS 上 Rust 应用内存约 19 MB（[应用体积](./performance-report.md#应用体积)）。
+- **体积和内存。** 应用还没画任何东西，浏览器引擎和 JavaScript 运行时就已经随每个应用、每个窗口带上了。实际中，一个典型的 Electron 应用安装包起步就在 150 MB 左右，用起来内存常常到 1 GB 甚至更多（典型情况的经验数字，不是基准测试）；桌面上开着几个 Electron 应用，就是开着几个浏览器。作为对比，NSH 在 Linux 上实测的发布包只有 9.7–11.7 MB（hello world 以及 sysmon、Omasend 等真实应用），macOS 上 Rust 应用内存约 22 MB（[应用体积](./performance-report.md#应用体积)）。
 - **关掉标签页后，内存还在增长。** 例如，行情面板关闭后，全局行情订阅仍持有回调，回调又引用了已经移出页面的 DOM 节点。只要这条引用链还在，垃圾回收器就无法释放整棵子树。反复开关面板可能留下多份旧界面，旧回调还会处理每一笔行情；用户看到的就是内存持续上涨、操作越来越慢。[Chrome DevTools 内存诊断](https://developer.chrome.com/docs/devtools/memory-problems)
 - **启动。** 要等 Chromium 和 Node.js 启动，再等 JavaScript 加载、解析、执行，才有第一帧。
 - **常态 CPU。** 实时数据要更新 DOM，经过页面里的样式重算、布局和绘制；长列表和高频更新恰好是网页最不擅长的。
@@ -153,7 +153,7 @@ NSH 怎么解决：
 | Electron 的代价 | NSH |
 |---|---|
 | 每个应用带 Chromium + Node.js | 没有浏览器引擎。Rust 应用完全不链接 JavaScript 引擎；TSX 应用只在 QuickJS 里跑应用代码，渲染、布局和动画在 Rust 里（[架构](./architecture.md)） |
-| 安装包约 150 MB、内存常达 1 GB 以上（典型情况） | Linux 发布包 9.7–11.7 MB（hello world、sysmon、Omasend，[应用体积](./performance-report.md#应用体积)）；macOS 上 Rust 应用约 19 MB，只放一个标签的 AppKit 窗口约 17 MB（[性能报告](./performance-report.md)） |
+| 安装包约 150 MB、内存常达 1 GB 以上（典型情况） | Linux 发布包 9.7–11.7 MB（hello world、sysmon、Omasend，[应用体积](./performance-report.md#应用体积)）；macOS 上 Rust 应用约 22 MB，只放一个标签的 AppKit 窗口约 19 MB（[性能报告](./performance-report.md)） |
 | 关闭面板后仍被引用的 DOM 子树 | NSH 原生控件由 Rust 运行时驱动，无需创建 DOM 子树。纯 Rust 应用也无需 JS 垃圾回收；TSX 应用仍需清理业务代码持有的回调。 |
 | 启动慢 | 引擎启动约 75–155 µs；计数器应用首帧约 1.05–1.15 ms |
 | 实时数据下的 DOM 布局 | 细粒度 signal 只把变化的属性推给平台视图；Linux 上 500 行行情表每秒 1,000 次更新占单核 18% |
@@ -301,7 +301,7 @@ Qt 是最成熟、最完整的 UI 框架之一，在专业桌面软件、工业�
 
 NSH 的做法：桌面上提供多窗口、Dock、DataTable、Editor、RichEditor、DiffView 等基础设施；手机上基于 UIKit 和 Android 视图；Web 输出真实 HTML 和 CSS；还有终端。NSH 核心采用 Apache-2.0，可用于闭源商业应用，无需购买框架商业许可，也没有 LGPL 的重新链接要求——第三方 nshm 模块仍按各自许可证。一个 `nsh` 可执行文件负责创建、运行、测试、打包和签名，TSX 不需要 Node 或 npm，纯 Rust 应用不带 JavaScript VM；目标平台自身的 Xcode、Android SDK 仍然需要。
 
-**数字如实写。** Qt 的桌面生态成熟度仍然领先，NSH 并不替代每个 Qt 组件；NSH 有约 10 MB 的 Linux 发布包和约 19 MB 的 macOS Rust 应用内存，但与 Qt Widgets 或 Qt Quick 的体积、内存和 CPU 差异，要在同功能、同平台的实测里才能量化。
+**数字如实写。** Qt 的桌面生态成熟度仍然领先，NSH 并不替代每个 Qt 组件；NSH 有约 10 MB 的 Linux 发布包和约 22 MB 的 macOS Rust 应用内存，但与 Qt Widgets 或 Qt Quick 的体积、内存和 CPU 差异，要在同功能、同平台的实测里才能量化。
 
 迁移 Qt Widgets 工作区时，可将停靠窗口映射到 Dock，优先验证布局恢复与面板状态；已有 Qt 控件代码仍需适配或重写。
 
@@ -329,7 +329,7 @@ Slint 的专用 DSL 不是缺陷，而是为了得到可分析、可优化的界
 
 | 框架 | 结构性短板 | NSH 的做法 |
 |---|---|---|
-| Electron | 每个应用带浏览器和 Node.js；只有桌面 | 平台视图，没有浏览器；Rust 应用约 19 MB；同一份代码覆盖手机和 Web |
+| Electron | 每个应用带浏览器和 Node.js；只有桌面 | 平台视图，没有浏览器；Rust 应用约 22 MB；同一份代码覆盖手机和 Web |
 | Tauri | 每个系统、每个版本是不同的 Web 引擎 | 平台视图，在支持的系统上表现一致；TSX 和 Rust 同进程 |
 | React Native | 每次更新都过 JS 线程和协调；桌面和 Web 是独立项目 | Rust 核心加细粒度 signal；六个平台同一框架、同一发布 |
 | Flutter | 自绘文本和输入；原生视图代价高；Web 接近画布 | 系统的文本、输入和无障碍；原生视图就在视图树里；Web 是 HTML |

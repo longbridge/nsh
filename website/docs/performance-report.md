@@ -540,13 +540,14 @@ page drew no frame the test could read while it scrolled (404 s at 25–41% CPU)
 
 At rest, 3 s after start, release runtime. *Footprint* is the memory macOS charges the process (what Activity Monitor
 shows); *resident* adds the pages of the system's shared libraries. The TSX counter and the AppKit window were
-measured again with 0.8.1 on the Mac mini; the Rust app was not:
+measured again with 0.8.1 on the Mac mini, the Rust app on 2026-12-07 (0.8.1 from crates.io, `cargo build --release`,
+the footprint read by `top`):
 
 <div class="data-table">
 
 | App | Window | Footprint | Resident (RSS) |
 |---|---|---|---|
-| Rust app (`nsh init --template rust`), before 0.8.1 | 1200 × 800 | ~19 MB | ~86 MB |
+| Rust app (`nsh init --template rust`) | 480 × 640 | ~22 MB | ~100 MB |
 | TSX counter (`examples/counter`) | its own | ~26.5 MB | ~108 MB |
 | AppKit window with one label, for reference | 480 × 640 | ~18.8 MB | ~80 MB |
 

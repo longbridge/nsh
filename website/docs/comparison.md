@@ -120,7 +120,7 @@ These come from the [performance report](./performance-report.md) and the [NSH p
 | TSX counter app, process start to window on screen (macOS) | 146–165 ms, against 132–139 ms for an AppKit window ([Startup, memory and CPU](./performance-report.md#startup-memory-and-cpu-against-a-native-window)) |
 | Counter app first frame (Mac Catalyst) | ~1.05–1.15 ms |
 | One tap (JS plus commit) | ~0.12 ms |
-| Rust app memory on macOS | ~19 MB, against ~17 MB for an AppKit window with one label |
+| Rust app memory on macOS | ~22 MB, against ~19 MB for an AppKit window with one label |
 | Sorting 100,000 rows in a Rust module called from TSX | ~3 ms, on par with pure Rust |
 | 500-row quote table, 1,000 updates a second (Linux) | NSH Rust 18% of one core, GPUI Fast 20% |
 | Stocks demo: 22 live sparklines, intraday chart, order book, trades (Linux) | 117–120 FPS, 25–29% CPU |
@@ -140,7 +140,7 @@ Electron's success is beyond question: HTML, CSS, JavaScript, React and the web 
 
 Where that hurts:
 
-- **Size and memory.** A browser engine and a JavaScript runtime come with every app and every window, before the app draws anything. In practice a typical Electron app starts at an installer of around 150 MB and often uses 1 GB of memory or more once in use (typical figures from experience, not a benchmark); a desktop with several Electron apps runs several browsers. For comparison, NSH's measured Linux packages are 9.7–11.7 MB archives (hello worlds, and real apps such as sysmon and Omasend), and a Rust app on macOS uses ~19 MB of memory ([App size](./performance-report.md#app-size)).
+- **Size and memory.** A browser engine and a JavaScript runtime come with every app and every window, before the app draws anything. In practice a typical Electron app starts at an installer of around 150 MB and often uses 1 GB of memory or more once in use (typical figures from experience, not a benchmark); a desktop with several Electron apps runs several browsers. For comparison, NSH's measured Linux packages are 9.7–11.7 MB archives (hello worlds, and real apps such as sysmon and Omasend), and a Rust app on macOS uses ~22 MB of memory ([App size](./performance-report.md#app-size)).
 - **Memory can grow after a tab closes.** Suppose a global quote feed still holds a callback for a closed panel. If the callback references a detached DOM node, the garbage collector can see a path to it and the whole subtree can stay alive. Reopening and closing the panel can accumulate old views and callbacks that still run on every tick. Both memory use and input latency can grow over a long session. [Chrome DevTools memory guide](https://developer.chrome.com/docs/devtools/memory-problems)
 - **Start-up.** The app waits for Chromium and Node.js to start, then for its JavaScript to load, parse and run, before the first frame.
 - **Steady-state CPU.** Live data updates the DOM, which goes through style recalculation, layout and painting in the page; long lists and frequent updates are exactly what web pages handle worst.
@@ -153,7 +153,7 @@ How NSH answers:
 | Electron's cost | NSH |
 |---|---|
 | Chromium + Node.js in every app | No browser engine. Rust apps link no JavaScript engine at all; TSX apps run app code in QuickJS while rendering, layout and animation run in Rust ([Architecture](./architecture.md)) |
-| ~150 MB installers, often 1 GB+ memory (typical) | 9.7–11.7 MB Linux archives for hello worlds, sysmon and Omasend ([App size](./performance-report.md#app-size)); ~19 MB for a Rust app on macOS, against ~17 MB for an AppKit window with one label ([Performance report](./performance-report.md)) |
+| ~150 MB installers, often 1 GB+ memory (typical) | 9.7–11.7 MB Linux archives for hello worlds, sysmon and Omasend ([App size](./performance-report.md#app-size)); ~22 MB for a Rust app on macOS, against ~19 MB for an AppKit window with one label ([Performance report](./performance-report.md)) |
 | Detached DOM retained after closing a panel | Native NSH controls run on the Rust runtime and create no DOM subtree to retain. Pure Rust apps also avoid JS garbage collection. TSX apps still need to release callbacks held by application code. |
 | Slow start | Engine start ~75–155 µs; counter app first frame ~1.05–1.15 ms |
 | DOM layout under live data | Fine-grained signals push only the properties that changed to platform views; a 500-row quote table at 1,000 updates a second uses 18% of one core on Linux |
@@ -301,7 +301,7 @@ Qt is one of the most mature and complete UI frameworks, with rich components, s
 
 NSH's approach: on the desktop it provides multiple windows, Dock, DataTable, Editor, RichEditor and DiffView; on phones it builds on UIKit and Android views; on the web it outputs real HTML and CSS; and it also targets the terminal. The NSH core is Apache-2.0, usable in closed-source commercial apps with no framework license to buy and no LGPL relinking requirement — third-party nshm modules keep their own licenses. One `nsh` executable creates, runs, tests, packages and signs apps; TSX needs no Node or npm, and pure Rust apps carry no JavaScript VM. Platform tools such as Xcode and the Android SDK are still required.
 
-**The numbers, honestly.** Qt's desktop ecosystem is still ahead, and NSH does not replace every Qt component. NSH has Linux packages around 10 MB and a Rust app using about 19 MB on macOS, but the size, memory and CPU differences against Qt Widgets or Qt Quick can only be quantified by measuring the same features on the same platform.
+**The numbers, honestly.** Qt's desktop ecosystem is still ahead, and NSH does not replace every Qt component. NSH has Linux packages around 10 MB and a Rust app using about 22 MB on macOS, but the size, memory and CPU differences against Qt Widgets or Qt Quick can only be quantified by measuring the same features on the same platform.
 
 For a Qt Widgets workspace, map dock widgets to Dock and test saved layouts and panel state; existing Qt widget code still needs an integration or rewrite.
 
@@ -329,7 +329,7 @@ For a table-heavy tool, compare the existing table with DataTable using the same
 
 | Framework | Its structural limit | What NSH does instead |
 |---|---|---|
-| Electron | A browser and Node.js in every app; desktop only | Platform views, no browser; ~19 MB Rust app; phones and web from the same code |
+| Electron | A browser and Node.js in every app; desktop only | Platform views, no browser; ~22 MB Rust app; phones and web from the same code |
 | Tauri | A different web engine per OS and version | Platform views, the same on every supported OS; TSX and Rust in one process |
 | React Native | JS thread and reconciliation on every update; desktop and web as separate projects | Rust core with fine-grained signals; six platforms in one framework and release |
 | Flutter | Self-drawn text and input; costly native views; canvas-like web | The system's text, input and accessibility; native views in the tree; HTML web |

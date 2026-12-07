@@ -50,7 +50,7 @@
     "Web"
   ],
   "sizeWeb": "~1.1 MB 下载",
-  "numbersNote": "发布版构建，内存为静止时：macOS 在 Apple M3 上测 footprint（计数器应用与 Rust 模板，1200 × 800；系统窗口只有一个标签，480 × 640）；Linux 在 NVIDIA RTX 3060 Ti 上测私有脏页（nsh init 的 TSX 与 Rust 模板，和只有一个标签的 GTK 窗口，同为 480 × 640）；Windows 为私有工作集。各平台口径和 RSS、USS 见性能报告。体积：nsh package 的发布构建（链接时优化并去除符号），TSX 的可执行文件包含 QuickJS 运行时，应用代码不到 1 KB；发布包为 macOS 的 .app zip、Linux 的 .tar.gz、Windows 的 .zip；Web 为浏览器下载的运行时与应用。",
+  "numbersNote": "发布版构建，内存为静止时：macOS 在 Mac mini（Apple M6）上用 0.8.1 测 footprint（计数器应用用它自己的窗口尺寸；Rust 模板与只有一个标签的系统窗口为 480 × 640）；Linux 在 NVIDIA RTX 3060 Ti 上测私有脏页（nsh init 的 TSX 与 Rust 模板，和只有一个标签的 GTK 窗口，同为 480 × 640）；Windows 为私有工作集。各平台口径和 RSS、USS 见性能报告。体积：nsh package 的发布构建（链接时优化并去除符号），TSX 的可执行文件包含 QuickJS 运行时，应用代码不到 1 KB；发布包为 macOS 的 .app zip、Linux 的 .tar.gz、Windows 的 .zip；Web 为浏览器下载的运行时与应用。",
   "numbersCta": "完整的性能报告",
   "zeroTitle": "TSX 开发，0 依赖",
   "zeroLead": "一个应用就是下面这几个文件。nsh 一个命令行自带打包器和工具链，模块都是 Native 的，代码里只需 import。",
