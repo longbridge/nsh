@@ -270,6 +270,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * (`inputs`).
      */
     void setShader(boolean on, int role, float overflow, int inputs) {
+        int oldOverflow = shaderOverflow;
         shader = on;
         shaderRole = on ? role : FILL;
         shaderInputs = on ? inputs : 0;
@@ -283,6 +284,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             giveUpScreen();
         }
         windowShader(on && shaderRole == FILL);
+        if (shaderTexture != null && shaderOverflow != oldOverflow) requestLayout();
         if (on) {
             shaderSize();
         } else {
@@ -363,13 +365,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         shaderSurface = null;
     }
 
-    /** The texture of a fill shader clips to the box's rounded shape, as its read-back frame does. */
+    /** The texture of a fill shader clips to the box's shape, as its read-back frame does. */
     @Override
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
-        if (child != shaderTexture || !decor.rounded()) return super.drawChild(canvas, child, drawingTime);
+        if (child != shaderTexture) return super.drawChild(canvas, child, drawingTime);
         shaderBounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
-        canvas.clipPath(decor.shape(shaderBounds, 0, shaderPath));
+        if (decor.rounded()) canvas.clipPath(decor.shape(shaderBounds, 0, shaderPath));
+        else canvas.clipRect(shaderBounds);
         boolean more = super.drawChild(canvas, child, drawingTime);
         canvas.restore();
         return more;
@@ -1381,7 +1384,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         ViewGroup group = container();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
-            if (c.getVisibility() != VISIBLE) continue;
+            if (c.getVisibility() != VISIBLE || c == shaderTexture) continue;
             float[] pt = inChild(c, x, y);
             // Clipped out of the child: the point is for those under it.
             Decor clipped = Decor.of(c);
@@ -1428,7 +1431,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         float ox = group == this ? 0 : group.getLeft(), oy = group == this ? 0 : group.getTop();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
-            if (c.getVisibility() == VISIBLE && contains(c, x - ox, y - oy, null)) return null;
+            if (c != shaderTexture && c.getVisibility() == VISIBLE && contains(c, x - ox, y - oy, null)) return null;
         }
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);

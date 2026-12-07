@@ -306,6 +306,10 @@ impl Shaders {
     /// or read back again (`None`); whether they are presented to it.
     pub(crate) fn set_window(&mut self, id: u32, window: Option<NativeWindow>) -> bool {
         self.renderer();
+        if window.is_none() && !self.views.contains_key(&id) {
+            self.windows.remove(&id);
+            return false;
+        }
         let Some(Some(renderer)) = &self.renderer else {
             return false;
         };
