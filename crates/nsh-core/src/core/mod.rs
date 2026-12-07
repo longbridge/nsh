@@ -1676,8 +1676,9 @@ pub struct Core<M: TextEngine> {
     /// Lists' rows under this turn's layout animation (`list_motion.rs`).
     list_motion: list_motion::ListMotion,
     /// The placeholders of `<Each>` rows ([`Op::Placeholder`]), with their
-    /// ids (a key may be another node's by now).
-    placeholders: Vec<(Key, NodeId)>,
+    /// ids (a key may be another node's by now) and the size each had
+    /// before it was last sized (`Core::size_placeholders`).
+    placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
