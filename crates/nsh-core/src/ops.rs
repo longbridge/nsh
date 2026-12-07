@@ -238,9 +238,9 @@ events! {
     Menu = "onMenu": "A menu item was chosen: the application menu's or a context menu's (root only; desktops; payload: `id`), or a context menu closed (`closed`: true, after its item).",
     MouseEnter = "onMouseEnter": "The mouse came over the view or a view inside it (never on touches; payload: [`EventPayload::Mouse`]).",
     MouseLeave = "onMouseLeave": "The mouse left the view and the views inside it, or the window (payload: [`EventPayload::Mouse`], where it was last).",
-    FileDragEnter = "onFileDragEnter": "A local file drag entered an eligible drop destination, on desktops, iOS and Android (payload: [`EventPayload::FileDrop`]).",
-    FileDragLeave = "onFileDragLeave": "A local file drag left its drop destination, on desktops, iOS and Android.",
-    FileDrop = "onFileDrop": "Local files were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point).",
+    FileDragEnter = "onFileDragEnter": "A drag of local files or web links entered an eligible drop destination, on desktops, iOS and Android (payload: [`EventPayload::FileDrop`], or [`EventPayload::FileContents`] for contents and web links).",
+    FileDragLeave = "onFileDragLeave": "A drag of local files or web links left its drop destination, on desktops, iOS and Android.",
+    FileDrop = "onFileDrop": "Local files or web links were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point; [`EventPayload::FileContents`] for contents and web links).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
     ContextMenu = "onContextMenu": "The secondary button was pressed over the view (payload: [`EventPayload::ContextMenu`]): the nearest listener around the view under the pointer hears it, unless a text input or selectable text is nearer.",
     CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChange` of the committed text).",
@@ -1285,17 +1285,27 @@ pub enum PayloadValue {
     Bounds(Bounds<Points>),
 }
 
-/// Files dragged in with their contents ([`EventPayload::FileContents`]).
+/// Files dragged in with their contents, or web links beside local files
+/// ([`EventPayload::FileContents`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct FileContents {
     /// The regular files, in the drag's order: read ones with their bytes,
     /// ones over the limit `tooLarge`; on drag entry, none are read yet.
     pub files: Vec<crate::picker::PickedFile>,
-    /// The MIME type of each offered item, as the platform reports them.
+    /// The MIME type of each offered item other than the local files of
+    /// `uris`, as the platform reports them. Items that deliver no file (a
+    /// directory) keep their slot, so read a delivered file's type from the
+    /// file itself.
     pub mime_types: Vec<String>,
     /// Where the files were let go, in the window's coordinates.
     pub page_position: Option<Point<Points>>,
+    /// Local files' absolute `file:` URLs the same drag offers by path, as
+    /// [`EventPayload::FileDrop`]'s.
+    pub uris: Vec<String>,
+    /// The `http:` and `https:` links the drag offers, in its order
+    /// ([`crate::platform::web_link`] passed each).
+    pub links: Vec<String>,
 }
 
 impl FileContents {
@@ -1309,7 +1319,20 @@ impl FileContents {
             files,
             mime_types,
             page_position,
+            ..Self::default()
         }
+    }
+
+    /// These contents beside the local files `uris` name.
+    pub fn with_uris(mut self, uris: Vec<String>) -> Self {
+        self.uris = uris;
+        self
+    }
+
+    /// These contents with the web `links` the drag offers.
+    pub fn with_links(mut self, links: Vec<String>) -> Self {
+        self.links = links;
+        self
     }
 }
 
@@ -1401,7 +1424,8 @@ pub enum EventPayload {
         page_position: Point<Points>,
     },
     /// Files a drag offers or drops where the platform hands over their
-    /// contents rather than local paths (the Web): `files` in the drag's
+    /// contents rather than local paths (the Web), or a drag that carries
+    /// web links (`links`, beside any local `uris`): `files` in the drag's
     /// order, unread on drag entry (types only), and where they were let
     /// go. Boxed, as [`Self::Paste`], to keep every payload small.
     FileContents(Box<FileContents>),
@@ -3300,9 +3324,11 @@ pub enum Command {
     },
     /// Open the system's edit menu over `bounds` (in the root view) on an
     /// input that has the focus: the menu of a component that draws its
-    /// own text selection (`RichEditor`'s on touch screens). UIKit's
-    /// `UIEditMenuInteraction` on iOS, a floating `ActionMode` on Android;
-    /// platforms without such a menu ignore it. It offers `actions`, in the
+    /// own text selection (`RichEditor`'s on touch screens, and on a right
+    /// click on the desktops). UIKit's `UIEditMenuInteraction` on iOS, a
+    /// floating `ActionMode` on Android, a popover menu at `bounds` on
+    /// Linux, an `NSMenu` at `bounds`' origin on macOS; platforms without
+    /// such a menu ignore it. It offers `actions`, in the
     /// platform's order: Paste pastes into the input as the user's paste
     /// does (`onPaste`), the others are reported as
     /// [`EventKind::EditAction`]. The menu closes when an action is chosen.
@@ -4218,6 +4244,12 @@ pub enum Prop {
     /// its children: a node that only wraps its content. Set by
     /// components (`Element::__pass_position`), never by JS.
     PassPosition(bool),
+    /// The view's `onContextMenu` is a fallback: a secondary click on it
+    /// goes to the nearest view around it that listens, when one does,
+    /// as an app's menu around a component with a built-in one (a rich
+    /// editor's edit menu). Kept in the core, not mounted. Set by
+    /// components (`Element::__context_menu_fallback`), never by JS.
+    ContextMenuFallback(bool),
     /// `allowFontScaling`: follow the system text size (default true).
     #[prop(js = "allowFontScaling", default = true, on = TEXT | INPUT)]
     AllowFontScaling(bool),

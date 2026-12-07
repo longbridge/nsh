@@ -237,6 +237,9 @@ pub(crate) struct RareAttrs {
     /// Its children take its position among its siblings
     /// (`Element::__pass_position`).
     pub(crate) pass_position: bool,
+    /// Its `onContextMenu` yields to one around it
+    /// (`Element::__context_menu_fallback`).
+    pub(crate) context_menu_fallback: bool,
     /// The states it shows as its control's part
     /// ([`Interactive::project_checked`]).
     pub(crate) projected_states: u16,
@@ -273,6 +276,7 @@ impl RareAttrs {
             && !self.selectable_view
             && !self.continues_text
             && !self.pass_position
+            && !self.context_menu_fallback
             && self.projected_states == 0
             && self.projected_data.is_empty()
             && self.projected_active.is_none()
@@ -447,6 +451,9 @@ impl Attrs {
             }
             if sr.pass_position != or.pass_position {
                 out.push(Prop::PassPosition(sr.pass_position));
+            }
+            if sr.context_menu_fallback != or.context_menu_fallback {
+                out.push(Prop::ContextMenuFallback(sr.context_menu_fallback));
             }
             if sr.projected_states != or.projected_states {
                 out.push(Prop::ProjectedStates(sr.projected_states));
@@ -1185,6 +1192,21 @@ pub trait Element: IntoElement + Sized {
         self.node().bind_attr(pass, |a, pass| {
             if pass || a.rare.is_some() {
                 a.rare_mut().pass_position = pass;
+            }
+        });
+        self
+    }
+
+    /// Makes the view's `onContextMenu` a fallback: a secondary click on
+    /// it goes to the nearest view around it listening to
+    /// `onContextMenu`, when one does, so an app's menu wraps a component
+    /// with a built-in one. Internal: only the base components (the rich
+    /// editor's edit menu) use it; not part of the public API.
+    #[doc(hidden)]
+    fn __context_menu_fallback(mut self, fallback: bool) -> Self {
+        self.node().bind_attr(fallback, |a, fallback| {
+            if fallback || a.rare.is_some() {
+                a.rare_mut().context_menu_fallback = fallback;
             }
         });
         self

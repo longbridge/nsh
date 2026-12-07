@@ -473,10 +473,11 @@ fn a_panel_moved_to_another_group_keeps_what_it_rendered() {
     // with its state.
     assert!(app.shows("Mount a #1"), "panel a was rendered again");
     assert!(app.shows("Count a 1"), "panel a lost its state");
-    // Into the middle of c's group: moved again, still the same content.
+    // Into the middle of c's group (401..600, between the split lines):
+    // moved again, still the same content.
     app.drag(
         "id:tab-a",
-        point(px(-110.0), px(288.0)),
+        point(px(-140.0), px(288.0)),
         DragOptions::default(),
     )
     .unwrap();

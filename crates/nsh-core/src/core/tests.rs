@@ -5013,6 +5013,69 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
 }
 
 #[test]
+fn display_none_hides_and_restores_view_style() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            style_op(10, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+        ],
+    );
+    let initial = c.commit().unwrap();
+    assert_eq!(hidden_in(&initial, 10).0, Some(true));
+    assert_eq!(hidden_in(&initial, 11).0, None);
+
+    // Showing the container restores `style.hidden = false`.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(hidden_in(&shown, 10).0, Some(false));
+
+    // Hiding again emits `style.hidden = true` on the container only.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("display", StyleValue::Str("none"))])],
+    );
+    let hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&hidden, 10).0, Some(true));
+    assert_eq!(hidden_in(&hidden, 11).0, None);
+
+    // Explicit `visibility: hidden` keeps the node hidden when `display` returns.
+    apply(
+        &mut c,
+        vec![style_op(
+            10,
+            &[
+                ("display", StyleValue::Str("flex")),
+                ("visibility", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let still_hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&still_hidden, 10).0, Some(true));
+}
+
+#[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();
     thousand_rows(&mut c);
@@ -10569,6 +10632,141 @@ fn dark_mode_and_breakpoints_restyle_natively() {
     assert_eq!(frame_of(&batch, 3).unwrap().origin.x.0, 32.0);
 }
 
+/// Container queries (#4818): `@md:` reads the content width of the
+/// nearest `@container`, known after layout; the core resolves the classes
+/// again and lays out in the same commit, so no frame shows the old style.
+#[test]
+fn container_queries_follow_the_container_width() {
+    let mut c = core();
+    // The container is as wide as the window, less its padding.
+    view_with_classes(&mut c, 2, "@container w-full px-4");
+    let mut ops = Vec::new();
+    for (id, parent, classes) in [
+        (3, 2, "p-2 @md:p-8 @max-[300px]:p-1"),
+        (5, 2, "@container/side w-[200px]"),
+        (6, 5, "p-2 @md:p-8 @[100px]/side:p-4"),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            class_op(id, classes),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    for (id, parent) in [(4, 3), (7, 6)] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.set_viewport(size_pt(390.0, 844.0));
+    // 390 - 32 = 358 points of content: below `@md` (28rem, 448).
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+    // The named container is 200 wide: `@[100px]/side` holds, and `@md`
+    // reads it too (the nearest container), so it stays narrow.
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 16.0);
+    // The window widens: the container crosses `@md` in the same commit.
+    c.set_viewport(size_pt(1024.0, 768.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 32.0);
+    // 320 - 32 = 288 content points: `@max-[300px]` holds.
+    c.set_viewport(size_pt(320.0, 768.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 4.0);
+}
+
+/// A view inserted into a container laid out in an earlier commit resolves
+/// its `@md:` classes against it (they were set while it was detached), and
+/// a container whose padding alone changes resolves what is in it again.
+#[test]
+fn container_queries_follow_inserts_and_padding() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "@container w-full");
+    c.set_viewport(size_pt(1024.0, 768.0));
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "p-2 @md:p-8"),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 32.0);
+    // 1024 - 600 = 424 content points: below `@md`, same frame.
+    apply(&mut c, vec![class_op(2, "@container w-full px-[300px]")]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+}
+
+/// Without an `@container` around, a container query does not match (as
+/// CSS), whatever the window; a view that becomes one restyles what is in
+/// it.
+#[test]
+fn container_queries_need_a_container() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "p-2 @sm:p-8"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.set_viewport(size_pt(1024.0, 768.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+    apply(&mut c, vec![class_op(2, "@container w-full")]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 32.0);
+}
+
 /// Under the window model the host's root view keeps its size while the
 /// app's primary window is resized: width variants follow the window the
 /// platform reports, as `windowSize()` does (#3526).
@@ -11246,6 +11444,99 @@ fn text_inherits_from_views_and_classes_set_props() {
     c.apply(class_op(2, "text-black text-lg")).unwrap();
     let batch = c.commit().unwrap();
     assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color(0x0000_00ff))));
+}
+
+#[test]
+fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
+    assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Auto);
+    // Only `auto` and `antialiased`: CSS's `subpixel-antialiased` draws as
+    // `auto`, and `none` would do nothing outside macOS.
+    for value in ["none", "subpixel-antialiased"] {
+        assert_eq!(
+            crate::StyleKey::FontSmoothing.parse_value(StyleValue::Str(value)),
+            Err(crate::StyleError::InvalidValue),
+            "{value}"
+        );
+    }
+    let mut c = core();
+    view_with_classes(&mut c, 2, "");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "hello ".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            style_op(5, &[("fontSmoothing", StyleValue::Str("auto"))]),
+            Op::CreateText {
+                id: 6,
+                text: "world".into(),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let smoothing = |batch: &MountBatch| {
+        batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id: 3, text, .. } => Some(
+                    text.spans
+                        .iter()
+                        .map(|s| s.style.font_smoothing)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let default_and_auto = [None, Some(crate::FontSmoothing::Auto)];
+    let batch = c.commit().unwrap();
+    assert_eq!(smoothing(&batch), default_and_auto);
+    c.apply(class_op(2, "antialiased")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        smoothing(&batch),
+        [
+            Some(crate::FontSmoothing::Antialiased),
+            Some(crate::FontSmoothing::Auto),
+        ]
+    );
+    // Tailwind's `subpixel-antialiased` is `-webkit-font-smoothing: auto`
+    // (the runs, alike now, are one).
+    c.apply(class_op(2, "subpixel-antialiased")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(smoothing(&batch), [Some(crate::FontSmoothing::Auto)]);
+    c.apply(class_op(2, "")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(smoothing(&batch), default_and_auto);
 }
 
 #[test]
