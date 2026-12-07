@@ -520,10 +520,58 @@ pub(crate) struct RustApp {
     /// The oldest Apple systems its packages declare, which its builds for
     /// them compile for ([`set_deployment_target`]).
     minimums: AppleMinimums,
+    /// Inputs from `nsh.json` for embedding simulated entitlements
+    /// (`__TEXT,__entitlements`) when linking iOS Simulator binaries.
+    ios_simulator: IosSimulatorConfig,
     /// Its Rust is nshm installed in `~/.nsh/nshms` only, which never
     /// change: its workspace is one every app with the same nshm shares
     /// ([`shared_workspace`]), built once, optimized throughout.
     shared: bool,
+}
+
+/// Inputs from `nsh.json` used to build simulated entitlements
+/// (`simulator.xcent`) for iOS Simulator binaries (`ios-host`, `ios-app`,
+/// `rust-ios`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct IosSimulatorConfig {
+    /// The app's bundle identifier for `ios-app` and `rust-ios` (from
+    /// `nsh.json` `"id"` or derived from the app's name/directory; overridden
+    /// by `nsh package --id`). `ios-host` always uses [`crate::run::BUNDLE_ID`].
+    app_id: String,
+    /// `nsh.json` `ios.entitlements`.
+    entitlements: serde_json::Map<String, serde_json::Value>,
+    /// `nsh.json` `links`, whose web hosts become `applinks:<host>` in
+    /// `com.apple.developer.associated-domains` for packaged simulator apps.
+    links: Option<serde_json::Value>,
+}
+
+impl IosSimulatorConfig {
+    /// Reads the app's simulator entitlement inputs from `nsh.json` (`config`),
+    /// deriving `app_id` from `entry` when `"id"` is omitted.
+    fn of(entry: &Path, config: Option<&serde_json::Value>) -> Self {
+        let mut minimal = crate::package::AppConfig::default();
+        minimal.id = config
+            .and_then(|c| c.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        minimal.name = config
+            .and_then(|c| c.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let app_id = crate::package::name_and_id(entry, &minimal).1;
+        let entitlements = config
+            .and_then(|c| c.get("ios"))
+            .and_then(|ios| ios.get("entitlements"))
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let links = config.and_then(|c| c.get("links")).cloned();
+        Self {
+            app_id,
+            entitlements,
+            links,
+        }
+    }
 }
 
 /// A crate of the app (`nsh.json` `"rust"`).
@@ -631,6 +679,35 @@ impl AppCrate {
             .arg(self.dir.join("Cargo.toml"))
             .current_dir(&self.dir);
         cmd
+    }
+
+    /// Whether the crate ships an SVG file under its `assets/` directory,
+    /// which its `assets!()` builds only with nsh-core's `svg` feature.
+    pub(crate) fn ships_svgs(&self) -> bool {
+        fn ships(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.filter_map(Result::ok).any(|entry| {
+                let path = entry.path();
+                path.is_dir() && ships(&path)
+                    || path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            })
+        }
+        ships(&self.dir.join("assets"))
+    }
+
+    /// Whether the crate's manifest depends on `nsh-core` directly (not as
+    /// a dev-dependency), so `--features nsh-core/svg` names a dependency
+    /// of its.
+    pub(crate) fn declares_nsh_core(&self) -> bool {
+        nsh_dependencies(self).is_ok_and(|deps| {
+            deps.iter()
+                .any(|dep| dep["name"].as_str() == Some("nsh-core"))
+        })
     }
 
     /// The name the generated code links it by (`app_gallery_native`):
@@ -855,7 +932,16 @@ impl Nsh {
 /// Uses the hack, for Cargo's `unused_dependencies`.
 const HACK_USE: &str =
     "\n// The features the app's programs share (`.nsh/rust/hack`).\nuse workspace_hack as _;\n";
+/// What `<ws>/hack`'s dependencies were worked out from
+/// ([`RustApp::write_hack`]).
+const HACK_KEY: &str = "hack/.key";
 const HACK_LIB_RS: &str = "//! Only dependencies: the features the app's programs share (nsh's\n//! `RustApp::unify_features`).\n";
+
+/// What `hack/.key` holds: `key` and the digest of the manifest it was
+/// worked out for.
+fn hack_key_line(key: &str, manifest: &[u8]) -> String {
+    format!("{key} {}", crate::hex(&Sha256::digest(manifest)))
+}
 
 /// The packages the describing program builds on its own, as
 /// `(name, version)`: `cargo tree -p <describe>` resolves its features
@@ -1344,12 +1430,16 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     let nsh = Nsh::for_app(&[])?;
     let watched = watched(&[], nsh.source());
     // A TSX app packaged from flags alone has no `nsh.json`: the runtime's.
-    let minimums = match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
-        Ok(text) => {
-            AppleMinimums::of(&serde_json::from_str(&text).context("nsh.json is not JSON")?)?
-        }
-        Err(_) => AppleMinimums::default(),
+    let manifest: Option<serde_json::Value> =
+        match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
+            Ok(text) => Some(serde_json::from_str(&text).context("nsh.json is not JSON")?),
+            Err(_) => None,
+        };
+    let minimums = match &manifest {
+        Some(config) => AppleMinimums::of(config)?,
+        None => AppleMinimums::default(),
     };
+    let ios_simulator = IosSimulatorConfig::of(&entry, manifest.as_ref());
     let app = RustApp {
         workspace: dir.join(".nsh/rust"),
         nsh,
@@ -1362,6 +1452,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         unify: true,
         modules: Vec::new(),
         minimums,
+        ios_simulator,
         shared: false,
     };
     app.write_workspace()?;
@@ -1442,6 +1533,7 @@ pub(crate) fn of(
         dir,
     );
     let minimums = AppleMinimums::of(&config)?;
+    let ios_simulator = IosSimulatorConfig::of(&entry, Some(&config));
     // Only installed nshm, with a released or nightly nsh: nothing of the
     // build is the app's, so every app with these nshm shares it.
     let installed = nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
@@ -1480,6 +1572,7 @@ pub(crate) fn of(
         unify,
         modules: module_patches,
         minimums,
+        ios_simulator,
         shared,
     };
     app.write_workspace()?;
@@ -1706,6 +1799,21 @@ fn workspace_stale_nsh_core(workspace: &Path) -> Option<String> {
 fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String> {
     let mut version = semver::Version::parse(version).ok()?;
     version.pre = semver::Prerelease::EMPTY;
+    // A requirement that rejects this nsh but accepts a later release of it
+    // (a patch or a minor up, same major) is one `nsh update` fixes from
+    // here; the rest need the dependencies rolled back.
+    let newer = |parsed: &semver::VersionReq| {
+        let mut candidate = version.clone();
+        candidate.patch += 1;
+        candidate.pre = semver::Prerelease::EMPTY;
+        candidate.build = semver::BuildMetadata::EMPTY;
+        parsed.matches(&candidate) || {
+            candidate.minor += 1;
+            candidate.patch = 0;
+            parsed.matches(&candidate)
+        }
+    };
+    let mut updateable = false;
     let mut stale: Vec<String> = metadata["packages"]
         .as_array()?
         .iter()
@@ -1716,6 +1824,7 @@ fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String>
             })?;
             let parsed = semver::VersionReq::parse(req).ok()?;
             (!parsed.matches(&version)).then(|| {
+                updateable = updateable || newer(&parsed);
                 format!(
                     "  {} {} requires nsh-core {req}",
                     package["name"].as_str().unwrap_or("?"),
@@ -1729,13 +1838,17 @@ fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String>
     }
     stale.sort();
     stale.dedup();
-    Some(format!(
+    let mut message = format!(
         "these dependencies are built for another nsh; this is nsh {version}:\n{}\n\
          update them to a release for nsh {}.{} (in nsh.json and Cargo.toml)",
         stale.join("\n"),
         version.major,
         version.minor
-    ))
+    );
+    if updateable {
+        message.push_str("\nor update this nsh to that release (`nsh update`)");
+    }
+    Some(message)
 }
 
 /// The nshm in the dependency graph of the package at `manifest`, as
@@ -2649,31 +2762,108 @@ fn bin_name(packages: &[&str], what: &str) -> String {
 }
 
 /// Writes `path` when its contents differ (Cargo rebuilds on changes).
-fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
+///
+/// The contents go to a file beside `path` first, then renamed over it:
+/// another `nsh` building the same app, or the Cargo it runs, reads the
+/// former file or the new one, never one cut short.
+pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
     if fs::read_to_string(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, contents).with_context(|| format!("write {}", path.display()))
+    let partial = partial_path(path);
+    let renamed = fs::write(&partial, contents).and_then(|()| fs::rename(&partial, path));
+    put_in_place(renamed, &partial, path, contents)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// Settles [`write`]'s `partial` once written and renamed over `path`:
+/// when that failed, `partial` is removed, and a refusal for permission
+/// (on Windows, a rename onto `path` held open without delete sharing,
+/// by an editor or a scanner) writes `contents` in place instead, as
+/// `write` did before it renamed.
+fn put_in_place(
+    renamed: std::io::Result<()>,
+    partial: &Path,
+    path: &Path,
+    contents: &str,
+) -> std::io::Result<()> {
+    let Err(err) = renamed else {
+        return Ok(());
+    };
+    let _ = fs::remove_file(partial);
+    // ERROR_SHARING_VIOLATION has no `ErrorKind` of its own.
+    let held_open = err.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && err.raw_os_error() == Some(32));
+    if held_open {
+        fs::write(path, contents)
+    } else {
+        Err(err)
+    }
+}
+
+/// How the files [`write`] renames into place end.
+pub(crate) const PARTIAL: &str = ".partial";
+
+/// Where [`write`] puts `path`'s new contents: in its directory, so the
+/// rename stays on one file system, under a name of this process and
+/// call, so two writers never share one, ending in [`PARTIAL`] so no
+/// tool reads it as a source (`.rs`, `.toml`, `.d.ts`).
+fn partial_path(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}-{n}{PARTIAL}", std::process::id()))
+}
+
+/// Filename of the simulated entitlements property list written beside
+/// `build.rs` for iOS Simulator binaries (`__TEXT,__entitlements`).
+const SIMULATOR_ENTITLEMENTS_FILE: &str = "simulator.xcent";
+
+/// Which generated iOS binary package is being linked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IosBinary {
+    /// Development host (`ios-host`, `CFBundleIdentifier = com.longbridge.nsh.host`).
+    Host,
+    /// Packaged release runner (`ios-app`, `CFBundleIdentifier = app id`).
+    App,
+    /// Rust-root app runner (`rust-ios`, `CFBundleIdentifier = app id`).
+    RustApp,
 }
 
 /// Writes the `build.rs` of the generated package at `dir`: the crates'
-/// linker arguments (`[package.metadata.nsh.ios.linkerArgs]`), each one a
-/// `cargo:rustc-link-arg-bins` of the binary the package links.
+/// linker arguments (`[package.metadata.nsh.ios.linkerArgs]`), and when
+/// `simulator_entitlements` is true, the `-sectcreate __TEXT __entitlements`
+/// linker flags embedding [`SIMULATOR_ENTITLEMENTS_FILE`] in the binary.
 ///
 /// A build script is the only way to add an argument to the link of a binary
 /// from outside its own package: Cargo keeps a dependency's
 /// `rustc-link-arg` for that dependency's targets, and `target.<triple>`'s
 /// `rustflags` would replace the app's own `build.rustflags` and give every
 /// crate of the graph a new fingerprint.
-fn write_link_args(dir: &Path, args: &[String]) -> anyhow::Result<()> {
+fn write_link_args(
+    dir: &Path,
+    args: &[String],
+    simulator_entitlements: bool,
+) -> anyhow::Result<()> {
     let mut script = String::from(
-        "//! The linker arguments the app's crates declare (`[package.metadata.nsh.ios.linkerArgs]`),\n\
-         //! which the binary this package links takes (`cargo:rustc-link-arg-bins`).\n\
+        "//! The linker arguments the app's crates declare (`[package.metadata.nsh.ios.linkerArgs]`)\n\
+         //! and, for iOS Simulator targets, the simulated entitlements section\n\
+         //! (`cargo:rustc-link-arg-bins`).\n\
          fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n",
     );
+    if simulator_entitlements {
+        script.push_str(&format!(
+            "    println!(\"cargo:rerun-if-changed={SIMULATOR_ENTITLEMENTS_FILE}\");\n\
+             \x20   let entitlements = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join({SIMULATOR_ENTITLEMENTS_FILE:?});\n\
+             \x20   for argument in [\"-Xlinker\", \"-sectcreate\", \"-Xlinker\", \"__TEXT\", \"-Xlinker\", \"__entitlements\", \"-Xlinker\"] {{\n\
+             \x20       println!(\"cargo:rustc-link-arg-bins={{argument}}\");\n\
+             \x20   }}\n\
+             \x20   println!(\"cargo:rustc-link-arg-bins={{}}\", entitlements.display());\n"
+        ));
+    }
     if !args.is_empty() {
         script.push_str(&format!(
             "    let arguments: &[&str] = &{args:?};\n    for argument in arguments {{\n        \
@@ -2709,7 +2899,8 @@ impl RustApp {
     /// manifest of a crate it builds with, and the files of its `assets/`
     /// directory: the crate reads them when it builds), never what its
     /// builds write (a `target/`, or `CARGO_TARGET_DIR` in a crate's
-    /// directory).
+    /// directory) or Cargo's test, example and benchmark directories
+    /// (`tests/`, `examples/`, `benches/`).
     pub(crate) fn is_rust(&self, path: &Path) -> bool {
         self.is_rust_in(path, self.target_dir().ok().as_deref())
     }
@@ -2727,6 +2918,9 @@ impl RustApp {
                 return false;
             };
             !rest.starts_with("target")
+                && !rest.starts_with("tests")
+                && !rest.starts_with("examples")
+                && !rest.starts_with("benches")
                 && !rest.starts_with(".nsh")
                 && !rest.starts_with(".git")
                 && !crate::dev::in_nested_checkout(dir, path)
@@ -2844,11 +3038,12 @@ impl RustApp {
     /// runtime made for a TSX app links it ([`SetSplit`]).
     pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
-        let program = self.build(
+        let program = self.build_profiled(
             &self.workspace,
             &self.bin("describe"),
             None,
             false,
+            self.describe_profile(),
             &[],
             &what,
         )?;
@@ -2895,6 +3090,19 @@ impl RustApp {
                     .any(|(_, _, copy)| krate.dir.starts_with(copy));
         }
         Ok((sets, splits))
+    }
+
+    /// The profile the describing program builds with. A command that
+    /// also builds a host, debug runner or headless runner of this machine
+    /// with `dev` keeps `dev` (`None`): they share one build
+    /// ([`Self::unify_features`]). Every other command (`nsh package`,
+    /// whose release runners build with [`RUNNER_PROFILE`], `nsh build`,
+    /// `nsh check`, `nsh publish`, development sessions for another target,
+    /// `nsh dev --server-only`) gains nothing from `dev`'s optimized
+    /// dependencies and debug info: it builds with [`DESCRIBE_PROFILE`],
+    /// smaller, and as fast after an edit.
+    fn describe_profile(&self) -> Option<&'static str> {
+        (!self.unify).then_some(DESCRIBE_PROFILE)
     }
 
     /// The app's headless runner (`nsh test`), built for this machine.
@@ -2958,6 +3166,28 @@ inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
 strip = true
+
+# The program that describes the app's sets, when the command builds no
+# `dev` program for this machine to share its build with (`nsh package`,
+# `nsh build`, `nsh check`, `nsh publish`, development sessions for another
+# target, `nsh dev --server-only`): no optimization, debug info or
+# incremental cache. It is a fraction of `dev`'s size and rebuilds after
+# an edit as fast. It inherits `release`, for which nothing here names a
+# package: a profile inheriting `dev` would take `dev`'s package tables
+# (optimized dependencies, the app's crates with full debug info). `lto`
+# and `codegen-units` are pinned; other `release` settings in the app's
+# Cargo config (`panic`, `strip`, package tables) still apply, and the
+# program depends on none of them. Its assertions stay as in `dev`, so it
+# describes the same.
+[profile.{DESCRIBE_PROFILE}]
+inherits = \"release\"
+opt-level = 0
+debug = false
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 256
+incremental = false
 {web_dev}"),
             false,
         )?;
@@ -3079,17 +3309,40 @@ strip = true
         self.write_hack(ws, "", "")
     }
 
+    /// Writes `<ws>/hack` with `dependencies`, and `key`, what they were
+    /// worked out from ([`Self::hack_key`]), beside it in `hack/.key`.
+    ///
+    /// The manifest holds no key: an empty hack is the same file whoever
+    /// writes it, so `nsh check` and `nsh test` taking turns leave it alone
+    /// when the features unified are none. `hack/.key` holds the digest of
+    /// the manifest the key was worked out for too, so it names only that
+    /// manifest, whatever another `nsh` writes over it meanwhile
+    /// ([`Self::hack_is_current`]).
     fn write_hack(&self, ws: &Path, key: &str, dependencies: &str) -> anyhow::Result<()> {
         write(&ws.join("hack/lib.rs"), HACK_LIB_RS)?;
-        write(
-            &ws.join("hack/Cargo.toml"),
-            &format!(
-                "# Generated by nsh (`RustApp::unify_features`): do not edit.\n# key: {key}\n\
-                 [package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                 [lib]\npath = \"lib.rs\"\n{dependencies}",
-                self.bin("hack"),
-            ),
-        )
+        let contents = format!(
+            "# Generated by nsh (`RustApp::unify_features`): do not edit.\n\
+             [package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+             [lib]\npath = \"lib.rs\"\n{dependencies}",
+            self.bin("hack"),
+        );
+        write(&ws.join("hack/Cargo.toml"), &contents)?;
+        if key.is_empty() {
+            return Ok(());
+        }
+        write(&ws.join(HACK_KEY), &hack_key_line(key, contents.as_bytes()))
+    }
+
+    /// Whether `<ws>/hack` is the one worked out for `key`: `hack/.key`
+    /// names `key` and the manifest there now.
+    fn hack_is_current(ws: &Path, key: &str) -> bool {
+        let (Ok(line), Ok(manifest)) = (
+            fs::read_to_string(ws.join(HACK_KEY)),
+            fs::read(ws.join("hack/Cargo.toml")),
+        ) else {
+            return false;
+        };
+        line == hack_key_line(key, &manifest)
     }
 
     /// Makes the describing program, the headless runner and this
@@ -3126,8 +3379,7 @@ strip = true
             return;
         };
         let key = self.hack_key(ws, &triple);
-        let current = fs::read_to_string(ws.join("hack/Cargo.toml")).unwrap_or_default();
-        if current.lines().nth(1) == Some(&format!("# key: {key}")) {
+        if Self::hack_is_current(ws, &key) {
             return;
         }
         // From an empty hack, so a feature only the former hack asked for
@@ -3300,7 +3552,7 @@ strip = true
                 self.bin("test"),
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-testing", ", features = [\"js\"]"),
-                self.nsh.dep("nsh-base", ""),
+                self.nsh.dep("nsh-base", ", features = [\"emoji-picker\"]"),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -3525,10 +3777,11 @@ strip = true
                 self.root_fn(&cfg, root),
             ),
         )?;
-        // The app's crates' linker arguments, written again before each
-        // build ([`RustApp::build_with`]).
-        if dir == "rust-ios" {
-            write_link_args(&ws.join(dir), &[])?;
+        // The app's crates' linker arguments and simulator entitlements are
+        // written before each build ([`RustApp::build_with`]); leave an
+        // existing script in place so repeated builds keep its mtime.
+        if dir == "rust-ios" && !ws.join(dir).join("build.rs").exists() {
+            write_link_args(&ws.join(dir), &[], false)?;
         }
         Ok(())
     }
@@ -4140,10 +4393,11 @@ opt-level = \"s\"
                 self.app_sets(&cfg)
             ),
         )?;
-        // The app's crates' linker arguments, written again before each
-        // build ([`RustApp::build_with`]).
-        if dir.starts_with("ios") {
-            write_link_args(&ws.join(dir), &[])?;
+        // The app's crates' linker arguments and simulator entitlements are
+        // written before each build ([`RustApp::build_with`]); leave an
+        // existing script in place so repeated builds keep its mtime.
+        if dir.starts_with("ios") && !ws.join(dir).join("build.rs").exists() {
+            write_link_args(&ws.join(dir), &[], false)?;
         }
         Ok(())
     }
@@ -4199,14 +4453,67 @@ opt-level = \"s\"
         self.build_with(Command::new(cargo()), &build)
     }
 
-    /// The directory of the generated `package` of `workspace` that links the
-    /// app's iOS binary, when it is one: the development host, the release
-    /// runner, or a Rust app's runner.
-    fn ios_link_args_dir(&self, workspace: &Path, package: &str) -> Option<PathBuf> {
-        ["ios-host", "ios-app", "rust-ios"]
-            .into_iter()
-            .find(|dir| self.bin(dir) == package)
-            .map(|dir| workspace.join(dir))
+    /// The generated iOS binary kind and directory of `package` in `workspace`,
+    /// when it is one: the development host, the release runner, or a Rust
+    /// app's runner.
+    fn ios_binary(&self, workspace: &Path, package: &str) -> Option<(IosBinary, PathBuf)> {
+        [
+            (IosBinary::Host, "ios-host"),
+            (IosBinary::App, "ios-app"),
+            (IosBinary::RustApp, "rust-ios"),
+        ]
+        .into_iter()
+        .find(|(_, dir)| self.bin(dir) == package)
+        .map(|(kind, dir)| (kind, workspace.join(dir)))
+    }
+
+    /// Writes `dir/build.rs` (and, for iOS Simulator triples only,
+    /// `dir/simulator.xcent`) for `kind` linked against `triple`.
+    ///
+    /// Keeping `simulator.xcent` inside the generated member directory lets
+    /// `BuiltOnce` hash its exact contents automatically and lets `build.rs`
+    /// track it with a portable `cargo:rerun-if-changed=simulator.xcent`.
+    fn prepare_ios_link_in(
+        &self,
+        dir: &Path,
+        kind: IosBinary,
+        triple: &str,
+        package_id: Option<&str>,
+        meta: &crate::module_meta::ModuleMeta,
+    ) -> anyhow::Result<()> {
+        let xcent = dir.join(SIMULATOR_ENTITLEMENTS_FILE);
+        if crate::apple::is_ios_simulator_triple(triple) {
+            let bundle_id = match kind {
+                IosBinary::Host => crate::run::BUNDLE_ID,
+                IosBinary::App | IosBinary::RustApp => {
+                    package_id.unwrap_or(&self.ios_simulator.app_id)
+                }
+            };
+            let mut raw = self.ios_simulator.entitlements.clone();
+            if matches!(kind, IosBinary::App | IosBinary::RustApp) {
+                crate::module_meta::under(&mut raw, &meta.ios_entitlements);
+            }
+            let mut entitlements = crate::apple::entitlements_from_map(&raw, ApplePlatform::Ios)?;
+            if matches!(kind, IosBinary::App | IosBinary::RustApp)
+                && let Some(links) = &self.ios_simulator.links
+            {
+                let mut config = crate::package::AppConfig::default();
+                config.links = Some(links.clone());
+                config.add_links_to_entitlements(&mut entitlements)?;
+            }
+            let simulated = crate::apple::simulator_entitlements(bundle_id, entitlements)?;
+            let mut xml = Vec::new();
+            plist::Value::Dictionary(simulated)
+                .to_writer_xml(&mut xml)
+                .context("encode iOS simulator entitlements")?;
+            let xml = String::from_utf8(xml).context("iOS simulator entitlements is UTF-8")?;
+            write(&xcent, &xml)?;
+            write_link_args(dir, &meta.ios_linker_args, true)?;
+        } else {
+            let _ = fs::remove_file(&xcent);
+            write_link_args(dir, &meta.ios_linker_args, false)?;
+        }
+        Ok(())
     }
 
     fn build_with(&self, mut cmd: Command, build: &Build<'_>) -> anyhow::Result<PathBuf> {
@@ -4225,16 +4532,22 @@ opt-level = \"s\"
             env::var_os(name).is_some()
         });
         // The crates declare what their frameworks' linkers need (`-ObjC` for
-        // a static framework's categories): the generated package that links
-        // the app's iOS binary takes them through its `build.rs`, which no
-        // other package's or platform's build reads.
+        // a static framework's categories), and iOS Simulator builds embed
+        // simulated entitlements (`__TEXT,__entitlements`) for Apple Keychain
+        // access: both reach the binary through its generated `build.rs`,
+        // which no other package's or platform's build reads.
         if let Some(triple) = triple
             && ApplePlatform::of_triple(Some(triple)) == Some(ApplePlatform::Ios)
-            && let Some(dir) = self.ios_link_args_dir(workspace, package)
+            && let Some((kind, dir)) = self.ios_binary(workspace, package)
         {
-            let args =
-                crate::module_meta::ios_linker_args(&self.workspace.join("Cargo.toml"), triple)?;
-            write_link_args(&dir, &args)?;
+            let meta =
+                crate::module_meta::for_ios_build(&self.workspace.join("Cargo.toml"), triple)?;
+            let package_id = PACKAGE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|identity| identity.id.clone());
+            self.prepare_ios_link_in(&dir, kind, triple, package_id.as_deref(), &meta)?;
         }
         cmd.arg("build")
             .arg("--manifest-path")
@@ -5182,7 +5495,7 @@ impl BuiltOnce {
     /// The build of `package` in `workspace` that `cmd` runs, when it
     /// links nothing that can change.
     fn of(workspace: &Path, package: &str, cmd: &Command) -> Option<Self> {
-        let home = nsh_bundler::nshm::home().and_then(|d| dunce::canonicalize(d).ok());
+        let home = nsh_bundler::nshm::home();
         Self::of_in(workspace, package, cmd, home.as_deref())
     }
 
@@ -5191,14 +5504,29 @@ impl BuiltOnce {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
+        let given = (workspace, home);
         let workspace = dunce::canonicalize(workspace).ok()?;
         if workspace.join("app-crates").exists() {
             return None;
         }
+        let home = home.and_then(|h| dunce::canonicalize(h).ok());
         let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
-        roots.extend(home.map(|h| (h.to_path_buf(), "$NSH_HOME")));
+        roots.extend(home.map(|h| (h, "$NSH_HOME")));
         roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
-        let portable = |text: &std::ffi::OsStr| relative_to(&roots, text);
+        // The command may name the roots as given rather than canonical
+        // (macOS's `/var` for `/private/var`, a Windows 8.3 short name):
+        // those are the same roots too.
+        let mut aliases = roots.clone();
+        let given = [(Some(given.0), "$WORKSPACE"), (given.1, "$NSH_HOME")];
+        for (path, name) in given {
+            if let Some(path) = path.filter(|p| p.is_absolute())
+                && !aliases.iter().any(|(p, _)| p == path)
+            {
+                aliases.push((path.to_path_buf(), name));
+            }
+        }
+        aliases.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        let portable = |text: &std::ffi::OsStr| relative_to(&aliases, text);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh, by content: another build of it may generate other code.
@@ -5476,6 +5804,11 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
 /// (`nsh package`): `release` with fat LTO over one codegen unit.
 const RUNNER_PROFILE: &str = "runner";
 
+/// The profile the describing program builds with when the command builds
+/// no `dev` program for this machine to share with
+/// ([`RustApp::describe_profile`]).
+const DESCRIBE_PROFILE: &str = "describe";
+
 /// The profile the app's web runtime of `kind` builds with: `web` for
 /// published apps, `web-dev` for development ([`RustApp::web_dev_profile`]).
 fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
@@ -5493,7 +5826,9 @@ mod tests {
         process::Command,
     };
 
-    use super::{AppCrate, BuiltOnce, Link, Nsh, RootConfig, RustApp, binary_stamp};
+    use super::{
+        AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write,
+    };
 
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
@@ -5802,12 +6137,17 @@ mod tests {
         use std::time::{Duration, SystemTime};
         let base = std::env::temp_dir().join(format!("nsh-built-move-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        // The long form, joined part by part: Windows' temp directory can be
+        // an 8.3 short path (`RUNNER~1`), and `join("a/b")` keeps the `/`;
+        // either way the paths in the command never match the canonical roots.
+        fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
         let setup = |home: &Path| {
-            let workspace = home.join("builds/abc");
+            let workspace = home.join("builds").join("abc");
             let member = workspace.join("rust-host");
             (workspace, member)
         };
-        let first = base.join("one/.nsh");
+        let first = base.join("one").join(".nsh");
         let (workspace, member) = setup(&first);
         fs::create_dir_all(&member).unwrap();
         fs::write(
@@ -5821,7 +6161,7 @@ mod tests {
             "[package]\nname = \"rust-host\"\n",
         )
         .unwrap();
-        let binary = first.join("target/debug/rust-host");
+        let binary = first.join("target").join("debug").join("rust-host");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, b"host binary").unwrap();
         let command = |home: &Path, workspace: &Path| {
@@ -5838,7 +6178,7 @@ mod tests {
             &workspace,
             "rust-host",
             &command(&first, &workspace),
-            Some(&canon(&first)),
+            Some(&first),
         )
         .unwrap();
         once.record(&binary);
@@ -5847,11 +6187,11 @@ mod tests {
         assert_eq!(once.built(), Some(canon(&binary)));
 
         // The whole home elsewhere, the binary with another time.
-        let second = base.join("two/.nsh");
+        let second = base.join("two").join(".nsh");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         fs::rename(&first, &second).unwrap();
         let (workspace, _) = setup(&second);
-        let binary = second.join("target/debug/rust-host");
+        let binary = second.join("target").join("debug").join("rust-host");
         fs::File::options()
             .write(true)
             .open(&binary)
@@ -5862,7 +6202,7 @@ mod tests {
             &workspace,
             "rust-host",
             &command(&second, &workspace),
-            Some(&canon(&second)),
+            Some(&second),
         )
         .unwrap();
         assert_eq!(once.built(), Some(canon(&binary)));
@@ -5898,6 +6238,7 @@ mod tests {
                 "libA.a".to_owned(),
                 "-Wl,-rpath,/usr/lib/swift".to_owned(),
             ],
+            false,
         )
         .unwrap();
         let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
@@ -5911,11 +6252,27 @@ mod tests {
             script.contains("println!(\"cargo:rustc-link-arg-bins={argument}\");"),
             "{script}"
         );
-        // An empty list still writes the script: a package that linked
-        // arguments before must not keep them.
-        super::write_link_args(&dir, &[]).unwrap();
+        assert!(!script.contains("sectcreate"), "{script}");
+        assert!(!script.contains("simulator.xcent"), "{script}");
+        // Enabling simulator entitlements emits rerun-if-changed and
+        // `-sectcreate __TEXT __entitlements` using `CARGO_MANIFEST_DIR`.
+        super::write_link_args(&dir, &["-ObjC".to_owned()], true).unwrap();
+        let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
+        assert!(
+            script.contains("println!(\"cargo:rerun-if-changed=simulator.xcent\");"),
+            "{script}"
+        );
+        assert!(script.contains("\"-sectcreate\""), "{script}");
+        assert!(script.contains("\"__TEXT\""), "{script}");
+        assert!(script.contains("\"__entitlements\""), "{script}");
+        assert!(script.contains("env!(\"CARGO_MANIFEST_DIR\")"), "{script}");
+        assert!(script.contains("\"-ObjC\""), "{script}");
+        // An empty list without simulator entitlements still writes the script:
+        // a package that linked arguments before must not keep them.
+        super::write_link_args(&dir, &[], false).unwrap();
         let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
         assert!(!script.contains("let arguments"), "{script}");
+        assert!(!script.contains("sectcreate"), "{script}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5937,14 +6294,271 @@ mod tests {
         let app = app(&dir, &[("app_native", native)], None);
         app.write_workspace().unwrap();
         let ws = dir.join(".nsh/rust");
-        for what in ["ios-host", "ios-app"] {
+        for (what, expected_kind) in [
+            ("ios-host", super::IosBinary::Host),
+            ("ios-app", super::IosBinary::App),
+        ] {
             let package = app.bin(what);
-            let dir = app.ios_link_args_dir(&ws, &package).unwrap();
+            let (kind, dir) = app.ios_binary(&ws, &package).unwrap();
+            assert_eq!(kind, expected_kind);
             assert!(dir.join("build.rs").is_file(), "{}", dir.display());
         }
         // A binary of another platform links no iOS arguments.
-        assert!(app.ios_link_args_dir(&ws, &app.bin("linux-host")).is_none());
+        assert!(app.ios_binary(&ws, &app.bin("linux-host")).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Simulator builds embed a unified `.xcent` in `__TEXT,__entitlements`
+    /// with the right bundle ID per package kind, while physical iOS devices
+    /// and Mac Catalyst emit zero `-sectcreate` flags and remove stale `.xcent`.
+    #[test]
+    fn ios_simulator_link_embeds_entitlements_and_isolates_triples() {
+        let dir = std::env::temp_dir().join(format!("nsh-sim-entitlements-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        let mut app = app(&dir, &[("app_native", native)], None);
+        app.ios_simulator = super::IosSimulatorConfig {
+            app_id: "com.acme.notes".to_owned(),
+            entitlements: serde_json::json!({
+                "com.apple.security.application-groups": ["group.com.acme.notes"],
+                "keychain-access-groups": ["TEAMID.com.acme.shared"]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            links: Some(serde_json::json!([{ "host": "notes.acme.com" }])),
+        };
+        let mut meta = crate::module_meta::ModuleMeta::default();
+        meta.ios_linker_args.push("-ObjC".to_owned());
+        meta.ios_entitlements
+            .insert("aps-environment".to_owned(), "development".into());
+
+        // 1. `ios-host` on arm64 simulator uses `com.longbridge.nsh.host`,
+        //    ignores `--id` overrides and package-only crate entitlements/links.
+        let host_dir = dir.join("ios-host");
+        app.prepare_ios_link_in(
+            &host_dir,
+            super::IosBinary::Host,
+            "aarch64-apple-ios-sim",
+            Some("com.override.ignored"),
+            &meta,
+        )
+        .unwrap();
+        let host_xcent = plist::Value::from_file(host_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            host_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.longbridge.nsh.host")
+        );
+        assert_eq!(
+            host_xcent["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.longbridge.nsh.host".into(),
+            ])
+        );
+        assert_eq!(
+            host_xcent["com.apple.security.application-groups"],
+            plist::Value::Array(vec!["group.com.acme.notes".into()])
+        );
+        assert!(!host_xcent.contains_key("aps-environment"));
+        assert!(!host_xcent.contains_key("com.apple.developer.associated-domains"));
+        let host_script = fs::read_to_string(host_dir.join("build.rs")).unwrap();
+        assert!(host_script.contains("cargo:rerun-if-changed=simulator.xcent"));
+        assert!(host_script.contains("\"-sectcreate\""));
+        assert!(host_script.contains("\"-ObjC\""));
+
+        // 2. `ios-app` on x86_64 simulator uses `--id` override and merges
+        //    crate `ios.entitlements` + `links` associated domains.
+        let app_dir = dir.join("ios-app");
+        app.prepare_ios_link_in(
+            &app_dir,
+            super::IosBinary::App,
+            "x86_64-apple-ios",
+            Some("com.acme.override"),
+            &meta,
+        )
+        .unwrap();
+        let app_xcent = plist::Value::from_file(app_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            app_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.acme.override")
+        );
+        assert_eq!(
+            app_xcent["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.acme.override".into(),
+            ])
+        );
+        assert_eq!(
+            app_xcent["aps-environment"].as_string(),
+            Some("development")
+        );
+        assert_eq!(
+            app_xcent["com.apple.developer.associated-domains"],
+            plist::Value::Array(vec!["applinks:notes.acme.com".into()])
+        );
+
+        // 3. `rust-ios` without `--id` uses `config.id`.
+        let rust_dir = dir.join("rust-ios");
+        app.prepare_ios_link_in(
+            &rust_dir,
+            super::IosBinary::RustApp,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let rust_xcent = plist::Value::from_file(rust_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            rust_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.acme.notes")
+        );
+
+        // 4. Device (`aarch64-apple-ios`) and Mac Catalyst (`*-apple-ios-macabi`)
+        //    must NEVER embed `-sectcreate` and must delete any stale `.xcent`.
+        for non_sim in [
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-macabi",
+            "x86_64-apple-ios-macabi",
+        ] {
+            // Seed a stale simulator.xcent first.
+            app.prepare_ios_link_in(
+                &app_dir,
+                super::IosBinary::App,
+                "aarch64-apple-ios-sim",
+                None,
+                &meta,
+            )
+            .unwrap();
+            assert!(app_dir.join("simulator.xcent").exists());
+
+            app.prepare_ios_link_in(&app_dir, super::IosBinary::App, non_sim, None, &meta)
+                .unwrap();
+            assert!(
+                !app_dir.join("simulator.xcent").exists(),
+                "{non_sim} left simulator.xcent behind"
+            );
+            let script = fs::read_to_string(app_dir.join("build.rs")).unwrap();
+            assert!(
+                !script.contains("sectcreate") && !script.contains("simulator.xcent"),
+                "{non_sim} emitted simulator entitlements in build.rs:\n{script}"
+            );
+            assert!(script.contains("\"-ObjC\""), "{non_sim} dropped linkerArgs");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Changing the app's `id`/`--id` or `ios.entitlements` updates
+    /// `simulator.xcent` inside the member directory and invalidates
+    /// [`BuiltOnce`]'s fingerprint so the binary is re-linked.
+    #[test]
+    fn built_once_invalidates_when_simulator_entitlements_change() {
+        let base =
+            std::env::temp_dir().join(format!("nsh-built-once-sim-ent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let member = ws.join("ios-app");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"ios-app\"]\n",
+        )
+        .unwrap();
+        fs::write(ws.join("Cargo.lock"), "").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"ios-app\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(member.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let mut app = app(&base, &[], None);
+        app.ios_simulator.app_id = "com.acme.alpha".to_owned();
+        let meta = crate::module_meta::ModuleMeta::default();
+
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "build",
+            "-p",
+            "ios-app",
+            "--target",
+            "aarch64-apple-ios-sim",
+        ]);
+        let binary = base.join("ios-app-bin");
+        fs::write(&binary, b"binary-v1").unwrap();
+
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let once_v1 = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        once_v1.record(&binary);
+        assert_eq!(once_v1.built(), Some(dunce::canonicalize(&binary).unwrap()));
+
+        // Identical inputs keep the cache warm.
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let once_same = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        assert_eq!(once_same.fingerprint, once_v1.fingerprint);
+        assert_eq!(
+            once_same.built(),
+            Some(dunce::canonicalize(&binary).unwrap())
+        );
+
+        // Changing `--id` updates `simulator.xcent` and invalidates BuiltOnce.
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            Some("com.acme.beta"),
+            &meta,
+        )
+        .unwrap();
+        let once_new_id = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        assert_ne!(once_new_id.fingerprint, once_v1.fingerprint);
+        assert_eq!(once_new_id.built(), None);
+
+        // Changing `ios.entitlements` also invalidates BuiltOnce.
+        app.ios_simulator.entitlements.insert(
+            "com.apple.security.application-groups".to_owned(),
+            serde_json::json!(["group.com.acme.alpha"]),
+        );
+        app.prepare_ios_link_in(
+            &member,
+            super::IosBinary::App,
+            "aarch64-apple-ios-sim",
+            None,
+            &meta,
+        )
+        .unwrap();
+        let once_new_ent = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
+        assert_ne!(once_new_ent.fingerprint, once_v1.fingerprint);
+        assert_ne!(once_new_ent.fingerprint, once_new_id.fingerprint);
+        assert_eq!(once_new_ent.built(), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// What `nsh.json`'s `"watch"` names is out of the watcher's events.
@@ -6054,6 +6668,10 @@ mod tests {
             unify: true,
             modules: Vec::new(),
             minimums: crate::apple::AppleMinimums::default(),
+            ios_simulator: super::IosSimulatorConfig {
+                app_id: "com.example.app".to_owned(),
+                ..Default::default()
+            },
             shared: false,
         }
     }
@@ -6137,14 +6755,146 @@ mod tests {
         std::fs::create_dir_all(hack.parent().unwrap()).unwrap();
         std::fs::write(
             &hack,
-            "# Generated by nsh\n# key: abc\n[target.'x86_64-unknown-linux-gnu'.dependencies]\nwebkit6 = \"0.6\"\n",
+            "# Generated by nsh\n[target.'x86_64-unknown-linux-gnu'.dependencies]\nwebkit6 = \"0.6\"\n",
         )
         .unwrap();
+        std::fs::write(dir.join(".nsh/rust").join(HACK_KEY), "abc").unwrap();
         app.write_workspace().unwrap();
         let written = std::fs::read_to_string(&hack).unwrap();
-        assert_eq!(written.lines().nth(1), Some("# key: "), "{written}");
         assert!(!written.contains("dependencies"), "{written}");
+        // The key no longer names the hack there.
+        assert!(!RustApp::hack_is_current(&dir.join(".nsh/rust"), "abc"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `nsh test` and `nsh check` taking turns: when the features `nsh
+    /// test` unifies are none, both write the same hack, so neither
+    /// changes it (Cargo works the features out again on every change),
+    /// and `nsh test` still finds the hack current for its key. A hack
+    /// with dependencies is emptied by `nsh check`, and `nsh test` works
+    /// it out again.
+    #[test]
+    fn check_and_test_write_one_empty_hack() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-hack-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        write_crate(&native, "app-native", "", "");
+        let mut app = app(&dir, &[("app-native", native)], None);
+        app.unify = false;
+        let ws = app.workspace.clone();
+        let hack = ws.join("hack/Cargo.toml");
+
+        // `nsh test`: nothing to unify.
+        app.write_hack(&ws, "abc", "").unwrap();
+        let tested = std::fs::read(&hack).unwrap();
+        let modified = std::fs::metadata(&hack).unwrap().modified().unwrap();
+        // `nsh check`.
+        app.write_workspace().unwrap();
+        assert_eq!(std::fs::read(&hack).unwrap(), tested);
+        assert_eq!(
+            std::fs::metadata(&hack).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(RustApp::hack_is_current(&ws, "abc"));
+        // A change to what the hack is worked out from is seen.
+        assert!(!RustApp::hack_is_current(&ws, "def"));
+
+        // `nsh test` with features to unify, then `nsh check`.
+        app.write_hack(&ws, "abc", "[dependencies]\nlog = \"0.4\"\n")
+            .unwrap();
+        assert!(RustApp::hack_is_current(&ws, "abc"));
+        app.write_workspace().unwrap();
+        assert_eq!(std::fs::read(&hack).unwrap(), tested);
+        assert!(!RustApp::hack_is_current(&ws, "abc"));
+
+        // The two side by side: `nsh check` empties the hack after `nsh
+        // test` wrote it and before `nsh test` wrote its key.
+        app.write_hack(&ws, "", "[dependencies]\nlog = \"0.4\"\n")
+            .unwrap();
+        let filled = std::fs::read_to_string(&hack).unwrap();
+        app.write_workspace().unwrap();
+        std::fs::write(
+            ws.join(HACK_KEY),
+            super::hack_key_line("abc", filled.as_bytes()),
+        )
+        .unwrap();
+        assert!(!RustApp::hack_is_current(&ws, "abc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `write` leaves a file whose contents are the same alone (Cargo
+    /// rebuilds on a newer manifest), and replaces one whose contents
+    /// changed with a new file renamed over it, leaving nothing beside it:
+    /// a reader opens the former file or the new one, never one being
+    /// written.
+    #[test]
+    fn write_renames_changed_contents_into_place() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("hack/Cargo.toml");
+        write(&path, "[package]\nname = \"one\"\n").unwrap();
+        let first = fs::metadata(&path).unwrap();
+
+        write(&path, "[package]\nname = \"one\"\n").unwrap();
+        let same = fs::metadata(&path).unwrap();
+        assert_eq!(same.modified().unwrap(), first.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(same.ino(), first.ino());
+        }
+
+        // A reader that opened the former file keeps reading it whole.
+        #[cfg(unix)]
+        let mut former = fs::File::open(&path).unwrap();
+        write(&path, "[package]\nname = \"two\"\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[package]\nname = \"two\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::{io::Read as _, os::unix::fs::MetadataExt as _};
+            assert_ne!(fs::metadata(&path).unwrap().ino(), first.ino());
+            let mut text = String::new();
+            former.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "[package]\nname = \"one\"\n");
+        }
+        let names: Vec<_> = fs::read_dir(dir.join("hack"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Cargo.toml"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rename refused for permission (on Windows, the file held open
+    /// without delete sharing) writes the contents in place, as before
+    /// `write` renamed; any other failure stays an error. Either way the
+    /// partial file is removed.
+    #[test]
+    fn write_in_place_when_the_rename_is_refused() {
+        use std::io::{Error, ErrorKind};
+        let dir = std::env::temp_dir().join(format!("nsh-rust-in-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Cargo.toml");
+        let partial = dir.join(".Cargo.toml.1-0.partial");
+        fs::write(&path, "old").unwrap();
+
+        fs::write(&partial, "new").unwrap();
+        let refused = Err(Error::from(ErrorKind::PermissionDenied));
+        super::put_in_place(refused, &partial, &path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!partial.exists());
+
+        fs::write(&partial, "newer").unwrap();
+        let failed = Err(Error::from(ErrorKind::NotFound));
+        let err = super::put_in_place(failed, &partial, &path, "newer").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert!(!partial.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The hack is named after the app's crates: when they change, one
@@ -6175,8 +6925,7 @@ mod tests {
         // ...and keeps one of the current crates.
         after.write_hack(&ws, "abc", filled).unwrap();
         after.write_hack_placeholder(&ws).unwrap();
-        let written = std::fs::read_to_string(&hack).unwrap();
-        assert_eq!(written.lines().nth(1), Some("# key: abc"), "{written}");
+        assert!(RustApp::hack_is_current(&ws, "abc"));
 
         // Describing alone rewrites an empty hack of the former crates.
         before.write_hack(&ws, "", "").unwrap();
@@ -6202,6 +6951,45 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_ships_svgs_when_its_assets_hold_one() {
+        let dir = std::env::temp_dir().join(format!("nsh-ships-svgs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("charts");
+        write_crate(&crate_dir, "charts", "pub fn x() {}\n", "");
+        let app = AppCrate::new("charts".into(), crate_dir.clone());
+        assert!(!app.ships_svgs());
+
+        std::fs::create_dir_all(crate_dir.join("assets/icons")).unwrap();
+        std::fs::write(crate_dir.join("assets/icons/dash.svg"), "<svg/>").unwrap();
+        assert!(app.ships_svgs());
+
+        // The extension is case-insensitive, and other files don't count.
+        std::fs::remove_file(crate_dir.join("assets/icons/dash.svg")).unwrap();
+        std::fs::write(crate_dir.join("assets/logo.SVG"), "<svg/>").unwrap();
+        assert!(app.ships_svgs());
+        std::fs::remove_file(crate_dir.join("assets/logo.SVG")).unwrap();
+        std::fs::write(crate_dir.join("assets/icon.png"), "").unwrap();
+        assert!(!app.ships_svgs());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crate_declares_nsh_core_when_its_manifest_depends_on_it() {
+        let dir = std::env::temp_dir().join(format!("nsh-declares-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("charts");
+        write_crate(&crate_dir, "charts", "", "nsh-core = \"0.8\"\n");
+        let app = AppCrate::new("charts".into(), crate_dir.clone());
+        assert!(app.declares_nsh_core());
+
+        let plain_dir = dir.join("plain");
+        write_crate(&plain_dir, "plain", "", "");
+        let plain = AppCrate::new("plain".into(), plain_dir);
+        assert!(!plain.declares_nsh_core());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_crates_assets_are_its_code() {
         let mut app = app(
             Path::new("/app"),
@@ -6211,17 +6999,31 @@ mod tests {
         app.watched.push("/shared/ui".into());
         for (path, rust) in [
             ("/app/native/src/lib.rs", true),
+            ("/app/native/src/tests.rs", true),
+            ("/app/native/src/tests/mod.rs", true),
+            ("/app/native/build.rs", true),
             ("/app/native/Cargo.toml", true),
+            ("/app/native/Cargo.lock", false),
+            ("/app/native/tests.rs", true),
+            ("/app/native/tests_helper/mod.rs", true),
             // `asset!` reads them when the crate builds.
             ("/app/native/assets/logo@2x.png", true),
             ("/app/native/assets/fonts/Script.ttf", true),
             ("/app/native/target/debug/build.rs", false),
+            ("/app/native/tests/integration.rs", false),
+            ("/app/native/tests/common/mod.rs", false),
+            ("/app/native/examples/demo.rs", false),
+            ("/app/native/benches/throughput.rs", false),
             ("/app/native/.nsh/rust/test/main.rs", false),
             ("/app/native/.git/hooks/build.rs", false),
             ("/app/native/README.md", false),
             ("/app/App.tsx", false),
             // A local crate the app's crates depend on.
             ("/shared/ui/src/card.rs", true),
+            ("/shared/ui/src/tests.rs", true),
+            ("/shared/ui/tests/integration.rs", false),
+            ("/shared/ui/examples/demo.rs", false),
+            ("/shared/ui/benches/throughput.rs", false),
             ("/shared/other.rs", false),
         ] {
             assert_eq!(app.is_rust(Path::new(path)), rust, "{path}");
@@ -6929,6 +7731,11 @@ mod tests {
         );
         let cargo = std::fs::read_to_string(app.workspace.join("test/Cargo.toml")).unwrap();
         assert!(cargo.contains("features = [\"js\"]"), "{cargo}");
+        assert!(
+            cargo.lines().any(|line| line.starts_with("nsh-base = ")
+                && line.contains("features = [\"emoji-picker\"]")),
+            "{cargo}"
+        );
         assert!(super::is_root(Path::new("/app/nsh.json")));
         assert!(!super::is_root(Path::new("/app/App.tsx")));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7642,6 +8449,8 @@ mod tests {
                 "user.name=NSH test",
                 "-c",
                 "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
                 "commit",
                 "-m",
                 "fixture",
@@ -7828,6 +8637,52 @@ mod tests {
         ] {
             assert_eq!(manifest.matches(table).count(), 1, "{table}: {manifest}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_describing_program_built_alone_skips_optimization_and_debug_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-describe-{}", std::process::id()));
+        let mut app = app(&dir, &[("app-charts", dir.join("charts"))], None);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let profile = |name: &str| -> Vec<String> {
+            let header = format!("[{name}]");
+            manifest
+                .lines()
+                .skip_while(|l| *l != header)
+                .skip(1)
+                .take_while(|l| !l.starts_with('[') && !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            profile(&format!("profile.{}", super::DESCRIBE_PROFILE)),
+            [
+                "inherits = \"release\"",
+                "opt-level = 0",
+                "debug = false",
+                "debug-assertions = true",
+                "overflow-checks = true",
+                "lto = false",
+                "codegen-units = 256",
+                "incremental = false",
+            ],
+            "{manifest}"
+        );
+        // It inherits `release` because nothing here names a package for
+        // it: `dev`'s package tables (optimized dependencies, the app's
+        // crates with full debug info) would carry over to a profile
+        // inheriting `dev`.
+        assert!(!manifest.contains("[profile.release."), "{manifest}");
+        assert!(
+            !manifest.contains(&format!("[profile.{}.", super::DESCRIBE_PROFILE)),
+            "{manifest}"
+        );
+        // Only a command that builds nothing else for this machine uses it.
+        assert_eq!(app.describe_profile(), None);
+        app.unify = false;
+        assert_eq!(app.describe_profile(), Some(super::DESCRIBE_PROFILE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8856,5 +9711,28 @@ mod stale_nsh_core_tests {
             "{older}"
         );
         assert!(!older.contains("nsh-omarchy"), "{older}");
+    }
+
+    #[test]
+    fn an_nsh_behind_the_dependencies_points_at_nsh_update() {
+        let metadata = serde_json::json!({ "packages": [
+            { "name": "app", "version": "0.1.0", "dependencies": [
+                { "name": "nsh-core", "req": "^0.8.1", "kind": null }
+            ]}
+        ]});
+        let message = stale_nsh_core(&metadata, "0.8.0").unwrap();
+        assert!(message.contains("requires nsh-core ^0.8.1"), "{message}");
+        assert!(message.contains("`nsh update`"), "{message}");
+
+        // A requirement this nsh is ahead of needs the dependencies rolled
+        // back, not a CLI update.
+        let behind = serde_json::json!({ "packages": [
+            { "name": "app", "version": "0.1.0", "dependencies": [
+                { "name": "nsh-core", "req": "^0.7", "kind": null }
+            ]}
+        ]});
+        let message = stale_nsh_core(&behind, "0.8.0").unwrap();
+        assert!(message.contains("requires nsh-core ^0.7"), "{message}");
+        assert!(!message.contains("`nsh update`"), "{message}");
     }
 }

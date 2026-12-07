@@ -1248,6 +1248,28 @@ pub enum Cursor {
     NwseResize,
     /// Resize along the northeast–southwest diagonal (`nesw-resize`).
     NeswResize,
+    /// Resize an edge east or west (`ew-resize`): arrows without
+    /// [`Cursor::ColResize`]'s divider bar.
+    EwResize,
+    /// Resize an edge north or south (`ns-resize`): arrows without
+    /// [`Cursor::RowResize`]'s divider bar.
+    NsResize,
+    /// Move the north edge (`n-resize`).
+    NResize,
+    /// Move the east edge (`e-resize`).
+    EResize,
+    /// Move the south edge (`s-resize`).
+    SResize,
+    /// Move the west edge (`w-resize`).
+    WResize,
+    /// Move the northeast corner (`ne-resize`).
+    NeResize,
+    /// Move the northwest corner (`nw-resize`).
+    NwResize,
+    /// Move the southeast corner (`se-resize`).
+    SeResize,
+    /// Move the southwest corner (`sw-resize`).
+    SwResize,
 }
 
 impl Cursor {
@@ -1273,10 +1295,20 @@ impl Cursor {
             Cursor::None => "none",
             Cursor::NwseResize => "nwse-resize",
             Cursor::NeswResize => "nesw-resize",
+            Cursor::EwResize => "ew-resize",
+            Cursor::NsResize => "ns-resize",
+            Cursor::NResize => "n-resize",
+            Cursor::EResize => "e-resize",
+            Cursor::SResize => "s-resize",
+            Cursor::WResize => "w-resize",
+            Cursor::NeResize => "ne-resize",
+            Cursor::NwResize => "nw-resize",
+            Cursor::SeResize => "se-resize",
+            Cursor::SwResize => "sw-resize",
         }
     }
 
-    /// Parses a CSS cursor name (resize directions map to their axis).
+    /// Parses a CSS cursor name (each resize keyword keeps its own shape).
     pub fn parse(s: &str) -> Option<Cursor> {
         Some(match s {
             "auto" => Cursor::Auto,
@@ -1293,10 +1325,20 @@ impl Cursor {
             "not-allowed" | "no-drop" => Cursor::NotAllowed,
             "zoom-in" => Cursor::ZoomIn,
             "zoom-out" => Cursor::ZoomOut,
-            "col-resize" | "e-resize" | "w-resize" | "ew-resize" => Cursor::ColResize,
-            "row-resize" | "n-resize" | "s-resize" | "ns-resize" => Cursor::RowResize,
-            "nw-resize" | "se-resize" | "nwse-resize" => Cursor::NwseResize,
-            "ne-resize" | "sw-resize" | "nesw-resize" => Cursor::NeswResize,
+            "col-resize" => Cursor::ColResize,
+            "row-resize" => Cursor::RowResize,
+            "nwse-resize" => Cursor::NwseResize,
+            "nesw-resize" => Cursor::NeswResize,
+            "ew-resize" => Cursor::EwResize,
+            "ns-resize" => Cursor::NsResize,
+            "n-resize" => Cursor::NResize,
+            "e-resize" => Cursor::EResize,
+            "s-resize" => Cursor::SResize,
+            "w-resize" => Cursor::WResize,
+            "ne-resize" => Cursor::NeResize,
+            "nw-resize" => Cursor::NwResize,
+            "se-resize" => Cursor::SeResize,
+            "sw-resize" => Cursor::SwResize,
             "none" => Cursor::None,
             _ => return None,
         })
@@ -1323,8 +1365,10 @@ impl TransitionProps {
     /// `maskImage` (CSS's `mask-image`): gradients of the same shape and
     /// stop count, stop by stop.
     pub const MASK: u8 = 64;
+    /// `filter`: a lone `blur()` radius (including to or from `none`).
+    pub const FILTER: u8 = 128;
     /// Everything that can transition.
-    pub const ALL: u8 = 0x7f;
+    pub const ALL: u8 = 0xff;
 
     /// True if `group` is included.
     #[inline]

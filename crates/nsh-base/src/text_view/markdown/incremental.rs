@@ -2778,7 +2778,7 @@ mod tests {
         }
 
         fn configure(&self, options: &mut markdown::ParseOptions) {
-            options.gfm_strikethrough_single_tilde = false;
+            options.gfm_strikethrough_single_tilde = true;
         }
 
         fn block(&self, node: &mdast::Node, cx: &mut ParseContext<'_>) -> Option<Block> {
@@ -2898,7 +2898,7 @@ mod tests {
 
     const CJK: &str = "# 标题\n\n这是**涨幅：**5%，还有*强调*和`代码`。\n\n## 标题\n\n链接 https://example.com。下一句，和 https://zh.wikipedia.org/wiki/中文 以及 www.example.com，结束。\n\n- 列表项一\n- 列表项二：**重点**内容\n\n| 名称 | 说明 |\n|---|---|\n| 甲 | 第一个 |\n\n> 引用的文字，～～不是删除～～，~~是删除~~。\n\n日本語のテキストと한국어 텍스트。\n\n## 标题\n\n公式 \\[注\\] 与 \\(x\\) 结束\n";
 
-    const INLINE: &str = "A [link](https://example.com \"title\"), an ![image](a.png), <https://auto.link> and https://bare.link/path.\n\nHard  \nbreak and a\\\nbackslash break.\n\n***\n\n***bold italic*** and ~~gone~~ and a*b and _under_score.\n\n---\n\n1986\\. A great year.\n\n- \n\ntext\n- item after text\n\n2. starts at two\n\nline one\n===\n\n* * *\n\nEnd with an open **bold and `code\n";
+    const INLINE: &str = "A [link](https://example.com \"title\"), an ![image](a.png), <https://auto.link> and https://bare.link/path.\n\nHard  \nbreak and a\\\nbackslash break.\n\n***\n\n***bold italic*** and ~~gone~~ and ~old~ and a*b and _under_score.\n\n---\n\n1986\\. A great year.\n\n- \n\ntext\n- item after text\n\n2. starts at two\n\nline one\n===\n\n* * *\n\nEnd with an open **bold and `code\n";
 
     const TYPICAL: &str = "## Section\n\nSome **bold** text with `code`, a [link](https://example.com) and $x^2$.\n\n- item one\n- item two with *emphasis*\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!NOTE]\n> A note.\n\n## Section\n\nSome **bold** text with `code`, a [link](https://example.com) and $x^2$.\n\n1. first\n2. second\n\nThe last paragraph, still being written";
 

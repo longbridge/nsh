@@ -43,15 +43,26 @@ final class Decor extends Drawable {
     private final RectF clipRect = new RectF();
     private final float[] clipRadii = new float[8];
 
+    /**
+     * The view that draws {@link #of}'s decoration: a screen's root box (the
+     * screen itself draws the theme's background), else the view itself. A
+     * change to the decoration invalidates this view: invalidating a parent
+     * does not record its children's display lists again, so a screen's root
+     * kept drawing its old background.
+     */
+    static View owner(View v) {
+        return v instanceof StackBox.ScreenBox ? ((StackBox.ScreenBox) v).root : v;
+    }
+
     /** The decoration of a view NSH styles, or null. */
     static Decor of(View v) {
-        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).root.decor;
-        if (v instanceof StackBox) return ((StackBox) v).decor;
-        if (v instanceof Box) return ((Box) v).decor;
-        if (v instanceof TextBox) return ((TextBox) v).decor;
-        if (v instanceof ImageBox) return ((ImageBox) v).decor;
-        if (v instanceof ScrollBox) return ((ScrollBox) v).decor;
-        if (v instanceof InputBox) return ((InputBox) v).decor;
+        View o = owner(v);
+        if (o instanceof StackBox) return ((StackBox) o).decor;
+        if (o instanceof Box) return ((Box) o).decor;
+        if (o instanceof TextBox) return ((TextBox) o).decor;
+        if (o instanceof ImageBox) return ((ImageBox) o).decor;
+        if (o instanceof ScrollBox) return ((ScrollBox) o).decor;
+        if (o instanceof InputBox) return ((InputBox) o).decor;
         return null;
     }
 
@@ -124,16 +135,30 @@ final class Decor extends Drawable {
     }
 
     /**
+     * The view {@link Backdrop} draws with `View.draw` itself, outside its
+     * render node, or null.
+     */
+    static View drawnWithoutNode;
+
+    private final Path outlineShape = new Path();
+
+    /**
      * Runs {@code draw} (a view's whole `draw`: its background, shadows,
-     * content and children) clipped to the view's clip path, if any.
+     * content and children) clipped to the view's clip path, if any, and to
+     * its rounded shape where its outline does not clip it.
      */
     void drawClipped(Canvas canvas, View v, Runnable draw) {
-        if (clipPath == null) {
+        // The outline clips (`clip`) only as a property of the view's render node. A backdrop
+        // draws the views behind it without that node: on a software canvas (its picture),
+        // where every view draws without one, or with `View.draw` for the views it draws itself.
+        boolean outline = v.getClipToOutline() && (!canvas.isHardwareAccelerated() || v == drawnWithoutNode);
+        if (clipPath == null && !outline) {
             draw.run();
             return;
         }
         int save = canvas.save();
-        canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
+        if (clipPath != null) canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
+        if (outline) canvas.clipPath(shape(new Rect(0, 0, v.getWidth(), v.getHeight()), 0, outlineShape));
         draw.run();
         canvas.restoreToCount(save);
     }

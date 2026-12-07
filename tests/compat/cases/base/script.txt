@@ -685,6 +685,7 @@ expect Markdown title
 style text:"Markdown title" fontWeight 600
 prop text:"Markdown title" role header
 expect Read the guide now.
+expect Estimates: ~1.1M 字符，~100~200 轮，旧价。
 expect First item
 expect Second item
 expect Name
@@ -772,6 +773,7 @@ expect Unknown tag: <US tech> up
 expect Aligned: paragraph center, heading right, paragraph center, paragraph none
 expect Centered heading
 expect Right paragraph
+expect Line breaks: one,break,two
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code
@@ -828,6 +830,10 @@ expect Own selected: none
 listens id:area onSelectionChange
 event id:area onSelectionChange text=first
 expect Area selected: first
+event id:area onSelectionChange text=first dragging=true
+expect Area selected: first (dragging)
+event id:area onSelectionChange text=first dragging=false
+expect Area selected: first
 event id:area onSelectionChange text=
 expect Area selected: nothing
 # The list items the ends are in (`anchor`, `focus`: a key and the offset
@@ -836,7 +842,9 @@ event id:area onSelectionChange text=tests anchorKey=row-b anchorOffset=10 focus
 expect Area selected: tests from row-b@10 to row-a@4
 event id:area onSelectionChange text=
 expect Area selected: nothing
-event id:own onSelectionChange text=Own
+event id:own onSelectionChange text=Own dragging=true
+expect Own selected: Own (dragging)
+event id:own onSelectionChange text=Own dragging=false
 expect Own selected: Own
 expect Own read: Own | **Own** | <p><strong>Own</strong></p>
 event id:own onSelectionChange text=
@@ -4338,6 +4346,7 @@ tap id:case-base-set-theme
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
 prop id:page headerStyle backgroundColor=#138a5aff
 # `token()` reads it at once and classes follow. nsh.json's theme is not
 # under it (`radius-card` is gone), the default is (`primary`).
@@ -4378,11 +4387,20 @@ tap id:bad-suffix
 expect theme result bad-suffix refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
+tap id:bad-calc
+expect theme result bad-calc refused TypeError
+expect theme up #2563ebff
+style id:themed backgroundColor #2563ebff
+tap id:set-derived
+expect theme result derived 12
+expect theme radius-card 12
+style id:themed borderRadius 12
 tap id:built
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
 covers [nsh] setTheme
 
 # base-resizable
@@ -5430,6 +5448,15 @@ prop label:AccessoryNotes inputAccessoryViewID format
 prop label:AccessoryNotes inputAccessoryView true
 covers [props] RichEditor.inputAccessoryViewID
 
+# base-rich-editor-corrections
+tap id:case-base-rich-editor-corrections
+# The input each editor types with says what the keyboard corrects and capitalizes: unset, nothing.
+expect Rendered
+prop label:CorrectedNotes autoCorrect true
+prop label:CorrectedNotes autoCapitalize sentences
+prop label:UncorrectedNotes autoCorrect false
+prop label:UncorrectedNotes autoCapitalize none
+
 # base-rich-editor-node-view
 tap id:case-base-rich-editor-node-view
 # The app's component renders the atom with its props, once.
@@ -5776,6 +5803,20 @@ expect year:2029
 absent year:2019
 absent year:2030
 covers [props] Calendar.yearRange
+# base-calendar-default-month
+tap id:case-base-calendar-default-month
+# Without a value the calendar starts on `defaultMonth`, not on today's month.
+expect A2027-03-20
+expect AyearToggle:2027
+# A value's month comes before it.
+expect B2026-12-17
+absent B2027-03-20
+covers [props] Calendar.defaultMonth
+# The picker's calendar opens on it too.
+tap id:month-trigger
+expect P2028-02-01
+expect PyearToggle:2028
+covers [props] DatePicker.defaultMonth
 # base-time-field-parts
 tap id:case-base-time-field-parts
 # Down to the second on a twelve-hour clock, each segment the app's.

@@ -255,8 +255,8 @@ pub(crate) fn capture_modifiers(m: Modifiers) -> i32 {
     (m.ctrl as i32) | (m.alt as i32) << 1 | (m.shift as i32) << 2 | (m.cmd as i32) << 3
 }
 
-/// A key went down (`repeat`: an auto-repeat of a held key).
-/// `focused` is the node that has the focus (`ROOT_ID` for `NshView`, a
+/// A key went down (`repeat`: an auto-repeat of a held key) at `time`
+/// (`KeyEvent.getEventTime()`). `focused` is the node that has the focus (`ROOT_ID` for `NshView`, a
 /// modal's id in its dialog); `window` names the binding window;
 /// `control` says the focused view takes presses ([`Keymap::find_at`]);
 /// `default_prevented`/`raw` are the mounted decisions for this
@@ -273,6 +273,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
     text: jint,
     meta: jint,
     scan_code: jint,
+    time: jlong,
     repeat: jboolean,
     editing: jboolean,
     focused: jint,
@@ -301,7 +302,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
         return JNI_FALSE;
     }
     let prevented = default_prevented != 0;
-    let event = key_event(code, unicode, text, meta, scan_code, repeat != 0, prevented);
+    let mut event = key_event(code, unicode, text, meta, scan_code, repeat != 0, prevented);
+    // Uptime milliseconds, the clock of the touches' `timestamp`.
+    event.timestamp = time as f64;
     host.dispatch(
         focused as NodeId,
         EventKind::KeyDown,
@@ -326,6 +329,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     text: jint,
     meta: jint,
     scan_code: jint,
+    time: jlong,
     focused: jint,
     default_prevented: jboolean,
     raw: jboolean,
@@ -338,7 +342,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     };
     let prevented = default_prevented != 0;
     if release_observed(raw != 0, focused) {
-        let event = key_event(code, unicode, text, meta, scan_code, false, prevented);
+        let mut event = key_event(code, unicode, text, meta, scan_code, false, prevented);
+        event.timestamp = time as f64;
         host.dispatch(
             focused as NodeId,
             EventKind::KeyUp,

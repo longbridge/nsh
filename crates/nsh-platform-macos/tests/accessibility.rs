@@ -10,6 +10,9 @@ mod actions;
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/leaf_frames.rs"]
+mod leaf_frames;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/table.rs"]
 mod table;
 
@@ -19,6 +22,7 @@ fn main() {
     table::run();
     input_confirm::run();
     actions::run();
+    leaf_frames::run();
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -221,7 +221,7 @@ distinction explicit:
 | `computed(fn)` | When created | A signal it read changes |
 | `effect(fn)` | After the elements of the pass exist | A signal it read changes |
 | A row of `each` / `<Each>` | When its key first appears | Never; its item and index signals change |
-| A cell of `virtual_list` / `<List>` | Once per cell | Never; the cell is given other rows |
+| A cell of `list` / `<List>` | Once per cell | Never; the cell is given other rows |
 
 - the component that runs is the **owner**: effects, computed values, tasks, timers, key bindings and cleanups created
   while it runs belong to it and are disposed with it;
@@ -912,7 +912,7 @@ padding and margin (read the values with their accessors), which follow rotation
 
 ## Lists, tables, and large data
 
-Prefer [`List`](./lists.md) (`virtual_list` in Rust) for collections that can grow, including chat timelines, feeds and history. Reserve a scroll view with ordinary children for small, bounded content. Keep row
+Prefer [`List`](./lists.md) (`list` in Rust) for collections that can grow, including chat timelines, feeds and history. Reserve a scroll view with ordinary children for small, bounded content. Keep row
 identity separate from visible position and avoid copying the full data set on every update. Let the list own
 recycling, scroll coordination and the visible range while row functions own row presentation.
 
@@ -953,7 +953,7 @@ const liked = signal<Set<number>>(new Set());
 ```rust tabs
 let liked = signal(HashSet::<u32>::new());
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()

@@ -11,6 +11,9 @@
     "compactShort": [[3, "K"], [6, " mln."], [9, " mld."], [12, " bln."]],
     "compactLong": [[3, " duizend"], [6, " miljoen"], [9, " miljard"], [12, " biljoen"]]
   },
+  "numberingSystems": {
+    "arab": {"percent": " ٪؜"}
+  },
   "dates": {
     "hour12": false,
     "padHour24": true,

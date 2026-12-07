@@ -111,7 +111,10 @@ impl Mounter {
         // Already waiting: it was out of sight, and anything that could
         // show it since (a move, a batch) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
+        // No picture waits for it: one kept would hold its whole atlas
+        // until the view shows, if ever.
         if view.is_stale() {
+            crate::text::drop_raster(view);
             return;
         }
         // A batch's texts change by the hundred (a table's quotes): each
@@ -135,6 +138,10 @@ impl Mounter {
                 Damage::Rect(r) => view.redraw_rect(r),
                 _ => view.redraw(),
             }
+            // A picture the redraw did not show (a part redrawn in Core
+            // Animation's backing store, no content layer yet) is of no use
+            // to a later one: only a text's first drawing may show it.
+            crate::text::drop_raster(view);
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);
@@ -181,6 +188,7 @@ impl Mounter {
         for (view, damage, shown) in decided {
             // Put off by an earlier change of the same batch.
             if view.is_stale() {
+                crate::text::drop_raster(&view);
                 continue;
             }
             self.draw_or_wait(&view, damage, shown);
@@ -334,6 +342,12 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
+        // Texts the batch left alone, painted again out of sparse atlases.
+        for (id, moved, from) in self.rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();
@@ -344,7 +358,7 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
-        crate::input::content_moved(surface, false);
+        crate::input::content_moved(surface, None);
         crate::selectable_view::end_batch(surface);
         release_later(surface, &self.released);
     }
@@ -815,6 +829,11 @@ impl Mounter {
             Command::InsertText(text) => {
                 if let Some(view) = view {
                     crate::text_input::insert_text(view, text);
+                }
+            }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
                 }
             }
             Command::ScrollTo { y, animated, .. }

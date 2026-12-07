@@ -22,8 +22,10 @@
 //! A [`Frame`] keeps its pixels (premultiplied BGRA) and makes its Direct2D
 //! bitmap when first drawn, on each UI thread that draws it (a bitmap is a
 //! device resource, and each UI thread has its own device: after a device
-//! loss, [`crate::gfx::generation`] changes and the bitmap is made again
-//! from the pixels). The bitmap counts in its picture's entry once made
+//! loss [`crate::gfx::generation`] changes, and when every window on the
+//! thread hides [`crate::gfx::trim`] drops the thread's cached bitmaps, so
+//! the bitmap is made again from the pixels on the next draw). The bitmap
+//! counts in its picture's entry once made
 //! ([`nsh_core::image::MemoryCache::add_cost`]; once, however many threads
 //! made one) and goes with it: evicting a picture releases its bitmaps on
 //! every thread that holds one. Bitmaps are
@@ -261,7 +263,7 @@ impl Frame {
     }
 
     /// Its bitmap on `dc`'s device, made on first use and again after a
-    /// device loss (UI thread).
+    /// device loss or [`crate::gfx::trim`] (UI thread).
     pub(crate) fn bitmap(&self, dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
         let generation = crate::gfx::generation();
         let made = BITMAPS.with_borrow(|b| {
@@ -1643,9 +1645,33 @@ thread_local! {
     static EFFECTS: RefCell<Option<Effects>> = const { RefCell::new(None) };
 }
 
+/// Drops this UI thread's cached Direct2D image bitmaps while leaving
+/// decoded CPU pixels in the shared cache (e.g. when [`crate::gfx::trim`]
+/// releases GPU resources while all windows are hidden or minimized).
+pub(crate) fn clear_bitmaps() {
+    let dropped = BITMAPS
+        .try_with(|b| std::mem::take(&mut *b.borrow_mut()))
+        .ok();
+    drop(dropped);
+}
+
 pub(crate) fn clear_thread_cache() {
-    let _ = EFFECTS.try_with(|e| e.borrow_mut().take());
-    let _ = BITMAPS.try_with(|b| b.borrow_mut().clear());
+    let dropped = EFFECTS.try_with(|e| e.borrow_mut().take()).ok();
+    drop(dropped);
+    clear_bitmaps();
+}
+
+#[cfg(test)]
+pub(crate) fn bitmap_cache_stats() -> (usize, usize) {
+    BITMAPS.with_borrow(|b| {
+        let mut bytes = 0usize;
+        for (_, bitmap) in b.values() {
+            // SAFETY: COM call on a live Direct2D bitmap.
+            let size = unsafe { bitmap.GetPixelSize() };
+            bytes += size.width as usize * size.height as usize * 4;
+        }
+        (b.len(), bytes)
+    })
 }
 
 /// True when `dc` records into a command list: what it draws is played back
@@ -1887,6 +1913,11 @@ impl ImageState {
             alpha: 1.0,
             ..ImageState::default()
         }
+    }
+
+    /// Whether a decoded picture is still retained on this image view.
+    pub(crate) fn has_picture_for_test(&self) -> bool {
+        self.image.is_some()
     }
 }
 
@@ -2551,5 +2582,246 @@ mod tests {
             assert_eq!(left, [0, 0, 255, 255]);
             assert_eq!(right, [255, 0, 0, 255]);
         }
+    }
+
+    #[test]
+    fn trim_drops_cached_bitmaps_and_recreates_on_redraw() {
+        use windows::Win32::Graphics::Direct2D::{
+            Common::{D2D_POINT_2U, D2D_RECT_U},
+            D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+            D2D1_BITMAP_OPTIONS_TARGET, D2D1_MAP_OPTIONS_READ,
+        };
+        use windows_numerics::Matrix3x2;
+
+        std::thread::spawn(|| {
+            let Ok(gfx) = crate::gfx::get() else {
+                return;
+            };
+            let surface = Surface::new(Default::default());
+
+            // 32x32 bottom-up 32-bit uncompressed BGRA BMP (solid opaque green),
+            // decoded via WIC so it runs even with `--no-default-features`.
+            let (w, h) = (32u32, 32u32);
+            let pixel_bytes = w * h * 4;
+            let mut bmp = Vec::with_capacity(54 + pixel_bytes as usize);
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(54 + pixel_bytes).to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(w as i32).to_le_bytes());
+            bmp.extend_from_slice(&(h as i32).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+            bmp.extend_from_slice(&[0u8; 16]);
+            for _ in 0..(w * h) {
+                bmp.extend_from_slice(&[0, 255, 0, 255]);
+            }
+            assert_eq!(Natural::of(&bmp), Some(Natural::Pixels(w, h)));
+
+            let source = ImageSource {
+                uri: "data:image/bmp;nsh-key=trim-test-bmp".into(),
+                data: Some(ImageData::new(bmp)),
+                ..Default::default()
+            };
+            let ctx = context(&surface, &source.uri);
+            let location = ctx.locate(&source).expect("memory image location");
+            let request = Request {
+                location,
+                context: ctx,
+                declared: source.size,
+                want: Want::natural(1.0),
+                frames: Frames::First,
+                priority: Priority::Visible,
+                progress: None,
+            };
+
+            let loaded_slot = Rc::new(RefCell::new(None));
+            let slot = loaded_slot.clone();
+            let _load = fetch(
+                &surface,
+                &source,
+                Want::natural(1.0),
+                Frames::First,
+                Priority::Visible,
+                None,
+                Box::new(move |res| {
+                    *slot.borrow_mut() = Some(res);
+                }),
+            );
+            let pump_ui = || {
+                let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+                // SAFETY: dispatching messages posted to this isolated test thread's queue.
+                unsafe {
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                        &mut msg,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                        windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                    }
+                }
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while loaded_slot.borrow().is_none() && std::time::Instant::now() < deadline {
+                pump_ui();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (picture, _lease) = loaded_slot
+                .borrow_mut()
+                .take()
+                .expect("BMP image load completed")
+                .expect("BMP image decoded");
+            assert!(images().cached(&request).is_some());
+
+            let white = Frame::from_bgra(16, 16, vec![255u8; 16 * 16 * 4]);
+            let props = |options: D2D1_BITMAP_OPTIONS| D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: options,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let draw_pair = |gfx: &crate::gfx::Gfx, tint: nsh_core::Color| -> Option<Vec<u8>> {
+                let bmp_gpu = picture.frame.bitmap(&gfx.dc)?;
+                let white_gpu = white.bitmap(&gfx.dc)?;
+                let target_size = D2D_SIZE_U {
+                    width: 64,
+                    height: 32,
+                };
+                // SAFETY: COM calls on live single-threaded graphics devices;
+                // `EndDraw` follows `BeginDraw` and the readback stays mapped only while read.
+                unsafe {
+                    let target = gfx
+                        .dc
+                        .CreateBitmap(target_size, None, 0, &props(D2D1_BITMAP_OPTIONS_TARGET))
+                        .ok()?;
+                    gfx.dc.SetTarget(&target);
+                    gfx.dc.BeginDraw();
+                    gfx.dc.Clear(None);
+                    gfx.dc.SetTransform(&Matrix3x2::identity());
+                    gfx.dc.DrawBitmap(
+                        &bmp_gpu,
+                        Some(&rect_f(0.0, 0.0, 32.0, 32.0)),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    gfx.dc.SetTransform(&Matrix3x2::translation(32.0, 0.0));
+                    let white_img: ID2D1Image = white_gpu.cast().ok()?;
+                    with_effects(&gfx.dc, |effects| {
+                        draw_through(
+                            &gfx.dc,
+                            effects,
+                            white_img,
+                            Some(tint),
+                            0.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                        );
+                    })?;
+                    gfx.dc.SetTransform(&Matrix3x2::identity());
+                    gfx.dc.EndDraw(None, None).ok()?;
+                    gfx.dc.SetTarget(None);
+
+                    let read = gfx
+                        .dc
+                        .CreateBitmap(
+                            target_size,
+                            None,
+                            0,
+                            &props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+                        )
+                        .ok()?;
+                    read.CopyFromBitmap(
+                        Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                        &target,
+                        Some(&D2D_RECT_U {
+                            left: 0,
+                            top: 0,
+                            right: 64,
+                            bottom: 32,
+                        }),
+                    )
+                    .ok()?;
+                    let mapped = read.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+                    let mut out = Vec::with_capacity(64 * 32 * 4);
+                    for row in 0..32usize {
+                        let ptr = mapped.bits.add(row * mapped.pitch as usize);
+                        out.extend_from_slice(std::slice::from_raw_parts(ptr, 64 * 4));
+                    }
+                    read.Unmap().ok()?;
+                    Some(out)
+                }
+            };
+
+            let initial = draw_pair(&gfx, nsh_core::Color::rgba(255, 0, 0, 255))
+                .expect("initial draw with cached bitmaps");
+            assert_eq!(
+                &initial[(4 * 64 + 4) * 4..(4 * 64 + 4) * 4 + 4],
+                &[0, 255, 0, 255]
+            );
+            assert_eq!(
+                &initial[(4 * 64 + 36) * 4..(4 * 64 + 36) * 4 + 4],
+                &[0, 0, 255, 255]
+            );
+            assert_eq!(bitmap_cache_stats(), (2, 32 * 32 * 4 + 16 * 16 * 4));
+            assert!(picture.frame.counted.load(Ordering::Relaxed));
+            assert_eq!(picture.frame.bitmap_threads.lock().unwrap().len(), 1);
+            drop(gfx);
+
+            crate::gfx::trim();
+            assert!(crate::gfx::is_trimmed());
+            assert_eq!(
+                bitmap_cache_stats(),
+                (0, 0),
+                "gfx::trim() must drop cached image GPU BITMAPS"
+            );
+            assert!(
+                images().cached(&request).is_some(),
+                "decoded picture must remain in CPU image cache across gfx::trim()"
+            );
+            assert_eq!(picture.frame.data().len(), 32 * 32 * 4);
+
+            // Restore: re-acquiring Gfx and drawing lazily recreates GPU bitmaps
+            // from CPU pixels cleanly without re-decoding or duplicating thread records.
+            let gfx = crate::gfx::get().expect("reacquire gfx after trim");
+            assert!(!crate::gfx::is_trimmed());
+            let restored = draw_pair(&gfx, nsh_core::Color::rgba(0, 0, 255, 255))
+                .expect("restored draw recreates bitmaps");
+            assert_eq!(
+                &restored[(4 * 64 + 4) * 4..(4 * 64 + 4) * 4 + 4],
+                &[0, 255, 0, 255]
+            );
+            assert_eq!(
+                &restored[(4 * 64 + 36) * 4..(4 * 64 + 36) * 4 + 4],
+                &[255, 0, 0, 255]
+            );
+            assert_eq!(bitmap_cache_stats(), (2, 32 * 32 * 4 + 16 * 16 * 4));
+            assert_eq!(picture.frame.bitmap_threads.lock().unwrap().len(), 1);
+            assert!(picture.frame.counted.load(Ordering::Relaxed));
+            drop(gfx);
+
+            // Repeated hide -> trim cycle drops recreated bitmaps again.
+            crate::gfx::trim();
+            assert_eq!(bitmap_cache_stats(), (0, 0));
+
+            drop(_lease);
+            drop(picture);
+            drop(white);
+            drop(surface);
+        })
+        .join()
+        .expect("isolated image trim thread panicked");
     }
 }

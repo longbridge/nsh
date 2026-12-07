@@ -128,7 +128,8 @@ An overlay reports what usually closes a popup and leaves the decision to you:
 - `onPressOutside` fires when a finger or a mouse button goes down outside the overlay, its anchor and the overlays
   inside it. The press goes on to what is under it.
 - `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that listens to it only. It takes them
-  before the pages and `BackHandler`.
+  before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first; the overlay
+  hears them again once no dialog is open above it.
 
 To block the screen behind a popup, put a second overlay under it with `class="inset-0"` and an `onPress` that closes
 both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./popover.md) work.

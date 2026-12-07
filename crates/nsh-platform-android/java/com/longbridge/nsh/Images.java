@@ -108,6 +108,8 @@ final class Images {
     };
 
     private static final int MAX_REDIRECTS = 20;
+    /** The only {@code content:} URIs an image source reads: MediaStore items, as the core grants them. */
+    private static final String MEDIA_STORE = "content://media/";
 
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "nsh-images");
@@ -135,6 +137,8 @@ final class Images {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AssetReader assets;
+    /** Opens MediaStore items ({@code content://media/…}); null where there is none (a test). */
+    private final android.content.ContentResolver resolver;
     /** Decodes waiting for their bytes, or decoding, by cache key. */
     private final HashMap<String, Inflight> inflight = new HashMap<>();
     /** Downloads (or reads), one per URI. */
@@ -163,7 +167,12 @@ final class Images {
     }
 
     Images(AssetReader assets) {
+        this(assets, null);
+    }
+
+    Images(AssetReader assets, android.content.ContentResolver resolver) {
         this.assets = assets;
+        this.resolver = resolver;
     }
 
     /** Fits SVG documents in a square icon slot on the image threads. */
@@ -659,6 +668,21 @@ final class Images {
                 return bytes;
             } finally {
                 if (c != null) c.disconnect();
+            }
+        }
+        if (uri.regionMatches(true, 0, "content:", 0, 8)) {
+            // MediaStore items only, as the core grants them (#4075): the
+            // provider checks the app's own READ_MEDIA_* permission. Any other
+            // provider's URI is refused here too, never read as a path.
+            if (resolver == null || !uri.regionMatches(true, 0, MEDIA_STORE, 0, MEDIA_STORE.length())) {
+                throw new java.io.FileNotFoundException(uri);
+            }
+            // The core matches the prefix in any case; the resolver needs it
+            // as Android writes it.
+            android.net.Uri item = android.net.Uri.parse(uri).buildUpon().scheme("content").authority("media").build();
+            try (InputStream in = resolver.openInputStream(item)) {
+                if (in == null) throw new java.io.FileNotFoundException(uri);
+                return Net.readAll(in);
             }
         }
         String path = uri;

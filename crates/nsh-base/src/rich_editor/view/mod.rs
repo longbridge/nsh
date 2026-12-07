@@ -73,6 +73,14 @@ pub struct RichEditorProps {
     /// By default files of any size are read, as for an `Input`.
     #[prop(default = u64::MAX)]
     pub paste_max_size: Prop<u64>,
+    /// Room kept between the selection and the editor's edges when it is
+    /// scrolled into view, as ProseMirror's `scrollMargin`: one number for
+    /// every side, or the sides named (each left out 0). An app with a
+    /// toolbar floating over the editor's top keeps the caret clear of it
+    /// with `{ top: <the toolbar's height> }`. Default 0: the selection
+    /// scrolls just into the visible area. The layout does not change.
+    #[prop(default)]
+    pub scroll_margin: Prop<EdgeInsets>,
     /// Shown in an empty textblock while the document has no content
     /// (Tiptap's placeholder extension): the one the selection is in, at
     /// the document's top level, while the document can be edited (`showOnlyCurrent`, `includeChildren`,
@@ -119,6 +127,18 @@ pub struct RichEditorProps {
     /// platforms without one show nothing.
     #[prop(rename = "inputAccessoryViewID")]
     pub input_accessory: Prop<Option<SharedString>>,
+    /// The keyboard corrects what is typed, as an `Input`'s `auto_correct`
+    /// (TS `autoCorrect`) lets it: spelling, the suggestions over a soft
+    /// keyboard and, on iOS and macOS, smart quotes, dashes and text
+    /// replacement. Default false: a document may hold code and
+    /// identifiers. Turn it on for an editor of prose (notes, a message).
+    #[prop(default)]
+    pub auto_correct: Prop<bool>,
+    /// Automatic capitalization, as an `Input`'s `auto_capitalize` (TS
+    /// `autoCapitalize`). Default `"none"`; `"sentences"` is what a
+    /// platform's own text view does for prose.
+    #[prop(default = AutoCapitalize::None)]
+    pub auto_capitalize: Prop<AutoCapitalize>,
     /// Tiptap's bubble menu: shown next to the selection while the app
     /// fills it (the app decides when, from the session's state: a link
     /// under the caret, a selection of text), above it, below it where

@@ -110,20 +110,53 @@ impl NativeUse {
     pub fn add(&mut self, code: &str, is_native: impl Fn(&str) -> bool) {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+        self.add_program(&parsed.program, &is_native);
+    }
+
+    /// Like [`Self::add`], while also validating JS and regular-expression
+    /// syntax of emitted entry and lazy chunks so builds that skip QuickJS
+    /// bytecode compilation (such as web packages) still reject unparseable
+    /// output.
+    #[cfg(feature = "bundle")]
+    pub(crate) fn add_checked(
+        &mut self,
+        name: &str,
+        code: &str,
+        is_native: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, code, SourceType::mjs())
+            .with_options(oxc::parser::ParseOptions {
+                parse_regular_expression: true,
+                ..oxc::parser::ParseOptions::default()
+            })
+            .parse();
+        if let Some(err) = parsed.diagnostics.into_iter().next() {
+            return Err(format!("{name}: {err}"));
+        }
+        self.add_program(&parsed.program, &is_native);
+        Ok(())
+    }
+
+    fn add_program(
+        &mut self,
+        program: &oxc::ast::ast::Program<'_>,
+        is_native: &impl Fn(&str) -> bool,
+    ) {
         // Fills in the ids of the bindings and references namespaces are
         // told apart by.
         let scoping = SemanticBuilder::new()
-            .build(&parsed.program)
+            .build(program)
             .semantic
             .into_scoping();
         let mut finder = Finder {
-            namespaces: Namespace::of(&parsed.program, &is_native),
+            namespaces: Namespace::of(program, is_native),
             uses: self,
-            is_native: &is_native,
+            is_native,
             scoping: &scoping,
             eval: false,
         };
-        finder.visit_program(&parsed.program);
+        finder.visit_program(program);
         let Finder {
             namespaces,
             eval,

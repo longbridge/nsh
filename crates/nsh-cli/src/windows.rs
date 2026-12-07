@@ -488,20 +488,16 @@ struct IconImage {
 /// The images of the app's icon, from its PNG: DIBs in [`ICON_SIZES`],
 /// which every version of Windows reads, and a 256-pixel PNG.
 fn icon_images(icon: &Path) -> anyhow::Result<Vec<IconImage>> {
-    use image::imageops::FilterType;
-
     let source = image::open(icon).with_context(|| format!("read {}", icon.display()))?;
     let mut images = Vec::with_capacity(ICON_SIZES.len() + 1);
     for size in ICON_SIZES {
-        let rgba = source
-            .resize_exact(size, size, FilterType::Lanczos3)
-            .into_rgba8();
+        let rgba = crate::icon_resize::resize_exact(&source, size, size);
         images.push(IconImage {
             size,
             data: dib(&rgba),
         });
     }
-    let large = source.resize_exact(256, 256, FilterType::Lanczos3);
+    let large = crate::icon_resize::resize_exact(&source, 256, 256);
     let mut png = Vec::new();
     large
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)

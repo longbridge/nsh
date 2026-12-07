@@ -9,9 +9,9 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableAlign, DataTableApi, DataTableCellPosition, DataTableCellRange, DataTableColumn,
-    DataTableColumnGroup, DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection,
-    data_table, resize_handle,
+    DataTableAlign, DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange,
+    DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSelection, DataTableSort,
+    DataTableSortDirection, data_table, resize_handle,
 };
 use nsh_core::{
     Command, MountItem, NodeId, Size, TextAlign,
@@ -387,6 +387,50 @@ fn a_hidden_table_keeps_its_rows() {
         );
     }
     app.wait_for("AAPL").unwrap();
+}
+
+/// A table showing column `a` whose cells the app draws from its own rows:
+/// the note of the row, a field no column shows. `id:swap` changes the notes
+/// alone.
+#[component]
+fn NotesByRow() -> impl IntoElement {
+    let notes = signal(vec!["x0", "x1"]);
+    let rows = move || {
+        DataTableRows::new(2)
+            .texts("a", ["1", "2"])
+            .texts("note", notes.get())
+    };
+    view()
+        .child(
+            view()
+                .test_id("swap")
+                .h(px(20.0))
+                .on_press(move || notes.set(vec!["y0", "y1"]))
+                .child(text("Swap")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![column("a")])
+                .data(rows)
+                .render_cell(move |cell: &DataTableCell| {
+                    text(notes.with_untracked(|n| format!("Note {}", n[cell.row as usize])))
+                }),
+        )
+}
+
+#[test]
+fn new_rows_draw_the_cells_again_when_their_text_stays() {
+    let mut app = start::<NotesByRow>();
+    app.wait_for("text:Note x0").unwrap();
+    app.press("id:swap").unwrap();
+    app.wait_for("text:Note y0").unwrap();
+    app.wait_for("text:Note y1").unwrap();
+    assert!(
+        !app.screen().texts().iter().any(|t| t.starts_with("Note x")),
+        "{:?}",
+        app.screen().texts()
+    );
 }
 
 /// The table of [`Quotes`] beside a lone resize handle (`id:lone` inside),

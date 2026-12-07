@@ -194,6 +194,20 @@ impl Decl {
         matches!(self, Decl::Default(..) | Decl::CurrentColor(_))
     }
 
+    /// Whether this declaration writes native stacking (`zIndex` or
+    /// `position`). Even a zero or non-sticky value can take part in a
+    /// conditional cascade whose winner changes after a row joins its parent.
+    pub(crate) fn affects_stack_rank(&self) -> bool {
+        let affects = |key: &StyleKey| matches!(key, StyleKey::ZIndex | StyleKey::Position);
+        match self {
+            Decl::Set(key, _) | Decl::Default(key, _) | Decl::Style(StyleDecl::Set(key, _)) => {
+                affects(key)
+            }
+            Decl::Adaptive(key, _) => affects(key),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn needs_parts(&self) -> bool {
         matches!(
@@ -1898,7 +1912,8 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             TransitionProps::COLORS
                 | TransitionProps::OPACITY
                 | TransitionProps::SHADOW
-                | TransitionProps::TRANSFORM,
+                | TransitionProps::TRANSFORM
+                | TransitionProps::FILTER,
         )),
         "transition-all" => Decl::Part(Part::TransitionProps(TransitionProps::ALL)),
         "transition-colors" => Decl::Part(Part::TransitionProps(TransitionProps::COLORS)),

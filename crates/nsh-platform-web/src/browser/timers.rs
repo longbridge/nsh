@@ -131,9 +131,14 @@ impl Timers {
             };
             let callback = timer.callback.clone();
             match timer.interval {
-                // From `now`, so a slow callback cannot cause a burst.
+                // An interval after the run was due, as nsh-js' timers;
+                // from `now` when that has passed, so a slow callback
+                // cannot cause a burst.
                 Some(interval) => {
-                    heap.push(Reverse((now + interval.max(Duration::from_millis(1)), id)))
+                    let interval = interval.max(Duration::from_millis(1));
+                    let next = at + interval;
+                    let next = if next > now { next } else { now + interval };
+                    heap.push(Reverse((next, id)))
                 }
                 None => {
                     timers.remove(&id);

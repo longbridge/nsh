@@ -17,7 +17,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use super::{
-    Core,
+    Core, NO_KEY,
     components::{Classes, Expanded, Instance, NewChild, Part, Placement},
 };
 use crate::{
@@ -76,7 +76,17 @@ pub(super) enum Patch {
         binding: Owner,
         count: u32,
         keys: Option<Rc<[u64]>>,
+        /// The binding's diff from the keys it read before (`None`: the
+        /// same rows), so the list does not compute it again.
+        diff: Option<RowsDiff>,
     },
+}
+
+/// A diff a list's binding already made: from keys `from` to the keys of
+/// its [`Patch::Rows`].
+pub(super) struct RowsDiff {
+    pub from: Rc<[u64]>,
+    pub diff: Option<Rc<crate::list_diff::ListDiff>>,
 }
 
 /// The queue the bindings of views push to.
@@ -366,12 +376,21 @@ impl<M: TextEngine> Core<M> {
             },
         );
         let patches = self.components.patches.clone();
-        region.bind(Rc::new(move |elements| {
-            patches.borrow_mut().push(Patch::Region {
-                region: id,
-                elements,
-            });
-        }));
+        region.bind(
+            Rc::new(move |elements| {
+                patches.borrow_mut().push(Patch::Region {
+                    region: id,
+                    elements,
+                });
+            }),
+            // Lazy only where culling makes the rows as they come near: a
+            // column of rows elsewhere is made whole anyway.
+            self.culls_content
+                && (self.components.in_scroll > 0
+                    || [parent, host]
+                        .into_iter()
+                        .any(|id| self.key(id).is_ok_and(|key| self.cull_scope(key).is_some()))),
+        );
         id
     }
 
@@ -525,10 +544,11 @@ impl<M: TextEngine> Core<M> {
                 binding,
                 count,
                 keys,
+                diff,
             } => {
                 // The list node can outlive the binding that queued these rows.
                 if binding.is_live() {
-                    self.set_list_rows(list, count, keys);
+                    self.set_list_rows(list, count, keys, diff);
                 }
             }
             Patch::NestedAttrs { host, attrs } => {
@@ -827,6 +847,55 @@ impl<M: TextEngine> Core<M> {
         {
             return;
         }
+        // All of them new (a region's first rows, an `each` mounted): each
+        // goes right before the anchor, in order. Placed from the last, each
+        // would go before the one placed last and move every node placed
+        // so far: n rows moved n²/2 children.
+        if !nested
+            && nodes.iter().all(|&id| {
+                self.key(id)
+                    .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
+            })
+        {
+            for &child in &nodes {
+                let _ = self.apply_op(Op::Insert {
+                    parent,
+                    child,
+                    before,
+                });
+            }
+            return;
+        }
+        // A small append at the end of a long region leaves every retained
+        // row where it is. Insert only the new tail instead of scanning it
+        // into a reorder plan and copying the parent's long child vectors.
+        if !nested && let Some(retained) = self.small_tail_append(parent, &nodes, before) {
+            // Insert the small tail right-to-left exactly as the row-by-row
+            // path does: modal presentation and focus observe that order.
+            let mut tail_before = before;
+            for &child in nodes[retained..].iter().rev() {
+                let _ = self.apply_op(Op::Insert {
+                    parent,
+                    child,
+                    before: tail_before,
+                });
+                tail_before = Some(child);
+            }
+            return;
+        }
+        if !nested && let Some(keep) = self.begin_reorder_batch(parent, &nodes, before) {
+            for &child in nodes.iter().rev() {
+                if !keep.contains(&child) {
+                    let _ = self.insert_in_reorder_batch(parent, child, before);
+                }
+                before = Some(child);
+            }
+            self.end_reorder_batch();
+            return;
+        }
+        // Short lists and the cases outside the batch fast path take the
+        // adjacency-preserving path directly: it needs no positions map,
+        // LIS chain or rebuilt vectors.
         for &child in nodes.iter().rev() {
             if nested {
                 if !self.nested_precedes(parent, child, before) {

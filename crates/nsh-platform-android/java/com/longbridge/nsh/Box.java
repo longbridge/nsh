@@ -74,6 +74,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Opacity factor while pressed, or NaN. */
     /** Pan axis lock: 0 free, 1 horizontal, 2 vertical. */
     int panAxis;
+    boolean sheetScrollHandoff;
     boolean pinchable, rotatable;
     /**
      * The area descendants cover outside the bounds (px, own coordinates;
@@ -363,7 +364,61 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
         stale = true;
-        if (culledCorners) invalidate();
+        // The children it draws stay inside its shape, which clips them.
+        if (culledCorners) invalidateInside();
+        // Each invalidation reaches the outermost box once: the backdrops it may show in record anew.
+        if (BACKDROPS && !(getParent() instanceof Box)) Backdrop.changed(this, target);
+    }
+
+    /** Whether boxes can blur their backdrop ({@link Backdrop}, API 31). */
+    private static final boolean BACKDROPS = android.os.Build.VERSION.SDK_INT >= 31;
+
+    /**
+     * Invalidates this box for a change of what it draws itself, which stays
+     * inside its bounds (a canvas's drawing, children clipped to its shape):
+     * only backdrops over its bounds record anew ({@link Backdrop#changed}).
+     */
+    void invalidateInside() {
+        if (!BACKDROPS) {
+            invalidate();
+            return;
+        }
+        // A box clipping its children invalidates inside while a child's report is on its way.
+        View reporting = Backdrop.inside;
+        Backdrop.inside = this;
+        try {
+            invalidate();
+        } finally {
+            Backdrop.inside = reporting;
+        }
+        insideOnly = true;
+    }
+
+    /**
+     * Whether its invalidation since it last drew was reported as inside its
+     * bounds ({@link #invalidateInside}). Android reports a view's first
+     * invalidation before it draws and drops the next ones, so one of
+     * another kind is reported here.
+     */
+    private boolean insideOnly;
+
+    @Override
+    public void invalidate() {
+        if (insideOnly && Backdrop.inside != this) changedAnywhere();
+        super.invalidate();
+    }
+
+    @Override
+    public void invalidateDrawable(android.graphics.drawable.Drawable drawable) {
+        if (insideOnly) changedAnywhere();
+        super.invalidateDrawable(drawable);
+    }
+
+    private void changedAnywhere() {
+        insideOnly = false;
+        View outer = this;
+        while (outer.getParent() instanceof Box) outer = (View) outer.getParent();
+        Backdrop.changed(outer, this);
     }
 
     /** Whether a transition started here still runs. */
@@ -395,6 +450,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         super.onAttachedToWindow();
         if (shader && screen() && mounter.host.screen == null) takeScreen();
         watch();
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
     }
 
     @Override
@@ -603,6 +664,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     public void draw(Canvas canvas) {
+        insideOnly = false;
         // `clipPath` clips everything, its shadows and children included.
         decor.drawClipped(canvas, this, () -> {
             if (decor.masks.length == 0) super.draw(canvas);
@@ -625,7 +687,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
         if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
             Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath);
-            if (decor.continuous && canvas.isHardwareAccelerated() && outside(shape, inset)) {
+            // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
+            // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
+            // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
+            // 17). A box holding one clips to the path instead, which draws its children once.
+            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }
@@ -894,9 +960,107 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private boolean hoverPassed;
     /** The last hover this box handled itself was not an exit. */
     private boolean hoverSelf;
+    /** Whether the installed listener received an enter without its exit. */
+    private boolean hoverListenerInside;
+    /** The installed listener, as given (the view holds it wrapped). */
+    private View.OnHoverListener hoverListener;
+    /**
+     * A move that would bring the pointer in, held until the dispatch it came in ends. ViewGroup counts itself
+     * hovered whenever no child takes the hover, even while the box ignores it (box-none); when a child takes it
+     * then, ViewGroup sends the box a last move and its exit, and that move is no arrival.
+     */
+    private MotionEvent hoverEnterHeld;
+
+    @Override
+    public void setOnHoverListener(View.OnHoverListener listener) {
+        dropHeldHoverEnter();
+        hoverListener = listener;
+        if (listener == null) {
+            // A listener installed later starts outside: its first move
+            // brings the enter.
+            hoverListenerInside = false;
+            super.setOnHoverListener(null);
+            return;
+        }
+        // A listener replacing another (the view's events or tracked states
+        // changed under the pointer) reports for the same view, so it goes
+        // on from where the last one was: no second enter while inside.
+        // View invokes the listener before onHoverEvent, so that method's
+        // pointerEvents guard cannot protect the engine's hover state.
+        super.setOnHoverListener((view, event) -> {
+            int action = event.getActionMasked();
+            if (pointerEvents == 1 || pointerEvents == 2) {
+                dropHeldHoverEnter();
+                if (hoverListenerInside) {
+                    hoverListenerInside = false;
+                    listenerAs(listener, event, MotionEvent.ACTION_HOVER_EXIT);
+                }
+                return false;
+            }
+            if (!hoverListenerInside && action == MotionEvent.ACTION_HOVER_MOVE) {
+                // Sent on with its enter once the dispatch ends without an exit (dispatchHoverEvent).
+                dropHeldHoverEnter();
+                hoverEnterHeld = MotionEvent.obtainNoHistory(event);
+                return false;
+            }
+            if (action == MotionEvent.ACTION_HOVER_ENTER) {
+                dropHeldHoverEnter();
+                hoverListenerInside = true;
+            }
+            if (action == MotionEvent.ACTION_HOVER_EXIT) {
+                if (hoverEnterHeld != null) {
+                    // The held move was the last before this exit: the pointer never came in.
+                    dropHeldHoverEnter();
+                    return false;
+                }
+                if (!hoverListenerInside) return false;
+                hoverListenerInside = false;
+            }
+            return listener.onHover(view, event);
+        });
+    }
+
+    private boolean listenerAs(View.OnHoverListener listener, MotionEvent event, int action) {
+        MotionEvent copy = MotionEvent.obtainNoHistory(event);
+        copy.setAction(action);
+        try {
+            return listener.onHover(this, copy);
+        } finally {
+            copy.recycle();
+        }
+    }
+
+    private void dropHeldHoverEnter() {
+        if (hoverEnterHeld != null) {
+            hoverEnterHeld.recycle();
+            hoverEnterHeld = null;
+        }
+    }
+
+    /** The dispatch ended with no exit after a held move: the pointer came in, so the listener gets the enter and the move. */
+    private void sendHeldHoverEnter() {
+        MotionEvent move = hoverEnterHeld;
+        View.OnHoverListener listener = hoverListener;
+        if (move == null) return;
+        hoverEnterHeld = null;
+        try {
+            if (listener == null) return;
+            hoverListenerInside = true;
+            listenerAs(listener, move, MotionEvent.ACTION_HOVER_ENTER);
+            listener.onHover(this, move);
+        } finally {
+            move.recycle();
+        }
+    }
 
     @Override
     protected boolean dispatchHoverEvent(MotionEvent e) {
+        boolean handled = dispatchHoverRouted(e);
+        sendHeldHoverEnter();
+        return handled;
+    }
+
+    private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
         if (pointerEvents == 1) {
             if (!hoverPassed) return false;
@@ -1220,6 +1384,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean pannable() {
         return wants(Native.PAN_START) || wants(Native.PAN_END) || mounter.hasPan(id);
+    }
+
+    /** A detented sheet's pan can share a vertical drag with its scroll view while enabled. */
+    boolean sharesSheetScroll() {
+        return sheetScrollHandoff && panAxis == 2;
     }
 
     private boolean twoFinger() {

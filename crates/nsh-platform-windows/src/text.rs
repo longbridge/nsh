@@ -1466,6 +1466,11 @@ pub struct DWriteTextEngine {
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
     /// Bounded LRU/TTL retention set for nodes currently reflowing width.
     hot_reflow: RefCell<HotReflowCache>,
+    /// Test-set clock for hot-reflow touches and sweeps: when set,
+    /// [`layout_at`]'s retention touch stamps this instant and idle sweeps
+    /// compare against it instead of the wall clock, so the bounded-cache
+    /// test is deterministic on slow runners. `None` outside tests.
+    hot_reflow_clock: Cell<Option<Instant>>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -1539,18 +1544,39 @@ impl DWriteTextEngine {
             typographies: RefCell::default(),
             custom: RefCell::new((u64::MAX, None)),
             hot_reflow: RefCell::default(),
+            hot_reflow_clock: Cell::new(None),
         }
     }
 
     fn sweep_hot_reflow(&self) {
         if !self.hot_reflow.borrow().ring.is_empty() {
-            self.hot_reflow.borrow_mut().sweep_expired(Instant::now());
+            // A pinned test clock also drives the sweep: touches stamp the
+            // pinned instant, so judging them against the wall clock would
+            // expire early entries once a slow loop outlasts the TTL.
+            let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
+            self.hot_reflow.borrow_mut().sweep_expired(now);
         }
     }
 
     #[cfg(test)]
     fn sweep_hot_reflow_at(&self, now: Instant) {
         self.hot_reflow.borrow_mut().sweep_expired(now);
+    }
+
+    /// Pins the instant the hot-reflow retention touches stamp and idle
+    /// sweeps compare against (tests): with a clock pinned, `layout_at`'s
+    /// touches share one instant and never expire mid-loop, so laying
+    /// out more nodes than [`MAX_HOT_REFLOW`] stays deterministic even when
+    /// the loop outlasts [`HOT_REFLOW_TTL`] on a slow runner.
+    #[cfg(test)]
+    fn set_hot_reflow_clock(&self, now: Instant) {
+        self.hot_reflow_clock.set(Some(now));
+    }
+
+    /// Releases a clock pinned by [`Self::set_hot_reflow_clock`].
+    #[cfg(test)]
+    fn clear_hot_reflow_clock(&self) {
+        self.hot_reflow_clock.set(None);
     }
 
     /// The height of a line in `style` when it sets no line height, as this
@@ -1679,6 +1705,10 @@ impl DWriteTextEngine {
         let base = t.paragraph_strut_or_first();
         let face = self.face(&base);
         let custom = if face.custom { self.custom() } else { None };
+        let locale_name = t
+            .locale
+            .map(|locale| HSTRING::from(locale.as_str()))
+            .unwrap_or_default();
         // SAFETY: COM calls on live objects with valid strings.
         unsafe {
             let format = self
@@ -1690,7 +1720,7 @@ impl DWriteTextEngine {
                     font_style(base.italic),
                     DWRITE_FONT_STRETCH_NORMAL,
                     base.font_size.0.max(0.1),
-                    &HSTRING::new(),
+                    &locale_name,
                 )
                 .ok()?;
             if let Some(fallback) = &face.fallback
@@ -2574,10 +2604,11 @@ impl DWriteTextEngine {
                     // constraint changed since the previous layout (live window
                     // resize or split-view drag): retain DirectWrite state in
                     // the bounded hot-reflow cache so subsequent drag frames
-                    // reuse the COM layout without rebuilding it.
-                    self.hot_reflow
-                        .borrow_mut()
-                        .touch(&p.transient, Instant::now());
+                    // reuse the COM layout without rebuilding it. The touch
+                    // stamps the pinned test clock when one is set, so the
+                    // bounded-cache test stays deterministic.
+                    let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
+                    self.hot_reflow.borrow_mut().touch(&p.transient, now);
                 } else {
                     // Initial static layout or same-width re-layout: glyph runs
                     // and line metrics are now in `WinLayout`, so drop COM
@@ -5681,11 +5712,17 @@ mod tests {
         }
         assert_eq!(nodes.iter().filter(|p| p.has_dwrite()).count(), 0);
 
-        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent nodes.
+        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent
+        // nodes. The loop stamps each retention touch with a pinned clock:
+        // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
+        // stamps would let early entries expire before the loop ends.
+        let reflow_clock = Instant::now();
+        engine.set_hot_reflow_clock(reflow_clock);
         for p in &nodes {
             let m = engine.measure(p, Some(px(300.0)));
             let _ = engine.layout(p, m);
         }
+        engine.clear_hot_reflow_clock();
         assert_eq!(
             nodes.iter().filter(|p| p.has_dwrite()).count(),
             MAX_HOT_REFLOW,
@@ -5701,7 +5738,7 @@ mod tests {
         );
 
         // Once quiet past `HOT_REFLOW_TTL`, sweeping releases all remaining layouts.
-        engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+        engine.sweep_hot_reflow_at(reflow_clock + HOT_REFLOW_TTL + Duration::from_millis(1));
         assert_eq!(
             nodes.iter().filter(|p| p.has_dwrite()).count(),
             0,

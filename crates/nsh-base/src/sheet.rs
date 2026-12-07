@@ -26,6 +26,13 @@ fn detent_height(detent: SheetDetent, room: Points, screen: Points) -> Points {
     Points(height.0.clamp(0.0, room))
 }
 
+#[cfg(any(target_os = "android", test))]
+fn has_movable_detents(heights: &[Points]) -> bool {
+    heights
+        .split_first()
+        .is_some_and(|(first, rest)| rest.iter().any(|height| height != first))
+}
+
 /// The props of [`Sheet`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct SheetProps {
@@ -62,8 +69,9 @@ pub struct SheetProps {
     /// for a smaller one; a drag moves it between them, following the
     /// finger, and a release springs it to the nearest, or on in the
     /// direction of a flick; past the smallest it closes when
-    /// `closeOnSwipe` allows. On iOS, a scroll inside it hands the
-    /// downward drag over at its top. While the software keyboard is up,
+    /// `closeOnSwipe` allows. On iOS and Android, a vertical scroll inside
+    /// it hands the downward drag over at its top. On Android, an upward
+    /// drag expands the sheet first. While the software keyboard is up,
     /// it rests at the largest, and back at its detent once the keyboard
     /// goes (the grabber goes on from that detent). Given to an open sheet
     /// that had none, or all taken away, or a `side` changing between the
@@ -272,7 +280,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&fade)
+                // The pointer's alone: no stop of Tab, and nothing for
+                // assistive technologies (an unnamed button), which close
+                // the sheet with Escape, a swipe or its own controls.
                 .focusable(false)
+                .accessibility_elements_hidden(true)
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {
@@ -394,6 +406,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                         motion.come_in();
                     }
                 });
+            #[cfg(target_os = "android")]
+            if footer_stop.is_some() {
+                panel = panel
+                    .sheet_scroll_handoff(move || detents.heights.with(|h| has_movable_detents(h)));
+            }
             // These bindings change in place when the permission changes;
             // children and scroll positions keep their state.
             panel = panel.bind_translate_y(&translate);
@@ -915,5 +932,17 @@ mod tests {
             detent_height(SheetDetent::Fraction(Percentage(0.5)), room, screen),
             Points(398.5)
         );
+    }
+
+    #[test]
+    fn android_scroll_handoff_requires_two_distinct_detent_heights() {
+        assert!(!has_movable_detents(&[]));
+        assert!(!has_movable_detents(&[Points(400.0)]));
+        assert!(!has_movable_detents(&[Points(400.0), Points(400.0)]));
+        assert!(has_movable_detents(&[
+            Points(400.0),
+            Points(400.0),
+            Points(280.0),
+        ]));
     }
 }
