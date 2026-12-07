@@ -229,6 +229,9 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |
+| `fontSmoothing` | Inherited glyph rendering. The default is `"auto"`, which uses platform rendering. Choose `"antialiased"` for lighter grayscale rendering on macOS. | `.font_smoothing(FontSmoothing::Antialiased)` |
+
+The browser setting takes effect on macOS. Web text and `<Input>` follow CSS inheritance when unset. Set `"auto"` (or the `subpixel-antialiased` class) to reset an inherited value. The native macOS `<Input>` uses AppKit's font rendering.
 
 A text element is also a view: it takes backgrounds, borders, corners, padding and the other [view styles](./styling.md).
 
