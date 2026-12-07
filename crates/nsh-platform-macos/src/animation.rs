@@ -80,6 +80,8 @@ impl UiAnimation {
                         } else {
                             view.restyle();
                         }
+                        // A leaf's box draws no animated color (#2066).
+                        view.settle_leaf();
                         if redraw {
                             view.redraw();
                         }

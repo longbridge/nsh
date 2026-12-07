@@ -1246,9 +1246,11 @@ browser's margins, fonts, colors, underlines and list markers off those tags, so
 link gets `href` and is not draggable; a plain click on it stays the app's (`Link`'s press; the root's `click`
 listener prevents the browser's navigation), a click with a modifier key or the middle button opens `href` as the
 browser does and starts no press (`pointerDown`: the link does not open it again, nor hear `onOpen` or `onPress`),
-and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view
-in it listens for `onContextMenu` (`contextMenu`, where the runtime otherwise prevents the browser's menu). The other
-backends store `web_element` and draw nothing differently.
+and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view in it listens
+for `onContextMenu`, or it is inside an enabled `ContextMenu`'s trigger, which takes it as the other backends do (the
+trigger carries `ViewProps::context_menu_trigger`, `contextMenuTrigger`, which `nsh-base` sets on the web only); a
+plain view's or a page's `onContextMenu` around the link leaves it to the browser (`contextMenu`). Shift+F10 and the
+Menu key on a focused link follow the same rule. The other backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
@@ -1262,7 +1264,8 @@ first element the stop (`linkStops`); a span drawing one is read as a link. The 
 (`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
 again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
-middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
+middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
+the text is inside a `ContextMenu`'s trigger, as for a `Link`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the

@@ -11,6 +11,10 @@ pub mod audio;
 #[doc(hidden)]
 pub mod border_parts;
 pub mod canvas_image;
+// Cached blurred shadows of the macOS and iOS canvases, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod canvas_shadow;
 // CoreText attribute keys, RTL decoration spans and truncated-line alignment
 // shared by `nsh-platform-macos` and `nsh-platform-ios`, no API of apps':
 // hidden from the docs, so it stays out of what NSH keeps compatible.

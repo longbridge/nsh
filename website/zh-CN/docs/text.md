@@ -256,7 +256,7 @@ text(file_path).number_of_lines(1).text_overflow(EllipsizeMode::Middle)
 | 样式键 / 属性 | Rust | 说明 |
 |---|---|---|
 | `numberOfLines`（样式） | `.number_of_lines(n)` | 最多显示的行数；`0`（默认）显示全部行 |
-| `textOverflow`（样式） | `.text_overflow(EllipsizeMode::Middle)` | 放不下时如何截断：省略号在末尾（`"ellipsis"`，默认）、开头（`"ellipsis-start"`）或中间（`"ellipsis-middle"`），或者 `"clip"` 直接裁掉 |
+| `textOverflow`（样式） | `.text_overflow(EllipsizeMode::Middle)` | 放不下时如何截断：省略号在末尾（`"ellipsis"`，默认；紧跟最后一个显示的字或词，前面不留空格）、开头（`"ellipsis-start"`）或中间（`"ellipsis-middle"`），或者 `"clip"` 直接裁掉 |
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | 缩小字号，直到文字能放进其行数和框内 |
 | `minimumFontScale` | | `adjustsFontSizeToFit` 最多能缩小到的比例（0–1） |
 

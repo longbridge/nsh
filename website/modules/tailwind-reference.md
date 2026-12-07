@@ -371,6 +371,7 @@ Shadows, rings and inset shadows combine into one `boxShadow` list, as in CSS. A
 | `backdrop-blur`, `backdrop-blur-<size>`, `backdrop-blur-[<length>]` | blurs what is behind the view |
 | `backdrop-brightness-<n>`, `backdrop-contrast-<n>`, `backdrop-grayscale`, `backdrop-hue-rotate-<deg>`, `backdrop-invert`, `backdrop-opacity-<n>`, `backdrop-saturate-<n>`, `backdrop-sepia` | backdrop filters |
 | `backdrop-filter-none` | removes them |
+| `glass`, `glass-clear`, `glass-none` | `glassEffect`: `"regular"`, `"clear"`, `"none"` (Liquid Glass on iOS 26 and macOS 26; pair with `backdrop-blur-*` for other systems) |
 
 > [!WARNING]
 > iOS applies only `opacity`, `brightness` up to 1 and `drop-shadow` to views; `<Image>` takes every color filter and `blur`. Android needs API 31 for `blur`, `drop-shadow` and backdrop blur. See the [Style reference](./style-reference.md#filters-and-blending).

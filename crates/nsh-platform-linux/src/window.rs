@@ -2891,6 +2891,49 @@ mod tests {
         }
     }
 
+    /// Stopping the app with its windows still open (it quits) takes each
+    /// window's view out of its overlay while the view is alive: the
+    /// mounter dropping it first left the overlay a freed child (#4690).
+    #[test]
+    fn stopping_with_open_windows_leaves_gtk_no_freed_child() {
+        crate::gtk_test::run(|| {
+            let criticals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = criticals.clone();
+            let handler = glib::log_set_handler(
+                Some("Gtk"),
+                glib::LogLevels::LEVEL_CRITICAL,
+                false,
+                false,
+                move |_, _, message| {
+                    eprintln!("Gtk-CRITICAL: {message}");
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+            );
+            for round in 0..3 {
+                let surface = crate::gtk_test::surface();
+                let mut watched = Vec::new();
+                for id in 0..3 {
+                    let view = NshView::new(40 + id, nsh_core::ViewKind::View);
+                    open(&surface, &view, &OpenWindow::default());
+                    surface
+                        .mounter
+                        .borrow_mut()
+                        .views
+                        .insert(40 + id, view.clone());
+                    watched.push(view.downgrade());
+                }
+                surface.stop();
+                assert!(surface.windows.borrow().is_empty(), "round {round}");
+                assert!(
+                    watched.iter().all(|v| v.upgrade().is_none()),
+                    "round {round}: the views go with their windows"
+                );
+            }
+            glib::log_remove_handler(Some("Gtk"), handler);
+            assert_eq!(criticals.load(std::sync::atomic::Ordering::Relaxed), 0);
+        });
+    }
+
     /// A window of the app's own is opening until the commit after the one
     /// that opened it is mounted, or the engine laid it out at its size,
     /// or until its wait for that runs out.

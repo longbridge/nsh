@@ -718,6 +718,10 @@ pub(crate) enum ElKind {
     /// [`super::Each`]): a region of its parent's children, reconciled on
     /// its own.
     Region(super::flow::Region),
+    /// A view standing in for a row of an [`super::each`] not made yet
+    /// ([`crate::Op::Placeholder`]): the core calls the function once the
+    /// row would show, and the row replaces it.
+    RowPlaceholder(Rc<dyn Fn()>),
 }
 
 /// An element as the core expands it (opaque).
@@ -2423,6 +2427,15 @@ pub trait Interactive: Element {
     /// Presses also count this far outside it.
     fn hit_slop(mut self, insets: impl IntoReactive<EdgeInsets>) -> Self {
         super::host::bind_prop(self.node(), insets, Prop::HitSlop);
+        self
+    }
+
+    /// Marks the view as a `ContextMenu`'s trigger ([`Prop::ContextMenuTrigger`]):
+    /// on the web it takes the context menu of a link inside it. `nsh-base`'s
+    /// `ContextMenu` sets it; apps use that.
+    #[doc(hidden)]
+    fn __context_menu_trigger(mut self, on: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), on, Prop::ContextMenuTrigger);
         self
     }
 

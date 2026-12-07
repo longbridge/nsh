@@ -866,6 +866,24 @@ fn corner_shapes() {
 }
 
 #[test]
+fn glass() {
+    use crate::GlassEffect;
+    assert_eq!(styled("glass").view.glass_effect, GlassEffect::Regular);
+    assert_eq!(styled("glass-clear").view.glass_effect, GlassEffect::Clear);
+    assert_eq!(
+        styled("glass glass-none").view.glass_effect,
+        GlassEffect::None
+    );
+    // A dialog's panel: the glass with its blur for other systems.
+    assert_eq!(
+        styled("rounded-2xl glass backdrop-blur-xl")
+            .view
+            .glass_effect,
+        GlassEffect::Regular
+    );
+}
+
+#[test]
 fn effects_and_interaction() {
     let s = styled(
         "blur-sm brightness-125 backdrop-blur-md mix-blend-multiply outline-2 outline-offset-2 outline-blue-500 invisible cursor-pointer",

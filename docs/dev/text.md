@@ -34,6 +34,12 @@
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
   spacers).
+  An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
+  that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
+  them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,
+  so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
+  (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
+  width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands

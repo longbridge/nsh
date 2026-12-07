@@ -371,6 +371,7 @@ view()
 | `backdrop-blur`、`backdrop-blur-<size>`、`backdrop-blur-[<length>]` | 模糊视图背后的内容 |
 | `backdrop-brightness-<n>`、`backdrop-contrast-<n>`、`backdrop-grayscale`、`backdrop-hue-rotate-<deg>`、`backdrop-invert`、`backdrop-opacity-<n>`、`backdrop-saturate-<n>`、`backdrop-sepia` | 背景滤镜 |
 | `backdrop-filter-none` | 去掉背景滤镜 |
+| `glass`、`glass-clear`、`glass-none` | `glassEffect`：`"regular"`、`"clear"`、`"none"`（iOS 26 和 macOS 26 上的 Liquid Glass；配合 `backdrop-blur-*` 给其他系统回退） |
 
 > [!WARNING]
 > iOS 上视图只支持 `opacity`、不超过 1 的 `brightness` 和 `drop-shadow`；`<Image>` 支持所有颜色滤镜和 `blur`。Android 上 `blur`、`drop-shadow` 和背景模糊需要 API 31。见 [样式参考](./style-reference.md#滤镜与混合)。

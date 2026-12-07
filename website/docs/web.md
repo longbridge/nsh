@@ -319,6 +319,35 @@ TSX edits are applied in place (hot updates). Phones on the same network open th
 address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).
 
+### Your own API server
+
+The page comes from the dev server, so a relative `fetch("/api/…")` reaches the dev server, which answers `404`. A
+published app usually reaches its API at the site's own origin, with relative URLs and the cookies the browser sends
+there (see [Networking](#networking)). To develop the same way, put a reverse proxy in front of the dev server that sends
+the API's paths to your backend and everything else to the dev server, start the dev server on a fixed port, and open the
+proxy's address instead of the dev server's. With [Caddy](https://caddyserver.com):
+
+```sh
+nsh run App.tsx --target web --port 8790
+caddy run --config Caddyfile --adapter caddyfile
+```
+
+```
+http://127.0.0.1:8080 {
+	reverse_proxy /api/* 127.0.0.1:3000   # your backend
+	reverse_proxy 127.0.0.1:8790          # the dev server
+}
+```
+
+Any reverse proxy works if it keeps the request's `Host` header and passes WebSocket upgrades through to the dev server:
+the dev server only answers requests for an IP address or `localhost`, and takes its live-update WebSocket only from
+pages whose `Origin` matches the `Host`. Caddy does both by default. The cookies your backend sets, `HttpOnly` ones
+included, then belong to the proxy's origin and go with the app's later requests to it.
+
+`nsh test --target web` opens the dev server's page directly, so tests do not pass through such a proxy: answer the
+app's API requests with `open`'s [`network` routes](./testing-and-trace.md#stubbing-the-network) instead. A relative URL
+resolves against the dev server's page there, so a route matches it with `*`: `"GET */api/items"`.
+
 ## Build the website's player
 
 ```sh
@@ -562,7 +591,9 @@ reads as a document:
 
 A press on a link is the app's `onOpen`, so the app navigates as it always does; a crawler follows the `href`, a
 click with a modifier key or the middle button opens it in a new tab, and a right click shows the browser's menu for
-links (open in a new tab, copy the link) unless the app shows its own with `onContextMenu`.
+links (open in a new tab, copy the link) unless the link listens with `onContextMenu` itself or is inside a
+`ContextMenu`'s trigger, which shows its menu for everything in the trigger, as on the other platforms. A view or page
+that listens with `onContextMenu` around a link leaves the link's menu to the browser.
 
 ### Titles and descriptions
 

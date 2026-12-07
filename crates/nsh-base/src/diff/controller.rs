@@ -167,6 +167,8 @@ pub(crate) struct State {
     syntax: Syntax,
     /// The changed ranges of paired lines, by `(old, new)` line.
     inline: HashMap<(usize, usize), Changed>,
+    /// The inline mode the cached ranges in `inline` were computed for.
+    inline_mode: DiffInline,
     /// The pairs of hunks' lines, by hunk (unified rows' words).
     pairs: HashMap<usize, Vec<Pair>>,
     /// Where the rows are (their wrapped lines, the annotations under
@@ -211,6 +213,7 @@ impl State {
             column,
             syntax: Syntax::Plain,
             inline: HashMap::new(),
+            inline_mode: DiffInline::default(),
             pairs: HashMap::new(),
             geometry: Geometry::default(),
             split: true,
@@ -487,6 +490,10 @@ impl State {
     }
 
     fn inline_of(&mut self, old: usize, new: usize, inline: DiffInline) -> Changed {
+        if self.inline_mode != inline {
+            self.inline.clear();
+            self.inline_mode = inline;
+        }
         let mode = match inline {
             DiffInline::WordAlt => InlineMode::WordAlt,
             DiffInline::Word => InlineMode::Word,

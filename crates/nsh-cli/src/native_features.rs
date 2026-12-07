@@ -65,6 +65,8 @@ const MEDIA_EXPORTS: &[&str] = &["Sound", "AudioPlayer", "Video"];
 pub(crate) struct RustCodeUse {
     /// It may make a web view (#2377).
     pub web_view: bool,
+    /// It may make a GPU view, which needs the `shader` feature.
+    pub gpu_view: bool,
     /// It may load a sound.
     pub sound: bool,
     /// It may load a sound, or make an audio player or a video.
@@ -92,6 +94,10 @@ pub(crate) fn choose(
     }
     for (feature, need) in BY_GATE {
         let hit = need.iter().find(|g| gates.iter().any(|x| x == *g));
+        // A GPU view made by the app's Rust code needs the shader compiler
+        // as one imported from its bundle does.
+        let by_rust = (*feature == "shader" && rust.gpu_view)
+            .then_some("the app's Rust code may make a GPU view");
         out.push(match (hit, named(feature), uses.is_none()) {
             (_, _, true) => Choice {
                 feature,
@@ -108,10 +114,17 @@ pub(crate) fn choose(
                 keep: true,
                 why: "the app keeps it".into(),
             },
-            (None, false, _) => Choice {
-                feature,
-                keep: false,
-                why: "nothing reachable uses it".into(),
+            (None, false, _) => match by_rust {
+                Some(why) => Choice {
+                    feature,
+                    keep: true,
+                    why: why.into(),
+                },
+                None => Choice {
+                    feature,
+                    keep: false,
+                    why: "nothing reachable uses it".into(),
+                },
             },
         });
     }
@@ -285,6 +298,28 @@ mod tests {
             RustCodeUse::default(),
         ));
         assert!(!k.contains(&"editor"), "{k:?}");
+    }
+
+    #[test]
+    fn a_gpu_view_keeps_the_shader_feature() {
+        let by_import =
+            bundle("import { gpuView } from 'nsh'; gpuView('app/scene', { props: [] });");
+        assert!(kept(&choose(Some(&by_import), &[], RustCodeUse::default())).contains(&"shader"));
+        // A view the app's Rust code makes: no import tells.
+        let button = bundle("import { Button } from 'nsh/base'; Button;");
+        let made = |gpu_view| {
+            let c = choose(
+                Some(&button),
+                &[],
+                RustCodeUse {
+                    gpu_view,
+                    ..Default::default()
+                },
+            );
+            c.iter().any(|c| c.feature == "shader" && c.keep)
+        };
+        assert!(made(true));
+        assert!(!made(false));
     }
 
     #[test]

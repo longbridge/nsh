@@ -1355,6 +1355,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     }
     name_app(&options.title);
     crate::chrome::set_app_name(&options.title);
+    crate::text::register_services(&app);
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 

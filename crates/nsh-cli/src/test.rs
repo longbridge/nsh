@@ -256,7 +256,9 @@ pub(crate) fn test(
         None => {
             let run = TestRun {
                 ui_sets: crate::own_sets().to_vec(),
-                compile: compiler(release, tally.coverage.clone()),
+                // On a host the test files run here, without the app's
+                // crates: what they import of them gets placeholders.
+                compile: compiler(release, tally.coverage.clone(), host.is_some()),
                 work_dir: work_dir.clone(),
                 filter,
                 trace: trace.then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
@@ -1119,7 +1121,12 @@ fn steps_file(work_dir: &Path, entry: &Path, attached: bool) -> anyhow::Result<P
 /// Builds the apps tests open against the UI sets this command line
 /// serves (each entry once), and the entries made for test files against
 /// them and `nsh/test`, in this process.
-fn compiler(release: bool, coverage: Option<Coverage>) -> nsh_testing::Compile {
+fn compiler(release: bool, coverage: Option<Coverage>, placeholders: bool) -> nsh_testing::Compile {
+    let placeholders = if placeholders {
+        native_placeholders(&crate::ui_sets())
+    } else {
+        Vec::new()
+    };
     let built: Mutex<HashMap<PathBuf, Compiled>> = Mutex::new(HashMap::new());
     let coverage_sink = coverage.as_ref().map(Coverage::sink);
     Arc::new(move |entry: &Path, kind: Entry| {
@@ -1153,7 +1160,11 @@ fn compiler(release: bool, coverage: Option<Coverage>) -> nsh_testing::Compile {
             }
         };
         // SAFETY: compiled just now by this runtime.
-        let bundle = unsafe { Bundle::bytecode(bytecode) }
+        let mut bundle = unsafe { Bundle::bytecode(bytecode) };
+        if matches!(kind, Entry::TestFile) {
+            bundle = bundle.with_chunks(placeholders.iter().cloned());
+        }
+        let bundle = bundle
             .with_capabilities_json(capabilities.as_deref())?
             // The links it claims and its main window's launch options, as
             // a packaged app's runner reads them.
@@ -1169,9 +1180,115 @@ fn compiler(release: bool, coverage: Option<Coverage>) -> nsh_testing::Compile {
     })
 }
 
+/// Placeholders of the app's native modules in `sets` (those not nsh's
+/// own), for test files under `--target` (#4707): the test files run in
+/// this process, which has none of the app's crates, while the app runs
+/// in its host. Each module exports what its description names, so a test
+/// file's imports reaching it load; using an export throws, saying where
+/// the module runs.
+fn native_placeholders(sets: &[SetDescription]) -> Vec<nsh_engine::Chunk> {
+    let own: Vec<String> = crate::own_sets()
+        .iter()
+        .flat_map(nsh_core::element::Registry::sets)
+        .chain(
+            nsh_testing::test_sets()
+                .iter()
+                .flat_map(nsh_core::element::Registry::sets),
+        )
+        .map(|set| SetDescription::from(set).specifier)
+        .collect();
+    sets.iter()
+        .filter(|set| !own.contains(&set.specifier))
+        .map(|set| nsh_engine::Chunk::source(set.specifier.clone(), placeholder_module(set)))
+        .collect()
+}
+
+/// The JS source of the placeholder of the native module `set`.
+fn placeholder_module(set: &SetDescription) -> String {
+    let specifier = serde_json::to_string(&set.specifier).unwrap_or_default();
+    let mut code = format!(
+        "const specifier = {specifier};\n\
+         const fail = (name) => {{\n\
+         \x20 throw new Error(`${{name}} of the native module '${{specifier}}' is not available in the test file under --target: \\\n\
+         the module runs in the app on the host; reach it through the app open() starts, or run the test without --target`);\n\
+         }};\n\
+         const placeholder = (name) => new Proxy(function () {{}}, {{\n\
+         \x20 apply() {{ fail(name); }},\n\
+         \x20 construct() {{ fail(name); }},\n\
+         \x20 get(target, key) {{\n\
+         \x20   if (typeof key === 'symbol' || key === 'then' || key === 'prototype') return target[key];\n\
+         \x20   return placeholder(`${{name}}.${{key}}`);\n\
+         \x20 }},\n\
+         }});\n"
+    );
+    let mut names: Vec<&str> = Vec::new();
+    let all = set
+        .exports
+        .iter()
+        .map(|export| export.name.as_str())
+        .chain(set.reexported_values.iter().map(String::as_str))
+        .chain(set.native_values.iter().map(String::as_str));
+    for name in all {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for (n, name) in names.iter().enumerate() {
+        let quoted = serde_json::to_string(name).unwrap_or_default();
+        code.push_str(&format!(
+            "const _{n} = placeholder({quoted});\nexport {{ _{n} as {quoted} }};\n"
+        ));
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn under_target_only_the_apps_native_modules_get_placeholders_naming_each_export_once() {
+        use nsh_core::element::description::{ExportDescription, ExportKind};
+        let app = SetDescription {
+            specifier: "app-native".into(),
+            exports: vec![
+                ExportDescription {
+                    name: "Format".into(),
+                    kind: ExportKind::Module,
+                },
+                ExportDescription {
+                    name: "save".into(),
+                    kind: ExportKind::Function,
+                },
+            ],
+            declarations: String::new(),
+            reexported_values: vec!["save".into()],
+            reexported_types: Vec::new(),
+            native_values: vec!["VERSION".into()],
+            assets: Vec::new(),
+            undocumented: Vec::new(),
+        };
+        let mut sets: Vec<SetDescription> = crate::own_sets()
+            .iter()
+            .flat_map(nsh_core::element::Registry::sets)
+            .map(SetDescription::from)
+            .collect();
+        sets.push(app);
+        let chunks = native_placeholders(&sets);
+        let ids: Vec<&str> = chunks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["app-native"]);
+        let nsh_engine::BundleCode::Source(code) = &chunks[0].code else {
+            panic!("a placeholder is JS source");
+        };
+        for name in ["Format", "save", "VERSION"] {
+            assert_eq!(
+                code.matches(&format!("as \"{name}\" }}")).count(),
+                1,
+                "{code}"
+            );
+        }
+        assert!(code.contains("runs in the app on the host"));
+    }
 
     #[test]
     fn cargo_tests_are_read_by_target_with_their_failures() {
@@ -1383,7 +1500,7 @@ test src/lib.rs - App (line 3) ... ok
         )
         .unwrap();
         std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
-        let built = compiler(false, None)(&dir.join("App.tsx"), Entry::App);
+        let built = compiler(false, None, false)(&dir.join("App.tsx"), Entry::App);
         std::fs::remove_dir_all(&dir).unwrap();
         match built {
             Ok(Built::Js { bundle, .. }) => {

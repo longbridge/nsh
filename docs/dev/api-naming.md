@@ -183,7 +183,7 @@ go elsewhere under these rules rather than into them.
   a terminal (`Idiom::desktop_on`, `Environment::desktop()`); everything else is mobile, Mac Catalyst included (it
   runs the iOS backend: `ios={{…}}` applies). `desktop={{…}}` props, `platform.select({ desktop, mobile })`,
   `platform.desktop`, `platform.idiom === "desktop"` (`Idiom::reported_on`; a terminal reports `"terminal"`), Rust's
-  `is_desktop()` and `nsh-base`'s per-device presentation (a menu's also by an iPad's horizontal size class:
+  `is_desktop()` and `nsh-base`'s per-device presentation (a menu's also by a tablet's horizontal size class:
   `components.md` "Popups") all follow it; nothing apps see defines desktop otherwise. `"mac"` stays UIKit's Mac idiom under
   Catalyst (mobile), `platform.catalyst` is Catalyst in either idiom (`Os::is_catalyst`). The one narrower check is
   `nsh/desktop`'s `isAvailable` (`Os::is_desktop`): where its window and menu APIs work, the desktop OSes (decided by

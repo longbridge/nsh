@@ -136,20 +136,22 @@ pub fn ResizablePanelGroup(
             false => Vec::new(),
         })
     };
-    // In a terminal the panes are a Cell apart, the handle's line between
-    // them: a column (8 points) beside each other, a row (24 points, the
-    // least a terminal gives a row of) one above the other. Without handles
-    // they touch.
+    // The handle's line takes its own room between the panes, as a split
+    // view's divider does, so it never covers a pane's edge: a point
+    // (`HANDLE_SIZE`) on a desktop; in a terminal a Cell, a column (8
+    // points) beside each other, a row (24 points, the least a terminal
+    // gives a row of) one above the other. Without handles they touch.
     let terminal = terminal_cell().is_some();
-    let (column, row) = match shows_handles {
-        true => (px(8.0), px(24.0)),
-        false => (px(0.0), px(0.0)),
+    let (column, row) = match (shows_handles, terminal) {
+        (false, _) => (px(0.0), px(0.0)),
+        (true, false) => (HANDLE_SIZE, HANDLE_SIZE),
+        (true, true) => (px(8.0), px(24.0)),
     };
     view()
         .size_full()
         .style_with(move |s| match (props.axis.get(), terminal) {
-            (Axis::Horizontal, false) => s.flex_row(),
-            (Axis::Vertical, false) => s.flex_col(),
+            (Axis::Horizontal, false) => s.flex_row().gap(column),
+            (Axis::Vertical, false) => s.flex_col().gap(row),
             // A terminal keeps no percentage height for a box of content:
             // the group grows to fill its parent instead.
             (Axis::Horizontal, true) => s.flex_row().flex_grow(1.0).gap(column),
@@ -223,8 +225,14 @@ pub fn ResizablePanelGroup(
                 .absolute()
                 .style_with(move |s| {
                     // The spot is where a band of `HANDLE_PADDING` either
-                    // side starts; a terminal's reaches half a Cell.
-                    let at = spot.get().at + HANDLE_PADDING - straddle(axis);
+                    // side of the gap's middle starts; a terminal's reaches
+                    // half a Cell. The line is centered on that middle, so
+                    // in a gap of its own size it fills the gap exactly.
+                    let line = match terminal {
+                        true => px(0.0),
+                        false => HANDLE_SIZE / 2.0,
+                    };
+                    let at = spot.get().at + HANDLE_PADDING - straddle(axis) - line;
                     match axis {
                         Axis::Horizontal => s.top(px(0.0)).bottom(px(0.0)).left(at),
                         Axis::Vertical => s.left(px(0.0)).right(px(0.0)).top(at),
@@ -996,6 +1004,21 @@ mod tests {
             Bounds::new(point(px(600.0), px(0.0)), size(px(300.0), px(100.0))),
         );
         m
+    }
+
+    #[test]
+    fn the_line_fills_the_point_between_the_panels_and_covers_neither() {
+        // A desktop group lays its panels a line (`HANDLE_SIZE`) apart:
+        // the band starts `HANDLE_PADDING` before the line, centered on the
+        // gap's middle, so the line is exactly the gap, 600..601.
+        let mut m = inspector();
+        m.set_frame(
+            1,
+            Bounds::new(point(px(601.0), px(0.0)), size(px(299.0), px(100.0))),
+        );
+        let line = m.handles()[0].at + HANDLE_PADDING - HANDLE_SIZE / 2.0;
+        assert_eq!(line, px(600.0));
+        assert_eq!(line + HANDLE_SIZE, px(601.0));
     }
 
     #[test]

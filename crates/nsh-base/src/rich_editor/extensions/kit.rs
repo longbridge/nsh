@@ -1200,6 +1200,13 @@ pub fn table_kit() -> Extension {
     })
 }
 
+/// `details`: a block that folds its content away behind a summary line
+/// (`<details><summary>`), the summary edited in place. Not part of
+/// [`starter_kit`]: an app that does not add it leaves it out.
+pub fn details_kit() -> Extension {
+    crate::rich_editor::details::extension()
+}
+
 /// The starter kit's extensions with their option keys (Tiptap's
 /// StarterKit names, `document` for the `doc` node), in the order the
 /// starter schema has its types.
@@ -1269,6 +1276,7 @@ pub fn builtin(name: &str) -> Option<Extension> {
         "doc" | "document" => return Some(document()),
         "undoRedo" => return Some(history()),
         "tableKit" => return Some(table_kit()),
+        "details" => return Some(details_kit()),
         _ => {}
     }
     starter_kit_extensions()

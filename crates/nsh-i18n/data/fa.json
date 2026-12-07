@@ -17,6 +17,7 @@
     "compactShort": [[3, " هزار"], [6, " میلیون"], [9, " میلیارد"], [12, " تریلیون"]],
     "compactLong": [[3, " هزار"], [6, " میلیون"], [9, " میلیارد"], [12, " هزارمیلیارد"]]
   },
+  "currencies": {"AFN": "؋", "ARS": ["ARS", "$"], "AUD": ["A$", "$"], "BRL": "R$", "CAD": ["$CA", "$"], "CHF": ["CHF", "Fr.‎"], "CLP": ["CLP", "$"], "CNY": ["¥CN", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["$HK", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "IRR": "ریال", "JPY": "¥", "KRW": "₩", "MXN": ["$MX", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["$NZ", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": "฿", "TRY": ["TRY", "₺"], "TWD": ["NT$", "$"], "UAH": ["UAH", "₴"], "USD": "$", "VND": "₫", "ZAR": ["ZAR", "R"]},
   "numberingSystems": {
     "latn": {"decimal": ".", "group": ",", "percent": "%", "exponential": "E", "currencySpace": " "},
     "arab": {"percent": "٪", "exponential": "E", "currencyBefore": true, "currencySpace": "", "currencyMark": "‎"}
