@@ -28155,6 +28155,96 @@ mod views {
     }
 
     thread_local! {
+        /// The rows `ScrolledRows` made, by item.
+        static MADE_ROWS: std::cell::RefCell<Vec<u32>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// 200 rows 20 high in a scroll view 100 high.
+    #[component]
+    fn ScrolledRows() -> impl IntoElement {
+        let items = signal((0..200u32).collect::<Vec<_>>());
+        scroll().h(px(100.0)).child(view().child(each(
+            items,
+            |n| *n,
+            |item, _| {
+                let n = item.get_untracked();
+                MADE_ROWS.with(|m| m.borrow_mut().push(n));
+                view().h(px(20.0)).child(text(format!("row {n}")))
+            },
+        )))
+    }
+
+    /// 100 rows in a zoomable scroll view, which culls nothing.
+    #[component]
+    fn ZoomedRows() -> impl IntoElement {
+        let items = signal((0..100u32).collect::<Vec<_>>());
+        scroll()
+            .h(px(100.0))
+            .zoom_range(1.0, 3.0)
+            .child(view().child(each(
+                items,
+                |n| *n,
+                |item, _| {
+                    let n = item.get_untracked();
+                    MADE_ROWS.with(|m| m.borrow_mut().push(n));
+                    view().h(px(20.0)).child(text(format!("row {n}")))
+                },
+            )))
+    }
+
+    #[test]
+    fn each_in_a_scroll_view_that_culls_nothing_makes_every_row() {
+        MADE_ROWS.with(|m| m.borrow_mut().clear());
+        let mut c = core();
+        c.mount_root(&Root::new::<ZoomedRows>(|| ()));
+        c.commit();
+        let mut made = MADE_ROWS.with(|m| m.borrow().clone());
+        made.sort_unstable();
+        assert_eq!(made, (0..100).collect::<Vec<_>>());
+        assert!(!c.has_due_answers());
+    }
+
+    #[test]
+    fn each_in_a_scroll_view_makes_rows_as_they_come_near() {
+        MADE_ROWS.with(|m| m.borrow_mut().clear());
+        let mut c = core();
+        c.mount_root(&Root::new::<ScrolledRows>(|| ()));
+        let mut scroller = None;
+        for _ in 0..3 {
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Create { id, kind } = item
+                        && *kind == ViewKind::Scroll
+                    {
+                        scroller = Some(*id);
+                    }
+                }
+            }
+        }
+        let scroller = scroller.unwrap();
+        // The first rows fill the viewport and more: the others wait.
+        let made = MADE_ROWS.with(|m| m.borrow().clone());
+        assert_eq!(made, (0..32).collect::<Vec<_>>());
+        // The rows that wait are sized like those made: the content is as
+        // long as all the rows.
+        let content = c.measure(scroller).unwrap();
+        assert!(content.frame.size.height.0 > 0.0);
+        // Scrolled to row 100: the rows around it are made.
+        c.set_scroll_offset(scroller, point(Points::ZERO, Points(2000.0)), 0);
+        for _ in 0..4 {
+            c.commit();
+            if !c.has_due_answers() {
+                break;
+            }
+        }
+        let made = MADE_ROWS.with(|m| m.borrow().clone());
+        assert!(made.contains(&100) && made.contains(&104), "{made:?}");
+        assert!(made.len() < 200, "{}", made.len());
+        assert!(!c.has_due_answers());
+    }
+
+    thread_local! {
         static GROUP: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
         static OTHERS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
         /// How often the core asked the order watch for its elements.
@@ -59857,11 +59947,14 @@ mod each_updates {
             let children = &c.nodes[column as usize].children;
             let mut expected = vec!["before".to_owned()];
             expected.extend((0..300).map(|i| format!("row {i} 0")));
-            assert_eq!(
-                shown(&c, c.nodes[column as usize].id),
-                expected,
-                "scrolled {scrolled}"
-            );
+            let got = shown(&c, c.nodes[column as usize].id);
+            // In a scroll view, the rows far from its viewport wait as
+            // placeholders (empty views), in their places.
+            if scrolled {
+                assert!((33..300).contains(&(got.len() - 1)), "{}", got.len());
+                expected.truncate(got.len());
+            }
+            assert_eq!(got, expected, "scrolled {scrolled}");
             assert!(c.nodes[children[301] as usize].text.is_empty());
         }
         SCROLLED.with(|s| s.set(false));

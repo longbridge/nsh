@@ -1675,6 +1675,11 @@ pub struct Core<M: TextEngine> {
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
+    /// The placeholders of Rust `each` rows, with what makes their rows
+    /// (`ElKind::RowPlaceholder`), and those asked for, made in the next
+    /// round of a commit.
+    rust_rows: rustc_hash::FxHashMap<NodeId, Rc<dyn Fn()>>,
+    rust_asked: Vec<Rc<dyn Fn()>>,
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
@@ -2163,6 +2168,8 @@ impl<M: TextEngine> Core<M> {
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
             asked_rows: Vec::new(),
+            rust_rows: rustc_hash::FxHashMap::default(),
+            rust_asked: Vec::new(),
             placeholders_resized: false,
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -3077,7 +3084,7 @@ impl<M: TextEngine> Core<M> {
     /// answer to events taken already ([`crate::element::after_answer`]):
     /// the engine commits again rather than leave them for later input.
     pub fn has_due_answers(&self) -> bool {
-        self.components.executor.has_due_answers()
+        self.components.executor.has_due_answers() || !self.rust_asked.is_empty()
     }
 
     /// Registers a custom font (TrueType, OpenType, WOFF or WOFF2 data) with
@@ -4160,6 +4167,8 @@ impl<M: TextEngine> Core<M> {
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
                 && self.scrollbars_pending.is_empty()
+                // Rust rows culling asked for are made in this batch.
+                && self.rust_asked.is_empty()
             {
                 break;
             }
@@ -4260,6 +4269,8 @@ impl<M: TextEngine> Core<M> {
         if !self.scrollbars_pending.is_empty() {
             self.sync_scrollbars();
         }
+        // The Rust rows culling asked for, made with the views.
+        self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
         // The children that moved, the app's and those the components just
