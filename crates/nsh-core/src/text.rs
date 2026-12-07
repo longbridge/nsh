@@ -201,7 +201,7 @@ impl Default for ResolvedTextStyle {
             line_height_multiple: 0.0,
             transform: TextTransform::None,
             font_variant: FontVariant(0),
-            font_smoothing: None,
+            font_smoothing: Some(FontSmoothing::default()),
             background: None,
             hidden: false,
         }

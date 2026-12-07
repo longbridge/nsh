@@ -2094,6 +2094,10 @@ mod tests {
                 .contains("-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;")
         );
         assert!(!css(None).contains("font-smoothing"));
+        assert_eq!(
+            text_css(&nsh_core::ResolvedTextStyle::default(), None, false),
+            css(Some(FontSmoothing::Antialiased)),
+        );
     }
 
     #[test]

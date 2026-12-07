@@ -319,9 +319,11 @@
   (`-grid-cols-*`, `-col-span-*`, `-auto-cols-*`) are unknown, and an invalid arbitrary `col-[…]` / `row-[…]` /
   `auto-cols-[…]` / `auto-rows-[…]` sets nothing, as a browser drops the declaration); text
   `textDecorationStyle` (`double` / `dotted` / `dashed` / `wavy`), `textDecorationThickness`, `textUnderlineOffset`, `em`
-  letter spacing and unitless line heights (multiples), and `fontSmoothing` (CSS's `-webkit-font-smoothing`: each run's on
-  the web, `CGContextSetShouldSmoothFonts` / `SetShouldAntialias` per run on macOS; elsewhere nothing, as in browsers, which
-  smooth fonts on macOS only). Translations by a fraction of the size (`translate-x-1/2`) are resolved by
+  letter spacing and unitless line heights (multiples), and `fontSmoothing` (CSS's `-webkit-font-smoothing`).
+  Text without an inherited smoothing value resolves to `antialiased`. Use `auto` or `subpixel-antialiased` for platform
+  rendering. The web encoder writes CSS for each run, and macOS uses `CGContextSetShouldSmoothFonts` and
+  `SetShouldAntialias` per run. The browser setting takes effect on macOS. Other native backends use their platform's
+  text rendering. Translations by a fraction of the size (`translate-x-1/2`) are resolved by
   the core against the frame and sent again when the size changes.
   iOS: shadows are one `CALayer` per shadow with a `shadowPath` (outer shadows masked to outside the box, inset ones to the padding
   box), gradients `CAGradientLayer`, transitions explicit `CABasicAnimation`s from the presented values, keyframes

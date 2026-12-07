@@ -459,7 +459,7 @@ expect Seen unseen words
 frame id:spans 0 947 390 72
 frame id:hidden-span 0 1019 131 17
 frame id:shown-span 0 1036 131 17
-expect Lighter default
+expect Grayscale platform
 style span:inner fontSize 16
 covers [styles] fontFamily
 covers [styles] fontSize

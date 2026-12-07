@@ -4158,10 +4158,13 @@ mod tests {
             CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
             CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
         };
-        let style = |font_smoothing| ResolvedTextStyle {
+        let default_style = ResolvedTextStyle {
             font_size: Points(24.0),
-            font_smoothing: Some(font_smoothing),
             ..ResolvedTextStyle::default()
+        };
+        let style = |font_smoothing| ResolvedTextStyle {
+            font_smoothing: Some(font_smoothing),
+            ..default_style
         };
         // The summed coverage of what `text` draws, and how many pixels it
         // covers only partly.
@@ -4224,17 +4227,21 @@ mod tests {
                 (sum + u64::from(a), partial + usize::from(a > 0 && a < 255))
             })
         };
-        let text = |smoothing| {
+        let text = |style| {
             let mut text = AttributedText::default();
-            text.push("Hamburgefonstiv", style(smoothing));
+            text.push("Hamburgefonstiv", style);
             text
         };
-        let (smoothed, _) = draw(&text(FontSmoothing::Auto));
-        let (antialiased, partial) = draw(&text(FontSmoothing::Antialiased));
+        let (smoothed, _) = draw(&text(style(FontSmoothing::Auto)));
+        let (antialiased, partial) = draw(&text(style(FontSmoothing::Antialiased)));
+        assert_eq!(draw(&text(default_style)), (antialiased, partial));
         assert!(antialiased < smoothed, "{antialiased} < {smoothed}");
         assert!(partial > 0);
-        assert_eq!(draw(&text(FontSmoothing::SubpixelAntialiased)).0, smoothed);
-        assert_eq!(draw(&text(FontSmoothing::None)).1, 0);
+        assert_eq!(
+            draw(&text(style(FontSmoothing::SubpixelAntialiased))).0,
+            smoothed
+        );
+        assert_eq!(draw(&text(style(FontSmoothing::None))).1, 0);
         // A span's own: the smoothed half draws as it does alone.
         let mut mixed = AttributedText::default();
         mixed.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
