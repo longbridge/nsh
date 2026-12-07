@@ -15,8 +15,9 @@
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
-  `fontSmoothing` defaults to grayscale antialiasing (`antialiased`) when the text inherits no value. An explicit
-  `auto` or `subpixel-antialiased` uses platform rendering. The setting affects drawing only and stays out of
+  `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
+  Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
+  The setting affects drawing only and stays out of
   `layout_eq`. macOS sets the context's font smoothing and antialiasing before drawing each run's glyphs. The web
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.

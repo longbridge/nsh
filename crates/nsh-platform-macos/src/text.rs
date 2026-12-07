@@ -4443,9 +4443,9 @@ mod tests {
             text.push("Hamburgefonstiv", style);
             text
         };
-        let (smoothed, _) = draw(&text(style(FontSmoothing::Auto)));
+        let (smoothed, smoothed_partial) = draw(&text(style(FontSmoothing::Auto)));
         let (antialiased, partial) = draw(&text(style(FontSmoothing::Antialiased)));
-        assert_eq!(draw(&text(default_style)), (antialiased, partial));
+        assert_eq!(draw(&text(default_style)), (smoothed, smoothed_partial));
         assert!(antialiased < smoothed, "{antialiased} < {smoothed}");
         assert!(partial > 0);
         assert_eq!(

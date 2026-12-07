@@ -11249,7 +11249,8 @@ fn text_inherits_from_views_and_classes_set_props() {
 }
 
 #[test]
-fn font_smoothing_defaults_to_antialiased_and_a_span_can_use_auto() {
+fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
+    assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Auto);
     let mut c = core();
     view_with_classes(&mut c, 2, "");
     apply(
@@ -11309,12 +11310,18 @@ fn font_smoothing_defaults_to_antialiased_and_a_span_can_use_auto() {
             })
             .unwrap()
     };
-    let default_and_auto = [
-        Some(crate::FontSmoothing::Antialiased),
-        Some(crate::FontSmoothing::Auto),
-    ];
+    let default_and_auto = [None, Some(crate::FontSmoothing::Auto)];
     let batch = c.commit().unwrap();
     assert_eq!(smoothing(&batch), default_and_auto);
+    c.apply(class_op(2, "antialiased")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        smoothing(&batch),
+        [
+            Some(crate::FontSmoothing::Antialiased),
+            Some(crate::FontSmoothing::Auto),
+        ]
+    );
     // Tailwind's `subpixel-antialiased` is `-webkit-font-smoothing: auto`
     // (the runs, alike now, are one).
     c.apply(class_op(2, "subpixel-antialiased")).unwrap();

@@ -450,12 +450,12 @@ pub enum DecorationStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum FontSmoothing {
-    /// The platform's text rendering, including macOS's stem darkening.
+    /// The platform's text rendering (default), including macOS's stem darkening.
+    #[default]
     Auto,
     /// No antialiasing: hard pixel edges.
     None,
-    /// Grayscale antialiasing without stem darkening (default).
-    #[default]
+    /// Grayscale antialiasing without stem darkening.
     Antialiased,
     /// macOS's font smoothing, as `Auto`.
     SubpixelAntialiased,
@@ -1925,7 +1925,7 @@ style_keys! {
     TextDecorationStyle = "textDecorationStyle": Text "\"solid\" | \"double\" | \"dotted\" | \"dashed\" | \"wavy\"",
     TextDecorationThickness = "textDecorationThickness": Text "number | \"auto\" | \"from-font\"",
     TextUnderlineOffset = "textUnderlineOffset": Text "number | \"auto\"",
-    FontSmoothing = "fontSmoothing": Text "\"auto\" | \"none\" | \"antialiased\" | \"subpixel-antialiased\"" "How glyph edges are smoothed (CSS's `-webkit-font-smoothing`, classes `antialiased` / `subpixel-antialiased`). The default is \"antialiased\". Set \"auto\" for the platform's own text rendering. `\"antialiased\"` draws without macOS's font smoothing, lighter, `\"none\"` without antialiasing. Only macOS smooths fonts: elsewhere every value looks as `\"auto\"` does, as in browsers.",
+    FontSmoothing = "fontSmoothing": Text "\"auto\" | \"none\" | \"antialiased\" | \"subpixel-antialiased\"" "How glyph edges are smoothed (CSS's `-webkit-font-smoothing`, classes `antialiased` / `subpixel-antialiased`). The default is `\"auto\"`, which uses the platform's own text rendering. `\"antialiased\"` uses grayscale antialiasing with lighter strokes on macOS. `\"none\"` disables antialiasing on supported renderers.",
     GridTemplateColumns = "gridTemplateColumns": Layout "string" "CSS grid tracks: `\"repeat(3, 1fr)\"`, `\"200px 1fr\"`, `minmax()`, `auto-fill` / `auto-fit`, line names (`\"[full-start] 1fr [content-start] 2fr [content-end full-end]\"`).",
     GridTemplateRows = "gridTemplateRows": Layout "string",
     GridAutoColumns = "gridAutoColumns": Layout "string" "Tracks of implicitly created columns.",

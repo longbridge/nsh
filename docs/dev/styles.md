@@ -320,8 +320,9 @@
   `auto-cols-[…]` / `auto-rows-[…]` sets nothing, as a browser drops the declaration); text
   `textDecorationStyle` (`double` / `dotted` / `dashed` / `wavy`), `textDecorationThickness`, `textUnderlineOffset`, `em`
   letter spacing and unitless line heights (multiples), and `fontSmoothing` (CSS's `-webkit-font-smoothing`).
-  Text without an inherited smoothing value resolves to `antialiased`. Use `auto` or `subpixel-antialiased` for platform
-  rendering. The web encoder writes CSS for each run, and macOS uses `CGContextSetShouldSmoothFonts` and
+  Text defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance. Explicit
+  `auto` or `subpixel-antialiased` resets an inherited value. The web encoder writes explicit smoothing values as CSS
+  for each run, and macOS uses `CGContextSetShouldSmoothFonts` and
   `SetShouldAntialias` per run. The browser setting takes effect on macOS. Other native backends use their platform's
   text rendering. Translations by a fraction of the size (`translate-x-1/2`) are resolved by
   the core against the frame and sent again when the size changes.
