@@ -1384,6 +1384,7 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
             EventKind::FileDrop,
             EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
         ) => uris,
+        (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
@@ -1512,18 +1513,29 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("mimeTypes", types)?;
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
+            obj.set("links", rquickjs::Array::new(cx.clone())?)?;
             if let EventPayload::FileDropAt { page_position, .. } = payload {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
-            obj.set("uris", rquickjs::Array::new(cx.clone())?)?;
+            let uris = rquickjs::Array::new(cx.clone())?;
             let types = rquickjs::Array::new(cx.clone())?;
-            for (index, mime) in drop.mime_types.iter().enumerate() {
-                types.set(index, mime.as_str())?;
+            for (index, uri) in drop.uris.iter().enumerate() {
+                uris.set(index, uri.as_str())?;
+                types.set(index, nsh_core::platform::file_mime_type(uri))?;
             }
+            for (index, mime) in drop.mime_types.iter().enumerate() {
+                types.set(drop.uris.len() + index, mime.as_str())?;
+            }
+            obj.set("uris", uris)?;
             obj.set("mimeTypes", types)?;
+            let links = rquickjs::Array::new(cx.clone())?;
+            for (index, link) in drop.links.iter().enumerate() {
+                links.set(index, link.as_str())?;
+            }
+            obj.set("links", links)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in drop.files.iter().enumerate() {
                 let entry = rquickjs::Object::new(cx.clone())?;
@@ -2756,6 +2768,33 @@ const report = (v) => text(String(v));
             assert_eq!(actual, uris);
             let types: Vec<String> = value.as_object().unwrap().get("mimeTypes").unwrap();
             assert_eq!(types, ["text/plain", ""]);
+        });
+    }
+
+    #[test]
+    fn file_contents_payload_delivers_local_uris_and_web_links() {
+        let host = Host::new().unwrap();
+        let uris = vec!["file:///tmp/notes.txt".to_owned()];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+            .with_uris(uris.clone())
+            .with_links(links.clone());
+        host.cx.with(|cx| {
+            let value =
+                payload_object(&cx, &EventPayload::FileContents(Box::new(contents))).unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(obj.get::<_, Vec<String>>("uris").unwrap(), uris);
+            assert_eq!(
+                obj.get::<_, Vec<String>>("mimeTypes").unwrap(),
+                ["text/plain"]
+            );
+            assert_eq!(obj.get::<_, Vec<String>>("links").unwrap(), links);
+            let local = payload_object(&cx, &EventPayload::FileDrop(uris.clone())).unwrap();
+            let none: Vec<String> = local.as_object().unwrap().get("links").unwrap();
+            assert!(none.is_empty());
         });
     }
 

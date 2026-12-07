@@ -550,6 +550,39 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   assert.equal(frees.length, 4);
 });
 
+test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, fn) => listeners.set(type, fn) };
+  const target = { _id: 5, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.root = root;
+  player.app = 1;
+  player.point = () => [12, 34];
+  const calls = [];
+  player.fileDrop = (el, kind, info, parts) => calls.push({ id: el._id, kind, info, parts });
+  player.installFileDrop(root);
+
+  const dirDrop = () => ({
+    target,
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      items: [{ kind: "file", type: "", webkitGetAsEntry: () => ({ isDirectory: true }) }],
+    },
+  });
+
+  listeners.get("drop")(dirDrop());
+  assert.equal(calls.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+
+  calls.length = 0;
+  listeners.get("drop")(dirDrop());
+  player.app = 2;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.length, 0);
+});
+
 test("a picked file's bytes are taken over by the engine and let go by the page", async () => {
   const { player } = fakePlayer();
   const { frees } = trackMemory(player);

@@ -11696,15 +11696,17 @@ class Player {
   }
 
   /**
-   * Files dragged in from the system (`onFileDragEnter`, `onFileDragLeave`,
+   * Files and web links dragged in (`onFileDragEnter`, `onFileDragLeave`,
    * `onFileDrop`): the nearest view up from the one under the pointer that
    * listens takes the drag. Only there is the browser's default (opening
-   * the file) cancelled; elsewhere the page behaves as without NSH. Only
-   * file drags count: text and links dragged in are left alone. Moving
-   * between a receiver's children enters and leaves nothing.
+   * the file or link) cancelled; elsewhere the page behaves as without NSH.
+   * Only `Files` and `text/uri-list` drags count; plain text drags are left
+   * alone. Moving between a receiver's children enters and leaves nothing.
    */
   installFileDrop(root) {
-    const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+    const hasType = (e, type) => [...(e.dataTransfer?.types ?? [])].includes(type);
+    const hasFiles = (e) => hasType(e, "Files");
+    const canDrop = (e) => hasFiles(e) || hasType(e, "text/uri-list");
     const receiver = (target) => {
       for (let el = target; el && el !== root.parentNode; el = el.parentNode) {
         if (el._events && FILE_DROP_EVENTS.some((n) => el._events.has(n))) return el;
@@ -11721,7 +11723,7 @@ class Player {
       if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
     };
     const track = (e) => {
-      if (!hasFiles(e)) return;
+      if (!canDrop(e)) return;
       const el = receiver(e.target);
       clearTimeout(leaveTimer);
       leaveTimer = 0;
@@ -11729,7 +11731,7 @@ class Player {
         leave();
         current = el;
         if (el?._events.has("onFileDragEnter")) {
-          // Only the types: the browser keeps the files until the drop.
+          // Only the file types: the browser hides dragged files and links until the drop.
           const mimeTypes = [...e.dataTransfer.items].filter((i) => i.kind === "file").map((i) => i.type);
           this.fileDrop(el, 0, { mimeTypes, files: [] }, []);
         }
@@ -11744,12 +11746,12 @@ class Player {
     // A leave toward a child is followed at once by its enter: leave only
     // when none comes.
     root.addEventListener("dragleave", (e) => {
-      if (!hasFiles(e) || !current) return;
+      if (!canDrop(e) || !current) return;
       clearTimeout(leaveTimer);
       leaveTimer = setTimeout(leave, 50);
     });
     root.addEventListener("drop", (e) => {
-      if (!hasFiles(e)) return;
+      if (!canDrop(e)) return;
       const el = receiver(e.target);
       const target = current;
       clearTimeout(leaveTimer);
@@ -11758,6 +11760,23 @@ class Player {
       if (target && target !== el && target._events.has("onFileDragLeave")) this.event(target._id, "onFileDragLeave");
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
+      if (!hasFiles(e)) {
+        // Hover acceptance of `text/uri-list` is provisional because browsers
+        // hide drag data until drop; if no acceptable link survives Rust's
+        // `web_link`, an entered destination ends the drag with leave.
+        const links = e.dataTransfer.getData("text/uri-list")
+          .split(/\r?\n/)
+          .map((u) => u.trim())
+          .filter((u) => u && !u.startsWith("#"));
+        const entered = target === el && el._events.has("onFileDragLeave");
+        if (!links.length) {
+          if (entered) this.event(el._id, "onFileDragLeave");
+          return;
+        }
+        const [x, y] = this.point(e);
+        this.fileDrop(el, 1, entered ? { mimeTypes: [], x, y, files: [], links, entered: true } : { mimeTypes: [], x, y, files: [], links }, []);
+        return;
+      }
       // The items are only readable in this handler: keep the `File`s now.
       // Directories are left out (their `File` has no bytes to read).
       const files = [];

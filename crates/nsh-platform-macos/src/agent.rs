@@ -573,7 +573,6 @@ impl Native for MacNative {
     }
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
-        let (x, y) = (at.x.0, at.y.0);
         let target = self.target();
         let dropped = self.on_target(move |surface, _| {
             let root = (target != ROOT_ID)
@@ -584,13 +583,14 @@ impl Native for MacNative {
             // is picked again where the pointer is (a hover in this window
             // included), not in the main window.
             let pointer = crate::input::enter(surface, root);
-            let dropped = crate::file_drop::drop_uris(surface, x, y, uris);
+            let dropped = crate::file_drop::drop_test_urls(surface, at, uris);
             crate::input::enter(surface, pointer);
             dropped
         });
         match dropped {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => Err("no view there listens to `onFileDrop`".into()),
+            Some(Err(error)) => Err(error),
             None => Err("the window is gone".into()),
         }
     }

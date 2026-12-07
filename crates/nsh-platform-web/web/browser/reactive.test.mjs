@@ -1253,14 +1253,22 @@ test("touch handlers see the pointer fields on the event, touches and changedTou
   dispose();f.close();
 });
 
-test("native file drops preserve URIs and optional page position", { skip: !path }, async () => {
+test("native file drops preserve URIs, links and optional page position", { skip: !path }, async () => {
   const f = await fixture();
   try {
     const uris = ["file:///tmp/hello.txt", "file:///tmp/world.txt"];
     const mimeTypes = ["text/plain", "text/plain"];
     assert.deepEqual(f.fileDropEvents(), [
-      { uris, mimeTypes, files: [] },
-      { uris, mimeTypes, files: [], pagePosition: { x: 30, y: 40 } },
+      { uris, mimeTypes, files: [], links: [] },
+      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 } },
+      {
+        uris: ["file:///tmp/notes.pdf"],
+        mimeTypes: ["application/pdf", "image/png"],
+        files: [],
+        links: ["https://example.com/a.png", "http://example.org/page"],
+        pagePosition: { x: 12, y: 34 },
+      },
+      { uris: [], mimeTypes: ["text/plain"], files: [], links: [] },
     ]);
   } finally { f.close(); }
 });
