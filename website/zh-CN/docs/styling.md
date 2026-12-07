@@ -321,6 +321,10 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 `"clear"` 从背景获取的颜色更少。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。
 玻璃层随视图的尺寸和圆角更新。
 
+```tsx
+<View style={{ height: 80, borderRadius: 16, backdropFilter: "blur(12px)", glassEffect: "regular" }} />
+```
+
 玻璃不限于某种容器：任何视图都可以使用，窗口的侧栏可以，`Dialog`、`Sheet`、`Popover`、`HoverCard` 和菜单的面板也可以，
 通过它们的 `class` / `style` 或 `popupClass` / `popupStyle` 设置。超出窗口的弹出框在 macOS 上位于独立的面板中，
 仍然会透出窗口在它背后的内容。类名 `glass`、`glass-clear` 和 `glass-none` 设置 `glassEffect`（`"regular"`、
@@ -330,10 +334,6 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 <Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
   <Text>已与 3 人共享</Text>
 </Sheet>
-```
-
-```tsx
-<View style={{ height: 80, borderRadius: 16, backdropFilter: "blur(12px)", glassEffect: "regular" }} />
 ```
 
 `glassTintColor` 在 iOS 26 和 macOS 26 上给玻璃染色：`null`（或移除该键）恢复系统默认。

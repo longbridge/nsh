@@ -224,6 +224,9 @@ fn check(
     pump(800);
     let panel = view_with_id(id).unwrap();
     let glass_class = AnyClass::get(c"NSGlassEffectView");
+    if case == "popover" && panel.window().as_deref() == Some(window) {
+        failures.push(format!("{case}: the popup is not in a panel of its own"));
+    }
     if glass_class.is_some() && !has_glass(&panel) {
         failures.push(format!("{case}: no NSGlassEffectView in the panel"));
     }
