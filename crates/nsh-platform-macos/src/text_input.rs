@@ -1277,14 +1277,18 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     false
 }
 
+/// An unraised pad stays in the input's own content, including glass content.
+fn pad_is_home(input: &NshView, pad: &NSView) -> bool {
+    input.with_body(|body| crate::view::superview(pad).as_deref() == Some(body))
+}
+
 /// The input whose pad `view` is in (or is), when that pad is raised away
 /// from the input ([`place_pad`]).
 fn raised_input(view: &NSView) -> Option<NshView> {
     let mut at = Some(Retained::from(view));
     while let Some(ns) = at {
         if let Some(input) = pad_owner(&ns) {
-            let home = crate::view::superview(&ns).is_some_and(|s| *s == *input.ns());
-            return (!home).then_some(input);
+            return (!pad_is_home(&input, &ns)).then_some(input);
         }
         if crate::view::is_ours(&ns) {
             return None;
@@ -1299,7 +1303,7 @@ fn raised_input(view: &NSView) -> Option<NshView> {
 fn raised_editor(view: &NSView) -> Option<(NshView, Retained<NSView>)> {
     let input = NshView::from_ns(view)?;
     let pad = input.state().input.as_ref()?.pad.clone();
-    if crate::view::superview(&pad).is_some_and(|s| *s == *input.ns()) {
+    if pad_is_home(&input, &pad) {
         return None;
     }
     let editor = accessibility_element(&input);
@@ -4979,7 +4983,7 @@ fn place_pad(
             }
         } else {
             let frame = input.pad.frame();
-            let placed = crate::view::superview(&input.pad).as_deref() == Some(view.ns())
+            let placed = pad_is_home(view, &input.pad)
                 && frame.origin.x == bounds.origin.x.0 as CGFloat
                 && frame.origin.y == bounds.origin.y.0 as CGFloat
                 && frame.size.width == bounds.size.width.0 as CGFloat
