@@ -551,7 +551,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`SharedString`: the DOM's spelling for named keys, else the character the layout reports, its case kept), the
   physical `code` in the DOM's spelling (`"KeyA"`, `"ArrowLeft"`, `"NumpadEnter"`, `"ShiftLeft"`; `""` when the
   source has no genuine physical identity — GPUI's logical events, synthetic input — and never inferred from
-  `key`), modifiers, repeat and `default_prevented`. `default_prevented` is DOM-shaped observable state: the
+  `key`), modifiers, repeat, `default_prevented` and `cancelled` (set on `KeyUp` when the platform cancelled the
+  release, such as Android's `FLAG_CANCELED` or `onBackCancelled`). `default_prevented` is DOM-shaped observable state: the
   mounted capture rule's decision for that one transition, computed before the platform runs a default. It is not
   a veto a listener can cast: the UI thread never waits for JS or Rust callbacks, which are told afterwards, so
   GTK's propagation loop, AppKit's default handling and beep, Win32's `TranslateMessage` and `DefWindowProc`, and
@@ -582,7 +583,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   unknown code is never derived from the key code; `repeat` is `getRepeatCount() > 0`; and `default_prevented` is
   the rule `KeyCaptures.java` matched before Android's defaults. A system key (Back, Home, volume, media, camera,
   call) is never captured, not even by `all`, and is still notified; a `KeyUp` is notified at the focus that has it
-  now, even when the app's shortcuts owned the press.
+  now, even when the app's shortcuts owned the press or Android cancelled the release (`FLAG_CANCELED` / `onBackCancelled`,
+  which reports `cancelled: true` with `default_prevented: false`).
   The generated props are common host props, as `focusable` is: a `Scroll`, `List` or `Overlay` can listen or
   capture for a focused descendant with the same typed Rust and TSX interface as `View`.
 - **System UI**: the status bar follows UIKit, where the topmost view controller's `preferredStatusBarStyle` decides

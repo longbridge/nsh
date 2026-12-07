@@ -328,13 +328,14 @@ final class Native {
 
     /**
      * A hardware key went up: whether its release is consumed (the app's shortcuts held it, or a
-     * mounted rule captures it now). The raw {@code KeyUp} goes to {@code focusedId} when the
-     * current listeners/raw policy accept it ({@code 0}: a native child has the keys); a
-     * shortcut's release is still observed where the focus listens now. {@code time}: when it
-     * happened, as {@link #keyDown}'s.
+     * mounted rule captures a non-cancelled release now). The raw {@code KeyUp} goes to
+     * {@code focusedId} when the current listeners/raw policy accept it ({@code 0}: a native child
+     * has the keys); a shortcut's release or a cancelled release ({@code cancelled}: Android's
+     * {@code FLAG_CANCELED} or {@code onBackCancelled}) is still observed where the focus listens
+     * now. {@code time}: when it happened, as {@link #keyDown}'s.
      */
     static native boolean keyUp(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            long time, int focusedId, boolean defaultPrevented, boolean raw);
+            long time, int focusedId, boolean defaultPrevented, boolean cancelled, boolean raw);
 
     /**
      * A key with Control came as a shortcut first: whether the app's shortcuts take it. No raw
@@ -342,9 +343,6 @@ final class Native {
      */
     static native boolean keyShortcut(long handle, int keyCode, int unicode, int meta, int windowId,
             boolean control, boolean repeat, boolean editing);
-
-    /** A key's release was cancelled: forget it without a {@code KeyUp}; whether its press was taken. */
-    static native boolean keyCancel(long handle, int keyCode);
 
     /** The window lost the focus or the app went away: no held key has a release any more. */
     static native void keyReset(long handle);

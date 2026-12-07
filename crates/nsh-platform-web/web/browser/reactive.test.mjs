@@ -1506,6 +1506,7 @@ test("a key's payload carries the native host's fields, its time included", { sk
   try {
     assert.deepEqual(f.keyEvent(), {
       key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
+      cancelled: false,
       modifiers: { control: false, alt: false, shift: false, platform: false },
     });
   } finally { f.close(); }

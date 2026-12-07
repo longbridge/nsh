@@ -76,6 +76,12 @@ pub struct KeyEvent {
     /// before that is not taken out, a wait for the app's code after it
     /// still is.
     pub timestamp: f64,
+    /// Whether the platform cancelled this key release rather than ending
+    /// the press normally (for example Android's `FLAG_CANCELED` when a
+    /// system gesture or long-press took over the key, or `onBackCancelled`,
+    /// while the window stayed active). Always `false` on `on_key_down`,
+    /// and `false` on platforms that do not report cancelled key releases.
+    pub cancelled: bool,
 }
 
 impl Default for KeyEvent {
@@ -88,6 +94,7 @@ impl Default for KeyEvent {
             repeat: false,
             default_prevented: false,
             timestamp: 0.0,
+            cancelled: false,
         }
     }
 }
@@ -103,6 +110,7 @@ impl PartialEq for KeyEvent {
             && self.repeat == other.repeat
             && self.default_prevented == other.default_prevented
             && self.timestamp.to_bits() == other.timestamp.to_bits()
+            && self.cancelled == other.cancelled
     }
 }
 
@@ -192,7 +200,10 @@ mod tests {
         assert_eq!(event.key.as_str(), "Unidentified");
         assert_eq!(event.code.as_str(), "");
         assert_eq!(event.modifiers, Modifiers::default());
-        assert!(!event.repeat && !event.default_prevented);
+        assert!(!event.repeat && !event.default_prevented && !event.cancelled);
+        let mut cancelled = KeyEvent::default();
+        cancelled.cancelled = true;
+        assert_ne!(event, cancelled);
     }
 
     #[test]
