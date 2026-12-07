@@ -822,16 +822,28 @@ impl CoreTextEngine {
             unsafe { kCTParagraphStyleAttributeName },
             paragraph.as_ref(),
         );
+        // Only where the language changes the glyphs or line breaking:
+        // CoreText opens a line break iterator per line in tagged text
+        // (`nsh_platform_apple::core_text::language_ranges`).
         if let Some(locale) = text.locale {
             let language = CFString::from_str(locale.as_str());
-            set(
-                CFRange {
-                    location: 0,
-                    length,
-                },
-                unsafe { kCTLanguageAttributeName },
-                language.as_ref(),
-            );
+            for range in
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
+            {
+                let end = (range.end as CFIndex).min(length);
+                let location = range.start as CFIndex;
+                if location >= end {
+                    break;
+                }
+                set(
+                    CFRange {
+                        location,
+                        length: end - location,
+                    },
+                    unsafe { kCTLanguageAttributeName },
+                    language.as_ref(),
+                );
+            }
         }
         for span in &text.spans {
             let range = CFRange {

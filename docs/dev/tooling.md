@@ -1279,6 +1279,18 @@ binary that links it. The declarations are read once per workspace and set of tr
 a development session restarts (`module_meta::clear_cache`); a failed reading fails the build rather
 than linking without what a crate needs.
 
+For iOS Simulator triples (`aarch64-apple-ios-sim` and `x86_64-apple-ios`, never physical iOS devices
+or Mac Catalyst), `RustApp::build_with` also writes `simulator.xcent` beside the generated `build.rs`
+and links it into Mach-O `__TEXT,__entitlements` via `-Xlinker -sectcreate`, matching Xcode's simulated
+entitlements. The plist unifies `application-identifier` (`FAKETEAMID.<bundle_id>`), default or merged
+`keychain-access-groups`, `nsh.json` `ios.entitlements` (and crate `ios.entitlements` plus `links`
+associated domains for packaged apps), so Rust crates and `nshm` using Apple Keychain work without
+`-34018` (`errSecMissingEntitlement`). Because the unified entitlements live in `__TEXT,__entitlements`,
+`nsh run` and `nsh package --target ios-simulator` ad-hoc sign `RustApp`-linked simulator bundles
+without `codesign --entitlements`, avoiding both split-brain entitlements and Apple Silicon AMFI
+launch rejections on restricted keys. Prebuilt pure-TSX simulator binaries (which have no app Rust
+code and cannot call Keychain directly) continue using the prebuilt runtime and ad-hoc signing.
+
 ## Finding the runtimes
 
 The CLI finds prebuilt runtimes next to itself (`bin/../runtime`, the distribution layout) or, in a checkout, in
