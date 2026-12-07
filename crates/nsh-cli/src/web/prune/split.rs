@@ -1282,10 +1282,7 @@ mod tests {
         let wasm = std::fs::read(path).expect("the linkable runtime");
         let exports = super::super::exports(&wasm).unwrap();
         let woff = "nsh_feature_woff";
-        assert!(
-            exports.iter().any(|e| e == woff),
-            "the runtime has no {woff}"
-        );
+        assert!(exports.iter().any(|e| e == woff), "the runtime has no {woff}");
         let main: Vec<&str> = exports
             .iter()
             .map(String::as_str)
