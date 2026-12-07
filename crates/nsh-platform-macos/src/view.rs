@@ -2246,7 +2246,9 @@ impl NshView {
     /// frame, a bare style, events, props or accessibility comes for it
     /// ([`NshView::ensure_backed`]).
     pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
-        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+        // Local bench (#2066): NSH_BENCH_EAGER_LAYER=1 makes it as before.
+        let eager = std::env::var_os("NSH_BENCH_EAGER_LAYER").is_some();
+        Self::new_with(mtm, id, kind, kind == ViewKind::View && !eager)
     }
 
     /// Gives it its backing layer if it was made without one, with what
