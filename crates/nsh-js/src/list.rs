@@ -134,6 +134,11 @@ struct ListData {
     node: JsValue,
     /// The items memo (`props.each`), which the cells' items read.
     items: JsValue,
+    /// Length and array kind already validated for the current committed `each`
+    /// snapshot, so the next update never re-reads `old.length` or inspects a
+    /// revoked non-array source proxy.
+    last_len: i64,
+    last_is_array: bool,
     /// How the items changed, for the core.
     diffs: Vec<Rc<ListDiff>>,
     /// The owner the list was made under: cells are made as its roots.
@@ -266,19 +271,29 @@ fn is_js_array(cx: *mut JsContext, value: JsValue) -> Result<bool, JsValue> {
 
 /// Immutable indexed sources expose their length without reading any rows.
 fn source_length(cx: *mut JsContext, source: JsValue) -> Result<i64, JsValue> {
+    // SAFETY: inline tag check on a live value.
+    if unsafe { qjs::JS_IsException(source) } {
+        return Err(source);
+    }
+    let is_array = is_js_array(cx, source)?;
+    source_length_with_kind(cx, source, is_array)
+}
+
+fn source_length_with_kind(
+    cx: *mut JsContext,
+    source: JsValue,
+    is_array: bool,
+) -> Result<i64, JsValue> {
     // SAFETY: reads and conversions of values owned by the caller or guards.
     unsafe {
-        if qjs::JS_IsException(source) {
-            return Err(source);
-        }
-        if qjs::JS_IsArray(source) {
-            let mut len: i64 = 0;
-            if qjs::JS_GetLength(cx, source, &mut len) != 0 {
-                return Err(qjs::JS_EXCEPTION);
+        if is_array {
+            if qjs::JS_IsArray(source) {
+                let mut len: i64 = 0;
+                if qjs::JS_GetLength(cx, source, &mut len) != 0 {
+                    return Err(qjs::JS_EXCEPTION);
+                }
+                return Ok(len);
             }
-            return Ok(len);
-        }
-        if is_js_array(cx, source)? {
             let value = Guard(cx, get(cx, source, "length"));
             if qjs::JS_IsException(value.1) {
                 return Err(value.1);
@@ -333,10 +348,14 @@ fn source_length(cx: *mut JsContext, source: JsValue) -> Result<i64, JsValue> {
 }
 
 /// Validates and returns an optional `spliceFrom` method on a non-array source.
-fn source_splice_fn(cx: *mut JsContext, source: JsValue) -> Result<Option<Guard>, JsValue> {
+fn source_splice_fn(
+    cx: *mut JsContext,
+    source: JsValue,
+    is_array: bool,
+) -> Result<Option<Guard>, JsValue> {
     // SAFETY: reads and type checks on a live object owned by the caller.
     unsafe {
-        if is_js_array(cx, source)? || !qjs::JS_IsObject(source) {
+        if is_array || !qjs::JS_IsObject(source) {
             return Ok(None);
         }
         let diff = Guard(cx, get(cx, source, "spliceFrom"));
@@ -485,6 +504,8 @@ pub(crate) fn render(cx: *mut JsContext, props: JsValue) -> Result<JsValue, JsVa
         props: unsafe { qjs::JS_DupValue(cx, props) },
         node: unsafe { qjs::JS_DupValue(cx, node) },
         items: UNDEFINED,
+        last_len: 0,
+        last_is_array: false,
         diffs: Vec::new(),
         owner: reactive::current_owner(cx),
         cells: Vec::new(),
@@ -695,25 +716,28 @@ unsafe extern "C" fn items_run(
             return next;
         }
         let next = Guard(cx, next);
-        let next_len = match source_length(cx, next.1) {
+        let next_is_array = match is_js_array(cx, next.1) {
+            Ok(is_array) => is_array,
+            Err(error) => return error,
+        };
+        let next_len = match source_length_with_kind(cx, next.1, next_is_array) {
             Ok(len) => len,
             Err(error) => return error,
         };
-        let splice_fn = match source_splice_fn(cx, next.1) {
+        let splice_fn = match source_splice_fn(cx, next.1, next_is_array) {
             Ok(diff) => diff,
             Err(error) => return error,
         };
-        let old_len = match source_length(cx, old) {
-            Ok(len) => len,
-            Err(error) => return error,
-        };
+        let mut id = 0f64;
+        qjs::JS_ToFloat64(cx, &mut id, list);
+        let list_id = id as NodeId;
+        let (old_len, old_is_array) = lists(cx)
+            .map
+            .borrow()
+            .get(&list_id)
+            .map_or((0, false), |d| (d.last_len, d.last_is_array));
         let computed_diff = if old_len > 0 {
-            let both_arrays = match is_js_array(cx, old)
-                .and_then(|old_arr| is_js_array(cx, next.1).map(|next_arr| old_arr && next_arr))
-            {
-                Ok(both) => both,
-                Err(error) => return error,
-            };
+            let both_arrays = old_is_array && next_is_array;
             let (diff, changed) = if both_arrays {
                 let max = old_len.min(next_len);
                 // With a `keyExtractor`, rows are the same when their keys
@@ -868,20 +892,24 @@ unsafe extern "C" fn items_run(
         } else {
             None
         };
-        if let Some(diff) = computed_diff {
-            let mut id = 0f64;
-            qjs::JS_ToFloat64(cx, &mut id, list);
-            let indices: Vec<JsValue> = match lists(cx).map.borrow_mut().get_mut(&(id as NodeId)) {
-                Some(d) => {
-                    d.diffs.push(Rc::clone(&diff));
+        let indices: Vec<JsValue> = match lists(cx).map.borrow_mut().get_mut(&list_id) {
+            Some(d) => {
+                d.last_len = next_len;
+                d.last_is_array = next_is_array;
+                if let Some(diff) = &computed_diff {
+                    d.diffs.push(Rc::clone(diff));
                     d.cells
                         .iter()
                         .flatten()
                         .map(|c| qjs::JS_DupValue(cx, c.index))
                         .collect()
+                } else {
+                    Vec::new()
                 }
-                None => Vec::new(),
-            };
+            }
+            None => Vec::new(),
+        };
+        if let Some(diff) = computed_diff {
             // Where each cell's row is now (a removed row's cell keeps
             // its index until it is bound), found for all the cells in
             // one pass over the runs: after a sort there is a run per row.
@@ -4089,6 +4117,186 @@ mod tests {
         assert!(
             host.eval_script("retry-sent", "delivered.join('|') === 'r1,r2'")
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn replacing_closed_or_revoked_previous_source_does_not_freeze_list() {
+        let mut host = Host::with_options(HostOptions::default()).unwrap();
+        let errors: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let sink = errors.clone();
+        host.set_error_handler(Box::new(move |err| {
+            sink.lock().unwrap().push(err.to_string());
+        }));
+        host.eval_source(
+            r#"
+            import { List, Text, signal, mount } from "nsh";
+            let closed = false;
+            const initial = {
+                get length() {
+                    if (closed) throw new Error("source closed");
+                    return 2;
+                },
+                at(i) {
+                    if (closed) throw new Error("source closed");
+                    return i === 0 ? "old0" : "old1";
+                },
+            };
+            const rows = signal(initial);
+            globalThis.closeSource = () => { closed = true; };
+            globalThis.setRows = next => rows.set(next);
+            globalThis.seen = [];
+            mount(() => List({
+                get each() { return rows(); },
+                children: (item, index) => Text({
+                    get children() {
+                        const v = index() + ":" + item();
+                        seen.push(v);
+                        return v;
+                    },
+                }),
+            }));
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        host.bind_list(list, &[(0, 0)]);
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            host.eval_script("bound-initial", "seen[seen.length - 1] === '0:old0'")
+                .unwrap()
+        );
+
+        // A rejected spliceFrom must not corrupt the cached previous length/kind.
+        assert!(
+            host.eval_script(
+                "rejected-splice",
+                r#"(() => {
+                    try {
+                        setRows({
+                            length: 5,
+                            at: i => "bad" + i,
+                            spliceFrom() { throw new Error("splice boom"); },
+                        });
+                        return false;
+                    } catch (e) {
+                        return /splice boom/.test(String(e));
+                    }
+                })()"#,
+            )
+            .unwrap()
+        );
+        ops.clear();
+        host.take_ops(&mut ops);
+
+        // Close the previous snapshot (both length and at throw), then replace with arrays.
+        assert!(
+            host.eval_script("close-and-replace-1", "closeSource(); setRows(['a']); true")
+                .unwrap()
+        );
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert_eq!(diffs(&ops), vec![ListDiff::splice(2, 0, 2, 1)]);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: Prop::Count(1),
+                ..
+            }
+        )));
+        assert!(
+            host.eval_script("cell-updated-a", "seen[seen.length - 1] === '0:a'")
+                .unwrap()
+        );
+
+        assert!(
+            host.eval_script("replace-2", "setRows(['a', 'b', 'c']); true")
+                .unwrap()
+        );
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert_eq!(diffs(&ops), vec![ListDiff::splice(1, 1, 0, 2)]);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: Prop::Count(3),
+                ..
+            }
+        )));
+
+        // A revoked Proxy source must also transition cleanly without Array.isArray(old)
+        // or old.length throwing, including when spliceFrom shifts live cells.
+        assert!(
+            host.eval_script(
+                "install-revoked-proxy",
+                r#"(() => {
+                    const { proxy, revoke } = Proxy.revocable(
+                        { length: 2, at: i => i === 0 ? "p0" : "p1" },
+                        {},
+                    );
+                    globalThis.revokedPrev = proxy;
+                    globalThis.revokePrev = revoke;
+                    setRows(proxy);
+                    return true;
+                })()"#,
+            )
+            .unwrap()
+        );
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert_eq!(diffs(&ops), vec![ListDiff::splice(3, 0, 3, 2)]);
+        assert!(
+            host.eval_script("cell-proxy-0", "seen[seen.length - 1] === '0:p0'")
+                .unwrap()
+        );
+
+        assert!(
+            host.eval_script(
+                "revoke-and-prepend",
+                r#"(() => {
+                    revokePrev();
+                    const prevRef = revokedPrev;
+                    const items = ["n0", "n1", "p0", "p1"];
+                    setRows({
+                        length: items.length,
+                        at: i => items[i],
+                        spliceFrom(prev) { return prev === prevRef ? [0, 0, 2] : undefined; },
+                    });
+                    return true;
+                })()"#,
+            )
+            .unwrap()
+        );
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert_eq!(diffs(&ops), vec![ListDiff::splice(2, 0, 0, 2)]);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: Prop::Count(4),
+                ..
+            }
+        )));
+        assert!(
+            host.eval_script("cell-shifted", "seen[seen.length - 1] === '2:p0'")
+                .unwrap()
+        );
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "{:?}",
+            errors.lock().unwrap()
         );
     }
 

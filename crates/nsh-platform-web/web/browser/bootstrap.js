@@ -2281,8 +2281,8 @@
 	]);
 	const MAX_SOURCE_LENGTH = 4194304;
 	const isObject = (value) => value !== null && (typeof value === "object" || typeof value === "function");
-	const sourceLength = (source) => {
-		if (Array.isArray(source)) {
+	const sourceLength = (source, isArray = Array.isArray(source)) => {
+		if (isArray) {
 			const count = source.length;
 			if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 4294967295) throw new RangeError("List array length must be an integer between 0 and 4294967295");
 			return count;
@@ -2293,8 +2293,8 @@
 		if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > MAX_SOURCE_LENGTH) throw new RangeError("List source length must be an integer between 0 and 4194304");
 		return count;
 	};
-	const sourceSpliceFn = (source) => {
-		if (Array.isArray(source) || !isObject(source)) return void 0;
+	const sourceSpliceFn = (source, isArray = Array.isArray(source)) => {
+		if (isArray || !isObject(source)) return void 0;
 		const diff = source.spliceFrom;
 		if (diff !== void 0 && typeof diff !== "function") throw new TypeError("List source spliceFrom must be a function");
 		return diff;
@@ -2339,7 +2339,9 @@
 				extras: [],
 				latest: [-1, -1],
 				reported: [-1, -1],
-				timer: null
+				timer: null,
+				lastLen: 0,
+				lastIsArray: false
 			};
 			lists.set(id, state);
 			reactive.cleanup(() => {
@@ -2360,12 +2362,14 @@
 			state.items = reactive.computed((previous) => {
 				const next = props.each, old = previous;
 				if (old === next) return next;
-				const nextLen = sourceLength(next);
-				const spliceFn = sourceSpliceFn(next);
-				const oldLen = sourceLength(old);
+				const nextIsArray = Array.isArray(next);
+				const nextLen = sourceLength(next, nextIsArray);
+				const spliceFn = sourceSpliceFn(next, nextIsArray);
+				const oldLen = state.lastLen, oldIsArray = state.lastIsArray;
+				let splice = null;
 				if (oldLen > 0) {
 					let at, removed, inserted;
-					if (Array.isArray(old) && Array.isArray(next)) {
+					if (oldIsArray && nextIsArray) {
 						let start = 0, end = oldLen, nextEnd = nextLen;
 						const keyed = typeof props.keyExtractor === "function";
 						const same = (i, j) => {
@@ -2386,12 +2390,18 @@
 						removed = end - start;
 						inserted = nextEnd - start;
 					} else [at, removed, inserted] = reactive.untracked(() => indexedSplice(old, next, spliceFn, oldLen, nextLen));
-					if (removed !== 0 || inserted !== 0) {
-						splices.push([
-							at,
-							removed,
-							inserted
-						]);
+					if (removed !== 0 || inserted !== 0) splice = [
+						at,
+						removed,
+						inserted
+					];
+				}
+				if (lists.get(id) === state) {
+					state.lastLen = nextLen;
+					state.lastIsArray = nextIsArray;
+					if (splice) {
+						splices.push(splice);
+						const [at, removed, inserted] = splice;
 						const tail = at + removed, shift = inserted - removed;
 						reactive.untracked(() => {
 							for (const cell of state.cells.values()) {

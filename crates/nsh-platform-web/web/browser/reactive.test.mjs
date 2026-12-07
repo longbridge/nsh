@@ -1179,6 +1179,72 @@ test("readonly list sources bind lazily, replace without scanning keys, and supp
   dom.event(values.nodeIds.get(rNode), "onViewableItemsChange", { first: 0, last: 0 });
   assert.deepEqual(receivers, [["key", true, "x"], ["view", true, 1]]);
   rDispose();
+  // Replacing a closed source (length/at throw) or a revoked Proxy source must not freeze the list.
+  const recSplices = [], recCounts = [];
+  const recDom = {
+    ...dom,
+    rt: {
+      ...dom.rt,
+      prop(target, key, value) {
+        if (key === "splice") recSplices.push(value);
+        if (key === "count") recCounts.push(value);
+        return dom.rt.prop(target, key, value);
+      },
+    },
+  };
+  const recLists = createLists(invoke, values, api, recDom, () => true, () => {});
+  let closed = false;
+  const closedPrev = {
+    get length() { if (closed) throw new Error("source closed"); return 2; },
+    at(i) { if (closed) throw new Error("source closed"); return i === 0 ? "old0" : "old1"; },
+  };
+  const recoverySrc = api.signal(closedPrev);
+  const recoverySeen = [];
+  let recNode, recDispose;
+  api.root(stop => {
+    recDispose = stop;
+    recNode = recLists.render({
+      get each() { return recoverySrc(); },
+      children: (item, index) => {
+        api.renderEffect(() => { recoverySeen.push(index() + ":" + item()); });
+        return null;
+      },
+    });
+  });
+  const recId = values.nodeIds.get(recNode);
+  recLists.bind(recId, [[0, 0]]);
+  assert.equal(recoverySeen.at(-1), "0:old0");
+  // Rejected spliceFrom keeps previous length/kind intact.
+  assert.throws(() => recoverySrc.set({ length: 5, at: i => "bad" + i, spliceFrom() { throw new Error("splice boom"); } }), /splice boom/);
+  recSplices.length = 0;
+  recCounts.length = 0;
+  closed = true;
+  recoverySrc.set(["a"]);
+  assert.deepEqual(recSplices, [[0, 2, 1]]);
+  assert.deepEqual(recCounts, [1]);
+  assert.equal(recoverySeen.at(-1), "0:a");
+  recSplices.length = 0;
+  recCounts.length = 0;
+  recoverySrc.set(["a", "b", "c"]);
+  assert.deepEqual(recSplices, [[1, 0, 2]]);
+  assert.deepEqual(recCounts, [3]);
+  // Revoked Proxy previous source recovers cleanly including spliceFrom cell shift.
+  const { proxy: revProxy, revoke: revokeSrc } = Proxy.revocable({ length: 2, at: i => i === 0 ? "p0" : "p1" }, {});
+  recoverySrc.set(revProxy);
+  assert.equal(recoverySeen.at(-1), "0:p0");
+  recSplices.length = 0;
+  recCounts.length = 0;
+  revokeSrc();
+  const prepended = ["n0", "n1", "p0", "p1"];
+  recoverySrc.set({
+    length: prepended.length,
+    at: i => prepended[i],
+    spliceFrom(prev) { return prev === revProxy ? [0, 0, 2] : undefined; },
+  });
+  assert.deepEqual(recSplices, [[0, 0, 2]]);
+  assert.deepEqual(recCounts, [4]);
+  assert.equal(recoverySeen.at(-1), "2:p0");
+  recDispose();
   dispose();
   close();
 });

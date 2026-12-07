@@ -6,8 +6,8 @@ const own = new Set([...itemsProps.filter(k => !["stickyHeaderIndices", "viewabi
 // in nsh-core) so a constant-sized JS snapshot cannot trigger multi-GiB native allocations.
 const MAX_SOURCE_LENGTH = 4194304;
 const isObject = value => value !== null && (typeof value === "object" || typeof value === "function");
-const sourceLength = source => {
-  if (Array.isArray(source)) {
+const sourceLength = (source, isArray = Array.isArray(source)) => {
+  if (isArray) {
     const count = source.length;
     if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 0xffffffff) {
       throw new RangeError("List array length must be an integer between 0 and 4294967295");
@@ -22,8 +22,8 @@ const sourceLength = source => {
   }
   return count;
 };
-const sourceSpliceFn = source => {
-  if (Array.isArray(source) || !isObject(source)) return undefined;
+const sourceSpliceFn = (source, isArray = Array.isArray(source)) => {
+  if (isArray || !isObject(source)) return undefined;
   const diff = source.spliceFrom;
   if (diff !== undefined && typeof diff !== "function") {
     throw new TypeError("List source spliceFrom must be a function");
@@ -54,7 +54,7 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
   const remove = (parent, entry) => { invoke(306, [parent, entry.node]); entry.dispose(); };
   const render = (props = {}) => {
     const node = rt.element("list"), id = values.nodeIds.get(node);
-    const state = { node, props, owner: reactive.getOwner(), cells: new Map(), extras: [], latest: [-1, -1], reported: [-1, -1], timer: null };
+    const state = { node, props, owner: reactive.getOwner(), cells: new Map(), extras: [], latest: [-1, -1], reported: [-1, -1], timer: null, lastLen: 0, lastIsArray: false };
     lists.set(id, state);
     reactive.cleanup(() => {
       lists.delete(id); clearTimeout(state.timer);
@@ -70,12 +70,14 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
     state.items = reactive.computed(previous => {
       const next = props.each, old = previous;
       if (old === next) return next;
-      const nextLen = sourceLength(next);
-      const spliceFn = sourceSpliceFn(next);
-      const oldLen = sourceLength(old);
+      const nextIsArray = Array.isArray(next);
+      const nextLen = sourceLength(next, nextIsArray);
+      const spliceFn = sourceSpliceFn(next, nextIsArray);
+      const oldLen = state.lastLen, oldIsArray = state.lastIsArray;
+      let splice = null;
       if (oldLen > 0) {
         let at, removed, inserted;
-        if (Array.isArray(old) && Array.isArray(next)) {
+        if (oldIsArray && nextIsArray) {
           let start = 0, end = oldLen, nextEnd = nextLen;
           const keyed = typeof props.keyExtractor === "function";
           const same = (i, j) => {
@@ -92,8 +94,14 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
         } else {
           [at, removed, inserted] = reactive.untracked(() => indexedSplice(old, next, spliceFn, oldLen, nextLen));
         }
-        if (removed !== 0 || inserted !== 0) {
-          splices.push([at, removed, inserted]);
+        if (removed !== 0 || inserted !== 0) splice = [at, removed, inserted];
+      }
+      if (lists.get(id) === state) {
+        state.lastLen = nextLen;
+        state.lastIsArray = nextIsArray;
+        if (splice) {
+          splices.push(splice);
+          const [at, removed, inserted] = splice;
           const tail = at + removed, shift = inserted - removed;
           reactive.untracked(() => { for (const cell of state.cells.values()) { const i = cell.index(); if (i >= tail) cell.index.set(i + shift); } });
         }
