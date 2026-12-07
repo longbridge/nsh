@@ -195,12 +195,14 @@ pub(crate) fn full_screen_target(surface: &Surface, host: HWND) -> Option<HWND> 
     full_screen_eligible(hwnd).then_some(hwnd)
 }
 
-/// Whether F11 may take `hwnd` to full screen: an enabled, shown top-level
+/// Whether F11 or the menu's full screen item
+/// ([`MenuRole::ToggleFullScreen`](nsh_core::desktop::MenuRole)) may take
+/// `hwnd` to full screen: an enabled, shown top-level
 /// window the app lets be resized and maximized (not a dialog, a panel or
 /// a popup, unless the app made it maximizable, nor a window a modal one
 /// disabled). One already in full screen and still shown may always go
 /// back.
-fn full_screen_eligible(hwnd: HWND) -> bool {
+pub(crate) fn full_screen_eligible(hwnd: HWND) -> bool {
     // SAFETY: plain queries; a window that is gone is neither.
     let shown = unsafe {
         IsWindowEnabled(hwnd).as_bool()
@@ -2016,9 +2018,29 @@ mod tests {
     /// disabled parent nor a sibling.
     #[test]
     fn f11_toggles_the_window_the_key_went_to() {
+        check_f11(false);
+    }
+
+    /// The same with a menu whose full screen item has F11 too: it does not
+    /// take the key the window's shortcut left to the app.
+    #[test]
+    fn f11_in_a_dialog_is_not_the_menus_either() {
+        check_f11(true);
+    }
+
+    fn check_f11(menu: bool) {
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         crate::app::install_shortcuts(&app);
         let surface = app.surface();
+        if menu {
+            use nsh_core::desktop::{Key, MenuRole, Shortcut};
+            set_menu(
+                surface,
+                "View",
+                MenuRole::ToggleFullScreen,
+                Shortcut::key(Key::F(11)),
+            );
+        }
         let host = app.hwnd();
         let other = open_test_window(surface, 7, None);
         let parent = open_test_window(surface, 8, None);
@@ -2475,34 +2497,47 @@ mod tests {
     /// The application menu of `surface`: a File menu whose one item is
     /// Close, with Ctrl+W.
     fn set_file_menu(surface: &Rc<Surface>) {
+        use nsh_core::desktop::{Key, MenuRole, Shortcut};
+        let ctrl_w = Shortcut {
+            ctrl: true,
+            ..Shortcut::key(Key::Char('w'))
+        };
+        set_menu(surface, "File", MenuRole::Close, ctrl_w);
+    }
+
+    /// The application menu of `surface`: a menu `label` whose one item has
+    /// `role` and `shortcut`.
+    fn set_menu(
+        surface: &Rc<Surface>,
+        label: &str,
+        role: nsh_core::desktop::MenuRole,
+        shortcut: nsh_core::desktop::Shortcut,
+    ) {
         use nsh_core::{
-            desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut},
+            desktop::{MenuAction, MenuItem},
             keymap::When,
         };
-        let close = MenuItem::Action(MenuAction {
+        let item = MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: Some(Shortcut {
-                ctrl: true,
-                ..Shortcut::key(Key::Char('w'))
-            }),
+            shortcut: Some(shortcut),
             enabled: true,
             checked: None,
-            role: Some(MenuRole::Close),
+            role: Some(role),
             when: When::Auto,
             icon: None,
             symbol: None,
             destructive: false,
         });
-        let file = MenuItem::Submenu {
-            label: "File".into(),
+        let menu = MenuItem::Submenu {
+            label: label.into(),
             enabled: true,
-            items: vec![close],
+            items: vec![item],
             icon: None,
             symbol: None,
             inline: false,
         };
-        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![file].into())));
+        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![menu].into())));
     }
 
     /// The menu bar `hwnd` shows (null for none).
