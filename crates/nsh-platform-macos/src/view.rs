@@ -2265,9 +2265,10 @@ impl NshView {
             // later takes them from there).
             let host = self.ns().layer();
             crate::surface::quiet(|| {
-                // SAFETY: a main-thread read of the box's sublayers.
+                // SAFETY: a main-thread read of the box's sublayers. Copied
+                // first: moving one out of the box mutates the array.
                 if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
-                    for leaf in leaves.iter() {
+                    for leaf in leaves.to_vec() {
                         host.addSublayer(&leaf);
                     }
                 }
