@@ -32,6 +32,59 @@ impl NativeComponent for Square {
     }
 }
 
+/// A native component that only shows a picture under the app's own
+/// controls: it leaves the pointer to nsh.
+struct Screen;
+
+impl NativeComponent for Screen {
+    fn render(&mut self, _: &mut Window, _: &mut GpuiApp) -> Option<AnyElement> {
+        Some(div().size_full().into_any_element())
+    }
+
+    fn takes_pointer(&self) -> bool {
+        false
+    }
+
+    fn set_prop(
+        &mut self,
+        _: &str,
+        _: Option<&serde_json::Value>,
+        _: &mut Window,
+        _: &mut GpuiApp,
+    ) {
+    }
+}
+
+/// A view laid over each component that records its presses: over a
+/// `Square` (which takes the pointer), then over a `Screen` (which does not).
+const OVERLAYS_ON_COMPONENTS: &str = r#"
+import { mount, nativeComponent, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+const Square = nativeComponent<{}, {}>("test.square", { props: [], events: [] });
+const Screen = nativeComponent<{}, {}>("test.screen", { props: [], events: [] });
+const cover = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
+
+function App() {
+  const text = signal("none");
+  const pressed = (name: string) => text.set(`${text()} ${name}`);
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ height: 40 }}>
+        <Square style={{ flex: 1 }} />
+        <View focusable={false} onPress={() => pressed("square")} style={cover} />
+      </View>
+      <View style={{ height: 40 }}>
+        <Screen style={{ flex: 1 }} />
+        <View focusable={false} onPress={() => pressed("screen")} style={cover} />
+      </View>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
 /// A component and, after it, a focused field.
 const FIELD_AFTER_COMPONENT: &str = r#"
 import { mount, signal, View } from "nsh";
@@ -293,6 +346,7 @@ fn windows(cx: &mut TestAppContext) {
     plain_js_root_respects_inline_opt_in(cx);
     crate::surface::tests::committed_content_height_reaches_host_observers(cx);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
+    views_over_a_component_that_leaves_the_pointer_take_presses(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
@@ -356,6 +410,28 @@ fn keys_reach_the_fields_of_a_surface_showing_a_native_component(cx: &mut TestAp
     wait_for(&view, cx, "bc");
     cx.simulate_keystrokes("right shift-right backspace");
     wait_for(&view, cx, "b");
+}
+
+fn views_over_a_component_that_leaves_the_pointer_take_presses(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", OVERLAYS_ON_COMPONENTS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| {
+        view.register_component("test.square", Rc::new(|_| Box::new(Square)));
+        view.register_component("test.screen", Rc::new(|_| Box::new(Screen)));
+        view.load(App::Js(Bundle::source(code)));
+    });
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
+    // The square keeps its box: the view over it hears nothing. The
+    // screen leaves its box to nsh: the view over it is pressed.
+    for top in [20.0, 60.0] {
+        cx.simulate_click(
+            gpui::point(gpui::px(x + 20.0), gpui::px(y + top)),
+            gpui::Modifiers::default(),
+        );
+    }
+    wait_for(&view, cx, "none screen");
 }
 
 mod captured_keys {
