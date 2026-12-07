@@ -42,6 +42,8 @@ mod fitting_input;
 mod focus_selection;
 #[cfg(target_os = "macos")]
 mod fps_collapse;
+#[cfg(target_os = "macos")]
+mod glass_overlays;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod gpu_view;
 #[cfg(target_os = "macos")]
@@ -293,6 +295,8 @@ fn main() {
                 fps_collapse::run();
             } else if std::env::var_os("NSH_SCALED_INPUT_CHECK_ONLY").is_some() {
                 scaled_input::run();
+            } else if std::env::var_os("NSH_GLASS_OVERLAYS_CHECK_ONLY").is_some() {
+                glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
                 popover_input::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
