@@ -618,7 +618,7 @@ export interface MouseEvent {
   pressedButton: MouseButton | null;
   /** The button that changed at this event: the released one on `onMouseUp`, `null` on a move. */
   button: MouseButton | null;
-  /** `"mouse"`, or `"pen"` for a pen over a tablet. */
+  /** `"mouse"`, or `"pen"` for a pen over a tablet; `"touch"` for a hover Android reports with a finger. */
   pointerType: PointerType;
   /** How hard it presses, 0 to 1 (`PointerEvent.pressure`): 0.5 with a button down and 0 without on a device without pressure. */
   pressure: number;

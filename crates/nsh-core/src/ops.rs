@@ -523,7 +523,8 @@ pub struct MouseEvent {
     /// The button that changed at this event: the released one on
     /// [`EventKind::MouseUp`], none on a move.
     pub button: Option<MouseButton>,
-    /// What the pointer is: the mouse, or a pen over a tablet.
+    /// What the pointer is: the mouse, or a pen over a tablet (on Android
+    /// also a finger, for a hover the system reports with one).
     pub pointer_type: PointerType,
     /// How hard the pointer presses, from 0 to 1, as the DOM's
     /// `PointerEvent.pressure`: 0.5 with a button down and 0 without on a
