@@ -84,6 +84,12 @@ final class StackBox extends FrameLayout implements Node {
         return id;
     }
 
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
     int depth() {
         return shown.size();
     }

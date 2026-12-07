@@ -906,6 +906,7 @@ final class Mounter {
                         }
                     }
                 }, (image, error) -> placeholderDone(self[0], image));
+                self[0].mounter = this;
                 v = self[0];
                 break;
             }
@@ -1619,6 +1620,17 @@ final class Mounter {
         });
         keyframeAnimators.put(id, a);
         a.start();
+        if (v instanceof Node) keyframeVisibility(id, v.isShown() && v.getWindowVisibility() == View.VISIBLE);
+    }
+
+    void keyframeVisibility(int id, boolean visible) {
+        ValueAnimator animator = keyframeAnimators.get(id);
+        if (animator == null || animator.getRepeatCount() != ValueAnimator.INFINITE) return;
+        if (visible && animator.isPaused()) {
+            animator.resume();
+        } else if (!visible && !animator.isPaused()) {
+            animator.pause();
+        }
     }
 
     // --- Interaction states (`active:`, `hover:`, `focus:`) ---------------

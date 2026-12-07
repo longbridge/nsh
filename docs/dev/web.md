@@ -989,7 +989,9 @@ browsers' touches into what phones report:
   the raw string as `check_address` does before resolving, in the app's realm). `setUrl` / `set_app_url` reach the
   root as `Command::SetAppUrl` (the core sends it to every platform: iOS and macOS hand it off, `embedding.md`), and `setPageUrl` keeps the URL in `pageUrl` when the app is the page.
   `syncHistory` applies it last, with `history.replaceState(history.state, "", url)`, after pushing the entries of
-  the turn's pages, so the address lands on the new top entry; while a `history.go` of its own is in flight
+  the turn's pages, so the address lands on the new top entry. The entries are written a task later, which an animation
+  frame can precede; an address of an earlier turn still waiting then stays that turn's, on the entry of the pages it
+  left shown, under the pages a later turn pushed (`keepEarlierUrl`). While a `history.go` of its own is in flight
   (`ignoredPops`) it waits, and when the last ignored `popstate` lands the waiting address goes to the entry, or the
   core takes the entry's (`tellAddress`). A `replaceState` that throws shows the error. A new `run` clears `pageUrl`.
   The player keeps the address of the app's first entry (`firstUrl`), where every run starts, and hands it to the

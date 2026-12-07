@@ -1546,6 +1546,16 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   instead of resizing the canvas to each view and transferring it whole: ~0.1 ms a view (`drawShader`) instead of
   ~0.65 ms, and of ~1.6 ms with the screen effect, whose size the canvas took and gave back on every frame; the page
   without the screen effect ~0.3 ms of `shaderFrame` a frame instead of ~2 ms.
+- Switching to a dense screen with many new text styles (fonts and line heights) in one batch, 2026-12-06: the
+  reproduction app of issue #4661 (a sidebar and a list, then a schedule with ~34 new font and line height pairs),
+  headless Chromium at 1280×800 with the CPU slowed 4×, a trace of the switch and of the first mount, two interleaved
+  rounds of five runs (medians per round; layout counts are exact, times were taken on a loaded host). Text line
+  metrics are now measured once per batch, before the batch changes the page, instead of as each run is placed.
+  The switch: 261 → 171 `Layout`s, 9 → 2 of them over 50 dirty objects (a layout of much of the page),
+  `UpdateLayoutTree` 101 / 111 ms → 19 / 13 ms, longest task 512 / 574 ms → 316 / 246 ms. The first mount:
+  99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
+  213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
+  before and after).
 
 ## Linux startup memory budget
 

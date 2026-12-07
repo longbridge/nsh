@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -972,6 +972,103 @@ test("a text a line limit cut is named by all of it, not by its lines and their 
   el._props = { label: "Guards" };
   player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "…", 0, null]], [], false, null, null, [], [], [], sentence]);
   assert.equal(attrs.get("aria-label"), "The quick \nfox");
+});
+
+test("a run style's font is the font its CSS starts with, as the engine wrote it", () => {
+  // A family name is quoted and may hold a `;` or an escaped quote.
+  assert.equal(
+    cssFont('font:italic 700 13px "A;b", "C\\"D", sans-serif;line-height:18.5px;'),
+    'italic 700 13px "A;b", "C\\"D", sans-serif',
+  );
+  assert.equal(cssFont("font: 400 20px / 23px Arial;"), "400 20px / 23px Arial");
+  assert.equal(cssFont("font:400 13px sans-serif"), "400 13px sans-serif");
+  assert.equal(cssFont("color:red;font:400 13px sans-serif;"), null);
+  assert.equal(cssFont(undefined), null);
+});
+
+test("a batch measures the line baselines its runs need at once, before it changes the page", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  player.metricsCache = new Map();
+  player.measure = {
+    font: "",
+    measureText: () => ({ actualBoundingBoxAscent: 7, fontBoundingBoxAscent: 0, fontBoundingBoxDescent: 0 }),
+  };
+  Object.assign(player, {
+    staleValues: null,
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const order = [];
+  // Every run in a probe: 10 high at its own line height, its baseline at
+  // 8; in a line of `height`, half the difference lower.
+  player.probeRuns = (lines) => {
+    order.push(["probe", lines]);
+    return lines.map(([, height]) => (height ? [height, 8 + (height - 10) / 2] : [10, 8]));
+  };
+  // The class as `op_css` defines it, which `placeRun` reads.
+  player.op_css = ([, name, text]) => {
+    order.push(["css", name]);
+    CLASSES.texts.set(player.styleClass(name), text);
+  };
+  const placed = [];
+  player.op_t = ([, , , , , , runs, styles]) => {
+    order.push(["t"]);
+    for (const [, , , style, , , , height] of runs) {
+      const span = { style: {} };
+      player.placeRun(span, player.styleClass(styles[style]), 0, 0, height);
+      placed.push(span._lead ?? 0);
+    }
+  };
+  const a = '400 13px "Inter", sans-serif';
+  const b = '600 15px "Inter", sans-serif';
+  const texts = new Map([
+    ["nsh-0000000a", `font:${a};line-height:10px;`],
+    ["nsh-p1-i7t0", `font:${b};font-variant-numeric:tabular-nums;line-height:10px;`],
+  ]);
+  const savedDocument = globalThis.document;
+  globalThis.document = { body: {} };
+  try {
+    // [x, y, text, style, start, parts, after, lineHeight]
+    const run = (style, height) => [0, 0, "Hg", style, 0, null, null, height];
+    player.apply([
+      ["css", "nsh-0000000a", texts.get("nsh-0000000a")],
+      ["css", "i7t0", texts.get("nsh-p1-i7t0")],
+      ["t", 7, 0, 0, 0, 0, [run(0, 18), run(1, 18), run(0, 18), run(0, 24), run(1)], ["nsh-0000000a", "i7t0"], true, null],
+    ]);
+    // One probe layout, before the batch's first change: each font at its
+    // own height, then each new font and height once.
+    assert.deepEqual(order, [
+      ["probe", [[a, 0], [b, 0], [a, 18], [b, 18], [a, 24]]],
+      ["css", "nsh-0000000a"],
+      ["css", "i7t0"],
+      ["t"],
+    ]);
+    assert.deepEqual(placed, [4, 4, 4, 7, 0]);
+    assert.deepEqual(player.metricsCache.get(a), [8, 2, 7]);
+    // Known now: a batch of the same runs measures nothing.
+    order.length = 0;
+    placed.length = 0;
+    player.apply([["t", 7, 0, 0, 0, 0, [run(0, 18), run(1, 24)], ["nsh-0000000a", "i7t0"], true, null]]);
+    assert.deepEqual(order, [["probe", [[b, 0], [b, 24]]], ["t"]]);
+    assert.deepEqual(placed, [4, 7]);
+    // A font that lays out at no height has no line baseline.
+    player.probeRuns = (lines) => lines.map(() => [0, 0]);
+    assert.equal(player.lineBaseline("400 0px sans-serif", 20), null);
+    assert.equal(player.metricsCache.has("400 0px sans-serif"), false);
+    // Without a document nothing is measured: the run keeps its font's
+    // own line box.
+    delete player.probeRuns;
+    globalThis.document = undefined;
+    placed.length = 0;
+    player.apply([["t", 7, 0, 0, 0, 0, [run(0, 30)], ["nsh-0000000a"], true, null]]);
+    assert.deepEqual(placed, [0]);
+    assert.equal(player.lineBaselines.get(`30|${a}`), null);
+  } finally {
+    globalThis.document = savedDocument;
+    for (const name of texts.keys()) CLASSES.texts.delete(name);
+  }
 });
 
 test("a combo box's field names its highlighted row and its list by DOM id", () => {
@@ -5392,6 +5489,76 @@ function realSoon(player) {
   player.syncHistorySoon = Player.prototype.syncHistorySoon;
 }
 
+test("an address set a frame before a turn that opens a page stays the entry's under that page", async (t) => {
+  const { player, calls, app, entries, at } = historyPlayer(t);
+  realSoon(player);
+  // A turn gives the page shown another address and waits a frame...
+  player.setPageUrl("/new");
+  // ...which runs before the task that writes the entries: the next turn
+  // opens a modal with an address of its own.
+  await Promise.resolve();
+  app.depth = 1;
+  player.setPageUrl("/settings");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 0, 0, "https://a.test/new"],
+    ["push", 1, 1],
+    ["replace", 1, 1, "https://a.test/settings"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/settings"]);
+  assert.equal(at(), 1);
+  assert.equal(player.firstUrl, "https://a.test/new");
+});
+
+test("a turn that opens a page and sets no address leaves the earlier turn's on the entry under it", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  realSoon(player);
+  player.setPageUrl("/new");
+  await Promise.resolve();
+  app.depth = 1;
+  player.syncHistorySoon();
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["replace", 0, 0, "https://a.test/new"], ["push", 1, 1]]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/new"]);
+});
+
+test("an earlier turn's push stays an entry of its own under the page a later turn opens", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?item=1", true);
+  await Promise.resolve();
+  app.depth = 2;
+  player.setPageUrl("?item=1&detail=2");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["push", 1, 2, "https://a.test/inbox?item=1"],
+    ["push", 2, 3],
+    ["replace", 2, 3, "https://a.test/inbox?item=1&detail=2"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), [
+    "https://a.test/inbox",
+    "https://a.test/inbox",
+    "https://a.test/inbox?item=1",
+    "https://a.test/inbox?item=1&detail=2",
+  ]);
+});
+
+test("turns that open no page before their entries are written are one: the last address wins, and a push over a replace", async (t) => {
+  const { player, calls, app } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?tab=live", true);
+  await Promise.resolve();
+  player.setPageUrl("?tab=mine");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["push", 1, 2, "https://a.test/inbox?tab=mine"]]);
+});
+
 test("a push with no page open writes its entry in the task it came in, before the browser draws", (t) => {
   const { player, calls, user } = historyPlayer(t);
   realSoon(player);
@@ -6804,6 +6971,52 @@ test("prefetching skips on-demand side modules, and a failed prefetch leaves the
   await player.loadSides(["nsh_part_editor", "nsh_part_fields"], table);
   assert.deepEqual(compiled, ["editor.wasm", "editor.wasm", "fields.wasm"]);
   assert.deepEqual(gates, ["g", "g"]);
+});
+
+test("an event a side module's gate causes enters the engine after the gate returns, and its pump delay is kept", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  const memory = { buffer: new ArrayBuffer(1 << 12) };
+  const entries = [];
+  let depth = 0;
+  player.wasm = {
+    memory,
+    nsh_alloc: () => 8,
+    nsh_dealloc() {},
+    // The gate's batch moves the focus, and the focus listener reports
+    // it through `call` (`keyFocus` -> `setState`) while the gate runs.
+    nsh_after_gate: (p, l) => {
+      entries.push(depth > 0 ? "gate inside an entry" : `gate ${player.str(p, l)}`);
+      depth++;
+      try {
+        player.call(() => {
+          entries.push(depth > 0 ? "event inside the gate" : "event");
+          return -1;
+        });
+      } finally {
+        depth--;
+      }
+      return 16;
+    },
+  };
+  player.depth = 0;
+  const delays = [];
+  player.schedule = (delay) => delays.push(delay);
+  await player.loadSide("nsh_part_fields", table);
+  assert.deepEqual(entries, ["gate g", "event"]);
+  assert.deepEqual(delays, [16, -1]);
+});
+
+test("a gate that runs after the engine trapped does not enter it", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  let entered = 0;
+  player.wasm = { memory: { buffer: new ArrayBuffer(64) }, nsh_alloc: () => 8, nsh_dealloc() {}, nsh_after_gate: () => entered++ };
+  player.trapped = true;
+  await player.loadSide("nsh_part_fields", table);
+  assert.equal(entered, 0);
 });
 
 /** A minimal DOM parent with ordered children, recording every node moved. */
