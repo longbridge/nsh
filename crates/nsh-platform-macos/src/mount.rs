@@ -111,9 +111,9 @@ impl Mounter {
         // Already waiting: it was out of sight, and anything that could
         // show it since (a move, a batch) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
+        // No picture waits for it: one kept would hold its whole atlas
+        // until the view shows, if ever.
         if view.is_stale() {
-            // Its picture is drawn again when it shows: an unshown raster
-            // would only retain its atlas until then.
             crate::text::drop_raster(view);
             return;
         }
@@ -342,6 +342,12 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
+        // Texts the batch left alone, painted again out of sparse atlases.
+        for (id, moved, from) in self.rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();

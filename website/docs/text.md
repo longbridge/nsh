@@ -272,7 +272,7 @@ text(file_path).number_of_lines(1).text_overflow(EllipsizeMode::Middle)
 | Style key / prop | Rust | Description |
 |---|---|---|
 | `numberOfLines` (style) | `.number_of_lines(n)` | The most lines shown; `0` (default) shows them all |
-| `textOverflow` (style) | `.text_overflow(EllipsizeMode::Middle)` | How text that does not fit is cut: an ellipsis at the end (`"ellipsis"`, default), at the start (`"ellipsis-start"`) or in the middle (`"ellipsis-middle"`), or `"clip"` |
+| `textOverflow` (style) | `.text_overflow(EllipsizeMode::Middle)` | How text that does not fit is cut: an ellipsis at the end (`"ellipsis"`, default; it follows the last word or character shown, never a space), at the start (`"ellipsis-start"`) or in the middle (`"ellipsis-middle"`), or `"clip"` |
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | Shrink the font until the text fits its lines and box |
 | `minimumFontScale` | | How far `adjustsFontSizeToFit` may shrink (0–1) |
 
