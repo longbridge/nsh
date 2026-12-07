@@ -578,6 +578,8 @@ struct NaturalHeights {
     natural: Vec<(u32, u32, i32, i32)>,
     placeholders: Vec<(u32, u32)>,
     root_height: i32,
+    fixed: Vec<(u32, u32)>,
+    strut_box: Option<(i32, i32)>,
 }
 
 /// The text engine of one engine thread.
@@ -596,6 +598,10 @@ pub(crate) struct PangoTextEngine {
     ltr_pool: Rc<LayoutPool>,
     rtl_pool: Rc<LayoutPool>,
 }
+
+/// The spans on the root's line height (byte ranges) and the strut's box
+/// (above and below the baseline, Pango units).
+type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
 
 /// Sets the line height of spans without one to their font's natural
 /// height (`natural`: byte range, ascent and descent of the spans' own
@@ -617,14 +623,16 @@ fn natural_line_heights(
     natural: &[(u32, u32, i32, i32)],
     placeholders: &[(u32, u32)],
     root_height: i32,
+    (fixed, strut_box): StrutRuns,
 ) {
-    if natural.is_empty() {
+    if natural.is_empty() && (fixed.is_empty() || strut_box.is_none()) {
         return;
     }
     // Byte range, line height and rise of each run whose box is not the
     // primary font's.
     let mut fallbacks: Vec<(u32, u32, i32, i32)> = Vec::new();
-    if !s.is_ascii() {
+    // Spans in more than one font may sit off the strut even in ASCII.
+    if !s.is_ascii() || (strut_box.is_some() && fixed.len() > 1) {
         let mut iter = layout.iter();
         loop {
             if let Some(run) = iter.run_readonly() {
@@ -633,7 +641,30 @@ fn natural_line_heights(
                 let end = start + item.length() as u32;
                 let on_placeholder = placeholders.iter().any(|&(a, b)| a < end && b > start);
                 let span = natural.iter().find(|&&(a, b, _, _)| start >= a && end <= b);
-                if let (false, Some(&(_, _, ascent, descent))) = (on_placeholder, span) {
+                // A run of a span on the root's line height: Pango spreads
+                // that height around the run's own font (a smaller span,
+                // a CJK fallback), so its box sits off the strut's and the
+                // line grows past the paragraph's line height. A rise
+                // moves the box onto the strut's (glyphs stay on the
+                // baseline), as the other platforms keep such a line
+                // exactly the strut's height.
+                let strut_run = strut_box
+                    .filter(|_| !on_placeholder && span.is_none())
+                    .filter(|_| fixed.iter().any(|&(a, b)| start >= a && end <= b));
+                if let Some((up, down)) = strut_run {
+                    let (_, logical) = iter.run_extents();
+                    let (_, line) = iter.line_extents();
+                    let own_y = iter.line_readonly().map_or(0, |l| l.extents().1.y());
+                    let baseline = line.y() - own_y;
+                    let above = baseline - logical.y();
+                    let below = logical.y() + logical.height() - baseline;
+                    // Pango spreads the leading evenly around the run's
+                    // own box (not in the run's extents).
+                    let rise = up - above - (up + down - above - below) / 2;
+                    if rise != 0 {
+                        fallbacks.push((start, end, 0, rise));
+                    }
+                } else if let (false, Some(&(_, _, ascent, descent))) = (on_placeholder, span) {
                     // The run's box as Pango places it (its glyphs' box,
                     // moved by the baseline Pango aligns the line's runs
                     // to), around the line's baseline.
@@ -691,7 +722,9 @@ fn natural_line_heights(
         }
     }
     for &(start, end, height, rise) in &fallbacks {
-        insert(start, end, height);
+        if height > 0 {
+            insert(start, end, height);
+        }
         if rise != 0 {
             let mut attr = pango::AttrInt::new_rise(rise);
             attr.set_start_index(start);
@@ -973,6 +1006,7 @@ impl PangoTextEngine {
             &n.natural,
             &n.placeholders,
             n.root_height,
+            (&n.fixed, n.strut_box),
         );
     }
 
@@ -1388,10 +1422,12 @@ impl TextEngine for PangoTextEngine {
         } else {
             0
         };
+        let mut strut_box = None;
         let strut = if root_height > 0 {
             let desc = font_description(&root_strut, &self.ui_family);
             let (ascent, descent) = self.natural_metrics(context, &desc);
             let up = ascent + (root_height - ascent - descent) / 2;
+            strut_box = Some((up, root_height - up));
             Some((from_pango(up), root_strut.font_size.0))
         } else {
             None
@@ -1410,6 +1446,8 @@ impl TextEngine for PangoTextEngine {
         // Spans on their font's natural line height: byte range, ascent,
         // descent.
         let mut natural = Vec::new();
+        // Spans on the root's line height (byte ranges).
+        let mut fixed = Vec::new();
         let mut at = (0usize, 0u32);
         for span in &text.spans {
             let start = utf16_to_byte(s, at, span.start);
@@ -1441,6 +1479,9 @@ impl TextEngine for PangoTextEngine {
                 // taller than the line would not grow it. Their shapes
                 // reserve the line's own box instead (below).
                 let height = to_pango(style.line_height.0).max(root_height);
+                if height == root_height {
+                    fixed.push((start, end));
+                }
                 let mut from = start;
                 for (a, b) in placeholders
                     .iter()
@@ -1532,15 +1573,26 @@ impl TextEngine for PangoTextEngine {
             attrs.insert(pango::AttrLanguage::new(&lang));
         }
         layout.set_attributes(Some(&attrs));
-        let base = (!s.is_ascii() && !natural.is_empty())
+        let base = ((!s.is_ascii() && (!natural.is_empty() || strut_box.is_some()))
+            || (strut_box.is_some() && fixed.len() > 1))
             .then(|| attrs.copy())
             .flatten();
-        natural_line_heights(&layout, &attrs, s, &natural, &placeholders, root_height);
+        natural_line_heights(
+            &layout,
+            &attrs,
+            s,
+            &natural,
+            &placeholders,
+            root_height,
+            (&fixed, strut_box),
+        );
         let natural = base.map(|attrs| NaturalHeights {
             attrs,
             natural,
             placeholders,
             root_height,
+            fixed,
+            strut_box,
         });
         let natural_for = Cell::new((layout.width(), layout.text().len() as i32));
         let flush = match alignment {
@@ -1598,7 +1650,7 @@ impl TextEngine for PangoTextEngine {
             if let Some(max) = max_width {
                 width = width.min(max.max(0.0));
             }
-            return Size::new(Points(width), Points(from_pango(bottom).ceil()));
+            return Size::new(Points(width), Points(from_pango(bottom)));
         }
         let mut iter = prepared.layout.iter();
         for n in 0..shown {
@@ -1615,7 +1667,7 @@ impl TextEngine for PangoTextEngine {
         {
             width = width.min(max.max(0.0));
         }
-        Size::new(Points(width), Points(from_pango(bottom).ceil()))
+        Size::new(Points(width), Points(from_pango(bottom)))
     }
 
     fn draws_colors_from_text(&self) -> bool {
@@ -3677,6 +3729,11 @@ mod tests {
         };
         let small_first = measure(true);
         let plain_first = measure(false);
+        // Exactly the strut's height: measured heights are not rounded.
+        assert!(
+            (plain_first.0 - 22.75).abs() < 0.01,
+            "height: plain first {plain_first:?}"
+        );
         assert!(
             (small_first.0 - plain_first.0).abs() < 0.01,
             "height: small first {small_first:?}, plain first {plain_first:?}"
