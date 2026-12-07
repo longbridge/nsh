@@ -465,6 +465,106 @@ fn blocks(rv: Rv, parent: u64) -> AnyElement {
     )
 }
 
+/// A `details` block: its marker and its summary line (edited in place),
+/// then its content while it is open. The marker opens and closes it: the
+/// fold is the view's, so it is not an edit (no undo step) and a read-only
+/// editor folds too.
+fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoElement {
+    let open = rv.details_open(id, move || {
+        crate::rich_editor::details::is_open(item.get().node.attrs())
+    });
+    let label = move || details_label(&item.get().node);
+    let press_rv = rv.clone();
+    let press_open = open;
+    let state_open = open;
+    let mark_open = open;
+    let content_rv = rv.clone();
+    view()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .items_start()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .flex_none()
+                        .role(AccessibilityRole::Button)
+                        .label(label)
+                        .accessibility_state(move || AccessibilityState {
+                            expanded: Some(state_open.get()),
+                            ..AccessibilityState::default()
+                        })
+                        .on(EventKind::Press, move |_: &EventPayload| {
+                            press_open.set(!press_open.get());
+                            press_rv.caret_out_of_hidden();
+                        })
+                        .child(dynamic(move || {
+                            let marker = if mark_open.get() {
+                                "\u{25be}"
+                            } else {
+                                "\u{25b8}"
+                            };
+                            text(marker.to_owned())
+                                .text_color(move || theme().muted_foreground)
+                                .into_element()
+                        })),
+                )
+                .child(view().flex_1().min_w(px(0.0)).child(details_child(
+                    rv.clone(),
+                    id,
+                    crate::rich_editor::details::SUMMARY,
+                ))),
+        )
+        .child(dynamic(move || {
+            open.get().then(|| {
+                details_child(content_rv.clone(), id, crate::rich_editor::details::CONTENT)
+            })
+        }))
+}
+
+/// The children of `parent` of node type `name`, drawn as blocks: a
+/// `details` draws its summary and its content in places of its own.
+fn details_child(rv: Rv, parent: u64, name: &'static str) -> AnyElement {
+    let list_rv = rv.clone();
+    let list = computed(move || {
+        list_rv.doc_rev.get();
+        list_rv
+            .tree
+            .borrow()
+            .children
+            .get(&parent)
+            .map(|children| {
+                children
+                    .iter()
+                    .filter(|b| b.node.ty().name() == name)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    each(
+        list,
+        |b: &BlockItem| b.id,
+        move |item, _| block(rv.clone(), item),
+    )
+}
+
+/// A `details` block's summary text, as its marker's accessible name; a
+/// block whose summary is empty says what it is instead.
+fn details_label(node: &Node) -> String {
+    let summary = node
+        .content()
+        .iter()
+        .find(|child| child.ty().name() == crate::rich_editor::details::SUMMARY)
+        .map(|summary| summary.text_content())
+        .unwrap_or_default();
+    match summary.trim().is_empty() {
+        true => "Details".to_owned(),
+        false => summary,
+    }
+}
+
 /// Documents with more top-level blocks than this mount only those near
 /// the viewport (the code `Editor` and `List` do the same); shorter ones
 /// mount every block.
@@ -713,6 +813,9 @@ enum Kind {
     Image,
     Atom,
     Container,
+    /// A `details` block: its marker and summary line, then its content
+    /// while open.
+    Details,
 }
 
 /// A block: its node's part, and its content.
@@ -722,6 +825,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let kind = match rv.node_view(first.node.ty().name()) {
         Some(v) => Kind::View(v),
         None if first.node.is_textblock() => Kind::Text,
+        None if render_kind(&first.node) == Some("details") => Kind::Details,
         None if (first.node.is_leaf() || first.node.is_atom())
             && render_kind(&first.node) == Some("image") =>
         {
@@ -848,6 +952,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             Some(crate::terminal::quoted(blocks(rv.clone(), id)).into_element())
         }
         Kind::Container => Some(blocks(rv.clone(), id).into_element()),
+        Kind::Details => Some(details_block(rv.clone(), item, id).into_element()),
     };
     // A task item is a row: its checkbox, then its content (Tiptap's
     // `<label><input></label><div>`), so the checkbox is inside the item
@@ -2706,6 +2811,30 @@ impl Rv {
         drop(geo);
         self.refresh_block_selection_rects(id);
         self.layout_rev.update(|r| *r += 1);
+    }
+
+    /// Moves the caret out of content that is not drawn, when it is in a
+    /// `details` block that just closed: it goes to the end of the block's
+    /// summary line, which is always drawn.
+    pub(crate) fn caret_out_of_hidden(&self) {
+        let mut tr = {
+            // The session's state, not the one drawn last: a press may have
+            // moved the caret already, and the view has not taken it yet.
+            let state = self.session.state();
+            let selection = state.selection();
+            let Some(fixed) =
+                self.visible_selection(state.doc(), selection.from(), selection.to(), None)
+            else {
+                return;
+            };
+            let mut tr = state.tr();
+            tr.set_selection(fixed);
+            tr
+        };
+        tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
+        if let Err(e) = self.session.dispatch(tr) {
+            log::warn!("RichEditor: a transaction was refused: {e}");
+        }
     }
 
     /// Sets the `checked` attribute of the task item at `pos`.
