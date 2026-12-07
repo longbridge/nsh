@@ -1921,6 +1921,39 @@ impl ImageState {
     }
 }
 
+/// Simulates an asynchronous image decode finishing on `view` through the
+/// production [`loaded`] completion path (unit tests only).
+#[cfg(test)]
+pub(crate) fn finish_load_for_test(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    pixels: u32,
+    points: f32,
+    bgra: [u8; 4],
+) {
+    use nsh_core::geometry::{px, size};
+    let generation = view.state().image.as_ref().map_or(0, |i| i.generation);
+    let mut data = Vec::with_capacity((pixels * pixels * 4) as usize);
+    for _ in 0..(pixels * pixels) {
+        data.extend_from_slice(&bgra);
+    }
+    let picture = Picture::still(
+        Pixels {
+            width: pixels,
+            height: pixels,
+            data,
+        },
+        Natural::Vector(size(px(points), px(points))),
+    );
+    loaded(
+        surface,
+        view,
+        generation,
+        Ok((picture, Lease::default())),
+        false,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
