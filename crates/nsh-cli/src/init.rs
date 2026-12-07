@@ -314,7 +314,7 @@ nsh-platform-{platform} = {}
 "#,
                 dep(
                     &format!("nsh-platform-{platform}"),
-                    &crate::rust_app::rust_app_platform(&format!("nsh-platform-{platform}"))
+                    &crate::rust_app::rust_template_platform(&format!("nsh-platform-{platform}"))
                 )
             ));
         }
@@ -776,12 +776,25 @@ mod tests {
             published.contains(&format!("nsh-core = {version:?}")),
             "{published}"
         );
-        assert!(published.contains(&format!(
-            "nsh-platform-macos = {{ version = {version:?}{} }}",
-            crate::rust_app::RUST_APP_PLATFORM
-        )));
-        // Linux names its own `sound` (GStreamer) too, which an app can drop.
-        assert!(published.contains("\"net\", \"sound\"] }"), "{published}");
+        // Only `svg` (and `net` where `fetch` is not the system's): `nsh
+        // run` turns the rest on, a package what the app's code uses
+        // (`rust_app::rust_runner_features`), so a package of the template
+        // has no shaders, formulas, emoji data, WebSocket or updater.
+        assert!(
+            published.contains(&format!(
+                "nsh-platform-macos = {{ version = {version:?}, default-features = false, features = [\"svg\"] }}"
+            )),
+            "{published}"
+        );
+        for platform in ["linux", "windows"] {
+            assert!(
+                published.contains(&format!(
+                    "nsh-platform-{platform} = {{ version = {version:?}, default-features = false, features = [\"svg\", \"net\"] }}"
+                )),
+                "{published}"
+            );
+        }
+        assert!(!published.contains("\"editor\""), "{published}");
         let checkout =
             dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
         let core = checkout.join("crates").join("nsh-core");
@@ -795,7 +808,7 @@ mod tests {
                 "{local}"
             );
             assert_eq!(
-                local.contains(crate::rust_app::RUST_APP_PLATFORM),
+                local.contains("default-features = false, features = [\"svg\"]"),
                 desktop,
                 "{local}"
             );

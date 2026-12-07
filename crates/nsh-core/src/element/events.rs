@@ -428,6 +428,12 @@ pub enum HintReason {
     Escape,
     /// It left the view.
     View,
+    /// The pointer came to its anchor within the grace period of a hint it
+    /// showed, or inside the anchor of one still shown: it shows at once,
+    /// as a hint already up moving on, so without its entrance (`Tooltip`
+    /// skips its starting look, as the systems' toolbar tips do). It hides
+    /// with [`Self::Pointer`].
+    Instant,
 }
 
 impl HintReason {
@@ -438,6 +444,7 @@ impl HintReason {
             Self::Focus => "focus",
             Self::Escape => "escape",
             Self::View => "view",
+            Self::Instant => "instant",
         }
     }
 }
@@ -447,6 +454,7 @@ pub(crate) fn hint_reason(p: &EventPayload) -> Option<Cow<'_, HintReason>> {
         Some("focus") => HintReason::Focus,
         Some("escape") => HintReason::Escape,
         Some("view") => HintReason::View,
+        Some("instant") => HintReason::Instant,
         _ => HintReason::Pointer,
     }))
 }

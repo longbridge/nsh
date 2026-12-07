@@ -364,40 +364,39 @@ fn image_module(
 }
 
 impl NshPlugin {
-    /// The entry's first statement, giving the renderer the app's themes,
-    /// appearance and status bar.
+    /// The entry's first statements: the imports of the modules that hand
+    /// the runtime the app's information, themes, appearance and status bar
+    /// ([`APP_MODULE`]) and its translations ([`I18N_MODULE`]), which run
+    /// before any other module of the app (#4823).
     fn prologue(&self) -> Option<String> {
-        let json = |v: &Option<String>| match v {
-            Some(json) => serde_json::Value::String(json.clone()).to_string(),
-            None => "null".to_owned(),
-        };
         let setup = &self.tailwind;
         let app = (!setup.app.is_empty()).then(|| format!("import {APP_MODULE:?};\n"));
         let i18n = setup
             .i18n
             .is_some()
             .then(|| format!("import {I18N_MODULE:?};\n"));
-        let i18n = match (app, i18n) {
+        match (app, i18n) {
             (None, None) => None,
             (app, i18n) => Some(app.unwrap_or_default() + &i18n.unwrap_or_default()),
-        };
-        let call = (setup.json.is_some()
-            || setup.ui.is_some()
-            || setup.appearance.is_some()
-            || setup.status_bar.is_some())
-        .then(|| {
-            format!(
-                "_$setup({}, {}, {}, {});",
-                json(&setup.json),
-                json(&setup.ui),
-                json(&setup.appearance.map(str::to_owned)),
-                json(&setup.status_bar)
-            )
-        });
-        match (i18n, call) {
-            (None, None) => None,
-            (i18n, call) => Some(i18n.unwrap_or_default() + &call.unwrap_or_default()),
         }
+    }
+
+    /// The arguments of the app module's `setup` before the app's
+    /// information: its Tailwind theme, the Rust components' theme, its
+    /// appearance and the status bar's default, each a JSON string or null.
+    fn setup_args(&self) -> String {
+        let json = |v: &Option<String>| match v {
+            Some(json) => serde_json::Value::String(json.clone()).to_string(),
+            None => "null".to_owned(),
+        };
+        let setup = &self.tailwind;
+        format!(
+            "{}, {}, {}, {}",
+            json(&setup.json),
+            json(&setup.ui),
+            json(&setup.appearance.map(str::to_owned)),
+            json(&setup.status_bar)
+        )
     }
 
     /// Records `message` as the build's error (shown as it is).
@@ -675,15 +674,20 @@ impl Plugin for NshPlugin {
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
             // The release the app is built for (`target`) comes first, before
-            // any module of the app runs; `setup`'s fifth argument hands over
-            // the app's information. A runtime that predates either ignores it.
+            // any module of the app runs; `setup` hands over the app's themes,
+            // appearance and status bar, then its information (the fifth
+            // argument). A runtime that predates either ignores it. The themes
+            // are installed here rather than in the entry's body, which runs
+            // after the modules it imports: a `setTheme` one of them calls as
+            // it loads would be undone (#4823).
             // `target` is called without the namespace as its receiver and
             // `setup` is a named import, so the bundler still sees which
             // exports of `nsh:rt` the app uses and links its modules on demand:
             // a namespace receiver takes `nsh:rt` whole (#4085).
             let code = format!(
-                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup({}, {});",
                 TARGET,
+                self.setup_args(),
                 serde_json::Value::String(self.tailwind.app.clone())
             );
             return Ok(Some(HookLoadOutput {
@@ -942,6 +946,53 @@ mod tests {
             bundle.code
         );
         assert_eq!(assets(&bundle), ["sounds/tap.wav"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app's themes are installed before any module of the app runs,
+    /// not in the entry's body: a `setTheme` a module the entry imports
+    /// calls as it loads stays (#4823).
+    #[test]
+    fn the_theme_is_set_up_before_the_modules_the_entry_imports() {
+        let dir = std::env::temp_dir().join(format!("nsh-early-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "name": "A", "id": "com.example.a", "theme": "theme.json" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("theme.json"),
+            r##"{ "cssVars": { "light": { "primary": "#0000ff" }, "dark": { "primary": "#0000ff" } } }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("early.ts"),
+            "import { setTheme } from \"nsh\";\nsetTheme({ cssVars: { light: { primary: \"#ff0000\" } } });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, Text } from \"nsh\";\nimport \"./early\";\nmount(() => <Text>a</Text>);\n",
+        )
+        .unwrap();
+        for development in [true, false] {
+            let options = BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: !development,
+                development,
+                ..Default::default()
+            };
+            let code = bundle(&options).unwrap().code;
+            // The theme file's tokens, as a JSON string in `setup`'s
+            // arguments, and the app's own call.
+            let theme = code.find("#0000ff").expect(&code);
+            let early = code.find("#ff0000").expect(&code);
+            assert!(theme < early, "the theme comes first: {code}");
+            // Not set up again by the entry, after the app's call.
+            assert!(!code[early..].contains("#0000ff"), "{code}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
