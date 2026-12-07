@@ -148,6 +148,10 @@ thread_local! {
     static CURRENT: Cell<*mut r::Graph<Rust>> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+/// Unwinds a computation that was disposed while it ran ([`Handle::expect`]):
+/// its result is no one's, so it stops quietly rather than as a failure.
+struct DisposedRun;
+
 // SAFETY: the graph is the one entered on this thread; the graph's
 // functions and the handles here take only short borrows of it.
 unsafe impl r::Host for Rust {
@@ -203,6 +207,9 @@ unsafe impl r::Host for Rust {
     fn call(self, f: &Func, prev: Value) -> Option<Value> {
         match std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev))) {
             Ok(value) => Some(value),
+            // The run was let go: `run_computation` discards whatever it
+            // returns.
+            Err(panic) if panic.is::<DisposedRun>() => None,
             Err(panic) => {
                 let message = super::component::panic_message(panic);
                 // SAFETY: a short borrow.
@@ -369,10 +376,15 @@ impl Handle {
     /// The node, or a panic naming where the handle was made.
     #[track_caller]
     fn expect(self, what: &str) -> u32 {
-        assert!(
-            self.live(),
-            "{what} read or written after its owner was disposed"
-        );
+        if !self.live() {
+            // A read in a computation that a read before it disposed (a list
+            // letting the row go while one of the row's memos catches up):
+            // its sibling handles are gone with it. The run stops, unseen.
+            if graph().running_disposed() {
+                std::panic::resume_unwind(Box::new(DisposedRun));
+            }
+            panic!("{what} read or written after its owner was disposed");
+        }
         self.id
     }
 }

@@ -219,6 +219,76 @@ fn utf16_to_byte(text: &str, from: (usize, u32), units: u32) -> usize {
     byte
 }
 
+/// An end ellipsis follows no whitespace. Pango ends an ellipsized line where
+/// its measurement lands, after a space too ("for the catalogue ..."); the
+/// whitespace before the ellipsis is dropped from the line's `runs` (from
+/// index `first`): it is not drawn and takes no room, the ellipsis comes up
+/// to the word, and the line moves on by `flush` of the room freed, as its
+/// alignment places it (0 left, 0.5 centre, 1 right). Returns that room in
+/// points.
+fn drop_space_before_ellipsis(runs: &mut Vec<Run>, first: usize, text: &str, flush: f32) -> f32 {
+    let cut = runs[first..]
+        .iter()
+        .filter(|r| r.ellipsis)
+        .flat_map(|r| r.glyphs.iter().map(|g| g.index))
+        .min();
+    let Some(cut) = cut else {
+        return 0.0;
+    };
+    let is_space = |index: u32| {
+        text[utf16_to_byte(text, (0, 0), index)..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    };
+    let mut before: Vec<u32> = runs[first..]
+        .iter()
+        .filter(|r| !r.ellipsis)
+        .flat_map(|r| r.glyphs.iter().map(|g| g.index))
+        .filter(|&i| i < cut)
+        .collect();
+    before.sort_unstable();
+    before.dedup();
+    let mut from = cut;
+    for &index in before.iter().rev() {
+        if !is_space(index) {
+            break;
+        }
+        from = index;
+    }
+    if from == cut {
+        return 0.0;
+    }
+    // Later runs, in visual order, move up by what the earlier ones lost.
+    let mut shift = 0;
+    let mut k = first;
+    while k < runs.len() {
+        let run = &mut runs[k];
+        run.x -= from_pango(shift);
+        if !run.ellipsis {
+            run.glyphs.retain(|g| {
+                let gone = g.index >= from && g.index < cut;
+                if gone {
+                    shift += g.width;
+                }
+                !gone
+            });
+        }
+        run.end -= from_pango(shift);
+        if run.glyphs.is_empty() {
+            runs.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+    let freed = from_pango(shift);
+    for run in &mut runs[first..] {
+        run.x += freed * flush;
+        run.end += freed * flush;
+    }
+    freed
+}
+
 /// The length in bytes of the paragraph separator `text` starts with.
 fn separator_len(text: &str) -> usize {
     if text.starts_with("\r\n") {
@@ -395,6 +465,9 @@ pub(crate) struct Prepared {
     /// The lines [`Self::reflow`] broke at the width the text was last
     /// configured for, when they stand for the layout's.
     reflowed: RefCell<Option<Reflowed>>,
+    /// Where the layout goes when this text is dropped, for the next text
+    /// prepared in the same direction to reuse.
+    pool: Rc<LayoutPool>,
 }
 
 /// No run of whitespace: Pango hangs (does not count) only one space a
@@ -481,6 +554,23 @@ impl Reflow {
     }
 }
 
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let mut pool = self.pool.borrow_mut();
+        if pool.len() < LAYOUT_POOL_SIZE {
+            pool.push(self.layout.clone());
+        }
+    }
+}
+
+/// Layouts of dropped texts: a text whose content changes is prepared
+/// again, and taking a layout from here skips making a new `PangoLayout`
+/// and finalizing the old one.
+type LayoutPool = RefCell<Vec<pango::Layout>>;
+
+/// At most this many spare layouts per direction.
+const LAYOUT_POOL_SIZE: usize = 256;
+
 /// What [`natural_line_heights`] measures the line heights from: the
 /// attributes without them, and its inputs.
 struct NaturalHeights {
@@ -501,7 +591,10 @@ pub(crate) struct PangoTextEngine {
     fonts: RefCell<FxHashMap<(pango::Font, u32), Arc<FontInfo>>>,
     /// The ascent and descent (Pango units) of each font description's
     /// primary face, by its string.
-    line_heights: RefCell<FxHashMap<String, (i32, i32)>>,
+    line_heights: RefCell<FxHashMap<pango::FontDescription, (i32, i32)>>,
+    /// Spare layouts made with `ltr` and with `rtl`.
+    ltr_pool: Rc<LayoutPool>,
+    rtl_pool: Rc<LayoutPool>,
 }
 
 /// Sets the line height of spans without one to their font's natural
@@ -780,13 +873,12 @@ impl PangoTextEngine {
         context: &pango::Context,
         desc: &pango::FontDescription,
     ) -> (i32, i32) {
-        let key = desc.to_string();
-        if let Some(&m) = self.line_heights.borrow().get(&key) {
+        if let Some(&m) = self.line_heights.borrow().get(desc) {
             return m;
         }
         let metrics = context.metrics(Some(desc), None);
         let m = (metrics.ascent(), metrics.descent());
-        self.line_heights.borrow_mut().insert(key, m);
+        self.line_heights.borrow_mut().insert(desc.clone(), m);
         m
     }
 
@@ -812,6 +904,8 @@ impl PangoTextEngine {
             ui_family,
             fonts: RefCell::default(),
             line_heights: RefCell::default(),
+            ltr_pool: Rc::default(),
+            rtl_pool: Rc::default(),
         }
     }
 
@@ -1246,8 +1340,24 @@ impl TextEngine for PangoTextEngine {
                 _ => text.rtl,
             },
         };
-        let context = if rtl { &self.rtl } else { &self.ltr };
-        let layout = pango::Layout::new(context);
+        let (context, pool) = if rtl {
+            (&self.rtl, &self.rtl_pool)
+        } else {
+            (&self.ltr, &self.ltr_pool)
+        };
+        let layout = match pool.borrow_mut().pop() {
+            Some(layout) => {
+                // Back to a new layout's settings that the code below and
+                // `configure` do not set every time.
+                layout.set_attributes(None);
+                layout.set_width(-1);
+                layout.set_height(-1);
+                layout.set_ellipsize(pango::EllipsizeMode::None);
+                layout.set_indent(0);
+                layout
+            }
+            None => pango::Layout::new(context),
+        };
         layout.set_text(s);
         layout.set_wrap(pango::WrapMode::WordChar);
         // Paragraph directions from their content (unless set); lines are
@@ -1470,6 +1580,7 @@ impl TextEngine for PangoTextEngine {
                 .max()
                 .unwrap_or(0),
             flush,
+            pool: pool.clone(),
         }
     }
 
@@ -1690,6 +1801,11 @@ impl TextEngine for PangoTextEngine {
                 }
                 x += width;
             }
+            let freed = if prepared.ellipsize == pango::EllipsizeMode::End {
+                drop_space_before_ellipsis(&mut out.runs, first, &layout.text(), prepared.flush)
+            } else {
+                0.0
+            };
             let start = line.start_index();
             let (top, bottom) = (from_pango(top), from_pango(bottom));
             let (cap_height, x_height) =
@@ -1699,9 +1815,9 @@ impl TextEngine for PangoTextEngine {
                     text: String::new(),
                     start: at(start),
                     end: at(start + line.length()),
-                    x: Points(from_pango(logical.x()) + dx),
+                    x: Points(from_pango(logical.x()) + dx + freed * prepared.flush),
                     y: Points(top),
-                    width: Points(from_pango(logical.width())),
+                    width: Points(from_pango(logical.width()) - freed),
                     height: Points(bottom - top),
                     ascender: Points(baseline - from_pango(logical.y())),
                     descender: Points(from_pango(logical.y() + logical.height()) - baseline),
@@ -3947,6 +4063,82 @@ mod tests {
             let p = engine.prepare(&t);
             engine.measure(&p, None).height
         });
+    }
+
+    /// An end ellipsis follows no whitespace (#4681): Pango ends a cut line
+    /// where its measurement lands, after a space too ("for the catalogue
+    /// ..."). The whitespace is dropped and the ellipsis comes up to the
+    /// word, at every width, whichever way the text is aligned.
+    #[test]
+    fn an_end_ellipsis_follows_no_whitespace() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let source = "Cache layer for the catalogue service and the details of it";
+        let (mut after_space, mut elsewhere) = (0, 0);
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            for max_lines in [1, 2] {
+                for half in 40..=500 {
+                    let width = half as f32 / 2.0;
+                    let mut t = text(&[(source, style)]);
+                    t.max_lines = max_lines;
+                    t.ellipsize = EllipsizeMode::Tail;
+                    t.align = align;
+                    let prepared = engine.prepare(&t);
+                    let size = engine.measure(&prepared, Some(Points(width)));
+                    let layout = engine.layout(&prepared, size);
+                    let l = layout.downcast::<LinuxLayout>().unwrap();
+                    let at = format!("{align:?}, {max_lines} lines, {width}pt");
+                    // Where Pango alone ended the last line.
+                    let pango_layout = &prepared.layout;
+                    let text = pango_layout.text();
+                    let mut iter = pango_layout.iter();
+                    while iter.next_line() {}
+                    let last = iter.line_readonly();
+                    let cut = last.and_then(|line| {
+                        line.runs()
+                            .iter()
+                            .find(|r| r.item().analysis().flags() & ANALYSIS_FLAG_IS_ELLIPSIS != 0)
+                            .map(|r| r.item().offset() as usize)
+                    });
+                    let Some(cut) = cut else {
+                        continue;
+                    };
+                    let spaced = text[..cut].ends_with(char::is_whitespace);
+                    let line = l.lines.last().unwrap();
+                    let runs = &l.runs[line.runs.clone()];
+                    let ellipsis = runs.iter().position(|r| r.ellipsis).expect(&at);
+                    let shown = runs
+                        .iter()
+                        .filter(|r| !r.ellipsis)
+                        .flat_map(|r| r.glyphs.iter().map(|g| g.index))
+                        .max();
+                    if let Some(index) = shown {
+                        let c = source.as_bytes()[index as usize] as char;
+                        assert!(!c.is_whitespace(), "{at}: the ellipsis follows {c:?}");
+                    }
+                    // The ellipsis stands against the shown text.
+                    if ellipsis > 0 {
+                        let gap = runs[ellipsis].x - runs[ellipsis - 1].end;
+                        assert!(gap.abs() < 0.01, "{at}: a gap of {gap}pt before it");
+                    }
+                    // The line holds what it shows.
+                    assert!(
+                        runs[ellipsis].end <= width + 0.5 && runs[0].x >= -0.01,
+                        "{at}: runs {:?}",
+                        runs.iter().map(|r| (r.x, r.end)).collect::<Vec<_>>()
+                    );
+                    if spaced {
+                        after_space += 1;
+                    } else {
+                        elsewhere += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            after_space >= 20 && elsewhere >= 20,
+            "{after_space} cuts after whitespace, {elsewhere} elsewhere: the widths prove nothing"
+        );
     }
 
     #[test]

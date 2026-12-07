@@ -2213,9 +2213,10 @@
 					return next;
 				}
 			});
+			const sourceKey = sourced && typeof source === "function" && typeof source.set !== "function" && typeof reactive.computed === "function" ? reactive.computed(source) : source;
 			reactive.renderEffect(() => {
 				trigger();
-				const key = sourced ? typeof source === "function" ? source() : source : void 0;
+				const key = sourced ? typeof sourceKey === "function" ? sourceKey() : sourceKey : void 0;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();

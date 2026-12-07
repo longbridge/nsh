@@ -3705,13 +3705,9 @@ impl Rv {
         }
         if let Some((y, h)) = super::render::unmounted_block_span(self, state.selection().head()) {
             let top = self.scroll_y.get_untracked();
-            let target = if y < top {
-                Some(y.max(px(0.0)))
-            } else if y + h > top + height {
-                Some((y + h - height).max(px(0.0)))
-            } else {
-                None
-            };
+            let margin = self.props.scroll_margin.get_untracked();
+            let target =
+                reveal_offset(top, height, y, h, margin.top, margin.bottom).map(|y| y.max(px(0.0)));
             let mut wait = self.scroll_wait.get();
             if let Some(target) = target
                 && (target - top).0.abs() > 0.5
@@ -3751,15 +3747,50 @@ impl Rv {
         self.clear_scroll_pending();
         self.scroll_selected_cell(&state, caret);
         let top = self.scroll_y.get_untracked();
-        let y = if caret.origin.y < top {
-            caret.origin.y
-        } else if caret.origin.y + caret.size.height > top + height {
-            caret.origin.y + caret.size.height - height
-        } else {
+        let margin = self.props.scroll_margin.get_untracked();
+        let Some(y) = reveal_offset(
+            top,
+            height,
+            caret.origin.y,
+            caret.size.height,
+            margin.top,
+            margin.bottom,
+        ) else {
             return;
         };
         self.scroll
             .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
+    }
+}
+
+/// Where to scroll a view `height` tall, now at `top`, to show the span at
+/// `y` of `h` clear of `margin_top` and `margin_bottom` (ProseMirror's
+/// `scrollMargin`), or `None` when it already is. A span taller than the
+/// room left shows its top. Margins that leave no room are shrunk.
+fn reveal_offset(
+    top: Points,
+    height: Points,
+    y: Points,
+    h: Points,
+    margin_top: Points,
+    margin_bottom: Points,
+) -> Option<Points> {
+    let (mut mt, mut mb) = (margin_top.max(px(0.0)), margin_bottom.max(px(0.0)));
+    let room = height - h;
+    if mt + mb > room {
+        let room = room.max(px(0.0));
+        let total = mt + mb;
+        if total > px(0.0) {
+            mt = Points(mt.0 * room.0 / total.0);
+            mb = Points(mb.0 * room.0 / total.0);
+        }
+    }
+    if y - mt < top {
+        Some(y - mt)
+    } else if y + h + mb > top + height {
+        Some(y + h + mb - height)
+    } else {
+        None
     }
 }
 
@@ -4560,6 +4591,43 @@ fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_offset_keeps_the_scroll_margin() {
+        let p = |n: f32| px(n);
+        // No margin: the default behavior, edge to edge.
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(150.), p(20.), p(0.), p(0.)),
+            None
+        );
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(90.), p(20.), p(0.), p(0.)),
+            Some(p(90.))
+        );
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(390.), p(20.), p(0.), p(0.)),
+            Some(p(110.))
+        );
+        // A floating header 60 tall: a caret visible but under it scrolls clear.
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(120.), p(20.), p(60.), p(0.)),
+            Some(p(60.))
+        );
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(170.), p(20.), p(60.), p(0.)),
+            None
+        );
+        // Bottom margin.
+        assert_eq!(
+            reveal_offset(p(100.), p(300.), p(370.), p(20.), p(0.), p(40.)),
+            Some(p(130.))
+        );
+        // Margins larger than the view shrink to fit.
+        assert_eq!(
+            reveal_offset(p(0.), p(100.), p(500.), p(20.), p(200.), p(200.)),
+            Some(p(460.))
+        );
+    }
 
     #[test]
     fn coalesced_typing_goes_in_character_by_character() {

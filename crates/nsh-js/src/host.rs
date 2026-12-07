@@ -2137,6 +2137,49 @@ effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{user.error() ?? ""}}
     }
 
     #[test]
+    fn resource_function_source_skips_reload_when_value_is_unchanged() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ resource, signal }} from "nsh";
+const route = signal("settings");
+const loads = [];
+globalThis.route = route;
+globalThis.loads = loads;
+globalThis.r = resource(
+  () => route().startsWith("settings"),
+  (active, info) => new Promise((resolve) => {{
+    loads.push({{ active, resolve, info }});
+    report(`load ${{loads.length}}:${{active}}:${{info.refetching}}`);
+    info.signal.addEventListener("abort", () => report(`abort ${{loads.length}}`));
+  }}),
+);
+const throwing = (() => {{
+  try {{
+    resource(() => {{ throw new Error("bad source"); }}, () => 1);
+    return "no-throw";
+  }} catch (e) {{
+    return String(e);
+  }}
+}})();
+report(throwing);"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["load 1:true:false", "Error: bad source"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Route changes while derived boolean stays `true`: neither aborts nor reloads.
+        assert!(step(r#"route.set("settings/badges");"#).is_empty());
+        // Explicit refetch still reloads and aborts the previous in-flight load.
+        assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
+        // Changing to `false` aborts without starting a load; back to `true` loads again.
+        assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
+        assert_eq!(step(r#"route.set("settings/account");"#), ["load 3:true:false"]);
+    }
+
+    #[test]
     fn resources_without_a_source_with_values_and_throws() {
         let host = Host::new().unwrap();
         host.eval_source(&format!(

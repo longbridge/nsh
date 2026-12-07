@@ -627,6 +627,25 @@ impl Expanded {
     }
 }
 
+#[cfg(test)]
+impl Components {
+    /// The styles the views' elements keep (their roots' and their
+    /// regions'), in no particular order.
+    pub(super) fn kept_styles(&self) -> Vec<&StyleRefinement> {
+        fn walk<'a>(e: &'a Expanded, out: &mut Vec<&'a StyleRefinement>) {
+            if !e.style.is_empty() {
+                out.push(&e.style);
+            }
+            e.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut out = Vec::new();
+        let roots = self.instances.values().filter_map(|i| i.root.as_ref());
+        let regions = self.regions.values().flat_map(|r| &r.children);
+        roots.chain(regions).for_each(|e| walk(e, &mut out));
+        out
+    }
+}
+
 /// A child to match with a parent's old elements
 /// ([`Core::match_children`]).
 #[allow(
@@ -1030,6 +1049,10 @@ pub(super) struct Components {
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
     pub(super) scroll_work: std::cell::Cell<usize>,
+    /// Culled views whose frames were laid out again
+    /// ([`Core::framing_culled`]).
+    #[cfg(test)]
+    pub(super) cull_frame_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1243,6 +1266,9 @@ pub(super) struct Components {
     /// Their views' regions, by id.
     pub(super) regions: FxHashMap<u32, super::views::RegionState>,
     pub(super) next_region: u32,
+    /// Scroll views whose children are being expanded, around what binds
+    /// a region now (`Core::bind_region`).
+    pub(super) in_scroll: u32,
     /// The JS calls Rust posts (the engine's queue, shared with the
     /// script): a call posted during a synchronous call from JS waits for
     /// its op ([`RustCall::Post`]).
@@ -1283,6 +1309,8 @@ impl Default for Components {
             reorder_batch_plans: Default::default(),
             #[cfg(test)]
             scroll_work: Default::default(),
+            #[cfg(test)]
+            cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -1373,6 +1401,7 @@ impl Default for Components {
             patches: super::views::Patches::default(),
             regions: FxHashMap::default(),
             next_region: 1,
+            in_scroll: 0,
             posts: Posts::default(),
             renders: Default::default(),
             app_classes: FxHashMap::default(),
@@ -1413,6 +1442,20 @@ impl Components {
             inst.dirty = true;
             self.dirty.push(host);
         }
+    }
+
+    /// `style` as an element keeps it to compare the next render with: the
+    /// copy the lowered styles hold when they have it, so the rows of a long
+    /// list that look alike keep one set of declarations rather than one each.
+    /// A style with bound parts is kept as it is (those are compared by
+    /// identity).
+    pub(super) fn kept_style(&self, style: StyleRefinement) -> StyleRefinement {
+        if !style.is_bound()
+            && let Some((shared, _)) = self.styles.get_key_value(&style)
+        {
+            return shared.clone();
+        }
+        style.shrunk()
     }
 
     /// `style` as rules, shared between the elements that have it (its
@@ -3227,10 +3270,19 @@ impl<M: TextEngine> Core<M> {
     /// The owner of the nearest component above `host` in the tree (where
     /// its view places its children, its view's, or a list cell's row),
     /// else none; with that component's view's owner, which what JS made
-    /// there goes with (none for a row).
+    /// there goes with (none for a row). In a render's holder: the view of
+    /// the component whose render it is, for both.
     fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
+            // What JS renders for a component's render prop is that
+            // component's: its holder moves between the placeholders the
+            // component's view makes (a dock's panel going to another
+            // group), so what is made in it goes with the component, not
+            // with the view of the placeholder it shows in now.
+            if let Some(owner) = self.render_holder_owner(self.nodes[k as usize].id) {
+                return (owner, owner);
+            }
             let parent = self.nodes[k as usize].parent;
             if parent == NO_KEY {
                 break;
@@ -3265,6 +3317,16 @@ impl<M: TextEngine> Core<M> {
         }
         let detached = crate::element::Owner::detached();
         (detached, detached)
+    }
+
+    /// For a render's holder: the view owner of the component whose
+    /// render it holds, while it lives.
+    fn render_holder_owner(&self, id: NodeId) -> Option<crate::element::Owner> {
+        let host = self.components.renders.holder_host(id)?;
+        match &self.components.instances.get(&host)?.inner {
+            Inner::Component(inner) => inner.owner().filter(|o| o.is_live()),
+            _ => None,
+        }
     }
 
     /// The owner a component JS made in a window JS opened renders under
@@ -3725,7 +3787,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list,
@@ -4956,7 +5018,13 @@ impl<M: TextEngine> Core<M> {
                 out.push(e);
             }
             kind => {
-                el.kind = kind;
+                let row = match kind {
+                    ElKind::RowPlaceholder(row) => Some(row),
+                    kind => {
+                        el.kind = kind;
+                        None
+                    }
+                };
                 let part = match &el.kind {
                     ElKind::Component(c) => Part::Component(c.name),
                     ElKind::VirtualList(_) => Part::VirtualList,
@@ -4982,11 +5050,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 };
                 let prev = at.and_then(|j| old[j].take());
+                let made = prev.is_none();
                 let e = if wrapper {
                     self.reconcile_wrapper(prev, el, host, inst)
                 } else {
                     self.reconcile_node(prev, el, part, host, inst)
                 };
+                if let Some(row) = row
+                    && made
+                {
+                    self.row_placeholder(e.id, row);
+                }
                 out.push(e);
             }
         }
@@ -5564,6 +5638,18 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     pub(super) fn scrolling(&self) {}
 
+    /// One more culled view whose frame was laid out again
+    /// ([`Components::cull_frame_work`]).
+    #[cfg(test)]
+    pub(super) fn framing_culled(&self) {
+        let work = &self.components.cull_frame_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn framing_culled(&self) {}
+
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
     #[cfg(test)]
@@ -5620,7 +5706,7 @@ impl<M: TextEngine> Core<M> {
             key: None,
             text: None,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list: None,
@@ -5872,7 +5958,7 @@ impl<M: TextEngine> Core<M> {
                 key: el.key,
                 text: None,
                 attrs: kept_attrs,
-                style: el.style.shrunk(),
+                style: self.components.kept_style(el.style),
                 classes: (None, None),
                 events: EventMask::default(),
                 list: None,
@@ -5904,7 +5990,12 @@ impl<M: TextEngine> Core<M> {
         }
         let events = self.apply_handlers(host, id, &el, old_events, EventMask::default(), inst);
         let new_children = std::mem::take(&mut el.children);
+        // What a scroll view holds is placed in it after it is expanded:
+        // its `each`s know from this that culling makes their rows.
+        let scroll = el.tag == Tag::Scroll;
+        self.components.in_scroll += u32::from(scroll);
         let children = self.reconcile_children(id, old_children, new_children, host, inst);
+        self.components.in_scroll -= u32::from(scroll);
         let list = match virtual_list {
             Some(list) => {
                 let config = list.config;
@@ -5919,7 +6010,7 @@ impl<M: TextEngine> Core<M> {
             key: el.key,
             text,
             attrs: el.attrs,
-            style: el.style.shrunk(),
+            style: self.components.kept_style(el.style),
             classes,
             events,
             list,
@@ -8469,7 +8560,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel();
+                    self.overlay_cancel(false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8541,8 +8632,8 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening takes it first.
-                if self.overlay_cancel() {
+                // The top overlay listening to it takes it first.
+                if self.overlay_cancel(true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -8570,7 +8661,7 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.cancel;
+                    self.components.back_gesture = !self.overlay_state.back;
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -8905,7 +8996,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.cancel,
+            enabled: rust || self.components.js_back || self.overlay_state.back,
         });
     }
 

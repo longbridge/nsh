@@ -244,6 +244,11 @@ the text goes in as a paste of it would (with its HTML when the drag has some, t
 />
 ```
 
+When the selection scrolls into view (typing, moving the caret, the `scrollIntoView` command), the editor keeps
+`scrollMargin` between it and the editor's edges, as ProseMirror's `scrollMargin` does: one number for every side, or
+`{ top, right, bottom, left }`. A toolbar floating over the editor's top keeps the caret clear of it with
+`scrollMargin={{ top: 58 }}`; the layout does not change. Default 0.
+
 ## Schemas
 
 `defineSchema(spec)` reads a schema in ProseMirror's shape and throws with what is wrong in it. Node types name their
