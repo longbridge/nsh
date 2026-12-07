@@ -366,9 +366,29 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        // A plain view is made with no backing layer (#2066): what writes
+        // only to its view, its frame or its leaves' box can come first;
+        // anything else gets it its layer first.
+        if !matches!(
+            item,
+            MountItem::Create { .. }
+                | MountItem::Insert { .. }
+                | MountItem::Remove { .. }
+                | MountItem::Delete { .. }
+                | MountItem::Frame { .. }
+                | MountItem::ViewStyle { .. }
+                | MountItem::Text { .. }
+                | MountItem::Events { .. }
+                | MountItem::TrackStates { .. }
+                | MountItem::ViewProps { .. }
+                | MountItem::AccessibilityLabel { .. }
+        ) && let Some(view) = item.view().and_then(|id| self.views.get(&id))
+        {
+            view.ensure_backed();
+        }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::new(surface.mtm, *id, *kind);
+                let view = NshView::mounted(surface.mtm, *id, *kind);
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
@@ -558,6 +578,10 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                // A decoration, a clip or effects need its layer.
+                if !crate::decor::bare_but_clip(&view.state()) {
+                    view.ensure_backed();
+                }
                 if old.hidden != style.hidden {
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.
