@@ -3015,6 +3015,9 @@ impl<M: TextEngine> Core<M> {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
         }
+        if !self.context_menu_fallbacks.is_empty() {
+            self.context_menu_fallbacks.remove(&id);
+        }
         if !self.components.app_classes.is_empty() {
             self.components.app_classes.remove(&id);
         }
@@ -6708,6 +6711,62 @@ impl<M: TextEngine> Core<M> {
         handled
     }
 
+    /// The view around `id` a context menu on it goes to instead, and the
+    /// event in that view, when `id`'s `onContextMenu` is a fallback
+    /// ([`crate::ops::Prop::ContextMenuFallback`]) and a view around it
+    /// listens: the nearest that is not a fallback itself.
+    fn context_menu_outer(
+        &self,
+        id: NodeId,
+        event: &crate::ContextMenuEvent,
+    ) -> Option<(NodeId, crate::ContextMenuEvent)> {
+        if !self.context_menu_fallbacks.contains(&id) {
+            return None;
+        }
+        let mut key = self.nodes[self.key(id).ok()? as usize].parent;
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.mounted_events().contains(EventKind::ContextMenu)
+                && !self.context_menu_fallbacks.contains(&node.id)
+            {
+                let mut event = *event;
+                // Not laid out: where it is in the root view.
+                let origin = self
+                    .window_frame_unclipped(key)
+                    .map_or(crate::geometry::point(Points(0.0), Points(0.0)), |f| {
+                        f.origin
+                    });
+                event.position = crate::geometry::point(
+                    Points(event.page_position.x.0 - origin.x.0),
+                    Points(event.page_position.y.0 - origin.y.0),
+                );
+                return Some((node.id, event));
+            }
+            key = node.parent;
+        }
+        None
+    }
+
+    /// The node an event on `id` goes to, and its payload: a context menu
+    /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
+    /// goes to the app's listener around it, a JS handler as a Rust one
+    /// (the engine hands JS the events no component took, on the node it
+    /// names). Any other event stays.
+    pub fn event_target(
+        &self,
+        id: NodeId,
+        kind: EventKind,
+        payload: EventPayload,
+    ) -> (NodeId, EventPayload) {
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = &payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return (outer, EventPayload::ContextMenu(event));
+        }
+        (id, payload)
+    }
+
     /// Whether node `id` has a listener for `event` (a JS handler or a Rust
     /// component's), as the platform sees it mounted. The engine skips
     /// nodes without one when it fans a key notification out.
@@ -6903,6 +6962,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn dispatch_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
+        // A built-in menu yields to the app's around it.
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return self.dispatch_event(outer, kind, &EventPayload::ContextMenu(event));
+        }
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);

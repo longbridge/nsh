@@ -641,3 +641,115 @@ fn switching_axis_mid_drag_drops_stale_handle_and_does_not_report_old_axis_sizes
     assert!(app.shows("Reports 0 []"));
     assert!(app.shows("PanelReports 0"));
 }
+
+/// Two panels in a group 400 wide where the first only sets `maxSize` (80),
+/// below the default `minSize` (100), producing an inverted range unless
+/// normalized.
+#[component]
+fn MaxBelowDefaultMin() -> impl IntoElement {
+    let (a, b) = (signal(0.0_f32), signal(0.0_f32));
+    let reported = signal(String::from("none"));
+    view()
+        .child(
+            view().w(px(400.0)).h(px(100.0)).child(
+                h_resizable()
+                    .handle_class("w-px")
+                    .on_resize(move |sizes: &Vec<Points>| reported.set(shown(sizes)))
+                    .child(
+                        resizable_panel()
+                            .max_size(px(80.0))
+                            .child(content(a, Axis::Horizontal)),
+                    )
+                    .child(resizable_panel().child(content(b, Axis::Horizontal))),
+            ),
+        )
+        .child(text(move || format!("Widths {} {}", a.get(), b.get())))
+        .child(text(move || format!("Reported {}", reported.get())))
+}
+
+#[test]
+fn a_panel_with_max_size_below_default_min_size_does_not_panic_on_drag_or_step() {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{AccessibilityRole, EventKind, EventPayload, MountItem, NodeId, PayloadValue};
+
+    #[derive(Default)]
+    struct Handle {
+        id: Option<NodeId>,
+        now: Option<f32>,
+        min: Option<f32>,
+        max: Option<f32>,
+    }
+
+    let seen = Arc::new(Mutex::new(Handle::default()));
+    let mut app = start::<MaxBelowDefaultMin>();
+    {
+        let seen = seen.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.accessibility.role == AccessibilityRole::Adjustable
+                {
+                    let mut seen = seen.lock().unwrap();
+                    seen.id = Some(*id);
+                    let value = props.accessibility.value.as_ref();
+                    seen.now = value.and_then(|v| v.now);
+                    seen.min = value.and_then(|v| v.min);
+                    seen.max = value.and_then(|v| v.max);
+                }
+            }
+        });
+    }
+
+    // maxSize (80) wins over default minSize (100) in layout and accessibility,
+    // with the desktop split handle taking 1pt between the two panels.
+    app.wait_for("Widths 80 319").unwrap();
+    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+    let id = {
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            (seen.now, seen.min, seen.max),
+            (Some(80.0), Some(80.0), Some(80.0))
+        );
+        seen.id.expect("the handle is mounted")
+    };
+
+    // Dragging the handle in either direction must not panic and must keep the
+    // first panel within maxSize (80).
+    app.drag(
+        "role:adjustable",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 80 319").unwrap();
+    assert!(app.shows("Reported none"));
+
+    app.drag(
+        "role:adjustable",
+        point(px(-40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 80 319").unwrap();
+    assert!(app.shows("Reported none"));
+
+    // Screen-reader increment and decrement must also not panic and must keep
+    // the panel clamped within maxSize.
+    let act = |app: &mut Headless, name: &str| {
+        let payload = EventPayload::Map(vec![("actionName", PayloadValue::Str(name.to_owned()))]);
+        app.engine()
+            .control()
+            .dispatch_event(id, EventKind::AccessibilityAction, payload);
+    };
+    act(&mut app, "increment");
+    assert!(app.settle());
+    app.wait_for("Widths 80 319").unwrap();
+
+    act(&mut app, "decrement");
+    assert!(app.settle());
+    app.wait_for("Widths 80 319").unwrap();
+
+    assert!(app.shows("Reported none"));
+    assert_eq!(seen.lock().unwrap().now, Some(80.0));
+}

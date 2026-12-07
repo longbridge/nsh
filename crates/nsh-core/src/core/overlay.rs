@@ -1230,7 +1230,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         if skips {
-            self.hint_for_pointer(key);
+            self.hint_for_pointer(key, HintReason::Instant);
             return;
         }
         let delay = state.config.hint.unwrap_or(HINT_DELAY);
@@ -1276,19 +1276,20 @@ impl<M: TextEngine> Core<M> {
         if state.waiting.take().is_none() || state.config.hint.is_none() {
             return;
         }
-        self.hint_for_pointer(key);
+        self.hint_for_pointer(key, HintReason::Pointer);
     }
 
-    /// The pointer shows hint `key` (in the commit): it asks to show unless
-    /// the focus showed it already.
-    fn hint_for_pointer(&mut self, key: Key) {
+    /// The pointer shows hint `key` (in the commit), after its delay
+    /// ([`HintReason::Pointer`]) or at once ([`HintReason::Instant`]): it
+    /// asks to show unless the focus showed it already.
+    fn hint_for_pointer(&mut self, key: Key, reason: HintReason) {
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
         let was = state.hint_shown();
         state.hinted = true;
         if !was {
-            self.hint_changed(key, true, HintReason::Pointer);
+            self.hint_changed(key, true, reason);
         }
     }
 

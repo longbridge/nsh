@@ -98,6 +98,7 @@ Rust components (`nsh/base`'s and those of an app's own crate) accept `class` an
 | `sm:`, `md:`, `lg:`, `xl:`, `2xl:` | The window is at least 640, 768, 1024, 1280, 1536 points wide | `.style_when(\|\| window().width >= px(768.0), \|s\| ..)` |
 | `max-sm:`, `max-md:`, ... | The window is narrower than the breakpoint | The same, with `<` |
 | `min-[600px]:`, `max-[600px]:` | Arbitrary breakpoints | The same |
+| `@sm:`, `@md:`, ... `@7xl:`, `@max-md:`, `@[480px]:`, `@max-[480px]:` | The nearest ancestor `@container` is at least (`@max-*`: narrower than) 384, 448, ... 1280 points wide on its content box ([container queries](#container-queries)) | `.on_layout(..)` and a width signal |
 | `portrait:`, `landscape:` | The window's orientation | `window().width > window().height` |
 | `ios:`, `android:`, `web:` | The platform | `.when(os() == Os::Ios, \|v\| ..)` |
 | `terminal:` | Drawn in a terminal | `.when(idiom() == Idiom::Terminal, \|v\| ..)` |
@@ -156,6 +157,21 @@ view()
 
 Breakpoints compare against the window (the surface NSH renders into), not the device: in an iPad split view or a resizable window, they follow the window's width, as `window()` does.
 
+### Container queries
+
+A component in a split pane, a dock or a resizable sidebar is as wide as its container, not the window. Mark the container with `@container` and style its descendants with `@` variants, as in Tailwind 4:
+
+```tsx
+<View class="@container flex-1">
+  <View class="flex-col gap-2 @md:flex-row @max-[320px]:gap-1">{/* ... */}</View>
+</View>
+```
+
+- The sizes are Tailwind's container scale: `@3xs` 256, `@2xs` 288, `@xs` 320, `@sm` 384, `@md` 448, `@lg` 512, `@xl` 576, `@2xl` 672, `@3xl` 768, `@4xl` 896, `@5xl` 1024, `@6xl` 1152, `@7xl` 1280 points, plus `container` sizes from the [theme](#theme). `@min-*` is the same as `@*`; `@[480px]:` and `@max-[30rem]:` take any width.
+- The width is the container's content box (its width less padding and borders), as laid out. A query reads the nearest ancestor `@container`; name one with `@container/sidebar` and query it with `@md/sidebar:`. Without such a container, the query does not match.
+- `@` variants are ordered after the window breakpoints, `@max-*` widest first, then `@*` narrowest first.
+- NSH resolves the classes again after the layout that changed the container's width and lays out again in the same frame, so no frame shows the old style. Give the container a width that does not come from its content (`flex-1`, `w-*`, a stretched child): if its own width follows what its descendants' `@` classes change, NSH resolves them once per frame and keeps that result until the container's next resize, where CSS's `container-type: inline-size` forbids the loop instead.
+
 ## What differs from Tailwind on the web
 
 - **Units are points.** `p-4` (`.p_4()`) is 16 points (1 spacing step = 4pt, 1rem = 16pt). Arbitrary values in `px` are points too: `p-[13px]` (`.p(px(13.0))`) is 13pt.
@@ -168,7 +184,7 @@ Breakpoints compare against the window (the surface NSH renders into), not the d
 - **State backgrounds show over gradients.** In CSS a gradient covers `background-color`, so `active:bg-*` on a `bg-linear-*` surface would never be seen; in NSH a background color from `active:`, `hover:`, `focus:` or `group-*:` replaces the gradient while that state holds (unless the state sets a gradient of its own, such as `active:from-*`). So do `activeStyle` and the other state styles, and animated background colors.
 - **Text and touch settings are style keys**: `line-clamp-*` sets `numberOfLines`, `text-ellipsis` and `text-clip` set `textOverflow`, `truncate` both, `select-*` sets `userSelect` and `pointer-events-*` sets `pointerEvents`, so they work in state variants and lose to the inline `style` as every class does; `caret-*`, `placeholder:text-*` and `selection:bg-*` set the `caretColor`, `placeholderColor` and `selectionColor` styles the same way. In Rust these are `Styled` methods (`.number_of_lines(..)`, `.truncate()`, `.text_overflow(..)`, `.select_text()`, `.pointer_events(..)`, ...). `whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line and `text-pretty` (`.text_pretty()`) keeps a lone word off its last line; they have no style key, and a view's reach the texts in it. `object-*` set the `objectFit` and `objectPosition` styles of images and videos, which a style's keys replace as any other.
 - **A focus ring is never clipped away.** In a browser an ancestor with `overflow: hidden` or a scroll container cuts an outline or a `ring-*` past its edge. While a view shows a focus state (`focus:`, `focus-visible:`, `focus-within:`), NSH draws such a ring inside the view's border instead (`outline-offset` becomes minus the outline's width, `ring-*` becomes `inset-ring-*`), so the keyboard focus stays visible. Other outlines and shadows are drawn as written.
-- **The supported set**: utilities and variants of Tailwind 4 that have a native meaning. `peer-*` variants, pseudo-elements (`before:`, `after:`) and arbitrary properties (`[mask-type:luminance]`) are reported as unknown classes, and so is every utility NSH has no native meaning for, so a class never means something else than in a browser. Rendering hints (`antialiased`, `will-change-transform`, `appearance-none`, `box-border`, ...) are accepted and change nothing.
+- **The supported set**: utilities and variants of Tailwind 4 that have a native meaning. `peer-*` variants, pseudo-elements (`before:`, `after:`) and arbitrary properties (`[mask-type:luminance]`) are reported as unknown classes, and so is every utility NSH has no native meaning for, so a class never means something else than in a browser. Rendering hints (`will-change-transform`, `appearance-none`, `box-border`, ...) are accepted and change nothing.
 
 Everything else works as documented by Tailwind 4: the color palette, opacity modifiers (`bg-black/40`), arbitrary values (`bg-[#34c759]`, `w-[72px]`, `grid-cols-[1fr_2fr]`; on `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl` and the `m` utilities also the environment variables, `pt-[env(safe-area-inset-top)]`, `pb-[calc(env(keyboard-inset-height)+49px)]`, see [Safe area](../elements/safe-area.md) and [Keyboard](../elements/keyboard.md)), fractions (`w-1/2`, `translate-x-1/2`), shadows and rings, gradients (`bg-linear-to-r`, `bg-radial`, `bg-conic` with `from-` / `via-` / `to-`, or one written out, `bg-[linear-gradient(45deg,#f00,#00f)]`, with Tailwind's `image:` hint too), filters, `backdrop-blur-*`, `mix-blend-*`, transforms, `transition-*` and `duration-*`, `animate-spin` / `ping` / `pulse` / `bounce`, and grid, each with its typed method in Rust. The platform limits of [filters and blending](./styling.md#filters-and-blending) apply to classes too.
 
@@ -198,7 +214,7 @@ With this theme, `bg-brand-500`, `text-brand` (the `DEFAULT` shade), `border-ink
 | `spacing` | Points per spacing step (default 4) | `p-*`, `m-*`, `gap-*`, `w-*`, ... |
 | `rem` | Points per `rem` in arbitrary values (default 16) | |
 | `breakpoints` | Points | `name:` variants |
-| `container` | Points | `max-w-*` sizes |
+| `container` | Points | `max-w-*` sizes and `@name:` container queries |
 | `fontSize` | Points, or `[size, lineHeight]` with the line height a multiple of the size | `text-*` |
 | `fontWeight` | 1–1000 | `font-*` |
 | `fontFamily` | A family name (a system family or an [imported font's](./fonts.md) name) | `font-*` |

@@ -4215,6 +4215,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// How its texts' glyph edges are smoothed (`fontSmoothing`; classes
+    /// `antialiased` / `subpixel-antialiased`). A view's reaches the texts
+    /// in it.
+    fn font_smoothing(mut self, smoothing: crate::FontSmoothing) -> Self {
+        self.style().value(
+            StyleKey::FontSmoothing,
+            PropertyValue::FontSmoothing(Some(smoothing)),
+        );
+        self
+    }
+
     /// The text's base direction (by default its content's).
     fn writing_direction(mut self, direction: WritingDirection) -> Self {
         self.style().value(

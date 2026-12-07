@@ -1599,8 +1599,8 @@ define_field!(
 );
 
 /// Defines a direct subclass of `NSTextView` that an input edits with, as
-/// `define_class!` does, with its file drags appended to its methods:
-/// files dragged over the text go to the file drop target around the input
+/// `define_class!` does, with its drag destination methods appended:
+/// files and links dragged over the text go to the file drop target around the input
 /// ([`crate::file_drop::text_entered`]); `surface` names the function that
 /// gives the surface of a view of the class.
 macro_rules! define_text_view {
@@ -5225,6 +5225,19 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     unsafe { editor.insertText_replacementRange(&replacement, range) };
     input.clipping.set(false);
     editor.breakUndoCoalescing();
+}
+
+/// Pastes into input `view` as the user's paste does (`paste:`, reported
+/// as `onPaste`): an edit menu's Paste. Nothing while it is not edited.
+pub(crate) fn paste(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let Some(editor) = input.editor.borrow().editing() else {
+        return;
+    };
+    // SAFETY: NSText's action method, with no sender.
+    let _: () = unsafe { msg_send![&*editor, paste: None::<&AnyObject>] };
 }
 
 /// `setSelection` (UTF-16 offsets).
