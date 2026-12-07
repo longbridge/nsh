@@ -1243,7 +1243,7 @@ enum Token {
     Group(Box<str>),
     /// `@container`, `@container/name`.
     Container(Box<str>),
-    /// Accepted, but has no effect natively (`antialiased`; [`ignored`]).
+    /// Accepted, but has no effect natively (`isolation-auto`; [`ignored`]).
     Ignored,
     /// A utility naming theme tokens whose substituted values do not parse.
     UnknownThemed,
@@ -1376,9 +1376,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
 fn ignored(utility: &str) -> bool {
     matches!(
         utility,
-        "antialiased"
-            | "subpixel-antialiased"
-            | "isolation-auto"
+        "isolation-auto"
             | "appearance-none"
             | "appearance-auto"
             | "will-change-auto"

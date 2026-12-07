@@ -205,6 +205,7 @@ Container widths (points): `3xs` 256, `2xs` 288, `xs` 320, `sm` 384, `md` 448, `
 | `font-[<weight>]`, `font-[<family>]` | a numeric weight, otherwise a family: `font-[650]`, `font-[Inter]` |
 | `italic`, `not-italic` | `fontStyle` |
 | `normal-nums`, `small-caps`, `oldstyle-nums`, `lining-nums`, `tabular-nums`, `proportional-nums` | `fontVariant` (they combine; `normal-nums` resets the number forms) |
+| `antialiased`, `subpixel-antialiased` | `fontSmoothing: "antialiased"` / `"auto"`, as Tailwind's `-webkit-font-smoothing` |
 
 ### Size, color and line height
 
@@ -433,7 +434,7 @@ Transitions run on the UI thread when a value changes, including when a variant 
 
 ## Accepted without effect
 
-These utilities are rendering hints, or what every native view already is; they parse without a warning and change nothing: `antialiased`, `subpixel-antialiased`, `isolation-auto`, `box-border`, `appearance-none`, `appearance-auto`, `will-change-auto`, `will-change-scroll`, `will-change-contents`, `will-change-transform`, `will-change-[<value>]`, `transform`, `transform-gpu`, `transform-cpu`, `transform-flat`. Scrolling, snapping and overscroll are props of [scroll](../elements/scroll.md).
+These utilities are rendering hints, or what every native view already is; they parse without a warning and change nothing: `isolation-auto`, `box-border`, `appearance-none`, `appearance-auto`, `will-change-auto`, `will-change-scroll`, `will-change-contents`, `will-change-transform`, `will-change-[<value>]`, `transform`, `transform-gpu`, `transform-cpu`, `transform-flat`. Scrolling, snapping and overscroll are props of [scroll](../elements/scroll.md).
 
 ## Not supported
 
