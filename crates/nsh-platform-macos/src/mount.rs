@@ -904,6 +904,12 @@ impl Mounter {
                     crate::access::focus(view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::edit_menu::open(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::edit_menu::close(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             // A window of the app's own (`Window.open`) shows dialog root
             // `id`.
