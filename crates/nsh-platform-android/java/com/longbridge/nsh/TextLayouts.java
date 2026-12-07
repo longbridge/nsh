@@ -424,6 +424,45 @@ final class TextLayouts {
          * measurement) at {@code widthPx}, with this text's settings.
          */
         StaticLayout build(CharSequence source, int widthPx) {
+            StaticLayout l = buildOnce(source, widthPx, widthPx);
+            if (maxLines <= 0 || ellipsize != TextUtils.TruncateAt.END) return l;
+            // StaticLayout ends an ellipsized line wherever its measurement
+            // lands, after a space too: "for the catalogue …". An end
+            // ellipsis follows no whitespace, as on every other backend: the
+            // line is laid out again with room for the word and its
+            // ellipsis but not the space after it, so the cut falls at the
+            // end of the word.
+            int line = l.getLineCount() - 1;
+            if (line < 0 || l.getEllipsisCount(line) == 0) return l;
+            int start = l.getLineStart(line);
+            int cut = start + l.getEllipsisStart(line);
+            int word = cut;
+            while (word > start && isSpace(source.charAt(word - 1))) word--;
+            if (word == cut) return l;
+            // The room the cut needs at the word is between the word and an
+            // ellipsis and the same with the first whitespace character:
+            // a few pixels. The ellipsis StaticLayout measures is not
+            // always the paint's, so start from that estimate and step on
+            // the cut's side.
+            int room = (int) Math.ceil(Layout.getDesiredWidth(source, start, word, paint) + paint.measureText("\u2026"));
+            for (int tries = 0; tries < 10; tries++) {
+                StaticLayout again = buildOnce(source, widthPx, room);
+                int last = again.getLineCount() - 1;
+                int at = last == line && again.getEllipsisCount(last) > 0
+                        ? again.getLineStart(last) + again.getEllipsisStart(last) : Integer.MAX_VALUE;
+                if (at == word) return again;
+                room += at < word ? 1 : -1;
+            }
+            // No cut at the word: one inside it would be worse than the whitespace.
+            return l;
+        }
+
+        /** Whitespace, a no-break space too. */
+        private boolean isSpace(char c) {
+            return Character.isWhitespace(c) || Character.isSpaceChar(c);
+        }
+
+        StaticLayout buildOnce(CharSequence source, int widthPx, int ellipsizedPx) {
             // Break strategy and hyphenation match the PrecomputedText params,
             // so the builder reuses its glyph measurements. LineBreaker's
             // constants are the setters' type (Android Lint) and equal
@@ -446,7 +485,7 @@ final class TextLayouts {
             if (justify) b.setJustificationMode(LineBreaker.JUSTIFICATION_MODE_INTER_WORD);
             if (maxLines > 0) {
                 b.setMaxLines(maxLines);
-                if (ellipsize != null) b.setEllipsize(ellipsize);
+                if (ellipsize != null) b.setEllipsize(ellipsize).setEllipsizedWidth(Math.max(0, ellipsizedPx));
             }
             return b.build();
         }
