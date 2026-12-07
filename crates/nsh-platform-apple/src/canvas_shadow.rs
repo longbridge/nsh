@@ -78,18 +78,20 @@ pub fn set_enabled(enabled: bool) {
     CACHE.with_borrow_mut(|c| *c = Cache::default());
 }
 
-/// The shadow a fill of `path` (in the context's current user space, which
-/// `to_base` takes to its base space) casts, drawn into `cx` with the
-/// context's alpha, blend mode and clip, `offset` (base space) from it:
-/// `shadow` is its color (RGBA), `blur` the blur in base space pixels and
-/// `shape_alpha` the alpha of the color the shape fills with. False when
-/// it drew nothing and the caller blurs the shadow itself (a long path, a
+/// The shadow a fill of `path` (in the context's current user space)
+/// casts, drawn into `cx` with the context's alpha, blend mode and clip:
+/// `to_shadow` takes the user space to the space Core Graphics takes the
+/// shadow's `blur` and `offset` in (the context's base space, or the
+/// view's points in UIKit's drawing contexts), `shadow` is its color (RGBA)
+/// and `shape_alpha` the alpha of the color the shape fills with. The
+/// image is made in the context's device pixels (its CTM). False when it
+/// drew nothing and the caller blurs the shadow itself (a long path, a
 /// huge shadow).
 #[allow(clippy::too_many_arguments)]
 pub fn fill_shadow(
     cx: &CGContext,
     path: &CGPath,
-    to_base: CGAffineTransform,
+    to_shadow: CGAffineTransform,
     even_odd: bool,
     shadow: u32,
     shadow_color: &CGColor,
@@ -100,8 +102,22 @@ pub fn fill_shadow(
     if !ENABLED.get() {
         return false;
     }
+    // The user space to device pixels, and the shadow's space to them.
+    let to_pixels = CGContext::ctm(Some(cx));
+    let Some(from_shadow) = invert(to_shadow) else {
+        return false;
+    };
+    let k = linear(to_pixels, from_shadow);
+    let blur = blur * (k.a * k.d - k.b * k.c).abs().sqrt();
+    let offset = CGSize::new(
+        k.a * offset.width + k.c * offset.height,
+        k.b * offset.width + k.d * offset.height,
+    );
+    if !blur.is_finite() || !offset.width.is_finite() || !offset.height.is_finite() {
+        return false;
+    }
     // SAFETY: a valid path and transform.
-    let Some(device) = (unsafe { CGPath::new_copy_by_transforming_path(Some(path), &to_base) })
+    let Some(device) = (unsafe { CGPath::new_copy_by_transforming_path(Some(path), &to_pixels) })
     else {
         return false;
     };
@@ -178,7 +194,7 @@ pub fn fill_shadow(
                 ) else {
                     return false;
                 };
-                let pixels = CGImage::width(Some(&image)) * CGImage::height(Some(&image));
+                cache.pixels += CGImage::width(Some(&image)) * CGImage::height(Some(&image));
                 cache.insert(Entry {
                     key,
                     hash,
@@ -186,7 +202,6 @@ pub fn fill_shadow(
                     margin: m,
                     used: clock,
                 });
-                cache.pixels += pixels;
                 (image, m)
             }
         };
@@ -196,7 +211,7 @@ pub fn fill_shadow(
         );
         CGContext::save_g_state(Some(cx));
         // Base space: the image's pixels land on the context's.
-        if let Some(inverse) = invert(to_base) {
+        if let Some(inverse) = invert(to_pixels) {
             CGContext::concat_ctm(Some(cx), inverse);
         }
         CGContext::draw_image(
@@ -300,6 +315,18 @@ fn blurred(
         CGContext::fill_path(c);
     }
     CGBitmapContextCreateImage(c)
+}
+
+/// The linear part of `outer` after `inner`.
+fn linear(outer: CGAffineTransform, inner: CGAffineTransform) -> CGAffineTransform {
+    CGAffineTransform {
+        a: outer.a * inner.a + outer.c * inner.b,
+        b: outer.b * inner.a + outer.d * inner.b,
+        c: outer.a * inner.c + outer.c * inner.d,
+        d: outer.b * inner.c + outer.d * inner.d,
+        tx: 0.0,
+        ty: 0.0,
+    }
 }
 
 fn invert(m: CGAffineTransform) -> Option<CGAffineTransform> {
