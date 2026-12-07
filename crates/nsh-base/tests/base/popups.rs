@@ -1224,6 +1224,57 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     rest_on(&mut app, "move");
 }
 
+/// Two tools whose tooltips fade in and out over 200 ms.
+#[component]
+fn FadingToolbarScreen() -> impl IntoElement {
+    let tool = |id: &'static str, tip: &'static str| {
+        view()
+            .test_id(id)
+            .w(px(60.0))
+            .h(px(30.0))
+            .tooltip(
+                tooltip()
+                    .starting_class("transition-opacity duration-200 opacity-0")
+                    .ending_class("transition-opacity duration-200 opacity-0")
+                    .child(view().test_id(tip).child(text(tip))),
+            )
+            .child(text(id))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            view()
+                .flex_row()
+                .child(tool("move", "move-tip"))
+                .child(tool("pen", "pen-tip")),
+        )
+        .child(view().test_id("away").h(px(200.0)).child(text("Away")))
+}
+
+/// A tooltip shown at once within the grace period skips its entrance as
+/// it skips its delay: it is in its look from its first frame, rather than
+/// fading in from its starting look while the last one fades out (#4824).
+#[test]
+fn a_tooltip_shown_within_the_grace_period_skips_its_starting_look() {
+    let mut app = start(nsh_testing::windowed_root::<FadingToolbarScreen>(), false);
+    app.app.hover("id:move").unwrap();
+    app.app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.app.shows("move-tip"), "after its delay");
+    assert!(
+        app.popup_styles("move-tip").contains(&0.0),
+        "the first fades in from its starting look"
+    );
+    app.app.hover("id:pen").unwrap();
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.app.shows("pen-tip"), "at once");
+    let styles = app.popup_styles("pen-tip");
+    assert!(
+        styles.iter().all(|&opacity| opacity == 1.0),
+        "in its look from its first frame, no starting look: {styles:?}"
+    );
+}
+
 #[test]
 fn a_tooltip_whose_delay_never_ends_shows_within_no_grace_period() {
     let mut app = toolbar_app(f64::INFINITY);

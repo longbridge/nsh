@@ -2875,8 +2875,7 @@ impl Rv {
             tr
         };
         tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
-        if let Err(e) = self.session.dispatch(tr) {
-            log::warn!("RichEditor: a transaction was refused: {e}");
+        if !self.dispatch_own(tr) {
             return;
         }
         // The caret moved with no edit: the sink holds the text before it in
@@ -2900,9 +2899,7 @@ impl Rv {
             .is_ok()
         {
             tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
-            if let Err(e) = self.session.dispatch(tr) {
-                log::warn!("RichEditor: a transaction was refused: {e}");
-            }
+            self.dispatch_own(tr);
         }
     }
 
