@@ -66175,6 +66175,53 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
 }
 
 #[test]
+fn js_turning_its_back_listener_off_leaves_back_to_a_shown_overlay() {
+    // JS listens to back and stops while a popover hearing back shows: the
+    // root keeps listening, and back still closes the popover.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    let js_back = |enabled| Op::Listen {
+        id: ROOT_ID,
+        event: EventKind::BackPress,
+        enabled,
+    };
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            Op::Listen {
+                id: 4,
+                event: EventKind::Cancel,
+                enabled: true,
+            },
+        ],
+    );
+    c.commit();
+    let root_hears_back = |c: &Core<FakeEngine>| {
+        let root = c.key(ROOT_ID).unwrap();
+        c.nodes[root as usize].events.contains(EventKind::BackPress)
+    };
+    assert!(root_hears_back(&c), "the popover hears back");
+
+    apply(&mut c, vec![js_back(true)]);
+    c.commit();
+    apply(&mut c, vec![js_back(false)]);
+    c.commit();
+    assert!(root_hears_back(&c), "the popover still hears back");
+    js_events(&mut c);
+    assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(4, EventKind::Cancel, EventPayload::None)),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
     // A popup closing over another (its exit running) is still shown, but
     // Escape and back go to the one under it; with both closing, nothing
