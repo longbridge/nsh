@@ -555,6 +555,10 @@ window maximizes they still are its normal frame's, so a maximized window's are
 its rectangle within the work area. A normal rectangle (`rcNormalPosition`, the
 placement's bounds) takes the margins measured the last time the window was in
 the normal mode (`window::normal_margins`), else the system frame's.
+For a frameless window, NSH fits the maximized outer rectangle to the target
+work area and the invisible resize border in `WM_WINDOWPOSCHANGING`, after
+Windows has resolved the target monitor. `WM_NCCALCSIZE` removes that border
+from the client area.
 `WindowRef.setBounds`, `center`, `setPlacement` and an opening `defaultPosition`
 place that visible frame: the window's rectangle is it grown by the margins.
 `WindowRef.setBounds` merges supplied fields with those bounds and uses
