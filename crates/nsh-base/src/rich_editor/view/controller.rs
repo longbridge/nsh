@@ -1595,7 +1595,7 @@ impl Rv {
     /// Empties the sink, unless an input method is composing there or its
     /// edit is being applied; on iOS, sets it to the text before the caret
     /// ([`Self::sink_context`]).
-    fn empty_sink(&self) {
+    pub(crate) fn empty_sink(&self) {
         // The sink keeps the text the keyboard's trackpad started on until
         // it lets go (`floating_cursor`): UIKit's gesture selects in that
         // text as it goes, and the caret passes many places on the way.
@@ -4063,6 +4063,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         tree.positions.remove(&id);
         geo.frames.remove(&id);
         geo.frames.remove(&slot_id(id));
+        geo.holders.remove(&id);
         geo.texts.remove(&id);
         geo.atoms.remove(&id);
     }
@@ -5024,6 +5025,7 @@ mod tests {
         debug_assert!(tree.path.is_empty());
         debug_assert!(geo.frames.is_empty());
         debug_assert!(geo.insets.is_empty());
+        debug_assert!(geo.holders.is_empty());
         debug_assert!(geo.table_scroll.is_empty());
         debug_assert!(geo.table_scroll_handles.is_empty());
         let tree = Tree {
