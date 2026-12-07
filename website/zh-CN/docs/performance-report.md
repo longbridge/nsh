@@ -316,15 +316,15 @@ python3 examples/gallery/tools/memory.py --out target/agents/memory/gtk.json --s
 
 用 `nsh init` 的每种模板生成的 hello world 应用，以及两个实际在用的应用，由 `nsh package --target linux` 为 x86_64 构建。运行器是应用唯一的可执行文件；
 压缩包是它发布用的 `.tar.gz`。hello world 都以链接时优化构建并去除符号（`CARGO_PROFILE_RELEASE_LTO=fat`、
-`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`、`CARGO_PROFILE_RELEASE_STRIP=true`）：
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`、`CARGO_PROFILE_RELEASE_STRIP=true`），2026-12-07 在 main `968b7abd7` 上测得：
 
 <div class="data-table">
 
 | 应用 | 编写语言 | 运行器 | 压缩包 |
 |---|---|---|---|
-| Hello world（`--template rust`） | Rust | 16.5 MB | 7.5 MB |
-| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 25.7 MB | 11.6 MB |
-| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 25.8 MB | 11.7 MB |
+| Hello world（`--template rust`） | Rust | 24.3 MB | 11.1 MB |
+| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 23.1 MB | 10.8 MB |
+| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 43.6 MB | 19.7 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 20.9 MB（去除符号后） | 9.7 MB |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 22.3 MB | 9.8 MB |
 
