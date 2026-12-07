@@ -26,14 +26,11 @@ export default function App() {
     <View class="bg-background text-foreground" style={{ flex: 1, paddingTop: 64, paddingHorizontal: 12, gap: 8 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
         <View onPress={async () => {
-          const estimate = await ref.estimatedNodeRect(pos);
-          const offscreen = estimate !== null && estimate.origin.x === 12 && estimate.origin.y > 4000 && estimate.size.height > 0;
-          result.set(`Estimate ${offscreen && editor.nodeRect(pos) === null}`);
-          const offset = await ref.scrollOffset();
-          console.log(`Read offset ${offset.x},${offset.y}`);
-        }}><Text>Read estimate</Text></View>
+          const { x, y } = await ref.scrollOffset();
+          result.set(`Read offset ${x},${y}, target unmounted ${editor.nodeRect(pos) === null}`);
+        }}><Text>Read offset</Text></View>
         <View onPress={() => height.set(156)}><Text>Resize editor</Text></View>
-        <View onPress={() => ref.scrollTo({ x: 50, y: 96 }, false)}><Text>Restore offset</Text></View>
+        <View onPress={() => ref.setScrollOffset({ x: 50, y: 96 })}><Text>Restore offset</Text></View>
         <View onPress={() => ref.scrollToPos(pos, { block: "center" })}><Text>Jump to heading</Text></View>
         <View onPress={() => ref.scrollToPos(pos, { animated: false })}><Text>Nearest heading</Text></View>
         <View onPress={async () => {
@@ -42,14 +39,13 @@ export default function App() {
           const box = editor.nodeRect(pos) as { y: number; height: number } | null;
           const centered = box !== null && Math.abs(box.y + box.height / 2 - offset.y - scroll().size.height / 2) <= 1;
           const sameSelection = editor.selection.anchor === initialSelection.anchor && editor.selection.head === initialSelection.head;
-          const visible = await ref.estimatedNodeRect(pos) === null;
-          result.set(`Centered ${centered}, selection preserved ${sameSelection}, mounted ${visible}, offset matches ${offset.x === 0 && offset.y === scroll().offset.y}`);
+          result.set(`Centered ${centered}, selection preserved ${sameSelection}, offset matches ${offset.x === 0 && offset.y === scroll().offset.y}`);
         }}><Text>Check heading</Text></View>
         <View onPress={() => {
           extentBeforeGrowth.set(scroll().contentSize.height);
           editor.setContent({ type: "doc", content: [...blocks, ...blocks.slice(0, 40)] });
         }}><Text>Grow document</Text></View>
-        <View onPress={() => ref.scrollTo({ x: 0, y: 0 }, false)}><Text>Back to top</Text></View>
+        <View onPress={() => ref.setScrollOffset({ x: 0, y: 0 })}><Text>Back to top</Text></View>
         <View onPress={() => ref.setSelection(pos + 1, pos + 1)}><Text>Move caret to heading</Text></View>
       </View>
       <RichEditor

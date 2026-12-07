@@ -128,13 +128,11 @@ layout and whenever the offset, scrollable content size, or viewport size change
 | Ref method | Description |
 | --- | --- |
 | `scrollOffset()` | Resolves to the current offset. Save it to restore the reading position later. |
-| `scrollTo(offset, animated?)` | Scrolls to the `y` coordinate of the offset, within the scrollable range. |
+| `setScrollOffset(offset)` | Scrolls immediately to the `y` coordinate of the offset, within the scrollable range. |
 | `scrollToPos(pos, options?)` | Scrolls to a ProseMirror document position without changing the selection. Align the block or line with `block: "start"`, `"center"`, `"end"`, or `"nearest"` (the default). |
-| `estimatedNodeRect(pos)` | Resolves to the estimated bounds of the top-level block containing `pos` when the block is unmounted. It returns `null` for mounted blocks and positions outside the document. Bounds use content coordinates, like the session's `nodeRect`. |
 
-Both scroll commands animate by default. Pass `false` as the second argument to `scrollTo`, or set
-`animated: false` in `scrollToPos` options, to move immediately. A position in a long document can be revealed
-before its block has been laid out.
+`scrollToPos` animates by default. Set `animated: false` in its options to move immediately. A position in a
+long document can be revealed before its block has been laid out.
 
 ### Touch selection
 

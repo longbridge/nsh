@@ -366,10 +366,10 @@ impl RichEditorApi {
         Point::new(Points::ZERO, self.rv.scrolled.get())
     }
 
-    /// Scrolls to the vertical part of `offset` in points, within the scrollable
-    /// range. The scroll animates by default.
-    pub fn scroll_to(&self, offset: Point<Points>, animated: Option<bool>) {
-        self.rv.scroll_to_offset(offset.y, animated.unwrap_or(true));
+    /// Scrolls immediately to the vertical part of `offset` in points,
+    /// within the scrollable range.
+    pub fn set_scroll_offset(&self, offset: Point<Points>) {
+        self.rv.set_scroll_offset(offset.y);
     }
 
     /// Scrolls the editor to document position `pos` without changing the selection.
@@ -378,14 +378,6 @@ impl RichEditorApi {
     pub fn scroll_to_pos(&self, pos: u32, options: Option<RichEditorScrollOptions>) {
         self.rv
             .scroll_to_pos(pos as usize, options.unwrap_or_default());
-    }
-
-    /// Estimated bounds of the unmounted top-level block containing `pos`, in
-    /// content coordinates. Returns `null` when the block is mounted or `pos`
-    /// is outside the document. Use the session's `nodeRect` for laid-out nodes.
-    pub fn estimated_node_rect(&self, pos: u32) -> Option<Bounds<Points>> {
-        let index = render::unmounted_block_index(&self.rv, pos as usize)?;
-        Some(render::estimate_block_rect(&self.rv, index))
     }
 
     /// Replaces the document with `doc` (ProseMirror's JSON), as a change

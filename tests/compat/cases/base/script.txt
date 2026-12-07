@@ -5700,9 +5700,8 @@ expect Scrollable true
 expect Offset 0
 scroll scroll:text:"Block 0" 0 96
 expect Offset 96
-tap text:Read estimate
-expect Estimate true
-log Read offset 0,96
+tap text:Read offset
+expect Read offset 0,96, target unmounted true
 tap text:Resize editor
 expect Viewport 280 × 156
 tap text:Grow document

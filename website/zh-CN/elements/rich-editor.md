@@ -87,11 +87,10 @@ mount(() => (
 | Ref 方法 | 用途 |
 | --- | --- |
 | `scrollOffset()` | 异步返回当前偏移。保存这个值，之后就能恢复阅读位置。 |
-| `scrollTo(offset, animated?)` | 滚动到偏移的 `y` 坐标，超出时取可滚动范围内的最近值。 |
+| `setScrollOffset(offset)` | 立即滚动到偏移的 `y` 坐标，超出时取可滚动范围内的最近值。 |
 | `scrollToPos(pos, options?)` | 滚动到 ProseMirror 文档位置，同时保留选区。`block` 控制块或文本行的对齐方式，可取 `"start"`、`"center"`、`"end"` 或 `"nearest"`（默认）。 |
-| `estimatedNodeRect(pos)` | 异步返回包含 `pos` 的未挂载顶层块的估算边界。块已挂载或位置超出文档时返回 `null`。坐标相对于内容框，与会话的 `nodeRect` 一致。 |
 
-两个滚动方法默认带动画。要立即滚动，可以把 `scrollTo` 的第二个参数设为 `false`，或在 `scrollToPos` 的选项中设置 `animated: false`。长文档中的块即使尚未排版，也可以滚动到其中的位置。
+`scrollToPos` 默认带动画。在选项中设置 `animated: false` 即可立即滚动。长文档中的块即使尚未排版，也可以滚动到其中的位置。
 
 ### 触摸选区
 

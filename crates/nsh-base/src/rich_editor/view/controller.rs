@@ -350,7 +350,7 @@ fn sink_context_limit() -> usize {
 #[derive(Clone, Copy)]
 enum ScrollTarget {
     Selection,
-    Offset(Points, bool),
+    Offset(Points),
     Position(usize, RichEditorScrollOptions),
 }
 
@@ -3818,12 +3818,12 @@ impl Rv {
         }
     }
 
-    pub(super) fn scroll_to_offset(&self, y: Points, animated: bool) {
+    pub(super) fn set_scroll_offset(&self, y: Points) {
         if !y.0.is_finite() {
-            log::warn!("RichEditor.scrollTo: expected a finite vertical offset, got {y:?}");
+            log::warn!("RichEditor.setScrollOffset: expected a finite vertical offset, got {y:?}");
             return;
         }
-        self.request_scroll(ScrollTarget::Offset(y.max(Points::ZERO), animated));
+        self.request_scroll(ScrollTarget::Offset(y.max(Points::ZERO)));
     }
 
     pub(super) fn scroll_to_pos(&self, pos: usize, options: RichEditorScrollOptions) {
@@ -3900,9 +3900,9 @@ impl Rv {
     fn apply_scroll(&self, allow_measuring: bool) {
         match self.scroll_wait.get().target {
             Some(ScrollTarget::Selection) => self.scroll_into_view(allow_measuring),
-            Some(ScrollTarget::Offset(y, animated)) => {
+            Some(ScrollTarget::Offset(y)) => {
                 self.clear_scroll_pending();
-                self.scroll.scroll_to(Point::new(Points::ZERO, y), animated);
+                self.scroll.scroll_to(Point::new(Points::ZERO, y), false);
             }
             Some(ScrollTarget::Position(pos, options)) => {
                 self.scroll_position_into_view(pos, options, allow_measuring);
@@ -3980,7 +3980,7 @@ impl Rv {
         } else {
             top
         };
-        let rect = match unmounted_block_index(self, pos) {
+        let rect = match unmounted_block_index(self, pos, Affinity::Downstream) {
             Some(index) => Some(estimate_block_rect(self, index)),
             None if self.wait_for_scroll_geometry(allow_measuring) => return,
             None => self.position_rect(pos),
@@ -4033,7 +4033,10 @@ impl Rv {
         if height <= px(0.0) {
             return;
         }
-        if let Some(index) = unmounted_block_index(self, state.selection().head()) {
+        // A node selection's head is at the end of the selected node.
+        if let Some(index) =
+            unmounted_block_index(self, state.selection().head(), Affinity::Upstream)
+        {
             let block = estimate_block_rect(self, index);
             let (y, h) = (block.origin.y, block.size.height);
             let top = self.scroll_y.get_untracked();

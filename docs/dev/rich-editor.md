@@ -182,11 +182,12 @@ Scrolling uses the core's `watch_scroll` on the editor's vertical scroll view. `
 scrollable content size, and viewport once laid out and whenever they change. The scrollable size includes the
 content box's padding and minimum viewport height.
 
-`RichEditorApi` addresses one view even when multiple views show the same session. `scroll_to` queues an offset
+`RichEditorApi` addresses one view even when multiple views show the same session. `set_scroll_offset` queues an offset
 and `scroll_to_pos` queues a document position. Both use the same post-layout scheduling as caret reveal.
 `scroll_to_pos` uses the line or node's bounds. Outside the render window it starts with the top-level block's
-estimated bounds and corrects the alignment after layout. `estimated_node_rect` uses the same estimate, including
-the document wrapper's inset. Estimates use the virtual spacers' pitches and can change as blocks are measured.
+estimated bounds and corrects the alignment after layout. The internal estimate uses the virtual spacers' pitches
+and the document wrapper's inset. At a shared block boundary, a position jump targets the next block's start.
+Selection reveal uses the preceding block's end, where a node selection's head can fall.
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only

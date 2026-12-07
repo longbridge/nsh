@@ -37,7 +37,7 @@ use crate::{
     link_hint::{HintAt, link_hint},
     rich_editor::{
         model::{DomOutputSpec, Mark, Node, utf16_len},
-        state::{Decoration, DecorationKind},
+        state::{Affinity, Decoration, DecorationKind},
         tables::{TableRole, table_role},
     },
     syntax::Token,
@@ -670,12 +670,20 @@ fn block_index_at(
     tree: &super::controller::Tree,
     items: &[BlockItem],
     pos: usize,
+    affinity: Affinity,
 ) -> Option<usize> {
-    // At a shared boundary the position names the start of the next block.
-    let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p <= pos));
-    let index = next.checked_sub(1)?;
-    let item = &items[index];
-    (pos <= tree.pos(item.id)? + item.node.node_size()).then_some(index)
+    let contains = |i: usize| {
+        let item = &items[i];
+        tree.pos(item.id)
+            .is_some_and(|p| p <= pos && pos <= p + item.node.node_size())
+    };
+    let next = items.partition_point(|it| {
+        tree.pos(it.id)
+            .is_some_and(|p| p < pos || (p == pos && affinity == Affinity::Downstream))
+    });
+    next.checked_sub(1)
+        .filter(|&i| contains(i))
+        .or_else(|| (next < items.len() && contains(next)).then_some(next))
 }
 
 fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
@@ -743,7 +751,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let selection = rv.st.borrow().selection().clone();
     let tree = rv.tree.borrow();
     for pos in [selection.from(), selection.to()] {
-        if let Some(i) = block_index_at(&tree, items, pos)
+        if let Some(i) = block_index_at(&tree, items, pos, Affinity::Upstream)
             && i + WINDOW_STEP * 4 >= start
             && i <= end + WINDOW_STEP * 4
         {
@@ -765,13 +773,13 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
 
 /// Index of the top-level block containing `pos` when it is outside the window.
 /// Cached frames of such blocks can supply heights but their origins are stale.
-pub(super) fn unmounted_block_index(rv: &Rv, pos: usize) -> Option<usize> {
+pub(super) fn unmounted_block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
     let tree = rv.tree.borrow();
     let items = tree.children.get(&DOC)?;
     if items.len() <= WINDOWED_BLOCKS {
         return None;
     }
-    let idx = block_index_at(&tree, items, pos)?;
+    let idx = block_index_at(&tree, items, pos, affinity)?;
     let (start, end) = rv.mounted_window.get();
     (!(start..end).contains(&idx)).then_some(idx)
 }
@@ -2957,6 +2965,47 @@ mod tests {
 
     use super::*;
     use crate::rich_editor::extensions::starter;
+
+    #[test]
+    fn a_shared_block_boundary_uses_the_side_of_the_scroll_target() {
+        use super::super::controller::Tree;
+        use crate::rich_editor::tables::test_util::p;
+
+        let before = p("before");
+        let after = p("after");
+        let boundary = before.node_size();
+        let end = boundary + after.node_size();
+        let mut tree = Tree::default();
+        tree.positions.extend([(1, (0, 0)), (2, (boundary, 0))]);
+        let items = [
+            BlockItem {
+                id: 1,
+                node: before,
+                parent: DOC,
+            },
+            BlockItem {
+                id: 2,
+                node: after,
+                parent: DOC,
+            },
+        ];
+
+        // Selection reveal uses the block ending here. A position jump
+        // targets the start of the next block.
+        assert_eq!(
+            block_index_at(&tree, &items, boundary, Affinity::Upstream),
+            Some(0)
+        );
+        assert_eq!(
+            block_index_at(&tree, &items, boundary, Affinity::Downstream),
+            Some(1)
+        );
+        for affinity in [Affinity::Upstream, Affinity::Downstream] {
+            assert_eq!(block_index_at(&tree, &items, 0, affinity), Some(0));
+            assert_eq!(block_index_at(&tree, &items, end, affinity), Some(1));
+            assert_eq!(block_index_at(&tree, &items, end + 1, affinity), None);
+        }
+    }
 
     #[test]
     fn the_documents_text_is_made_again_from_the_changed_blocks() {

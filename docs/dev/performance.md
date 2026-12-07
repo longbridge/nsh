@@ -260,6 +260,11 @@ change and 1,986 after. The counter keeps its 50 mount items. `examples/bench/ja
 passed before and after. Median startup was 377 → 365 ms, scroll frame p95 was 2.05 → 2.15 ms, and scroll gap p95
 was 17.12 → 17.09 ms.
 
+The review revision preserved mount counts against the first PR head (`ee02d06`) in three alternating runs of
+the same trace, with 7,913 mount items on the first commit and 1,986 in the rest. First commits were
+206.7–243.9 → 207.6–219.0 ms and the slowest later commits were 24.8–25.5 → 24.6–25.9 ms. Both Xvfb jank runs
+passed with 377 ms median startup. Scroll frame p95 was 2.20 → 2.23 ms and scroll gap p95 was 17.42 → 17.10 ms.
+
 Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
 macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
 again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated
