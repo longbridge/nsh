@@ -35,6 +35,7 @@
 //! engine finished since the last one, or an animated resize would show
 //! the size of the step that missed until it ended (#4353).
 
+thread_local!(static OTHER: std::cell::RefCell<[(u32, f64); 6]> = std::cell::RefCell::new(Default::default()));
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -1047,7 +1048,24 @@ impl Surface {
                 };
                 kinds[k].0 += 1;
                 kinds[k].1 += ti.elapsed().as_secs_f64() * 1000.0;
+                if k == 5 {
+                    let o = match item {
+                        MountItem::Events { .. } => 0,
+                        MountItem::ViewProps { .. } => 1,
+                        MountItem::AccessibilityLabel { .. } => 2,
+                        MountItem::TrackStates { .. } => 3,
+                        MountItem::Overflow { .. } => 4,
+                        _ => 5,
+                    };
+                    OTHER.with_borrow_mut(|v| { v[o].0 += 1; v[o].1 += ti.elapsed().as_secs_f64() * 1000.0; });
+                }
             }
+        }
+        if bench {
+            OTHER.with_borrow_mut(|v| {
+                log::info!(target: "nsh::bench", "other events {}/{:.2} props {}/{:.2} label {}/{:.2} track {}/{:.2} overflow {}/{:.2} rest {}/{:.2}", v[0].0, v[0].1, v[1].0, v[1].1, v[2].0, v[2].1, v[3].0, v[3].1, v[4].0, v[4].1, v[5].0, v[5].1);
+                *v = Default::default();
+            });
         }
         let te = std::time::Instant::now();
         self.mounter.borrow_mut().end_batch(self);

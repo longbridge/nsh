@@ -587,8 +587,9 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
-                // A decoration, a clip or effects need its layer.
-                if !crate::decor::bare_but_clip(&view.state()) {
+                // A decoration a box cannot draw (a border, a shadow,
+                // effects) needs its layer.
+                if !crate::decor::boxable(&view.state()) {
                     view.ensure_backed();
                 }
                 if old.hidden != style.hidden {

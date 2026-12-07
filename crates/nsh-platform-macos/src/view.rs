@@ -509,6 +509,10 @@ pub(crate) struct Ivars {
     /// hierarchy, holds its leaves and clips them when the view clips.
     /// Kept once made, in its own view's layer while it is a view.
     cell_box: RefCell<Option<Retained<CALayer>>>,
+    /// What its box shows of its decoration ([`crate::decor::box_paint`]):
+    /// a leaf's box draws its background and corners itself, a box in its
+    /// own view's layer nothing (that layer does).
+    box_paint: Cell<crate::decor::BoxPaint>,
     /// Whether it has its backing layer yet: a mounted plain view gets one
     /// only once it goes into the view hierarchy or needs one
     /// ([`NshView::ensure_backed`], #2066).
@@ -2351,6 +2355,7 @@ impl NshView {
             listed_in: Cell::new(0),
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
+            box_paint: Cell::new(Default::default()),
             kids_order: RefCell::new(Vec::new()),
             backed: Cell::new(!lazy),
         });
@@ -2940,6 +2945,9 @@ impl NshView {
             b.setHidden(false);
             b.setZPosition(0.0);
             b.setPosition(CGPoint::new(0.0, 0.0));
+            // Its view's layer draws the decoration there.
+            let old = self.ivars().box_paint.take();
+            crate::decor::BoxPaint::default().write(old, &b);
             if let Some(host) = self.ns().layer() {
                 host.addSublayer(&b);
             }
@@ -3444,6 +3452,17 @@ impl NshView {
                 if b.masksToBounds() != clips {
                     b.setMasksToBounds(clips);
                 }
+                // A leaf's box stands for its view's layer: it draws the
+                // background and corners itself ([`crate::decor::boxable`]).
+                let paint = if self.is_leaf_layer() {
+                    crate::decor::box_paint(&s, size.width as f32, size.height as f32)
+                } else {
+                    Default::default()
+                };
+                let old = self.ivars().box_paint.replace(paint);
+                if paint != old {
+                    paint.write(old, b);
+                }
             }
         }
         let Some(layer) = self.shown_layer() else {
@@ -3569,6 +3588,20 @@ impl NshView {
     /// children without one; hosted native views stay above:
     /// [`first_foreign`]).
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        // Local variant: a box from the start in a bare, unplaced parent.
+        if std::env::var_os("NSH_BENCH_EARLY").is_some()
+            && self.kind() == ViewKind::View
+            && !parent.ivars().backed.get()
+            && !parent.is_leaf_layer()
+            && parent.ivars().parent.borrow().is_none()
+            && !parent.has_leaves()
+            && parent.container().subviews().count() == 0
+            && parent.box_style_ok(false)
+            && self.box_ok(false)
+        {
+            return self.insert_leaf(parent, before);
+        }
+        self.box_child_views(parent);
         if parent.kind() == ViewKind::View {
             self.note_order(parent, before);
         }
@@ -3889,6 +3922,7 @@ impl NshView {
         b.setAnchorPoint(CGPoint::new(0.0, 0.0));
         b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.ns().frame().size));
         b.setMasksToBounds(self.state().clips());
+        self.ivars().box_paint.set(Default::default());
         for leaf in self.leaf_children() {
             if let Some(l) = leaf.shown_layer() {
                 b.addSublayer(&l);
@@ -3913,20 +3947,62 @@ impl NshView {
     }
 
     /// A table cell (`role(Cell)`, also when the batch gives it the role
-    /// later) whose only decoration is a rectangular clip, with no
-    /// listener, props but accessibility and `testID`, or hosted views
+    /// later) whose only decoration is what its box draws (a clip, a
+    /// solid background, one corner radius: [`crate::decor::boxable`]),
+    /// with no listener, props but accessibility and `testID`, or hosted views
     /// (#2066): nothing needs its `NSView` in the hierarchy. Its own view
     /// still answers accessibility for it; its leaves are in its box. A
     /// plain view in a cell leaf (what the app's render puts in it) is one
     /// the same way.
     fn cell_leaf_eligible(&self) -> bool {
-        let in_box = self.parent_view().is_some_and(|p| p.is_cell_leaf());
+        let in_box = self.parent_view().is_some_and(|p| p.is_cell_leaf() || (std::env::var_os("NSH_BENCH_EARLY").is_some() && !p.ivars().backed.get() && p.ivars().parent.borrow().is_none() && p.box_style_ok(false)));
         self.box_ok(!(in_box && self.is_leaf_layer()))
+    }
+
+    /// Makes its child views boxes in its own box when each can be one (no
+    /// child views of its own, nothing but what a box draws: [`Self::box_ok`])
+    /// and it could be one but for them, before it goes into `parent` (#2066).
+    /// A batch inserts children before their parents: what the app renders
+    /// in a cell (a pill in the table's cell wrapper) went into its parent
+    /// as a view before that parent went into the cell's box.
+    fn box_child_views(&self, parent: &NshView) {
+        if crate::decor::bench_old() {
+            return;
+        }
+        if self.kind() != ViewKind::View
+            || self.ivars().backed.get()
+            || self.is_leaf_layer()
+            || self.has_leaves()
+        {
+            return;
+        }
+        let in_cell = parent.is_cell_leaf();
+        if !in_cell && !parent.takes_cell_leaves() {
+            return;
+        }
+        if !self.box_style_ok(!in_cell) {
+            return;
+        }
+        let subviews = self.container().subviews();
+        let kids: Vec<NshView> = subviews.iter().filter_map(|v| NshView::from_ns(&v)).collect();
+        if kids.is_empty() || kids.len() != subviews.count() || !kids.iter().all(|k| k.box_ok(false)) {
+            return;
+        }
+        // Bottom to top, each on top of the ones before.
+        for kid in kids {
+            kid.unparent();
+            kid.insert_leaf(self, None);
+        }
     }
 
     /// [`Self::cell_leaf_eligible`], with or without the `Cell` role.
     fn box_ok(&self, need_cell: bool) -> bool {
-        if self.kind() != ViewKind::View || self.container().subviews().count() != 0 {
+        self.container().subviews().count() == 0 && self.box_style_ok(need_cell)
+    }
+
+    /// [`Self::box_ok`] but for its child views.
+    fn box_style_ok(&self, need_cell: bool) -> bool {
+        if self.kind() != ViewKind::View {
             return false;
         }
         let s = self.state();
@@ -3947,7 +4023,7 @@ impl NshView {
             props == Default::default()
         };
         props_ok
-            && crate::decor::bare_but_clip(&s)
+            && crate::decor::boxable(&s)
             && s.events == Default::default()
             && s.tracked == 0
             && s.natives.is_empty()
