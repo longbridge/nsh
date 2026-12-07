@@ -815,14 +815,17 @@ struct Node {
     /// Where its layout root had the origin of the view around it (its
     /// containing block), unrounded, and the ratio frames were rounded to
     /// ([`Core::frame_ratio`]), when its frame and
-    /// its subtree's were last emitted: while nothing in the subtree is laid
+    /// its subtree's were last emitted, or laid out while it was culled
+    /// ([`Core::cull_frames_in`]): while nothing in the subtree is laid
     /// out anew, a move of that origin by whole device pixels leaves every
-    /// frame in it as it was ([`Core::emit_frames_in`]). `None` until
-    /// emitted, or once they must be emitted again.
+    /// frame in it as it was ([`Core::frames_stand`]). `None` until
+    /// emitted, or once they must be emitted again: when it is hidden, and
+    /// when its native view is made ([`Core::mount_state`]).
     emitted: Option<(Origin, taffy::Size<f32>)>,
     /// A view in its subtree is placed in a containing block above it (a
     /// fixed one, or an absolute one in a static parent), so a move of the
-    /// subtree can move it in its parent.
+    /// subtree can move it in its parent. As of its last frames, made or
+    /// culled.
     escapes: bool,
     /// A list cell without an item, until the list places it again: it
     /// still shows its last row, so it is hidden from sight, touches and
@@ -1675,6 +1678,11 @@ pub struct Core<M: TextEngine> {
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
+    /// The placeholders of Rust `each` rows, with what makes their rows
+    /// (`ElKind::RowPlaceholder`), and those asked for, made in the next
+    /// round of a commit.
+    rust_rows: rustc_hash::FxHashMap<NodeId, Rc<dyn Fn()>>,
+    rust_asked: Vec<Rc<dyn Fn()>>,
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
@@ -2163,6 +2171,8 @@ impl<M: TextEngine> Core<M> {
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
             asked_rows: Vec::new(),
+            rust_rows: rustc_hash::FxHashMap::default(),
+            rust_asked: Vec::new(),
             placeholders_resized: false,
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -3077,7 +3087,7 @@ impl<M: TextEngine> Core<M> {
     /// answer to events taken already ([`crate::element::after_answer`]):
     /// the engine commits again rather than leave them for later input.
     pub fn has_due_answers(&self) -> bool {
-        self.components.executor.has_due_answers()
+        self.components.executor.has_due_answers() || !self.rust_asked.is_empty()
     }
 
     /// Registers a custom font (TrueType, OpenType, WOFF or WOFF2 data) with
@@ -4160,6 +4170,8 @@ impl<M: TextEngine> Core<M> {
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
                 && self.scrollbars_pending.is_empty()
+                // Rust rows culling asked for are made in this batch.
+                && self.rust_asked.is_empty()
             {
                 break;
             }
@@ -4260,6 +4272,8 @@ impl<M: TextEngine> Core<M> {
         if !self.scrollbars_pending.is_empty() {
             self.sync_scrollbars();
         }
+        // The Rust rows culling asked for, made with the views.
+        self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
         // The children that moved, the app's and those the components just
@@ -7966,6 +7980,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.escape_only != escape_only
+                {
+                    state.escape_only = escape_only;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7990,7 +8013,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::StaysOpen(_)
-                    | OverlayProp::Closing(_) => {
+                    | OverlayProp::Closing(_)
+                    | OverlayProp::EscapeOnly(_) => {
                         unreachable!()
                     }
                 });
@@ -12407,26 +12431,9 @@ impl<M: TextEngine> Core<M> {
                     .parent(layout)
                     .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let ratio = self.frame_ratio();
-        // Nothing in the subtree was laid out anew and its origin moved by
-        // whole device pixels (or not at all), its edges as they were: every
-        // frame in it, relative to its parent, rounds as it did. A scroll
-        // that moves a table's rows walks the rows' origin, not each cell.
-        if !self.layout.stale(layout)
-            && !node.escapes
-            && !node.is_overlay()
-            && !node.decoration
-            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
-            && node.emitted.is_some_and(|(at, r)| {
-                let moved = |a: f32, b: f32, ratio: f32| {
-                    let d = (a - b) * ratio;
-                    d == d.round()
-                };
-                r == ratio
-                    && at.back == origin.back
-                    && moved(origin.at.x, at.at.x, ratio.width)
-                    && moved(origin.at.y, at.at.y, ratio.height)
-            })
-        {
+        // A scroll that moves a table's rows walks the rows' origin, not
+        // each cell.
+        if self.frames_stand(key, layout, origin, ratio) {
             self.nodes[key as usize].emitted = Some((origin, ratio));
             return;
         }
@@ -12546,6 +12553,39 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
         node.emitted = Some((origin, ratio));
+    }
+
+    /// Whether the frames of `key`'s subtree, last emitted from where its
+    /// containing block was then ([`Node::emitted`]), stand now that it is
+    /// at `origin`: nothing in the subtree was laid out anew and its origin
+    /// moved by whole device pixels (or not at all), its edges as they
+    /// were, so every frame in it, relative to its parent, rounds as it
+    /// did. Not when a view in it is placed in a containing block above it,
+    /// when it is an overlay or a scroll view's bar (placed on their own),
+    /// or when its parent mirrors it (right to left).
+    fn frames_stand(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> bool {
+        let node = &self.nodes[key as usize];
+        !self.layout.stale(layout)
+            && !node.escapes
+            && !node.is_overlay()
+            && !node.decoration
+            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
+            && node.emitted.is_some_and(|(at, r)| {
+                let moved = |a: f32, b: f32, ratio: f32| {
+                    let d = (a - b) * ratio;
+                    d == d.round()
+                };
+                r == ratio
+                    && at.back == origin.back
+                    && moved(origin.at.x, at.at.x, ratio.width)
+                    && moved(origin.at.y, at.at.y, ratio.height)
+            })
     }
 
     /// In a terminal, mounts node `key` without the borders its layout

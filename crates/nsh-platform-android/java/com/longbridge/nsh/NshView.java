@@ -1360,16 +1360,53 @@ public class NshView extends FrameLayout {
     private boolean ticking;
     private final Choreographer.FrameCallback frame = this::onFrame;
 
+    /**
+     * The window shows (not stopped in the background, not hidden). The
+     * Choreographer keeps its display frames coming to a window that does
+     * not, so while it does not, the frames asked for wait here
+     * ({@link #framesParked}, {@link #jsFrameParked}) and come once it shows
+     * again: nothing animates, renders a shader or runs a
+     * `requestAnimationFrame` callback for a window no one sees. A view
+     * detached from its window counts as not shown (it hears GONE) until it
+     * is attached to a shown one again.
+     */
+    private boolean windowShown = true;
+    private boolean framesParked;
+    private boolean jsFrameParked;
+
     private void onFrame(long nanos) {
         ticking = false;
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
     }
 
     /** Keeps frames coming while animated values animate. */
     void requestFrames() {
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (!ticking) {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
+        }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowShown = visibility == VISIBLE;
+        if (!windowShown) return;
+        if (framesParked) {
+            framesParked = false;
+            requestFrames();
+        }
+        if (jsFrameParked) {
+            jsFrameParked = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
         }
     }
 
@@ -1380,6 +1417,10 @@ public class NshView extends FrameLayout {
         if (activityLifecycle == 2) {
             // Stopped since it was registered: held as well.
             jsFrameHeld = true;
+            return;
+        }
+        if (!windowShown) {
+            jsFrameParked = true;
             return;
         }
         Native.frame(handle);

@@ -322,9 +322,10 @@ pub(crate) fn may_make_web_view(app: &RustApp) -> bool {
 
 /// What the app's own Rust code may use that no bundle import tells
 /// about, by what a source file under one of its crates' directories
-/// spells: a web view (`WebView`, `web_view`, anywhere in a name), or the
-/// functions that make the rest, `load_sound`, `audio_player` and `video`
-/// (called, or named by a path). Its runner keeps their features then.
+/// spells: a web view (`WebView`, `web_view`, anywhere in a name), a GPU
+/// view (`gpu_view`), or the functions that make the rest, `load_sound`,
+/// `audio_player` and `video` (called, or named by a path). Its runner
+/// keeps their features then.
 /// Those count only as whole names, not the types they return: `Sound`
 /// and `Video` are common in other names (`Win32_SoundDevice`, an icon
 /// set's `Icon::Video`).
@@ -344,6 +345,7 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
                 && let Ok(s) = std::fs::read_to_string(&path)
             {
                 found.web_view |= s.contains("WebView") || s.contains("web_view");
+                found.gpu_view |= s.contains("gpu_view");
                 for (before, name, after) in names(&s) {
                     let sound = name == "load_sound";
                     found.sound |= sound;
@@ -6644,6 +6646,13 @@ mod tests {
             case("web_view(url)"),
             RustCodeUse {
                 web_view: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            case("nsh_core::element::gpu_view().renderer(make)"),
+            RustCodeUse {
+                gpu_view: true,
                 ..Default::default()
             }
         );
