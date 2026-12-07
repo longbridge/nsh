@@ -9,7 +9,7 @@ use nsh_core::{
     AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
-    platform::{ColorScheme, Lifecycle},
+    platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
 use nsh_dev::protocol::{ClockChange, TestStep};
 use serde_json::Value;
@@ -112,6 +112,12 @@ pub(crate) trait Driver: Send {
     fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
         let _ = state;
         Err(headless_only("setNetworkState"))
+    }
+    /// The regions the device reserves become `regions`
+    /// (`reservedRegions()`), as when a display folds or unfolds.
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+        let _ = regions;
+        Err(headless_only("setReservedRegions"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -364,6 +370,12 @@ impl Driver for Headless {
     fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
         let what = format!("setNetworkState({})", state.label());
         self.set_environment(&what, |e| state.apply(&mut e.network))
+    }
+    fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
+        let what = format!("setReservedRegions({} regions)", regions.len());
+        self.set_environment(&what, |e| {
+            e.reserved_regions = ReservedRegions::new(regions)
+        })
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)

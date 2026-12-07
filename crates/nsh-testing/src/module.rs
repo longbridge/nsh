@@ -3026,6 +3026,17 @@ impl App {
         step(&this, move |app| app.set_locale_settings(settings)).await
     }
 
+    /// Makes `regions` the ones the device reserves (`[]`: none), as the
+    /// system reports when a display folds or unfolds: each a `kind` and
+    /// its `bounds` in points, as `open`'s `reservedRegions`; the ones
+    /// before are replaced, and `reservedRegions()` follows. Headless only.
+    pub async fn set_reserved_regions(
+        this: Instance<Self>,
+        regions: Vec<nsh_core::platform::ReservedRegion>,
+    ) -> Result<(), JsError> {
+        step(&this, move |app| app.set_reserved_regions(regions)).await
+    }
+
     /// The text on the clipboard now, `null` when it holds none.
     pub fn clipboard(&self) -> Result<Option<String>, JsError> {
         self.with(|app| app.clipboard())
