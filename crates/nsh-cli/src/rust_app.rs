@@ -1736,15 +1736,19 @@ pub(crate) fn spawn_prebuild(exe: &Path, app_dir: &Path) {
 /// machine builds first for an app whose Rust is installed nshm only (the
 /// program that describes it and the development host), holding
 /// [`PREBUILD_LOCK`] in its shared build meanwhile. Any other app: nothing.
-pub(crate) fn prebuild_shared(entry: &Path) -> anyhow::Result<()> {
+pub(crate) fn prebuild_shared(dir: &Path) -> anyhow::Result<()> {
     let target = crate::run::Target::native();
     // As `nsh run` for this machine: its host shares the describing
     // program's build (`shares_dev_build`).
     let unify = target != crate::run::Target::Web;
-    let Some(app) = of(entry, unify, Some(target.os()))? else {
+    // `of` takes an entry and looks for the app from its directory; the
+    // app's `nsh.json` is one (a Rust app's entry), the directory is not.
+    let Some(app) = of(&dir.join("nsh.json"), unify, Some(target.os()))? else {
+        ui::debug("no Rust in the app: nothing to build");
         return Ok(());
     };
     if !app.shared {
+        ui::debug("the app builds in its own workspace: nothing to build");
         return Ok(());
     }
     let lock = fs::OpenOptions::new()
