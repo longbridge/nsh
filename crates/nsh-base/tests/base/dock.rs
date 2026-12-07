@@ -21,6 +21,12 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 
+thread_local! {
+    /// How many times each panel was rendered.
+    static MOUNTS: std::cell::RefCell<std::collections::HashMap<String, usize>> =
+        Default::default();
+}
+
 /// A layout as text: a split is `h(..)` / `v(..)` of its children, each
 /// with its slot size when it has one (`:300`), a tab group `[a *b]`, the
 /// displayed tab starred.
@@ -179,9 +185,29 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                                         Box::new(|a| a.toggle_dock(DockPlacement::Bottom)),
                                     ))
                             });
+                            let mounts = MOUNTS.with(|m| {
+                                let mut m = m.borrow_mut();
+                                let n = m.entry(id.clone()).or_insert(0);
+                                *n += 1;
+                                *n
+                            });
+                            // State of the panel's own: kept while it is.
+                            let count = signal(0);
                             view()
                                 .flex_1()
                                 .child(text(format!("Panel {id}")))
+                                .child(text(format!("Mount {id} #{mounts}")))
+                                .child(
+                                    view()
+                                        .test_id(&format!("bump-{id}"))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .on_press(move || count.update(|n| *n += 1)),
+                                )
+                                .child(text({
+                                    let id = id.clone();
+                                    move || format!("Count {id} {}", count.get())
+                                }))
                                 .children(files_buttons)
                                 .on_layout(move |f: &nsh_core::Bounds<Points>| {
                                     let size = (f.size.width.0.round(), f.size.height.0.round());
@@ -427,6 +453,86 @@ fn dragging_a_tab_to_the_edge_of_a_group_splits_it() {
     // Moved, not removed.
     assert!(app.shows("Removed none"));
     assert!(app.shows("Panel a"));
+}
+
+#[test]
+fn a_panel_moved_to_another_group_keeps_what_it_rendered() {
+    let mut app = start(two_groups(), 1000.0);
+    assert!(app.shows("Mount a #1"));
+    app.press("id:bump-a").unwrap();
+    app.wait_for("Count a 1").unwrap();
+    // Split off to the right of c: its group goes, a new one holds it.
+    app.drag(
+        "id:tab-a",
+        point(px(720.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [*c] [*a])").unwrap();
+    // Moved by its key: the panel's content is the one rendered first,
+    // with its state.
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+    // Into the middle of c's group: moved again, still the same content.
+    app.drag(
+        "id:tab-a",
+        point(px(-110.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+}
+
+#[test]
+fn a_panel_split_off_its_group_keeps_what_it_rendered() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Mount b #1").unwrap();
+    app.press("id:bump-b").unwrap();
+    app.wait_for("Count b 1").unwrap();
+    // Below its own group's content: a split of the group it was in.
+    app.drag(
+        "id:tab-b",
+        point(px(140.0), px(540.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h(v([*a] [*b]):400 [*c])").unwrap();
+    assert!(app.shows("Mount b #1"), "panel b was rendered again");
+    assert!(app.shows("Count b 1"), "panel b lost its state");
+}
+
+#[test]
+fn switching_tabs_in_a_group_keeps_what_each_panel_rendered() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:bump-a").unwrap();
+    app.wait_for("Count a 1").unwrap();
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Mount b #1").unwrap();
+    app.press("id:tab-a").unwrap();
+    app.wait_for("Layout h([*a b]:400 [*c])").unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+}
+
+#[test]
+fn a_panel_keeps_what_it_rendered_through_compact_width() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:bump-a").unwrap();
+    app.wait_for("Count a 1").unwrap();
+    // Compact: one group of every tab, a still the one displayed.
+    app.set_viewport(Size::new(px(400.0), px(900.0))).unwrap();
+    app.wait_for_gone("Panel c", std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+    // Wide again: back in its group.
+    app.set_viewport(Size::new(px(1000.0), px(900.0))).unwrap();
+    app.wait_for("Panel c").unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
 }
 
 #[test]
