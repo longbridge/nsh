@@ -2588,7 +2588,7 @@ impl<M: TextEngine> Core<M> {
         let padding = node
             .layout
             .map(|l| self.layout.style(l).padding)
-            .or_else(|| node.base_layout.as_deref().map(|s| s.padding));
+            .or_else(|| node.rare().base_layout.as_deref().map(|s| s.padding));
         let w = view.borders.widths;
         let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
             border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))

@@ -4,6 +4,43 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Culled frames kept while nothing in them is laid out anew (`core/cull.rs`, `core/mod.rs`, 2026-12-07, Linux x86_64,
+AMD Ryzen 9 7950X, release, one CPU, against `9c7c67df3`): a culled view's frame (what `onLayout` and `measure()` read)
+was laid out again, and its subtree's with it, whenever the frame walk reached it, which it does each time the view's
+parent is laid out again. A row that grows in a long column in a scroll view (a reply streamed in, an image given its
+size) laid out the frames of every culled row on each frame, nearly all of them as they were: a culled subtree now
+keeps its frames as a made one does (`frames_stand`) while nothing in it is laid out anew and it moves by whole device
+pixels. `cargo test --release -p nsh-core --lib bench_a_row_growing_in_a_long_scroll -- --ignored --nocapture`
+(`FakeEngine`, 320 × 480, three alternating runs of the two test binaries pinned to one core), µs a frame as a row in
+sight grows a point a frame:
+
+| Rows | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| At the end | 385.1–397.9 → 198.2–199.3 | 4,574.5–4,757.9 → 2,122.4–2,164.5 | 34,221.8–34,935.4 → 18,882.8–19,445.5 |
+| In the middle | 383.6–401.3 → 259.4–262.1 | 4,546.9–4,739.9 → 2,850.5–3,042.6 | 33,545.6–34,343.5 → 23,217.2–23,551.9 |
+| At the start | 383.2–392.5 → 316.5–321.4 | 4,331.3–4,972.5 → 3,449.4–3,656.9 | 32,953.5–33,626.6 → 27,261.6–27,491.6 |
+
+The rows after the one that grows move, and their frames are laid out again; what such a frame still costs in
+proportion to the rows is the column's own pass over them. The controls, five alternating runs pinned to one core of
+an idle machine, `b96c9d601` and this change: `bench_large_document` (1.9 MB, culling on: 1,276.6–1,288.4 →
+1,266.7–1,277.9 ms; off: 1,207.8–1,222.4 → 1,206.8–1,215.2 ms; the same items), `bench_row_relayout` (1.52–1.57 →
+1.52–1.55 µs a commit) and `bench_each_mount`, whose scrolled frames lay nothing out again (50,000 rows in a scroll
+view: 117.9–119.7 → 118.1–119.4 µs a frame). Its first mount came out 371.6–383.4 → 380.0–385.0 ms (427 mount items
+both); under callgrind the whole bench runs 0.26% more instructions (15.60 → 15.64 billion), all of them in
+`cull_frames_in` and `frames_stand`, about 80 a culled view it lays out (one test a view, and the two fields kept),
+which is under a millisecond of that mount: the rest is where the code landed in the binary. `nsh test
+examples/counter/App.tsx --trace` (debug, two sets of seven alternating runs) keeps 56 ops, 50 mount items and 15
+nodes; its commit's median went 579 → 566 µs in one set and 528 → 569 µs in the other, with no culling in it (the
+headless driver turns it off). `examples/bench/jank/jank.py --runs 3` on Linux under Xvfb (no display, its frame clock
+at 170 Hz), three alternating sets against `b96c9d601`: startup 317–321 → 317–319 ms, scroll frame p95 0.98–1.07 →
+0.96–1.06 ms, gap p95 6.15–6.20 → 6.10–6.15 ms, no frame over one refresh either way; its `List` is not culled, so
+this covers the frame walk the two share.
+`culled_rows_keep_their_frames_while_a_row_after_them_grows` keeps the culled frames
+laid out as a row grows from growing with the rows (19,800 for 1,000 rows and 79,800 for 4,000 before), and
+`culled_frames_kept_are_those_a_new_layout_gives` holds the frames kept to those a new layout gives. It also found
+culled views placed absolutely further up keeping their frames as the made view around them moved: culled views did
+not note it (`Node::escapes`), so the made view's subtree was passed over.
+
 An `each` mounted in time linear in its rows (`core/views.rs`, `nsh-js` `dom.rs`, 2026-12-04, macOS arm64, release,
 against `7d33c400b`). Mounting n rows cost n² in two places:
 
@@ -1612,6 +1649,38 @@ with 25 s of steps minus the same with 1 s (`/usr/bin/time`, user + sys), two ru
 objects (2000 conversations of 100 messages) and setting a text every second 0.83 / 0.87% → 0.21 / 0.12% of a core;
 the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
 costs grows with what the app holds.
+
+## The engine's turn under a stream of messages
+
+The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
+the idle collection. It took every queued message first, so a stream that never let the queue empty (messages each
+handled more slowly than the next arrived) held the turn off for as long as it lasted: no timer ran, nothing was
+committed, and the ops JS queued (`Shared.ops`, each style change carrying its decoded style) grew with every message.
+The idle collection was skipped too: it was only asked when the queue was empty, though `IDLE_GC_LONGEST` promises one
+every 5 s to an engine that is never quiet.
+
+Seen in an embedding macOS app that forwards a WebSocket's frames through `HostChannel`. With its window covered for a
+while, App Nap slowed the engine thread enough that about 22 events a second, 7–17 ms each awake and 5–6 times that
+napped, outran it. The window stopped drawing and its footprint grew by about 13 MB a second, past 1.4 GB in a few
+minutes; `malloc_history` showed `Dom::push` growing a 268 MB `Vec<Op>` and 95,000 decoded styles alive. When the stream
+stopped, one turn applied them all, and the buffers along the commit path kept their size (blocks of 393, 213 and
+153 MB).
+
+The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
+A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
+them lasts longer than a frame, or the queue stays full past the longest wait.
+
+Debug build, headless (`tests/engine/host_channel.rs`), `work` events of 4–5 ms each sent about every millisecond:
+
+| | before | after |
+| --- | --- | --- |
+| a 10 ms timer's text committed in 600 ms of the stream | 0 | 30 (three runs) |
+| idle collections in 7 s of the stream, an app with nothing moving | 0 | 1, 5.0 s in |
+
+`examples/counter` with `nsh test --trace`, three runs each: unchanged, one commit of 56 ops / 50 mount items /
+15 nodes (330–660 µs before, 320–660 µs after) and one collection.
 
 ## The performance monitor (`nsh_engine::perf`)
 
