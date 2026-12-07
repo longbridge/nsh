@@ -1984,7 +1984,7 @@ fn wait_for_prebuild(workspace: &Path) -> anyhow::Result<()> {
             file.lock()
                 .context("waiting for the background build of the app's nshm")?;
             ui::done(format!(
-                "the background build finished after {}",
+                "waited {} for the background build",
                 ui::duration(started.elapsed())
             ));
             Ok(())
