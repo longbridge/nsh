@@ -94,24 +94,6 @@ final class StackBox extends FrameLayout implements Node {
         return shown.size();
     }
 
-    /**
-     * The screen a pop reveals stays drawn, at alpha 0, while it is
-     * invisible under the top one. HWUI drops the display list of a
-     * RenderNode that is no longer drawn, and recording a whole page again
-     * takes the first frame of the pop tens of milliseconds. Alpha 0 draws
-     * nothing; `INVISIBLE` keeps the screen out of touches, accessibility
-     * and focus.
-     */
-    @Override
-    protected void dispatchDraw(Canvas canvas) {
-        super.dispatchDraw(canvas);
-        if (shown.size() < 2 || !canvas.isHardwareAccelerated()) return;
-        ScreenBox below = shown.get(shown.size() - 2);
-        if (below.getVisibility() == INVISIBLE && below.getAlpha() == 0 && below.getParent() == this) {
-            drawChild(canvas, below, getDrawingTime());
-        }
-    }
-
     ScreenBox top() {
         return shown.isEmpty() ? null : shown.get(shown.size() - 1);
     }
@@ -236,10 +218,7 @@ final class StackBox extends FrameLayout implements Node {
         if (t != null) t.finish();
     }
 
-    /**
-     * Only the top screen is visible; removed screens leave. The screens
-     * below are at alpha 0 for {@link #dispatchDraw}.
-     */
+    /** Only the top screen is visible; covered screens are `GONE` and removed screens leave. */
     private void settle(List<ScreenBox> leaving) {
         for (ScreenBox s : leaving) {
             s.setLayerType(LAYER_TYPE_NONE, null);
@@ -249,9 +228,9 @@ final class StackBox extends FrameLayout implements Node {
             ScreenBox s = shown.get(i);
             boolean top = i == shown.size() - 1;
             s.setTranslationX(0);
-            s.setAlpha(top ? 1 : 0);
+            s.setAlpha(1);
             s.setLayerType(LAYER_TYPE_NONE, null);
-            s.setVisibility(top ? VISIBLE : INVISIBLE);
+            s.setVisibility(top ? VISIBLE : GONE);
         }
         transition = null;
         mounter.updateBack();

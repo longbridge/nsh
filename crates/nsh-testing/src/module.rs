@@ -2411,9 +2411,11 @@ impl App {
         step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }
 
-    /// Drops local files (`file:` URLs, as a file manager drags them) on
-    /// the middle of what `selector` names: it, or the nearest view around
-    /// it listening, hears `onFileDrop`. Desktops, headless, on Linux and
+    /// Drops local files (`file:` URLs, as a file manager drags them) or
+    /// web links (`http:`, `https:`, as a browser drags them) on the middle
+    /// of what `selector` names: it, or the nearest view around it
+    /// listening, hears `onFileDrop`, the links in its `links`; any other
+    /// URL rejects. Desktops, headless, on Linux and
     /// on macOS for now.
     pub async fn drop_files(
         this: Instance<Self>,

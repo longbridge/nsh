@@ -473,10 +473,11 @@ fn a_panel_moved_to_another_group_keeps_what_it_rendered() {
     // with its state.
     assert!(app.shows("Mount a #1"), "panel a was rendered again");
     assert!(app.shows("Count a 1"), "panel a lost its state");
-    // Into the middle of c's group: moved again, still the same content.
+    // Into the middle of c's group (401..600, between the split lines):
+    // moved again, still the same content.
     app.drag(
         "id:tab-a",
-        point(px(-110.0), px(288.0)),
+        point(px(-140.0), px(288.0)),
         DragOptions::default(),
     )
     .unwrap();
@@ -945,6 +946,96 @@ fn a_tab_dragged_into_a_dock_moves_there() {
         .unwrap();
     assert!(app.shows("Removed none"));
     assert!(app.shows("Panel c"));
+}
+
+#[test]
+fn a_dock_s_last_tab_dragged_out_moves_and_the_dock_gives_back_its_room() {
+    let mut app = start(with_two_docks(), 1000.0);
+    app.wait_for("Panel terminal").unwrap();
+    let before = sizes(&app);
+    // The bottom dock is 200 high under the center (x 200 to 800): its
+    // only tab is at (200, 400) to (280, 424); c's content is x 600 to 800
+    // above it.
+    app.drag(
+        "id:tab-terminal",
+        point(px(460.0), px(-212.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [] open 200")
+        .unwrap();
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Panel terminal"));
+    // The empty dock takes no room: the center's groups grow down to the
+    // area's bottom.
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = sizes(&app);
+    assert!(
+        after["terminal"].1 > before["c"].1 + 150.0,
+        "{before:?} → {after:?}"
+    );
+}
+
+#[test]
+fn a_dock_with_two_tabs_still_gives_one_away_and_keeps_its_room() {
+    let layout = with_files().with_dock(
+        DockPlacement::Bottom,
+        DockRegion::new(DockLayout::tabs().panel("terminal").panel("output")),
+    );
+    let mut app = start(layout, 1000.0);
+    app.wait_for("Panel terminal").unwrap();
+    let before = sizes(&app);
+    // The same drag as from the dock's only tab.
+    app.drag(
+        "id:tab-terminal",
+        point(px(460.0), px(-212.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for(
+        "Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [*output] open 200",
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = sizes(&app);
+    // The dock keeps its room: the center's groups keep their height.
+    assert_eq!(after["terminal"].1, before["c"].1, "{before:?} → {after:?}");
+}
+
+#[test]
+fn the_center_s_last_tab_drags_nothing() {
+    let mut app = start(
+        DockAreaLayout::new(DockLayout::tabs().panel("a")).with_dock(
+            DockPlacement::Left,
+            DockRegion::new(DockLayout::tabs().panel("files")),
+        ),
+        1000.0,
+    );
+    assert!(app.shows("Panel a"));
+    let layout = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("Layout"))
+            .map(str::to_owned)
+    };
+    let before = layout(&app);
+    assert!(
+        before
+            .as_deref()
+            .is_some_and(|l| l.contains("[*a]") && l.contains("left [*files]"))
+    );
+    // From a's tab (200, 0) into the dock's content.
+    app.drag(
+        "id:tab-a",
+        point(px(-140.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Panel a"));
+    assert_eq!(layout(&app), before, "the center's last tab stays");
 }
 
 #[test]

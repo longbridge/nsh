@@ -698,6 +698,16 @@ impl Headless {
                     to = Some(Some(id));
                     key = Some(id);
                 }
+                // Out of the window (the core blurred it, its `onBlur`
+                // heard): let go without a second blur (#4757).
+                Command::Blur
+                    if id != ROOT_ID && key == Some(id) && !self.screen.within(id, ROOT_ID) =>
+                {
+                    self.screen.set_key_focus(None);
+                    self.set_focused_state(id, false);
+                    to = None;
+                    key = None;
+                }
                 Command::Blur if id != ROOT_ID && key == Some(id) => {
                     to = Some(None);
                     key = None;

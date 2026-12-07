@@ -98,6 +98,7 @@ Rust 组件（`nsh/base` 的以及应用自己 crate 中的组件）在 TSX 中�
 | `sm:`、`md:`、`lg:`、`xl:`、`2xl:` | 窗口宽度至少为 640、768、1024、1280、1536 点 | `.style_when(\|\| window().width >= px(768.0), \|s\| ..)` |
 | `max-sm:`、`max-md:` ... | 窗口宽度小于该断点 | 同上，使用 `<` |
 | `min-[600px]:`、`max-[600px]:` | 任意断点 | 同上 |
+| `@sm:`、`@md:` ... `@7xl:`、`@max-md:`、`@[480px]:`、`@max-[480px]:` | 最近的祖先 `@container` 内容区宽度至少为（`@max-*`：小于）384、448 ... 1280 点（[容器查询](#容器查询)） | `.on_layout(..)` 加宽度 signal |
 | `portrait:`、`landscape:` | 窗口方向 | `window().width > window().height` |
 | `ios:`、`android:`、`web:` | 平台 | `.when(os() == Os::Ios, \|v\| ..)` |
 | `terminal:` | 在终端中绘制 | `.when(idiom() == Idiom::Terminal, \|v\| ..)` |
@@ -156,6 +157,21 @@ view()
 
 断点比较的是窗口（NSH 渲染所在的表面）而不是设备：在 iPad 分屏或可调整大小的窗口中，它们跟随窗口宽度变化，`window()` 也是如此。
 
+### 容器查询
+
+放在分栏、停靠面板或可调宽度侧栏里的组件，宽度取决于容器而不是窗口。用 `@container` 标记容器，后代用 `@` 变体设置样式，与 Tailwind 4 相同：
+
+```tsx
+<View class="@container flex-1">
+  <View class="flex-col gap-2 @md:flex-row @max-[320px]:gap-1">{/* ... */}</View>
+</View>
+```
+
+- 尺寸沿用 Tailwind 的容器刻度：`@3xs` 256、`@2xs` 288、`@xs` 320、`@sm` 384、`@md` 448、`@lg` 512、`@xl` 576、`@2xl` 672、`@3xl` 768、`@4xl` 896、`@5xl` 1024、`@6xl` 1152、`@7xl` 1280 点，以及[主题](#主题)里的 `container` 尺寸。`@min-*` 与 `@*` 相同；`@[480px]:`、`@max-[30rem]:` 可写任意宽度。
+- 宽度取容器布局后的内容区（宽度减去内边距和边框）。查询读取最近的祖先 `@container`；用 `@container/sidebar` 命名容器，用 `@md/sidebar:` 查询它。找不到这样的容器时查询不匹配。
+- `@` 变体排在窗口断点之后：先 `@max-*`（由宽到窄），再 `@*`（由窄到宽）。
+- 容器宽度变化后，NSH 在同一帧内重新解析类名并再次布局，不会有一帧显示旧样式。容器宽度应来自外部（`flex-1`、`w-*`、被拉伸的子视图），不要由内容决定：如果容器自身宽度随后代 `@` 类名的变化而变化，NSH 每帧只重新解析一次，结果保留到容器下次改变尺寸；CSS 则用 `container-type: inline-size` 直接禁止这种循环。
+
 ## 与 Web 上的 Tailwind 的差异
 
 - **单位是点（point）。** `p-4`（`.p_4()`）是 16 点（1 个间距步长 = 4pt，1rem = 16pt）。以 `px` 写的任意值也按点计算：`p-[13px]`（`.p(px(13.0))`）就是 13pt。
@@ -168,7 +184,7 @@ view()
 - **焦点环不会被裁掉**：浏览器里，带 `overflow: hidden` 的祖先或滚动容器会裁掉超出其边缘的 outline 或 `ring-*`。视图处于焦点状态（`focus:`、`focus-visible:`、`focus-within:`）时，NSH 会把这样的焦点环改画在视图边框内侧（`outline-offset` 变为负的 outline 宽度，`ring-*` 变为 `inset-ring-*`），键盘焦点始终可见。其他 outline 和阴影按原样绘制。
 - **状态背景色显示在渐变之上。** 在 CSS 中渐变会盖住 `background-color`，因此 `bg-linear-*` 表面上的 `active:bg-*` 永远看不到；在 NSH 中，来自 `active:`、`hover:`、`focus:` 或 `group-*:` 的背景色会在该状态期间替换渐变（除非该状态设置了自己的渐变，例如 `active:from-*`）。`activeStyle` 等状态样式以及动画背景色也是如此。
 - **文字与触摸的设置都是样式键**：`line-clamp-*` 设置 `numberOfLines`，`text-ellipsis` 和 `text-clip` 设置 `textOverflow`，`truncate` 两者都设置，`select-*` 设置 `userSelect`，`pointer-events-*` 设置 `pointerEvents`，因此它们可以用在状态变体中，并且和所有类一样会被内联 `style` 覆盖；`caret-*`、`placeholder:text-*` 和 `selection:bg-*` 同样设置 `caretColor`、`placeholderColor` 和 `selectionColor` 样式。在 Rust 中它们是 `Styled` 方法（`.number_of_lines(..)`、`.truncate()`、`.text_overflow(..)`、`.select_text()`、`.pointer_events(..)` 等）。`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行，`text-pretty`（`.text_pretty()`）避免末行孤字；它们没有样式键，设在视图上会作用到其中的文本。`object-*` 设置图片和视频的 `objectFit` 与 `objectPosition` 样式，样式中的同名键会像其他样式一样替换它们。
-- **支持的范围**：Tailwind 4 中在原生层有意义的工具类和变体。`peer-*` 变体、伪元素（`before:`、`after:`）和任意属性（`[mask-type:luminance]`）会报告为未知类；NSH 在原生层没有对应含义的工具类也都是未知类，因此一个类不会有与浏览器不同的含义。渲染提示类（`antialiased`、`will-change-transform`、`appearance-none`、`box-border` 等）会被接受，但不改变任何东西。
+- **支持的范围**：Tailwind 4 中在原生层有意义的工具类和变体。`peer-*` 变体、伪元素（`before:`、`after:`）和任意属性（`[mask-type:luminance]`）会报告为未知类；NSH 在原生层没有对应含义的工具类也都是未知类，因此一个类不会有与浏览器不同的含义。渲染提示类（`will-change-transform`、`appearance-none`、`box-border` 等）会被接受，但不改变任何东西。
 
 其余部分都与 Tailwind 4 文档一致：调色板、透明度修饰符（`bg-black/40`）、任意值（`bg-[#34c759]`、`w-[72px]`、`grid-cols-[1fr_2fr]`；`p`、`px`、`py`、`pt`、`pr`、`pb`、`pl` 和 `m` 系列工具类还接受环境变量，`pt-[env(safe-area-inset-top)]`、`pb-[calc(env(keyboard-inset-height)+49px)]`，见[安全区域](../elements/safe-area.md)和[键盘](../elements/keyboard.md)）、分数（`w-1/2`、`translate-x-1/2`）、阴影和 ring、渐变（`bg-linear-to-r`、`bg-radial`、`bg-conic` 配合 `from-` / `via-` / `to-`，或直接写出的渐变 `bg-[linear-gradient(45deg,#f00,#00f)]`，也可带 Tailwind 的 `image:` 提示）、滤镜、`backdrop-blur-*`、`mix-blend-*`、变换、`transition-*` 和 `duration-*`、`animate-spin` / `ping` / `pulse` / `bounce`，以及网格，每一项在 Rust 中都有对应的类型化方法。[滤镜与混合](./styling.md#滤镜与混合) 的平台限制对类名同样适用。
 
@@ -198,7 +214,7 @@ view()
 | `spacing` | 每个间距步长的点数（默认 4） | `p-*`、`m-*`、`gap-*`、`w-*` 等 |
 | `rem` | 任意值中每个 `rem` 的点数（默认 16） | |
 | `breakpoints` | 点 | `name:` 变体 |
-| `container` | 点 | `max-w-*` 尺寸 |
+| `container` | 点 | `max-w-*` 尺寸和 `@name:` 容器查询 |
 | `fontSize` | 点，或 `[size, lineHeight]`，行高为字号的倍数 | `text-*` |
 | `fontWeight` | 1–1000 | `font-*` |
 | `fontFamily` | 字体族名（系统字体族或[导入字体](./fonts.md)的名称） | `font-*` |

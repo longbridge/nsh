@@ -10,8 +10,8 @@ use std::{
 use nsh_core::{element::Os, keymap::When, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorProps,
-    EditorSelection,
+    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
+    EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -54,6 +54,13 @@ struct Drag {
     /// Where an Alt+Shift press was in the rows' box: the drag makes a block
     /// selection from there.
     block: Option<Point<Points>>,
+}
+
+/// A reveal asked for before the first layout (`Ed::reveal_offset`).
+#[derive(Debug, Clone, Copy)]
+struct PendingReveal {
+    position: EditorPosition,
+    center: bool,
 }
 
 /// What the native input that takes typed text holds.
@@ -125,6 +132,12 @@ pub(crate) struct Ed {
     line_copy: Rc<RefCell<Option<String>>>,
     /// Whether a highlighting pass is scheduled.
     highlighting: Rc<Cell<bool>>,
+    /// A reveal the ref asked for before the first layout, made once the
+    /// editor has a size (`scroll_into_view` can't scroll a viewport of no
+    /// height).
+    pending_reveal: Rc<Cell<Option<PendingReveal>>>,
+    /// The rows' box has been laid out (`rows_top` holds its place).
+    rows_laid_out: Rc<Cell<bool>>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
     pub(crate) input: ElementRef,
@@ -204,6 +217,8 @@ impl Ed {
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
+            pending_reveal: Rc::default(),
+            rows_laid_out: Rc::default(),
             vscroll: element_ref(),
             hscroll: element_ref(),
             input: element_ref(),
@@ -788,11 +803,15 @@ impl Ed {
             let composed = st.composition.take().is_some();
             (st.editing(1, |e| e.insert(text)), composed)
         };
+        let edited = matches!(outcome, Outcome::Edited(_));
+        self.after_typing(outcome);
+        // Only once the rows follow the edit (`after_typing`): a change
+        // before it runs `follow_composition` at once, which redraws the
+        // composing row with the rows of the text before the edit, slicing
+        // the new text apart (#4825).
         if composed {
             self.composition_rev.update(|r| *r += 1);
         }
-        let edited = matches!(outcome, Outcome::Edited(_));
-        self.after_typing(outcome);
         if edited {
             self.completion_typed(text);
         }
@@ -1403,6 +1422,9 @@ impl Ed {
     pub(crate) fn replace_current(&self, with: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return;
+            }
             let Some(index) = st.current_match() else {
                 drop(st);
                 self.find(true);
@@ -1418,23 +1440,46 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        self.find(true);
+        // Advance from the end of the replaced range rather than calling
+        // `find(true)`: when the replacement itself contains the query, the
+        // selection spans the whole replacement so `current_match()` is `None`,
+        // and `find(true)` would search from `primary.start()` and re-select
+        // the match inside the replacement. Reading the post-edit primary
+        // selection's end also handles no-op replacements (where `e.replace`
+        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
+        // `\n`.
+        {
+            let mut st = self.st.borrow_mut();
+            let from = st.selections.primary().end();
+            let Some(index) = search::next_match(&st.matches, from) else {
+                return;
+            };
+            let range = st.matches[index].clone();
+            st.selections = Selections::single(Selection::new(range.start, range.end));
+        }
+        self.after(Outcome::Moved);
     }
 
     pub(crate) fn replace_all(&self, with: &str) -> u32 {
-        let (count, outcome) = {
+        let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return 0;
+            }
             let Some(search) = st.search.clone() else {
                 return 0;
             };
             let st = &mut *st;
             let ranges =
                 search::replace_all(&st.buffer, &st.matches, &search, &mut st.compiled, with);
-            let count = ranges.len() as u32;
             if ranges.is_empty() {
                 return 0;
             }
-            (count, st.editing(1, |e| e.replace(ranges)))
+            st.editing(1, |e| e.replace(ranges))
+        };
+        let count = match &outcome {
+            Outcome::Edited(changes) => changes.len() as u32,
+            _ => 0,
         };
         self.after(outcome);
         count
@@ -1588,6 +1633,85 @@ impl Ed {
         self.scroll_into_view(point, height);
     }
 
+    /// Scrolls the caret box at `offset` into view (`center`: to the
+    /// middle of the viewport), or, before the first layout, once the
+    /// editor has a size: the ref's reveals, which an app makes as soon as
+    /// it has the ref, before the editor is laid out. The last one asked
+    /// for is made.
+    pub(crate) fn reveal_offset(&self, offset: usize, center: bool) {
+        if !self.laid_out() {
+            // Kept as a position: the text can change before the layout.
+            let position = self.st.borrow().position(offset);
+            self.pending_reveal
+                .set(Some(PendingReveal { position, center }));
+            return;
+        }
+        self.pending_reveal.set(None);
+        let (point, height) = self.st.borrow().caret_box(offset);
+        self.scroll_into_view(point, height);
+        if center {
+            self.center_vertically(point, height);
+        }
+    }
+
+    /// The viewport and the rows' box are laid out: a reveal can scroll.
+    fn laid_out(&self) -> bool {
+        self.rows_laid_out.get() && self.viewport.get_untracked().height.0 > 0.0
+    }
+
+    /// Makes the reveal asked for before the first layout, once the
+    /// viewport and the rows' box are laid out: after this layout's
+    /// handlers, which place the rows (`rows_top`) and size the text area.
+    pub(crate) fn reveal_pending(&self) {
+        if self.pending_reveal.get().is_none() || !self.laid_out() {
+            return;
+        }
+        let ed = self.clone();
+        nsh_core::element::after_render(move || {
+            // The editor can be taken down in the same update.
+            if ed.viewport.try_get().is_none() {
+                return;
+            }
+            if let Some(pending) = ed.pending_reveal.take() {
+                let (offset, unfolded) = {
+                    let mut st = ed.st.borrow_mut();
+                    let offset = st.offset_of(pending.position);
+                    // Folded again since it was asked for.
+                    (offset, st.reveal(offset))
+                };
+                if unfolded {
+                    ed.bump_text();
+                    ed.report_folds();
+                }
+                ed.reveal_offset(offset, pending.center);
+            }
+        });
+    }
+
+    /// Forgets a reveal waiting for the first layout.
+    pub(crate) fn drop_pending_reveal(&self) {
+        self.pending_reveal.set(None);
+    }
+
+    /// The rows' box is laid out.
+    pub(crate) fn rows_laid_out(&self) {
+        self.rows_laid_out.set(true);
+        self.reveal_pending();
+    }
+
+    /// Scrolls so that a row at `point` of the rows' box (`lh` tall) is in
+    /// the middle of the viewport, as far as the text goes.
+    pub(crate) fn center_vertically(&self, point: Point<Points>, lh: Points) {
+        let viewport = self.viewport.get_untracked();
+        if viewport.height.0 <= 0.0 {
+            return;
+        }
+        let middle = self.rows_top.get_untracked() + point.y + lh / 2.0;
+        let target = (middle - viewport.height / 2.0).max(px(0.0));
+        self.scroll_y.set(target);
+        self.vscroll.scroll_to(Point::new(px(0.0), target), false);
+    }
+
     /// Scrolls so that a caret at `point` of the rows' box (`height` tall,
     /// its row's height) shows, with rows of margin.
     pub(crate) fn scroll_into_view(&self, point: Point<Points>, height: Points) {
@@ -1641,15 +1765,15 @@ impl Ed {
     }
 
     pub(crate) fn scroll_to_line(&self, line: usize) {
-        let (point, height) = {
+        let offset = {
             let mut st = self.st.borrow_mut();
             let offset = st.buffer.line_start(line);
             st.reveal(offset);
-            st.caret_box(offset)
+            offset
         };
         self.bump_text();
         self.report_folds();
-        self.scroll_into_view(point, height);
+        self.reveal_offset(offset, false);
     }
 
     /// The display rows to make: those in view and a few around them.
