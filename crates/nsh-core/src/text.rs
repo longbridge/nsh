@@ -12,8 +12,8 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, px, size},
     ops::{EventMask, NodeId},
     style::{
-        Color, DecorationStyle, EllipsizeMode, FontFamily, FontVariant, TextAlign, TextDecoration,
-        TextShadow, TextStyle, TextTransform, VerticalAlign,
+        Color, DecorationStyle, EllipsizeMode, FontFamily, FontSmoothing, FontVariant, TextAlign,
+        TextDecoration, TextShadow, TextStyle, TextTransform, VerticalAlign,
     },
 };
 
@@ -53,6 +53,8 @@ pub struct ResolvedTextStyle {
     pub transform: TextTransform,
     /// OpenType features (`fontVariant`).
     pub font_variant: FontVariant,
+    /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
+    pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
     pub background: Option<TextBackground>,
     /// Hidden but laid out (`visibility: "hidden"` on the nested text this
@@ -199,6 +201,7 @@ impl Default for ResolvedTextStyle {
             line_height_multiple: 0.0,
             transform: TextTransform::None,
             font_variant: FontVariant(0),
+            font_smoothing: None,
             background: None,
             hidden: false,
         }
@@ -250,6 +253,7 @@ impl ResolvedTextStyle {
             underline_offset: style.underline_offset.or(self.underline_offset),
             transform: style.transform.unwrap_or(self.transform),
             font_variant: style.font_variant.unwrap_or(self.font_variant),
+            font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
         }

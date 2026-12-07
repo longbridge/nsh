@@ -509,6 +509,7 @@ and `Input`'s React Native names follow the rules as well.
 | `selectionColor` (Input, Text) | style key `selectionColor` (the highlight), class `selection:text-*` | CSS `::selection` | |
 | `cursorColor` (Input) | style key `caretColor`, class `caret-*` | CSS `caret-color` | |
 | Switch `trackColor` (on) (a native component's system switch) | style key `accentColor`, class `accent-*` | CSS `accent-color` | A color of a part is a style key. Set on the control (not inherited); a native component gets it as its `accentColor` prop |
+| (new) | style key `fontSmoothing` (`"auto" \| "antialiased"`), classes `antialiased` / `subpixel-antialiased`, Rust `.font_smoothing(FontSmoothing)` | CSS `-webkit-font-smoothing`, which Tailwind's classes write | Without the vendor prefix. Only `auto` and `antialiased`: `subpixel-antialiased` draws as `auto` (Tailwind's class writes `auto`), and `none` would do nothing outside macOS; CSS Fonts 4's `font-smooth` (`never` / `always`) is in no browser. Inherited |
 | `editable` | `readonly` (`editable={false}` = `readonly`) | *guides* "readonly"; `gpui-component` `Input::readonly` | `disabled` (no focus, `disabled:` classes) stays separate |
 | `onChangeText(text)` | `onChange({ value })` (was `onChange(text)` until 2026-10-27) | `InputEvent::Change`; `on_change` observes (*guides*) | |
 | `onSubmitEditing` | `onSubmit` | `InputEvent::PressEnter` (not followed) | The return key, whatever `returnKeyType` shows: on a phone it says Done / Search / Go, not Enter; HTML's `submit` |

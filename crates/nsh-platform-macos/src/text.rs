@@ -10,8 +10,8 @@ use std::{
 };
 
 use nsh_core::{
-    Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, Point, Points,
-    ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
+    Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, FontSmoothing,
+    Point, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
 };
 use nsh_platform_apple::core_text::{
     background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
@@ -3761,7 +3761,20 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
                 // the line's origin.
                 CGContext::set_text_matrix(c, run.text_matrix());
                 CGContext::set_text_position(c, line.origin.x, line.origin.y);
+                // `antialiased` (`fontSmoothing`, as Safari draws
+                // `-webkit-font-smoothing`): the glyphs without the font
+                // smoothing that darkens their stems, which the context
+                // allows (`raster::paint_into`). Only the glyphs: decoration
+                // lines keep the context's smoothing, as in Safari.
+                let antialiased = style.font_smoothing == Some(FontSmoothing::Antialiased);
+                if antialiased {
+                    CGContext::save_g_state(c);
+                    CGContext::set_should_smooth_fonts(c, false);
+                }
                 run.draw(cx, range);
+                if antialiased {
+                    CGContext::restore_g_state(c);
+                }
             });
         }
     }
@@ -4331,6 +4344,106 @@ mod tests {
             lined.origin.y.0 + lined.size.height.0 >= plain.origin.y.0 + plain.size.height.0 + 12.0,
             "{lined:?} {plain:?}"
         );
+    }
+
+    /// `fontSmoothing`, as Safari draws `-webkit-font-smoothing`:
+    /// `antialiased` leaves out the font smoothing that darkens the stems,
+    /// unset draws as `auto`, and a span sets it for its glyphs alone.
+    #[test]
+    fn font_smoothing_antialiased_lightens_the_glyphs() {
+        use nsh_core::FontSmoothing;
+        use objc2_core_foundation::{CGAffineTransform, CGFloat};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let default_style = ResolvedTextStyle {
+            font_size: Points(24.0),
+            ..ResolvedTextStyle::default()
+        };
+        let style = |font_smoothing| ResolvedTextStyle {
+            font_smoothing: Some(font_smoothing),
+            ..default_style
+        };
+        // The summed coverage of what `text` draws, and how many pixels it
+        // covers only partly.
+        let draw = |text: &AttributedText| -> (u64, usize) {
+            let engine = CoreTextEngine::default();
+            let prepared = engine.prepare(text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout
+                .downcast::<super::CoreTextLayout>()
+                .expect("CoreText");
+            let (w, h) = (
+                size.width.0.ceil() as usize + 4,
+                size.height.0.ceil() as usize + 4,
+            );
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+            // pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            // As the rasters draw texts (`raster::paint_into`).
+            CGContext::set_allows_font_smoothing(Some(&cx), true);
+            CGContext::set_should_smooth_fonts(Some(&cx), true);
+            CGContext::set_text_matrix(
+                Some(&cx),
+                CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: 0.0,
+                    ty: 0.0,
+                },
+            );
+            CGContext::translate_ctm(Some(&cx), 2.0, 2.0 as CGFloat);
+            let mut stretches = super::Stretches::new(text);
+            for line in &layout.lines {
+                super::draw_glyphs(&cx, line, &mut stretches);
+            }
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            let alphas = (0..h).flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]));
+            alphas.fold((0, 0), |(sum, partial), a| {
+                (sum + u64::from(a), partial + usize::from(a > 0 && a < 255))
+            })
+        };
+        let text = |style| {
+            let mut text = AttributedText::default();
+            text.push("Hamburgefonstiv", style);
+            text
+        };
+        let (smoothed, smoothed_partial) = draw(&text(style(FontSmoothing::Auto)));
+        let (antialiased, partial) = draw(&text(style(FontSmoothing::Antialiased)));
+        assert_eq!(draw(&text(default_style)), (smoothed, smoothed_partial));
+        assert!(antialiased < smoothed, "{antialiased} < {smoothed}");
+        assert!(partial > 0);
+        // A span's own: the smoothed half draws as it does alone.
+        let mut mixed = AttributedText::default();
+        mixed.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
+        mixed.push("Hamburgefonstiv", style(FontSmoothing::Auto));
+        let mut both = AttributedText::default();
+        both.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
+        both.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
+        assert!(draw(&mixed).0 > draw(&both).0);
     }
 
     /// A layout typeset for one text draws another that differs only in
