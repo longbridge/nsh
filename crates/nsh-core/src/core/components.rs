@@ -1030,6 +1030,10 @@ pub(super) struct Components {
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
     pub(super) scroll_work: std::cell::Cell<usize>,
+    /// Culled views whose frames were laid out again
+    /// ([`Core::framing_culled`]).
+    #[cfg(test)]
+    pub(super) cull_frame_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1283,6 +1287,8 @@ impl Default for Components {
             reorder_batch_plans: Default::default(),
             #[cfg(test)]
             scroll_work: Default::default(),
+            #[cfg(test)]
+            cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -5563,6 +5569,18 @@ impl<M: TextEngine> Core<M> {
     #[cfg(not(test))]
     #[inline(always)]
     pub(super) fn scrolling(&self) {}
+
+    /// One more culled view whose frame was laid out again
+    /// ([`Components::cull_frame_work`]).
+    #[cfg(test)]
+    pub(super) fn framing_culled(&self) {
+        let work = &self.components.cull_frame_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn framing_culled(&self) {}
 
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
