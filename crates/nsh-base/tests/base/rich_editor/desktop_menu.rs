@@ -61,6 +61,22 @@ fn a_right_click_outside_the_selection_moves_the_caret_and_pastes_there() {
     assert_eq!(labels(&app), ["Paste", "Select All"]);
     app.choose_menu_item("Select All").unwrap();
     see(&mut app, "Sel 0-23");
+    // The menu closes and stays closed; no touch handles on a desktop.
+    assert!(
+        app.menu().is_none(),
+        "menu reopened after Select All: {:?}",
+        labels(&app)
+    );
+    assert_eq!(handle_knobs(&app), 0, "touch handles after Select All");
+}
+
+/// The selection handles' knobs (10 points square) on screen.
+fn handle_knobs(app: &Headless) -> usize {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| n.bounds.size == Size::new(px(10.0), px(10.0)))
+        .count()
 }
 
 #[test]
