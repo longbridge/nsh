@@ -229,6 +229,7 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |
+| `fontSmoothing` | `"auto"`, `"none"`, `"antialiased"`, `"subpixel-antialiased"`: CSS's `-webkit-font-smoothing`. `"antialiased"` draws without the font smoothing that thickens the stems on macOS, lighter; `"none"` without antialiasing. Only macOS smooths fonts, so elsewhere every value draws as `"auto"`, as in browsers; a macOS `<Input>` (AppKit's field) draws as `"auto"` too | `.font_smoothing(FontSmoothing::Antialiased)` |
 
 A text element is also a view: it takes backgrounds, borders, corners, padding and the other [view styles](./styling.md).
 

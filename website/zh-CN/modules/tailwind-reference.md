@@ -205,6 +205,7 @@ view()
 | `font-[<weight>]`、`font-[<family>]` | 数字为字重，否则为字体族：`font-[650]`、`font-[Inter]` |
 | `italic`、`not-italic` | `fontStyle` |
 | `normal-nums`、`small-caps`、`oldstyle-nums`、`lining-nums`、`tabular-nums`、`proportional-nums` | `fontVariant`（可组合；`normal-nums` 重置数字形式） |
+| `antialiased`、`subpixel-antialiased` | `fontSmoothing: "antialiased"` / `"auto"`，与 Tailwind 写的 `-webkit-font-smoothing` 相同 |
 
 ### 字号、颜色与行高
 
@@ -432,7 +433,7 @@ view()
 
 ## 可写但不起作用
 
-以下工具类是渲染提示，或描述的正是每个原生视图本来的样子；它们可以通过解析、不会产生警告，也不改变任何东西：`antialiased`、`subpixel-antialiased`、`isolation-auto`、`box-border`、`appearance-none`、`appearance-auto`、`will-change-auto`、`will-change-scroll`、`will-change-contents`、`will-change-transform`、`will-change-[<value>]`、`transform`、`transform-gpu`、`transform-cpu`、`transform-flat`。滚动、吸附和越界滚动是 [scroll](../elements/scroll.md) 的属性。
+以下工具类是渲染提示，或描述的正是每个原生视图本来的样子；它们可以通过解析、不会产生警告，也不改变任何东西：`isolation-auto`、`box-border`、`appearance-none`、`appearance-auto`、`will-change-auto`、`will-change-scroll`、`will-change-contents`、`will-change-transform`、`will-change-[<value>]`、`transform`、`transform-gpu`、`transform-cpu`、`transform-flat`。滚动、吸附和越界滚动是 [scroll](../elements/scroll.md) 的属性。
 
 ## 不支持
 

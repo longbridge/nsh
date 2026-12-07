@@ -449,6 +449,7 @@ Text styles apply to `<Text>` and `<Input>`. They are also inherited, as in CSS:
 | `fontFamily` | `string` | `.font_family(name)` | A system family, or the name an imported font evaluates to (`import Inter from "./Inter.ttf"`), or a list of them, most preferred first (`"Brand, 'Noto Sans SC', sans-serif"`). See [Fonts](../docs/fonts.md#fallback-lists). |
 | `fontStyle` | `"normal" \| "italic"` | `.italic()` | Italic. |
 | `fontVariant` | `FontVariantName[] \| string` | `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.tabular_nums()`, `.proportional_nums()` | OpenType number and letter forms, a list (`["tabular-nums"]`) or CSS's names separated by spaces (`"tabular-nums small-caps"`). `tabular-nums` keeps digits the same width, useful for counters and timers. |
+| `fontSmoothing` | `"auto" \| "none" \| "antialiased" \| "subpixel-antialiased"` | `.font_smoothing(FontSmoothing::Antialiased)` | CSS's `-webkit-font-smoothing`: `"antialiased"` draws without macOS's font smoothing, lighter, `"none"` without antialiasing. Only macOS smooths fonts; elsewhere every value draws as `"auto"`, as in browsers. |
 
 ### Spacing and alignment
 

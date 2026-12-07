@@ -14,7 +14,10 @@
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
-  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), `fontSmoothing` (CSS's `-webkit-font-smoothing`, per run;
+  drawing only, out of `layout_eq`: macOS sets the context's font smoothing and antialiasing before each run's glyphs,
+  the web writes the run's CSS, the other platforms smooth no fonts, as their browsers; a macOS input is AppKit's field,
+  which draws it as `auto`). `adjustsFontSizeToFit` shrinks the fonts (down to
   `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).

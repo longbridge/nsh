@@ -448,6 +448,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 | `fontFamily` | `string` | `.font_family(name)` | 系统字体族，或导入字体得到的名字（`import Inter from "./Inter.ttf"`），或按偏好从高到低排列的它们的列表（`"Brand, 'Noto Sans SC', sans-serif"`）。见 [字体](../docs/fonts.md#回退列表)。 |
 | `fontStyle` | `"normal" \| "italic"` | `.italic()` | 斜体。 |
 | `fontVariant` | `FontVariantName[] \| string` | `.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.tabular_nums()`、`.proportional_nums()` | OpenType 数字与字母形式，可以是列表（`["tabular-nums"]`），也可以是用空格分隔的 CSS 名称（`"tabular-nums small-caps"`）。`tabular-nums` 让数字等宽，适合计数器和计时器。 |
+| `fontSmoothing` | `"auto" \| "none" \| "antialiased" \| "subpixel-antialiased"` | `.font_smoothing(FontSmoothing::Antialiased)` | CSS 的 `-webkit-font-smoothing`：`"antialiased"` 不做 macOS 的字体平滑，字更细，`"none"` 不做抗锯齿。只有 macOS 会做字体平滑；其他平台上每个值都和 `"auto"` 画得一样，与浏览器相同。 |
 
 ### 间距与对齐
 

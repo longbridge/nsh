@@ -1763,6 +1763,9 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "decoration-dotted" => sets(K::TextDecorationStyle, "dotted"),
         "decoration-dashed" => sets(K::TextDecorationStyle, "dashed"),
         "decoration-wavy" => sets(K::TextDecorationStyle, "wavy"),
+        "antialiased" => sets(K::FontSmoothing, "antialiased"),
+        // Tailwind's `-webkit-font-smoothing: auto`.
+        "subpixel-antialiased" => sets(K::FontSmoothing, "auto"),
         "decoration-auto" | "decoration-from-font" => sets(K::TextDecorationThickness, "auto"),
         "underline-offset-auto" => sets(K::TextUnderlineOffset, "auto"),
         "uppercase" => sets(K::TextTransform, "uppercase"),
