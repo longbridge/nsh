@@ -472,15 +472,15 @@ Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7�
 ### 应用体积
 
 用 `nsh init` 的每种模板生成的 hello world 应用，由 `nsh package --target macos` 为 Apple 芯片（arm64）构建，与 Linux 一样以链接时优化构建并去除符号；以及上面两个应用为 Apple 芯片发布的版本。
-可执行文件是 `.app` 里的运行器；zip 是压缩后的 `.app`（`ditto -c -k`）。两个模板用 2026-12-05 的 nightly（`2e42bb9`）重测，它包含 0.8.1 缺少一部分的体积优化（#3856、#3857、#4193）；`--template mixed` 一行没有重测，是这些优化之前的数字。Rust 模板现在反而更大：它的 `Cargo.toml` 打开了 `nsh-platform-macos` 的全部特性（编辑器、富文本编辑器、图表、终端、公式、代码高亮、着色器等），运行器保留了 TSX 应用在没用到时会去掉的部分：
+可执行文件是 `.app` 里的运行器；zip 是压缩后的 `.app`（`ditto -c -k`）。模板用 2026-12-05 的 nightly（`2e42bb9`）测量，它包含 0.8.1 缺少一部分的体积优化（#3856、#3857、#4193）。Rust 模板按 #4846 生成的 `Cargo.toml` 测量：它只打开 `nsh-platform-macos` 的 `svg` 特性，打包的运行器只加上应用代码用到的特性。#4846 之前模板打开全部特性（编辑器、富文本编辑器、图表、终端、公式、代码高亮、着色器等），可执行文件 19.0 MB（zip 后 9.1 MB），比 TSX 模板还大。mixed 模板按 #4848 在 2026-12-07 的 main（`4e7cd3f`）上测量：它的运行器与 TSX 应用一样，只保留 bundle 导入的 `nsh/base` 组件。
 
 <div class="data-table">
 
 | 应用 | 编写语言 | 可执行文件 | 压缩后的 `.app` |
 |---|---|---|---|
-| Hello world（`--template rust`） | Rust | 19.0 MB | 9.1 MB |
+| Hello world（`--template rust`） | Rust | 13.8 MB | 6.6 MB |
 | Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 17.6 MB | 8.6 MB |
-| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 19.8 MB | 9.5 MB |
+| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 18.2 MB | 8.8 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 21.6 MB | 8.4 MB（它发布的 `.tar.gz`） |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 18.4 MB | 9.7 MB（它发布的 `.tar.gz`） |
 

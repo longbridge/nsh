@@ -562,20 +562,21 @@ images, bounded at 128 MB; documents) and the frameworks it loads on first use (
 
 The hello world apps made by `nsh init` with each template, as `nsh package --target macos` builds them for Apple
 silicon (arm64), with link-time optimization and stripped as on Linux, and the two apps above as they ship for Apple
-silicon. The executable is the runner inside the `.app`; the zip is the `.app` compressed (`ditto -c -k`). The two
-templates were measured again with the nightly of 2026-12-05 (`2e42bb9`), which has the size work 0.8.1 lacks part of
-(#3856, #3857, #4193); the `--template mixed` row was not measured again and is from before that work. The Rust
-template is now the larger one: its `Cargo.toml` turns on every feature of `nsh-platform-macos` (editor, rich editor,
-plot, terminal, math, highlighting, shader, ...), so its runner keeps the parts a TSX app's leaves out when nothing
-uses them:
+silicon. The executable is the runner inside the `.app`; the zip is the `.app` compressed (`ditto -c -k`). The templates
+were measured with the nightly of 2026-12-05 (`2e42bb9`), which has the size work 0.8.1 lacks part of (#3856, #3857,
+#4193). The Rust template is measured with the `Cargo.toml` #4846 generates: it names only the `svg` feature of
+`nsh-platform-macos`, and the packaged runner adds only the features the app's code uses. Before #4846 the template
+turned on every feature (editor, rich editor, plot, terminal, math, highlighting, shader, ...) and its executable was
+19.0 MB (9.1 MB zipped), larger than the TSX template's. The mixed template is measured with #4848 on main of
+2026-12-07 (`4e7cd3f`): its runner keeps only the `nsh/base` components the bundle imports, as a TSX app's does.
 
 <div class="data-table">
 
 | App | Written in | Executable | Zipped `.app` |
 |---|---|---|---|
-| Hello world (`--template rust`) | Rust | 19.0 MB | 9.1 MB |
+| Hello world (`--template rust`) | Rust | 13.8 MB | 6.6 MB |
 | Hello world (`--template ts`) | TSX, on QuickJS | 17.6 MB | 8.6 MB |
-| Hello world (`--template mixed`) | TSX and a Rust crate | 19.8 MB | 9.5 MB |
+| Hello world (`--template mixed`) | TSX and a Rust crate | 18.2 MB | 8.8 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 21.6 MB | 8.4 MB (its release's `.tar.gz`) |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 18.4 MB | 9.7 MB (its release's `.tar.gz`) |
 
