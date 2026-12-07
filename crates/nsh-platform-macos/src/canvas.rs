@@ -1378,19 +1378,44 @@ impl<'a> Replay<'a> {
 
     /// Alpha, blend mode and shadow of the current state, for one draw.
     fn compositing(&self) {
+        self.compositing_with(None);
+    }
+
+    /// [`Self::compositing`], the shadow drawn at once from the cached
+    /// image of `fill`'s (a path in the view's space and its rule) when it
+    /// can be ([`nsh_platform_apple::canvas_shadow`]): a solid fill, drawn
+    /// over (or added to) what is there.
+    fn compositing_with(&self, fill: Option<(&CGPath, FillRule)>) {
         let c = self.cx();
         let s = &self.state;
         CGContext::set_alpha(c, s.alpha);
         CGContext::set_blend_mode(c, blend(s.composite));
         let (color, blur, x, y) = s.shadow;
         if self.shadowed() {
-            let color = crate::text::cg_color(color);
+            let cg = crate::text::cg_color(color);
             // Shadow offsets and blurs are in the context's base space, which
             // no transform reaches: taken there from the view's space.
             let m = self.base;
             let offset = CGSize::new(m.a * x + m.c * y, m.b * x + m.d * y);
             let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
-            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&color));
+            if let (Some((path, rule)), Some(cx), Some(shape)) = (fill, c, self.color(&s.fill))
+                && blur > 0.0
+                && matches!(s.composite, Composite::SourceOver | Composite::Lighter)
+                && nsh_platform_apple::canvas_shadow::fill_shadow(
+                    cx,
+                    path,
+                    m,
+                    rule == FillRule::EvenOdd,
+                    color.0,
+                    &cg,
+                    (shape.0 & 0xff) as u8,
+                    blur * scale,
+                    offset,
+                )
+            {
+                return;
+            }
+            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&cg));
         }
     }
 
@@ -1399,7 +1424,10 @@ impl<'a> Replay<'a> {
         let c = self.cx();
         let s = &self.state;
         CGContext::save_g_state(c);
-        self.compositing();
+        match mode {
+            Mode::Fill(rule) => self.compositing_with(Some((path, rule))),
+            Mode::Stroke => self.compositing(),
+        }
         let paint = match mode {
             Mode::Fill(_) => &s.fill,
             Mode::Stroke => &s.stroke,
@@ -2170,6 +2198,132 @@ mod tests {
         let row = if flipped { py } else { 79 - py };
         let at = (row * 200 + px) * 4;
         [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+    }
+
+    /// Falling notes with a glow, as a piano player draws them: `notes`
+    /// rounded rectangles, each casting a blurred shadow of its own color,
+    /// moved down by `t` points.
+    fn glowing_notes(notes: usize, t: f32) -> CanvasState {
+        let c = Num::Const;
+        let colors = [0x4f8cffff_u32, 0xff5c8aff, 0x3ddc97ff, 0xffb84dff];
+        let mut ops = vec![
+            CanvasOp::FillStyle(Paint::Color(Color(0x101018ff))),
+            CanvasOp::FillRect([c(0.0), c(0.0), c(800.0), c(500.0)]),
+            CanvasOp::ShadowBlur(Points(16.0)),
+        ];
+        for i in 0..notes {
+            let color = Color(colors[i % colors.len()]);
+            let x = 12.0 + (i % 30) as f32 * 26.0;
+            let y = ((i * 97) % 420) as f32 + t * (1.0 + (i % 3) as f32 * 0.37);
+            let h = 30.0 + ((i * 53) % 4) as f32 * 20.0;
+            ops.extend([
+                CanvasOp::ShadowColor(color),
+                CanvasOp::FillStyle(Paint::Color(color)),
+                CanvasOp::BeginPath,
+                CanvasOp::Path(PathOp::RoundRect(
+                    [c(x), c(y % 480.0), c(20.0), c(h)],
+                    [c(5.0); 4],
+                )),
+                CanvasOp::Fill(None, FillRule::NonZero),
+            ]);
+        }
+        CanvasState {
+            drawing: Some(Arc::new(Drawing {
+                ops,
+                ..Drawing::default()
+            })),
+            ..CanvasState::default()
+        }
+    }
+
+    /// `canvas` painted into a fresh 800 × 500 point bitmap at scale 2.
+    fn paint_large(canvas: &CanvasState) -> Vec<u8> {
+        let (w, h, scale) = (800.0, 500.0, 2.0);
+        let (pw, ph) = (1600usize, 1000usize);
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        // SAFETY: a context with pixels of its own, read after drawing.
+        unsafe {
+            let cx = CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pw,
+                ph,
+                8,
+                pw * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )
+            .unwrap();
+            CGContext::translate_ctm(Some(&cx), 0.0, ph as CGFloat);
+            CGContext::scale_ctm(Some(&cx), scale, -scale);
+            let base = CGContext::ctm(Some(&cx));
+            let r = CGRect::new(CGPoint::ZERO, CGSize::new(w, h));
+            canvas.paint_in(&cx, r, r, scale, false, base);
+            let data = CGBitmapContextGetData(Some(&cx)) as *const u8;
+            std::slice::from_raw_parts(data, pw * ph * 4).to_vec()
+        }
+    }
+
+    #[test]
+    fn cached_glows_match_blurred_ones() {
+        for t in [0.0, 0.3, 7.6] {
+            let canvas = glowing_notes(60, t);
+            nsh_platform_apple::canvas_shadow::set_enabled(false);
+            let blurred = paint_large(&canvas);
+            nsh_platform_apple::canvas_shadow::set_enabled(true);
+            // Twice: from an empty cache, then from cached images.
+            for _ in 0..2 {
+                let cached = paint_large(&canvas);
+                let worst = blurred
+                    .iter()
+                    .zip(&cached)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                let off = blurred
+                    .iter()
+                    .zip(&cached)
+                    .filter(|(a, b)| a.abs_diff(**b) > 2)
+                    .count();
+                assert!(
+                    worst <= 8 && off * 1000 < blurred.len(),
+                    "t {t}: worst {worst}, {off} off"
+                );
+            }
+        }
+    }
+
+    /// `cargo test -p nsh-platform-macos --lib glow_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn glow_bench() {
+        for (label, cache, blur) in [
+            ("no glow", false, 0.0),
+            ("glow, CG blur", false, 16.0),
+            ("glow, cached", true, 16.0),
+        ] {
+            // NSH_GLOW_BENCH=<label> runs one (for a profiler).
+            if std::env::var("NSH_GLOW_BENCH").is_ok_and(|only| only != label) {
+                continue;
+            }
+            nsh_platform_apple::canvas_shadow::set_enabled(cache);
+            let frames = 120;
+            let mut times = Vec::new();
+            for f in 0..frames {
+                let mut canvas = glowing_notes(60, f as f32 * 0.7);
+                let drawing = Arc::make_mut(canvas.drawing.as_mut().unwrap());
+                drawing.ops[2] = CanvasOp::ShadowBlur(Points(blur));
+                let start = Instant::now();
+                std::hint::black_box(paint_large(&canvas));
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{label}: p50 {:.2} ms, p90 {:.2} ms, mean {:.2} ms",
+                times[frames / 2],
+                times[frames * 9 / 10],
+                times.iter().sum::<f64>() / frames as f64
+            );
+        }
     }
 
     #[test]
