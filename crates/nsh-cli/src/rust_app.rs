@@ -1737,15 +1737,19 @@ fn lib_source(dir: &Path) -> Option<String> {
     fs::read_to_string(dir.join(lib)).ok()
 }
 
-/// Whether the crate in `dir` registers nothing: its root is `use` items, lint
-/// attributes and one `#[native_module("…")]` entry with an empty body, and
-/// nothing else (no `mod`, no other item, no `use … as _` that links a crate
-/// for its side effects). Such a crate only carries an nshm's `nsh.json` and
+/// Whether the crate in `dir` registers nothing: its root is `use` items of
+/// nsh-core and the standard library, lint attributes and at most one
+/// `#[native_module("…")]` entry with an empty body, and nothing else (no
+/// `mod`, no other item, no `use` of another crate, which links it). Such a crate only carries an nshm's `nsh.json` and
 /// TSX to crates.io, so the nshm is TSX-only ([`crate::nshm`]): linking it
 /// would build a host for nothing. Anything this does not recognize counts as
 /// registering something.
 pub(crate) fn registers_nothing(dir: &Path) -> bool {
-    lib_source(dir).is_some_and(|code| is_empty_entry(&code))
+    lib_source(dir).is_some_and(|code| {
+        // A root that names `native_module` in a form [`specifier_of`] does
+        // not read (an attribute over several lines) is not taken for none.
+        is_empty_entry(&code) || !code.contains("native_module")
+    })
 }
 
 fn is_empty_entry(code: &str) -> bool {
@@ -1766,11 +1770,12 @@ fn is_empty_entry(code: &str) -> bool {
             let Some(end) = path.find(';') else {
                 return false;
             };
-            if path[..end]
-                .split_whitespace()
-                .collect::<String>()
-                .ends_with("as_")
-            {
+            // Only nsh-core's and the standard library's names: a `use` of
+            // another crate links it, and it may register on its own.
+            let used: String = path[..end].split_whitespace().collect();
+            let used = used.strip_prefix("::").unwrap_or(&used);
+            let std = ["nsh_core::", "std::", "core::", "alloc::"];
+            if !std.iter().any(|p| used.starts_with(p)) || used.contains("as_") {
                 return false;
             }
             rest = path[end + 1..].trim_start();
@@ -7325,6 +7330,11 @@ mod tests {
             "#![cfg(target_os = \"ios\")]\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
             "#[cfg(target_os = \"ios\")]\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
             "#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\nstatic X: u8 = 0;\n",
+            "use side_effects::{self as _};\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "use acme::Gauge;\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"a\"\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"a//b\")]\nfn native(r: &mut Registry) {}\nmod x;\n",
+            "#[native_module(\"é\")]\nfn native(r: &mut Registry) { é(); }\n",
             "fn native(r: &mut Registry) {}\n",
             "pub fn backend() {}\n",
             "",
