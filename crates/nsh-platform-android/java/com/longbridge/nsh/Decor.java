@@ -192,12 +192,15 @@ final class Decor extends Drawable {
 
     /**
      * Whether this decoration draws at most one non-overlapping primitive (only a
-     * solid fill, or only a uniform border, with no gradients, shadows, outline,
+     * solid fill, a single gradient, or only a uniform border, with no shadows, outline,
      * mask, or backdrop): alpha can apply directly without an offscreen layer.
      */
     boolean hasSingleDecoration() {
-        if (gradients.length > 0 || backdrop != null || masks.length > 0 || boxShadows.length > 0 || outlineWidth > 0) {
+        if (backdrop != null || masks.length > 0 || boxShadows.length > 0 || outlineWidth > 0) {
             return false;
+        }
+        if (gradients.length > 0) {
+            return gradients.length == 1 && Color.alpha(fill) == 0 && !hasBorder();
         }
         if (Color.alpha(fill) > 0 && hasBorder()) return false;
         return !hasBorder() || uniformBorder();

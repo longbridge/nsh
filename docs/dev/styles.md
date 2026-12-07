@@ -59,7 +59,12 @@
   `StylePatch::apply_defaults` applies before the classes) and the typed `.flex()`, while views that set no display
   keep React Native's column; `block` /
   `flow-root` use Taffy's block layout, and so do `inline` / `inline-block`: a browser blockifies inline boxes in flex
-  and grid containers, which every NSH parent but a block is (there is no inline formatting context). Variants: `dark:`, `sm:`…`2xl:` / `max-*:` / `min-[..]:`, `portrait:` /
+  and grid containers, which every NSH parent but a block is (there is no inline formatting context). Variants: `dark:`, `sm:`…`2xl:` / `max-*:` / `min-[..]:`, container queries `@sm:`…`@7xl:` / `@max-*:` / `@[..]:` (`/name` for
+  `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
+  laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
+  resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
+  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /
   `focus:` / `focus-within:` (text inputs always report their focus, so the views around one read it) / `disabled:` / `enabled:` / `selected:` (`accessibilityState.selected`, a `Button`'s
@@ -147,7 +152,8 @@
   `snap-*`, `scroll-*`, `overscroll-*`, `touch-*`, `isolate`) or without CSS in Tailwind (a negative
   where Tailwind has none: `-gap-4`, `-p-2`; fractions and `full` on padding, margin and gaps; non-integer `z-*`; bare
   `inset-shadow` without a theme value). Rendering hints are accepted and do nothing (`ignored` in
-  `tailwind/mod.rs`: `antialiased`, `will-change-*`'s values, ...). `space-x/y-*` (and `-reverse`) are margins on each
+  `tailwind/mod.rs`: `isolation-auto`, `will-change-*`'s values, ...); `antialiased` / `subpixel-antialiased` set
+  `fontSmoothing`, as their CSS does. `space-x/y-*` (and `-reverse`) are margins on each
   element child but the last, as Tailwind's `:where(& > :not(:last-child))`: the parent's `ClassProps::space`, which
   the core applies to a child's style before its classes and inline style (`classes.rs` `space_of`), so the child's
   own margins win. An important space utility is applied after normal child styles and before the child's important classes; an insert or removal restyles only the children whose last-ness changed (`spacing_changed`).
@@ -318,7 +324,12 @@
   (`-grid-cols-*`, `-col-span-*`, `-auto-cols-*`) are unknown, and an invalid arbitrary `col-[…]` / `row-[…]` /
   `auto-cols-[…]` / `auto-rows-[…]` sets nothing, as a browser drops the declaration); text
   `textDecorationStyle` (`double` / `dotted` / `dashed` / `wavy`), `textDecorationThickness`, `textUnderlineOffset`, `em`
-  letter spacing and unitless line heights (multiples). Translations by a fraction of the size (`translate-x-1/2`) are resolved by
+  letter spacing and unitless line heights (multiples), and `fontSmoothing` (CSS's `-webkit-font-smoothing`).
+  Text defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance. Explicit
+  `auto` (or the `subpixel-antialiased` class) resets an inherited value. The web encoder writes explicit smoothing
+  values as CSS for each run, and macOS turns off `CGContextSetShouldSmoothFonts` for `antialiased` runs. The browser
+  setting takes effect on macOS. Other native backends use their platform's
+  text rendering. Translations by a fraction of the size (`translate-x-1/2`) are resolved by
   the core against the frame and sent again when the size changes.
   iOS: shadows are one `CALayer` per shadow with a `shadowPath` (outer shadows masked to outside the box, inset ones to the padding
   box), gradients `CAGradientLayer`, transitions explicit `CABasicAnimation`s from the presented values, keyframes

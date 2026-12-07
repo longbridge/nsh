@@ -128,7 +128,19 @@ impl OpArg<Drawing> for Option<Path> {
         while path.more() {
             let code = path.code()?;
             if code == CV_SVG_PATH {
-                ops.extend(parse_svg_path(&path.arg()?.as_string().unwrap_or_default()));
+                let value = path.arg()?;
+                if let Some(parsed) = value.canvas_path() {
+                    // A path made from SVG alone keeps its parsed geometry
+                    // across drawings. Appended operations still decode here,
+                    // with any animated values bound to this drawing's slots.
+                    if ops.is_empty() && !path.more() {
+                        return Ok(Some(Some(parsed)));
+                    }
+                    ops.extend_from_slice(&parsed);
+                } else {
+                    // Browser recordings and existing hosts keep the source.
+                    ops.extend(parse_svg_path(&value.as_string().unwrap_or_default()));
+                }
                 continue;
             }
             match PathOp::decode(code, &mut path, drawing)? {

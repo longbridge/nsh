@@ -63,6 +63,7 @@ use nsh_core::{
     Command, Cursor, EventKind, EventPayload, GestureValues, MouseButton, NodeId, PayloadValue,
     PointerEvents, ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind,
     desktop::{ResizeEdge, WindowControl},
+    element::PropEnum,
     geometry::{Points, point},
     input::{
         self, Candidate, ContextMenuTarget, Gate, Grab, GrabOptions, HitArea, Link, PAN_SLOP,
@@ -1153,6 +1154,122 @@ fn app_menu(
     }
     menu.append_section(None, &section);
     Some((menu, actions))
+}
+
+thread_local! {
+    /// The edit menu an input opened (`Command::OpenEditMenu`), until it
+    /// closes.
+    static INPUT_EDIT_MENU: RefCell<Option<gtk::PopoverMenu>> = const { RefCell::new(None) };
+}
+
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at `bounds` (in
+/// the root view), offering `actions` with GTK's own labels. Paste is the
+/// input's own paste (`onPaste`, as Ctrl+V's); the others are reported as
+/// [`EventKind::EditAction`]. The menu closes as an action is chosen.
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    close_edit_menu();
+    let items = input_edit_menu_items(actions);
+    if items.is_empty() {
+        return;
+    }
+    let model = gio::Menu::new();
+    let group = gio::SimpleActionGroup::new();
+    for (label, action) in items {
+        let name = action.js_name();
+        model.append(Some(&label), Some(&format!("edit-menu.{name}")));
+        let item = gio::SimpleAction::new(name, None);
+        let (weak, target) = (Rc::downgrade(surface), view.downgrade());
+        item.connect_activate(move |_, _| {
+            let (Some(surface), Some(view)) = (weak.upgrade(), target.upgrade()) else {
+                return;
+            };
+            if action == nsh_core::EditAction::Paste {
+                if let Some(editor) = crate::text_input::editor(&view) {
+                    editor.emit_by_name::<()>("paste-clipboard", &[]);
+                }
+                return;
+            }
+            surface.event(
+                view.state().id,
+                EventKind::EditAction,
+                EventPayload::Map(vec![("action", PayloadValue::Str(action.js_name().into()))]),
+            );
+        });
+        group.add_action(&item);
+    }
+    let root = event_root(surface);
+    let popover = gtk::PopoverMenu::from_model(Some(&model));
+    popover.insert_action_group("edit-menu", Some(&group));
+    // On the input itself, so the focus goes back to it as the menu closes.
+    popover.set_parent(view);
+    crate::key_focus::observe_popovers(surface, popover.upcast_ref());
+    popover.set_has_arrow(false);
+    popover.set_halign(gtk::Align::Start);
+    popover.set_position(gtk::PositionType::Bottom);
+    let p = root
+        .compute_point(
+            view,
+            &graphene::Point::new(bounds.origin.x.0, bounds.origin.y.0),
+        )
+        .unwrap_or_else(|| graphene::Point::new(bounds.origin.x.0, bounds.origin.y.0));
+    let (x, y) = (p.x(), p.y());
+    let (w, h) = (bounds.size.width.0.max(1.0), bounds.size.height.0.max(1.0));
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        x as i32, y as i32, w as i32, h as i32,
+    )));
+    popover.connect_closed(|menu| {
+        let menu = menu.clone();
+        INPUT_EDIT_MENU.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.as_ref() == Some(&menu) {
+                *m = None;
+            }
+        });
+        glib::idle_add_local_once(move || menu.unparent());
+    });
+    INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
+    popover.popup();
+}
+
+/// Whether `focus` (a window's focus widget) is in the edit menu an input
+/// opened: GTK makes the menu's item the window's focus widget, which is
+/// not the input losing the focus (a `GtkText` treats its own menu so too).
+pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
+    INPUT_EDIT_MENU.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|menu| focus.is_ancestor(menu))
+    })
+}
+
+/// Closes the edit menu an input opened (`Command::CloseEditMenu`).
+pub(crate) fn close_edit_menu() {
+    if let Some(menu) = INPUT_EDIT_MENU.with(|m| m.borrow_mut().take()) {
+        menu.popdown();
+    }
+}
+
+/// The items of an input's edit menu (GTK's label with its mnemonic,
+/// action), in GTK's order.
+fn input_edit_menu_items(actions: &[nsh_core::EditAction]) -> Vec<(String, nsh_core::EditAction)> {
+    use nsh_core::EditAction as A;
+    let gtk = |s| glib::dgettext(Some("gtk40"), s).to_string();
+    [
+        (A::Cut, "Cu_t"),
+        (A::Copy, "_Copy"),
+        (A::Paste, "_Paste"),
+        (A::SelectAll, "Select _All"),
+    ]
+    .into_iter()
+    .filter(|(a, _)| actions.contains(a))
+    .map(|(a, label)| (gtk(label), a))
+    .collect()
 }
 
 /// The edit menu's items (GTK's label with its mnemonic, action); Copy
@@ -3607,6 +3724,23 @@ mod tests {
         for ty in [T::KeyPress, T::KeyRelease, T::GrabBroken, T::FocusChange] {
             assert!(!real_pointer(ty), "{ty:?}");
         }
+    }
+
+    #[test]
+    fn input_edit_menu_items_follow_the_actions() {
+        use nsh_core::EditAction as A;
+        let names = |a: &[A]| {
+            input_edit_menu_items(a)
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&[A::SelectAll, A::Paste, A::Copy, A::Cut]),
+            [A::Cut, A::Copy, A::Paste, A::SelectAll]
+        );
+        assert_eq!(names(&[A::Copy, A::SelectAll]), [A::Copy, A::SelectAll]);
+        assert!(names(&[]).is_empty());
     }
 
     #[test]
