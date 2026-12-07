@@ -1696,6 +1696,17 @@ fn bitmap(
     }
 }
 
+/// The whole of a bitmap of `size` pixels.
+#[cfg(feature = "dev")]
+pub(crate) fn whole_rect((width, height): (u32, u32)) -> D2D_RECT_U {
+    D2D_RECT_U {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    }
+}
+
 /// Reads `rect` of `source` (a bitmap of `dc`'s device) back, its rows
 /// packed: premultiplied BGRA.
 pub(crate) fn read_back(
@@ -2528,7 +2539,7 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
 
 /// Draws `view` and its subtree into `target`, cleared to transparent, with
 /// its frame's top left at `inset` (points).
-fn draw_popup(
+pub(crate) fn draw_popup(
     surface: &Rc<Surface>,
     gfx: &Gfx,
     target: &ID2D1Bitmap1,
