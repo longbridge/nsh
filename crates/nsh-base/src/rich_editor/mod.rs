@@ -24,7 +24,7 @@
 //! keeps. Both projects' MIT licenses apply to the parts ported from them.
 
 pub mod commands;
-pub mod details;
+pub(crate) mod details;
 pub mod extensions;
 pub mod formats;
 pub(crate) mod js;

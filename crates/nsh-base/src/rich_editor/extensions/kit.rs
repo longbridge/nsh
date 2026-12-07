@@ -1200,11 +1200,11 @@ pub fn table_kit() -> Extension {
     })
 }
 
-/// `details`: a titled block that hides its content while closed
-/// (`<details>`), its title and open state as attributes. Not part of
-/// [`starter_kit`]: an app that does not write them leaves them out.
+/// `details`: a block that folds its content away behind a summary line
+/// (`<details><summary>`), the summary edited in place. Not part of
+/// [`starter_kit`]: an app that does not add it leaves it out.
 pub fn details_kit() -> Extension {
-    Extension::node("details", |_| crate::rich_editor::details::details().1)
+    crate::rich_editor::details::extension()
 }
 
 /// The starter kit's extensions with their option keys (Tiptap's

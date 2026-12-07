@@ -258,19 +258,6 @@ pub struct RichEditorTableMenu {
     pub bounds: Bounds<Points>,
 }
 
-/// A `details` block asking for a new title (`onDetailsTitle`): its title
-/// line was long-pressed. A press opens or closes the block instead; the
-/// title is an attribute, not a block to type in.
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
-#[non_exhaustive]
-pub struct RichEditorDetailsTitle {
-    /// The position before the block, for `setNodeAttribute(pos, "title",
-    /// ...)`.
-    pub pos: u32,
-    /// Its title now.
-    pub title: String,
-}
-
 /// The events of a [`RichEditor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 #[non_exhaustive]
@@ -315,11 +302,6 @@ pub enum RichEditorEvent {
     /// opens its own menu for that row or column.
     #[args(event)]
     TableMenu(RichEditorTableMenu),
-    /// A `details` block's title line was long-pressed: where the app asks
-    /// for a new title and writes it back with `setNodeAttribute(pos,
-    /// "title", ...)`.
-    #[args(event)]
-    DetailsTitle(RichEditorDetailsTitle),
 }
 
 /// The methods of a [`RichEditor`]'s ref.

@@ -5327,6 +5327,19 @@ covers [nsh/base] exitSuggestion
 covers [nsh/base] setSuggestionOpen
 covers [nsh/base] insertMention
 
+# base-rich-editor-details
+tap id:case-base-rich-editor-details
+tap text:RunDetails
+expect Extension: details node
+expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
+expect Open: true
+expect Text: More Inside
+expect Closed: detailsSummary,detailsContent
+expect Without: threw
+covers [nsh/base] Details
+covers [nsh/base] createRichEditor
+covers [nsh/base] StarterKit
+
 # base-rich-editor-kit
 tap id:case-base-rich-editor-kit
 tap text:RunKit

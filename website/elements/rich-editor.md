@@ -681,34 +681,38 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // then dragTo(point) whil
 
 ## Details
 
-`Details` brings a block that folds away: a title line, and content that is not drawn while it is
-closed (`<details><summary>`, like Notion's toggles). It is not part of `StarterKit`; add it
+`Details` brings a block that folds away: a summary line, and content that is not drawn while it
+is closed (`<details><summary>`, like Notion's toggles). It is not part of `StarterKit`; add it
 yourself:
 
 ```tsx
-import { Details, StarterKit, createRichEditor, insertContent, setNodeAttribute } from "nsh/base";
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
 
 const editor = createRichEditor({ extensions: [StarterKit, Details] });
 
 editor.run(insertContent({
   type: "details",
-  attrs: { title: "More", open: true },
-  content: [{ type: "paragraph", content: [{ type: "text", text: "Inside" }] }],
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "More" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Inside" }] }],
+    },
+  ],
 }));
 ```
 
-Its two attributes are `title` (the title line, `""`) and `open` (whether the content shows,
-`true`), changed with `setNodeAttribute`. The editor draws a triangle and the title; a press on
-them opens or closes it, and a closed one draws none of its content.
+Three nodes, as Tiptap's Details has them: `details` holds `detailsSummary` (the line, inline
+content edited in place, marks and undo like any text) and `detailsContent` (the blocks it hides,
+a `<div>`).
 
-The title is not a block to edit in place: a node with content cannot have a node view yet
-(`addNodeView` takes atoms only), so the app sets the title, say by asking in a dialog and writing
-it back.
-
-The triangle and the title are the `detailsMarker` and `detailsTitle` parts, styled with `classes`
-and `styles`. A closed one draws none of its content, and a caret inside moves to the block after
-it; a `details` with nothing after it keeps the caret where it was, so a document's last block is
-better left to `TrailingNode`.
+`open` (default `true`) is the state a block is first drawn in: it reads the document's
+(`<details open>`) and the view keeps the fold from there. A press on the marker, the triangle
+before the summary, opens or closes it. The fold is the view's, not an edit: it is not an undo
+step, does not mark the document changed, and a read-only editor folds too. What a closed block
+does not draw it does not take the caret into — a caret inside one goes to the end of its summary
+line, and a key that would step into it stops at the summary.
 
 ## Tables
 

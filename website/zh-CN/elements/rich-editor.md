@@ -486,22 +486,26 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // 移动时 dragTo(point)
 `Details` 提供一个可折叠的块：一行标题，内容收起时不画（`<details><summary>`，像 Notion 的折叠块）。它不在 `StarterKit` 里，要自己加：
 
 ```tsx
-import { Details, StarterKit, createRichEditor, insertContent, setNodeAttribute } from "nsh/base";
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
 
 const editor = createRichEditor({ extensions: [StarterKit, Details] });
 
 editor.run(insertContent({
   type: "details",
-  attrs: { title: "更多", open: true },
-  content: [{ type: "paragraph", content: [{ type: "text", text: "里" }] }],
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "更多" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "里" }] }],
+    },
+  ],
 }));
 ```
 
-节点的两个属性是 `title`（标题，`""`）和 `open`（是否展开，`true`），用 `setNodeAttribute` 改。编辑器画三角和标题，按一下开合；收起时内容整块不画。
+三个节点，和 Tiptap 的 Details 一样：`details` 里先是 `detailsSummary`（标题行，行内内容就地编辑，标记和撤销都和普通文本一样），再是 `detailsContent`（它收起的块，一个 `<div>`）。
 
-标题不是可以在原地编辑的块：有内容的节点还不能有自己的视图（`addNodeView` 只收原子节点），所以标题由应用设置，比如在一个对话框里问一句再写回去。
-
-三角和标题分别是 `detailsMarker` 与 `detailsTitle` 两个部件，`classes` 和 `styles` 改它们的外观。收起时内容整块不画，光标若在里面会移到它后面的块；`details` 后面没有块时做不到（会留在里面），所以文档末尾的折叠后面最好留一个段落，`TrailingNode` 会替应用留着。
+`open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
 
 ## 表格
 
