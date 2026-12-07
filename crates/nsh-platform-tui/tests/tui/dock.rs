@@ -399,8 +399,11 @@ fn a_tab_dragged_to_a_group_s_right_edge_outlines_the_half_and_splits_there() {
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
         // The outline and the group's content can land in different
-        // frames; wait until both are drawn.
+        // frames, and a frame can still show the preview for a pointer
+        // position on the way (over a's own group); wait until the
+        // outline is over c with c's content drawn.
         if let Some(corner) = outline_corner(&terminal)
+            && corner.0 > panel_x
             && find(&terminal, "Panel c") == Some((panel_x, panel_y))
         {
             break corner;

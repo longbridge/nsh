@@ -1062,28 +1062,37 @@ taken only when what they show changed:
 
 ## File drag metadata
 
-`file_drop.rs` retains the pasteboard file URLs from entry through target changes and
-sends them with `onFileDragEnter`. Finder file references are resolved with `filePathURL`
-so apps can preview filenames. Drop reads the pasteboard again and sends the URLs with
-`draggingLocation` converted to the event root, as mouse events convert `locationInWindow`
-(`pagePosition`, `EventPayload::FileDropAt`); clearing the drag releases
-the offered list. This reads URL metadata, not file contents.
+`file_drop.rs` registers for `public.url` alongside file URL, file promise and image
+types. It uses `nsh_core::platform::web_link` on the `public.url` flavour to accept
+absolute HTTP(S) links. Plain text remains a text drag. The backend keeps the offered
+URLs and MIME types from entry through target changes and sends them with
+`onFileDragEnter`. Finder file references are resolved with `filePathURL` so apps can
+preview filenames. Drop uses the same classifier and converts `draggingLocation` to
+the event root for `pagePosition`, as mouse events convert `locationInWindow`.
 
-Each pasteboard item drops as one `Offer` (`file_drop::offer`), decided as a paste decides
-(`system::paste_item`): its local file when the app can read it where it is (`prefer_file_url`;
-a directory counts), when the item has no picture of `system::IMAGE_TYPES`, or when Finder put
-it there (its picture is the file's icon); else its pictures, the first of their types with data
-dropping. The file is probed only when the
-item also carries a picture, so a Finder drag opens no files. Chat apps and similar sources drag
-a picture as data alone, or beside the URL of a file in their own container that other apps cannot
-read. When every item is a file, the drag drops its `uris`; else promised files (a page's image
-may carry its picture too, but the promise keeps the file's name and format); else the items drop as
-contents (`drop_contents`). The drop copies the pictures' data from the pasteboard on the main
-thread (`take`, no more pictures than a drop holds), then on a global queue reads the files where
-they are and makes TIFF and BMP pictures PNG (`system::to_png`, `contents_of`), stopping once the
-drop holds as many files as a pick does; only regular files are read (a directory, a pipe or a
-device is left out: reading a pipe may never end). `onFileDrop` comes after, on the main thread.
-Entry reports the pictures' types without reading
-their data. The drop operation is a copy, or the generic operation when the source offers no copy,
-which those sources often do (`drop_operation`); a move or a link is refused, at
-`prepareForDragOperation:` too.
+A drag carrying links uses `FileContents` for both entry and drop, with local file
+URLs in `uris` and normalized web URLs in `links`. Each pasteboard item contributes
+one representation, preferring a local file URL, then a file promise, then an inline
+image, then a web link. Each field preserves the order of its items. On entry, promised
+files and inline images advertise their MIME types through `FileContents`, and their
+bytes arrive on drop. An input inside a drop destination routes a link drag to
+the destination, and an input outside one uses AppKit's usual text handling.
+
+For file and picture items, `file_drop::offer` uses the same preference as
+`system::paste_item`. It keeps the local file URL when the file is readable (a
+directory counts), the item has no picture, or Finder supplied its icon as the picture.
+Other items use the first picture type with data, which can come beside the URL of a
+file in another app's container. The app probes file readability only when it needs to
+choose between the file and the picture. When all accepted items are local file URLs,
+entry uses `FileDrop` and drop uses `FileDropAt`. In other file-only drags, a file
+promise takes precedence over inline pictures and keeps the source's filename and format.
+If AppKit's receivers cannot be matched to pasteboard items, drag-wide
+promise precedence delivers the usable promises alongside independent web links.
+
+The drop copies inline picture data on the main thread (`take`). A background queue
+reads regular files and converts TIFF and BMP pictures to PNG (`contents_of`), with the
+same file limit as a file pick. Pipes and devices are excluded because reading
+them may never end. The backend requests promised files on drop and delivers the
+event once those files and any inline pictures have been read. The drop operation
+prefers Copy and falls back to Generic if the source offers it (`drop_operation`).
+Move and Link operations are refused, including at `prepareForDragOperation:`.

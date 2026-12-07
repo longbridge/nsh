@@ -128,8 +128,10 @@ region's outer Cells, over what the group shows, which is not cleared; it has no
 indicator parts, and it jumps from Cell to Cell instead of easing (`tab_group.rs` `drop_indicator`).
 
 The rules of what may move are `Area::groups`', as `gpui-base`'s: a locked or zoomed area rearranges nothing, and a
-group with nothing beside it in its tree cannot give its last visible panel away (dragging or closing it would empty
-the region). Selecting tabs, resizing and toggling docks work in a locked area.
+group with nothing beside it in its tree cannot close its last visible panel, nor drag it out of the center (that would
+empty the center). Unlike `gpui-base`, a dock's last panel can be dragged out, as an editor's panel gives its last view
+away: the dock keeps its `open` and size but takes no room while it is empty (`Area::is_dock_empty`, the dock frame and
+the compact drawer hide), and shows again when a panel is added to it. Selecting tabs, resizing and toggling docks work in a locked area.
 
 ## Docks
 
