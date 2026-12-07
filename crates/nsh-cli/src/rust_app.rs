@@ -1553,7 +1553,9 @@ pub(crate) fn of(
         if own.is_dir() {
             let _ = fs::remove_dir_all(&own);
         }
-        shared_workspace(&crates, unify, &minimums)?
+        let workspace = shared_workspace(&crates, unify, &minimums)?;
+        wait_for_prebuild(&workspace)?;
+        workspace
     } else {
         dir.join(".nsh/rust")
     };
@@ -1616,13 +1618,288 @@ fn shared_workspace(
         .collect();
     let dir = builds.join(id);
     let used = dir.join(".used");
+    let inputs = SharedInputs::of(crates, unify, minimums);
     if !dir.is_dir() {
         prune_shared(&builds);
+        // A new build compiles nsh's crates and the nshm again (the
+        // dependencies they share with an earlier build come from the
+        // shared target directory): say what made it new.
+        let reasons = SharedInputs::closest(&builds)
+            .into_iter()
+            .filter(|earlier| earlier.shares_nshm(&inputs))
+            .map(|earlier| inputs.changed_since(&earlier))
+            .min_by_key(Vec::len);
+        match reasons {
+            Some(reasons) if !reasons.is_empty() => ui::note(format!(
+                "Building the app's nshm anew: {}",
+                reasons.join(", ")
+            )),
+            _ => ui::note("Building the app's nshm: no earlier build of them on this machine"),
+        }
     }
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // What decided it, for the next new build to compare with.
+    if let Ok(text) = serde_json::to_string_pretty(&inputs) {
+        let _ = write(&dir.join(SharedInputs::FILE), &text);
+    }
     // Its last use, for [`prune_shared`].
     fs::write(&used, "").with_context(|| format!("writing {}", used.display()))?;
     Ok(dir)
+}
+
+/// The log of the background build [`spawn_prebuild`] starts, in
+/// `~/.nsh/builds`.
+const PREBUILD_LOG: &str = "prebuild.log";
+
+/// The file a background build ([`prebuild_shared`]) holds locked in the
+/// shared build while it builds.
+const PREBUILD_LOCK: &str = ".prebuild.lock";
+
+/// Starts building, in the background, what `nsh run` builds for the app
+/// in `app_dir` when its Rust is installed nshm only ([`shared_workspace`]),
+/// with the nsh at `exe`: `nsh add` and `nsh upgrade` call it, so the
+/// first `nsh run` after them finds nsh's crates and the nshm built, or
+/// waits for that build ([`wait_for_prebuild`]) instead of making another.
+/// An app with crates of its own builds as it did; nothing starts from a
+/// checkout's nsh, on CI or with `NSH_PREBUILD=0`.
+pub(crate) fn spawn_prebuild(exe: &Path, app_dir: &Path) {
+    // Only a released or nightly nsh shares builds ([`RustApp::of`]); a
+    // checkout's builds the app's own workspace.
+    if cfg!(test)
+        || crate::runtime::cli_checkout().is_some()
+        || env::var_os("CI").is_some_and(|v| !v.is_empty())
+        || env::var_os("NSH_PREBUILD").is_some_and(|v| v == "0")
+    {
+        return;
+    }
+    let Ok(text) = nsh_bundler::app_dir::read(&app_dir.join("nsh.json")) else {
+        return;
+    };
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    // Its own crates (`"rust"`, a Rust app's `"root"`) build in the app's
+    // workspace, and nshm only through `"dependencies"`.
+    if config.get("rust").is_some()
+        || config.get("root").is_some()
+        || config
+            .get("dependencies")
+            .and_then(serde_json::Value::as_object)
+            .is_none_or(serde_json::Map::is_empty)
+    {
+        return;
+    }
+    let Some(builds) = nsh_bundler::nshm::home().map(|h| h.join("builds")) else {
+        return;
+    };
+    let log = builds.join(PREBUILD_LOG);
+    let Ok(out) = fs::create_dir_all(&builds).and_then(|()| fs::File::create(&log)) else {
+        return;
+    };
+    let Ok(err) = out.try_clone() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("prebuild")
+        .arg(app_dir)
+        .current_dir(app_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err);
+    // Not ended with the terminal or the command that started it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+            | windows_sys::Win32::System::Threading::DETACHED_PROCESS,
+    );
+    match cmd.spawn() {
+        Ok(_) => ui::note(format!(
+            "building the app's nshm in the background for `nsh run` (log: {})",
+            ui::path(&log)
+        )),
+        Err(e) => ui::debug(format!("no background build of the app's nshm: {e}")),
+    }
+}
+
+/// `nsh prebuild <app>` ([`spawn_prebuild`]): builds what `nsh run` on this
+/// machine builds first for an app whose Rust is installed nshm only (the
+/// program that describes it and the development host), holding
+/// [`PREBUILD_LOCK`] in its shared build meanwhile. Any other app: nothing.
+pub(crate) fn prebuild_shared(entry: &Path) -> anyhow::Result<()> {
+    let target = crate::run::Target::native();
+    // As `nsh run` for this machine: its host shares the describing
+    // program's build (`shares_dev_build`).
+    let unify = target != crate::run::Target::Web;
+    let Some(app) = of(entry, unify, Some(target.os()))? else {
+        return Ok(());
+    };
+    if !app.shared {
+        return Ok(());
+    }
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(app.workspace.join(PREBUILD_LOCK))?;
+    lock.lock()?;
+    set_current(app.clone());
+    let started = std::time::Instant::now();
+    app.describe()?;
+    crate::runtime::file(target.platform(), false)?;
+    ui::done(format!(
+        "built the app's nshm for `nsh run` in {}",
+        ui::duration(started.elapsed())
+    ));
+    Ok(())
+}
+
+/// Waits for the background build of the shared build `workspace`
+/// ([`prebuild_shared`]), if one is running, saying so: the command then
+/// finds what it built instead of building it beside it.
+fn wait_for_prebuild(workspace: &Path) -> anyhow::Result<()> {
+    let Ok(file) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(workspace.join(PREBUILD_LOCK))
+    else {
+        return Ok(());
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let log = workspace
+                .parent()
+                .map(|builds| builds.join(PREBUILD_LOG))
+                .unwrap_or_default();
+            let step = ui::Step::start(format!(
+                "waiting for the background build of the app's nshm (log: {})",
+                ui::path(&log)
+            ));
+            file.lock()
+                .context("waiting for the background build of the app's nshm")?;
+            step.finish();
+            Ok(())
+        }
+        Err(std::fs::TryLockError::Error(_)) => Ok(()),
+    }
+}
+
+/// What decides a shared build ([`shared_workspace`]), in words: kept in
+/// it as [`SharedInputs::FILE`], so a new build can say which of them
+/// changed since an earlier one (an nsh upgrade, an nshm's version or
+/// features, the Apple minimums).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SharedInputs {
+    /// This nsh: its version and revision.
+    nsh: String,
+    /// The nshm in order: package, installed version, features.
+    nshm: Vec<(String, String, Vec<String>)>,
+    unify: bool,
+    minimums: String,
+}
+
+impl SharedInputs {
+    const FILE: &str = "inputs.json";
+
+    fn of(crates: &[AppCrate], unify: bool, minimums: &AppleMinimums) -> Self {
+        let sha = env!("NSH_GIT_SHA_FULL");
+        SharedInputs {
+            nsh: format!("{VERSION} ({})", &sha[..sha.len().min(9)]),
+            nshm: crates
+                .iter()
+                .map(|c| {
+                    // `~/.nsh/nshms/<name>/<version>`, a Git one's
+                    // directory its revision.
+                    let version = c
+                        .dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (c.package.clone(), version, c.features.clone())
+                })
+                .collect(),
+            unify,
+            minimums: minimums.to_string(),
+        }
+    }
+
+    /// The inputs the builds in `builds` recorded, most recently used
+    /// first (builds from before the record have none).
+    fn closest(builds: &Path) -> Vec<SharedInputs> {
+        let Ok(entries) = fs::read_dir(builds) else {
+            return Vec::new();
+        };
+        let mut found: Vec<(std::time::SystemTime, SharedInputs)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let text = fs::read_to_string(entry.path().join(Self::FILE)).ok()?;
+                let inputs = serde_json::from_str(&text).ok()?;
+                let used = fs::metadata(entry.path().join(".used"))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((used, inputs))
+            })
+            .collect();
+        found.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        found.into_iter().map(|(_, inputs)| inputs).collect()
+    }
+
+    /// Whether it builds one of the nshm `other` builds: an earlier build
+    /// of the same app, rather than of another.
+    fn shares_nshm(&self, other: &SharedInputs) -> bool {
+        self.nshm
+            .iter()
+            .any(|(p, ..)| other.nshm.iter().any(|(q, ..)| p == q))
+    }
+
+    /// What differs from `earlier`, in words: `nsh 0.8.0 (…) → 0.8.1 (…)`,
+    /// `nsh-omarchy 0.3.0 → 0.4.0`, `nsmetry added`, ….
+    fn changed_since(&self, earlier: &SharedInputs) -> Vec<String> {
+        let mut changes = Vec::new();
+        if self.nsh != earlier.nsh {
+            changes.push(format!("nsh {} → {}", earlier.nsh, self.nsh));
+        }
+        for (package, version, features) in &self.nshm {
+            match earlier.nshm.iter().find(|(p, ..)| p == package) {
+                None => changes.push(format!("{package} added")),
+                Some((_, was, had)) => {
+                    if was != version {
+                        changes.push(format!("{package} {was} → {version}"));
+                    }
+                    if had != features {
+                        changes.push(format!(
+                            "{package} features [{}] → [{}]",
+                            had.join(", "),
+                            features.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        for (package, ..) in &earlier.nshm {
+            if !self.nshm.iter().any(|(p, ..)| p == package) {
+                changes.push(format!("{package} removed"));
+            }
+        }
+        if self.minimums != earlier.minimums {
+            changes.push(format!(
+                "Apple minimums {} → {}",
+                earlier.minimums, self.minimums
+            ));
+        }
+        if self.unify != earlier.unify {
+            changes.push(if self.unify {
+                "built with this machine's hosts".to_owned()
+            } else {
+                "built without this machine's hosts".to_owned()
+            });
+        }
+        changes
+    }
 }
 
 /// Removes the shared builds in `builds` no app used for [`SHARED_KEPT`].
@@ -6134,6 +6411,56 @@ mod tests {
     /// A record holds when NSH's home moves (a CI cache restored under
     /// another home) and when the binary's time changes but not its bytes;
     /// other bytes are built again.
+    /// A new shared build says which of its inputs changed since the
+    /// earlier build of the same nshm: nsh, an nshm's version or features,
+    /// one added or removed, the Apple minimums.
+    #[test]
+    fn a_new_shared_build_says_what_changed() {
+        let nshm = |p: &str, v: &str, f: &[&str]| {
+            (
+                p.to_owned(),
+                v.to_owned(),
+                f.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let earlier = super::SharedInputs {
+            nsh: "0.8.0 (aaaaaaaaa)".into(),
+            nshm: vec![
+                nshm("nsh-omarchy", "0.3.0", &[]),
+                nshm("nsmetry", "0.1.0", &[]),
+            ],
+            unify: true,
+            minimums: "iOS 15.0, macOS 12.0".into(),
+        };
+        assert!(earlier.changed_since(&earlier).is_empty());
+        let now = super::SharedInputs {
+            nsh: "0.8.1 (bbbbbbbbb)".into(),
+            nshm: vec![
+                nshm("nsh-omarchy", "0.4.0", &["blur"]),
+                nshm("nsh-oauth2", "0.1.0", &[]),
+            ],
+            unify: true,
+            minimums: "iOS 16.0, macOS 12.0".into(),
+        };
+        assert_eq!(
+            now.changed_since(&earlier),
+            [
+                "nsh 0.8.0 (aaaaaaaaa) → 0.8.1 (bbbbbbbbb)",
+                "nsh-omarchy 0.3.0 → 0.4.0",
+                "nsh-omarchy features [] → [blur]",
+                "nsh-oauth2 added",
+                "nsmetry removed",
+                "Apple minimums iOS 15.0, macOS 12.0 → iOS 16.0, macOS 12.0",
+            ]
+        );
+        assert!(now.shares_nshm(&earlier));
+        let other = super::SharedInputs {
+            nshm: vec![nshm("nsh-icon", "0.2.3", &[])],
+            ..earlier
+        };
+        assert!(!now.shares_nshm(&other));
+    }
+
     #[test]
     fn a_built_record_survives_a_moved_home_and_a_new_time() {
         use std::time::{Duration, SystemTime};

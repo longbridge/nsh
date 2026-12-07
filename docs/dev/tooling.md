@@ -1242,7 +1242,15 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
   line tables, not incremental), and `nsh run --release` uses that development host too: one build of an nshm. A build no app used for 30 days is removed when a new one starts; the app's
-  own old `.nsh/rust` is removed.
+  own old `.nsh/rust` is removed. All of them build in one target directory (`~/.nsh/target`, `RustApp::target_dir`),
+  so a new fingerprint reuses the third-party units it shares with an earlier one; what a new nsh rebuilds is
+  `nsh-core`'s dependents and the nshm. Each build keeps `inputs.json` (`SharedInputs`), and a new one says which
+  input changed since the closest earlier build of the same nshm (nsh, an nshm's version or features, the Apple
+  minimums). `nsh add`, `nsh update` and `nsh upgrade` (a released or nightly nsh, not on CI, not with
+  `NSH_PREBUILD=0`) start `nsh prebuild` in the background for the app in the current directory (log:
+  `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
+  `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
+  options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
 - Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
   app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
