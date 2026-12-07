@@ -4661,6 +4661,35 @@ mod tests {
         assert_eq!(inserted - removed, 0, "{third:?}");
     }
 
+    /// An effect a module's top-level code made has no owner: the next run
+    /// of the module disposes it, so the old version stops reacting.
+    #[test]
+    fn hot_updates_dispose_the_effects_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import "nsh:hot";
+            import {{ effect, signal }} from "nsh";
+            globalThis.count = signal(0);
+            globalThis.log = [];
+            globalThis.report = report;
+            const entry = (version) => (module, exports, require) => {{
+                effect(() => log.push(version + count()));
+            }};
+            globalThis.entry = entry;
+            __nsh_hot.define("main", entry("a"), false);
+            __nsh_hot.start("main", {{}});
+            "#
+        ))
+        .unwrap();
+        host.eval_source(
+            r#"__nsh_hot.update({ main: entry("b") }); count.set(1); globalThis.report(log);"#,
+        )
+        .unwrap();
+        // The old version's effect does not run for the write.
+        assert_eq!(reported(&host), [r#"["a0","b0","b1"]"#]);
+    }
+
     #[test]
     fn mounting_props_events_and_text_updates() {
         let host = Host::new().unwrap();
