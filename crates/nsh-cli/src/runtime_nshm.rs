@@ -6,7 +6,8 @@
 //! `nsh-extra` with every module and `nsh-icon`'s `<Icon>` next to
 //! `nsh/base`, and describes their sets when run with [`DESCRIBE`]. An app
 //! with no crate of its own whose Rust nshm are all served ([`serves`]: `nsh-extra`, an
-//! `nsh-icon` of the major version the host links) runs on that host as an
+//! `nsh-icon` of the major version the host links and its icon sets, whose
+//! Rust registers nothing) runs on that host as an
 //! app without nshm does: no generated workspace, no Cargo. The app's
 //! features still decide what it may import: the description leaves out
 //! the modules of `nsh-extra` whose feature the app did not turn on.
@@ -39,6 +40,19 @@ const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The version requirement of `nsh-icon` the host links (the workspace's
 /// `nsh-icon`): an app locked to a version it matches is served.
 const NSH_ICON: &str = "^0.2";
+
+/// nsh-icon's icon sets (huacnlee/nsh-icon `sets/`). Their icons reach TSX
+/// as TS constants drawn by `nsh-icon`'s `<Icon>`; their
+/// `#[native_module]` registers nothing and only makes the crate an nshm
+/// (the Rust items are for Rust apps), so the host has nothing to link for
+/// them.
+const ICON_SETS: &[&str] = &[
+    "nsh-icon-heroicons",
+    "nsh-icon-lucide",
+    "nsh-icon-phosphor",
+    "nsh-icon-remix",
+    "nsh-icon-tabler",
+];
 
 /// Each export of `nsh-extra` and the feature that makes it.
 const EXTRA_EXPORTS: &[(&str, &str)] = &[
@@ -103,15 +117,16 @@ pub(crate) fn app_nshm(
 
 /// Whether the prebuilt host serves `krate`, an nshm of the app:
 /// `nsh-extra` as nsh's own (not a fork by path or Git), and `nsh-icon`
-/// from crates.io at a version the host's matches.
+/// and its icon sets ([`ICON_SETS`]) from crates.io at a version the
+/// host's `nsh-icon` matches.
 pub(crate) fn serves(krate: &AppCrate) -> bool {
     match krate.package() {
         "nsh-extra" => krate.is_nsh(),
-        "nsh-icon" => {
-            // Installed from crates.io: `<nshm>/nsh-icon/<version>`.
+        name if name == "nsh-icon" || ICON_SETS.contains(&name) => {
+            // Installed from crates.io: `<nshm>/<name>/<version>`.
             let installed = nsh_bundler::nshm::installed_dir()
                 .and_then(|d| dunce::canonicalize(d).ok())
-                .map(|d| d.join("nsh-icon"));
+                .map(|d| d.join(name));
             installed.is_some_and(|d| krate.dir().parent() == Some(d.as_path()))
                 && krate
                     .dir()
@@ -138,6 +153,10 @@ fn icon_matches(version: &str) -> bool {
 fn sets_of(described: &Description, crates: &[AppCrate]) -> anyhow::Result<Vec<SetDescription>> {
     let mut sets = Vec::new();
     for krate in crates {
+        if ICON_SETS.contains(&krate.package()) {
+            // Nothing native: their TSX comes from their `"exports"`.
+            continue;
+        }
         let mut set = described
             .sets
             .iter()
@@ -254,8 +273,9 @@ mod tests {
             |s: &SetDescription| s.exports.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&sets[0]), ["Photos", "PhotosPicker", "Speech"]);
         assert_eq!(names(&sets[1]), ["Icon"]);
-        // Only the sets the app has.
-        let only_icon = sets_of(&described, &[icon]).unwrap();
+        // Only the sets the app has; an icon set brings none of its own.
+        let lucide = AppCrate::new("nsh-icon-lucide".into(), "/z".into());
+        let only_icon = sets_of(&described, &[icon, lucide]).unwrap();
         assert_eq!(only_icon.len(), 1);
         assert_eq!(only_icon[0].specifier, "nsh-icon");
     }
