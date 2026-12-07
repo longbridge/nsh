@@ -2587,7 +2587,12 @@ fn choose(
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
         }
         Some(MenuRole::Zoom) => toggle_maximize(hwnd),
-        Some(MenuRole::ToggleFullScreen) => crate::window::toggle_full_screen(hwnd),
+        // A window that cannot go full screen (a dialog) stays as it is.
+        Some(MenuRole::ToggleFullScreen) => {
+            if crate::app_window::full_screen_eligible(hwnd) {
+                crate::window::toggle_full_screen(hwnd);
+            }
+        }
         // The area the app's menu is for, as its own menu would.
         Some(role)
             if area.is_some_and(|area| crate::selectable_view::menu_role(surface, area, role)) => {}
@@ -2782,7 +2787,8 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
 
 /// A key pressed: the application menu's item with that shortcut is
 /// chosen (true), before the app gets the key; its role acts on the window
-/// the key was pressed in.
+/// the key was pressed in. Full screen's, in a window that cannot go full
+/// screen, chooses nothing: the key goes on to the app.
 pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(key) = shortcut_key(event.vk) else {
         return false;
@@ -2808,6 +2814,11 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     match found {
         Some((id, role)) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
+            if role == Some(MenuRole::ToggleFullScreen)
+                && !crate::app_window::full_screen_eligible(hwnd)
+            {
+                return false;
+            }
             choose(surface, hwnd, id, role, None);
             true
         }
