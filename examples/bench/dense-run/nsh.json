@@ -1,0 +1,5 @@
+{
+  "name": "Dense page bench",
+  "id": "com.example.dense-page-bench",
+  "capabilities": { "windows": true, "application": true }
+}
