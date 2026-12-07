@@ -166,6 +166,14 @@ const FLICK: f32 = 500.0;
 const CLOSE_VELOCITY: f32 = 800.0;
 const CLOSE_SHARE: f32 = 0.3;
 
+/// How far the panel follows a finger that pulls it up past its largest
+/// detent: the pull (points above the largest detent's place, from the
+/// farthest) and the distance the panel moves for it, tightening towards
+/// about 48 points as UIKit's rubber band does (`(1 - 1 / (0.55 x / 48 +
+/// 1)) * 48`). Further up it stays at the last distance.
+const PULL: [f32; 6] = [-600.0, -300.0, -150.0, -75.0, -30.0, 0.0];
+const STRETCH: [f32; 6] = [-41.9, -37.2, -30.3, -22.2, -12.3, 0.0];
+
 /// Where a release at `at` (how far the panel stands below its top) at
 /// `velocity` (downward, points per second) goes: the index of one of
 /// `offsets` (each detent's distance below the top, smallest first: the
@@ -641,11 +649,22 @@ impl Detents {
             }
         });
         let motion = self.motion;
+        // Between the largest detent and the lowest place the panel follows
+        // the finger; above the largest it follows with resistance.
         let held_y = motion
             .drag_y
             .div(&limit)
             .interpolate(&[0.0, 1.0], &[0.0, 1.0])
-            .mul(&limit);
+            .mul(&limit)
+            .add(&motion.drag_y.interpolate_with(
+                &PULL,
+                AnimationOutput::Numbers(STRETCH.to_vec()),
+                Interpolation {
+                    extrapolate_left: Extrapolate::Clamp,
+                    extrapolate_right: Extrapolate::Clamp,
+                    easing: Easing::Linear,
+                },
+            ));
         let translate = height
             .mul(&motion.fade.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
             .add(&held_y.mul(&motion.fade));
