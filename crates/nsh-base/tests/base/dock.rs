@@ -597,8 +597,8 @@ fn line_frame(x: f32, y: f32) -> nsh_core::Bounds<Points> {
 #[test]
 fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
     let mut app = start(two_groups(), 1000.0);
-    // Past the middle of c's tab (400 to 480): after it, the line centered
-    // on its end.
+    // Past the middle of c's tab (401 to 481, past the split's 1 point
+    // line): after it, the line centered on its end.
     app.drag_and_hold(
         "id:tab-a",
         point(px(450.0), px(0.0)),
@@ -608,15 +608,15 @@ fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
     app.wait_until(
         "the line after c",
         std::time::Duration::from_secs(5),
-        |screen| shows_frame(screen, line_frame(479.0, 0.0)),
+        |screen| shows_frame(screen, line_frame(480.0, 0.0)),
     )
     .unwrap();
     assert!(!shows_indicator(app.screen()));
     app.drop_held().unwrap();
     app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
-    assert!(!shows_frame(app.screen(), line_frame(479.0, 0.0)));
+    assert!(!shows_frame(app.screen(), line_frame(480.0, 0.0)));
     // b (alone now, its tab 0 to 80) before c: the line at c's start
-    // (400), centered on it unless the bar starts there.
+    // (401), centered on it unless the bar starts there.
     app.drag_and_hold(
         "id:tab-b",
         point(px(380.0), px(0.0)),
@@ -629,7 +629,7 @@ fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
         |screen| {
             screen.layout_nodes().iter().any(|node| {
                 node.bounds.size == Size::new(px(2.0), px(24.0))
-                    && (px(399.0)..=px(400.0)).contains(&node.bounds.origin.x)
+                    && (px(400.0)..=px(401.0)).contains(&node.bounds.origin.x)
             })
         },
     )
@@ -796,7 +796,7 @@ fn dragging_a_split_s_handle_resizes_it() {
         DragOptions::default(),
     )
     .unwrap();
-    app.wait_for("Layout h([*a b]:500 [*c]:300)").unwrap();
+    app.wait_for("Layout h([*a b]:500 [*c]:299)").unwrap();
 }
 
 #[test]
