@@ -797,10 +797,12 @@ per change of them; an app's own tokens are read by name (`theme().color("up")`)
 A theme file is shadcn's registry `cssVars`, as shadcn and tweakcn export them: `{ "cssVars": { "theme": {…},
 "light": {…}, "dark": {…} } }` (`theme`'s values in both appearances, `light`'s in the light one and in the dark one
 where `dark` leaves them out). Values are CSS: colors (hex, `rgb()`, `hsl()`, `oklch()`, `oklab()`, names,
-`color-mix()`, `var(--x[, fallback])` of the same appearance's tokens, the file's or the default's), lengths (`rem`
-is 16 pt, `px`) and font family lists for `font-*` names (the first family that is not generic, `system-ui` /
+`color-mix()`, `var(--x[, fallback])` of the same appearance's tokens, the file's or the default's), numbers and
+lengths (`rem` is 16 pt, `px`, `var(--x[, fallback])`, and `calc()` with `+`, `-`, `*`, `/` over `px`, `rem`, unitless
+numbers and `var()`) and font family lists for `font-*` names (the first family that is not generic, `system-ui` /
 `sans-serif` / ... meaning the system's); values of no kind a token has (shadows, letter spacing) are left out. A
-value written as a color that is none (`#zz`, `lab()`, a `var()` that names no color) is left out and reported, and so
+value written as a color, `var()`, or `calc()` that cannot be read (`#zz`, `lab()`, a `var()` that names no color or
+number, an unsupported or malformed `calc()`) is left out and reported, and so
 is one that is no color in one appearance where the other's is a color (that color is both's): `nsh build` warns of
 them, the core logs them, `setTheme` refuses the file for them. An
 app sets its own in `nsh.json`: `"theme": "brand.json"` (relative to `nsh.json`) or the same JSON inline, over the

@@ -1466,10 +1466,10 @@ pub struct DWriteTextEngine {
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
     /// Bounded LRU/TTL retention set for nodes currently reflowing width.
     hot_reflow: RefCell<HotReflowCache>,
-    /// Test-set clock for hot-reflow touches: when set, [`layout_at`]'s
-    /// retention touch stamps this instant instead of the wall clock, so the
-    /// bounded-cache test is deterministic on slow runners. `None` outside
-    /// tests.
+    /// Test-set clock for hot-reflow touches and sweeps: when set,
+    /// [`layout_at`]'s retention touch stamps this instant and idle sweeps
+    /// compare against it instead of the wall clock, so the bounded-cache
+    /// test is deterministic on slow runners. `None` outside tests.
     hot_reflow_clock: Cell<Option<Instant>>,
 }
 
@@ -1550,7 +1550,11 @@ impl DWriteTextEngine {
 
     fn sweep_hot_reflow(&self) {
         if !self.hot_reflow.borrow().ring.is_empty() {
-            self.hot_reflow.borrow_mut().sweep_expired(Instant::now());
+            // A pinned test clock also drives the sweep: touches stamp the
+            // pinned instant, so judging them against the wall clock would
+            // expire early entries once a slow loop outlasts the TTL.
+            let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
+            self.hot_reflow.borrow_mut().sweep_expired(now);
         }
     }
 
@@ -1559,8 +1563,9 @@ impl DWriteTextEngine {
         self.hot_reflow.borrow_mut().sweep_expired(now);
     }
 
-    /// Pins the instant the hot-reflow retention touch stamps (tests): with
-    /// a clock pinned, `layout_at`'s touches share one instant, so laying
+    /// Pins the instant the hot-reflow retention touches stamp and idle
+    /// sweeps compare against (tests): with a clock pinned, `layout_at`'s
+    /// touches share one instant and never expire mid-loop, so laying
     /// out more nodes than [`MAX_HOT_REFLOW`] stays deterministic even when
     /// the loop outlasts [`HOT_REFLOW_TTL`] on a slow runner.
     #[cfg(test)]
