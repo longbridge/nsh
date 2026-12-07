@@ -1686,6 +1686,9 @@ pub struct Core<M: TextEngine> {
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
+    /// The `@container` views, with the content width their descendants'
+    /// `@md:` classes were last resolved at (`Core::sync_containers`).
+    containers: Vec<classes::Container>,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The views whose lists' sticky cells changed in this commit.
@@ -1986,6 +1989,9 @@ pub struct Core<M: TextEngine> {
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
     position_parents: Vec<Key>,
+    /// Views whose `onContextMenu` yields to one around them
+    /// ([`Prop::ContextMenuFallback`]).
+    context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
     needs_layout: bool,
     /// Parsed classes and the theme.
     tailwind: Tailwind,
@@ -2174,6 +2180,7 @@ impl<M: TextEngine> Core<M> {
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
             placeholders_resized: false,
+            containers: Vec::new(),
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
@@ -2274,6 +2281,7 @@ impl<M: TextEngine> Core<M> {
             inheriting: Vec::new(),
             queue: Vec::new(),
             position_parents: Vec::new(),
+            context_menu_fallbacks: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: rustc_hash::FxHashMap::default(),
@@ -4153,6 +4161,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.pace_commit();
         self.sync_quit_requests();
+        for c in &mut self.containers {
+            c.seen.clear();
+        }
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4169,6 +4180,8 @@ impl<M: TextEngine> Core<M> {
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
+                // Views queried by `@md:` classes that changed size.
+                && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
                 // Rust rows culling asked for are made in this batch.
                 && self.rust_asked.is_empty()
@@ -5833,7 +5846,7 @@ impl<M: TextEngine> Core<M> {
         // take the new ones.
         self.mark_parent_corners(key);
         let mut flags = 0;
-        if view_changed {
+        if view_changed || (!self.nodes[key as usize].is_overlay() && hid_before != hid_after) {
             flags |= dirty::VIEW;
             // A drawing filling with the view's background paints the new
             // one.
@@ -6979,6 +6992,15 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::PassPosition(pass) => {
                 self.set_pass_position(key, pass);
+                return Ok(());
+            }
+            Prop::ContextMenuFallback(fallback) => {
+                let id = self.nodes[key as usize].id;
+                if fallback {
+                    self.context_menu_fallbacks.insert(id);
+                } else {
+                    self.context_menu_fallbacks.remove(&id);
+                }
                 return Ok(());
             }
             Prop::FollowTransition(transition) => {
@@ -8616,6 +8638,9 @@ impl<M: TextEngine> Core<M> {
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
         self.groups_changed(child, parent);
+        if !self.containers.is_empty() {
+            self.container_moved(child);
+        }
         let child_node = &self.nodes[child as usize];
         if child_node
             .classes
@@ -9766,6 +9791,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(layout) = node.layout {
             self.layout.mark_stale(layout);
         }
+        let displays_none = !self.nodes[key as usize].is_overlay()
+            && self.nodes[key as usize]
+                .layout
+                .is_some_and(|l| self.layout.style(l).display == taffy::Display::None);
         let node = &mut self.nodes[key as usize];
         // A list in its parent's viewport is a plain view clipping its
         // cells (`Node::mounted_view_style`), with no scroll view's config.
@@ -9779,6 +9808,7 @@ impl<M: TextEngine> Core<M> {
             || parent_list
             || node.spare
             || node.hidden_in_text
+            || displays_none
         {
             flags |= dirty::VIEW;
         }

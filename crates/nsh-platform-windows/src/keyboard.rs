@@ -1004,7 +1004,7 @@ pub(crate) fn context_menu(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> 
 /// `at`, a point in the window `view` shows in (the window's points), in
 /// the main window's points, where the platform's menus are placed from:
 /// the app's own windows are top-level windows of their own.
-fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
+pub(crate) fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{ClientToScreen, ScreenToClient},

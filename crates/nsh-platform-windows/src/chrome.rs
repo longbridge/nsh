@@ -161,6 +161,9 @@ pub(crate) struct Popup {
     /// The app's `Menu.popup` waits for it to close (the tray's menu is
     /// not one the app awaits).
     awaited: bool,
+    /// An input's edit menu (`Command::OpenEditMenu`):
+    /// [`close_edit_menu`] closes it.
+    edit_menu: bool,
 }
 
 /// What an item of a menu of the platform's own does.
@@ -194,6 +197,8 @@ pub(crate) struct Chrome {
     /// [`close_app_popup`] ended it: its answer is settled, so its close is
     /// not reported (it would settle a menu shown after it).
     app_popup_ended: Cell<bool>,
+    /// An input's edit menu is tracking now: [`close_edit_menu`] ends it.
+    tracking_edit_menu: Cell<bool>,
     /// The app's context menu tracking now, and the item a test chose
     /// from it (`nsh test --target windows`), carried out once it closes.
     #[cfg(feature = "dev")]
@@ -220,6 +225,7 @@ impl Chrome {
             actions: Vec::new(),
             area: self.context_area.take(),
             awaited: true,
+            edit_menu: false,
         }
     }
 }
@@ -621,6 +627,39 @@ pub(crate) fn popup_actions_at(
     at: Option<(f32, f32)>,
     end: bool,
 ) {
+    popup_local(surface, items, at, end, false);
+}
+
+/// Shows an input's edit menu (`Command::OpenEditMenu`) at `at` (in the
+/// window's points); [`close_edit_menu`] closes it.
+pub(crate) fn popup_edit_menu(surface: &Surface, items: Vec<LocalItem>, at: (f32, f32)) {
+    popup_local(surface, items, Some(at), false, true);
+}
+
+/// Closes the edit menu an input opened (`Command::CloseEditMenu`): one
+/// still waiting to show does not, one tracking ends with nothing chosen.
+/// Other menus are left alone.
+pub(crate) fn close_edit_menu(surface: &Surface) {
+    let c = &surface.chrome;
+    let waiting = c.popup.borrow().as_ref().is_some_and(|p| p.edit_menu);
+    if waiting {
+        let popup = c.popup.borrow_mut().take();
+        let icons = std::mem::take(&mut *c.popup_icons.borrow_mut());
+        drop(popup);
+        drop(icons);
+    } else if c.tracking_edit_menu.get() {
+        // SAFETY: ends the menu this thread tracks, the input's.
+        let _ = unsafe { EndMenu() };
+    }
+}
+
+fn popup_local(
+    surface: &Surface,
+    items: Vec<LocalItem>,
+    at: Option<(f32, f32)>,
+    end: bool,
+    edit_menu: bool,
+) {
     let mut actions = Vec::new();
     let items: Vec<MenuItem> = items
         .into_iter()
@@ -663,6 +702,7 @@ pub(crate) fn popup_actions_at(
             actions,
             area: None,
             awaited: false,
+            edit_menu,
         },
     );
 }
@@ -681,6 +721,7 @@ pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f3
             actions: Vec::new(),
             area: None,
             awaited: false,
+            edit_menu: false,
         },
     );
 }
@@ -2657,6 +2698,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         actions,
         area,
         awaited,
+        edit_menu,
     }) = surface.chrome.popup.borrow_mut().take()
     else {
         return;
@@ -2703,6 +2745,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
         }
         surface.chrome.tracking_app_popup.set(awaited);
+        surface.chrome.tracking_edit_menu.set(edit_menu);
         let chosen = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD
@@ -2716,6 +2759,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             None,
         );
         surface.chrome.tracking_app_popup.set(false);
+        surface.chrome.tracking_edit_menu.set(false);
         drop(loads);
         let _ = DestroyMenu(menu);
         chosen.0 as usize

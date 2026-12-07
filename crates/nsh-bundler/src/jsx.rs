@@ -1229,10 +1229,12 @@ impl<'a> Compiler<'a, '_> {
                             // expression is: `else={label()}` follows `label`
                             // (an element is made once, as before).
                             let kept = name == "else"
-                                && !matches!(
-                                    c.expression,
-                                    JSXExpression::JSXElement(_) | JSXExpression::JSXFragment(_)
-                                );
+                                && !c.expression.as_expression().is_some_and(|e| {
+                                    matches!(
+                                        e.without_parentheses(),
+                                        Expression::JSXElement(_) | Expression::JSXFragment(_)
+                                    )
+                                });
                             match self.expression(c.expression) {
                                 Some(e) if kept => self.value(e, g, Mode::Value),
                                 Some(e) => g.hole(e),
@@ -1361,10 +1363,9 @@ impl<'a> Compiler<'a, '_> {
 fn lone_function_child(children: &[JSXChild<'_>]) -> bool {
     let mut meaningful = children.iter().filter(|c| !is_blank_child(c));
     match (meaningful.next(), meaningful.next()) {
-        (Some(JSXChild::ExpressionContainer(c)), None) => matches!(
-            c.expression,
-            JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_)
-        ),
+        (Some(JSXChild::ExpressionContainer(c)), None) => {
+            c.expression.as_expression().is_some_and(is_function)
+        }
         _ => false,
     }
 }
@@ -1845,6 +1846,45 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_function_child_of_if_hands_it_an_accessor_of_when() {
+        for (child, prefix) in [
+            (
+                "{((u) => <Text>{u().name}</Text>)}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {",
+            ),
+            (
+                "{(((u) => <Text>{u().name}</Text>))}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {",
+            ),
+            (
+                "{(function(u) { return <Text>{u().name}</Text>; })}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return (function(u) { return (() => {",
+            ),
+            (
+                "{((function(u) { return <Text>{u().name}</Text>; }))}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return (function(u) { return (() => {",
+            ),
+        ] {
+            let code = flat(
+                &compile(&format!(
+                    r#"import {{ Text }} from "nsh";
+            declare const user: () => {{ name: string }} | null;
+            export const a = <If when={{user()}}>{child}</If>;"#
+                ))
+                .unwrap(),
+            );
+            assert!(code.contains(prefix), "{child}: {code}");
+            assert!(
+                code.contains(
+                    "(() => { const __nsh_hx = __nsh_hw(); \
+                     return __nsh_hx ? __nsh_hl = __nsh_hx : __nsh_hl; }); }))(() => user());"
+                ),
+                "{child}: {code}"
+            );
+        }
+    }
+
+    #[test]
     fn comments_beside_a_function_child_leave_it_alone() {
         for children in [
             "{/* name */}\n{(u) => <Text>{u().name}</Text>}",
@@ -1903,6 +1943,44 @@ mod tests {
         // An element is made once, as before.
         assert!(
             code.contains("_$cond(() => on(), () => \"on\", () => (() => {"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn parenthesized_if_else_unwraps_jsx_and_keeps_dynamic_expressions() {
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            declare const on: () => boolean, label: () => string;
+            export const a = <If when={on()} else={(<Text>off</Text>)}>on</If>;
+            export const b = <If when={on()} else={((<Text>off</Text>))}>on</If>;
+            export const c = <If when={on()} else={(<><Text>off</Text></>)}>on</If>;
+            export const d = <If when={on()} else={(label())}>on</If>;"#,
+            )
+            .unwrap(),
+        );
+        // Parenthesized JSX elements and fragments are still made once,
+        // without an extra reactive closure.
+        assert!(
+            code.contains(r#"export const a = _$cond(() => on(), () => "on", () => (() => {"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"export const b = _$cond(() => on(), () => "on", () => (() => {"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"export const c = _$cond(() => on(), () => "on", () => [(() => {"#),
+            "{code}"
+        );
+        assert!(!code.contains("() => () => (() => {"), "{code}");
+        assert!(!code.contains("() => () => ["), "{code}");
+        // A parenthesized dynamic expression still keeps its reactive wrapper.
+        assert!(
+            code.contains(
+                r#"export const d = _$cond(() => on(), () => "on", () => () => label());"#
+            ),
             "{code}"
         );
     }
