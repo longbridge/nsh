@@ -3160,21 +3160,38 @@ pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String
     })
 }
 
-/// A secondary click on selectable text or in a selectable view: Copy
-/// (with a selection), Select All and, for selected text, Look Up, titled
-/// in AppKit's own words ([`appkit_title`]). The root view is a Services
-/// requestor for the selection (`validRequestorForSendType:returnType:`),
-/// available to AppKit Services. The items of the selectable view `area`'s
-/// `selectionMenu` follow, after a separator. Context-menu plugins are enabled by
-/// default; their presentation depends on AppKit. Translate is not
-/// offered: `NSTextView`'s comes from a private framework, and the public
+/// Tells AppKit the Services may ask for the selection as plain text
+/// (`validRequestorForSendType:returnType:` on the root view). AppKit
+/// matches the services against these types when it builds the Services
+/// menu and a context menu's service items, so they are registered at
+/// launch ([`crate::run_app`]), as `NSTextView` does in `+initialize`,
+/// not first as a context menu opens.
+pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
+    use objc2_foundation::NSArray;
+    // SAFETY: an immutable AppKit constant.
+    let kind = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+}
+
+/// A secondary click on selectable text or in a selectable view: the
+/// items `NSTextView` shows for read-only text, in its order and AppKit's
+/// own words ([`appkit_title`], [`text_view_titles`]): Look Up for
+/// selected text; Cut, Copy, Paste (Cut and Paste disabled: nothing here is
+/// editable) and Select All; Share… for selected text; and Speech (Start
+/// and Stop Speaking). The root view is a Services requestor for the
+/// selection (`validRequestorForSendType:returnType:`), and the app menu
+/// holds the Services menu ([`crate::chrome`]), so AppKit can add the
+/// selection's services (Search With Google, the Services submenu) as it
+/// shows the menu. The items of the selectable view `area`'s
+/// `selectionMenu` follow, after a separator. Translate is not offered:
+/// `NSTextView`'s comes from a private framework, and the public
 /// translation UI is SwiftUI's only (`translationPresentation`). Returns
 /// once the menu closed.
 pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
-    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSPasteboardTypeString};
-    use objc2_foundation::{NSArray, NSString};
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -3183,49 +3200,83 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let Some(event) = app.currentEvent() else {
         return;
     };
-    // SAFETY: an immutable AppKit constant.
-    let kind = unsafe { NSPasteboardTypeString };
-    // What the Services in the menu may ask the root view for.
-    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+    // An app NSH is embedded in did not start with `run_app`: its types
+    // are registered here, from the first context menu on.
+    register_services(&app);
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    for (role, action, enabled) in [
-        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
-        (MenuRole::SelectAll, sel!(selectAll:), true),
-    ] {
-        let title = appkit_title(role.label(), role.label());
-        // SAFETY: a new item with a valid selector.
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(&title),
-                Some(action),
-                &NSString::new(),
-            )
-        };
-        // SAFETY: the root view answers both actions and outlives the menu.
-        unsafe { item.setTarget(Some(root.ns())) };
-        item.setEnabled(enabled);
-        menu.addItem(&item);
-    }
-    // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
-    // Force Click / Ctrl+Cmd+D.
-    if let Some(text) = selection_text(surface).filter(|t| !t.trim().is_empty()) {
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let add = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel, enabled: bool| {
         // SAFETY: a new item with a selector the root view implements.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(&look_up_title(&text, appkit_title)),
-                Some(sel!(nshLookUp:)),
+                &NSString::from_str(title),
+                Some(action),
                 &NSString::new(),
             )
         };
         // SAFETY: the root view answers the action and outlives the menu.
         unsafe { item.setTarget(Some(root.ns())) };
+        item.setEnabled(enabled);
         menu.addItem(&item);
+    };
+    let text = selection_text(surface).filter(|t| !t.trim().is_empty());
+    // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
+    // Force Click / Ctrl+Cmd+D.
+    if let Some(text) = &text {
+        add(
+            &menu,
+            &look_up_title(text, appkit_title),
+            sel!(nshLookUp:),
+            true,
+        );
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
+    for (role, action, enabled) in [
+        (MenuRole::Cut, sel!(cut:), false),
+        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
+        (MenuRole::Paste, sel!(paste:), false),
+        (MenuRole::SelectAll, sel!(selectAll:), true),
+    ] {
+        add(
+            &menu,
+            &appkit_title(role.label(), role.label()),
+            action,
+            enabled,
+        );
+    }
+    let titles = text_view_titles();
+    if text.is_some() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add(&menu, &titles.share, sel!(nshShare:), true);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let speech = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&titles.speech));
+    speech.setAutoenablesItems(false);
+    add(
+        &speech,
+        &titles.start_speaking,
+        sel!(startSpeaking:),
+        text.is_some(),
+    );
+    add(
+        &speech,
+        &titles.stop_speaking,
+        sel!(stopSpeaking:),
+        is_speaking(),
+    );
+    // SAFETY: an item without an action, holding the submenu.
+    let holder = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(&titles.speech),
+            None,
+            &NSString::new(),
+        )
+    };
+    holder.setSubmenu(Some(&speech));
+    menu.addItem(&holder);
     // The app's items (`selectionMenu`), built as its menus are: chosen,
     // each reports its id as the root's `Menu` event.
     let items = area.map(|a| a.state().props.selection_menu.clone());
@@ -3241,6 +3292,141 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
     drop(loads);
+}
+
+/// The titles of the selection menu's items `MenuCommands` lacks, in the
+/// language AppKit shows the app's menus in.
+struct TextViewTitles {
+    share: String,
+    speech: String,
+    start_speaking: String,
+    stop_speaking: String,
+}
+
+/// [`TextViewTitles`] as `NSTextView`'s own menu titles them: Speech and
+/// its items from `+[NSTextView defaultMenu]` (found by their actions),
+/// Share… from AppKit's `Share` and an ellipsis; English where AppKit has
+/// none.
+fn text_view_titles() -> TextViewTitles {
+    use objc2::{ClassType, msg_send, rc::Retained, sel};
+    use objc2_app_kit::{NSMenu, NSTextView};
+    let mut titles = TextViewTitles {
+        share: format!("{}\u{2026}", appkit_title("Share", "Share")),
+        speech: "Speech".to_owned(),
+        start_speaking: "Start Speaking".to_owned(),
+        stop_speaking: "Stop Speaking".to_owned(),
+    };
+    if objc2::MainThreadMarker::new().is_none() {
+        return titles;
+    }
+    // SAFETY: `+[NSView defaultMenu]` as NSTextView overrides it, on the
+    // main thread; it returns an autoreleased NSMenu or nil.
+    let menu: Option<Retained<NSMenu>> = unsafe { msg_send![NSTextView::class(), defaultMenu] };
+    let Some(menu) = menu else {
+        return titles;
+    };
+    for item in menu.itemArray().iter() {
+        let Some(sub) = item.submenu() else {
+            continue;
+        };
+        let actions: Vec<_> = sub
+            .itemArray()
+            .iter()
+            .map(|i| (i.action(), i.title()))
+            .collect();
+        if !actions
+            .iter()
+            .any(|(a, _)| *a == Some(sel!(startSpeaking:)))
+        {
+            continue;
+        }
+        titles.speech = item.title().to_string();
+        for (action, title) in actions {
+            if action == Some(sel!(startSpeaking:)) {
+                titles.start_speaking = title.to_string();
+            } else if action == Some(sel!(stopSpeaking:)) {
+                titles.stop_speaking = title.to_string();
+            }
+        }
+    }
+    titles
+}
+
+thread_local! {
+    /// The synthesizer reading a selection aloud (Speech > Start Speaking),
+    /// kept while it speaks.
+    static SPEAKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The share picker on screen, kept while it shows.
+    static SHARE_PICKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reads `text` aloud with the system voice (`NSSpeechSynthesizer`, which
+/// `NSTextView`'s Start Speaking uses), stopping what it was reading.
+pub(crate) fn start_speaking(text: &str) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    stop_speaking();
+    let string = objc2_foundation::NSString::from_str(text);
+    // SAFETY: AppKit's NSSpeechSynthesizer, made with the default voice
+    // (nil) on the main thread; `startSpeakingString:` takes an NSString.
+    let speaker: Option<Retained<AnyObject>> = unsafe {
+        let new: *mut AnyObject = msg_send![objc2::class!(NSSpeechSynthesizer), alloc];
+        let new: *mut AnyObject = msg_send![new, initWithVoice: std::ptr::null::<AnyObject>()];
+        Retained::from_raw(new)
+    };
+    let Some(speaker) = speaker else {
+        return;
+    };
+    // SAFETY: as above.
+    let _: bool = unsafe { msg_send![&*speaker, startSpeakingString: &*string] };
+    SPEAKER.with_borrow_mut(|s| *s = Some(speaker));
+}
+
+/// Stops reading aloud (Speech > Stop Speaking).
+pub(crate) fn stop_speaking() {
+    use objc2::msg_send;
+    if let Some(speaker) = SPEAKER.with_borrow_mut(Option::take) {
+        // SAFETY: an NSSpeechSynthesizer kept by [`start_speaking`].
+        let _: () = unsafe { msg_send![&*speaker, stopSpeaking] };
+    }
+}
+
+/// Whether a selection is being read aloud (enables Stop Speaking).
+fn is_speaking() -> bool {
+    use objc2::msg_send;
+    SPEAKER.with_borrow(|s| {
+        s.as_ref().is_some_and(|speaker| {
+            // SAFETY: an NSSpeechSynthesizer kept by [`start_speaking`].
+            unsafe { msg_send![&**speaker, isSpeaking] }
+        })
+    })
+}
+
+/// Shows the system share picker (`NSSharingServicePicker`) for `text` at
+/// `at` in `view` (Share… in a selection's context menu).
+pub(crate) fn share(view: &objc2_app_kit::NSView, text: &str, at: objc2_foundation::NSPoint) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::{NSArray, NSRect, NSSize, NSString};
+    let string = NSString::from_str(text);
+    let items = NSArray::from_slice(&[&*string]);
+    // SAFETY: AppKit's NSSharingServicePicker with an array of one NSString,
+    // shown on the main thread next to a rect in `view`'s coordinates
+    // (NSRectEdgeMinY = 1).
+    let picker: Option<Retained<AnyObject>> = unsafe {
+        let new: *mut AnyObject = msg_send![objc2::class!(NSSharingServicePicker), alloc];
+        let new: *mut AnyObject = msg_send![new, initWithItems: &*items];
+        Retained::from_raw(new)
+    };
+    let Some(picker) = picker else {
+        return;
+    };
+    let rect = NSRect::new(at, NSSize::new(1.0, 1.0));
+    // SAFETY: as above.
+    let _: () = unsafe {
+        msg_send![&*picker, showRelativeToRect: rect, ofView: view, preferredEdge: 1usize]
+    };
+    SHARE_PICKER.with_borrow_mut(|p| *p = Some(picker));
 }
 
 /// The characters of a selection a Look Up title quotes, as many as

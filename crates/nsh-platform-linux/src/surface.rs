@@ -552,15 +552,19 @@ impl Surface {
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        // The dialogs first, while the windows they show on are known; then
+        // the windows, each taking its root view out of its overlay while
+        // the view is alive. The mounter unparenting it under the overlay
+        // and dropping it left the overlay a freed child (#4690).
+        crate::system::clear(self);
+        crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
-        crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::input::reset(self);
         crate::selectable_view::reset(self);
         crate::keymap::clear(self);
-        crate::window::clear(self);
         crate::keyboard::reset(self);
         self.js_frame.set(false);
     }

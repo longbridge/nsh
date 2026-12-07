@@ -520,11 +520,11 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
                                 .into_element()
                         })),
                 )
-                .child(view().flex_1().min_w(px(0.0)).child(details_child(
+                .child(details_child(
                     rv.clone(),
                     id,
                     crate::rich_editor::details::SUMMARY,
-                ))),
+                )),
         )
         .child(dynamic(move || {
             open.get().then(|| {
@@ -553,10 +553,30 @@ fn details_child(rv: Rv, parent: u64, name: &'static str) -> AnyElement {
             })
             .unwrap_or_default()
     });
+    let summary = name == crate::rich_editor::details::SUMMARY;
     each(
         list,
         |b: &BlockItem| b.id,
-        move |item, _| block(rv.clone(), item),
+        move |item, _| {
+            if !summary {
+                return block(rv.clone(), item);
+            }
+            // The summary fills the row beside the marker, in a holder of its
+            // own: its frame is measured there, so the holder's place in the
+            // row is part of its origin (`Geometry::holders`), or its caret,
+            // selection and hit testing would sit a marker's width to the left.
+            let sid = item.get_untracked().id;
+            let (layout_rv, geo) = (rv.clone(), rv.geo.clone());
+            cleanup(move || {
+                geo.borrow_mut().holders.remove(&sid);
+            });
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .on_layout(move |b: &Bounds<Points>| layout_rv.set_holder(sid, b.origin))
+                .child(block(rv.clone(), item))
+                .into_element()
+        },
     )
 }
 
@@ -2807,6 +2827,19 @@ impl Rv {
         self.layout_rev.update(|r| *r += 1);
     }
 
+    /// Where block `id`'s own holder sits among its parent's children (see
+    /// `Geometry::holders`).
+    fn set_holder(&self, id: u64, origin: Point<Points>) {
+        let mut geo = self.geo.borrow_mut();
+        if geo.holders.get(&id) == Some(&origin) {
+            return;
+        }
+        geo.holders.insert(id, origin);
+        drop(geo);
+        self.table_moved(id, None);
+        self.layout_rev.update(|r| *r += 1);
+    }
+
     /// Textblock `id`'s text frame, in box `owner`.
     fn set_text_frame(&self, id: u64, owner: u64, frame: Bounds<Points>) {
         let mut geo = self.geo.borrow_mut();
@@ -2844,7 +2877,12 @@ impl Rv {
         tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
         if let Err(e) = self.session.dispatch(tr) {
             log::warn!("RichEditor: a transaction was refused: {e}");
+            return;
         }
+        // The caret moved with no edit: the sink holds the text before it in
+        // its new textblock, not the hidden one's (a phone's input methods
+        // read it, and it is in the accessibility tree).
+        self.empty_sink();
     }
 
     /// Sets the `checked` attribute of the task item at `pos`.

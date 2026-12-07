@@ -61,6 +61,13 @@ fn node(app: &Headless, test_id: &str) -> LayoutNode {
         .unwrap_or_else(|| panic!("no view {test_id}"))
 }
 
+/// Whether `height` is `lines` lines of `line`. `line` is one line's
+/// pixel-snapped box, so a fractional line height (16.67) reads as 17 and
+/// the error grows with each line; the stacked lines snap once more.
+fn is_lines_tall(height: f32, lines: f32, line: f32) -> bool {
+    (height - lines * line).abs() <= 0.5 * lines + 0.5
+}
+
 fn height(app: &Headless, test_id: &str) -> f32 {
     node(app, test_id).bounds.size.height.0
 }
@@ -97,7 +104,7 @@ fn an_editor_without_a_height_is_as_tall_as_its_document() {
     add_lines(&mut app, "auto", &["two", "three"]);
     let grown = height(&app, "auto");
     assert!(
-        (grown - 3.0 * line).abs() < 1.0,
+        is_lines_tall(grown, 3.0, line),
         "three lines: {grown} for lines of {line}"
     );
     keys(
@@ -116,7 +123,7 @@ fn an_editor_without_a_height_is_as_tall_as_its_document() {
         .unwrap();
     let shrunk = height(&app, "auto");
     assert!(
-        (shrunk - 2.0 * line).abs() < 1.0,
+        is_lines_tall(shrunk, 2.0, line),
         "back to two lines: {shrunk}"
     );
 }
@@ -179,7 +186,10 @@ fn wait_in_view(
     extra_below: f32,
 ) -> Bounds<Points> {
     let top = editor.top() - px(0.5);
-    let bottom = editor.bottom() - px(extra_below) + px(0.5);
+    // `extra_below` is usually a measured line, snapped by up to half a
+    // pixel itself.
+    let slack = if extra_below > 0.0 { 1.0 } else { 0.5 };
+    let bottom = editor.bottom() - px(extra_below) + px(slack);
     app.wait_until(
         &format!("{label} scrolled inside {editor:?}"),
         Duration::from_secs(5),
@@ -203,7 +213,7 @@ fn a_line_broken_off_at_the_end_of_a_full_editor_comes_into_view() {
     let last = wait_in_view(&mut app, "sixty", editor, line);
     assert!(
         last.top() >= editor.top() - px(0.5)
-            && last.bottom() <= editor.bottom() - px(line) + px(0.5),
+            && last.bottom() <= editor.bottom() - px(line) + px(1.0),
         "the empty line is outside {last:?} in {editor:?}"
     );
 }
@@ -226,7 +236,7 @@ fn an_editor_holds_its_min_height_and_keeps_a_set_height() {
     assert_eq!(height(&app, "held"), 50.0);
     assert_eq!(height(&app, "fixed"), 120.0);
     add_lines(&mut app, "held", &["two", "three", "four", "five"]);
-    assert!((height(&app, "held") - 5.0 * line).abs() < 1.0);
+    assert!(is_lines_tall(height(&app, "held"), 5.0, line));
     add_lines(
         &mut app,
         "fixed",

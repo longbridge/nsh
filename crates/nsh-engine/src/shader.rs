@@ -135,6 +135,13 @@ pub struct Renderer {
     /// a later write cannot overtake a draw that samples the same texture.
     #[cfg(target_vendor = "apple")]
     submitter: OnceLock<Option<mpsc::Sender<Submit>>>,
+    /// Android: the instance and adapter the device came from, which make
+    /// and configure the surfaces of views shown on `TextureView`s
+    /// ([`ShaderView::show_on_window`]).
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    adapter: wgpu::Adapter,
 }
 
 /// Work for the submitting thread ([`Renderer::submitter`]).
@@ -241,7 +248,7 @@ impl Renderer {
                 ..Default::default()
             })) {
                 Ok((device, queue)) => {
-                    opened = Some((adapter, device, queue));
+                    opened = Some((instance, adapter, device, queue));
                     break;
                 }
                 Err(e) => {
@@ -253,7 +260,7 @@ impl Renderer {
                 }
             }
         }
-        let Some((adapter, device, queue)) = opened else {
+        let Some((_instance, adapter, device, queue)) = opened else {
             let e = last.unwrap_or_default();
             log::warn!("shaders: {e}; shader views draw nothing");
             NO_GPU.store(true, Ordering::Relaxed);
@@ -335,6 +342,10 @@ impl Renderer {
             worker: OnceLock::new(),
             #[cfg(target_vendor = "apple")]
             submitter: OnceLock::new(),
+            #[cfg(target_os = "android")]
+            instance: _instance,
+            #[cfg(target_os = "android")]
+            adapter,
         })
     }
 
@@ -1239,6 +1250,38 @@ impl ShaderView {
         }
     }
 
+    /// Android: renders its frames into `window` (an `ANativeWindow` of a
+    /// `TextureView`'s `SurfaceTexture`, which the caller keeps alive while
+    /// it is set) and presents them there, with no read-back; `None` reads
+    /// them back again. `false` when no surface could be made on it, which
+    /// leaves it reading frames back. The next [`Self::render`] renders.
+    ///
+    /// # Safety
+    ///
+    /// `window` must stay valid until it is replaced or the view dropped.
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        renderer: &Renderer,
+        window: Option<std::ptr::NonNull<std::ffi::c_void>>,
+    ) -> bool {
+        self.dirty = true;
+        match window {
+            // SAFETY: as the caller promises.
+            Some(window) => unsafe { self.frames.show_on_window(&renderer.instance, window) },
+            None => {
+                self.frames.drop_window();
+                true
+            }
+        }
+    }
+
+    /// Android: whether its frames go to a window ([`Self::show_on_window`]).
+    #[cfg(target_os = "android")]
+    pub fn on_window(&self) -> bool {
+        self.frames.on_window()
+    }
+
     /// Windows: the texture of the last frame collected, while its frames go
     /// to textures ([`Self::show_on_surfaces`]): premultiplied BGRA pixels,
     /// the size of the box and its overflow. A new one each time
@@ -1310,6 +1353,9 @@ impl ShaderView {
         }
         // On surfaces where asked and possible (else read back); none free:
         // the frame is skipped.
+        #[cfg(target_os = "android")]
+        self.frames
+            .configure_window(&renderer.adapter, &renderer.device, width, height);
         let Some(format) =
             self.frames
                 .surface_format(&renderer.device, renderer.format, width, height)

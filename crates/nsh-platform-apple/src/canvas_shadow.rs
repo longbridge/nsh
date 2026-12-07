@@ -14,9 +14,22 @@
 //! and relative to the pixel its bounds start in, matches to 1/64 of a
 //! pixel, and the bounds start at the same quarter of a pixel: the image
 //! is then drawn at whole pixels, at most an eighth of a pixel from where
-//! Core Graphics would blur it.
+//! Core Graphics would blur it. A blur of [`WHOLE_PIXEL_BLUR`] or more
+//! keeps one image per shape, at the nearest whole pixel: half a pixel is
+//! lost in a Gaussian that wide, and a shape moving by fractions of a pixel
+//! (an animation at 3x) would otherwise need four images per axis.
+//!
+//! When a drawing repeats more shapes than the cache holds, a miss does
+//! not push out an image drawn within [`IN_USE`]: that shape blurs as
+//! before, so the images kept keep hitting instead of every shape paying
+//! for the blur and for an image that is gone before it is drawn again.
 
-use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    ptr::NonNull,
+    time::{Duration, Instant},
+};
 
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -36,6 +49,10 @@ const MAX_PIXELS: usize = 8 << 20;
 /// A shadow image larger than this blurs as before (a backdrop-sized
 /// shadow is drawn once, not repeated).
 const MAX_SIDE: f64 = 1024.0;
+/// Blurs (in device pixels) from which the image is placed at whole pixels.
+const WHOLE_PIXEL_BLUR: f64 = 24.0;
+/// An image drawn this recently is in use and is not evicted for another.
+const IN_USE: Duration = Duration::from_millis(250);
 
 #[derive(PartialEq, Eq)]
 struct Key {
@@ -56,7 +73,9 @@ struct Entry {
     image: CFRetained<CGImage>,
     /// Where the image starts from the pixel the bounds start in.
     margin: f64,
+    pixels: usize,
     used: u64,
+    used_at: Instant,
 }
 
 #[derive(Default)]
@@ -130,11 +149,10 @@ pub fn fill_shadow(
     {
         return false;
     }
-    let (fx, fy) = (bounds.origin.x.floor(), bounds.origin.y.floor());
-    let quarter = (
-        ((bounds.origin.x - fx) * 4.0).round() as u8,
-        ((bounds.origin.y - fy) * 4.0).round() as u8,
-    );
+    let steps = if blur >= WHOLE_PIXEL_BLUR { 1.0 } else { 4.0 };
+    let (fx, qx) = phase(bounds.origin.x, steps);
+    let (fy, qy) = phase(bounds.origin.y, steps);
+    let quarter = (qx, qy);
     // The path from the pixel its bounds start in, moved to the start of
     // its quarter (as the image holds it).
     let (sx, sy) = (
@@ -169,6 +187,7 @@ pub fn fill_shadow(
     CACHE.with_borrow_mut(|cache| {
         cache.clock += 1;
         let clock = cache.clock;
+        let now = Instant::now();
         let found = cache
             .entries
             .iter_mut()
@@ -176,17 +195,22 @@ pub fn fill_shadow(
         let (image, m) = match found {
             Some(e) => {
                 e.used = clock;
+                e.used_at = now;
                 (e.image.clone(), e.margin)
             }
             None => {
                 let m = margin(blur);
+                let size = (
+                    (bounds.size.width + 2.0 * m + 1.0).ceil(),
+                    (bounds.size.height + 2.0 * m + 1.0).ceil(),
+                );
+                if !cache.admits(size.0 as usize * size.1 as usize, now) {
+                    return false;
+                }
                 let Some(image) = blurred(
                     &device,
                     (sx - fx + m, sy - fy + m),
-                    (
-                        (bounds.size.width + 2.0 * m + 1.0).ceil(),
-                        (bounds.size.height + 2.0 * m + 1.0).ceil(),
-                    ),
+                    size,
                     even_odd,
                     shadow_color,
                     shape_alpha,
@@ -194,13 +218,16 @@ pub fn fill_shadow(
                 ) else {
                     return false;
                 };
-                cache.pixels += CGImage::width(Some(&image)) * CGImage::height(Some(&image));
+                let pixels = CGImage::width(Some(&image)) * CGImage::height(Some(&image));
+                cache.pixels += pixels;
                 cache.insert(Entry {
                     key,
                     hash,
                     image: image.clone(),
                     margin: m,
+                    pixels,
                     used: clock,
+                    used_at: now,
                 });
                 (image, m)
             }
@@ -232,7 +259,42 @@ fn margin(blur: f64) -> f64 {
     (blur * 1.5).ceil() + 2.0
 }
 
+/// The whole pixel at or below `at` and the quarter of a pixel past it,
+/// in `steps` per pixel (4, or 1 for whole pixels), rounded to the nearest
+/// step: a start rounded up to the next pixel is that pixel's step 0.
+fn phase(at: f64, steps: f64) -> (f64, u8) {
+    let floor = at.floor();
+    let step = ((at - floor) * steps).round();
+    if step >= steps {
+        (floor + 1.0, 0)
+    } else {
+        (floor, (step * 4.0 / steps) as u8)
+    }
+}
+
 impl Cache {
+    /// Whether an image of `pixels` may go in: it fits, or the images it
+    /// would push out (least recently drawn first) are all out of use.
+    fn admits(&self, pixels: usize, now: Instant) -> bool {
+        let (mut count, mut total) = (self.entries.len() + 1, self.pixels + pixels);
+        if count <= MAX_ENTRIES && total <= MAX_PIXELS {
+            return true;
+        }
+        let mut order: Vec<&Entry> = self.entries.iter().collect();
+        order.sort_unstable_by_key(|e| e.used);
+        for e in order {
+            if now.duration_since(e.used_at) < IN_USE {
+                return false;
+            }
+            count -= 1;
+            total -= e.pixels;
+            if count <= MAX_ENTRIES && total <= MAX_PIXELS {
+                return true;
+            }
+        }
+        false
+    }
+
     fn insert(&mut self, entry: Entry) {
         self.entries.push(entry);
         while self.entries.len() > MAX_ENTRIES || self.pixels > MAX_PIXELS {
@@ -240,7 +302,7 @@ impl Cache {
                 break;
             };
             let e = self.entries.swap_remove(i);
-            self.pixels -= CGImage::width(Some(&e.image)) * CGImage::height(Some(&e.image));
+            self.pixels -= e.pixels;
         }
     }
 }

@@ -330,6 +330,25 @@ impl Mounter {
                 }
             }
         });
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                let (id, view) = match item {
+                    MountItem::Events { id, events } => (id, *events != Default::default()),
+                    MountItem::TrackStates { id, states } => (id, *states != 0),
+                    MountItem::ViewProps { id, props } => (id, {
+                        let mut props = (**props).clone();
+                        props.accessibility = Default::default();
+                        props.test_id = None;
+                        props != Default::default()
+                    }),
+                    _ => continue,
+                };
+                if view {
+                    ids.insert(*id);
+                }
+            }
+        });
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -342,6 +361,7 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
         // Texts the batch left alone, painted again out of sparse atlases.
         for (id, moved, from) in self.rasters.take_moved() {
             if let Some(view) = self.get(id) {
@@ -587,8 +607,9 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
-                // A decoration, a clip or effects need its layer.
-                if !crate::decor::bare_but_clip(&view.state()) {
+                // A decoration a box cannot draw (a border, a shadow,
+                // effects) needs its layer.
+                if !crate::decor::boxable(&view.state()) {
                     view.ensure_backed();
                 }
                 if old.hidden != style.hidden {
