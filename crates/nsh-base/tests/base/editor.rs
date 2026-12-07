@@ -1657,3 +1657,92 @@ fn a_touch_selection_s_handles_have_stems_along_the_line_on_ios() {
     see(&mut app, "Sel 0:6-0:10");
     assert_eq!(handle_stems(&app), []);
 }
+
+/// A reveal the ref asks for once the editor mounts, before its first
+/// layout (an app's effect on the ref), scrolls there once the editor has
+/// a size, as the same call made later does: `revealPosition`,
+/// `scrollToLine` and `goToLine` alike.
+#[test]
+fn a_reveal_asked_before_the_first_layout_applies_once_laid_out() {
+    #[derive(Clone, PartialEq, Props)]
+    struct EarlyProps {
+        /// 0: `revealPosition` centered, 1: `scrollToLine`, 2: `goToLine`.
+        call: u32,
+    }
+
+    #[component]
+    fn Early(props: EarlyProps) -> impl IntoElement {
+        let offset = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let call = props.call;
+        // As a TSX effect on the ref: the editor is rendered, not laid out.
+        nsh_core::element::after_render(move || {
+            let Some(api) = ed.api::<EditorApi>() else {
+                return;
+            };
+            match call {
+                0 => api.reveal_position(nsh_base::EditorPosition::new(150, 0), true),
+                1 => api.scroll_to_line(150),
+                _ => api.go_to_line(150),
+            }
+        });
+        let text = (0..300)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view()
+            .w(px(400.0))
+            .h(px(340.0))
+            .child(text_view(offset))
+            .child(
+                view()
+                    .test_id("read")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = ed.api::<EditorApi>() {
+                            offset.set(format!("{}", api.scroll_offset().y.0));
+                        }
+                    }),
+            )
+            .child(
+                view().w(px(400.0)).h(px(300.0)).child(
+                    editor()
+                        .component_ref(&ed)
+                        .default_value(text)
+                        .read_only(true)
+                        .size_full(),
+                ),
+            )
+    }
+
+    fn text_view(offset: Signal<String>) -> impl IntoElement {
+        text(move || format!("Offset {}", offset.get()))
+    }
+
+    for call in 0..3u32 {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(340.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Early>(move || {
+                EarlyProps { call }
+            }))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("text:Offset -").unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        app.press("id:read").unwrap();
+        let y: f32 = app
+            .screen()
+            .texts()
+            .iter()
+            .find_map(|t| t.trim().strip_prefix("Offset ")?.parse().ok())
+            .expect("the offset reads");
+        assert!(y > 0.0, "call {call}: the early reveal scrolled ({y})");
+        assert!(
+            app.screen().texts().iter().any(|t| t.trim() == "line 150"),
+            "call {call}: line 150 shows"
+        );
+    }
+}
