@@ -11,11 +11,15 @@
 //! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
 //! of `numbers` and `dates` that differ there, each replacing the
 //! language's. Every field is present but `plus`, `nan`, `exponential`,
-//! `percentBefore`, `currencyGroup`, `currencyMark` and `digits` with `numberingSystem`, which a language
+//! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
 //! `buddhistEra`, `short` and the names' `monthsNarrow` and `monthsAlone`,
 //! which only some languages have.
+//!
+//! `currencies` holds a language's currency symbols by ISO 4217 code,
+//! and `currencyRegions` by region the ones that differ there; both are
+//! generated from CLDR by `nsh-i18n`'s `currencies.py` ([`currencies`]).
 //!
 //! A file may also hold `numberingSystems`: by numbering system the
 //! fields of `numbers` that differ when a tag asks for it
@@ -78,12 +82,23 @@ pub(crate) struct Numbers {
     /// `1 234,5`); `group` where there is none.
     #[serde(default)]
     pub(crate) currency_group: Option<String>,
+    /// The decimal separator of a currency amount, where CLDR gives one
+    /// of its own (`currencyDecimal`, Swiss French `1'234.50 $US` beside
+    /// its `1'234,5`); `decimal` where there is none.
+    #[serde(default)]
+    pub(crate) currency_decimal: Option<String>,
     /// Before a currency written first, where CLDR's currency pattern
     /// starts with a left-to-right mark (U+200E) keeping the currency on
     /// the number's side in right-to-left text (Persian's pattern starts
     /// with one). Written as a part of its own, as browsers do.
     #[serde(default)]
     pub(crate) currency_mark: String,
+    /// Currency symbols by ISO 4217 code: the symbol and the narrow one
+    /// (`("US$", "$")`), from the file's `currencies` with its region's
+    /// `currencyRegions` entries over them ([`currencies`]). A code not
+    /// here is written as itself.
+    #[serde(skip)]
+    pub(crate) currencies: HashMap<String, (String, String)>,
     /// Compact notation: the power of ten of each unit and its suffix.
     pub(crate) compact_short: Vec<(u8, String)>,
     /// `compactDisplay: "long"` (the short ones where there are none).
@@ -621,6 +636,7 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
             "currencySpace": "\u{a0}",
             "currencyMark": "",
             "currencyGroup": null,
+            "currencyDecimal": null,
             "percentBefore": false,
         }),
         "arabext" => serde_json::json!({
@@ -634,6 +650,7 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
                 .map_or_else(|| "٪".to_owned(), |percent| percent.replace('%', "٪")),
             "exponential": "×۱۰^",
             "currencyGroup": null,
+            "currencyDecimal": null,
         }),
         _ => return None,
     })
@@ -677,6 +694,7 @@ fn read(
     }
     let mut numbers = Numbers::deserialize(numbers_value)?;
     numbers.numbering = numbering;
+    numbers.currencies = currencies(data, region)?;
     if numbers.compact_long.is_empty() {
         numbers.compact_long = numbers.compact_short.clone();
     }
@@ -684,6 +702,46 @@ fn read(
     let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
     let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
     Ok((numbers, dates, lists, relative))
+}
+
+/// `data`'s currency symbols in `region`: its `currencies`, then the
+/// entries `currencyRegions` holds for the region. An entry is the symbol
+/// (`"€"`) or, where the narrow one differs, both (`["US$", "$"]`);
+/// `nsh-i18n`'s `currencies.py` writes them from CLDR.
+fn currencies(
+    data: &Value,
+    region: &str,
+) -> Result<HashMap<String, (String, String)>, serde_json::Error> {
+    use serde::de::Error as _;
+    let not_symbols = |code: &str| {
+        serde_json::Error::custom(format!(
+            "currencies: `{code}` is a symbol or [symbol, narrow symbol]"
+        ))
+    };
+    let regional = data
+        .get("currencyRegions")
+        .and_then(|r| r.get(region))
+        .and_then(Value::as_object);
+    let mut out = HashMap::new();
+    for table in [data.get("currencies").and_then(Value::as_object), regional]
+        .into_iter()
+        .flatten()
+    {
+        for (code, entry) in table {
+            let symbols = match entry {
+                Value::String(symbol) => (symbol.clone(), symbol.clone()),
+                Value::Array(both) => match both.as_slice() {
+                    [Value::String(symbol), Value::String(narrow)] => {
+                        (symbol.clone(), narrow.clone())
+                    }
+                    _ => return Err(not_symbols(code)),
+                },
+                _ => return Err(not_symbols(code)),
+            };
+            out.insert(code.clone(), symbols);
+        }
+    }
+    Ok(out)
 }
 
 fn language(tag: &str) -> String {

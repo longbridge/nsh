@@ -515,6 +515,10 @@ pub struct ViewProps {
     /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
     #[doc(hidden)]
     pub sheet_scroll_handoff: bool,
+    /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
+    /// which takes the context menu of a link inside it on the web.
+    #[doc(hidden)]
+    pub context_menu_trigger: bool,
     /// `windowDrag` (desktops): pressing the view drags the window; `None`
     /// leaves it to the views around it.
     pub window_drag: Option<bool>,

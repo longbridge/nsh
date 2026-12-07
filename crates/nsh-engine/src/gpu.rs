@@ -85,6 +85,11 @@ fn open_device() -> Option<Device> {
             label: Some("nsh GPU views"),
             required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
             required_limits: adapter.limits(),
+            // The default (`Performance`) reserves memory in blocks of 64 MB
+            // and more; a view's buffers and textures rarely fill one, and
+            // drivers that bill a block when it is reserved (Android phones)
+            // count all of it against the app.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         };
         match pollster::block_on(adapter.request_device(&descriptor)) {

@@ -9,6 +9,7 @@ mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod details;
 mod edit_cost;
 mod extensions;
 mod layout_hits;
@@ -98,6 +99,12 @@ fn schema() -> Schema {
     tag.atom = true;
     spec.nodes.push(("tag".into(), tag));
     spec.nodes.push(mention_node("mention", "@"));
+    let details = nsh_base::rich_editor::extensions::ExtensionManager::resolve(vec![
+        nsh_base::rich_editor::extensions::kit::details_kit(),
+    ])
+    .expect("the details extension resolves");
+    spec.nodes
+        .extend(nsh_base::rich_editor::extensions::ExtensionManager::schema_spec(&details).nodes);
     Schema::new(spec).unwrap()
 }
 
@@ -187,6 +194,21 @@ fn start(doc: Value) -> Headless {
 /// (`apple_keyboard`).
 fn start_on(doc: Value, os: Os, apple_keyboard: bool) -> Headless {
     start_with(doc, os, apple_keyboard, Idiom::Desktop)
+}
+
+/// [`start`] with the editor read-only: it shows the document and folds a
+/// `details`, and takes no edit.
+fn start_read_only(doc: Value) -> Headless {
+    start_session(
+        move || {
+            let session = session(doc.clone());
+            session.set_editable(false);
+            session
+        },
+        Os::Linux,
+        false,
+        Idiom::Desktop,
+    )
 }
 
 /// [`start_on`] in `idiom` (a phone: touch selection).

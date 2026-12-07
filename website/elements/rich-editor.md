@@ -684,6 +684,41 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // then dragTo(point) whil
 - `pageNodeRect(pos)` and `posAtPageCoords(point)` answer in page points, the coordinates of `Overlay`'s `anchor` and of pointer events, so a handle sits in the editor's margin as an overlay that follows the block.
 - `dragBlock(pos, point)`, `dragTo(point)` and `endDrag()` move a block with the pointer: the drop line follows it and the drop is one undo step. A handle that also opens a menu on a tap claims the pointer only once it has moved (`onMoveShouldSetResponder`), so the tap keeps its `onPress`; a `Button` takes its own presses and passes the drag no responder.
 
+## Details
+
+`Details` brings a block that folds away: a summary line, and content that is not drawn while it
+is closed (`<details><summary>`, like Notion's toggles). It is not part of `StarterKit`; add it
+yourself:
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "More" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Inside" }] }],
+    },
+  ],
+}));
+```
+
+Three nodes, as Tiptap's Details has them: `details` holds `detailsSummary` (the line, inline
+content edited in place, marks and undo like any text) and `detailsContent` (the blocks it hides,
+a `<div>`).
+
+`open` (default `true`) is the state a block is first drawn in: it reads the document's
+(`<details open>`) and the view keeps the fold from there. A press on the marker, the triangle
+before the summary, opens or closes it. The fold is the view's, not an edit: it is not an undo
+step, does not mark the document changed, and a read-only editor folds too. What a closed block
+does not draw it does not take the caret into — a caret inside one goes to the end of its summary
+line, and a key that would step into it stops at the summary.
+
 ## Tables
 
 `TableKit` brings Tiptap's tables: `RichTable` (Tiptap's `Table`), `RichTableRow`, `RichTableHeader` and
