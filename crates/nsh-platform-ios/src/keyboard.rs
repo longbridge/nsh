@@ -734,7 +734,7 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
     target.input_with(nsh_core::platform::InputModality::Keyboard);
     // The app's shortcuts keep their precedence over the capture, as a
     // UIPress's path does.
-    if crate::keymap::tab_binding_consumes(&target, stroke, view.takes_presses()) {
+    if crate::keymap::tab_binding_consumes(&target, stroke, false, view.takes_presses()) {
         return;
     }
     let captured = captures_tab(view, &target, &stroke);
@@ -758,6 +758,29 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
     if !modifiers.ctrl && !modifiers.alt && !modifiers.cmd {
         tab_focus(view, &target, modifiers.shift);
     }
+}
+
+/// `nshTabKeyCommand:` of a multiline input: Tab and Shift+Tab move the
+/// focus to the next or previous stop, as from a single-line input and as
+/// in a text area on the other backends, instead of `UITextView` typing a
+/// tab character (Option+Tab still types one, as on macOS). The app's
+/// binding for the key runs first, as on a press in the input.
+pub(crate) fn area_tab_command(view: &UIView, command: &UIKeyCommand) {
+    let Some(target) = crate::input::target_of(view) else {
+        return;
+    };
+    if !view.isFirstResponder() {
+        return;
+    }
+    let stroke = Keystroke {
+        key: Key::Tab,
+        modifiers: modifiers_of(command.modifierFlags()),
+    };
+    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if crate::keymap::tab_binding_consumes(&target, stroke, true, false) {
+        return;
+    }
+    tab_from(view, &target, stroke.modifiers.shift);
 }
 
 /// Tab / Shift+Tab from focused view `view`: the focus moves to the next or
