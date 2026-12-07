@@ -708,6 +708,15 @@ impl ClassList {
         self.tracked
     }
 
+    /// Whether any rule writes native stacking. Rows with one can change
+    /// stack rank when moving changes their position or joining a parent
+    /// changes their group and direction.
+    pub(crate) fn may_set_stack_rank(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
+    }
+
     /// Group names this view defines (`""`: an unnamed `group`).
     pub fn groups(&self) -> &[Box<str>] {
         &self.groups
