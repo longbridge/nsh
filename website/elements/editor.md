@@ -904,7 +904,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `deprecatedText` | The text of a `deprecated` diagnostic | Struck through |
 | `whitespace` | The marks of spaces and tabs (`showWhitespaces`) | `·` and `→`, `muted-foreground` at 60 % |
 | `ruler` | The lines of `rulers` | A 1 point line of `border` |
-| `selectionHandle` | The knobs of the handles at the ends of a touch selection | A 10pt dot of `primary` |
+| `selectionHandle` | The knobs of the handles at the ends of a touch selection | A 10pt dot of `primary`; on iOS it ends a 2pt stem along the end's line, of the knob's color |
 | `selectionHandleStart`, `selectionHandleEnd` | The start's knob (above its line) and the end's (below), after `selectionHandle` | |
 | `completionMenu` | The completion list's box | `popover`, a 1pt `border`, rounded, a shadow |
 | `completionItem` | Every item of the list | A row's height, 8pt of padding |

@@ -322,6 +322,19 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 `"clear"` takes less color from the background. Pair it with `backdropFilter` for the blur shown on earlier iOS
 versions and other platforms. The glass follows the view's size and rounded corners.
 
+Glass belongs to no particular container: any view can have it, the window's sidebar as well as the panel of a
+`Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
+`popupClass` / `popupStyle`. A popover that reaches past the window, in a panel of its own on macOS, still takes in
+the window's content behind it. The classes `glass`, `glass-clear` and `glass-none` set `glassEffect` (`"regular"`,
+`"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
+the glass and hides it.
+
+```tsx
+<Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
+  <Text>Shared with 3 people</Text>
+</Sheet>
+```
+
 `glassTintColor` tints that glass on iOS 26 and macOS 26: `null` (or removing the key) restores the system's default.
 An explicit transparent color is a tint, not a reset. It draws nothing without `glassEffect`, and the blur fallback
 on earlier systems is unchanged. Rust accepts static colors directly or a `Signal<Option<AdaptiveColor>>`:
@@ -481,7 +494,7 @@ view()
 
 | Property | Value | Rust |
 |---|---|---|
-| `transitionProperty` | What animates: `"all"`, or names separated by commas: colors (`"colors"`, `"backgroundColor"`, `"borderColor"`, ...), `"opacity"`, `"transform"` (every transform property), `"boxShadow"`, `"borderRadius"` / `"borderWidth"`, `"clip-path"`, `"mask-image"` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_clip_path()`, `.transition_mask()` |
+| `transitionProperty` | What animates: `"all"`, or names separated by commas: colors (`"colors"`, `"backgroundColor"`, `"borderColor"`, ...), `"opacity"`, `"transform"` (every transform property), `"boxShadow"`, `"borderRadius"` / `"borderWidth"`, `"filter"` (lone `blur()` radius), `"clip-path"`, `"mask-image"` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_filter()`, `.transition_clip_path()`, `.transition_mask()` |
 | `transitionDuration` | `300`, `"300ms"`, `"0.3s"` | `.duration(300.0)` |
 | `transitionDelay` | As the duration | `.delay(100.0)` |
 | `transitionTimingFunction` | `"linear"`, `"ease"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"`, `"cubic-bezier(x1, y1, x2, y2)"`, `"spring(stiffness, damping)"`, `"spring(stiffness, damping, mass)"` | `.ease_linear()`, `.ease_in()`, `.ease_out()`, `.ease_in_out()`, `.ease_bezier(x1, y1, x2, y2)`, `.ease_spring(Spring { .. })` |

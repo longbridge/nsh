@@ -209,7 +209,7 @@ column headers and cells, the selected ones said to be selected.
 ### Dragging a range of cells
 
 Enable both `cellSelectable` and `cellRangeSelectable` to drag a rectangle with the mouse. Hold Shift to extend
-from the previous anchor. The table scrolls when the pointer reaches an edge during a drag.
+from the previous anchor, with a press or with the arrow keys, Page Up, Page Down, Home and End. The table scrolls when the pointer reaches an edge during a drag.
 `selectOnModifierPress={false}` still leaves modified presses to the app.
 
 `onSelectionChange` and the ref's `selection()` report `{ row, column, range: { start, end, active? } }`.
@@ -239,6 +239,7 @@ table. Escape gives the keyboard and the focus back. Its columns' resize handles
 | Tab, Shift+Tab | With cells selectable, move to the next or the previous cell, on to the next or previous row; past the ends, and otherwise, move the focus out of the table. |
 | Page Up, Page Down | Move by a page of rows. |
 | Home, End | Move to the first or the last. |
+| Shift with the keys above | With `cellRangeSelectable`, move the far end of a cell range and keep its start, scrolling that end into view; the end stops at the table's edges. |
 | Enter, Return | Activates the focused row (`onRowActivate({ row })`), unless an input or a control inside the table takes the key. |
 | Escape | Clears the selection, then gives the keyboard and the focus back. |
 | Copy shortcut | Puts the selection's text on the clipboard (`copy()`). |
@@ -323,7 +324,8 @@ scroll, however long, changes texts and places only.
 
 `renderCell` draws the cells of the app's own where a column is not just text (a badge, a button). It is called for the
 cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (what the table would show) and `selected`.
-The app looks up its own data by `row`. The views it draws take presses and the pointer as views outside the table do:
+The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
+column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`
 the `group-hover:` classes of the row under the pointer. `renderHeaderCell` draws a title across its cell, told a `DataTableHeaderCell`:
 `column`, `key`, `title`, `sort` (the direction, or none) and `selected`.
@@ -446,7 +448,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `rowSelectable` | `.row_selectable(..)` | `boolean` | `true` | Presses and keys select rows. |
 | `columnSelectable` | `.column_selectable(..)` | `boolean` | `true` | A title's press selects its column, and the horizontal keys move between columns. |
 | `cellSelectable` | `.cell_selectable(..)` | `boolean` | `false` | Presses and keys select cells. |
-| `cellRangeSelectable` | `.cell_range_selectable(..)` | `boolean` | `false` | With `cellSelectable`, enables mouse range drags and Shift extension. |
+| `cellRangeSelectable` | `.cell_range_selectable(..)` | `boolean` | `false` | With `cellSelectable`, enables mouse range drags and Shift extension with a press or the keys. |
 | `selectOnModifierPress` | `.select_on_modifier_press(..)` | `boolean` | `true` | A press with Shift or the command key held selects the row, cell or title. |
 | `selection` | `.selection(..)` | `DataTableSelection` | | What is selected, when the app sets it. |
 | `loopSelection` | `.loop_selection(..)` | `boolean` | `true` | The arrow keys go around the ends. |

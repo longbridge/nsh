@@ -1466,6 +1466,11 @@ pub struct DWriteTextEngine {
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
     /// Bounded LRU/TTL retention set for nodes currently reflowing width.
     hot_reflow: RefCell<HotReflowCache>,
+    /// Test-set clock for hot-reflow touches and sweeps: when set,
+    /// [`layout_at`]'s retention touch stamps this instant and idle sweeps
+    /// compare against it instead of the wall clock, so the bounded-cache
+    /// test is deterministic on slow runners. `None` outside tests.
+    hot_reflow_clock: Cell<Option<Instant>>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -1539,18 +1544,39 @@ impl DWriteTextEngine {
             typographies: RefCell::default(),
             custom: RefCell::new((u64::MAX, None)),
             hot_reflow: RefCell::default(),
+            hot_reflow_clock: Cell::new(None),
         }
     }
 
     fn sweep_hot_reflow(&self) {
         if !self.hot_reflow.borrow().ring.is_empty() {
-            self.hot_reflow.borrow_mut().sweep_expired(Instant::now());
+            // A pinned test clock also drives the sweep: touches stamp the
+            // pinned instant, so judging them against the wall clock would
+            // expire early entries once a slow loop outlasts the TTL.
+            let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
+            self.hot_reflow.borrow_mut().sweep_expired(now);
         }
     }
 
     #[cfg(test)]
     fn sweep_hot_reflow_at(&self, now: Instant) {
         self.hot_reflow.borrow_mut().sweep_expired(now);
+    }
+
+    /// Pins the instant the hot-reflow retention touches stamp and idle
+    /// sweeps compare against (tests): with a clock pinned, `layout_at`'s
+    /// touches share one instant and never expire mid-loop, so laying
+    /// out more nodes than [`MAX_HOT_REFLOW`] stays deterministic even when
+    /// the loop outlasts [`HOT_REFLOW_TTL`] on a slow runner.
+    #[cfg(test)]
+    fn set_hot_reflow_clock(&self, now: Instant) {
+        self.hot_reflow_clock.set(Some(now));
+    }
+
+    /// Releases a clock pinned by [`Self::set_hot_reflow_clock`].
+    #[cfg(test)]
+    fn clear_hot_reflow_clock(&self) {
+        self.hot_reflow_clock.set(None);
     }
 
     /// The height of a line in `style` when it sets no line height, as this
@@ -1679,6 +1705,10 @@ impl DWriteTextEngine {
         let base = t.paragraph_strut_or_first();
         let face = self.face(&base);
         let custom = if face.custom { self.custom() } else { None };
+        let locale_name = t
+            .locale
+            .map(|locale| HSTRING::from(locale.as_str()))
+            .unwrap_or_default();
         // SAFETY: COM calls on live objects with valid strings.
         unsafe {
             let format = self
@@ -1690,7 +1720,7 @@ impl DWriteTextEngine {
                     font_style(base.italic),
                     DWRITE_FONT_STRETCH_NORMAL,
                     base.font_size.0.max(0.1),
-                    &HSTRING::new(),
+                    &locale_name,
                 )
                 .ok()?;
             if let Some(fallback) = &face.fallback
@@ -2574,10 +2604,11 @@ impl DWriteTextEngine {
                     // constraint changed since the previous layout (live window
                     // resize or split-view drag): retain DirectWrite state in
                     // the bounded hot-reflow cache so subsequent drag frames
-                    // reuse the COM layout without rebuilding it.
-                    self.hot_reflow
-                        .borrow_mut()
-                        .touch(&p.transient, Instant::now());
+                    // reuse the COM layout without rebuilding it. The touch
+                    // stamps the pinned test clock when one is set, so the
+                    // bounded-cache test stays deterministic.
+                    let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
+                    self.hot_reflow.borrow_mut().touch(&p.transient, now);
                 } else {
                     // Initial static layout or same-width re-layout: glyph runs
                     // and line metrics are now in `WinLayout`, so drop COM
@@ -2778,7 +2809,12 @@ impl TextEngine for DWriteTextEngine {
         {
             width = width.min(max.max(0.0));
         }
-        Size::new(Points(width.ceil()), Points(height.ceil()))
+        // The width rounds up so a measured width never wraps the text when
+        // laid out at it. The height stays exact: a fractional line height
+        // (22.75) must stack like a View of that height, and layout snaps the
+        // final edges to device pixels (rounding up per label accumulated
+        // 0.25 pt per line, #4717).
+        Size::new(Points(width.ceil()), Points(height))
     }
 
     fn first_baseline(&self, p: &Prepared, width: Points) -> Option<Points> {
@@ -4435,6 +4471,60 @@ mod tests {
             .collect()
     }
 
+    /// An end ellipsis follows no whitespace on any backend (#4681).
+    /// DirectWrite's trimming already ends a line at a word or inside one,
+    /// never after a space ("for the catalogue ..."), so the engine needs no
+    /// cut of its own; this holds it to the rule at every width, whichever
+    /// way the text is aligned.
+    #[test]
+    fn an_end_ellipsis_follows_no_whitespace() {
+        let engine = engine();
+        let source = "Cache layer for the catalogue service and the details of it";
+        let units: Vec<u16> = source.encode_utf16().collect();
+        let mut cut = 0;
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            for max_lines in [1, 2] {
+                for half in 60..=500 {
+                    let width = half as f32 / 2.0;
+                    let mut t = text(&[(source, plain(15.0))]);
+                    t.max_lines = max_lines;
+                    t.ellipsize = EllipsizeMode::Tail;
+                    t.align = align;
+                    let (_, layout) = layout_of(&engine, &t, Some(width));
+                    let l = layout.downcast::<WinLayout>().unwrap();
+                    let at = format!("{align:?}, {max_lines} lines, {width}px");
+                    let Some(line) = l.lines.last() else {
+                        continue;
+                    };
+                    let runs = &l.runs[line.runs.clone()];
+                    let Some(sign) = runs.iter().find(|r| r.sign) else {
+                        // It fits.
+                        continue;
+                    };
+                    cut += 1;
+                    // The last character shown, by its glyphs' clusters.
+                    let shown = runs
+                        .iter()
+                        .filter(|r| !r.sign)
+                        .flat_map(|r| r.indices.iter().copied())
+                        .max()
+                        .expect(&at);
+                    let c = char::from_u32(u32::from(units[shown as usize])).unwrap();
+                    assert!(!c.is_whitespace(), "{at}: the ellipsis follows {c:?}");
+                    // The sign stands against the shown text.
+                    let ink_end = runs
+                        .iter()
+                        .filter(|r| !r.sign)
+                        .map(|r| r.left() + r.width())
+                        .fold(f32::MIN, f32::max);
+                    let gap = sign.left() - ink_end;
+                    assert!(gap.abs() < 1.0, "{at}: a gap of {gap}px before the sign");
+                }
+            }
+        }
+        assert!(cut >= 20, "{cut} cut lines: the widths prove nothing");
+    }
+
     #[test]
     fn families() {
         assert_eq!(family_names(r#"'A\\B', 'A\"B'"#, "X"), [r"A\B", "A\"B"]);
@@ -4601,7 +4691,10 @@ mod tests {
             assert!((l.height.0 - 30.0).abs() < 0.01, "{l:?}");
             assert!((l.y.0 - 30.0 * i as f32).abs() < 0.01, "{l:?}");
         }
-        assert_eq!(size.height, Points((30.0 * lines.len() as f32).ceil()));
+        assert!(
+            (size.height.0 - 30.0 * lines.len() as f32).abs() < 0.01,
+            "{size:?}"
+        );
         // A bigger span only grows its own line.
         let small = plain(14.0);
         let t = text(&[
@@ -4746,7 +4839,24 @@ mod tests {
             (small_first.1 - plain_first.1).abs() < 0.01,
             "baseline: small first {small_first:?}, plain first {plain_first:?}"
         );
-        assert!((plain_first.0 - 23.0).abs() < 0.01, "{plain_first:?}");
+        assert!((plain_first.0 - 22.75).abs() < 0.01, "{plain_first:?}");
+    }
+
+    /// Single-line labels with a fractional line height measure exactly that
+    /// height, so ten of them stack as tall as ten Views of the same height
+    /// instead of 0.25 pt more each (#4717).
+    #[test]
+    fn a_fractional_line_height_is_not_rounded_up() {
+        let engine = engine();
+        let style = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: px(22.75),
+            ..Default::default()
+        };
+        let t = text(&[("A", style)]);
+        let size = engine.measure(&engine.prepare(&t), None);
+        assert!((size.height.0 - 22.75).abs() < 0.01, "{size:?}");
+        assert!((10.0 * size.height.0 - 227.5).abs() < 0.1, "{size:?}");
     }
 
     /// A text's first baseline (what `align-items: baseline` lines it up
@@ -5681,11 +5791,17 @@ mod tests {
         }
         assert_eq!(nodes.iter().filter(|p| p.has_dwrite()).count(), 0);
 
-        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent nodes.
+        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent
+        // nodes. The loop stamps each retention touch with a pinned clock:
+        // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
+        // stamps would let early entries expire before the loop ends.
+        let reflow_clock = Instant::now();
+        engine.set_hot_reflow_clock(reflow_clock);
         for p in &nodes {
             let m = engine.measure(p, Some(px(300.0)));
             let _ = engine.layout(p, m);
         }
+        engine.clear_hot_reflow_clock();
         assert_eq!(
             nodes.iter().filter(|p| p.has_dwrite()).count(),
             MAX_HOT_REFLOW,
@@ -5701,7 +5817,7 @@ mod tests {
         );
 
         // Once quiet past `HOT_REFLOW_TTL`, sweeping releases all remaining layouts.
-        engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+        engine.sweep_hot_reflow_at(reflow_clock + HOT_REFLOW_TTL + Duration::from_millis(1));
         assert_eq!(
             nodes.iter().filter(|p| p.has_dwrite()).count(),
             0,

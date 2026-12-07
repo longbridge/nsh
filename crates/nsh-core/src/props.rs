@@ -462,6 +462,14 @@ pub struct Ripple {
 pub struct ViewProps {
     /// Resolved overlay placement for native grid projection; ordinary views have none.
     pub overlay_anchor: Option<crate::overlay::PlacedAnchor>,
+    /// An anchored overlay the platform shows beyond its root view, in the
+    /// area it gave for that root view's overlays
+    /// ([`crate::Core::set_root_overlay_area`]): a desktop draws it in a
+    /// popup window of its own over its frame, which it keeps in the root
+    /// view's coordinates. Set by the core; the view stays in its root view's
+    /// tree for focus, keys, hit testing and accessibility.
+    #[doc(hidden)]
+    pub beyond_root: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its
@@ -504,6 +512,13 @@ pub struct ViewProps {
     pub pan_activation: Option<PanActivation>,
     /// A vertical pan cooperates with descendant scroll views on iOS.
     pub pan_scroll_handoff: bool,
+    /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
+    #[doc(hidden)]
+    pub sheet_scroll_handoff: bool,
+    /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
+    /// which takes the context menu of a link inside it on the web.
+    #[doc(hidden)]
+    pub context_menu_trigger: bool,
     /// `windowDrag` (desktops): pressing the view drags the window; `None`
     /// leaves it to the views around it.
     pub window_drag: Option<bool>,

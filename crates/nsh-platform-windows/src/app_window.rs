@@ -62,7 +62,7 @@ use crate::{
     compose::Composition,
     input::KeyEvent,
     surface::Surface,
-    view::{Hosted, NshView},
+    view::{Hosted, InvalidateTarget, NshView},
 };
 
 /// The timer that shows a window whose first frame did not come in time.
@@ -178,6 +178,48 @@ pub(crate) fn ids(surface: &Surface) -> Vec<NodeId> {
 /// The native window showing dialog root `id`.
 pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
+}
+
+/// The window F11 takes to full screen or back: the one the key went to
+/// (the window of the surface's input root, or the main window `host` for
+/// the surface's own root), if it can ([`full_screen_eligible`]). Never
+/// another window: F11 in a dialog toggles neither its parent nor a
+/// sibling.
+pub(crate) fn full_screen_target(surface: &Surface, host: HWND) -> Option<HWND> {
+    let id = surface.input_root().id();
+    let hwnd = if id == ROOT_ID {
+        host
+    } else {
+        hwnd_of(surface, id)?
+    };
+    full_screen_eligible(hwnd).then_some(hwnd)
+}
+
+/// Whether F11 or the menu's full screen item
+/// ([`MenuRole::ToggleFullScreen`](nsh_core::desktop::MenuRole)) may take
+/// `hwnd` to full screen: an enabled, shown top-level
+/// window the app lets be resized and maximized (not a dialog, a panel or
+/// a popup, unless the app made it maximizable, nor a window a modal one
+/// disabled). One already in full screen and still shown may always go
+/// back.
+pub(crate) fn full_screen_eligible(hwnd: HWND) -> bool {
+    // SAFETY: plain queries; a window that is gone is neither.
+    let shown = unsafe {
+        IsWindowEnabled(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    };
+    if !shown {
+        return false;
+    }
+    if crate::window::is_full_screen(hwnd) {
+        return true;
+    }
+    crate::window_state::top_level(hwnd)
+        && crate::window::shell(hwnd).is_none_or(|shell| {
+            let attrs = shell.attrs();
+            attrs.resizable && attrs.maximizable && attrs.focusable
+        })
 }
 
 /// Every native window the app currently has open on `surface`.
@@ -385,6 +427,7 @@ pub(crate) fn command(
                 .chrome
                 .app_popup(items.clone(), at.map(|p| (p.x.0, p.y.0))),
         ),
+        DesktopCommand::ClosePopupMenu => crate::chrome::close_app_popup(surface),
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
@@ -414,7 +457,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     let composed = resolved.transparent
-        || resolved.backdrop != Backdrop::None
+        || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
     let hwnd = match crate::window::create_app_window(
@@ -457,7 +500,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         invalid: Cell::new(false),
         painting: Cell::new(false),
         pending_release: Cell::new(false),
-        damage: Default::default(),
+        damage: crate::surface::Damage::new_full(id),
         positioned: Cell::new(false),
         reported: Cell::new(None),
         show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -466,13 +509,14 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         state: Cell::new(None),
     });
     let weak = Rc::downgrade(&window);
-    view.set_invalidate(Rc::new(move |view, rect| {
+    view.set_invalidate(Rc::new(move |target| {
         if let Some(window) = weak.upgrade() {
-            match rect {
-                Some(rect) => window.damage.view_rect(view, rect),
-                None => window.damage.view(view),
+            match target {
+                InvalidateTarget::All => invalidate(&window),
+                InvalidateTarget::View(view) => invalidate_view(&window, view),
+                InvalidateTarget::ViewRect(view, rect) => invalidate_view_rect(&window, view, rect),
+                InvalidateTarget::DetachedRect(rect) => invalidate_detached_rect(&window, rect),
             }
-            request_paint(&window);
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
@@ -665,6 +709,25 @@ fn invalidate(window: &AppWindow) {
     request_paint(window);
 }
 
+/// Asks for `view` and its subtree in `window` to be drawn again.
+fn invalidate_view(window: &AppWindow, view: &NshView) {
+    window.damage.view(view);
+    request_paint(window);
+}
+
+/// Asks for `rect` of `view` in `window` to be drawn again.
+fn invalidate_view_rect(window: &AppWindow, view: &NshView, rect: Bounds<Points>) {
+    window.damage.view_rect(view, rect);
+    request_paint(window);
+}
+
+/// Records the previously painted rectangle of a detached subtree in `window`
+/// and schedules a repaint.
+fn invalidate_detached_rect(window: &AppWindow, rect: crate::view::WindowRect) {
+    window.damage.invalidate_detached_rect(rect);
+    request_paint(window);
+}
+
 /// Asks for `area` (DIPs) of the window of the app's own `hwnd` to be drawn
 /// again: what is drawn there besides its views (its caption buttons).
 /// False when `hwnd` is not one.
@@ -800,7 +863,9 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     };
     let attrs = crate::window::shell(window.hwnd).map(|s| s.attrs());
     let clear = window.composition.is_some()
-        && attrs.is_some_and(|a| a.transparent || a.backdrop != Backdrop::None);
+        && attrs.is_some_and(|a| {
+            a.transparent || crate::shell::system_backdrop(a.backdrop) != Backdrop::None
+        });
     if clear {
         Color::TRANSPARENT
     } else if crate::shell::dark(surface, window.hwnd) {
@@ -876,7 +941,7 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
 }
 
 /// Prepare the newly exposed pixels before the window bounds grow.
-pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
+pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, frameless: bool) {
     let Some(window) = get(surface, id) else {
         return;
     };
@@ -888,7 +953,15 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
     if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
         return;
     }
-    // A normal frameless window's proposed outer rectangle is its client area.
+    if !frameless {
+        // WM_SIZING proposes the outer rectangle. Match the client size
+        // that WM_SIZE will report for the window's current frame.
+        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
+        rect.left += left;
+        rect.top += top;
+        rect.right -= right;
+        rect.bottom -= bottom;
+    }
     let pixels = rect_pixels(rect);
     let current = window.pixels.get();
     if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
@@ -933,7 +1006,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
                 hwnd: window.hwnd,
                 base: window.composition.as_deref(),
                 composition: web.as_deref(),
-                swap: &mut window.swap.borrow_mut(),
+                swap: &window.swap,
                 target_scale: &window.target_scale,
                 size: window.pixels.get(),
                 scale: window.scale.get(),
@@ -951,6 +1024,32 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     if deferred && crate::window::is_paintable(window.hwnd) && window.swap.borrow().is_some() {
         window.invalid.set(true);
     }
+    // Overlays shown beyond it changed with the rest of its tree: their popup
+    // windows draw them.
+    crate::popup::paint(surface);
+}
+
+/// The windows of the app's own whose anchored overlays may show in popup
+/// windows ([`crate::popup`]): each one's dialog root, native window and
+/// root view.
+pub(crate) fn hosts(surface: &Surface) -> Vec<(NodeId, HWND, NshView)> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .filter(|w| !w.closed.get())
+        .map(|w| (w.id, w.hwnd, w.view.clone()))
+        .collect()
+}
+
+/// Whether `f` holds for one of [`hosts`] (its native window and root
+/// view), without collecting them: what each batch asks first.
+pub(crate) fn hosts_any(surface: &Surface, mut f: impl FnMut(HWND, &NshView) -> bool) -> bool {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .any(|w| !w.closed.get() && f(w.hwnd, &w.view))
 }
 
 // --- Policies ---------------------------------------------------------------------------
@@ -1447,7 +1546,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1503,7 +1602,7 @@ mod tests {
 
         let make_window = |surface: &Rc<Surface>, id: NodeId| -> (HWND, NshView) {
             let view = NshView::new(id, ViewKind::Modal);
-            view.set_invalidate(Rc::new(|_, _| {}));
+            view.set_invalidate(Rc::new(|_| {}));
             let attributes = WindowAttributes::default();
             let hwnd = crate::window::create_app_window(
                 surface,
@@ -1532,7 +1631,7 @@ mod tests {
                 invalid: Cell::new(false),
                 painting: Cell::new(false),
                 pending_release: Cell::new(false),
-                damage: Default::default(),
+                damage: crate::surface::Damage::new_full(id),
                 positioned: Cell::new(true),
                 reported: Cell::new(None),
                 show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1755,7 +1854,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1810,7 +1909,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1921,6 +2020,87 @@ mod tests {
         }
         m.end_batch(surface);
         hwnd_of(surface, id).unwrap()
+    }
+
+    /// F11 toggles the window the key went to, and only it: the main
+    /// window while another of the app's is open, that other window, and
+    /// in a dialog nothing (the key goes on to the app), not the dialog's
+    /// disabled parent nor a sibling.
+    #[test]
+    fn f11_toggles_the_window_the_key_went_to() {
+        check_f11(false);
+    }
+
+    /// The same with a menu whose full screen item has F11 too: it does not
+    /// take the key the window's shortcut left to the app.
+    #[test]
+    fn f11_in_a_dialog_is_not_the_menus_either() {
+        check_f11(true);
+    }
+
+    fn check_f11(menu: bool) {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        crate::app::install_shortcuts(&app);
+        let surface = app.surface();
+        if menu {
+            use nsh_core::desktop::{Key, MenuRole, Shortcut};
+            set_menu(
+                surface,
+                "View",
+                MenuRole::ToggleFullScreen,
+                Shortcut::key(Key::F(11)),
+            );
+        }
+        let host = app.hwnd();
+        let other = open_test_window(surface, 7, None);
+        let parent = open_test_window(surface, 8, None);
+        let dialog = open_test_window(surface, 9, Some(8));
+        for hwnd in [host, other, parent, dialog] {
+            // SAFETY: the test's own windows.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let f11 = || crate::input::KeyEvent {
+            vk: 0x7A,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let full = |hwnds: &[HWND]| -> Vec<bool> {
+            hwnds
+                .iter()
+                .map(|&h| crate::window::is_full_screen(h))
+                .collect()
+        };
+        let all = [host, other, parent, dialog];
+        // In the main window (the surface's own root).
+        let main_in = (crate::input::key(surface, f11()), full(&all));
+        let main_out = (crate::input::key(surface, f11()), full(&all));
+        // In another of the app's windows.
+        let (other_in, other_out) = {
+            let _input = enter(surface, 7).unwrap();
+            let other_in = (crate::input::key(surface, f11()), full(&all));
+            (other_in, (crate::input::key(surface, f11()), full(&all)))
+        };
+        // In a dialog, which cannot go full screen.
+        let in_dialog = {
+            let _input = enter(surface, 9).unwrap();
+            let target = full_screen_target(surface, host);
+            // Unhandled: it goes on to the app.
+            (target, crate::input::key(surface, f11()), full(&all))
+        };
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(host) };
+        assert_eq!(main_in, (true, vec![true, false, false, false]));
+        assert_eq!(main_out, (true, vec![false; 4]));
+        assert_eq!(other_in, (true, vec![false, true, false, false]));
+        assert_eq!(other_out, (true, vec![false; 4]));
+        assert_eq!(in_dialog, (None, false, vec![false; 4]));
     }
 
     #[test]
@@ -2327,34 +2507,47 @@ mod tests {
     /// The application menu of `surface`: a File menu whose one item is
     /// Close, with Ctrl+W.
     fn set_file_menu(surface: &Rc<Surface>) {
+        use nsh_core::desktop::{Key, MenuRole, Shortcut};
+        let ctrl_w = Shortcut {
+            ctrl: true,
+            ..Shortcut::key(Key::Char('w'))
+        };
+        set_menu(surface, "File", MenuRole::Close, ctrl_w);
+    }
+
+    /// The application menu of `surface`: a menu `label` whose one item has
+    /// `role` and `shortcut`.
+    fn set_menu(
+        surface: &Rc<Surface>,
+        label: &str,
+        role: nsh_core::desktop::MenuRole,
+        shortcut: nsh_core::desktop::Shortcut,
+    ) {
         use nsh_core::{
-            desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut},
+            desktop::{MenuAction, MenuItem},
             keymap::When,
         };
-        let close = MenuItem::Action(MenuAction {
+        let item = MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: Some(Shortcut {
-                ctrl: true,
-                ..Shortcut::key(Key::Char('w'))
-            }),
+            shortcut: Some(shortcut),
             enabled: true,
             checked: None,
-            role: Some(MenuRole::Close),
+            role: Some(role),
             when: When::Auto,
             icon: None,
             symbol: None,
             destructive: false,
         });
-        let file = MenuItem::Submenu {
-            label: "File".into(),
+        let menu = MenuItem::Submenu {
+            label: label.into(),
             enabled: true,
-            items: vec![close],
+            items: vec![item],
             icon: None,
             symbol: None,
             inline: false,
         };
-        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![file].into())));
+        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![menu].into())));
     }
 
     /// The menu bar `hwnd` shows (null for none).
@@ -2474,6 +2667,7 @@ mod tests {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             };
             assert!(crate::chrome::shortcut(surface, &ctrl_w));
         }
@@ -2607,6 +2801,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
         let scrolled = {
             let _input = enter(surface, 7);
@@ -2675,7 +2870,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Opened),
@@ -2821,5 +3016,77 @@ mod tests {
         })
         .join()
         .expect("isolated dialog owner test thread panicked");
+    }
+
+    #[test]
+    fn window_frame_releases_swap_borrow_before_items_placed() {
+        use std::rc::Weak;
+
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        struct ProbeHosted {
+            window: Weak<AppWindow>,
+            swap_unborrowed: Rc<Cell<Option<bool>>>,
+        }
+        impl crate::view::Hosted for ProbeHosted {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn placed(&self, _rect: Option<RECT>) {
+                let unborrowed = self
+                    .window
+                    .upgrade()
+                    .is_some_and(|w| w.swap.try_borrow_mut().is_ok());
+                self.swap_unborrowed.set(Some(unborrowed));
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let sec_hwnd = open_test_window(surface, 96, None);
+        let sec = get(surface, 96).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        sec.positioned.set(true);
+        sec.pixels.set((200, 140));
+        sec.view.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(200.0), Points(140.0)),
+        );
+
+        let swap_unborrowed = Rc::new(Cell::new(None));
+        let host = NshView::new(97, ViewKind::View);
+        host.insert_before(&sec.view, None);
+        host.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(10.0), Points(10.0)),
+            Size::new(Points(60.0), Points(40.0)),
+        );
+        host.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(ProbeHosted {
+                window: Rc::downgrade(&sec),
+                swap_unborrowed: swap_unborrowed.clone(),
+            }),
+            rect: Bounds::new(
+                nsh_core::Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(60.0), Points(40.0)),
+            ),
+        });
+
+        // SAFETY: show test window without stealing focus.
+        let _ = unsafe { ShowWindow(sec_hwnd, SW_SHOWNOACTIVATE) };
+        if let Some(chain) = sec.swap.borrow().as_ref() {
+            let _ = chain.wait_ready();
+        }
+        sec.damage.whole();
+        paint(surface, &sec);
+        assert_eq!(
+            swap_unborrowed.get(),
+            Some(true),
+            "window_frame must drop its swap borrow before calling items_placed"
+        );
+
+        close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

@@ -113,6 +113,11 @@ Rust crate 的应用（`nsh.json` 的 `"rust"`）以同样的方式，在 NSH �
 （`nsh.json` 的 `"root"`，[用 Rust 开发](./rust.md)）中，`open(".")` 启动它的根组件。加上 `--release` 会以
 `cargo test --release` 运行其 crate 测试，以优化模式（`--release`）构建无界面运行器和开发宿主，并对被测应用 bundle 压缩代码、去掉调试信息。
 
+### 测试覆盖率
+
+运行 `nsh test --coverage`，报告会写入应用目录下的 `.nsh/coverage/lcov.info`。报告只统计行和函数，
+而且只统计测试或测试所打开的应用实际加载的模块。覆盖率仅适用于无界面测试。具体范围见 [覆盖率选项](./cli.md#覆盖率)。
+
 ### 分组与准备测试
 
 `describe`、各个钩子和 `test` 的变体与 Jest 的用法一致：
@@ -224,7 +229,8 @@ await app.press("Sign out");
 expect(saved).toEqual([["token", null]]);
 ```
 
-参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。
+参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。使用 `--target` 时测试文件本身在 `nsh` 里运行，不在宿主里，所以它可以导入
+应用的原生模块，但不能调用：这些导出是占位，一用就抛错。要用这个模块，请通过 `open` 启动的应用。
 
 键对应一个导出或它自身的成员，例如类的静态方法：实例沿用类的方法，`#[class]` 导出的值替身会整个替换这个类。对不上任何导出或成员的键会被跳过，并在日志中给出警告。
 
@@ -257,6 +263,7 @@ const app = await open("./App.tsx", {
     "GET https://api.example.com/todos/*": { status: 404 },
     "GET https://api.example.com/sync": { error: "offline" },
     "GET https://api.example.com/slow": { body: "done", delay: 2000 },
+    "GET https://api.example.com/events": { body: "data: 1\n\n", parts: [{ body: "data: 2\n\n", delay: 5000 }], open: true },
   },
 });
 await app.press("Add");
@@ -299,6 +306,8 @@ fn adds_a_todo_on_the_server() {
 | `body` | 空 | 字符串，或者作为 JSON 发送的值（`headers` 未指定时带上 `content-type: application/json`）。 |
 | `error` | 无 | 请求改为以这条消息失败，就像设备离线时那样。 |
 | `delay` | 0 | 响应需要的时间，单位为毫秒；步骤不会等它，`waitFor` 会。在手动时钟上，时钟走过这段时间后响应才到达。 |
+| `parts` | 无 | 响应体后续的各部分，每部分是 `{ body, delay }`：一个字符串，在前一部分（先是 `body`）之后 `delay` 毫秒发送，和 `delay` 一样按应用的时钟计时。应用把每部分读作响应体流的一个分块，所以测试可以把一行或一条消息拆到两个部分里。带 `error` 的响应不发送任何部分。 |
+| `open` | `false` | 最后一部分之后响应体不结束：响应保持打开，直到应用中止请求，或测试结束、应用关闭。步骤不会等它。 |
 
 路由的函数接收请求（`method`、`url`、`headers`，以及文字形式的 `body`），在测试文件中运行，所以可以统计请求次数，或者根据
 测试准备好的数据作答。函数抛出异常时，请求失败，发出该请求的步骤也随之失败。`app.requests()` 以同样的形式按顺序列出应用发出的请求。
@@ -340,13 +349,23 @@ fn autosaves() {
 ```
 
 响应带 `delay` 的 `StubNetwork` 用 `.with_clock(clock.clone())` 跟随手动时钟。下面是 `nsh test` 的步骤；`Headless` 都有对应的方法
-（`run_for`、`fast_forward`、`set_system_time`）。
+（`run_for`、`fast_forward`、`set_system_time`、`pause_clock`、`resume_clock`）。
 
 | 步骤 | 说明 |
 |---|---|
-| `await app.clock.runFor(ms)` | 把时钟推进 `ms` 毫秒，每次一个显示帧：定时器、`requestAnimationFrame`、原生动画和延迟的响应在到期时按顺序执行，各自在自己的时刻；应用空闲后 resolve。 |
+| `await app.clock.runFor(ms)` | 把时钟推进 `ms` 毫秒，每次一个显示帧：定时器、`requestAnimationFrame`、原生动画和延迟的响应在到期时按顺序执行，各自在自己的时刻；推进途中发出的请求，会等路由函数给出响应，响应在请求发出的时刻执行；应用空闲后 resolve。 |
 | `await app.clock.fastForward(ms)` | 一次把时钟推进 `ms` 毫秒，就像设备从睡眠中醒来：期间到期的定时器各执行一次。 |
 | `app.clock.setSystemTime(time)` | 把墙上时间（`Date.now()`、`new Date()`）设为某个 `Date` 或毫秒数，不触发任何定时器。 |
+| `app.clock.pause()` | 从此只有 `runFor`、`fastForward` 和手势（按其本身耗费的时间：长按的按住时长、拖动的各帧）推进时钟。其他步骤只执行当前时刻已到期的内容，时钟保持不动：应用请求的帧要等到下一次推进，原生动画停在当前值。`wait`、`waitFor` 和 `waitUntil` 只按真实时间等待，超时即 reject。目前仅支持无头运行。 |
+| `app.clock.resume()` | 恢复 `pause()` 之前的行为：应用在动画时，步骤和等待会再次推进时钟。 |
+
+测试打开的应用运行在手动时钟上时，测试里的 `performance.now()` 读取的是和应用相同的时钟（有多个这样的应用时，取最新打开的那个）：
+即应用启动后时钟推进的毫秒数，不取整，与应用自己的 `performance.now()` 相同，就像 `tokio::time::Instant::now()` 读取暂停后的运行时时间一样。
+请在测试运行时读取它，而不是在测试文件的顶层读取：测试里的 `performance.now()` 在顶层代码运行之后才设置好，所以在顶层保存了 `performance` 或 `performance.now` 的文件（`const now = performance.now`）读取的仍是系统时间。测试里的 `Date` 和 `performance.timeOrigin` 仍是系统时间。
+所以在 `pause()` 之后，`await app.clock.runFor(500 - performance.now())` 会到达应用打开后的 500 毫秒。
+目前仅支持无头运行：使用 `--target` 时，只要这样的应用还开着，`performance.now()` 就会抛出 `ERR_NSH_TEST_UNSUPPORTED`。
+在 Rust 中，保留交给 `EngineConfig::clock` 的 `Clock` 的一个克隆（`config.clock = clock.clone()`）：在 `Headless::start` 之前取 `let opened = clock.now();`，
+`clock.now() - opened` 就是时钟推进了多少。
 
 `Date`、`performance.now()` 和 `Intl` 的默认日期都跟随这个时钟。步骤不再等待正在进行的内容：只要应用在请求帧或有原生
 动画在运行，帧就一帧接一帧地立即到来，每帧在时钟上相隔一帧的时间（1/60 s）；300 ms 的转场只需几毫秒，期间到期的
@@ -424,6 +443,7 @@ fn autosaves() {
 | `await app.fake(name, method, args?)` | 按名称调用原生模块在无界面运行中代替设备的模拟实现，`args` 是一个数组，应用静止后 resolve 为它的 JSON 回答。模拟实现有哪些方法由模块自己的文档说明：`nsh-extra` 的语音识别器是 `"nsh-extra/speech"`（[`Speech`](./nshm.md#speech)：`app.fake("nsh-extra/speech", "hear", ["hello"])` 代替用户说话），分享面板是 `"nsh-extra/share"`（[`Share`](./nshm.md#share)：`app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` 代替用户作答）。仅限无界面运行。 |
 | `app.audio()` | 应用对扬声器发出的请求（`Sound`、`AudioPlayer`），按顺序：`command`（`"load"`、`"play"`、`"stop"`、`"unload"`、`"open"`、`"preload"`、`"resume"`、`"pause"`、`"seek"`、`"set"`、`"close"`）、`src`，以及适用时的 `volume`、`rate`、`position`。仅限无界面运行。 |
 | `app.endAudio()` | 正在播放的播放器播到结尾（`end`；循环的从头再播）。仅限无界面运行。 |
+| `app.workCounts()` | 应用自打开以来做的工作：`ops`（应用代码发出的操作数）、`commits` 及其 `mountItems`、`layouts`（重新布局的视图数）和 `textMeasures`（重新测量的文本数）。每一项只增不减，只由应用和测试步骤决定；见[把工作量写成断言](#把工作量写成断言)。仅限无界面运行。 |
 | `app.clipboard()` | 剪贴板当前的文字，没有时为 `null`。 |
 | `app.clipboardItem()` | 剪贴板当前的条目 `{ text, html? }`（`Clipboard.write`；只有文字时没有 `html`），没有时为 `null`。仅无头测试。 |
 | `app.requests()` | 应用发出的请求，按顺序排列：`method`、`url`、`headers`、`body`。 |
@@ -452,8 +472,9 @@ fn autosaves() {
 步骤会等到应用连续 100 ms 没有渲染、没有正在运行的、会自行结束的原生动画，并且（`--target macos` 或 `linux` 时）应用打开的窗口都已显示出来（对一直在渲染的应用最多等 2 s；在手动时钟上，同时最多等应用时间的 2 s）后才 resolve，所以下一行
 代码运行时，这一步带来的变化已经在屏幕上；之后才出现的内容（响应、定时器）用 `waitFor` 等待。在手动时钟上，步骤不等这
 100 ms：应用一旦跑完这一步和当前时钟时间带来的全部工作（此刻到期的定时器、promise、立即应答的桩响应），且不再需要帧，步骤
-就 resolve（仍有请求在途时除外），所以手动时钟上的测试在步骤之间没有停顿。由其他线程应答的结果（`nsh/host` 调用、
-文件读取、Rust 任务在线程上做的工作）在步骤 resolve 之后才到，用 `waitFor` 等待它显示的内容。无限循环的动画（比如加载
+就 resolve（仍有请求在途时除外），所以手动时钟上的测试在步骤之间没有停顿。应用正在读取的打包文件（`fetch("asset:/…")`）
+会被等待，最多 2 s。由其他线程应答的结果（`nsh/host` 调用、应用自己的文件读写、Rust 任务在线程上做的工作）在步骤
+resolve 之后才到，用 `waitFor` 等待它显示的内容。无限循环的动画（比如加载
 指示器）在后台持续运行，步骤和 `waitFor` 照常进行，就像浏览器测试中的无限 CSS 动画一样。选择器没有匹配到任何视图
 （错误信息会列出屏幕上的文字）、应用在此期间抛出了异常，或者应用请求了只有真实平台才能回答的内容时，步骤会 reject，
 测试随之失败。
@@ -467,7 +488,7 @@ fn autosaves() {
 | `ERR_NSH_TEST_COVERED` | `press` 指向的视图上面盖着另一个视图，手指按在那里会按到它（盖住按钮的浮层、滚到底栏下面的行、盖住视图的选区编辑菜单）。 |
 | `ETIMEDOUT` | `waitFor` 或 `waitUntil` 超时，或者应用在 `open` 之后没有渲染任何内容。 |
 | `ERR_NSH_TEST_NO_BACK` | `back()` 没有可以返回的地方。 |
-| `ERR_NSH_TEST_UNSUPPORTED` | 使用 `--target` 时，`open` 收到了目标平台无法满足的选项：iOS 和 Android 上的 `width` 或 `height`、桌面或 web 上的手机 `platform`、iOS 或 Android 上的桌面平台或另一种手机的 `platform`、`host.handlers`、`modules`、`url`、`reservedRegions`。消息会指出是哪一个。不使用 `--target web` 时的 `forward()` 也是如此。 |
+| `ERR_NSH_TEST_UNSUPPORTED` | 使用 `--target` 时，`open` 收到了目标平台无法满足的选项：iOS 和 Android 上的 `width` 或 `height`、桌面或 web 上的手机 `platform`、iOS 或 Android 上的桌面平台或另一种手机的 `platform`、`host.handlers`、`modules`、`url`、`reservedRegions`。消息会指出是哪一个。不使用 `--target web` 时的 `forward()` 也是如此；使用 `--target` 时，测试用 `clock` 打开的应用还开着时，测试里的 `performance.now()` 也是如此。 |
 
 ```tsx
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
@@ -587,7 +608,7 @@ nsh test tests/form.test.tsx --target macos   # 只运行一个文件
 窗口按视口大小打开（除非 `open` 指定，否则为 390 × 844），并且不会超出屏幕（在 macOS 上，`setViewport` 改变大小后窗口也不会超出屏幕；比屏幕还大时，左上角留在屏幕内）；在 iOS 和 Android 上，应用以设备的尺寸占满屏幕。在 macOS、Windows、GPUI 和 Linux 上，应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里，步骤的点击、按键和快捷键直接发给这些窗口（`--foreground` 让它们成为当前活跃的应用）。应用以目标平台运行（`platform.os`）。
 手动 `clock` 和 headless 时一样：`app.clock.runFor`、
 `fastForward` 和 `setSystemTime` 立即推进应用的时间（计时器、每隔一帧的 `requestAnimationFrame`、`Date`），`app.wait(ms)`、`waitFor` 和 `waitUntil` 也会推进它；
-平台每显示一帧，时钟前进一帧（1/60 秒），所以应用在动画时时间照常流逝。平台自身的动画和路由的 `delay` 按真实时间进行。应用的请求和 headless
+平台每显示一帧，时钟前进一帧（1/60 秒），所以应用在动画时时间照常流逝。平台自身的动画、路由的 `delay` 及其 `parts` 的延迟按真实时间进行。应用的请求和 headless
 时一样交给测试：由 `network` 路由应答，没有路由匹配的请求会失败，`"live"` 则放行到 host 的真实网络；`app.requests()` 列出全部请求。
 使用 `"live"` 时，socket 和 WebSocket 在 host 的网络上连接，否则和 headless 时一样被拒绝。
 `storage` 在应用启动时就已写入应用存储，`app.storage()` 从应用中读取。`open` 给出的 `locale`、`localeSettings` 列出的语言与地区设置、`reducedMotion` 和 `safeArea`（包括取默认值时）不随平台上报的值变化，给出的 `colorScheme` 会切换系统外观（`"light"` 也一样），没有给出的则沿用平台自己的；
@@ -779,6 +800,23 @@ perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 24 nodes
 单次运行的耗时很大程度上取决于 CPU 的频率状态（刚从空闲中唤醒的机器会比较慢）。请在同一台机器上比较多次运行，取多次
 运行中的最小值，并且更多地相信操作数和 item 数，而不是微秒数。
 
+### 把工作量写成断言
+
+`app.workCounts()` 在测试运行时读取 `--trace` 关注的那些计数，让测试把一个步骤的工作量固定下来。这些计数在每台机器、
+每次运行上都相同，耗时则不然。一个步骤的工作量是前后两次读数之差：
+
+```tsx
+const before = app.workCounts();
+await app.press("id:recolor");
+const after = app.workCounts();
+// 换一种颜色，不重新布局任何视图，也不测量任何文本。
+expect(after.layouts - before.layouts).toBe(0);
+expect(after.textMeasures - before.textMeasures).toBe(0);
+expect(after.mountItems - before.mountItems).toBe(1);
+```
+
+在 Rust 中，`Headless::work_counts` 返回同样的计数（`nsh_core::WorkCounts`）。
+
 ### 滚动
 
 ```rust
@@ -805,7 +843,8 @@ perf commit: 55 ops, 1667µs (list js 771µs), 46 mount items, 414 nodes
 ### 在 CI 中
 
 无界面测试不需要设备或显示器，因此可以在 Linux runner 上运行：Rust 应用的测试用 `cargo test`，`nsh test` 则只需要 CLI。只要有测试
-失败，两者都以非零退出码退出：测试本身失败、应用无法构建或什么都没渲染、应用在某一步中抛出异常，都算失败。
+失败，两者都以非零退出码退出：测试本身失败、应用无法构建或什么都没渲染、应用在某一步中抛出异常、应用的引擎因 panic
+而停止（失败信息给出 panic 的内容和位置，该应用之后的步骤立即失败），都算失败。
 
 ```yaml
 # .github/workflows/test.yml

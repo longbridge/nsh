@@ -135,6 +135,13 @@ pub struct Renderer {
     /// a later write cannot overtake a draw that samples the same texture.
     #[cfg(target_vendor = "apple")]
     submitter: OnceLock<Option<mpsc::Sender<Submit>>>,
+    /// Android: the instance and adapter the device came from, which make
+    /// and configure the surfaces of views shown on `TextureView`s
+    /// ([`ShaderView::show_on_window`]).
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    adapter: wgpu::Adapter,
 }
 
 /// Work for the submitting thread ([`Renderer::submitter`]).
@@ -241,7 +248,7 @@ impl Renderer {
                 ..Default::default()
             })) {
                 Ok((device, queue)) => {
-                    opened = Some((adapter, device, queue));
+                    opened = Some((instance, adapter, device, queue));
                     break;
                 }
                 Err(e) => {
@@ -253,7 +260,7 @@ impl Renderer {
                 }
             }
         }
-        let Some((adapter, device, queue)) = opened else {
+        let Some((_instance, adapter, device, queue)) = opened else {
             let e = last.unwrap_or_default();
             log::warn!("shaders: {e}; shader views draw nothing");
             NO_GPU.store(true, Ordering::Relaxed);
@@ -335,6 +342,10 @@ impl Renderer {
             worker: OnceLock::new(),
             #[cfg(target_vendor = "apple")]
             submitter: OnceLock::new(),
+            #[cfg(target_os = "android")]
+            instance: _instance,
+            #[cfg(target_os = "android")]
+            adapter,
         })
     }
 
@@ -828,6 +839,8 @@ pub struct ShaderView {
     dirty: bool,
     /// The last [`Self::render`] found its pipeline compiling.
     compiling: bool,
+    /// Last fill source installation whose refusal the backend was told of.
+    refused_revision: u64,
     bindings: Option<Bindings>,
     /// Where its frames go, and the last one read back.
     frames: FrameTarget,
@@ -1237,6 +1250,38 @@ impl ShaderView {
         }
     }
 
+    /// Android: renders its frames into `window` (an `ANativeWindow` of a
+    /// `TextureView`'s `SurfaceTexture`, which the caller keeps alive while
+    /// it is set) and presents them there, with no read-back; `None` reads
+    /// them back again. `false` when no surface could be made on it, which
+    /// leaves it reading frames back. The next [`Self::render`] renders.
+    ///
+    /// # Safety
+    ///
+    /// `window` must stay valid until it is replaced or the view dropped.
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        renderer: &Renderer,
+        window: Option<std::ptr::NonNull<std::ffi::c_void>>,
+    ) -> bool {
+        self.dirty = true;
+        match window {
+            // SAFETY: as the caller promises.
+            Some(window) => unsafe { self.frames.show_on_window(&renderer.instance, window) },
+            None => {
+                self.frames.drop_window();
+                true
+            }
+        }
+    }
+
+    /// Android: whether its frames go to a window ([`Self::show_on_window`]).
+    #[cfg(target_os = "android")]
+    pub fn on_window(&self) -> bool {
+        self.frames.on_window()
+    }
+
     /// Windows: the texture of the last frame collected, while its frames go
     /// to textures ([`Self::show_on_surfaces`]): premultiplied BGRA pixels,
     /// the size of the box and its overflow. A new one each time
@@ -1271,6 +1316,17 @@ impl ShaderView {
     /// `true` when [`Self::frame`] is new or cleared. `now` is the frame
     /// clock's time.
     pub fn render(&mut self, renderer: &Renderer, now: Instant) -> bool {
+        self.render_with_refusal(renderer, now, &mut |_| {})
+    }
+
+    /// Renders as [`Self::render`] does. The first time the device refuses a
+    /// mounted fill's pipeline, reports that source installation to the backend.
+    pub fn render_with_refusal(
+        &mut self,
+        renderer: &Renderer,
+        now: Instant,
+        refused: &mut dyn FnMut(u64),
+    ) -> bool {
         let Some(layer) = self.layer.clone() else {
             return false;
         };
@@ -1297,27 +1353,17 @@ impl ShaderView {
         }
         // On surfaces where asked and possible (else read back); none free:
         // the frame is skipped.
+        #[cfg(target_os = "android")]
+        self.frames
+            .configure_window(&renderer.adapter, &renderer.device, width, height);
         let Some(format) =
             self.frames
                 .surface_format(&renderer.device, renderer.format, width, height)
         else {
             return collected;
         };
-        let pipeline = match renderer.pipeline(&layer, format) {
-            Pipeline::Ready(pipeline) => {
-                self.compiling = false;
-                pipeline
-            }
-            Pipeline::Refused => {
-                self.compiling = false;
-                self.dirty = false;
-                return collected;
-            }
-            // Still due: rendered once the worker has it.
-            Pipeline::Compiling => {
-                self.compiling = true;
-                return collected;
-            }
+        let Some(pipeline) = self.ready_pipeline(renderer.pipeline(&layer, format), refused) else {
+            return collected;
         };
         // None free: the GPU is behind, skip this frame.
         let Some(destination) =
@@ -1389,6 +1435,30 @@ impl ShaderView {
         self.dirty = false;
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         self.frames.collect() || collected
+    }
+
+    fn ready_pipeline(
+        &mut self,
+        pipeline: Pipeline,
+        refused: &mut dyn FnMut(u64),
+    ) -> Option<Arc<wgpu::RenderPipeline>> {
+        self.compiling = matches!(pipeline, Pipeline::Compiling);
+        match pipeline {
+            Pipeline::Ready(pipeline) => Some(pipeline),
+            Pipeline::Compiling => None,
+            Pipeline::Refused => {
+                self.dirty = false;
+                if let Some(layer) = &self.layer
+                    && layer.role == ShaderRole::Fill
+                    && layer.source_revision != 0
+                    && self.refused_revision != layer.source_revision
+                {
+                    self.refused_revision = layer.source_revision;
+                    refused(layer.source_revision);
+                }
+                None
+            }
+        }
     }
 
     /// The frame's size in pixels: the box and the overflow around it, at
@@ -1533,6 +1603,44 @@ mod tests {
         let layer = ShaderLayer::new(Shader::compile(source).unwrap(), &values, &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
         Arc::new(layer)
+    }
+
+    #[test]
+    fn a_refused_pipeline_reports_once_per_mounted_fill_source() {
+        fn lookup(view: &mut ShaderView, pipeline: Pipeline) -> Option<u64> {
+            let mut revision = None;
+            assert!(
+                view.ready_pipeline(pipeline, &mut |r| revision = Some(r))
+                    .is_none()
+            );
+            revision
+        }
+
+        let source = "struct Uniforms { x: f32 }\nfn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x); }";
+        let fill = |revision, x| {
+            let mut layer = layer(source, &[("x", UniformValue::Number(x))]);
+            Arc::make_mut(&mut layer).source_revision = revision;
+            Some(layer)
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(1, 0.0));
+        assert_eq!(lookup(&mut view, Pipeline::Compiling), None);
+        assert_eq!(lookup(&mut view, Pipeline::Refused), Some(1));
+        view.set_layer(fill(1, 1.0));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), None);
+
+        let mut other = ShaderView::default();
+        other.set_layer(fill(2, 0.0));
+        assert_eq!(lookup(&mut other, Pipeline::Refused), Some(2));
+        view.set_layer(None);
+        view.set_layer(fill(3, 0.0));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), Some(3));
+
+        let mut effect = layer(source, &[]);
+        Arc::make_mut(&mut effect).role = ShaderRole::Effect;
+        Arc::make_mut(&mut effect).source_revision = 4;
+        view.set_layer(Some(effect));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), None);
     }
 
     /// Renders until a frame comes back (the GPU answers within a second).

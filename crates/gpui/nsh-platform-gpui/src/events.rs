@@ -114,6 +114,12 @@ fn cursor_style(c: Cursor) -> CursorStyle {
         Cursor::ResizeNs => CursorStyle::ResizeUpDown,
         Cursor::ResizeNwse => CursorStyle::ResizeUpLeftDownRight,
         Cursor::ResizeNesw => CursorStyle::ResizeUpRightDownLeft,
+        Cursor::ResizeColumn => CursorStyle::ResizeColumn,
+        Cursor::ResizeRow => CursorStyle::ResizeRow,
+        Cursor::ResizeUp => CursorStyle::ResizeUp,
+        Cursor::ResizeDown => CursorStyle::ResizeDown,
+        Cursor::ResizeLeft => CursorStyle::ResizeLeft,
+        Cursor::ResizeRight => CursorStyle::ResizeRight,
         Cursor::Wait | Cursor::Progress | Cursor::Help => CursorStyle::Arrow,
         Cursor::Hidden => CursorStyle::Arrow,
     }

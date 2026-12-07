@@ -474,6 +474,69 @@ test('a run in a taller line gets a line box that tall around the same baseline'
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('the line baselines a batch places runs at are measured in one layout, at the font the engine measured', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-line-batch-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, defineClass };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><style>body { margin:0; } .nsh-run { position:absolute; white-space:pre; }</style><script type="module">
+      import { Player, defineClass } from '${module}';
+      try {
+        const player = Object.create(Player.prototype);
+        player.styleClass = (name) => name;
+        player.metricsCache = new Map();
+        player.measure = document.createElement('canvas').getContext('2d');
+        // Run styles as the engine writes them: its font, then what the
+        // font shorthand cannot say, then a line box as tall as the font.
+        const font = '400 20px Arial, sans-serif';
+        const [ascent, descent] = player.domMetrics(font);
+        defineClass('nsh-test-plain', 'font:' + font + ';line-height:' + (ascent + descent) + 'px;');
+        defineClass('nsh-test-tabular', 'font:' + font + ';font-variant-numeric:tabular-nums;line-height:' + (ascent + descent) + 'px;');
+        player.metricsCache.clear();
+        let probes = 0;
+        const probeRuns = player.probeRuns;
+        player.probeRuns = function (lines) { probes++; return probeRuns.call(this, lines); };
+        const el = document.createElement('div');
+        el._animation = {};
+        el.style.cssText = 'position:absolute;left:0;top:0';
+        document.body.append(el);
+        const baseline = (span) => {
+          const mark = document.createElement('i');
+          mark.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+          span.append(mark);
+          const y = mark.getBoundingClientRect().top;
+          mark.remove();
+          return y;
+        };
+        // [x, y, text, style, start, parts, after, lineHeight]
+        const styles = ['nsh-test-plain', 'nsh-test-tabular'];
+        const runs = [];
+        for (const height of [40, 33.75, 18]) for (const style of [0, 1]) runs.push([0, 10, '12', style, 0, null, null, height]);
+        player.measureBatchBaselines([['t', 1, 0, 0, 0, 0, runs, styles]]);
+        if (probes !== 1) throw Error('probe layouts: ' + probes);
+        // The font's own ascent is the one the engine measured with.
+        if (player.metricsCache.get(font)?.[0] !== ascent) throw Error('ascent ' + player.metricsCache.get(font) + ', not ' + ascent);
+        player.replaceRuns(el, 0, 0, [[0, 10, '12', 0, 0, null, null]], styles, null, null);
+        const own = baseline(el.querySelector('.nsh-run'));
+        if (own !== 10 + ascent) throw Error('own baseline ' + own + ', not ' + (10 + ascent));
+        for (const run of runs) {
+          player.replaceRuns(el, 0, 0, [run], styles, null, null);
+          const span = el.querySelector('.nsh-run');
+          if (span.getBoundingClientRect().height !== run[7]) throw Error(run[7] + ': box ' + span.getBoundingClientRect().height);
+          if (baseline(span) !== own) throw Error(run[7] + '/' + run[3] + ': baseline ' + baseline(span) + ', not ' + own);
+        }
+        if (probes !== 1) throw Error('placing measured again: ' + probes);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-cluster-spacing-'));
   try {

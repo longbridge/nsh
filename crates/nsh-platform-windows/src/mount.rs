@@ -25,11 +25,24 @@ impl Views {
         self.0.borrow().get(&id).cloned()
     }
 
+    /// The live shader views (including the root for a screen effect) at
+    /// device readiness. None if an outer callback still borrows the tree;
+    /// the caller installs nothing until the whole snapshot can be taken.
+    pub(crate) fn try_shader_views(&self) -> Option<Vec<NshView>> {
+        let mut shaders = Vec::new();
+        for view in self.0.try_borrow().ok()?.values() {
+            if view.try_state_mut()?.shader.is_some() {
+                shaders.push(view.clone());
+            }
+        }
+        Some(shaders)
+    }
+
     fn insert(&self, id: NodeId, view: NshView) {
         self.0.borrow_mut().insert(id, view);
     }
 
-    fn remove(&self, id: NodeId) -> Option<NshView> {
+    pub(crate) fn remove(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow_mut().remove(&id)
     }
 
@@ -93,6 +106,8 @@ impl Mounter {
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        // Overlays shown, moved or gone: their popup windows follow.
+        crate::popup::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {
@@ -498,6 +513,11 @@ impl Mounter {
             Command::InsertText(text) => {
                 if let Some(view) = view {
                     crate::text_input::insert_text(view, text);
+                }
+            }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
                 }
             }
             Command::ScrollTo { y, .. } if view.is_some_and(|v| v.kind() == ViewKind::Input) => {

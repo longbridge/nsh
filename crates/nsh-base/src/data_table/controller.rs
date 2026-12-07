@@ -574,6 +574,17 @@ impl Dt {
         })
     }
 
+    /// A hash of every field of `row`, the ones no column shows too: what
+    /// `renderCell` may read of the app's data (tracked).
+    pub(crate) fn row_hash(&self, row: usize) -> u64 {
+        let Some(at) = row.checked_sub(self.props.data_start.get() as usize) else {
+            return 0;
+        };
+        self.props
+            .data
+            .with(|d| if at < d.len() { d.row_hash(at) } else { 0 })
+    }
+
     /// Row `row`'s own class (`rowClasses`, tracked).
     pub(crate) fn row_class(&self, row: usize) -> Option<SharedString> {
         let at = row.checked_sub(self.props.data_start.get() as usize)?;
@@ -952,6 +963,30 @@ impl Dt {
         }
     }
 
+    /// Shift with an arrow, Page Up, Page Down, Home or End: moves the end
+    /// of the cell range (`cellRangeSelectable`) and keeps its start, as a
+    /// Shift-press does; without a cell or a range selected the key moves as
+    /// it does alone.
+    fn key_extend(&self, movement: Move) {
+        let columns = self.selectable_columns();
+        let from = self.st.borrow().selection;
+        let Some(next) = self.nav(&columns).extend(from, movement) else {
+            return self.key_move(movement);
+        };
+        self.set_selection(next, true);
+        // The moving end is the one kept in view.
+        let end = match next {
+            Selection::Range(range) => {
+                Selection::Cell(range.end.row as usize, range.end.column as usize)
+            }
+            other => other,
+        };
+        if let (Some(row), Some(def)) = (end.row(), end.column()) {
+            self.reveal_row(row);
+            self.reveal_column(def);
+        }
+    }
+
     /// Tab (`forward`) or Shift+Tab: the next or previous cell.
     fn tab_move(&self, forward: bool) {
         let columns = self.selectable_columns();
@@ -1041,8 +1076,10 @@ impl Dt {
                     move |_| dt.tab_move(forward),
                 );
             }
+            // With Shift, the same keys move the end of a cell range.
+            let ranges = dt.props.cell_range_selectable.get();
             for (keys, movement, repeat) in moves {
-                let dt = dt.clone();
+                let move_dt = dt.clone();
                 on_key_with(
                     keys,
                     KeyOptions {
@@ -1050,8 +1087,20 @@ impl Dt {
                         repeat,
                         ..Default::default()
                     },
-                    move |_| dt.key_move(movement),
+                    move |_| move_dt.key_move(movement),
                 );
+                if ranges {
+                    let dt = dt.clone();
+                    on_key_with(
+                        &format!("shift+{keys}"),
+                        KeyOptions {
+                            when: When::NotEditing,
+                            repeat,
+                            ..Default::default()
+                        },
+                        move |_| dt.key_extend(movement),
+                    );
+                }
             }
             // Escape clears the selection, and with nothing selected gives
             // up the keyboard and the platform focus, so what follows the
@@ -2179,7 +2228,7 @@ impl Dt {
 
     pub(crate) fn copy_selection(&self) {
         if let Some(text) = self.selection_text() {
-            drop(set_clipboard(text));
+            drop(set_clipboard_text(text));
         }
     }
 }

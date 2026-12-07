@@ -290,6 +290,13 @@ microphone and the system's speech recognizer, whose transcript reaches the app.
 `"audio": true` lets the app make sound ([`Sound` and `AudioPlayer`](../modules/nsh.md#sound)). A remote source also
 needs a `network` grant for its host.
 
+### `mediaLibrary`
+
+`"mediaLibrary": true` lets image, video and sound sources name Android MediaStore items (`content://media/…`), such as
+the photos and videos a gallery app lists. Android still checks the app's own media permission (`READ_MEDIA_*`) for
+each item, so this grants nothing the system has not. Other `content://` providers stay refused: they can expose other
+apps' files. An app without `capabilities` can already load these items.
+
 ### `notifications`
 
 `"notifications": true` lets the app show system notifications and set its icon's badge
@@ -310,7 +317,8 @@ shortcuts, `Application.quit()`, `Application.setQuitMode()`, `Application.resta
 app's page). Without it they do nothing, `Application.launchAtLogin()` and `AppSettings.available()` resolve `false`,
 and `setLaunchAtLogin` and `AppSettings.open()` reject with `ERR_ACCESS_DENIED` (`permission` `"application"`). Context menus (`Menu.popup`) show in the app's own view, and windows the app opens are
 granted by [`windows`](#windows), so neither needs it. nsh.json's [`window`](./project-structure.md) launch settings are
-the host's, applied before the app runs, so they need neither.
+the host's, applied before the app runs, so they need neither. The platform's standard menus and edit menus
+follow the language the app shows without it too.
 
 ### `homeDir`
 

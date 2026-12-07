@@ -340,6 +340,12 @@ final class Mounter {
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
     /**
+     * Images set on a box with no size yet. Their frame may still come later in the batch, so they load once it ends,
+     * at their natural size ({@link Images#UNSIZED}) if the box still has none: an app may size the box from
+     * `onLoad`'s natural size, as on the other platforms.
+     */
+    private final java.util.ArrayList<ImageBox> unsizedImages = new java.util.ArrayList<>();
+    /**
      * The inputs whose value from JS the batch being applied dropped as stale:
      * a selection JS set with it in the batch is stale too (its offsets are for
      * the text JS had, not for what the user typed since).
@@ -815,6 +821,7 @@ final class Mounter {
         }
         created.clear();
         staleValues.clear();
+        if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
@@ -899,6 +906,7 @@ final class Mounter {
                         }
                     }
                 }, (image, error) -> placeholderDone(self[0], image));
+                self[0].mounter = this;
                 v = self[0];
                 break;
             }
@@ -1308,6 +1316,11 @@ final class Mounter {
         return Decor.of(v);
     }
 
+    /** The background color of {@code v}'s decor changed: a native component box tells its component. */
+    private static void filled(View v) {
+        if (v instanceof ComponentBox) ((ComponentBox) v).filled();
+    }
+
     private void style(ByteBuffer b) {
         int id = b.getInt();
         View v = views.get(id);
@@ -1408,7 +1421,7 @@ final class Mounter {
         applyDynamic(v, d);
         if (from != null) transition(v, id, decor, from, d, fx);
         if (keyframesChanged) keyframes(v, id, fx);
-        v.invalidate();
+        Decor.owner(v).invalidate();
     }
 
     /** The effects last applied to each view. */
@@ -1493,6 +1506,7 @@ final class Mounter {
                 if (colors) {
                     decor.fill = lerpColor(from.fill, fill, t);
                     for (int i = 0; i < 4; i++) decor.borderColors[i] = lerpColor(from.borderColors[i], borders[i], t);
+                    filled(v);
                 }
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
@@ -1526,7 +1540,7 @@ final class Mounter {
             // back).
             if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
             applyDynamic(v, now);
-            v.invalidate();
+            Decor.owner(v).invalidate();
         });
         a.addListener(new AnimatorListenerAdapter() {
             @Override
@@ -1539,6 +1553,7 @@ final class Mounter {
         if (decor != null && colors) {
             decor.fill = from.fill;
             System.arraycopy(from.borderColors, 0, decor.borderColors, 0, 4);
+            filled(v);
         }
         if (clip) decor.clipPath = clipNow;
         a.start();
@@ -1605,6 +1620,17 @@ final class Mounter {
         });
         keyframeAnimators.put(id, a);
         a.start();
+        if (v instanceof Node) keyframeVisibility(id, v.isShown() && v.getWindowVisibility() == View.VISIBLE);
+    }
+
+    void keyframeVisibility(int id, boolean visible) {
+        ValueAnimator animator = keyframeAnimators.get(id);
+        if (animator == null || animator.getRepeatCount() != ValueAnimator.INFINITE) return;
+        if (visible && animator.isPaused()) {
+            animator.resume();
+        } else if (!visible && !animator.isPaused()) {
+            animator.pause();
+        }
     }
 
     // --- Interaction states (`active:`, `hover:`, `focus:`) ---------------
@@ -1749,7 +1775,8 @@ final class Mounter {
         if (decor != null && (decor.fill != d.background || !java.util.Arrays.equals(decor.borderColors, d.borderColors))) {
             decor.fill = d.background;
             System.arraycopy(d.borderColors, 0, decor.borderColors, 0, 4);
-            v.invalidate();
+            Decor.owner(v).invalidate();
+            filled(v);
         }
         if (v instanceof TextBox) ((TextBox) v).setColor(false, 0);
     }
@@ -1852,7 +1879,7 @@ final class Mounter {
                 return android.graphics.PixelFormat.TRANSLUCENT;
             }
         };
-        android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
+        android.graphics.drawable.RippleDrawable ripple = new Ripple(
                 android.content.res.ColorStateList.valueOf(c), null, mask);
         if (radius >= 0) ripple.setRadius(Math.round(radius * density));
         f.ripple = ripple;
@@ -1959,6 +1986,7 @@ final class Mounter {
         int keyParent = b.getInt();
         if (keyParent >= 0) keyParents.put(id, keyParent);
         else keyParents.delete(id);
+        boolean sheetScrollHandoff = b.getInt() != 0;
         if (v == null) return;
         if (v instanceof TextBox) ((TextBox) v).continuesText = continuesText;
         SelectableView area = selectableViews.get(id);
@@ -1980,6 +2008,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
@@ -2224,7 +2253,8 @@ final class Mounter {
                 int color = Float.floatToRawIntBits(value);
                 if (decor != null && decor.fill != color) {
                     decor.fill = color;
-                    v.invalidate();
+                    Decor.owner(v).invalidate();
+                    filled(v);
                 }
                 break;
             }
@@ -2234,7 +2264,7 @@ final class Mounter {
                 if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
                         || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
                     java.util.Arrays.fill(decor.borderColors, color);
-                    v.invalidate();
+                    Decor.owner(v).invalidate();
                 }
                 break;
             }
@@ -2530,6 +2560,16 @@ final class Mounter {
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
     }
 
+    /**
+     * The view is destroyed ({@link NshView#destroy}): its dialogs go now, as when the activity goes
+     * ({@link ModalHost#leaveWindow}), and do not come back. No {@code DELETE} closes them any more, so their windows
+     * would otherwise stay over the activity until it goes, and a window still laid out reports its insets
+     * ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has released.
+     */
+    void closeModals() {
+        for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
     /** Shows the dialogs and alerts {@link #leaveWindows} took in the activity made again, the focus as it was. */
     void enterWindows() {
         for (ModalHost m : shownModals) m.enterWindow();
@@ -2645,6 +2685,8 @@ final class Mounter {
         cancelImage(image);
         image.setImage(null, 0);
         image.imageShown = false;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
@@ -2654,50 +2696,88 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image) {
-        if (image.requestedPx > 0 || image.placeholderPx > 0) return;
+        int maxPx = longestSide(image);
+        if (maxPx <= 0) {
+            if (wantsLoad(image)) unsizedImages.add(image);
+            return;
+        }
+        loadImage(image, maxPx);
+    }
+
+    private static int longestSide(ImageBox image) {
         Box.Frame f = Box.frame(image);
-        int maxPx = Math.max(f.right - f.left, f.bottom - f.top);
-        if (maxPx <= 0) return;
-        if (image.uri != null && !image.imageShown) {
+        return Math.max(f.right - f.left, f.bottom - f.top);
+    }
+
+    /** Whether {@link #loadImage(ImageBox, int)} would request the source or the placeholder. */
+    private static boolean wantsLoad(ImageBox image) {
+        return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
+                || (image.placeholderUri != null
+                        && !image.imageShown
+                        && !image.placeholderSettled
+                        && image.placeholderPx == 0);
+    }
+
+    /** Loads the images still without a size at the end of a batch. */
+    private void loadUnsizedImages() {
+        for (int i = 0; i < unsizedImages.size(); i++) {
+            ImageBox image = unsizedImages.get(i);
+            if (views.get(image.id) == image && longestSide(image) <= 0) loadImage(image, Images.UNSIZED);
+        }
+        unsizedImages.clear();
+    }
+
+    private void loadImage(ImageBox image, int maxPx) {
+        if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
             Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
                 image.imageShown = true;
+                image.imageSettled = true;
+                image.placeholderSettled = true;
                 loaded(image, cached);
             } else if (wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
         }
         // The placeholder, until the image shows.
-        if (image.placeholderUri != null && !image.imageShown) {
+        if (image.placeholderUri != null
+                && !image.imageShown
+                && !image.placeholderSettled
+                && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
             Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
+                image.placeholderSettled = true;
             }
         }
     }
 
     private void cancelImage(ImageBox image) {
-        if (image.uri != null && image.requestedPx > 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
-        if (image.placeholderUri != null && image.placeholderPx > 0) {
+        if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
+        if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
         image.requestedPx = 0;
+        image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
             // React Native fades in images on Android (300 ms by default).
             image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
             image.imageShown = true;
+            image.placeholderSettled = true;
             loaded(image, result);
         } else {
             // The placeholder (if any) stays.
@@ -2708,6 +2788,7 @@ final class Mounter {
 
     private void placeholderDone(ImageBox image, Images.Image result) {
         image.placeholderPx = 0;
+        image.placeholderSettled = true;
         if (views.get(image.id) != image || image.imageShown || result == null) return;
         image.setImage(result, 0);
     }
@@ -3325,6 +3406,10 @@ final class Mounter {
                 (v != null ? v : host).announceForAccessibility(text);
                 break;
             }
+            case 70:
+                // ref.commitComposition(): the keyboard's composition ends, committed.
+                if (v instanceof InputBox) ((InputBox) v).commitComposition();
+                break;
             case 65: {
                 // ref.insertText(text): in place of the input's selection.
                 String text = (String) objects[b.getInt()];
@@ -4222,9 +4307,9 @@ final class Mounter {
     }
 
     /** An event with an object payload. */
-    void paste(int id, String text, byte[][] images, String[] uris, String[] largeNames, String[] largeTypes,
-               long[] largeLengths) {
-        Native.paste(handle(), id, text, images, uris, largeNames, largeTypes, largeLengths);
+    void paste(int id, String text, java.util.List<Picker.Opened> images, int maxBytes, String[] uris) {
+        Picker.Handles h = new Picker.Handles(images);
+        Native.paste(handle(), id, text, h.names, h.types, h.fds, h.offsets, h.lengths, maxBytes, uris);
     }
 
     /** A file drag's enter or drop for {@code id} ({@link FileDrops}); a drop's point in the surface's pixels. */

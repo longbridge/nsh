@@ -164,7 +164,7 @@ tab: a press selects it, a drag moves its panel, screen readers hear it as a tab
 | `zoomed` | `boolean` | Its group is zoomed. |
 
 The tabs are a row in a horizontal scroll view inside the bar: tabs that do not fit scroll instead of running past the
-bar's end, and the tab that becomes the displayed one is brought into view. The bar's classes style the bar itself,
+bar's end, and the tab that becomes the displayed one is brought into view, and kept in view when the bar narrows. The bar's classes style the bar itself,
 so space the tabs with `tabClass` (a margin), not with a `gap` on `tabBarClass`.
 
 `renderToolbar` renders the toolbar at the end of a group's tab bar for the group's displayed tab: that panel's

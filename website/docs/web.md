@@ -41,7 +41,7 @@ Published apps behave as desktop apps in desktop browsers and as phone apps in p
 
 - **Wheels and touchpads** scroll the innermost scroll view along their axis that can still move (a vertical wheel scrolls a horizontal list when nothing vertical can), and stay on it until the scroll ends; where the browser would scroll that same view it does, with its own smooth wheel and the touchpad's momentum, so a mouse feels as on any page; paging and snapping views move one page per scroll. Ctrl + wheel and touchpad pinches pinch views with native pinch values instead of zooming the page. Dragging with the mouse does not scroll, as on the desktop platforms: mouse drags go to pans, the responder system and text selection. Scroll views report `onScrollDragStart` / `onScrollDragEnd`, `onMomentumStart` / `End` and `onScrollEnd` as on the desktop platforms.
 - **Keyboard**: Tab and Shift+Tab move between pressables and inputs (the app's `focus-visible:` styles show the keyboard focus); Return presses the focused pressable, Space presses it when released; arrows, Page Up / Page Down, Space, Home and End scroll the scroll view around the focus or under the mouse; Escape leaves a field, closes the dialog, then goes back. `keymap` shortcuts work in the browser, matched on the spot (`mod` is Command in Safari and Chrome on a Mac, Control elsewhere).
-- **Going back**: Escape, Alt+Left (Cmd+[ on a Mac) and the mouse's back button close the newest dialog or pop the innermost shown stack (a stack in a tab that is not selected keeps its pages), as the Android back button does; `popOnBack` and `onBackPress` work as there. When the app is the whole page, every page pushed on a shown stack and every open dialog is a browser history entry, so the browser's back button goes back in the app. `nsh.json` `web.history` decides it for the packaged page and the dev server's: `false` keeps the browser's history to the page's own entries, `true` adds the app's in an iframe too.
+- **Going back**: Escape, Alt+Left (Cmd+[ or Cmd+Left on a Mac) and the mouse's back button close the newest dialog or pop the innermost shown stack (a stack in a tab that is not selected keeps its pages), as the Android back button does; `popOnBack` and `onBackPress` work as there. When the app is the whole page, every page pushed on a shown stack and every open dialog is a browser history entry, so the browser's back button goes back in the app. `nsh.json` `web.history` decides it for the packaged page and the dev server's: `false` keeps the browser's history to the page's own entries, `true` adds the app's in an iframe too.
 - **Addresses**: when the app is the whole page, [`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) sets the address of the current history entry, resolved against the page's address (or the site's `web.base`), and `UrlScheme.url()` reads it. The browser's back button goes back in the app: the stack's pages go back and the address becomes the entry's. An address the user types (a `#fragment`) is an entry of the app's at the pages shown, and a back or forward to an entry of the same pages tells the app the entry's address with [`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange). `setUrl(url, { history: "push" })` makes such an entry for an address of the app's own, a tab or a filter.
 - **Touch**: only scroll views pan; the page itself never scrolls, zooms or pulls to refresh under the app, and taps have no delay. In an iframe, swipes the app does not take scroll the embedding page. Drags on views with native pans, pinches and the responder system are the app's.
 - **Accessibility**: `role`, `accessibilityLabel`, `accessibilityHint`, `accessibilityDescription`, `accessibilityState`, `accessibilityValue`, `accessibilityLiveRegion` and `accessibilityElementsHidden` become ARIA; `announce` speaks through a live region and `setAccessibilityFocus` moves the focus there (an input's into its field), or, while the user types in a field, reads the view out and leaves the focus in the field. Views under a dialog or alert are inert.
@@ -226,6 +226,12 @@ Serve them from one place (`--asset-url`) and the browser downloads them once fo
 
 Without the flag each app gets its own runtime, trimmed to what it uses, which is smaller for a site with one app.
 An app with Rust components of its own has its own runtime, and `--shared-runtime` fails for it.
+
+An app's own Rust UI set is linked the same way, component by component
+([Only the components the app imports](./rust.md#only-the-components-the-app-imports)): the components the first screen
+imports are in `nsh.<digest>.wasm`, and those only other screens import come with them. The rest of the set is in
+`nsh.<digest>.wasm` when the first screen imports the set; when only screens loaded later import it, it comes with
+those screens.
 
 ### Deploy it
 
@@ -556,7 +562,9 @@ reads as a document:
 
 A press on a link is the app's `onOpen`, so the app navigates as it always does; a crawler follows the `href`, a
 click with a modifier key or the middle button opens it in a new tab, and a right click shows the browser's menu for
-links (open in a new tab, copy the link) unless the app shows its own with `onContextMenu`.
+links (open in a new tab, copy the link) unless the link listens with `onContextMenu` itself or is inside a
+`ContextMenu`'s trigger, which shows its menu for everything in the trigger, as on the other platforms. A view or page
+that listens with `onContextMenu` around a link leaves the link's menu to the browser.
 
 ### Titles and descriptions
 

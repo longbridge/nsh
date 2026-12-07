@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -29,6 +29,33 @@ test("the network is the browser's link, none while it is offline", () => {
   // Offline wins over the link the connection last named.
   assert.deepEqual(network(false, { type: "wifi" }).kind, "none");
   assert.deepEqual(webNetwork(undefined).kind, "unknown");
+});
+
+test("an image's placeholder stays while a source that replaced a fading one loads", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  const classes = () => {
+    const names = new Set();
+    return {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+    };
+  };
+  const img = { style: {}, src: "", classList: classes(), removeAttribute() {}, getAttribute() {} };
+  const ph = { style: {}, src: "", classList: classes(), removeAttribute() {}, getAttribute() {} };
+  const el = { _id: 1, _img: img, _ph: ph, _events: new Set(), classList: classes(), insertBefore() {}, append() {} };
+  player.views = new Map([[1, el]]);
+  player.op_img([, 1, "https://a.test/1.jpg", "cover", "https://a.test/ph.jpg", 0, 300, ""]);
+  player.imageLoaded(el, img);
+  t.mock.timers.tick(100);
+  player.op_img([, 1, "https://a.test/2.jpg", "cover", "https://a.test/ph.jpg", 0, 300, ""]);
+  t.mock.timers.tick(300);
+  assert.equal(ph.classList.contains("nsh-hidden"), false, "the placeholder shows while the new source loads");
+  player.imageLoaded(el, img);
+  t.mock.timers.tick(300);
+  assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
 });
 
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
@@ -293,12 +320,143 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   assert.equal(field.maxLength, undefined);
 });
 
+test("an app replacing a field's text keeps the caret where the user types", () => {
+  const { player, sent } = fakePlayer();
+  const ranges = [];
+  const field = {
+    _count: 0,
+    _value: "abc",
+    selectionStart: 1,
+    selectionEnd: 1,
+    get value() { return this._value; },
+    set value(text) {
+      this._value = text;
+      this.selectionStart = this.selectionEnd = text.length;
+    },
+    setSelectionRange(start, end) {
+      ranges.push([start, end]);
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+    removeAttribute() {},
+  };
+  const el = { _field: field, _id: 1, _events: new Set(["onSelectionChange"]) };
+  player.view = () => el;
+  globalThis.document = { activeElement: field };
+  try {
+    player.op_iv(["iv", 1, "ABC", field._count]);
+    assert.equal(field.selectionStart, 1);
+    assert.equal(field.selectionEnd, 1);
+    assert.deepEqual(sent, [["onSelectionChange", { start: 1, end: 1 }]]);
+
+    field.value = "abc";
+    player.op_iv(["iv", 1, "abc-1", field._count]);
+    assert.equal(field.selectionStart, 5);
+    assert.equal(field.selectionEnd, 5);
+
+    field.value = "abcdef";
+    field.selectionStart = field.selectionEnd = 4;
+    player.op_iv(["iv", 1, "ab", field._count]);
+    assert.equal(field.selectionStart, 2);
+    assert.equal(field.selectionEnd, 2);
+
+    field.value = "ab";
+    field.selectionStart = field.selectionEnd = 1;
+    player.op_iv(["iv", 1, "😀😀", field._count]);
+    assert.equal(field.selectionStart, 0);
+    assert.equal(field.selectionEnd, 0);
+
+    ranges.length = 0;
+    field.value = "abc";
+    field.selectionStart = field.selectionEnd = 1;
+    document.activeElement = {};
+    player.op_iv(["iv", 1, "ABC", field._count]);
+    assert.equal(field.selectionStart, 3);
+    assert.equal(field.selectionEnd, 3);
+    assert.deepEqual(ranges, []);
+
+    const email = {
+      _count: 0,
+      value: "abc",
+      selectionStart: null,
+      selectionEnd: null,
+      setSelectionRange() { throw new Error("email inputs have no selection"); },
+      removeAttribute() {},
+    };
+    el._field = email;
+    document.activeElement = email;
+    assert.doesNotThrow(() => player.op_iv(["iv", 1, "ABC", email._count]));
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("insertText leaves a read-only input as it is and still edits a writable one", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const inserted = [];
+  const dispatched = [];
+  const field = {
+    readOnly: true,
+    value: "keep",
+    selectionStart: 4,
+    selectionEnd: 4,
+    focus() { focused.push("focus"); },
+    setRangeText(...args) {
+      inserted.push(args);
+      this.value = this.value.slice(0, args[1]) + args[0] + this.value.slice(args[2]);
+    },
+    dispatchEvent(event) { dispatched.push(event.type); },
+  };
+  player.view = () => ({ _field: field });
+  const savedDocument = globalThis.document;
+  globalThis.document = { activeElement: null, execCommand: () => false };
+  try {
+    player.op_cmd([0, 1, "insertText", "x"]);
+    assert.equal(field.value, "keep");
+    assert.deepEqual(inserted, []);
+    assert.deepEqual(dispatched, []);
+    assert.deepEqual(focused, []);
+
+    field.readOnly = false;
+    player.op_cmd([0, 1, "insertText", "x"]);
+    assert.equal(field.value, "keepx");
+    assert.deepEqual(inserted, [["x", 4, 4, "end"]]);
+    assert.deepEqual(dispatched, ["input"]);
+    assert.deepEqual(focused, ["focus"]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+/** The files a `withFiles` table at `table` lists: each one's bytes. */
+function filesAt(memory, table, count) {
+  const view = new DataView(memory.buffer, table, count * 8);
+  return Array.from({ length: count }, (_, i) =>
+    [...new Uint8Array(memory.buffer, view.getUint32(i * 8, true), view.getUint32(i * 8 + 4, true))]);
+}
+
+/** Records `player`'s allocations and frees as `[ptr, len]`s. */
+function trackMemory(player) {
+  const allocs = [];
+  const frees = [];
+  const { nsh_alloc } = player.wasm;
+  player.wasm.nsh_alloc = (len) => {
+    const ptr = nsh_alloc(len);
+    allocs.push([ptr, len]);
+    return ptr;
+  };
+  player.wasm.nsh_dealloc = (ptr, len) => frees.push([ptr, len]);
+  return { allocs, frees };
+}
+
 test("a pasted file larger than pasteMaxSize is not read, only named", async () => {
   const { player } = fakePlayer();
   const pasted = [];
-  player.wasm.nsh_paste = (_id, jp, jl, bp, bl) => {
-    const memory = player.wasm.memory.buffer;
-    pasted.push([JSON.parse(new TextDecoder().decode(new Uint8Array(memory, jp, jl))), [...new Uint8Array(memory, bp, bl)]]);
+  player.wasm.nsh_paste = (_id, jp, jl, fp, fl) => {
+    const memory = player.wasm.memory;
+    pasted.push([JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, jp, jl))), filesAt(memory, fp, fl)]);
     return -1;
   };
   const read = [];
@@ -332,9 +490,156 @@ test("a pasted file larger than pasteMaxSize is not read, only named", async () 
         ],
         uris: [],
       },
-      [1, 2, 3, 4],
+      [[1, 2, 3, 4]],
     ],
   ]);
+});
+
+test("a pasted file that cannot be read is left out", async () => {
+  const { player } = fakePlayer();
+  const pasted = [];
+  player.wasm.nsh_paste = (_id, jp, jl, fp, fl) => {
+    const { memory } = player.wasm;
+    const { text, files } = JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, jp, jl)));
+    pasted.push(text, files.map((f) => f.name), filesAt(memory, fp, fl));
+    return -1;
+  };
+  const folder = { name: "folder", type: "", size: 0, arrayBuffer: () => Promise.reject(new Error("a folder")) };
+  player.pasted({ _id: 7, _events: new Set(["onPaste"]), _config: {} }, {
+    preventDefault() {},
+    clipboardData: { getData: (t) => (t === "text/plain" ? "notes" : ""), files: [folder, new File([new Uint8Array([1, 2])], "a.png")] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(pasted, ["notes", ["a.png"], [[1, 2]]]);
+});
+
+// A file's bytes are one copy in WebAssembly: each file in memory of its
+// own that the engine takes over, never joined with the others first nor
+// copied again there.
+test("pasted and dropped files cross one by one, each taken over by the engine", async () => {
+  const { player } = fakePlayer();
+  const { allocs, frees } = trackMemory(player);
+  const received = [];
+  const receive = (jp, jl, fp, fl) => {
+    const memory = player.wasm.memory;
+    const view = new DataView(memory.buffer, fp, fl * 8);
+    received.push({
+      info: JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, jp, jl))),
+      files: filesAt(memory, fp, fl),
+      ptrs: Array.from({ length: fl }, (_, i) => view.getUint32(i * 8, true)),
+    });
+    return -1;
+  };
+  player.wasm.nsh_paste = (_id, jp, jl, fp, fl) => receive(jp, jl, fp, fl);
+  player.wasm.nsh_file_drop = (_id, _kind, jp, jl, fp, fl) => receive(jp, jl, fp, fl);
+  const file = (name, bytes) => ({ name, type: "", size: bytes.length, arrayBuffer: () => Promise.resolve(new Uint8Array(bytes).buffer) });
+  player.pasted({ _id: 7, _events: new Set(["onPaste"]), _config: {} }, {
+    preventDefault() {},
+    clipboardData: { getData: () => "", files: [file("a", [1, 2, 3]), file("b", [4, 5])] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  player.fileDrop({ _id: 8 }, 1, { files: [] }, [new Uint8Array([6, 7, 8, 9]), new Uint8Array([10])]);
+  assert.deepEqual(received.map((r) => r.files), [[[1, 2, 3], [4, 5]], [[6, 7, 8, 9], [10]]]);
+  // Each file had an allocation of its own size: none of the joined size.
+  const sizes = allocs.map(([, len]) => len);
+  for (const len of [3, 2, 4, 1]) assert.ok(sizes.includes(len), `an allocation of ${len}`);
+  assert.ok(!sizes.includes(5), "the pasted files are not joined");
+  // The engine owns the files' memory: the page frees only the JSON and the table.
+  const owned = received.flatMap((r) => r.ptrs);
+  assert.equal(frees.filter(([ptr]) => owned.includes(ptr)).length, 0);
+  assert.equal(frees.length, 4);
+});
+
+test("a picked file's bytes are taken over by the engine and let go by the page", async () => {
+  const { player } = fakePlayer();
+  const { frees } = trackMemory(player);
+  const picked = [];
+  player.wasm.nsh_picked_file = (np, nl, tp, tl, bp, bl) => {
+    const memory = player.wasm.memory.buffer;
+    const text = (ptr, len) => new TextDecoder().decode(new Uint8Array(memory, ptr, len));
+    picked.push({ name: text(np, nl), type: text(tp, tl), ptr: bp, bytes: [...new Uint8Array(memory, bp, bl)] });
+  };
+  player.wasm.nsh_picked_too_large = () => {};
+  player.wasm.nsh_picked = () => -1;
+  let input;
+  const saved = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const handlers = {};
+      input = { style: {}, addEventListener: (name, f) => { handlers[name] = f; }, click() {}, remove() {}, fire: (name) => handlers[name]() };
+      return input;
+    },
+  };
+  try {
+    player.root = { append() {} };
+    player.app = 1;
+    player.pickFiles(3, 2, "", 1 << 20);
+  } finally {
+    globalThis.document = saved;
+  }
+  input.files = [
+    { name: "a.bin", type: "application/octet-stream", size: 3, lastModified: 1, arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) },
+    { name: "b.txt", type: "text/plain", size: 2, lastModified: 2, arrayBuffer: () => Promise.resolve(new Uint8Array([4, 5]).buffer) },
+  ];
+  input.fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(picked.map(({ name, type, bytes }) => [name, type, bytes]), [
+    ["a.bin", "application/octet-stream", [1, 2, 3]],
+    ["b.txt", "text/plain", [4, 5]],
+  ]);
+  // Only the names and types are freed by the page.
+  assert.equal(frees.filter(([ptr]) => picked.some((p) => p.ptr === ptr)).length, 0);
+  assert.equal(frees.length, 4);
+});
+
+test("a picked image is encoded to the compatible format and keeps its name for the core", async () => {
+  const saved = [globalThis.createImageBitmap, globalThis.OffscreenCanvas];
+  globalThis.createImageBitmap = async () => ({ width: 400, height: 300, close() {} });
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) {
+      Object.assign(this, { width, height });
+    }
+    getContext() {
+      return { drawImage() {} };
+    }
+    async convertToBlob({ type }) {
+      return new Blob([`${this.width}x${this.height}`], { type });
+    }
+  };
+  try {
+    const { player } = fakePlayer();
+    const file = (name, type, bytes = [1, 2, 3, 4]) => ({
+      name,
+      type,
+      lastModified: 1,
+      arrayBuffer: () => Promise.resolve(new Uint8Array(bytes).buffer),
+    });
+    const picked = (name, type, maxDimension = 0, quality = -1, current = false, bytes) =>
+      player.preparePicked(file(name, type, bytes), maxDimension, quality, current);
+
+    // An AVIF is not compatible: a JPEG, its name left for the core to change.
+    const avif = await picked("photo.avif", "image/avif");
+    assert.deepEqual([avif.type, avif.name, avif.width, avif.height], ["image/jpeg", "photo.avif", 400, 300]);
+    // The app asked for the current format: kept as it is.
+    const kept = await picked("photo.avif", "image/avif", 0, -1, true, [5, 6]);
+    assert.deepEqual([kept.type, kept.name, kept.width, kept.height], ["image/avif", "photo.avif", 400, 300]);
+    assert.deepEqual([...kept.bytes], [5, 6]);
+    // A PNG larger than the limit is scaled and stays a PNG.
+    const png = await picked("photo.png", "image/png", 100);
+    assert.deepEqual([png.type, png.name, png.width, png.height], ["image/png", "photo.png", 100, 75]);
+    // A JPEG with a quality is encoded again.
+    const jpeg = await picked("photo.jpg", "image/jpeg", 0, 0.5);
+    assert.deepEqual([jpeg.type, jpeg.name], ["image/jpeg", "photo.jpg"]);
+    // A compatible format with nothing asked is kept.
+    const webp = await picked("photo.webp", "image/webp");
+    assert.deepEqual([webp.type, webp.name, webp.width, webp.height], ["image/webp", "photo.webp", 400, 300]);
+    // A name without an extension is not cut at its last dot.
+    const named = await picked("v1.2 draft", "image/jpeg", 0, 0.5);
+    assert.deepEqual([named.type, named.name], ["image/jpeg", "v1.2 draft"]);
+  } finally {
+    globalThis.createImageBitmap = saved[0];
+    globalThis.OffscreenCanvas = saved[1];
+  }
 });
 
 test("a textarea reports its scrolling only while a bar of the app's follows it", () => {
@@ -418,6 +723,76 @@ test("input autoCorrect sets spellcheck and the autocorrect attribute on both fi
     player.op_in(["in", 1, { multiline, autoCorrect: true, autoComplete: "current-password" }, null]);
     assert.equal(field.spellcheck, false);
     assert.equal(attrs.get("autocorrect"), "off");
+  }
+});
+
+test("an input that turns multiline keeps the user's text, edit count, selection and focus", () => {
+  const savedDocument = globalThis.document;
+  const { player } = fakePlayer();
+  const old = {
+    tagName: "INPUT",
+    type: "text",
+    value: "Half a message",
+    selectionStart: 5,
+    selectionEnd: 9,
+    _known: "Half a message",
+    _count: 4,
+    remove() {
+      this.removed = true;
+    },
+  };
+  const makeField = (tag) => {
+    const attrs = new Map();
+    return {
+      tagName: tag,
+      value: "",
+      selectionStart: 0,
+      selectionEnd: 0,
+      _known: "",
+      _count: 0,
+      focused: false,
+      selection: null,
+      attrs,
+      classList: { add() {}, remove() {}, toggle() {} },
+      remove() {},
+      focus() {
+        this.focused = true;
+        globalThis.document.activeElement = this;
+      },
+      setSelectionRange(start, end) {
+        this.selection = [start, end];
+      },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  let made;
+  globalThis.document = {
+    activeElement: old,
+    createElement: (tag) => (made = makeField(tag)),
+  };
+  try {
+    const attrs = new Map();
+    const el = {
+      _field: old,
+      append() {},
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+    player.view = () => el;
+    player.wireInput = () => {};
+    player.fieldStop = () => {};
+    player.op_in(["in", 1, { multiline: true }, null]);
+    assert.equal(made.value, "Half a message");
+    assert.equal(made._known, "Half a message");
+    assert.equal(made._count, 4);
+    assert.equal(made.focused, true);
+    assert.deepEqual(made.selection, [5, 9]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
   }
 });
 
@@ -571,6 +946,130 @@ for (const multiline of [false, true]) {
     });
   }
 }
+
+test("a text a line limit cut is named by all of it, not by its lines and their ellipsis", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    attrs, style: {}, classList: { toggle() {} },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  player.view = () => el;
+  player.updateRuns = () => true;
+  const sentence = "The quick brown fox jumps over the lazy dog";
+  // Cut to one line: the run is the line left, the label the whole text.
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "The quick brown f…", 0, 0]], [], false, null, null, [], [], [], sentence]);
+  assert.equal(attrs.get("aria-label"), sentence);
+  // Cut to nothing but the ellipsis.
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "…", 0, null]], [], false, null, null, [], [], [], sentence]);
+  assert.equal(attrs.get("aria-label"), sentence);
+  // Not cut: no label is sent, and the runs name it.
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "The quick ", 0, 0, null, "\n"], [0, 20, "fox", 0, 10]], [], false, null]);
+  assert.equal(attrs.get("aria-label"), "The quick \nfox");
+  // A text with a label of its own keeps it: op_t leaves the name alone.
+  el._props = { label: "Guards" };
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "…", 0, null]], [], false, null, null, [], [], [], sentence]);
+  assert.equal(attrs.get("aria-label"), "The quick \nfox");
+});
+
+test("a run style's font is the font its CSS starts with, as the engine wrote it", () => {
+  // A family name is quoted and may hold a `;` or an escaped quote.
+  assert.equal(
+    cssFont('font:italic 700 13px "A;b", "C\\"D", sans-serif;line-height:18.5px;'),
+    'italic 700 13px "A;b", "C\\"D", sans-serif',
+  );
+  assert.equal(cssFont("font: 400 20px / 23px Arial;"), "400 20px / 23px Arial");
+  assert.equal(cssFont("font:400 13px sans-serif"), "400 13px sans-serif");
+  assert.equal(cssFont("color:red;font:400 13px sans-serif;"), null);
+  assert.equal(cssFont(undefined), null);
+});
+
+test("a batch measures the line baselines its runs need at once, before it changes the page", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  player.metricsCache = new Map();
+  player.measure = {
+    font: "",
+    measureText: () => ({ actualBoundingBoxAscent: 7, fontBoundingBoxAscent: 0, fontBoundingBoxDescent: 0 }),
+  };
+  Object.assign(player, {
+    staleValues: null,
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const order = [];
+  // Every run in a probe: 10 high at its own line height, its baseline at
+  // 8; in a line of `height`, half the difference lower.
+  player.probeRuns = (lines) => {
+    order.push(["probe", lines]);
+    return lines.map(([, height]) => (height ? [height, 8 + (height - 10) / 2] : [10, 8]));
+  };
+  // The class as `op_css` defines it, which `placeRun` reads.
+  player.op_css = ([, name, text]) => {
+    order.push(["css", name]);
+    CLASSES.texts.set(player.styleClass(name), text);
+  };
+  const placed = [];
+  player.op_t = ([, , , , , , runs, styles]) => {
+    order.push(["t"]);
+    for (const [, , , style, , , , height] of runs) {
+      const span = { style: {} };
+      player.placeRun(span, player.styleClass(styles[style]), 0, 0, height);
+      placed.push(span._lead ?? 0);
+    }
+  };
+  const a = '400 13px "Inter", sans-serif';
+  const b = '600 15px "Inter", sans-serif';
+  const texts = new Map([
+    ["nsh-0000000a", `font:${a};line-height:10px;`],
+    ["nsh-p1-i7t0", `font:${b};font-variant-numeric:tabular-nums;line-height:10px;`],
+  ]);
+  const savedDocument = globalThis.document;
+  globalThis.document = { body: {} };
+  try {
+    // [x, y, text, style, start, parts, after, lineHeight]
+    const run = (style, height) => [0, 0, "Hg", style, 0, null, null, height];
+    player.apply([
+      ["css", "nsh-0000000a", texts.get("nsh-0000000a")],
+      ["css", "i7t0", texts.get("nsh-p1-i7t0")],
+      ["t", 7, 0, 0, 0, 0, [run(0, 18), run(1, 18), run(0, 18), run(0, 24), run(1)], ["nsh-0000000a", "i7t0"], true, null],
+    ]);
+    // One probe layout, before the batch's first change: each font at its
+    // own height, then each new font and height once.
+    assert.deepEqual(order, [
+      ["probe", [[a, 0], [b, 0], [a, 18], [b, 18], [a, 24]]],
+      ["css", "nsh-0000000a"],
+      ["css", "i7t0"],
+      ["t"],
+    ]);
+    assert.deepEqual(placed, [4, 4, 4, 7, 0]);
+    assert.deepEqual(player.metricsCache.get(a), [8, 2, 7]);
+    // Known now: a batch of the same runs measures nothing.
+    order.length = 0;
+    placed.length = 0;
+    player.apply([["t", 7, 0, 0, 0, 0, [run(0, 18), run(1, 24)], ["nsh-0000000a", "i7t0"], true, null]]);
+    assert.deepEqual(order, [["probe", [[b, 0], [b, 24]]], ["t"]]);
+    assert.deepEqual(placed, [4, 7]);
+    // A font that lays out at no height has no line baseline.
+    player.probeRuns = (lines) => lines.map(() => [0, 0]);
+    assert.equal(player.lineBaseline("400 0px sans-serif", 20), null);
+    assert.equal(player.metricsCache.has("400 0px sans-serif"), false);
+    // Without a document nothing is measured: the run keeps its font's
+    // own line box.
+    delete player.probeRuns;
+    globalThis.document = undefined;
+    placed.length = 0;
+    player.apply([["t", 7, 0, 0, 0, 0, [run(0, 30)], ["nsh-0000000a"], true, null]]);
+    assert.deepEqual(placed, [0]);
+    assert.equal(player.lineBaselines.get(`30|${a}`), null);
+  } finally {
+    globalThis.document = savedDocument;
+    for (const name of texts.keys()) CLASSES.texts.delete(name);
+  }
+});
 
 test("a combo box's field names its highlighted row and its list by DOM id", () => {
   const { player } = fakePlayer();
@@ -848,6 +1347,127 @@ test("a host reply for an app that was replaced is dropped", async () => {
   assert.deepEqual(sent, []);
 });
 
+test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let answer;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { readText: () => new Promise((resolve) => (answer = resolve)) } },
+  });
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.readClipboard(7, false);
+    player.app = 2;
+    answer("late");
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.readClipboard(8, false);
+    answer("now");
+    await current;
+    assert.deepEqual(sent, [["onClipboard", { id: 8, has: true, text: "now" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  }
+});
+
+test("an eyedropper answer for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "EyeDropper");
+  let answer;
+  globalThis.EyeDropper = class {
+    open() {
+      return new Promise((resolve) => (answer = resolve));
+    }
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.pickScreenColor(7);
+    player.app = 2;
+    answer({ sRGBHex: "#112233" });
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.pickScreenColor(8);
+    answer({ sRGBHex: "#445566" });
+    await current;
+    assert.deepEqual(sent, [["onScreenColor", { id: 8, color: 0x445566ff }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "EyeDropper", saved);
+    else delete globalThis.EyeDropper;
+  }
+});
+
+test("a notification permission for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  let answer;
+  globalThis.window = {
+    Notification: {
+      permission: "default",
+      requestPermission: () => new Promise((resolve) => (answer = resolve)),
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.notificationPermission(7, true);
+    player.app = 2;
+    answer("granted");
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.notificationPermission(8, true);
+    answer("denied");
+    await current;
+    assert.deepEqual(sent, [["onNotification", { id: 8, permission: "denied" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("a notification press for a replaced app is dropped", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const shown = [];
+  globalThis.window = {
+    focus() {},
+    Notification: class {
+      static permission = "granted";
+      constructor() {
+        shown.push(this);
+      }
+      close() {}
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    player.showNotification(7, "old", "Old", "", false);
+    sent.length = 0;
+    player.app = 2;
+    shown[0].onclick();
+    assert.deepEqual(sent, []);
+    player.showNotification(8, "new", "New", "", false);
+    sent.length = 0;
+    shown[1].onclick();
+    assert.deepEqual(sent, [["onNotification", { pressed: "new" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("reset forgets a replaced app's notifications without closing them", () => {
+  const { player } = fakePlayer();
+  const notification = { closed: false, close() { this.closed = true; } };
+  player.notifications = new Map([["old", notification]]);
+  resettable(player);
+  player.askBeforeLeaving = () => {};
+  player.watchPageEnd = () => {};
+  player.reset();
+  assert.equal(notification.closed, false);
+  assert.equal(player.notifications.size, 0);
+});
+
 test("a browser-cancelled pan reports cancellation rather than a release", () => {
   for (const [cancelled, phase] of [[true, 3], [false, 2]]) {
     const { player } = fakePlayer();
@@ -950,6 +1570,92 @@ test("a face registered while another loads keeps the app hidden until both have
   clearTimeout(player.fontTimer);
 });
 
+test("the WOFF decoder a starting app's font asks for holds the first frame until the font's face loads", async () => {
+  const { player } = fakePlayer({ sides: { nsh_feature_woff: { url: "woff.wasm", gate: "nsh_feature_woff", needs: [], onDemand: true } } });
+  const classes = new Set();
+  player.root = {
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+  };
+  player.metricsCache = new Map();
+  let side;
+  player.loadSide = (name) => {
+    assert.equal(name, "nsh_feature_woff");
+    return new Promise((resolve) => (side = resolve));
+  };
+  let face;
+  const after = [];
+  let loaded = 0;
+  player.call = (f) => f({
+    // The core registers the font that waited: its face starts loading.
+    nsh_after_gate: (p, l) => {
+      after.push(player.str(p, l));
+      face = {};
+      face.promise = new Promise((resolve) => (face.resolve = resolve));
+      player.fontLoading(face.promise);
+    },
+    nsh_fonts_loaded: () => loaded++,
+  });
+  player.starting = true;
+  const load = player.loadData("feature:woff");
+  player.starting = false;
+  assert.ok(classes.has("nsh-hidden"));
+  side({});
+  await load;
+  assert.deepEqual(after, ["nsh_feature_woff"]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(loaded, 0);
+  assert.ok(classes.has("nsh-hidden"), "hidden while the face loads");
+  face.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(loaded, 1);
+  assert.ok(!classes.has("nsh-hidden"));
+  clearTimeout(player.fontTimer);
+});
+
+test("a WOFF decoder that does not load is answered, and the first frame shows without waiting out the timeout", async () => {
+  const { player } = fakePlayer({ sides: { nsh_feature_woff: { url: "woff.wasm", gate: "nsh_feature_woff", needs: [], onDemand: true } } });
+  const classes = new Set();
+  player.root = {
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+  };
+  player.metricsCache = new Map();
+  player.loadSide = async () => {
+    throw new Error("woff.wasm: HTTP 500");
+  };
+  const after = [];
+  let loaded = 0;
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)), nsh_fonts_loaded: () => loaded++ });
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    player.starting = true;
+    const load = player.loadData("feature:woff");
+    player.starting = false;
+    assert.ok(classes.has("nsh-hidden"));
+    await load;
+  } finally {
+    console.warn = warn;
+  }
+  // The core is told, so it refuses the fonts that waited.
+  assert.deepEqual(after, ["nsh_feature_woff"]);
+  assert.ok(warnings.some((w) => w.includes("woff.wasm: HTTP 500")), warnings.join("\n"));
+  await new Promise((r) => setTimeout(r, 0));
+  // The hold ends with the failed load, not after 3 s.
+  assert.deepEqual(player.fontsPending, []);
+  assert.equal(loaded, 1);
+  assert.ok(!classes.has("nsh-hidden"));
+  clearTimeout(player.fontTimer);
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];
@@ -1025,6 +1731,36 @@ test("Tab stops are the pressables and the focusable views, pressable or not", (
   delete globalThis.document;
 });
 
+test("only a view that takes presses is a Tab stop; one that hears its press going down is none", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag), activeElement: null };
+  try {
+    const { player } = fakePlayer();
+    Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set() });
+    player.seenByKeys = () => true;
+    const view = (events, props = {}) => {
+      const el = fakeElement("div", { class: "nsh-v" });
+      Object.assign(el, { _id: 6, _kind: "view", _props: props, _frame: [0, 0, 40, 20] });
+      player.views.set(6, el);
+      player.op_e([, 6, events]);
+      return { stop: el.hasAttribute("tabindex") ? el.tabIndex : null, role: el.getAttribute("role") };
+    };
+    // As `ViewProps::focus_stop` decides on the other platforms.
+    assert.deepEqual(view(["onPress"]), { stop: 0, role: "button" });
+    assert.deepEqual(view(["onPressIn"]), { stop: null, role: null }, "press down only");
+    assert.deepEqual(view(["onPressOut"]), { stop: null, role: null }, "press up only");
+    assert.deepEqual(view(["onPressIn", "onPressOut"]), { stop: null, role: null }, "press down and up");
+    // A long press makes a button for assistive technologies, but no stop
+    // Return or Space would press.
+    assert.deepEqual(view(["onLongPress"]), { stop: null, role: "button" }, "long press only");
+    assert.deepEqual(view(["onPressIn", "onPress"]), { stop: 0, role: "button" });
+    // `focusable` still makes a stop of any view.
+    assert.deepEqual(view(["onPressIn"], { focusable: true }), { stop: 0, role: null });
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("an input's view is no Tab stop, pressable or focusable: its field is its one stop", () => {
   const { player } = fakePlayer();
   player.updateAria = () => {};
@@ -1066,10 +1802,10 @@ test("an input that takes presses is no button, and keeps the role its app gives
     return el.attrs.get("role") ?? null;
   };
   const field = element({ tagName: "INPUT" });
-  const input = element({ _kind: "input", _pressable: true, _props: { label: "Search" }, _field: field });
+  const input = element({ _kind: "input", _pressable: true, _button: true, _props: { label: "Search" }, _field: field });
   assert.equal(role(input), null, "no button around its text box");
   assert.equal(field.attrs.get("aria-label"), "Search", "its name stays on its field");
-  assert.equal(role(element({ _kind: "input", _pressable: true, _props: {} })), null, "before its field");
+  assert.equal(role(element({ _kind: "input", _pressable: true, _button: true, _props: {} })), null, "before its field");
   // A role of its app's still applies.
   input._props.role = "search";
   assert.equal(role(input), "searchbox");
@@ -1078,8 +1814,8 @@ test("an input that takes presses is no button, and keeps the role its app gives
   assert.equal(role(input), null);
   assert.equal(field.attrs.get("role"), "combobox");
   // A view that takes presses is still a button.
-  assert.equal(role(element({ _kind: "view", _pressable: true, _props: {} })), "button");
-  assert.equal(role(element({ _kind: "view", _pressable: true, _props: { role: "link" } })), "link");
+  assert.equal(role(element({ _kind: "view", _pressable: true, _button: true, _props: {} })), "button");
+  assert.equal(role(element({ _kind: "view", _pressable: true, _button: true, _props: { role: "link" } })), "link");
 });
 
 test("a view laid out at no size, as in a display none subtree, is no Tab stop, nor is its field", () => {
@@ -1197,6 +1933,19 @@ test("setAccessibilityFocus leaves the keyboard focus in a field the user is typ
   }
 });
 
+test("announce writes messages that arrive together in order", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  player.live = { textContent: "" };
+  player.announce("First");
+  player.announce("Second");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "First\nSecond");
+  player.announce("Third");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "Third");
+});
+
 test("blur takes the focus off its own view only; the root's off any", () => {
   const { player } = fakePlayer();
   const focusable = (children = []) => {
@@ -1242,6 +1991,104 @@ test("blur takes the focus off its own view only; the root's off any", () => {
     delete globalThis.document;
   }
 });
+
+for (const exitMotion of [false, true]) {
+  test(`a keyboard opening focuses a menu's reused first item${exitMotion ? " after its exit motion" : ""}`, () => {
+    const saved = [globalThis.document, globalThis.Animation];
+    globalThis.Animation = class {};
+    const page = {};
+    const element = (id) => {
+      const el = {
+        _id: id,
+        _kind: "view",
+        children: [],
+        parentNode: null,
+        tabIndex: 0,
+        style: {},
+        focusCalls: [],
+        get isConnected() {
+          let at = this;
+          while (at.parentNode) at = at.parentNode;
+          return at === page;
+        },
+        insertBefore(child, ref) {
+          child.remove();
+          const at = ref ? this.children.indexOf(ref) : this.children.length;
+          this.children.splice(at < 0 ? this.children.length : at, 0, child);
+          child.parentNode = this;
+        },
+        remove() {
+          if (!this.parentNode) return;
+          if (this.contains(document.activeElement)) document.activeElement = page;
+          const siblings = this.parentNode.children;
+          siblings.splice(siblings.indexOf(this), 1);
+          this.parentNode = null;
+        },
+        contains(other) {
+          return other === this || this.children.some((child) => child.contains(other));
+        },
+        querySelectorAll() {
+          return this.children.flatMap((child) => [child, ...child.querySelectorAll()]);
+        },
+        focus() {
+          this.focusCalls.push({ connected: this.isConnected, leftWith: !!this._leftWith, tabIndex: this.tabIndex });
+          if (this.isConnected) document.activeElement = this;
+        },
+      };
+      return el;
+    };
+    Object.assign(page, element(1), { isConnected: true });
+    const popup = element(2);
+    const item = element(3);
+    const trigger = element(4);
+    page.insertBefore(trigger, null);
+    globalThis.document = { activeElement: trigger, body: page };
+    try {
+      const { player } = fakePlayer();
+      Object.assign(player, {
+        root: page,
+        views: new Map([[1, page], [2, popup], [3, item], [4, trigger]]),
+        mouseTracked: new Set(),
+        wheelTracked: new Set(),
+        removals: [],
+        disappearing: [],
+        changedStacks: new Set(),
+        endLayoutAnimation() {},
+        screenGone() {},
+      });
+      player.op_x = () => (player.layoutAnimation = null);
+      const open = (reinsertItem) => player.apply([
+        ...(exitMotion && reinsertItem ? [["cmd", 3, "focus"]] : []),
+        ["i", 1, 2],
+        ...(reinsertItem ? [] : [["i", 2, 3]]),
+        ...(!exitMotion || !reinsertItem ? [["cmd", 3, "focus"]] : []),
+        ...(reinsertItem ? [["i", 2, 3]] : []),
+      ]);
+      const close = (withItem) => player.apply([
+        ...(exitMotion ? [["la", true, true, true]] : []),
+        ["r", 2],
+        ...(exitMotion ? [["x"]] : []),
+        ...(withItem ? [["r", 3]] : []),
+        ["cmd", 4, "focus"],
+      ]);
+
+      open(false);
+      assert.equal(document.activeElement, item, "the first opening");
+      close(exitMotion);
+      open(exitMotion);
+      if (!exitMotion) {
+        assert.equal(document.activeElement, item, "the second opening");
+        close(true);
+        open(true);
+      }
+      assert.equal(item.tabIndex, 0, "the reused item is still a Tab stop");
+      assert.equal(document.activeElement, item, "every later keyboard opening");
+      assert.deepEqual(item.focusCalls.at(-1), { connected: true, leftWith: false, tabIndex: 0 });
+    } finally {
+      [globalThis.document, globalThis.Animation] = saved;
+    }
+  });
+}
 
 test("a touch whose press focused a field leaves the focus there", () => {
   const { player } = fakePlayer();
@@ -1297,6 +2144,32 @@ test("a click outside a field ends its editing, unless in an input or a focusabl
   } finally {
     delete globalThis.document;
     delete globalThis.window;
+  }
+});
+
+test("an alert's text field counts as a text field for keys and mouse presses", () => {
+  const { player } = keyPlayer();
+  const field = keyFocus(player);
+  field.closest = (selector) => (selector.split(",").some((s) => s.trim() === ".nsh-dialog-input") ? field : null);
+  let focusFlags = null;
+  player.wasm.nsh_key = (_code, _mods, focus) => {
+    focusFlags = focus;
+    return -1;
+  };
+  globalThis.document.hasFocus = () => true;
+  player.lastPointer = "mouse";
+  player.pressFocus = null;
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    let prevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault() { prevented = true; } });
+    assert.notEqual(focusFlags, null, "nsh_key is asked for the pressed key");
+    assert.deepEqual(
+      { editing: Boolean(focusFlags & 1), prevented },
+      { editing: true, prevented: false },
+    );
+  } finally {
+    delete globalThis.document;
   }
 });
 
@@ -1505,6 +2378,66 @@ test("Return a shortcut takes does not submit the field as well", () => {
   assert.deepEqual(sent.find(([name]) => name === "onSubmitEditing")[1], { text: "/rev", count: 4 });
 });
 
+test("a submit that rebinds Return does not fire the new binding on the same key", () => {
+  const { player, sent } = fakePlayer();
+  // The app binds Return outside text fields (binding 7) until the field
+  // submits, then everywhere: the submit rebinds the key it handles.
+  let everywhere = false;
+  player.wasm.nsh_key = (code, _mods, focus) => (code === keyCode({ key: "Enter" }) && (everywhere || !(focus & 1)) ? 7 : -1);
+  const event = player.event.bind(player);
+  player.event = (id, name, payload) => {
+    event(id, name, payload);
+    if (name === "onSubmitEditing") everywhere = true;
+  };
+  const fired = [];
+  player.call = (f) => f({ ...player.wasm, nsh_key_command: (id) => fired.push(id) });
+  player.modifiersChanged = () => {};
+  player.selectionKey = () => false;
+  player.scrollKey = () => false;
+  player.back = () => false;
+  const body = { closest: () => null };
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "hello",
+    _count: 5,
+    classList: { contains: () => true },
+    closest: (selector) => (selector.includes(".nsh-field") ? field : null),
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    // Submitting leaves the field (`blurAndSubmit`).
+    blur: () => (document.activeElement = body),
+  };
+  const root = { children: [], contains: (el) => el === field };
+  player.root = root;
+  player.wireInput({ _id: 9, _events: new Set(["onSubmitEditing"]), _config: {} }, field);
+  globalThis.document = { activeElement: field, body };
+  Player.active = player;
+  try {
+    // One Return in the field: its own handler, then the window's.
+    const e = {
+      key: "Enter",
+      keyCode: 13,
+      defaultPrevented: false,
+      composedPath: () => [field, root, body],
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    listeners.keydown(e);
+    player.keyDown(e);
+    assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 1);
+    assert.deepEqual(fired, [], "the submitted key is not the new binding's too");
+    // The next Return, on the page, fires the new binding.
+    const next = { key: "Enter", composedPath: () => [body], preventDefault() {}, stopPropagation() {} };
+    player.keyDown(next);
+    assert.deepEqual(fired, [7]);
+  } finally {
+    delete globalThis.document;
+    Player.active = null;
+  }
+});
+
 test("selectTextOnFocus selects the text on focus and keeps a press's own selection", () => {
   const { player } = fakePlayer();
   player.setState = () => {};
@@ -1587,6 +2520,33 @@ test("selectTextOnFocus selects the text on focus and keeps a press's own select
   }
 });
 
+test("an email field selects its text on focus and from setSelection", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { setState() {}, caretMoved() {}, event() {} });
+  globalThis.document = { activeElement: null };
+  try {
+    const listeners = {};
+    let selected = 0;
+    const field = {
+      tagName: "INPUT",
+      type: "email",
+      value: "a@b.c",
+      addEventListener: (type, listener) => (listeners[type] = listener),
+      setSelectionRange() { throw new Error("an email field has no ranges"); },
+      select: () => selected++,
+    };
+    const el = { _id: 4, _events: new Set(), _config: { selectTextOnFocus: true }, _field: field };
+    player.views = new Map([[4, el]]);
+    player.wireInput(el, field);
+    listeners.focus();
+    player.op_cmd(["cmd", 4, "setSelection", 0, 5]);
+    player.op_cmd(["cmd", 4, "setSelection", 1, 2]);
+    assert.equal(selected, 2);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 /** A player whose core answers are `interest` — whether the focused view's
  * logical ancestry hears or captures keys — and `capture` — whether this
  * transition is taken. `calls` keeps the canonical stroke, direction, raw
@@ -1602,8 +2562,8 @@ function keyPlayer({ interest = () => true, capture = () => false } = {}) {
     asked++;
     return interest() ? 1 : 0;
   };
-  player.wasm.nsh_key_event = (id, down, stroke, key, keyLen, code, codeLen, modifiers, repeat) => {
-    calls.push({ id, down, stroke, modifiers, key: key.slice(0, keyLen), code: code.slice(0, codeLen), repeat });
+  player.wasm.nsh_key_event = (id, down, stroke, key, keyLen, code, codeLen, modifiers, repeat, time) => {
+    calls.push({ id, down, stroke, modifiers, key: key.slice(0, keyLen), code: code.slice(0, codeLen), repeat, time });
     last = capture(calls[calls.length - 1]);
     return -1;
   };
@@ -1672,6 +2632,19 @@ test("an interested view hears each transition once, an uncaptured key leaving t
     // One transition, not one call per DOM ancestor.
     assert.deepEqual(calls.map((c) => [c.id, c.down]), [[7, 1], [7, 0]]);
     assert.deepEqual(calls.map((c) => [c.key, c.code]), [["End", "Numpad1"], ["End", "Numpad1"]]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("the raw key event carries the time the browser saw the key", () => {
+  const { player, calls } = keyPlayer();
+  keyFocus(player, []);
+  try {
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", timeStamp: 1000.25, preventDefault() {}, stopPropagation() {} }));
+    player.keyUp(keyEvent({ key: "a", code: "KeyA", timeStamp: 1480.75, preventDefault() {}, stopPropagation() {} }));
+    // `timeStamp` is on `performance.now()`'s clock, as the touches' time.
+    assert.deepEqual(calls.map((c) => c.time), [1000.25, 1480.75]);
   } finally {
     delete globalThis.document;
   }
@@ -1849,6 +2822,102 @@ test("native editors keep their keys, and shortcuts come before raw events", () 
     delete globalThis.document;
   }
 });
+
+test("a Return that ends an input method's composition fires no shortcut", () => {
+  const { player } = keyPlayer();
+  keyFocus(player);
+  const fired = [];
+  player.wasm.nsh_key = () => 5;
+  player.wasm.nsh_key_command = (id) => fired.push(id);
+  try {
+    player.keyDown(keyEvent({ key: "Enter", code: "Enter", keyCode: 229, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(fired, []);
+    player.keyDown(keyEvent({ key: "Enter", code: "Enter", keyCode: 13, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(fired, [5]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("an Escape that ends an input method's composition leaves the open dialog alone", () => {
+  const { player } = keyPlayer();
+  keyFocus(player);
+  let cancelled = 0;
+  player.dialogs = [{ _cancel: () => cancelled++ }];
+  try {
+    player.keyDown(keyEvent({ key: "Escape", code: "Escape", keyCode: 229, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.equal(cancelled, 0);
+    player.keyDown(keyEvent({ key: "Escape", code: "Escape", keyCode: 27, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.equal(cancelled, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("a replaced app's open alert does not take the next app's keys", () => {
+  // `stop` cancels the frame it asked for; node has no frames.
+  globalThis.cancelAnimationFrame ??= () => {};
+  const { player } = keyPlayer();
+  const view = keyFocus(player);
+  view._pressable = true;
+  let cancelled = 0;
+  player.dialogs = [{ _cancel: () => cancelled++ }];
+  const pressed = [];
+  player.pressIn = (p) => pressed.push(p.press);
+  player.pressOut = () => {};
+  try {
+    // The app is replaced while its alert is open, as `reset` does.
+    player.stop();
+    assert.deepEqual(player.dialogs ?? [], [], "the replaced app's alert is forgotten");
+    player.keyDown(keyEvent({ key: "Escape", code: "Escape", keyCode: 27, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.equal(cancelled, 0, "Escape no longer cancels the replaced app's alert");
+    player.keyDown(keyEvent({ key: "Enter", code: "Enter", keyCode: 13, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(pressed, [view], "Return presses the next app's focused control");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("on a Mac, Cmd+Left goes back in the app when it keeps no history entries", async () => {
+  // `APPLE` is read from `navigator` as nsh.js imports, so this copy sees a
+  // Mac wherever the test itself runs.
+  const mac = `const navigator = { platform: "MacIntel", userAgentData: undefined };\n`;
+  const { Player: MacPlayer } = await import(
+    `data:text/javascript,${encodeURIComponent(`${mac}${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
+  );
+  const { player } = keyPlayer();
+  // The same player, its methods from the copy that sees a Mac.
+  Object.setPrototypeOf(player, MacPlayer.prototype);
+  player.history = false;
+  const backs = [];
+  player.back = () => {
+    backs.push("back");
+    return true;
+  };
+  keyFocus(player);
+  const press = (fields) => {
+    let prevented = false;
+    player.keyDown(keyEvent({ preventDefault() { prevented = true; }, stopPropagation() {}, ...fields }));
+    return prevented;
+  };
+  try {
+    assert.equal(press({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true }), true);
+    assert.deepEqual(backs, ["back"], "Cmd+Left goes back in the app");
+    assert.equal(press({ key: "[", code: "BracketLeft", metaKey: true }), true);
+    assert.deepEqual(backs, ["back", "back"], "Cmd+[ still goes back");
+    // These stay the browser's: no app back, no default taken.
+    for (const fields of [
+      { key: "ArrowLeft", code: "ArrowLeft", metaKey: true, shiftKey: true },
+      { key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true },
+    ]) {
+      assert.equal(press(fields), false);
+    }
+    assert.deepEqual(backs, ["back", "back"], "the other combinations are the browser's");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 /**
  * Runs `f` in a page with a window of 1280 × 720 whose system UI covers 44
  * points at the top and 34 at the bottom; `f` gets the `ResizeObserver`s
@@ -2009,6 +3078,55 @@ test("alerts stay above a dialog presented over the window after them", () => {
   });
 });
 
+test("an alert describes its message, unless the message is its title", () => {
+  const saved = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    body: {},
+    createElement: (tag) => {
+      const el = Object.assign(fakeElement(tag), { focus() {} });
+      el.classList.add = () => {};
+      Object.defineProperty(el, "firstChild", { get() { return this.childNodes[0] ?? null; } });
+      return el;
+    },
+  };
+  try {
+    const { player } = fakePlayer();
+    Object.assign(player, {
+      root: { contains: () => false, append() {} },
+      scopeFocus() {},
+      viewportDialogs: false,
+      dialogs: [],
+    });
+    const open = (title, message, sheet = false) => {
+      player.dialog(7, title, message, ["Cancel"], ["cancel"], true, sheet);
+      return player.dialogs.at(-1).childNodes[0];
+    };
+    const alert = open("Delete the project?", "This cannot be undone.");
+    const text = alert.childNodes.find((el) => el.localName === "p");
+    assert.equal(text.textContent, "This cannot be undone.");
+    assert.ok(alert.getAttribute("aria-describedby"));
+    assert.equal(alert.getAttribute("aria-describedby"), text.getAttribute("id"));
+
+    const untitled = open(null, "This cannot be undone.");
+    assert.equal(untitled.getAttribute("aria-describedby"), null);
+    assert.equal(untitled.getAttribute("aria-label"), "This cannot be undone.");
+
+    const sheet = open("Delete the project?", "This cannot be undone.", true);
+    const head = sheet.childNodes[0].childNodes[0];
+    const span = head.childNodes.find((el) => el.localName === "span");
+    assert.equal(span.textContent, "This cannot be undone.");
+    assert.ok(sheet.getAttribute("aria-describedby"));
+    assert.equal(sheet.getAttribute("aria-describedby"), span.getAttribute("id"));
+
+    const untitledSheet = open(null, "This cannot be undone.", true);
+    assert.equal(untitledSheet.getAttribute("aria-describedby"), null);
+    assert.equal(untitledSheet.getAttribute("aria-label"), "This cannot be undone.");
+  } finally {
+    globalThis.document = saved;
+  }
+});
+
 test("a press in a dialog over the window reports its place in the window", () => {
   inPage(() => {
     for (const [viewport, pagePosition] of [[true, { x: 642, y: 321 }], [false, { x: 542, y: -79 }]]) {
@@ -2126,6 +3244,47 @@ test("a press on a text field is its input's, after the focus it gives", (t) => 
   });
 });
 
+/** A player whose only scroll view snaps at 0, 300, 600 and 900, with
+ * `snapTo` recording where it goes instead of scrolling. */
+function snapScrollPlayer(scrollTop) {
+  const { player } = fakePlayer();
+  const el = {
+    _kind: "scroll",
+    _snapPoints: [0, 300, 600, 900],
+    scrollTop,
+    scrollHeight: 1200,
+    clientHeight: 300,
+  };
+  const targets = [];
+  player.scrollChain = () => [el];
+  player.snapTo = (_el, target) => {
+    targets.push(target);
+    return true;
+  };
+  player.call = () => {};
+  return { player, targets };
+}
+
+test("End takes a snapping scroll view to its last snap point", () => {
+  const { player, targets } = snapScrollPlayer(300);
+  assert.equal(player.scrollKey({ key: "End", shiftKey: false }, {}), true);
+  assert.deepEqual(targets, [900]);
+});
+
+test("Home takes a snapping scroll view to its first snap point", () => {
+  const { player, targets } = snapScrollPlayer(600);
+  assert.equal(player.scrollKey({ key: "Home", shiftKey: false }, {}), true);
+  assert.deepEqual(targets, [0]);
+});
+
+test("Page Down and the down arrow still take a snapping scroll view one point on", () => {
+  for (const key of ["PageDown", "ArrowDown"]) {
+    const { player, targets } = snapScrollPlayer(300);
+    assert.equal(player.scrollKey({ key, shiftKey: false }, {}), true);
+    assert.deepEqual(targets, [600], key);
+  }
+});
+
 test("the page does not scroll under a dialog or an alert over the window", () => {
   const cases = [
     [true, true, true],
@@ -2204,6 +3363,60 @@ test("data that does not load reaches the engine as none", async () => {
   assert.deepEqual(handed, [["syntaxes", [], 0]]);
 });
 
+test("fs exists is false for a missing path or one through a file, and true for a file", async () => {
+  const { player } = fakePlayer();
+  const failure = (name) => Object.assign(new Error(name), { name });
+  const directory = (entries = new Map()) => ({
+    kind: "directory",
+    async getDirectoryHandle(name, { create = false } = {}) {
+      const entry = entries.get(name);
+      if (entry?.kind === "file") throw failure("TypeMismatchError");
+      if (entry) return entry;
+      if (!create) throw failure("NotFoundError");
+      const created = directory();
+      entries.set(name, created);
+      return created;
+    },
+    async getFileHandle(name, { create = false } = {}) {
+      const entry = entries.get(name);
+      if (entry?.kind === "directory") throw failure("TypeMismatchError");
+      if (entry) return entry;
+      if (!create) throw failure("NotFoundError");
+      const created = { kind: "file" };
+      entries.set(name, created);
+      return created;
+    },
+  });
+  const root = directory(new Map([["cache", { kind: "file" }]]));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("app"));
+  const namespace = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+  const apps = directory(new Map([[namespace, root]]));
+  const origin = directory(new Map([["nsh-files", apps]]));
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { storage: { getDirectory: async () => origin } },
+  });
+  let answer;
+  player.wasm.nsh_filesystem_reply = (_id, p, l) => {
+    answer(JSON.parse(player.str(p, l)));
+    return -1;
+  };
+  player.call = (f) => f(player.wasm);
+  const exists = async (id, path) => {
+    const reply = new Promise((resolve) => { answer = resolve; });
+    player.filesystemStart(id, { op: "exists", path, namespace: "app" }, new Uint8Array());
+    return reply;
+  };
+  try {
+    assert.deepEqual(await exists(1, "cache/index.json"), { kind: "exists", value: false });
+    assert.deepEqual(await exists(2, "missing/x"), { kind: "exists", value: false });
+    assert.deepEqual(await exists(3, "cache"), { kind: "exists", value: true });
+  } finally {
+    Object.defineProperty(globalThis, "navigator", saved);
+  }
+});
+
 test("a paused WebSocket holds its events, in order, until the engine resumes it", async () => {
   const { player } = fakePlayer();
   const sockets = [];
@@ -2243,6 +3456,35 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
     clearTimeout(player.timer);
     globalThis.WebSocket = saved;
   }
+});
+
+test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  globalThis.Audio = class extends EventTarget {
+    ended = false;
+    play() { return Promise.resolve(); }
+    pause() {}
+    load() {}
+    getAttribute(name) { return name === "src" ? this.src : null; }
+    removeAttribute(name) { if (name === "src") this.src = ""; }
+  };
+  const { player } = fakePlayer();
+  const emitted = [];
+  player.audioEvent = (_id, event) => {
+    if (event === "playing" || event === "paused") emitted.push(event);
+  };
+  player.playerOpen(1, "https://example.test/sound.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerResume(1);
+  const el = player.audioState().players.get(1).el;
+  el.dispatchEvent(new Event("playing"));
+  await Promise.resolve();
+  assert.deepEqual(emitted, ["playing"]);
+  el.dispatchEvent(new Event("pause"));
+  assert.deepEqual(emitted, ["playing", "paused"]);
+  el.dispatchEvent(new Event("playing"));
+  player.playerClose(1);
+  assert.deepEqual(emitted, ["playing", "paused", "playing"]);
 });
 
 test("another tab's changes to the app's storage reach the engine as this tab now reads them", () => {
@@ -2386,6 +3628,53 @@ test("an effect whose program the driver refuses shows its children, without the
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(1, 2)]));
   assert.ok(!el.classList.contains("nsh-fx"));
   assert.equal(el._shaderCanvas.width, 0);
+});
+
+test("Shader reports a GL compile or link refusal once for the current mount", async (t) => {
+  const { gl } = sizedGl();
+  let compiled = false, linked = true;
+  Object.assign(gl, {
+    createShader: () => ({}), getShaderParameter: () => compiled,
+    createProgram: () => ({}), getProgramParameter: () => linked,
+  });
+  const { player, el } = shaderPlayer({ gl });
+  delete player.shaderProgram;
+  player._shaderPrograms = new Map();
+  el._id = 2;
+  el._events = new Set();
+  const notices = [];
+  player.wasm.nsh_shader_pipeline_refused = (id, rev) => { notices.push([id, rev]); return -1; };
+  t.mock.method(console, "warn", () => {});
+  const mount = (key, revision, words = []) => withCanvases(() =>
+    player.op_sh(["sh", 2, { ...shaderLayer(0, key), sourceRevision: String(revision), words }]));
+  const first = 9007199254740993n;
+  mount(1, first);
+  el.isConnected = false;
+  mount(1, first, [1]);
+  await Promise.resolve();
+  assert.deepEqual(notices, [[2, first]], "the core receives the refusal even while the view is detached");
+  el.isConnected = true;
+  el._events.add("onError");
+  mount(1, first, [2]);
+  compiled = true;
+  linked = false;
+  mount(2, first + 1n);
+  mount(1, first + 2n);
+  mount(2, first + 3n);
+  await Promise.resolve();
+  assert.deepEqual(notices, [[2, first], [2, first + 3n]], "only the current mount of the refused link");
+  compiled = null;
+  mount(3, first + 4n);
+  await Promise.resolve();
+  compiled = linked = true;
+  mount(4, first + 5n);
+  await Promise.resolve();
+  let lost = false;
+  gl.isContextLost = () => lost;
+  gl.getProgramParameter = () => { lost = true; return false; };
+  mount(5, first + 6n);
+  await Promise.resolve();
+  assert.deepEqual(notices, [[2, first], [2, first + 3n]]);
 });
 
 test("a screen effect that cannot draw leaves the surface showing", () => {
@@ -2637,6 +3926,65 @@ function presenting(f) {
   }
 }
 
+test("the test agent's animating answer adds the motion nsh.js drives to the engine's", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { views: new Map(), shaderViews: new Set(), root: { getAnimations: () => [] } });
+  // A dev build's engine, which answers tests; `native` is its graph's `finishing()` (a sheet sliding in).
+  let native = false;
+  player.wasm.nsh_test_answer = () => 0;
+  player.wasm.nsh_test_answer_ptr = () => 0;
+  player.withStrings = (_strings, f) => f(0, 0);
+  player.str = () => JSON.stringify({ done: native });
+  const animating = () => player.testStep({ query: { query: "animating" } }).value;
+  assert.equal(animating(), false);
+  native = true;
+  assert.equal(animating(), true, "a sheet sliding in, until it lands");
+  native = false;
+  assert.equal(animating(), false, "landed");
+  const scroll = { _smooth: {} };
+  player.views.set(4, scroll);
+  assert.equal(animating(), true, "a scroll nsh.js animates");
+  scroll._smooth = null;
+  assert.equal(animating(), false);
+  const shader = { isConnected: true, _shader: { running: {} } };
+  player.shaderViews.add(shader);
+  assert.equal(animating(), true, "a shader transition");
+  shader._shader.running = null;
+  assert.equal(animating(), false);
+  // An endless CSS animation never holds it (an app's own frame loop: scroll.test.mjs).
+  const loop = { playState: "running", effect: { getComputedTiming: () => ({ endTime: Infinity }) } };
+  player.root.getAnimations = () => [loop];
+  assert.equal(animating(), false, "endless");
+});
+
+test("a dialog counts as moving from its presentation until it comes in", () => {
+  presenting(({ player, dialog, frame, timers }) => {
+    Object.assign(player, { views: new Map([[6, dialog]]), shaderViews: new Set() });
+    player.root.getAnimations = () => [];
+    // The test agent's answer, from a dev build's engine with no native animation running.
+    Object.assign(player.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
+    // Its answer only: the dialog's events still go through the fake engine's memory.
+    const animating = () => {
+      const { withStrings, str } = player;
+      Object.assign(player, { withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+      try {
+        return player.testStep({ query: { query: "animating" } }).value;
+      } finally {
+        Object.assign(player, { withStrings, str });
+      }
+    };
+    player.present(dialog);
+    assert.equal(animating(), true, "about to come in");
+    frame();
+    frame();
+    assert.equal(animating(), false, "come in: its own transition is the browser's");
+    player.present(dialog);
+    player.dismiss(dialog);
+    timers();
+    assert.equal(animating(), false, "dismissed before it came in");
+  });
+});
+
 test("a dialog dismissed before it came in reports it shown, then dismissed", () => {
   presenting(({ player, dialog, frame, timers, names }) => {
     player.present(dialog);
@@ -2660,6 +4008,220 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
     timers();
     assert.deepEqual(names(), ["onShow", "onDismiss"]);
   });
+});
+
+test("a resized scroll view places its snap points for the new viewport", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => Object.assign(fakeElement(tag), { remove() {} }) };
+  try {
+    const { player } = fakePlayer();
+    const classes = new Set();
+    const el = {
+      _kind: "scroll",
+      _horizontal: true,
+      _content: [3000, 200],
+      _frame: [0, 0, 400, 200],
+      _behavior: { snapInterval: 300, snapAlignment: "center", snapOffsets: [], paging: false },
+      classList: {
+        add: (...names) => names.forEach((name) => classes.add(name)),
+        remove: (...names) => names.forEach((name) => classes.delete(name)),
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      },
+      append() {},
+    };
+    Object.assign(player, { view: () => el, placeFrame() {}, readingChanged() {}, seenByKeys: () => null });
+    player.snapMarkers(el);
+    player.op_f([0, 2, 0, 0, 800, 200]);
+    assert.deepEqual(el._snapPoints, [0, 50, 350, 650, 950, 1250, 1550, 1850, 2150, 2200]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test("a zoomable scroll view with centerContent centers smaller content; one that only refreshes does not", () => {
+  const { player } = fakePlayer();
+  const scroll = (behavior) => ({
+    _kind: "scroll",
+    _behavior: { minZoom: 1, maxZoom: 1, centerContent: true, ...behavior },
+    _frame: [0, 0, 600, 300],
+    _content: [200, 200],
+    _zoom: 1,
+  });
+  assert.deepEqual(player.layerOffset(scroll({ maxZoom: 8 })), [200, 50]);
+  assert.deepEqual(player.layerOffset(Object.assign(scroll({ maxZoom: 8 }), { _zoom: 2 })), [100, 0]);
+  assert.deepEqual(player.layerOffset(scroll({ maxZoom: 8, centerContent: false })), [0, 0]);
+  // A layer for a pull to refresh, not a zoom.
+  assert.deepEqual(player.layerOffset(scroll({ refreshIndicator: { height: 40 } })), [0, 0]);
+});
+
+/** Runs `f` with the page's animation frames under its control: `frame()`
+ * runs the ones asked for so far, and `pending()` counts them; a cancelled
+ * one never runs. */
+function panFrames(f) {
+  let due = new Map();
+  let next = 0;
+  const saved = [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame];
+  globalThis.requestAnimationFrame = (callback) => {
+    due.set(++next, callback);
+    return next;
+  };
+  globalThis.cancelAnimationFrame = (id) => due.delete(id);
+  const frame = (at) => {
+    const now = due;
+    due = new Map();
+    for (const callback of now.values()) callback(at);
+  };
+  try {
+    f({ frame, pending: () => due.size });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame] = saved;
+  }
+}
+
+test("a touch on a zoomable view stops the pan glide it lands on, ending its momentum once", () => {
+  inPage(() => panFrames(({ frame, pending }) => {
+    const { player, sent } = fakePlayer();
+    player.wasm.nsh_scroll_ended = () => -1;
+    player.snapMarkers = () => {};
+    const view = {
+      _id: 5,
+      _kind: "scroll",
+      _events: new Set(["onMomentumEnd"]),
+      _behavior: { pinch: true },
+      _tracked: 0,
+      scrollLeft: 0,
+      scrollTop: 0,
+      classList: { add() {}, remove() {} },
+    };
+    Object.assign(player, {
+      pointers: new Map(),
+      root: { clientWidth: 600, clientHeight: 400 },
+      viewOf: () => view,
+      ancestors: () => [view],
+      editable: () => false,
+      areaSelects: () => false,
+      windowLayer: () => null,
+      point: (e) => [e.clientX, e.clientY],
+      pickPress: () => ({ press: null, longPress: null }),
+      startsAt: () => true,
+      zooms: () => true,
+    });
+    // The drag under the finger drove it; the glide's end undoes that.
+    player.drive(view, 1);
+    player.glide(view, 0, -2000);
+    assert.equal(pending(), 1, "the glide's frame");
+    player.pointerDown({
+      pointerId: 1, pointerType: "touch", button: 0, isPrimary: true,
+      clientX: 10, clientY: 10, target: view, preventDefault() {},
+    });
+    assert.equal(pending(), 0, "the touch stops the glide's frame");
+    const top = view.scrollTop;
+    frame(performance.now() + 16);
+    assert.equal(view.scrollTop, top, "the content does not move on under the finger");
+    assert.deepEqual(sent.map(([name]) => name), ["onMomentumEnd"]);
+    assert.equal(view._driven, 0, "its drive is undone");
+  }));
+});
+
+test("a scroll command from the app stops a zoomable view's pan glide before it lands", () => {
+  panFrames(({ frame, pending }) => {
+    const { player, sent } = fakePlayer();
+    player.wasm.nsh_scroll_ended = () => -1;
+    player.snapMarkers = () => {};
+    const view = {
+      _id: 5,
+      _kind: "scroll",
+      _events: new Set(["onMomentumEnd"]),
+      _behavior: {},
+      _applied: 0,
+      _driven: 0,
+      scrollLeft: 0,
+      scrollTop: 0,
+      classList: { add() {}, remove() {} },
+      scrollTo({ left, top }) {
+        this.scrollLeft = left;
+        this.scrollTop = top;
+      },
+    };
+    player.drive(view, 1);
+    player.glide(view, 0, -2000);
+    assert.equal(pending(), 1, "the glide's frame");
+    player.scrollCommand(view, 0, 100, false);
+    frame(performance.now() + 16);
+    frame(performance.now() + 32);
+    assert.equal(view.scrollTop, 100, "the command lands where the glide would have taken it on");
+    assert.equal(pending(), 0, "no glide frame follows the command");
+    assert.deepEqual(sent.map(([name]) => name), ["onMomentumEnd"]);
+    assert.equal(view._driven, 0, "its drive is undone");
+  });
+});
+
+test("closing a modal opened from another gives the focus back to what opened it in that one", () => {
+  const { player } = fakePlayer();
+  const children = [];
+  const root = {
+    children,
+    append: (el) => (children.includes(el) || children.push(el), el.parentNode = root),
+    // The page's controls and the modals' are all in the player's root.
+    contains: () => true,
+  };
+  Object.assign(player, {
+    root,
+    size: [320, 240],
+    scopeFocus() {},
+    syncHistorySoon() {},
+    releaseFrame() {},
+    dropLeftWith() {},
+    placeModal() {},
+  });
+  const saved = [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout];
+  const body = {};
+  globalThis.document = { activeElement: body, body };
+  globalThis.requestAnimationFrame = () => {};
+  globalThis.setTimeout = () => 0;
+  const control = (name) => ({
+    name,
+    isConnected: true,
+    focus() { document.activeElement = this; },
+    blur() { if (document.activeElement === this) document.activeElement = body; },
+  });
+  const modal = (id, ...inside) => ({
+    _id: id,
+    _kind: "modal",
+    _modal: { animation: "none" },
+    style: {},
+    setAttribute() {},
+    remove() {},
+    contains: (el) => inside.includes(el),
+  });
+  try {
+    const page = control("page");
+    const open = control("open confirm");
+    const outer = modal(6, open);
+    const inner = modal(7);
+    page.focus();
+    player.present(outer);
+    open.focus();
+    player.present(inner);
+    assert.equal(document.activeElement, body, "the focus left the outer modal");
+    player.dismiss(inner, true);
+    assert.equal(document.activeElement, open, "back on the button that opened it");
+    player.dismiss(outer, true);
+    assert.equal(document.activeElement, page);
+
+    // A modal under another that closes first leaves the focus in the top one.
+    open.focus();
+    player.present(outer);
+    const kept = control("in the top modal");
+    const top = modal(8, kept);
+    player.present(top);
+    kept.focus();
+    player.dismiss(outer, true);
+    assert.equal(document.activeElement, kept);
+  } finally {
+    [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout] = saved;
+  }
 });
 
 test("a picture of an unchanged size draws into its canvas again without reallocating it", () => {
@@ -2985,6 +4547,139 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
     globalThis.getComputedStyle = savedStyle;
   }
   assert.deepEqual(drawn, ["clean"]);
+});
+
+test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+      this.naturalWidth = 10;
+      this.naturalHeight = 10;
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const drawn = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "drawImage" ? (...args) => drawn.push(args[0]) : () => {}) });
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "the first drawing asks for it");
+    assert.deepEqual(drawn, [], "it draws nothing before it loads");
+    made[0].onerror();
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 2, "a new drawing asks again");
+    made[1].onload();
+    frames.shift()(16);
+    assert.deepEqual(drawn, [made[1]], "and it draws once that one loads");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("an image whose download failed is not requested again by a redraw an animated value causes", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => new Proxy({}, { get: () => () => {} }) },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    made[0].onerror();
+    player.op_a(["a", view._id, "canvas:0", "0.5"]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "an animated redraw does not ask again");
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 2, "a new drawing asks again");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("an image that loaded is not requested again by a new drawing", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+      this.naturalWidth = 10;
+      this.naturalHeight = 10;
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const drawn = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "drawImage" ? (...args) => drawn.push(args[0]) : () => {}) });
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    made[0].onload();
+    frames.shift()(16);
+    assert.deepEqual(drawn, [made[0]], "the drawing draws it");
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "a loaded image is not asked for again");
+    assert.deepEqual(drawn, [made[0], made[0]], "and the new drawing draws it");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
 });
 
 test("a frame the browser refuses shows the view's children, and the frame goes on with the others", () => {
@@ -3794,6 +5489,76 @@ function realSoon(player) {
   player.syncHistorySoon = Player.prototype.syncHistorySoon;
 }
 
+test("an address set a frame before a turn that opens a page stays the entry's under that page", async (t) => {
+  const { player, calls, app, entries, at } = historyPlayer(t);
+  realSoon(player);
+  // A turn gives the page shown another address and waits a frame...
+  player.setPageUrl("/new");
+  // ...which runs before the task that writes the entries: the next turn
+  // opens a modal with an address of its own.
+  await Promise.resolve();
+  app.depth = 1;
+  player.setPageUrl("/settings");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 0, 0, "https://a.test/new"],
+    ["push", 1, 1],
+    ["replace", 1, 1, "https://a.test/settings"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/settings"]);
+  assert.equal(at(), 1);
+  assert.equal(player.firstUrl, "https://a.test/new");
+});
+
+test("a turn that opens a page and sets no address leaves the earlier turn's on the entry under it", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  realSoon(player);
+  player.setPageUrl("/new");
+  await Promise.resolve();
+  app.depth = 1;
+  player.syncHistorySoon();
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["replace", 0, 0, "https://a.test/new"], ["push", 1, 1]]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/new"]);
+});
+
+test("an earlier turn's push stays an entry of its own under the page a later turn opens", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?item=1", true);
+  await Promise.resolve();
+  app.depth = 2;
+  player.setPageUrl("?item=1&detail=2");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["push", 1, 2, "https://a.test/inbox?item=1"],
+    ["push", 2, 3],
+    ["replace", 2, 3, "https://a.test/inbox?item=1&detail=2"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), [
+    "https://a.test/inbox",
+    "https://a.test/inbox",
+    "https://a.test/inbox?item=1",
+    "https://a.test/inbox?item=1&detail=2",
+  ]);
+});
+
+test("turns that open no page before their entries are written are one: the last address wins, and a push over a replace", async (t) => {
+  const { player, calls, app } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?tab=live", true);
+  await Promise.resolve();
+  player.setPageUrl("?tab=mine");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["push", 1, 2, "https://a.test/inbox?tab=mine"]]);
+});
+
 test("a push with no page open writes its entry in the task it came in, before the browser draws", (t) => {
   const { player, calls, user } = historyPlayer(t);
   realSoon(player);
@@ -3963,6 +5728,110 @@ test("a push drops the browser's forward entries, and the address shown makes no
   assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?tab=mine"]]);
 });
 
+/** `historyPlayer` whose back depth is the real one (`backDepth`): no
+ * pages or dialogs, and a root that hears the back button while `listen`
+ * says so (the root's `onBackPress`, through `op_e` as the core sends it).
+ * `onBack` is what the app does with a back press. */
+function backListenerPlayer(t, onBack) {
+  const harness = historyPlayer(t);
+  const { player } = harness;
+  const root = { _id: 1, _kind: "root", _events: new Set(), children: [] };
+  player.root = root;
+  player.views = new Map([[1, root]]);
+  Object.assign(player, {
+    mouseTracked: new Set(),
+    wheelTracked: new Set(),
+    updateFocusable() {},
+    updateTouchAction() {},
+  });
+  delete player.backDepth;
+  player.back = () => {
+    harness.calls.push(["back"]);
+    onBack(harness);
+    return true;
+  };
+  player.defaultBack = () => false;
+  harness.listen = (on) => player.op_e([, 1, on ? ["onBackPress"] : []]);
+  globalThis.history.back = () => harness.calls.push(["history.back"]);
+  return harness;
+}
+
+test("while the app hears the back button it has an entry the browser's back reaches before leaving", (t) => {
+  // The app takes the press and stops listening (a drawer that closes).
+  const { player, calls, user, listen } = backListenerPlayer(t, ({ listen }) => listen(false));
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]], "an entry of the app's, at the address shown");
+  user(-1);
+  assert.deepEqual(
+    calls.splice(0),
+    [["back"], ["event", "onUrlScheme", { url: "https://a.test/inbox", page: true, quiet: true }]],
+    "the browser's back reaches the app, and nothing more goes back",
+  );
+  assert.equal(player.historyDepth, 0);
+  // Listening again holds an entry again; one the app gives up itself (Escape
+  // closed the drawer) is gone back over.
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  listen(false);
+  assert.deepEqual(calls.splice(0), [
+    ["go", -1],
+    ["event", "onUrlScheme", { url: "https://a.test/inbox", page: true, quiet: true }],
+  ]);
+  assert.equal(player.historyDepth, 0);
+});
+
+test("a back the app does not take lets the browser go on, and the entry waits until it listens again", (t) => {
+  // No listener takes the press: the core goes back as without them, and
+  // nothing goes back.
+  const { player, calls, user, listen } = backListenerPlayer(t, () => player.op_cmd([, 1, "back"]));
+  listen(true);
+  calls.splice(0);
+  user(-1);
+  assert.deepEqual(calls.splice(0), [["back"]]);
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["history.back"]], "the browser goes on from the entry under the app's");
+  assert.equal(player.holdsBack(), false);
+  assert.equal(player.historyDepth, 0);
+  // Still listening: no entry again.
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  listen(false);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]], "listening again holds an entry");
+});
+
+test("a page that comes while the app hears the back button keeps its entry when the app stops listening later", (t) => {
+  // A menu listening to `onCancel` opens a page from an item, and stops
+  // listening a turn later, once it has faded out.
+  const { player, calls, user, listen, entries, at } = backListenerPlayer(t, () => {});
+  let pages = 0;
+  player.backDepth = () => pages + (player.holdsBack() ? 1 : 0);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  pages = 1;
+  player.setPageUrl("https://a.test/browse", true);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 1, 1, "https://a.test/browse"],
+    ["push", 2, 2],
+    ["replace", 2, 2, "https://a.test/browse"],
+  ], "the page takes the app's entry, which moves above it");
+  listen(false);
+  assert.deepEqual(calls.splice(0), [
+    ["go", -1],
+    ["event", "onUrlScheme", { url: "https://a.test/browse", page: true, quiet: true }],
+  ], "back over the app's entry only, onto the page's");
+  assert.equal(player.historyDepth, 1);
+  // The browser's back pops the page; its forward gives the app the page's
+  // address again.
+  player.back = () => (pages--, true);
+  user(-1);
+  assert.equal(pages, 0);
+  assert.equal(entries()[at()].url, "https://a.test/inbox");
+  calls.splice(0);
+  user(1);
+  assert.deepEqual(calls[0], ["event", "onUrlScheme", { url: "https://a.test/browse", page: true }]);
+});
+
 test("a new run drops a push waiting for its turn", (t) => {
   const { player, calls } = historyPlayer(t);
   player.syncHistorySoon = () => {};
@@ -4090,6 +5959,76 @@ test("drawImage without a size draws the source's pixels over the file name's de
     [6, 3, 30, 15, 1, 2, 10, 5],
     [0, 0, 60, 30, 1, 2, 7, 8],
   ]);
+});
+
+test("imageDensity ignores query and fragment on remote URLs only", () => {
+  assert.equal(imageDensity("https://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png?from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png?src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png#src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png#a?b=1.2"), 2);
+  // Local paths and asset URIs may contain `?` or `#` in file names.
+  assert.equal(imageDensity("/a/b#1@2x.png"), 2);
+  assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
+});
+
+test("an SVG whose text failed to load gets its color when it is shown again", async (t) => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  const src = "https://example.test/icon.svg";
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="currentColor"/></svg>';
+  const saved = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("offline");
+    return { ok: true, text: async () => svg };
+  };
+  t.after(() => {
+    globalThis.fetch = saved;
+  });
+  // A failed download is no text: the first answer is the address itself.
+  assert.equal(await player.svgInColor(src, "red"), src);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // It was not kept, so the next view of the icon loads it and colors it.
+  assert.equal(calls, 1);
+  assert.equal(
+    await player.svgInColor(src, "red"),
+    `data:image/svg+xml,${encodeURIComponent(svg.replace("currentColor", "red"))}`,
+  );
+  assert.equal(calls, 2);
+});
+
+// #4578: a new blob: URL paints a frame after the view showing it; a data: URL in that frame.
+test("an in-memory SVG shows from a data: URL, a raster image or a large SVG from a blob: URL", () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1"/></svg>';
+  assert.equal(inlineUrl(svg, "image/svg+xml"), `data:image/svg+xml,${encodeURIComponent(svg)}`);
+  assert.match(inlineUrl(new Uint8Array([137, 80, 78, 71]), "image/png"), /^blob:/);
+  assert.match(inlineUrl(`<svg>${" ".repeat(20000)}</svg>`, "image/svg+xml"), /^blob:/);
+});
+
+test("a released SVG keeps its text while another source shows the same data: URL", () => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="currentColor"/></svg>';
+  const url = inlineUrl(svg, "image/svg+xml");
+  player.inlineImages.set("data:image/svg+xml;nsh-key=a", url);
+  player.inlineImages.set("data:image/svg+xml;nsh-key=b", url);
+  player.svgTexts.set(url, svg);
+  const red = player.svgInColor(url, "red");
+  player.inlineImages.delete("data:image/svg+xml;nsh-key=a");
+  player.forgetInlineUrl(url);
+  assert.equal(player.svgTexts.get(url), svg);
+  assert.equal(player.coloredSvgs.get(`${url}\nred`), red);
+  player.inlineImages.delete("data:image/svg+xml;nsh-key=b");
+  player.forgetInlineUrl(url);
+  assert.equal(player.svgTexts.has(url), false);
+  assert.equal(player.coloredSvgs.size, 0);
 });
 
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
@@ -4404,7 +6343,7 @@ test("a selectable view's selection carries the box around it", (t) => {
   player.areaSelectionChanged();
   // In the view's own points, from its top left corner.
   assert.deepEqual(reports(), [
-    { text: "beta\nDel", start: 6, bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 48 } } },
+    { text: "beta\nDel", start: 6, dragging: false, bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 48 } } },
   ]);
   // The same selection where it was: nothing to report.
   player.areaSelectionChanged();
@@ -4414,10 +6353,102 @@ test("a selectable view's selection carries the box around it", (t) => {
   player.areaSelectionChanged();
   assert.equal(reports().length, 2);
   assert.deepEqual(reports()[1].bounds, { origin: { x: 0, y: 0 }, size: { width: 150, height: 48 } });
-  // Nothing selected: no box.
+  assert.equal(reports()[1].dragging, false);
+  // Active drag via real pointerDown/areaSelects/editable/textAt/areaGap/areaOf:
+  // selectable text and area gaps start a drag, while fields, noselect, press
+  // targets' non-text padding, and non-primary pointers do not.
+  const domNode = (classes, parent = null) => {
+    const set = new Set(classes);
+    const matches = (sel) =>
+      sel.split(",").some((part) => {
+        const token = part.trim();
+        return token.startsWith(".") ? set.has(token.slice(1)) : set.has(token);
+      });
+    const node = {
+      parentElement: parent,
+      closest(sel) {
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (cur._matches(sel)) return cur;
+        }
+        return null;
+      },
+      contains(other) {
+        for (let cur = other; cur; cur = cur.parentElement) {
+          if (cur === this) return true;
+        }
+        return false;
+      },
+      _matches: matches,
+    };
+    return node;
+  };
+  const domArea = domNode(["nsh-area"]);
+  const domAutoText = domNode(["nsh-autoselect"], domArea);
+  const domSelectableText = domNode(["nsh-selectable"], domArea);
+  const domTextChild = { parentElement: domAutoText };
+  const domNoSelect = domNode(["nsh-noselect"], domArea);
+  const domField = domNode(["nsh-field"], domArea);
+  const domPress = domNode(["nsh-press"], domArea);
+  const domOutside = domNode(["nsh-autoselect"]);
+  const savedAreaOf = player.areaOf;
+  delete player.areaOf;
+  Object.assign(player, {
+    dropFieldPress: () => {},
+    viewOf: () => null,
+    pointers: new Map(),
+  });
+  // Targets that must NOT start an area selection drag.
+  for (const [id, target, extra] of [
+    [5, domAutoText, { isPrimary: false }],
+    [6, domField, {}],
+    [7, domNoSelect, {}],
+    [8, domPress, {}],
+    [9, domOutside, {}],
+  ]) {
+    player.pointerDown({ pointerId: id, pointerType: "touch", button: 0, isPrimary: true, target, ...extra });
+    assert.equal(player._selectionDrag ?? null, null, `pointer ${id} should not start selection drag`);
+  }
+  // Targets inside .nsh-area that MUST start an area selection drag.
+  for (const [id, target] of [
+    [10, domAutoText],
+    [11, domSelectableText],
+    [12, domTextChild],
+    [13, domArea],
+  ]) {
+    player._selectionDrag = null;
+    player.pointerDown({ pointerId: id, pointerType: "touch", button: 0, isPrimary: true, target });
+    assert.deepEqual(player._selectionDrag, { id, area: domArea }, `pointer ${id} should start selection drag`);
+  }
+  // A second primary pointer of another device type (e.g. touch while mouse is
+  // dragging) must not steal ownership or flip dragging to false when it lifts.
+  player._selectionDrag = null;
+  player.pointerDown({ pointerId: 20, pointerType: "mouse", button: 0, isPrimary: true, target: domAutoText });
+  assert.deepEqual(player._selectionDrag, { id: 20, area: domArea });
+  player.pointerDown({ pointerId: 21, pointerType: "touch", button: 0, isPrimary: true, target: domAutoText });
+  assert.deepEqual(player._selectionDrag, { id: 20, area: domArea });
+  // Bind active drag to `area` (used by areaSelectionChanged) and verify dragging lifecycle.
+  player._selectionDrag = { id: 20, area };
+  player.areaOf = savedAreaOf;
+  player.areaSelectionChanged();
+  assert.equal(reports().length, 3);
+  assert.equal(reports()[2].dragging, true);
+  // The concurrent touch ending does not end the active mouse selection drag.
+  player.pointerUp({ pointerId: 21, pointerType: "touch", buttons: 0 }, false);
+  assert.deepEqual(player._selectionDrag, { id: 20, area });
+  assert.equal(reports().length, 3);
+  player.pointerUp({ pointerId: 20, pointerType: "mouse", buttons: 0 }, false);
+  assert.equal(player._selectionDrag, null);
+  assert.equal(reports().length, 4);
+  assert.equal(reports()[3].dragging, false);
+  // A drag in another area does not mark this area as dragging.
+  player._selectionDrag = { id: 22, area: domArea };
+  player.areaSelectionChanged();
+  assert.equal(reports().length, 4);
+  // Nothing selected: no box and dragging stays false even while a pointer is down.
+  player._selectionDrag = { id: 23, area };
   player.selectedText = () => "";
   player.areaSelectionChanged();
-  assert.deepEqual(reports().slice(2), [{ text: "", start: 0 }]);
+  assert.deepEqual(reports().slice(4), [{ text: "", start: 0, dragging: false }]);
 });
 
 test("text with its HTML goes on the clipboard as one item of both types", async (t) => {
@@ -4942,6 +6973,52 @@ test("prefetching skips on-demand side modules, and a failed prefetch leaves the
   assert.deepEqual(gates, ["g", "g"]);
 });
 
+test("an event a side module's gate causes enters the engine after the gate returns, and its pump delay is kept", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  const memory = { buffer: new ArrayBuffer(1 << 12) };
+  const entries = [];
+  let depth = 0;
+  player.wasm = {
+    memory,
+    nsh_alloc: () => 8,
+    nsh_dealloc() {},
+    // The gate's batch moves the focus, and the focus listener reports
+    // it through `call` (`keyFocus` -> `setState`) while the gate runs.
+    nsh_after_gate: (p, l) => {
+      entries.push(depth > 0 ? "gate inside an entry" : `gate ${player.str(p, l)}`);
+      depth++;
+      try {
+        player.call(() => {
+          entries.push(depth > 0 ? "event inside the gate" : "event");
+          return -1;
+        });
+      } finally {
+        depth--;
+      }
+      return 16;
+    },
+  };
+  player.depth = 0;
+  const delays = [];
+  player.schedule = (delay) => delays.push(delay);
+  await player.loadSide("nsh_part_fields", table);
+  assert.deepEqual(entries, ["gate g", "event"]);
+  assert.deepEqual(delays, [16, -1]);
+});
+
+test("a gate that runs after the engine trapped does not enter it", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  let entered = 0;
+  player.wasm = { memory: { buffer: new ArrayBuffer(64) }, nsh_alloc: () => 8, nsh_dealloc() {}, nsh_after_gate: () => entered++ };
+  player.trapped = true;
+  await player.loadSide("nsh_part_fields", table);
+  assert.equal(entered, 0);
+});
+
 /** A minimal DOM parent with ordered children, recording every node moved. */
 function fakeHost() {
   const host = { kids: [], moved: [] };
@@ -5028,6 +7105,179 @@ test("animated values skip a view that left the page until it is back, and reach
   el.isConnected = true;
   player.op_a(["a", 2, "opacity", "0.6"]);
   assert.equal(inline.get("opacity"), "0.6");
+});
+
+test("op_s applies style transform inline and coordinates with op_a animations", () => {
+  const { player } = fakePlayer();
+  const inline = new Map();
+  const classes = new Set();
+  const el = {
+    isConnected: true,
+    _animation: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: () => {},
+      contains: (c) => classes.has(c),
+    },
+    style: {
+      get transform() {
+        return inline.get("transform") ?? "";
+      },
+      set transform(v) {
+        inline.set("transform", v);
+      },
+      getPropertyValue: (name) => inline.get(name) ?? "",
+      setProperty: (name, value) => inline.set(name, value),
+    },
+  };
+  player.views = new Map([[2, el]]);
+  player.placeCorners = () => {};
+
+  // Unset transform does not clobber a transient inline transform (e.g. navigation motion).
+  el.style.transform = "translateY(24px)";
+  player.op_s(["s", 2, "nsh-11111111", null, null, null]);
+  assert.equal(el.style.transform, "translateY(24px)");
+
+  // Static style transform is applied inline without changing the class.
+  player.op_s(["s", 2, "nsh-11111111", null, null, "translateX(12px) translateY(34px)"]);
+  assert.equal(el.style.transform, "translateX(12px) translateY(34px)");
+
+  // Animated transform overrides the static transform; clearing restores it.
+  player.op_a(["a", 2, "transform", "scale(1.5)"]);
+  assert.equal(el.style.transform, "scale(1.5)");
+  player.op_s(["s", 2, "nsh-11111111", null, null, "translateX(56px)"]);
+  assert.equal(el.style.transform, "scale(1.5)");
+  player.op_a(["a", 2, "transform", ""]);
+  assert.equal(el.style.transform, "translateX(56px)");
+
+  // Resetting style transform to identity clears inline transform.
+  player.op_s(["s", 2, "nsh-11111111", null, null, null]);
+  assert.equal(el.style.transform, "");
+});
+
+test("navigation and modal cleanup restore a view's cached style transform", () => {
+  const { player } = fakePlayer();
+  const makeEl = (id, kind) => {
+    const classes = new Set();
+    return {
+      _id: id,
+      _kind: kind,
+      _animation: {},
+      _transform: "",
+      isConnected: true,
+      style: { transform: "", opacity: "", transition: "", pointerEvents: "" },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: () => {},
+      animate: () => ({ addEventListener: () => {}, onfinish: null }),
+    };
+  };
+
+  // Navigation: stackChanged (push/pop) and goBack restore cached _transform on screens.
+  const first = makeEl(1, "screen");
+  const second = makeEl(2, "screen");
+  const stack = { _frame: null, children: [first, second] };
+  first.parentNode = stack;
+  second.parentNode = stack;
+  first._transform = "translateY(8px)";
+  first.style.transform = "translateX(-25%)";
+  second._transform = "scale(0.95)";
+  second.style.transform = "translateX(100%)";
+  player.placeHeader = () => {};
+  player.moveScreens = () => {};
+  player.syncHistorySoon = () => {};
+  const savedDoc = globalThis.document;
+  globalThis.document = { activeElement: null, body: {} };
+  try {
+    player.stackChanged(stack, second);
+    assert.equal(second.style.transform, "scale(0.95)");
+
+    // Navigation push parallax: op_s on the underlying page caches the new base transform
+    // without clobbering parallax, and goBack() restores the latest cached base transform.
+    player.views = new Map([[1, first], [2, second]]);
+    player.placeCorners = () => {};
+    player.endNavShader = () => {};
+    player.screenMotion = () => ({ duration: 300, fade: false });
+    player.moveScreens = Object.getPrototypeOf(player).moveScreens;
+    player.moveScreens(first, second, true);
+    assert.equal(first.style.transform, "translateX(-30%)");
+    player.op_s(["s", 1, "nsh-11111111", null, null, "translateY(16px)"]);
+    assert.equal(first.style.transform, "translateX(-30%)");
+
+    player.moveScreens = () => {};
+    player.goBack(second);
+    assert.equal(first.style.transform, "translateY(16px)");
+
+    // Modal: present() restores cached _transform when entrance completes.
+    const dialog = makeEl(3, "modal");
+    dialog._transform = "scale(0.9)";
+    dialog.style.transform = "scale(0.9)";
+    const rafs = [];
+    const savedRaf = globalThis.requestAnimationFrame;
+    const savedSetTimeout = globalThis.setTimeout;
+    const timers = [];
+    globalThis.requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
+    globalThis.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+    try {
+      player.root = { contains: () => false, append: () => {} };
+      player.size = [800, 600];
+      player.placeModal = () => {};
+      player.endNavShader = () => {};
+      player.dropLeftWith = () => {};
+      player.scopeFocus = () => {};
+      player.views = new Map([[3, dialog]]);
+
+      player.present(dialog);
+      assert.equal(dialog.style.transform, "translateY(600px)");
+      // Switching animation to "none" while entering restores _transform rather than clearing it.
+      player.op_mc(["mc", 3, "none", true]);
+      assert.equal(dialog.style.transform, "scale(0.9)");
+      // Switch back to slide, then run the two entrance rAFs.
+      player.op_mc(["mc", 3, "slide", true]);
+      assert.equal(dialog.style.transform, "translateY(600px)");
+      rafs.shift()();
+      rafs.shift()();
+      assert.equal(dialog.style.transform, "scale(0.9)");
+
+      // Fresh non-slide modal (config -> present -> op_s): base transform applies immediately
+      // while transitions are disabled, rather than waiting for enter().
+      for (const motion of ["none", "fade"]) {
+        const fresh = makeEl(4, "modal");
+        player.views = new Map([[4, fresh]]);
+        player.placeCorners = () => {};
+        player.op_mc(["mc", 4, motion, true]);
+        player.present(fresh);
+        assert.equal(fresh.style.transition, "none");
+        player.op_s(["s", 4, "nsh-11111111", null, null, "scale(0.9)"]);
+        assert.equal(fresh.style.transform, "scale(0.9)");
+        rafs.shift()();
+        rafs.shift()();
+        assert.equal(fresh.style.transform, "scale(0.9)");
+      }
+
+      // Fresh slide modal (config -> present -> op_s): stays offscreen until enter(), then restores.
+      const sliding = makeEl(5, "modal");
+      player.views = new Map([[5, sliding]]);
+      player.placeCorners = () => {};
+      player.op_mc(["mc", 5, "slide", true]);
+      player.present(sliding);
+      player.op_s(["s", 5, "nsh-11111111", null, null, "scale(0.9)"]);
+      assert.equal(sliding.style.transform, "translateY(600px)");
+      rafs.shift()();
+      rafs.shift()();
+      assert.equal(sliding.style.transform, "scale(0.9)");
+    } finally {
+      globalThis.requestAnimationFrame = savedRaf;
+      globalThis.setTimeout = savedSetTimeout;
+    }
+  } finally {
+    globalThis.document = savedDoc;
+  }
 });
 
 test("the runtime's rules are sheets the document adopts, which a strict style-src allows", () => {
@@ -5195,6 +7445,89 @@ test("a text drawn as a heading after its links keeps their hover", () => {
     fire(heading, "pointerover", { pointerType: "mouse", target: run });
     fire(heading, "pointerleave", { pointerType: "mouse" });
     assert.deepEqual(heard, [[10, "onMouseEnter"], [10, "onMouseLeave"]]);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+test("a tinted image clears its mask and follows its resize mode", async (t) => {
+  const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text) {
+      this.cssRules.push({ text, style: {} });
+      return this.cssRules.length - 1;
+    }
+    replaceSync(text) { this.text = text; }
+  }
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = { adoptedStyleSheets: [], head: { append() {} } };
+  const classList = (el, initial = "") => {
+    const names = new Set(initial.split(/\s+/).filter(Boolean));
+    Object.assign(el.classList, {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle(name, force) {
+        if (force ?? !names.has(name)) names.add(name);
+        else names.delete(name);
+      },
+    });
+  };
+  const imageView = (src, tintClass = null) => {
+    const el = fakeElement("div");
+    const img = fakeElement("img");
+    classList(el, tintClass ?? "");
+    classList(img);
+    Object.assign(el, {
+      _kind: "image", _img: img, _tint: "rgb(255, 0, 0)", _src: src, _tintClass: tintClass, _events: new Set(),
+    });
+    return el;
+  };
+  try {
+    await t.test("removing the source removes the mask", () => {
+      const { player } = fakePlayer();
+      const el = imageView("https://example.test/icon.svg", "nsh-old-tint");
+      player.views = new Map([[8, el]]);
+      player.op_img([, 8, null, "contain", null, 0, 0, "", null]);
+      assert.equal(el.classList.contains("nsh-old-tint"), false);
+      assert.equal(el._tintClass, null);
+    });
+    await t.test("the same source follows a new resize mode", () => {
+      const { player } = fakePlayer();
+      const el = imageView(null);
+      player.views = new Map([[8, el]]);
+      player.setImageSource = () => {};
+      const uri = "https://example.test/icon.svg";
+      player.op_img([, 8, uri, "contain", null, 0, 0, "", null]);
+      const contain = el._tintClass;
+      assert.ok(contain);
+      player.op_img([, 8, uri, "cover", null, 0, 0, "", null]);
+      assert.notEqual(el._tintClass, contain);
+    });
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
+test("a text drawn as a heading after its links keeps their focus", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag) };
+  try {
+    const { player } = fakePlayer();
+    const focused = [];
+    player.linkFocus = (el, node) => focused.push([el, node]);
+    player.views = new Map();
+    const el = fakeElement("div", { class: "nsh-v" });
+    Object.assign(el, { _id: 8, _kind: "text" });
+    player.views.set(8, el);
+    player.installLinkFocus(el);
+    const heading = player.retag(el, "h2");
+    const run = { _link: { node: 10, stop: true }, matches: () => true };
+    fire(heading, "focusin", { target: run });
+    fire(heading, "focusout", { target: run });
+    assert.deepEqual(focused, [[heading, 10], [heading, null]]);
   } finally {
     globalThis.document = savedDocument;
   }
@@ -5581,6 +7914,103 @@ test("a link of text has the browser's menu unless its text shows one", () => {
   assert.deepEqual(menu(link), [true, true, [8]]);
 });
 
+test("a ContextMenu's trigger takes the menu of a link inside it; a plain view's or page's leaves it to the browser", () => {
+  const { player } = fakePlayer();
+  const node = (id, localName, props) => ({
+    _id: id,
+    _events: new Set(),
+    _props: props,
+    localName,
+    hasAttribute: (name) => localName === "a" && name === "href",
+    matches: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 20 }),
+  });
+  const listening = (el) => (el._events.add("onContextMenu"), el);
+  player.point = () => [0, 0];
+  player.cssZoom = () => 1;
+  const handled = [];
+  player.event = (id) => handled.push(id);
+  const menu = (target, ancestors) => {
+    handled.length = 0;
+    player.viewOf = () => ancestors[0];
+    player.ancestors = () => ancestors;
+    let prevented = false;
+    const shown = player.contextMenu({ target, button: 2, pointerType: "mouse", clientX: 5, clientY: 5,
+      preventDefault: () => { prevented = true; } });
+    return [shown, prevented, [...handled]];
+  };
+  const text = node(8, "span");
+  const link = node(6, "a");
+  const trigger = listening(node(4, "div", { contextMenuTrigger: true }));
+  const page = listening(node(2, "div"));
+  const textLink = { closest: (selector) => (selector === "a.nsh-link[href]" ? textLink : null) };
+  // A `Link` that is the trigger: its own menu.
+  const linkTrigger = listening(node(6, "a", { contextMenuTrigger: true }));
+  assert.deepEqual(menu(text, [text, linkTrigger, page]), [true, true, [6]]);
+  // A `Link` inside a trigger, and a link of a text inside one: the trigger's.
+  assert.deepEqual(menu(text, [text, link, trigger, page]), [true, true, [4]]);
+  assert.deepEqual(menu(textLink, [text, trigger, page]), [true, true, [4]]);
+  // No menu around the link: the browser's.
+  assert.deepEqual(menu(text, [text, link]), [true, false, []]);
+  // A page's menu (a plain view listening) leaves links to the browser.
+  assert.deepEqual(menu(text, [text, link, page]), [true, false, []]);
+  assert.deepEqual(menu(textLink, [text, page]), [true, false, []]);
+  // A trigger whose mark is off (a disabled `ContextMenu`) is a plain view.
+  const off = listening(node(4, "div", { contextMenuTrigger: false }));
+  assert.deepEqual(menu(text, [text, link, off]), [true, false, []]);
+});
+
+test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigger open the trigger's menu", () => {
+  const { player } = fakePlayer();
+  const savedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  try {
+    const link = {
+      _id: 6,
+      _events: new Set(),
+      localName: "a",
+      hasAttribute: (name) => name === "href",
+      matches: () => false,
+      closest: () => null,
+    };
+    const trigger = {
+      _id: 4,
+      _events: new Set(["onContextMenu"]),
+      _props: { contextMenuTrigger: true },
+      localName: "div",
+      hasAttribute: () => false,
+      matches: () => false,
+      getBoundingClientRect: () => ({ left: 10, top: 0, right: 110, bottom: 20 }),
+    };
+    player.viewOf = () => link;
+    player.ancestors = () => [link, trigger];
+    player.point = (at) => [at.clientX, at.clientY];
+    player.cssZoom = () => 1;
+    player.modifiersChanged = () => {};
+    player.takesKeys = () => true;
+    player.focusedLinkPress = () => null;
+    player.shortcut = () => -1;
+    player.typedKey = () => false;
+    player.root = { contains: () => true };
+    const opened = [];
+    player.event = (id, name, payload) => opened.push([id, name, payload.pointerType, payload.position]);
+    for (const key of [{ key: "F10", shiftKey: true }, { key: "ContextMenu" }]) {
+      globalThis.document = { activeElement: link };
+      let prevented = false;
+      player.keyDown({ target: link, composedPath: () => [], preventDefault: () => { prevented = true; }, stopPropagation() {}, ...key });
+      delete globalThis.document;
+      assert.ok(prevented, key.key);
+    }
+    // No pointer: placed at the trigger's bottom-start corner.
+    assert.deepEqual(opened, [
+      [4, "onContextMenu", null, { x: 0, y: 20 }],
+      [4, "onContextMenu", null, { x: 0, y: 20 }],
+    ]);
+  } finally {
+    globalThis.getComputedStyle = savedStyle;
+  }
+});
+
 test("a web view's relative URL is the site's where the page names its base", () => {
   const savedLocation = globalThis.location;
   // Opened at one of the app's routes, below the site's base.
@@ -5641,6 +8071,52 @@ test("window blur resets hoverButtons and cancels all active pointers", () => {
     assert.equal(p1.scrolls, null);
     assert.deepEqual(canceled, [[11, 0, true], [12, 0, true]]);
     assert.equal(player.pointers.size, 0);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test("window blur lets go of a Space press on a focused control", () => {
+  const windowListeners = new Map();
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const noop = () => {};
+  globalThis.window = {
+    addEventListener: (type, fn) => windowListeners.set(type, fn),
+  };
+  globalThis.document = {
+    addEventListener: noop,
+    createElement: (tag) => fakeElement(tag),
+  };
+  try {
+    const { player } = fakePlayer();
+    player.root = fakeElement("div");
+    player.installFileDrop = noop;
+    player.installInput();
+    // Space went down on the focused view and the page never sees its keyup:
+    // no `onPress`, and the long-press timer goes with `pressOut`.
+    const view = { _id: 7 };
+    const outs = [];
+    const states = [];
+    player.pointers = new Map();
+    player.keyPress = { press: view, states: [view] };
+    player.pressOut = (p, inside) => outs.push([p.press, inside]);
+    player.setState = (v, bit, on) => states.push([v, bit, on]);
+    const onBlur = windowListeners.get("blur");
+    assert.equal(typeof onBlur, "function", "registers window blur listener");
+    onBlur();
+    assert.deepEqual(outs, [[view, false]], "the press ends outside once");
+    assert.deepEqual(states, [[view, 1, false]], "the PRESSED state clears");
+    assert.equal(player.keyPress, null, "no press stays pending");
+    // The keyup that never came reports nothing more afterwards.
+    player.modifiersChanged = noop;
+    player.takesKeys = () => false;
+    player.keyUp({ key: " " });
+    assert.deepEqual(outs, [[view, false]], "the lost keyup does not press out again");
+    assert.deepEqual(states, [[view, 1, false]]);
   } finally {
     if (savedWindow === undefined) delete globalThis.window;
     else globalThis.window = savedWindow;
@@ -5848,6 +8324,53 @@ test("a native component the page did not register leaves its view empty, said o
   assert.match(logs[0][1], /lb\.unknown/);
 });
 
+test("a gesture resumes the audio context again after the browser interrupted it", async (t) => {
+  const savedWindow = globalThis.window;
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  });
+  globalThis.window = new EventTarget();
+  let resumes = 0;
+  globalThis.window.AudioContext = class extends EventTarget {
+    state = "suspended";
+    resume() {
+      resumes++;
+      this.state = "running";
+      this.dispatchEvent(new Event("statechange"));
+      return Promise.resolve();
+    }
+  };
+  const { player } = fakePlayer();
+  const ctx = player.audioContext();
+  const click = () => globalThis.window.dispatchEvent(new Event("click"));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  click();
+  await settle();
+  assert.equal(ctx.state, "running");
+  assert.equal(resumes, 1);
+
+  // A gesture while the context runs does not resume it again.
+  click();
+  await settle();
+  assert.equal(resumes, 1);
+
+  // Safari interrupts a running context for a call, Siri or a locked screen.
+  ctx.state = "interrupted";
+  ctx.dispatchEvent(new Event("statechange"));
+  click();
+  await settle();
+  assert.equal(ctx.state, "running");
+  assert.equal(resumes, 2);
+
+  // Disposing leaves no gesture listener of the context on the window.
+  player.audioDispose();
+  click();
+  await settle();
+  assert.equal(resumes, 2);
+});
+
 test("registering replaces a component of that name and refuses NSH's own names", () => {
   const made = [];
   const { player } = fakePlayer();
@@ -5864,4 +8387,575 @@ test("registering replaces a component of that name and refuses NSH's own names"
   // `nsh/` names are NSH's own: a page cannot supply them.
   assert.throws(() => player.registerComponent("nsh/mobile.tabBar", () => ({})), /cannot register/);
   assert.throws(() => player.registerComponent("embed.map", null), /not a function/);
+});
+
+test("a native component's input takes a mouse click", () => {
+  const { player } = fakePlayer();
+  const root = { _id: 1, parentNode: null };
+  const view = { _id: 4, _component: {}, parentNode: root };
+  const input = { parentNode: view };
+  const plain = { _id: 5, parentNode: root };
+  player.root = root;
+  globalThis.document = { activeElement: null, hasFocus: () => true };
+  let prevented = 0;
+  const event = (target) => ({ target, button: 0, detail: 1, preventDefault: () => prevented++ });
+  try {
+    player.mouseDown(event(input));
+    assert.equal(prevented, 0);
+    player.mouseDown(event(plain));
+    assert.equal(prevented, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("a native component's input takes editing keys", () => {
+  const { player } = keyPlayer();
+  const view = keyFocus(player);
+  view._component = {};
+  const input = {
+    tagName: "INPUT",
+    parentNode: view,
+    closest: () => null,
+    matches: (selector) => selector === "input, textarea, select",
+    classList: { contains: () => false },
+  };
+  player.root.contains = (el) => el === view || el === input;
+  globalThis.document.activeElement = input;
+  const keys = [];
+  player.wasm.nsh_key = (...args) => {
+    keys.push(args);
+    return -1;
+  };
+  let scrolled = 0;
+  player.scrollKey = () => {
+    scrolled++;
+    return true;
+  };
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0][2] & 1, 1);
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() {}, stopPropagation() {} }));
+    assert.equal(scrolled, 0);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  // As in a browser, loading a source resets the rate to the default one.
+  globalThis.Audio = class {
+    playbackRate = 1;
+    defaultPlaybackRate = 1;
+    set src(_) { this.playbackRate = this.defaultPlaybackRate; }
+    addEventListener() {}
+    getAttribute() { return "sound.mp3"; }
+    play() { return Promise.resolve(); }
+  };
+  const { player } = fakePlayer();
+  player.audioEvent = () => {};
+  player.playerOpen(1, "sound.mp3", { volume: 1, rate: 1.5, loop: false });
+  player.playerResume(1);
+  assert.equal(player.audioState().players.get(1).el.playbackRate, 1.5);
+});
+
+test("a source that does not load is reported once", async (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  // A browser does both for one failed load.
+  globalThis.Audio = class extends EventTarget {
+    getAttribute() { return "missing.mp3"; }
+    play() {
+      this.error = { code: 4, message: "" };
+      this.dispatchEvent(new Event("error"));
+      return Promise.reject(Object.assign(new Error(""), { name: "NotSupportedError" }));
+    }
+  };
+  const { player } = fakePlayer();
+  const errors = [];
+  player.audioEvent = (id, event, fields) => event === "failed" && errors.push(fields.error);
+  player.playerOpen(1, "https://example.test/missing.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerResume(1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(errors, ["network"]);
+});
+test("a playing video stops when its source goes away", () => {
+  const { player } = fakePlayer();
+  const calls = [];
+  const video = { removeAttribute: (name) => calls.push(name), load: () => calls.push("load") };
+  const el = { _id: 7, _video: video, _src: "https://example.test/app/old.mp4", _paused: false, _poster: "", _progressTimer: 123 };
+  player.views = new Map([[7, el]]);
+  player.op_video(["video", 7, null, null, false, false, 1, 1, false, "cover", false, 250]);
+  assert.deepEqual(calls.slice(-2), ["src", "load"]);
+  assert.equal(el._progressTimer, 0);
+});
+
+test("a video keeps its other props when the browser refuses its rate", (t) => {
+  const { player } = fakePlayer();
+  const src = "https://example.test/app/movie.mp4";
+  let rate = 1;
+  const video = {
+    get playbackRate() { return rate; },
+    set playbackRate(value) {
+      if (value !== 0 && (value < 0.0625 || value > 16)) throw new DOMException("Unsupported rate", "NotSupportedError");
+      rate = value;
+    },
+  };
+  const el = { _id: 7, _video: video, _src: src, _paused: true, _poster: "" };
+  player.views = new Map([[7, el]]);
+  const props = (rate) => ["video", 7, src, null, true, false, 1, rate, true, "contain", true, 250];
+  const warnings = [];
+  const warn = console.warn;
+  t.after(() => { console.warn = warn; });
+  console.warn = (...args) => warnings.push(args.join(" "));
+  assert.doesNotThrow(() => player.op_video(props(32)));
+  assert.equal(video.loop, true);
+  assert.equal(video.controls, true);
+  assert.equal(video.className, "nsh-fill nsh-fit-contain");
+  assert.equal(video.playbackRate, 1);
+  player.op_video(props(2));
+  assert.equal(video.playbackRate, 2);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /32/);
+});
+
+test("a playing video follows a changed progress interval", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { player, sent } = fakePlayer();
+  const video = Object.assign(new EventTarget(), { duration: 10, currentTime: 1, isConnected: true });
+  const el = {
+    _id: 7,
+    _video: video,
+    _events: new Set(["onProgress"]),
+    _src: "https://example.test/app/movie.mp4",
+    _paused: false,
+    _poster: "",
+    _progressInterval: 1000,
+  };
+  player.views = new Map([[7, el]]);
+  player.wireVideo(el, video);
+  video.dispatchEvent(new Event("playing"));
+  player.op_video(["video", 7, "movie.mp4", null, false, false, 1, 1, false, "cover", false, 250]);
+  t.mock.timers.tick(1000);
+  assert.equal(sent.length, 4);
+
+  sent.length = 0;
+  t.mock.timers.tick(125);
+  player.op_video(["video", 7, "movie.mp4", null, false, false, 0.5, 1, false, "cover", false, 250]);
+  t.mock.timers.tick(125);
+  assert.equal(sent.length, 1);
+
+  video.dispatchEvent(new Event("pause"));
+  el._paused = true;
+  sent.length = 0;
+  player.op_video(["video", 7, "movie.mp4", null, true, false, 0.5, 1, false, "cover", false, 1000]);
+  t.mock.timers.tick(1000);
+  assert.equal(sent.length, 0);
+});
+
+test("a live video loads and reports progress with a zero duration", () => {
+  const { player, sent } = fakePlayer();
+  const video = Object.assign(new EventTarget(), {
+    duration: Infinity,
+    currentTime: 12,
+    videoWidth: 640,
+    videoHeight: 360,
+    isConnected: true,
+  });
+  const el = { _id: 7, _video: video, _events: new Set(["onLoad", "onProgress"]) };
+  player.wireVideo(el, video);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  video.dispatchEvent(new Event("pause"));
+  assert.deepEqual(sent.map(([, payload]) => payload.duration), [0, 0]);
+});
+
+test("a Tab that Android sends as 229 still stays in the overlay", () => {
+  const { player } = keyPlayer();
+  keyFocus(player);
+  let kept = 0;
+  player.overlayTab = () => true;
+  try {
+    player.keyDown(keyEvent({ key: "Tab", code: "", keyCode: 229, isComposing: false, preventDefault: () => kept++, stopPropagation() {} }));
+    assert.equal(kept, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("a Mac touchpad pinch in Safari pinches a view's pinch values, not the page", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const noop = () => {};
+  globalThis.window = { addEventListener: noop };
+  globalThis.document = { addEventListener: noop, createElement: (tag) => fakeElement(tag) };
+  try {
+    const { player } = fakePlayer();
+    const root = fakeElement("div");
+    player.root = root;
+    player.installFileDrop = noop;
+    player.installInput();
+
+    const view = {
+      _id: 7,
+      _gestures: { pinch: true },
+      isConnected: true,
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    };
+    player.viewOf = () => view;
+    player.ancestors = () => [view];
+    // No zoomable scroll view takes the gesture first.
+    player.zooms = () => false;
+    player.pointers = new Map();
+    const calls = [];
+    player.call = (f) => f({ nsh_transform_gesture: (...args) => calls.push(args) });
+    const pinch = (type, scale) => {
+      let prevented = false;
+      fire(root, type, {
+        target: view,
+        scale,
+        clientX: 30,
+        clientY: 40,
+        preventDefault: () => (prevented = true),
+      });
+      return prevented;
+    };
+
+    assert.equal(pinch("gesturestart", 1), true);
+    assert.equal(pinch("gesturechange", 1.5), true);
+    assert.equal(pinch("gestureend", 1.5), true);
+    assert.deepEqual(calls, [
+      [7, 0, 0, 1],
+      [7, 0, 1, 1.5],
+      [7, 0, 2, 1.5],
+    ]);
+
+    // iOS Safari sends gesture events for two-finger touches too; the touch
+    // path pinches those, so these must not pinch the view a second time.
+    calls.length = 0;
+    player.pointers = new Map([[1, { pointerType: "touch" }]]);
+    assert.equal(pinch("gesturestart", 1), false);
+    assert.equal(pinch("gesturechange", 1.5), false);
+    assert.equal(pinch("gestureend", 1.5), false);
+    assert.deepEqual(calls, []);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test("one Ctrl + wheel notch pinches a view by one step in every browser", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const view = { _id: 7, _gestures: { pinch: true } };
+  const calls = [];
+  const player = Object.create(Player.prototype);
+  player.viewOf = () => view;
+  player.ancestors = () => [view];
+  player.call = (f) => f({ nsh_transform_gesture: (...args) => calls.push(args) });
+  // One event from rest: the scale it reports, then its 150 ms end, so the
+  // next event starts from rest too.
+  const scale = (deltaY, deltaMode) => {
+    calls.length = 0;
+    player.wheelPinch({ target: view, deltaY, deltaMode });
+    const value = calls.find(([, , phase]) => phase === 1)[3];
+    t.mock.timers.tick(150);
+    return value;
+  };
+  const close = (actual, expected, message) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${message}: ${actual} is not ${expected}`);
+  // Chromium sends a mouse notch as about 100 pixels, Firefox as 3 lines.
+  const chromium = scale(100, 0);
+  close(chromium, 1 / 1.1, "a Chromium notch out");
+  close(scale(-100, 0), 1.1, "a Chromium notch in");
+  close(scale(3, 1), chromium, "a Firefox notch out is a Chromium notch");
+  close(scale(-3, 1), 1.1, "a Firefox notch in");
+  // A touchpad pinch sends small pixel deltas, which keep their rate.
+  close(scale(-10, 0), Math.exp(0.1), "a touchpad pinch step");
+});
+
+test("a value is aria-value* on a range widget only", () => {
+  const { player } = fakePlayer();
+  const element = (props) => {
+    const attrs = new Map();
+    return {
+      attrs,
+      _props: props,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  // A date picker's trigger: a combo box with the picked date as its value text.
+  const picker = element({ role: "combobox", label: "When", value: [null, null, null, "Mar 4, 2026"] });
+  player.updateAria(picker);
+  assert.equal(picker.attrs.get("role"), "combobox");
+  assert.equal(picker.attrs.get("aria-label"), "When");
+  for (const name of ["aria-valuetext", "aria-valuenow", "aria-valuemin", "aria-valuemax"]) {
+    assert.equal(picker.attrs.has(name), false, name);
+  }
+  // A slider keeps every aria-value*.
+  const slider = element({ role: "adjustable", label: "Volume", value: [0, 100, 40, "40 percent"] });
+  player.updateAria(slider);
+  assert.equal(slider.attrs.get("role"), "slider");
+  assert.equal(slider.attrs.get("aria-label"), "Volume");
+  assert.equal(slider.attrs.get("aria-valuenow"), "40");
+  assert.equal(slider.attrs.get("aria-valuemin"), "0");
+  assert.equal(slider.attrs.get("aria-valuemax"), "100");
+  assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+});
+
+/** A player and a fake DOM for a value that describes its view: views with
+ * children, text views and the hidden nodes the player makes. */
+function describingPlayer() {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  const views = new Map();
+  player.view = (id) => views.get(id);
+  const made = [];
+  const node = (extra = {}) => {
+    const attrs = new Map();
+    const el = {
+      attrs,
+      id: "",
+      children: [],
+      parentNode: null,
+      style: {},
+      classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      hasAttribute: (name) => attrs.has(name),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+      querySelectorAll: () => el.children.flatMap((c) => [c, ...c.querySelectorAll("*")]),
+      contains: (other) => other === el || el.querySelectorAll("*").includes(other),
+      append(child) {
+        child.parentNode?.children.splice(child.parentNode.children.indexOf(child), 1);
+        child.parentNode = el;
+        el.children.push(child);
+      },
+      insertBefore(child) {
+        el.append(child);
+      },
+      remove() {
+        el.parentNode?.children.splice(el.parentNode.children.indexOf(el), 1);
+        el.parentNode = null;
+      },
+      ...extra,
+    };
+    return el;
+  };
+  player.root = node();
+  // The hidden nodes holding values, in the player's root.
+  const valueNodes = () => made.filter((n) => n.id.endsWith("-value"));
+  const shown = (n) => n.parentNode?.parentNode === player.root;
+  // A text view `id` in `parent`, saying `says`.
+  const text = (parent, id, says) => {
+    const words = node({ _id: id, _events: new Set() });
+    views.set(id, words);
+    parent.append(words);
+    player.updateRuns = () => true;
+    player.op_t(["t", id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], false, null]);
+    return words;
+  };
+  // View `id` with `props`, holding a text view that says `says`.
+  const view = (id, props, says) => {
+    const el = node({ _id: id, _props: props, _events: new Set() });
+    views.set(id, el);
+    if (says != null) text(el, id + 1, says);
+    return el;
+  };
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const n = node();
+      made.push(n);
+      return n;
+    },
+  };
+  const restore = () => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  };
+  // What the batch ends with (`apply`).
+  const settle = () => player.relating?.size && player.linkRelations();
+  const description = (el) =>
+    (el.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .filter(Boolean)
+      .map((id) => [...views.values(), ...valueNodes().filter(shown)].find((n) => n.id === id)?.textContent ?? `missing ${id}`);
+  return { player, views, valueNodes, shown, text, view, settle, description, restore };
+}
+
+test("a combo box's value is its description, not aria-value*, while its content doesn't say it", () => {
+  const { player, valueNodes, shown, view, settle, description, restore } = describingPlayer();
+  try {
+    // A date picker whose trigger says "Pick a date", with 2026/03/04 picked.
+    const picker = view(2, { role: "combobox", label: "Due", value: [null, null, null, "2026/03/04"] }, "Pick a date");
+    player.updateAria(picker);
+    settle();
+    for (const name of ["aria-valuetext", "aria-valuenow", "aria-valuemin", "aria-valuemax"]) {
+      assert.equal(picker.attrs.has(name), false, name);
+    }
+    assert.equal(picker.attrs.get("aria-label"), "Due", "the app's name stays");
+    assert.deepEqual(description(picker), ["2026/03/04"]);
+    assert.equal(valueNodes().length, 1);
+    assert.equal(player.values.hidden, true, "read through the description only");
+    // Another date: the same node says it.
+    picker._props = { ...picker._props, value: [null, null, null, "2026/03/05"] };
+    player.updateAria(picker);
+    settle();
+    assert.deepEqual(description(picker), ["2026/03/05"]);
+    assert.equal(valueNodes().length, 1);
+    // Its hint follows the value: the description replaces aria-description.
+    picker._props = { ...picker._props, hint: "Opens a calendar" };
+    player.updateAria(picker);
+    settle();
+    assert.deepEqual(description(picker), ["2026/03/05, Opens a calendar"]);
+    // Cleared: no description, and the node is gone.
+    picker._props = { role: "combobox", label: "Due" };
+    player.updateAria(picker);
+    settle();
+    assert.equal(picker.attrs.has("aria-describedby"), false);
+    assert.equal(shown(valueNodes()[0]), false);
+    assert.equal(player.valued.size, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("a trigger whose content says its value has no description, so the value is read once", () => {
+  const { player, views, valueNodes, shown, text, view, settle, description, restore } = describingPlayer();
+  try {
+    // A select's trigger saying its chosen title.
+    const select = view(2, { role: "combobox", label: "Size", value: [null, null, null, "Large"] }, "Large");
+    player.updateAria(select);
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().length, 0);
+    // Its text says something else: the value describes it, after the batch.
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Choose a size", 0, 0]], [], false, null]);
+    settle();
+    assert.deepEqual(description(select), ["Large"]);
+    // A word that holds the value's is not the value.
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Enlarge", 0, 0]], [], false, null]);
+    settle();
+    assert.deepEqual(description(select), ["Large"]);
+    // Two titles, one chip each, in other spacing and punctuation: said.
+    select._props = { ...select._props, value: [null, null, null, "Large, Tall"] };
+    player.updateAria(select);
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Large", 0, 0]], [], false, null]);
+    text(select, 9, "Tall");
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    assert.equal(shown(valueNodes()[0]), false);
+    // A chip goes: the value describes it again.
+    Object.assign(player, { removals: [] });
+    player.op_r(["r", 9]);
+    settle();
+    assert.deepEqual(description(select), ["Large, Tall"]);
+    // Back, then inside a view animating out: it doesn't count either.
+    const chip = view(11, {});
+    chip.append(views.get(9));
+    views.get(9)._removing = false; // its removal finished (`finishRemovals`)
+    player.op_i(["i", 2, 11, null]);
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    chip._dying = true;
+    player.contentChanged(chip);
+    settle();
+    assert.deepEqual(description(select), ["Large, Tall"]);
+    // A button's content is not read beside a label of its own: its value describes it.
+    const button = view(4, { role: "button", label: "Color", value: [null, null, null, "Red"] }, "Red");
+    player.updateAria(button);
+    settle();
+    assert.deepEqual(description(button), ["Red"]);
+    // Without one, its content names it.
+    button._props = { role: "button", value: [null, null, null, "Red"] };
+    player.updateAria(button);
+    settle();
+    assert.equal(button.attrs.has("aria-label"), false);
+    assert.equal(button.attrs.has("aria-describedby"), false);
+    // A text with a value, named by what it says, says it.
+    const words = text(view(12, {}), 13, "Red");
+    words._props = { role: "button", value: [null, null, null, "Red"] };
+    player.updateAria(words);
+    settle();
+    assert.equal(words.attrs.get("aria-label"), "Red");
+    assert.equal(words.attrs.has("aria-describedby"), false);
+  } finally {
+    restore();
+  }
+});
+
+test("a value's description follows the app's, and goes with its view", () => {
+  const { player, views, valueNodes, shown, view, settle, description, restore } = describingPlayer();
+  try {
+    const picker = view(2, { role: "combobox", label: "Due", describedBy: 6, value: [null, null, null, "2026/03/04"] }, "Pick a date");
+    player.updateAria(picker);
+    settle();
+    // The app's line is made later: the value describes it meanwhile.
+    assert.deepEqual(description(picker), ["2026/03/04"]);
+    const line = view(6, {});
+    line.textContent = "Due before the trip";
+    settle();
+    assert.equal(picker.attrs.get("aria-describedby"), "nsh-p1-v6 nsh-p1-v2-value");
+    assert.deepEqual(description(picker), ["Due before the trip", "2026/03/04"]);
+    // No value: the app's line alone.
+    picker._props = { role: "combobox", label: "Due", describedBy: 6 };
+    player.updateAria(picker);
+    settle();
+    assert.equal(picker.attrs.get("aria-describedby"), "nsh-p1-v6");
+    assert.equal(shown(valueNodes()[0]), false);
+    // A view deleted with a value takes its node along.
+    picker._props = { role: "combobox", label: "Due", value: [null, null, null, "2026/03/06"] };
+    player.updateAria(picker);
+    settle();
+    assert.equal(valueNodes().filter(shown).length, 1);
+    Object.assign(player, { views, mouseTracked: new Set(), wheelTracked: new Set() });
+    player.detach = () => {};
+    player.screenGone = () => {};
+    player.dropComponent = () => {};
+    player.op_d(["d", 2]);
+    assert.equal(valueNodes().filter(shown).length, 0);
+    assert.equal(player.valued.size, 0);
+    assert.equal(views.has(2), false);
+  } finally {
+    restore();
+  }
+});
+
+test("a range widget keeps aria-value* and no description; an input's field holds its value", () => {
+  const { player, valueNodes, shown, view, settle, restore } = describingPlayer();
+  try {
+    const slider = view(2, { role: "adjustable", label: "Volume", value: [0, 100, 40, "40 percent"] });
+    player.updateAria(slider);
+    settle();
+    assert.equal(slider.attrs.get("role"), "slider");
+    assert.equal(slider.attrs.get("aria-valuenow"), "40");
+    assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+    assert.equal(slider.attrs.has("aria-describedby"), false);
+    const field = view(4, {});
+    field.tagName = "INPUT";
+    const input = view(6, { role: "combobox", label: "Tags", value: [null, null, null, "Red"] });
+    input._field = field;
+    player.updateAria(input);
+    settle();
+    assert.equal(field.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().length, 0);
+    // Its props came before its field: the field takes no description.
+    const late = view(8, { role: "combobox", label: "Tags", value: [null, null, null, "Blue"] });
+    player.updateAria(late);
+    settle();
+    assert.equal(valueNodes().filter(shown).length, 1);
+    late._field = view(10, {});
+    player.fieldAria(late, late._field);
+    settle();
+    assert.equal(late._field.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().filter(shown).length, 0);
+  } finally {
+    restore();
+  }
 });

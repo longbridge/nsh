@@ -557,6 +557,10 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// Attaches [`UNCOMPOSITED_CSS`] only while `display` lacks a compositor, and
 /// removes it if compositing starts later.
 fn sync_composited(display: &gdk::Display) {
+    // Overlays show beyond their windows only with a compositor.
+    for surface in Surface::all() {
+        crate::popup::sync(&surface);
+    }
     let want = !display.is_composited();
     let toggle = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
@@ -965,9 +969,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             crate::audio::command(&surface.audio, c, command, base.as_ref())
         }),
         Command::Notification(command) => surface.control(|c| {
-            let root = surface.root.upcast_ref::<gtk::Widget>();
             let base = surface.asset_base.borrow().clone();
-            crate::notifications::command(c, root, command, base.as_ref());
+            crate::notifications::command(c, surface, command, base.as_ref());
         }),
         Command::Back => crate::navigation::default_back(surface),
         Command::Tokens(tokens) => set_menu_tokens(tokens),

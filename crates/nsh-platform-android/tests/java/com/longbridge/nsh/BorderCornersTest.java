@@ -53,6 +53,7 @@ public final class BorderCornersTest extends android.app.Instrumentation {
         int failed = 0;
         failed += run("an open card's rounded top corners are drawn whole", BorderCornersTest::openCard);
         failed += run("a corner's arc splits between its sides' colors", BorderCornersTest::splitColors);
+        failed += run("equal widths keep diagonal joins between different colors", BorderCornersTest::equalWidths);
         failed += run("a side without width leaves its corners' arcs to its neighbours", BorderCornersTest::noWidthSide);
         failed += run("thick and thin sides keep to their own parts", BorderCornersTest::thickAndThin);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
@@ -127,6 +128,13 @@ public final class BorderCornersTest extends android.app.Instrumentation {
         // Radius 46.5 around (48, 48) at 60 and 30 degrees from the left, and the mirror on the right.
         return all(expect(b, 24, 7, RED), expect(b, 7, 24, BLUE), expect(b, 175, 7, RED), expect(b, 192, 24, BLUE),
                 expect(b, 100, 1, RED), expect(b, 1, 100, BLUE), expect(b, 100, 60, NONE));
+    }
+
+    private static String equalWidths() {
+        Bitmap b = draw(200, 120, new float[] {3, 3, 3, 3}, new int[] {RED, BLUE, GREEN, BLUE},
+                new float[] {48, 48, 48, 48});
+        return all(expect(b, 24, 7, RED), expect(b, 7, 24, BLUE), expect(b, 175, 112, GREEN),
+                expect(b, 192, 95, BLUE), expect(b, 100, 60, NONE));
     }
 
     /** No left border: the top and bottom arcs on the left are the top's and the bottom's, down to the edge. */

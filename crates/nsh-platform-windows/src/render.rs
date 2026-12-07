@@ -56,7 +56,7 @@ use windows::{
                 D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
                 D2D1_LAYER_OPTIONS1_IGNORE_ALPHA, D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
                 D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ,
-                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1,
+                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Brush,
                 ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
             },
             DirectWrite::IDWriteRenderingParams,
@@ -107,13 +107,15 @@ pub(crate) const INFINITE: D2D_RECT_F = D2D_RECT_F {
 /// What was pushed on the context, to pop it the same way (and push it
 /// again: [`DrawCx::flatten`]).
 enum Pushed {
-    /// A layer: its opacity, mask, content bounds and options, with the
-    /// transform it was pushed with and precomputed world-space mask bounds
-    /// so [`DrawCx::clip_bounds`] never calls COM `GetBounds` per child view.
+    /// A layer: its opacity, mask, opacity brush (`maskImage`), content
+    /// bounds and options, with the transform it was pushed with and
+    /// precomputed world-space mask bounds so [`DrawCx::clip_bounds`] never
+    /// calls COM `GetBounds` per child view.
     Layer {
         transform: Matrix3x2,
         opacity: f32,
         mask: Option<ID2D1Geometry>,
+        brush: Option<ID2D1Brush>,
         world_bounds: Option<D2D_RECT_F>,
         bounds: D2D_RECT_F,
         options: D2D1_LAYER_OPTIONS1,
@@ -151,6 +153,9 @@ pub(crate) struct DrawCx<'a> {
     /// True when drawing offscreen (a snapshot): child windows are not
     /// moved.
     pub(crate) offscreen: bool,
+    /// Native window currently being drawn (main window or app window, or null
+    /// when drawing without a host window in tests).
+    pub(crate) owner: windows::Win32::Foundation::HWND,
     /// True when the context's target holds what lies behind the view
     /// being drawn (the window's pass, a snapshot), so blend modes and
     /// backdrop filters can read it ([`crate::decor`]); false in passes
@@ -195,8 +200,8 @@ pub(crate) struct DrawCx<'a> {
     pub(crate) records: bool,
     /// The views whose `backdropFilter` this pass drew: they read what is
     /// behind them, so a partial frame that meets one draws all of it
-    /// ([`crate::shader::backdrop_areas`]).
-    pub(crate) filter_readers: Vec<nsh_core::NodeId>,
+    /// ([`crate::shader::backdrop_areas_in`]).
+    pub(crate) filter_readers: Vec<NshView>,
     /// True when the active target uses `D2D1_ALPHA_MODE_IGNORE` (an opaque
     /// window back buffer), so opaque geometric clip layers can initialize
     /// from the background and draw text as on the window itself.
@@ -268,6 +273,7 @@ impl<'a> DrawCx<'a> {
             pushed: Vec::new(),
             drawn: Vec::new(),
             offscreen: false,
+            owner: windows::Win32::Foundation::HWND::default(),
             backdrop: true,
             alpha: 1.0,
             fade: 1.0,
@@ -300,6 +306,7 @@ impl<'a> DrawCx<'a> {
     {
         let mut cx = DrawCx::with_dc(self.gfx, dc, scale, self.dark, self.now)?;
         cx.offscreen = self.offscreen;
+        cx.owner = self.owner;
         cx.backdrop = false;
         cx.alpha = self.alpha;
         cx.clip_base = Some(self.clip_bounds());
@@ -500,37 +507,50 @@ impl<'a> DrawCx<'a> {
 
     /// Draws what follows at `opacity`.
     pub(crate) fn push_opacity(&mut self, opacity: f32) {
-        self.push_layer(opacity, None, INFINITE, true);
+        self.push_layer(opacity, None, None, INFINITE, true);
     }
 
     /// Draws what follows at `opacity`, all of it inside `bounds` (current
     /// coordinates): Direct2D sizes the layer's surface to them, where an
     /// unbounded layer takes the whole clip (the window's, often).
     pub(crate) fn push_opacity_within(&mut self, opacity: f32, bounds: D2D_RECT_F) {
-        self.push_layer(opacity, None, bounds, true);
+        self.push_layer(opacity, None, None, bounds, true);
     }
 
     /// Clips what follows to `geometry` (in the current coordinates), its
     /// content inside `bounds` (the same coordinates): the layer's
     /// surface, and an opaque clip's background copy, covers them only.
     pub(crate) fn push_clip_geometry(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
-        self.push_layer(1.0, Some(geometry.clone()), bounds, true);
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, true);
     }
 
     /// Clips what follows to `geometry` as [`Self::push_clip_geometry`],
     /// for clipped drawing that holds no text (fills, borders, images):
     /// the background copy that keeps text as on the window buys nothing then.
     pub(crate) fn push_clip_shapes(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
-        self.push_layer(1.0, Some(geometry.clone()), bounds, false);
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, false);
     }
 
-    /// Pushes a layer of `opacity` masked by `mask`, its content inside
-    /// `bounds` (current coordinates); `text` whether the content may
-    /// hold text worth keeping as on the window.
+    /// Draws what follows with its alpha multiplied by `brush`'s (in the
+    /// current coordinates), clipped to `geometry` when given, its content
+    /// inside `bounds`: a view's `maskImage`.
+    pub(crate) fn push_mask(
+        &mut self,
+        brush: &ID2D1Brush,
+        geometry: Option<ID2D1Geometry>,
+        bounds: D2D_RECT_F,
+    ) {
+        self.push_layer(1.0, geometry, Some(brush.clone()), bounds, true);
+    }
+
+    /// Pushes a layer of `opacity` masked by `mask` and by the alpha of
+    /// `brush`, its content inside `bounds` (current coordinates); `text`
+    /// whether the content may hold text worth keeping as on the window.
     fn push_layer(
         &mut self,
         opacity: f32,
         mask: Option<ID2D1Geometry>,
+        brush: Option<ID2D1Brush>,
         bounds: D2D_RECT_F,
         text: bool,
     ) {
@@ -538,9 +558,11 @@ impl<'a> DrawCx<'a> {
         // geometric clip layer (rounded corners, multi-rect partial frames) can
         // initialize from the background and ignore alpha so Direct2D draws
         // text as on the window, not with its alpha-layer text antialiasing.
+        // A layer with an opacity brush fades what it holds: never opaque.
         let opaque_clip = text
             && opacity >= 1.0
             && mask.is_some()
+            && brush.is_none()
             && self.opaque_target
             && self.translucent_layers == 0;
         let options = if opaque_clip {
@@ -549,7 +571,7 @@ impl<'a> DrawCx<'a> {
             self.translucent_layers += 1;
             D2D1_LAYER_OPTIONS1_NONE
         };
-        self.push_layer_raw(opacity, mask.as_ref(), &bounds, options);
+        self.push_layer_raw(opacity, mask.as_ref(), brush.as_ref(), &bounds, options);
         let transform = self.dc_transform();
         let world_bounds = mask.as_ref().and_then(|m| {
             // SAFETY: a COM call on a live geometry, computed once per push.
@@ -559,6 +581,7 @@ impl<'a> DrawCx<'a> {
             transform,
             opacity,
             mask,
+            brush,
             world_bounds,
             bounds,
             options,
@@ -569,6 +592,7 @@ impl<'a> DrawCx<'a> {
         &self,
         opacity: f32,
         mask: Option<&ID2D1Geometry>,
+        brush: Option<&ID2D1Brush>,
         bounds: &D2D_RECT_F,
         options: D2D1_LAYER_OPTIONS1,
     ) {
@@ -578,14 +602,18 @@ impl<'a> DrawCx<'a> {
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
             opacity,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
+            opacityBrush: std::mem::ManuallyDrop::new(brush.cloned()),
             layerOptions: options,
         };
         // SAFETY: valid parameters; popped by `pop`.
         unsafe { self.dc.PushLayer(&params, None) };
-        // The parameters own a reference to the mask: release it.
-        // SAFETY: the field is not used afterwards.
-        unsafe { std::mem::ManuallyDrop::drop(&mut params.geometricMask) };
+        // The parameters own a reference to the mask and the brush: release
+        // them.
+        // SAFETY: the fields are not used afterwards.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+        }
     }
 
     /// The context's current transform.
@@ -618,13 +646,14 @@ impl<'a> DrawCx<'a> {
                     transform,
                     opacity,
                     mask,
+                    brush,
                     bounds,
                     options,
                     ..
                 } => {
                     // SAFETY: a COM call on the live context.
                     unsafe { self.dc.SetTransform(transform) };
-                    self.push_layer_raw(*opacity, mask.as_ref(), bounds, *options);
+                    self.push_layer_raw(*opacity, mask.as_ref(), brush.as_ref(), bounds, *options);
                 }
                 Pushed::Clip {
                     transform, rect, ..
@@ -1090,8 +1119,11 @@ fn draw_view_inner(
     // is left out whole; otherwise only the children are drawn, each
     // culled the same way, so a long list in a box that does not clip
     // draws only its rows in sight.
+    // A mask clips the subtree to the view's box, as `overflow: hidden` does.
+    let masked = crate::decor::masked(&state);
     if cx.window.is_some() && painted.is_none() && !state.has_unclipped_natives() {
         if state.clips()
+            || masked
             || crate::shader::effect(&state)
             || view.with_children(<[NshView]>::is_empty)
         {
@@ -1112,10 +1144,19 @@ fn draw_view_inner(
     if let Some(damage) = &cx.damage
         && !damage.iter().any(|d| intersects(&own, d))
         && !state.has_unclipped_natives()
-        && (state.clips() || view.with_children(<[NshView]>::is_empty))
+        && (state.clips() || masked || view.with_children(<[NshView]>::is_empty))
     {
         return;
     }
+    // The mask's brush; a mask that lets nothing through hides it all.
+    let mask = if masked {
+        match crate::decor::mask_brush(cx, &state) {
+            Some(brush) => Some((brush, state.frame.size)),
+            None => return,
+        }
+    } else {
+        None
+    };
     // Drawn above a web view reached before it, if any.
     cx.realize();
     let layered = crate::decor::layered(&state);
@@ -1137,6 +1178,13 @@ fn draw_view_inner(
             Some(area) => cx.push_opacity_within(opacity, area),
             None => cx.push_opacity(opacity),
         }
+    }
+    // Masked after the filters (drawn inside it), as CSS does: the brush's
+    // alpha fades all the view draws, and what overflows its box is cut.
+    if let Some((brush, size)) = &mask {
+        let (w, h) = (size.width.0, size.height.0);
+        let geometry = cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), [0.0; 4]);
+        cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
     }
     if let Some((rect, radii)) = clip_path {
         cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
@@ -1162,6 +1210,9 @@ fn draw_view_inner(
     cx.alpha = alpha;
     cx.fade = fade;
     if clip_path.is_some() {
+        cx.pop();
+    }
+    if mask.is_some() {
         cx.pop();
     }
     if grouped {
@@ -1295,7 +1346,8 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         right: w + o,
         bottom: h + o,
     };
-    if state.clips() {
+    // A mask cuts what overflows the box, as a clip does.
+    if state.clips() || crate::decor::masked(&state) {
         return Some(area);
     }
     if state.has_unclipped_natives() {
@@ -1354,7 +1406,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
                 backdrops.push(at);
             }
         }
-        crate::decor::draw_backdrop(cx, &state);
+        crate::decor::draw_backdrop(cx, view, &state);
         crate::decor::draw_background(cx, &state);
         crate::shader::draw(cx, &state);
     }
@@ -1398,7 +1450,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
         let m = Mat4::new()
             .translate(r.origin.x.0, r.origin.y.0)
             .then(&world);
-        if native.item.composed() {
+        if native.item.composed_in(cx.owner) {
             let radii = {
                 let s = view.state();
                 if s.clips() { s.radii() } else { [0.0; 4] }
@@ -1448,6 +1500,15 @@ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
         for child in children {
             let place = {
                 let s = child.state();
+                // An overlay shown beyond its root view is its popup
+                // window's to draw, not its window's ([`crate::popup`]):
+                // where the window drew it before is drawn again without it
+                // (`Damage::view`), and nothing of it is recorded there now.
+                if s.props.beyond_root && cx.records {
+                    drop(s);
+                    child.forget_painted();
+                    continue;
+                }
                 view.state().child_place(s.frame, s.shift)
             };
             draw_view(cx, child, world, place);
@@ -1561,18 +1622,24 @@ fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32
 /// failed.
 pub(crate) fn draw_offscreen(
     surface: &Rc<Surface>,
+    owner: windows::Win32::Foundation::HWND,
     target: &ID2D1Image,
     scale: f32,
     f: impl FnOnce(&mut DrawCx<'_>),
 ) -> bool {
     let Ok(gfx) = gfx::get() else { return false };
+    let params_hwnd = if owner.is_invalid() {
+        surface.hwnd()
+    } else {
+        owner
+    };
     crate::decor::layer::with_context(&gfx, |dc| {
         // SAFETY: COM calls on a context nobody else draws with; `EndDraw`
         // follows `BeginDraw`.
         unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
-            dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd()).as_ref());
+            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
@@ -1581,6 +1648,7 @@ pub(crate) fn draw_offscreen(
             Ok(mut cx) => {
                 // Nothing behind it to read, no window to place items in.
                 cx.offscreen = true;
+                cx.owner = owner;
                 cx.backdrop = false;
                 f(&mut cx);
             }
@@ -1810,12 +1878,21 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         return false;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
-    // What the back buffer, two presents old, needs drawn again, with
-    // the whole area of each shader reading what is behind it that this
-    // meets: what it reads is then all this frame's.
+    // Expand `changed` with any backdrop readers in the main root intersecting
+    // it so `Present1` presents changed blur/backdrop pixels outside the raw
+    // damage rects too, then expand `redraw` so backdrop readers never sample
+    // their own earlier output.
+    let readers = changed.is_some().then(|| {
+        let areas = crate::shader::backdrop_areas_in(surface, &surface.root);
+        pixel_rects(&areas, scale, size)
+    });
+    let changed = changed.map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(rects, readers)
+    });
     let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
-        let readers = crate::shader::backdrop_areas(surface);
-        with_backdrops(merged(rects), &pixel_rects(&readers, scale, size))
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(merged(rects), readers)
     });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let fps = surface.fps();
@@ -2072,6 +2149,10 @@ fn device_lost(surface: &Rc<Surface>) {
         c.device_lost();
     }
     gfx::lost();
+    // The popups of overlays shown beyond their windows showed frames of the lost device: drawn
+    // again with the frame `invalidate` asks for (their swap chains are
+    // stale now, made anew).
+    crate::popup::device_lost(surface);
     surface.invalidate();
 }
 
@@ -2100,7 +2181,7 @@ pub(crate) struct WindowFrame<'a> {
     /// its own swap chain).
     pub(crate) composition: Option<&'a Composition>,
     /// Its swap chain, and the scale of the chain's target.
-    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) swap: &'a RefCell<Option<gfx::SwapChain>>,
     pub(crate) target_scale: &'a std::cell::Cell<f32>,
     /// Its client area in pixels, and its pixels per point.
     pub(crate) size: (u32, u32),
@@ -2136,6 +2217,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     if size.0 == 0 || size.1 == 0 {
         return false;
     }
+    let mut swap = swap.borrow_mut();
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
@@ -2181,16 +2263,24 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     // ([`frame`]): a window with web views or backdrops draws whole.
     let backdrops = base.is_some_and(Composition::has_backdrops);
     let changed = damage
-        .take()
+        .take_for(root)
         .filter(|_| !resized && composition.is_none() && !backdrops)
         .map(|rects| merged(pixel_rects(&rects, scale, size)));
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
         return false;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
+    let readers = changed.is_some().then(|| {
+        let areas = crate::shader::backdrop_areas_in(surface, root);
+        pixel_rects(&areas, scale, size)
+    });
+    let changed = changed.map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(rects, readers)
+    });
     let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
-        let readers = crate::shader::backdrop_areas(surface);
-        with_backdrops(merged(rects), &pixel_rects(&readers, scale, size))
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(merged(rects), readers)
     });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let window = Some((root, size));
@@ -2214,6 +2304,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
             {
                 log::warn!("present failed: {err}");
                 *swap = None;
+                drop(swap);
                 device_lost(surface);
                 return false;
             }
@@ -2221,6 +2312,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 *swap = None;
+                drop(swap);
                 device_lost(surface);
                 return false;
             }
@@ -2231,23 +2323,241 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                     drawn_share(redraw.as_deref(), size),
                 );
             }
-            crate::surface::items_placed(placed, drawn.items, redraw.as_deref());
-            crate::surface::composed_placed(composed, composition, drawn.composed, &drawn.layers);
+            drop(swap);
+            crate::surface::items_placed(hwnd, placed, drawn.items, redraw.as_deref());
+            crate::surface::composed_placed(
+                hwnd,
+                composed,
+                composition,
+                drawn.composed,
+                &drawn.layers,
+            );
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }
         }
         Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
             *swap = None;
+            drop(swap);
             device_lost(surface);
         }
         Err(err) => {
             log::error!("drawing a window failed: {err}");
             // The back buffer holds what is not known: drawn whole next.
+            drop(swap);
             damage.whole();
         }
     }
     false
+}
+
+/// RAII guard for a Direct2D `SetTarget` + `BeginDraw` session: ensures
+/// `EndDraw` and `SetTarget(None)` always run on early error returns so the
+/// swap chain's back buffer is never left pinned to `gfx.dc`.
+struct DrawSession<'a> {
+    dc: &'a ID2D1DeviceContext,
+    gfx: &'a Gfx,
+    active: bool,
+}
+
+impl<'a> DrawSession<'a> {
+    fn begin(
+        gfx: &'a Gfx,
+        target: &ID2D1Bitmap1,
+        scale: f32,
+        hwnd: windows::Win32::Foundation::HWND,
+        clear: Option<&D2D1_COLOR_F>,
+    ) -> (Self, bool) {
+        let dc = &gfx.dc;
+        // SAFETY: COM calls on the live context and target; `finish` or `Drop`
+        // always pairs `BeginDraw` with `EndDraw` and unsets the target.
+        let opaque = unsafe {
+            dc.SetTarget(target);
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+            dc.BeginDraw();
+            dc.SetTransform(&Matrix3x2::identity());
+            if let Some(bg) = clear {
+                dc.Clear(Some(bg));
+            }
+            target.GetPixelFormat().alphaMode == D2D1_ALPHA_MODE_IGNORE
+        };
+        (
+            Self {
+                dc,
+                gfx,
+                active: true,
+            },
+            opaque,
+        )
+    }
+
+    fn finish(mut self) -> windows::core::Result<()> {
+        self.active = false;
+        // SAFETY: closes the `BeginDraw` from `begin` and unsets the target so
+        // swap chains can be resized later.
+        let result = unsafe { self.dc.EndDraw(None, None) };
+        crate::shader::signal_drawn(self.gfx);
+        // SAFETY: as above.
+        unsafe { self.dc.SetTarget(None) };
+        result
+    }
+}
+
+impl Drop for DrawSession<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            // SAFETY: closes the open `BeginDraw` and unsets the target on
+            // early returns so `gfx.dc` is not left mid-draw or pinning a back
+            // buffer.
+            unsafe {
+                let _ = self.dc.EndDraw(None, None);
+                self.dc.SetTarget(None);
+            }
+        }
+    }
+}
+
+/// The popup window of an overlay shown beyond its window, as its frame
+/// draws it ([`crate::popup`]).
+pub(crate) struct PopupFrame<'a> {
+    /// The overlay's view, in its window's tree.
+    pub(crate) view: &'a NshView,
+    /// Its popup window.
+    pub(crate) hwnd: windows::Win32::Foundation::HWND,
+    /// The window's composition, its swap chain at the bottom: see-through
+    /// where the overlay draws nothing.
+    pub(crate) base: &'a Composition,
+    /// Its swap chain, and the scale of the chain's target.
+    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) target_scale: &'a std::cell::Cell<f32>,
+    /// The window's size in pixels, and its pixels per point.
+    pub(crate) size: (u32, u32),
+    pub(crate) scale: f32,
+    /// Where the view's frame starts in the window, in points from its top
+    /// left: the room left for what it draws outside its frame.
+    pub(crate) inset: (f32, f32),
+}
+
+/// What became of a popup's frame ([`popup_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopupDrawn {
+    /// Drawn and presented.
+    Shown,
+    /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
+    /// has, as the main window's ([`frame`]).
+    Deferred,
+    /// Nothing was presented (no device, a lost one, a failed call): the
+    /// next frame tries again.
+    Failed,
+}
+
+/// Draws an overlay shown beyond its window whole into its popup window,
+/// then presents it.
+/// Its views keep what their window's pass recorded of them (this pass
+/// records nothing): their window leaves them out.
+pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> PopupDrawn {
+    let PopupFrame {
+        view,
+        hwnd,
+        base,
+        swap,
+        target_scale,
+        size,
+        scale,
+        inset,
+    } = frame;
+    let Ok(gfx) = gfx::get() else {
+        return PopupDrawn::Failed;
+    };
+    if swap.as_ref().is_some_and(|s| s.stale()) {
+        *swap = None;
+    }
+    if swap.is_none() {
+        match gfx::SwapChain::new(&gfx, hwnd, size, Some(base)) {
+            Ok(s) => *swap = Some(s),
+            Err(err) => {
+                log::error!("cannot create an overlay window's swap chain: {err}");
+                return PopupDrawn::Failed;
+            }
+        }
+    }
+    let Some(chain) = swap.as_mut() else {
+        return PopupDrawn::Failed;
+    };
+    if !chain.ready() {
+        return PopupDrawn::Deferred;
+    }
+    if let Err(err) = chain.resize(&gfx, size) {
+        log::error!("cannot resize an overlay window's swap chain: {err}");
+        *swap = None;
+        return PopupDrawn::Failed;
+    }
+    if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
+        chain.drop_target();
+    }
+    let target = match chain.target(&gfx, scale) {
+        Ok(t) => t,
+        Err(err) => {
+            log::error!("cannot get an overlay window's back buffer: {err}");
+            return PopupDrawn::Failed;
+        }
+    };
+    match draw_popup(surface, &gfx, &target, hwnd, view, (scale, size), inset) {
+        Ok(()) => match chain.present(None) {
+            Ok(()) => PopupDrawn::Shown,
+            Err(err) => {
+                log::warn!("present failed: {err}");
+                *swap = None;
+                device_lost(surface);
+                PopupDrawn::Failed
+            }
+        },
+        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+            *swap = None;
+            device_lost(surface);
+            PopupDrawn::Failed
+        }
+        Err(err) => {
+            log::error!("drawing an overlay's window failed: {err}");
+            PopupDrawn::Failed
+        }
+    }
+}
+
+/// Draws `view` and its subtree into `target`, cleared to transparent, with
+/// its frame's top left at `inset` (points).
+fn draw_popup(
+    surface: &Rc<Surface>,
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    hwnd: windows::Win32::Foundation::HWND,
+    view: &NshView,
+    (scale, size): (f32, (u32, u32)),
+    inset: (f32, f32),
+) -> windows::core::Result<()> {
+    let _frame = crate::decor::begin_frame();
+    let (session, _) =
+        DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
+    let drawn =
+        DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()).map(|mut cx| {
+            // Views outside the window are left out, as in a window's pass.
+            cx.window = Some(rect_f(
+                0.0,
+                0.0,
+                size.0 as f32 / scale,
+                size.1 as f32 / scale,
+            ));
+            draw_view(
+                &mut cx,
+                view,
+                Mat4::new(),
+                Mat4::new().translate(inset.0, inset.1),
+            );
+        });
+    let ended = session.finish();
+    drawn.and(ended)
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the
@@ -2280,28 +2590,16 @@ pub(crate) fn draw_into(
         Some(root) => crate::app_window::hwnd_of(surface, root.id()).unwrap_or_default(),
         None => surface.hwnd(),
     };
-    // SAFETY: COM calls on the live context and target; `EndDraw` always
-    // follows `BeginDraw`.
-    let opaque_target = unsafe {
-        dc.SetTarget(target);
-        dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
-        dc.BeginDraw();
-        dc.SetTransform(&Matrix3x2::identity());
-        if areas.is_none() {
-            dc.Clear(Some(&background));
-        }
-        target.GetPixelFormat().alphaMode == D2D1_ALPHA_MODE_IGNORE
-    };
-    let mut cx = match DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()) {
-        Ok(cx) => cx,
-        Err(err) => {
-            // SAFETY: closes the `BeginDraw` above.
-            let _ = unsafe { dc.EndDraw(None, None) };
-            return Err(err);
-        }
-    };
+    let (session, opaque_target) = DrawSession::begin(
+        gfx,
+        target,
+        scale,
+        hwnd,
+        areas.is_none().then_some(&background),
+    );
+    let mut cx = DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now())?;
     cx.offscreen = offscreen;
+    cx.owner = hwnd;
     cx.opaque_target = opaque_target;
     // Views record where the window's frame painted them (a window of the
     // app's own draws its root alone, whose views are its own).
@@ -2351,14 +2649,10 @@ pub(crate) fn draw_into(
             clear_areas(dc, areas, &background);
             match areas {
                 [a] => cx.push_clip_rect(a.left, a.top, a.right - a.left, a.bottom - a.top),
-                _ => match rects_geometry(gfx, areas) {
-                    Ok(group) => cx.push_clip_geometry(&group, union_rect(areas)),
-                    Err(err) => {
-                        // SAFETY: closes the `BeginDraw` above.
-                        let _ = unsafe { dc.EndDraw(None, None) };
-                        return Err(err);
-                    }
-                },
+                _ => {
+                    let group = rects_geometry(gfx, areas)?;
+                    cx.push_clip_geometry(&group, union_rect(areas));
+                }
             }
             cx.clip_skip = 1;
             // SAFETY: a COM call between BeginDraw and EndDraw: clears what
@@ -2378,23 +2672,24 @@ pub(crate) fn draw_into(
     let backdrops = cx.backdrops.take().unwrap_or_default();
     if !cx.filter_readers.is_empty() {
         let mut readers = surface.backdrop_readers.borrow_mut();
-        for id in cx.filter_readers.drain(..) {
-            if !readers.contains(&id) {
-                readers.push(id);
+        readers.retain(crate::view::WeakView::is_alive);
+        for view in cx.filter_readers.drain(..) {
+            if !readers.iter().any(|r| r.ptr_eq(&view)) {
+                readers.push(view.downgrade());
             }
         }
+    } else if !offscreen && !surface.backdrop_readers.borrow().is_empty() {
+        surface
+            .backdrop_readers
+            .borrow_mut()
+            .retain(crate::view::WeakView::is_alive);
     }
     let (layers, error) = match cx.split.take() {
         Some(s) => (s.layers, s.error),
         None => (Vec::new(), None),
     };
     drop(cx);
-    // SAFETY: closes the last `BeginDraw` (above, or a layer's); the target
-    // is unset so that the swap chains can be resized later.
-    let result = unsafe { dc.EndDraw(None, None) };
-    crate::shader::signal_drawn(gfx);
-    // SAFETY: as above.
-    unsafe { dc.SetTarget(None) };
+    let result = session.finish();
     if let Some(err) = error {
         return Err(err);
     }
@@ -2979,6 +3274,62 @@ mod tests {
         assert_eq!(crate::decor::probe::geometries(), 1);
     }
 
+    /// A `maskImage` fades the view along its gradient and cuts a child
+    /// that overflows the view's box.
+    #[test]
+    fn a_mask_image_fades_the_view_and_cuts_its_overflow() {
+        use nsh_core::{ColorStop, Gradient, GradientKind, geometry::deg};
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (120, 40);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let root = surface.root.clone();
+        let masked = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
+        {
+            let mut s = masked.state_mut();
+            s.style.background_color = Color(0xff0000ff);
+            let stop = |color| ColorStop {
+                color,
+                position: None,
+            };
+            let g = Gradient {
+                kind: GradientKind::Linear { angle: deg(90.0) },
+                stops: vec![stop(Color(0x000000ff)), stop(Color(0x00000000))],
+                repeating: false,
+            };
+            s.style.effects = Some(std::sync::Arc::new(Effects {
+                mask_images: vec![g],
+                ..Effects::default()
+            }));
+        }
+        let child = view(
+            Some(&masked),
+            4,
+            ViewKind::View,
+            rect(80.0, 0.0, 40.0, 40.0),
+        );
+        child.state_mut().style.background_color = Color(0x0000ffff);
+        let into = target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        let pixels = read(&gfx, &into, size);
+        // BGRA over the surface's white: red shows as a low green channel.
+        let px = |x: u32| {
+            let i = ((20 * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert!(px(2)[1] < 16, "red at the start: {:?}", px(2));
+        assert!(
+            (100..160).contains(&px(50)[1]),
+            "half at the middle: {:?}",
+            px(50)
+        );
+        assert!(px(98)[1] > 240, "clear at the end: {:?}", px(98));
+        assert_eq!(px(110), [255; 3], "the overflowing child is cut");
+    }
+
     /// Damage that meets a parent's own decoration repaints it and the
     /// child in it, while a child outside the damage stays as it was: the
     /// partial frame is the whole frame byte for byte.
@@ -3423,7 +3774,7 @@ mod tests {
         let size = (280, 150);
         let surface = Surface::new(Default::default());
         // Without a GPU the shader reads nothing; the fixture cannot run.
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -3469,7 +3820,7 @@ mod tests {
 
         // A deeper reader below an off-damage parent: both must be read.
         let surface = Surface::new(Default::default());
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -4537,5 +4888,150 @@ mod tests {
         offscreen.state_mut().frame.origin.y = Points(20.0);
         draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
         assert_eq!(draws.get(), 1);
+    }
+
+    #[test]
+    fn two_window_move_clears_source_pixels_when_destination_paints_first() {
+        use nsh_core::{
+            Command, MountItem, ROOT_ID,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        surface.root.state_mut().style.background_color = Color(0xffff_ffff);
+
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("win-b".to_string());
+        opts.options.kind = WindowKind::Normal;
+        opts.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 800,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 800,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 800,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(&surface, &item);
+            }
+            m.end_batch(&surface);
+        }
+        let root_b = surface.view(800).unwrap();
+        root_b.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        root_b.state_mut().style.background_color = Color(0xffff_ffff);
+
+        let box_view = view(
+            Some(&surface.root),
+            801,
+            ViewKind::View,
+            rect(10.0, 10.0, 60.0, 60.0),
+        );
+        box_view.state_mut().style.background_color = Color(0xff00_00ff);
+
+        let gfx = gfx::get().unwrap();
+        let back_a = target(&gfx, (200, 200));
+        let back_b = target(&gfx, (200, 200));
+
+        // Initial full paint of both Window A and Window B.
+        let _ = surface.take_damage();
+        draw_into(&surface, &gfx, &back_a, 1.0, false, None, None, None).unwrap();
+        draw_into(
+            &surface,
+            &gfx,
+            &back_b,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&root_b, (200, 200))),
+        )
+        .unwrap();
+        let pixel_at = |bmp: &ID2D1Bitmap1, x: usize, y: usize| -> [u8; 4] {
+            let data = read(&gfx, bmp, (200, 200));
+            let off = (y * 200 + x) * 4;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        assert_eq!(pixel_at(&back_a, 30, 30), [0, 0, 255, 255]);
+
+        // Move view from Window A to Window B at a disjoint position and paint
+        // Window B FIRST (updating `box_view.painted` to Window B's coords).
+        box_view.unparent();
+        box_view.state_mut().frame = rect(110.0, 110.0, 60.0, 60.0);
+        box_view.insert_before(&root_b, None);
+        draw_into(
+            &surface,
+            &gfx,
+            &back_b,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&root_b, (200, 200))),
+        )
+        .unwrap();
+        assert_eq!(pixel_at(&back_b, 130, 130), [0, 0, 255, 255]);
+
+        // Window A drains its per-root damage and performs a partial redraw:
+        // its old (10..70, 10..70) rect must be cleared to white (no red ghost).
+        let dmg_a = surface
+            .take_damage()
+            .expect("source window retains detached old painted area");
+        draw_into(
+            &surface,
+            &gfx,
+            &back_a,
+            1.0,
+            false,
+            None,
+            Some(&dmg_a),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pixel_at(&back_a, 30, 30),
+            [255, 255, 255, 255],
+            "source window must clear old pixels after cross-window move even when destination paints first"
+        );
+    }
+
+    #[test]
+    fn draw_session_unsets_target_and_ends_draw_on_early_drop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let target = target_bitmap(&gfx.dc, (32, 32), 1.0).unwrap();
+        {
+            let (_session, _) = DrawSession::begin(
+                &gfx,
+                &target,
+                1.0,
+                windows::Win32::Foundation::HWND::default(),
+                None,
+            );
+            // Dropped early without `finish()`, simulating an error return.
+        }
+        // SAFETY: querying the target and opening a fresh draw pair on `gfx.dc`.
+        unsafe {
+            assert!(
+                gfx.dc.GetTarget().is_err(),
+                "early DrawSession drop must unset gfx.dc target"
+            );
+            gfx.dc.SetTarget(&target);
+            gfx.dc.BeginDraw();
+            let res = gfx.dc.EndDraw(None, None);
+            gfx.dc.SetTarget(None);
+            assert!(res.is_ok(), "gfx.dc must not remain in BeginDraw: {res:?}");
+        }
     }
 }

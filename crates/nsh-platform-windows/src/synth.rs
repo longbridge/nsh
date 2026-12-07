@@ -169,6 +169,7 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             },
         );
         // Unhandled printable keys type their character, as

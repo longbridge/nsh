@@ -239,10 +239,13 @@ build to the same file) and takes `nsh.js` from the crate.
   server's hello says `test`, the page calls `player.testStart()` (`nsh_test_start`): from the next bundle on, every
   batch and error of the app also goes to an `nsh_testing::agent::Model` in the module (feature `dev`, `Sink`). Its
   hello says `tests` (`player.takesTests`), so the server sends it steps; each `step` is answered at once with
-  `player.testStep`: `nsh_test_answer` answers what the model knows (selectors, texts, dialogs, activity) and whether
-  an animation runs, `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an
-  input's value, where a dialog's button is, where a text's characters are: each run knows its first character's
-  offset). The input itself is the browser's trusted input, sent by the CLI.
+  `player.testStep`: `nsh_test_answer` answers what the model knows (selectors, texts, dialogs, activity) and whether an
+  animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
+  scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
+  a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
+  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an input's value,
+  where a dialog's button is, where a text's characters are: each run knows its first character's offset). The input
+  itself is the browser's trusted input, sent by the CLI.
 
 ### Runtimes linked for each app
 
@@ -264,6 +267,9 @@ back end) goes the same way when no code reachable from the other exports (and t
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
 component (the website's, the development host's) serves every app.
+
+The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
+the first time a font needs it; every other runtime, native or wasm32, links it.
 
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
@@ -290,6 +296,26 @@ Each part of `nsh/base` (`nsh_base::parts::ALL`) reaches the runtime through its
 one is never registered, so an app importing its exports fails to link in the browser ("does not provide an export
 named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
 there.
+
+An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
+for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
+methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
+after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
+leaves a function whole when splitting it could change what it does in a way the build or the check below would
+not see (code under a `cfg` that names the registry among them); `registry()` always runs the function as written,
+and a hidden entry lists its parts. `Registry` knows nothing of parts. The describe program makes each set both ways,
+the parts in a process of its own, and keeps the parts only when the two register the same (what the description
+leaves out, such as setups and fakes, too): a check made on the machine that builds the app. The parts travel under a key of their own in the app's description, read through hidden
+functions of `description`, so `SetDescription` is unchanged and any other set keeps one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
+`nsh/base`'s are, and `__set` is kept whenever the set is imported. `nsh package --target web` warns when an app
+imports only some of the components a set links whenever it is imported (a set left whole, for whatever reason, or
+components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
+split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
+(a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
+spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
+(`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
+main module.
 
 ### Historical QuickJS package sizes
 
@@ -670,6 +696,8 @@ Each run is a span placed at its position. The characters a line broke at (the s
 break's newline: a run's `after`) stand between the spans as text nodes (`Player.lineBreaks`), so a text's
 `textContent` and its `aria-label` read as the text was written ("it now brings", never "it nowbrings"), which is
 what search engines and screen readers get; beside absolutely placed spans that whitespace collapses and shows nothing.
+A text a line limit cut (`numberOfLines`, `line-clamp-*`, `truncate`) keeps the drawn runs in its `textContent` but is
+named by all of its words: the `t` op then carries its visible text (`WebLayout::spoken_label`) as `op_t`'s label.
 A run whose line is taller or shorter than its font (a line height the text sets, a taller run beside it: `Run::line_height`)
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
@@ -813,7 +841,8 @@ browsers' touches into what phones report:
   `captureKeys` policy (`nsh_key_event`, Rust's `KeyEvent` and `KeyCapture`): the event carries the browser's own
   `KeyboardEvent.key` as its logical key (its actual case and layout, never forced onto a US layout), the DOM's own
   `KeyboardEvent.code` (`"KeyA"`, `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none, and never
-  inferred from `key`) and the modifiers, repeat and `defaultPrevented` flags. `defaultPrevented` is the mounted
+  inferred from `key`), the modifiers, repeat and `defaultPrevented` flags, and `timestamp`, the event's
+  `KeyboardEvent.timeStamp` (the page's time origin, as the touches' `performance.now()`). `defaultPrevented` is the mounted
   policy's decision for this transition, computed anew for every press and release; it is DOM-shaped observable
   state, not a synchronous veto (the UI thread never waits for JS or a Rust callback). Capture matches the
   page's existing canonical shortcut key — the same `keyCode(e)` `nsh_key` uses: the character the layout reports
@@ -830,7 +859,7 @@ browsers' touches into what phones report:
   pages, videos and a key an input method is composing keep their own keys. Then: an open dialog (Escape presses its
   cancel button); a focused field (Escape leaves it); a custom context menu (Shift+F10 or the Menu key);
   selectable text with a selection (select all, in a selectable view the whole area; Escape); a focused
-  pressable (Return presses it, Space when released); going back (Escape, Alt+Left, Cmd+[, BrowserBack); scrolling the
+  pressable (Return presses it, Space when released); going back (Escape, Alt+Left, Cmd+[, Cmd+Left on a Mac, BrowserBack); scrolling the
   scroll view around the focus or under the mouse (arrows by 40 points, Page Up / Down and Space by 0.875 of a page,
   Home / End).
   Context-menu keys are handled explicitly because Chromium on macOS does not emit `contextmenu` for them.
@@ -841,7 +870,9 @@ browsers' touches into what phones report:
   count stays; a plain Space counts once, and the log shows each transition's raw key, DOM code, modifiers and
   `defaultPrevented`.
 - **Focus**: the stops `ViewProps::focus_stop` decides are focusable (`tabindex=0`; `updateFocusable`): pressables
-  (role `button` unless they have one) unless `focusable={false}`, and `focusable={true}` views whether or not they take
+  (views that take presses, `onPress`; role `button` unless they have one, as a view with only `onLongPress` has
+  too) unless `focusable={false}`, but not a view that hears only its press going down or up or a long press, as on
+  the other platforms, and `focusable={true}` views whether or not they take
   presses (Return and Space press only pressables), but no `Input`'s view, pressable or `focusable` (nor is a pressable
   one a `button`): its field is its one stop, as on the desktops; never disabled or hidden ones (a focused one that
   stops being a stop is blurred), nor ones with no area (`seenByKeys`): the core lays out each view of a
@@ -875,7 +906,9 @@ browsers' touches into what phones report:
   it lays the dialog out at the size `nsh_root_size` reports): only the app's popup and backdrop show, which the
   runtime renders in it. `slide` moves the dialog up from below the root's bottom edge (a fade with reduced motion),
   `fade` fades it; `onOpen` follows the transition. A dialog the app removes leaves the same way, then reports
-  `onClose`. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
+  `onClose`. The focus leaves the views under a dialog as it comes in and goes back to what had it as it leaves, a
+  control in the dialog under it when one dialog opened another, unless a dialog still over it keeps that out of
+  reach. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
   it, when it is removed, without `onClose`, and comes back when it is inserted again (`hideHosted` /
   `showHosted`): the browser's graph deletes a removed component's views only once they are collected.
 - **Dialogs over the window** (`createPlayer`'s `dialogs: "viewport"`, `viewportDialogs`): dialogs, sheets and alerts cover
@@ -933,7 +966,11 @@ browsers' touches into what phones report:
   iframe is not lifted as for dialogs); a container the page scales with a CSS transform is not accounted for.
 - **History**: when the app is the page (`window.top === window`, or `createPlayer`'s `history` option) every page
   above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`), so the browser's
-  back button and the mouse's go back in the app; entries the app takes away itself are gone back over with
+  back button and the mouse's go back in the app; while the root hears the back button (`onBackPress`: a back listener
+  of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
+  dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it
+  as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
+  the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
   to the first entry. Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. In an
@@ -952,7 +989,9 @@ browsers' touches into what phones report:
   the raw string as `check_address` does before resolving, in the app's realm). `setUrl` / `set_app_url` reach the
   root as `Command::SetAppUrl` (the core sends it to every platform: iOS and macOS hand it off, `embedding.md`), and `setPageUrl` keeps the URL in `pageUrl` when the app is the page.
   `syncHistory` applies it last, with `history.replaceState(history.state, "", url)`, after pushing the entries of
-  the turn's pages, so the address lands on the new top entry; while a `history.go` of its own is in flight
+  the turn's pages, so the address lands on the new top entry. The entries are written a task later, which an animation
+  frame can precede; an address of an earlier turn still waiting then stays that turn's, on the entry of the pages it
+  left shown, under the pages a later turn pushed (`keepEarlierUrl`). While a `history.go` of its own is in flight
   (`ignoredPops`) it waits, and when the last ignored `popstate` lands the waiting address goes to the entry, or the
   core takes the entry's (`tellAddress`). A `replaceState` that throws shows the error. A new `run` clears `pageUrl`.
   The player keeps the address of the app's first entry (`firstUrl`), where every run starts, and hands it to the
@@ -1032,6 +1071,7 @@ fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which c
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
+A WOFF font may wait for the decoder; the first frame waits for it as for a face.
 
 ## Scroll views: pull to refresh and zooming
 
@@ -1206,9 +1246,11 @@ browser's margins, fonts, colors, underlines and list markers off those tags, so
 link gets `href` and is not draggable; a plain click on it stays the app's (`Link`'s press; the root's `click`
 listener prevents the browser's navigation), a click with a modifier key or the middle button opens `href` as the
 browser does and starts no press (`pointerDown`: the link does not open it again, nor hear `onOpen` or `onPress`),
-and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view
-in it listens for `onContextMenu` (`contextMenu`, where the runtime otherwise prevents the browser's menu). The other
-backends store `web_element` and draw nothing differently.
+and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view in it listens
+for `onContextMenu`, or it is inside an enabled `ContextMenu`'s trigger, which takes it as the other backends do (the
+trigger carries `ViewProps::context_menu_trigger`, `contextMenuTrigger`, which `nsh-base` sets on the web only); a
+plain view's or a page's `onContextMenu` around the link leaves it to the browser (`contextMenu`). Shift+F10 and the
+Menu key on a focused link follow the same rule. The other backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
@@ -1222,7 +1264,8 @@ first element the stop (`linkStops`); a span drawing one is read as a link. The 
 (`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
 again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
-middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
+middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
+the text is inside a `ContextMenu`'s trigger, as for a `Link`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the

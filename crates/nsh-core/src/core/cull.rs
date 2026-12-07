@@ -17,10 +17,34 @@
 //! view and what it holds made with their parent, as does `position:
 //! sticky`: its scroll view moves it to its viewport's edge however far its
 //! frame is.
+//!
+//! A text far from the viewport is not typeset: it is estimated, its lines
+//! as many as its characters' estimated advances fill, each as high as the
+//! engine sets a line of its style (measured once a style on one
+//! character). Made as it comes near, it is measured for real, and only
+//! when that differs from the estimate for what the layout asked of it is
+//! anything laid out again ([`Core::measure_for_real`]): a column of a long
+//! document is not laid out again, all its rows, for each row a scroll
+//! makes.
+//!
+//! A long column (a document's blocks, an `<Each>`'s rows, one below the
+//! other, none moved by a transform or made on its own) is not walked whole
+//! for each scroll: culling notes its children's tops and bottoms and which
+//! of them are made, and looks only at those within reach of its viewport
+//! and those made ([`Column`]). What may move the content or make views
+//! elsewhere (an op, a layout, a frame set) raises `cull_epoch`, and the
+//! columns are found again.
+//!
+//! Culled views have frames as made ones do, which `onLayout` and
+//! `measure()` read, and keep them as made ones do while nothing in them is
+//! laid out anew and they move by whole device pixels
+//! ([`Core::cull_frames_in`]): a row that grows at the end of a long
+//! document (a reply streamed in) lays the column out again, not the
+//! frames of every row before it.
 
 use taffy::Position;
 
-use super::{Core, Key, Kind, NO_KEY, Origin, rounded, scroll_extent};
+use super::{Core, Key, Kind, NO_KEY, Origin, centers_content, rounded, scroll_extent};
 use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
 
 /// How far around its viewport a scroll view mounts its content, in
@@ -46,6 +70,25 @@ pub(super) const SIGHT_STEPS: f32 = 1.0;
 /// The furthest a scrolling view reaches ahead, in viewports; a longer
 /// step is a jump (a scroll bar dragged across), which reaches no further.
 const LEAD_MAX: f32 = 8.0;
+
+/// The fewest children a parent has for culling to note it as a
+/// [`Column`]: fewer are walked as quickly.
+const COLUMN_MIN: usize = 64;
+
+/// A parent's children as culling found them, as of a `cull_epoch`.
+pub(super) enum Column {
+    /// Not one below the other, or one of them shows or is made on its own:
+    /// walked whole.
+    Walked,
+    /// One below the other: their tops and bottoms in the parent, each
+    /// in order, and the children from `made.0` to `made.1` (exclusive)
+    /// hold every made one.
+    Stacked {
+        tops: Vec<f32>,
+        bottoms: Vec<f32>,
+        made: (usize, usize),
+    },
+}
 
 /// The most views a subtree given up may have: a larger one is kept, so
 /// the check stays cheap on every scroll.
@@ -97,7 +140,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::sync_culled`] never comes back to).
     pub(super) fn never_culled(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.follow.is_some()
+        node.rare().follow.is_some()
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
@@ -114,7 +157,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
         use crate::{animation::AnimationProp, transform::TransformKind};
         let node = &self.nodes[key as usize];
-        if node.sticky.is_some() {
+        if node.rare().sticky.is_some() {
             return None;
         }
         let ops = node.view_style.transform.ops();
@@ -124,6 +167,7 @@ impl<M: TextEngine> Core<M> {
         let (mut x, mut y) = (0.0f32, 0.0f32);
         for (i, op) in ops.iter().enumerate() {
             let animated = node
+                .rare()
                 .animated
                 .iter()
                 .find(|(prop, _)| *prop == AnimationProp::Transform(i as u8))
@@ -179,11 +223,22 @@ impl<M: TextEngine> Core<M> {
     /// The frame of culled `key` and its subtree's, as
     /// [`Core::emit_frames_in`] gives made views theirs, with no mount
     /// items: what `onLayout`, `measure()` and [`Core::sync_culled`] read.
+    ///
+    /// A subtree whose frames stand ([`Core::frames_stand`]) is not walked
+    /// again: a row that grows at the end of a long document (a reply
+    /// streamed in) lays its column out again each time, and the culled
+    /// rows before it keep their frames.
     pub(super) fn cull_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
         let node = &mut self.nodes[key as usize];
         node.culled = true;
         let Some(layout) = node.layout else { return };
         let hidden = hidden || self.layout.displays_none(layout);
+        let ratio = self.frame_ratio();
+        if !hidden && self.frames_stand(key, layout, origin, ratio) {
+            self.nodes[key as usize].emitted = Some((origin, ratio));
+            return;
+        }
+        self.framing_culled();
         let unrounded = *self.layout.unrounded_layout(layout);
         // Placed in a containing block further up, as `emit_frames_in`
         // places it.
@@ -199,7 +254,6 @@ impl<M: TextEngine> Core<M> {
         } else {
             origin
         };
-        let ratio = self.frame_ratio();
         let frame = if hidden {
             Bounds::default()
         } else {
@@ -217,7 +271,11 @@ impl<M: TextEngine> Core<M> {
             if node.kind == Kind::Scroll
                 && let Some(scroll) = node.scroll.as_mut()
             {
-                scroll.culled_content = Some(scroll_extent(&l, scroll.horizontal));
+                scroll.culled_content = Some(scroll_extent(
+                    &l,
+                    scroll.horizontal,
+                    centers_content(&scroll.behavior),
+                ));
             }
             if let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
                 && parent.rtl
@@ -231,10 +289,9 @@ impl<M: TextEngine> Core<M> {
             frame
         };
         let node = &mut self.nodes[key as usize];
-        // Laid out again whenever it is made.
-        node.emitted = None;
         if node.frame != frame {
             node.frame = frame;
+            self.cull_epoch += 1;
             if node.events.contains(EventKind::Layout) {
                 self.events.push(crate::element::JsEvent::Event(
                     node.id,
@@ -244,26 +301,32 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.layout.emitted(layout);
+        let mut escapes = escaping;
         let node = &self.nodes[key as usize];
-        if !node.kind.is_container() || node.kind == Kind::List {
-            return;
-        }
-        let inner = Origin::of(
-            taffy::Point {
-                x: containing.at.x + unrounded.location.x,
-                y: containing.at.y + unrounded.location.y,
-            },
-            unrounded.size,
-            ratio,
-        );
-        let children = std::mem::take(&mut self.nodes[key as usize].children);
-        for &child in &children {
-            let c = &self.nodes[child as usize];
-            if !c.is_layout_root() && !c.created {
-                self.cull_frames_in(child, hidden, inner);
+        if node.kind.is_container() && node.kind != Kind::List {
+            let inner = Origin::of(
+                taffy::Point {
+                    x: containing.at.x + unrounded.location.x,
+                    y: containing.at.y + unrounded.location.y,
+                },
+                unrounded.size,
+                ratio,
+            );
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            for &child in &children {
+                let c = &self.nodes[child as usize];
+                if !c.is_layout_root() && !c.created {
+                    self.cull_frames_in(child, hidden, inner);
+                    escapes |= self.nodes[child as usize].escapes;
+                }
             }
+            self.nodes[key as usize].children = children;
         }
-        self.nodes[key as usize].children = children;
+        let node = &mut self.nodes[key as usize];
+        node.escapes = escapes;
+        // Laid out again when it is shown, and when it is made
+        // (`Core::mount_state`).
+        node.emitted = (!hidden).then_some((origin, ratio));
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
@@ -342,6 +405,15 @@ impl<M: TextEngine> Core<M> {
             return (false, true);
         }
         let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
+        // In a subtree hidden with `display: none` (itself or a view around
+        // it), it shows none of its content: the subtree is laid out at zero
+        // frames, and its culled views would all count as empty, so as
+        // showing, and be made at once (thousands of them in a long list,
+        // given up again once it shows). What it culls waits, as it does
+        // far away; shown again, a relayout looks again.
+        if self.displays_none(scope) {
+            return (false, true);
+        }
         let (x, y) = scroll.offset;
         // Each reaches ahead of a scroll as far as its next frames take it.
         let ahead = scroll.lead(w, h, LEAD_STEPS);
@@ -366,10 +438,18 @@ impl<M: TextEngine> Core<M> {
         // `ex`, `ey`: how far the transforms between the scroll view and
         // `parent` may move what it holds; each child's rectangle is
         // widened by them and its own (`Core::reach_of`).
+        self.cull_walking = true;
         while let Some((parent, px, py, ex, ey)) = stack.pop() {
-            let mut i = 0;
+            // In a long column, the children within reach of `far` and the
+            // made ones only; noted again as the walk makes and gives up.
+            let (start, end) = self.column_range(parent, py, ey, far);
+            let mut i = start;
             while let Some(&child) = self.nodes[parent as usize].children.get(i) {
+                if i >= end {
+                    break;
+                }
                 i += 1;
+                self.scrolling();
                 let c = &self.nodes[child as usize];
                 if c.layout.is_none() || c.is_layout_root() {
                     continue;
@@ -439,12 +519,121 @@ impl<M: TextEngine> Core<M> {
                     stack.push((child, cx, cy, rx, ry));
                 }
             }
+            self.note_column_made(parent, start, i);
         }
+        self.cull_walking = false;
         self.cull_scratch = stack;
         // Still to be looked at as it scrolls, though all its content is
         // made: what is far away is given up (with culling off too, so that
         // turned on again it gives up what went far away meanwhile).
         (made, true)
+    }
+
+    /// The children of `parent` culling looks at, from the first to the
+    /// last (exclusive): in a long [`Column`], those whose rectangles reach
+    /// into `far` (in the scroll view's content, `py` below its top, moved
+    /// by up to `ey` by the transforms around it) and every made one; all
+    /// of them otherwise (`usize::MAX` as the last).
+    fn column_range(
+        &mut self,
+        parent: Key,
+        py: f32,
+        ey: f32,
+        far: (f32, f32, f32, f32),
+    ) -> (usize, usize) {
+        if !self.culls_content || self.nodes[parent as usize].children.len() < COLUMN_MIN {
+            return (0, usize::MAX);
+        }
+        if self.columns_epoch != self.cull_epoch {
+            self.columns.clear();
+            self.columns_epoch = self.cull_epoch;
+        }
+        if !self.columns.contains_key(&parent) {
+            let column = self.find_column(parent);
+            self.columns.insert(parent, column);
+        }
+        let Some(Column::Stacked {
+            tops,
+            bottoms,
+            made,
+        }) = self.columns.get(&parent)
+        else {
+            return (0, usize::MAX);
+        };
+        // Meeting `far` along y: its top above `far`'s bottom, its bottom
+        // below `far`'s top, both in order.
+        let first = bottoms.partition_point(|&b| py + b + ey <= far.1);
+        let last = tops.partition_point(|&t| py + t - ey < far.3);
+        let (first, last) = (first.min(last), last);
+        if made.0 >= made.1 {
+            (first, last)
+        } else {
+            (first.min(made.0), last.max(made.1))
+        }
+    }
+
+    /// Whether `parent`'s children are a [`Column`]: one below the other,
+    /// each laid out, with a size, in its parent's flow (no layout root,
+    /// overlay, follower or decoration), none moved by a transform or
+    /// pinned; with where they are and which are made.
+    fn find_column(&self, parent: Key) -> Column {
+        let children = &self.nodes[parent as usize].children;
+        let mut tops = Vec::with_capacity(children.len());
+        let mut bottoms = Vec::with_capacity(children.len());
+        let mut made = (usize::MAX, 0);
+        let (mut top, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (i, &child) in children.iter().enumerate() {
+            let c = &self.nodes[child as usize];
+            let f = c.frame;
+            let (t, h) = (f.origin.y.0, f.size.height.0);
+            let plain = c.layout.is_some()
+                && !c.is_layout_root()
+                && !c.is_overlay()
+                && c.rare().follow.is_none()
+                && !c.decoration
+                && c.rare().sticky.is_none()
+                && c.view_style.transform.ops().is_empty()
+                && f.origin.x.0.is_finite()
+                && t.is_finite()
+                && h > 0.0
+                && f.size.width.0 > 0.0;
+            if !plain || t < top || t + h < bottom {
+                return Column::Walked;
+            }
+            (top, bottom) = (t, t + h);
+            tops.push(t);
+            bottoms.push(t + h);
+            if c.created {
+                made = (made.0.min(i), i + 1);
+            }
+        }
+        Column::Stacked {
+            tops,
+            bottoms,
+            made,
+        }
+    }
+
+    /// Notes which of `parent`'s children from `start` to `end` (exclusive),
+    /// those its walk looked at, are made now: in a [`Column`], every made
+    /// one is among them.
+    fn note_column_made(&mut self, parent: Key, start: usize, end: usize) {
+        if self.columns_epoch != self.cull_epoch {
+            return;
+        }
+        if !matches!(self.columns.get(&parent), Some(Column::Stacked { .. })) {
+            return;
+        }
+        let children = &self.nodes[parent as usize].children;
+        let mut now = (usize::MAX, 0);
+        for (i, &child) in children.iter().enumerate().take(end).skip(start) {
+            if self.nodes[child as usize].created {
+                now = (now.0.min(i), i + 1);
+            }
+        }
+        if let Some(Column::Stacked { made, .. }) = self.columns.get_mut(&parent) {
+            *made = now;
+        }
     }
 
     /// Makes culled `child`'s native view in made `parent`'s, at its place
@@ -534,10 +723,20 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         cx.deferred = false;
-        if std::mem::take(&mut cx.estimated) {
-            cx.cache = None;
-            cx.baseline = None;
-            cx.min_content = None;
+        if !std::mem::take(&mut cx.estimated) {
+            return;
+        }
+        cx.cache = None;
+        cx.baseline = None;
+        cx.min_content = None;
+        // Measured as estimated for every input the layout asked of it, it
+        // leaves every layout standing: a column of many rows is not laid
+        // out again for each row a scroll makes. Attachments are placed by
+        // a final layout, laid out again with the rest.
+        let attachments =
+            !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
+        let measure = super::leaf_measure(&self.text_engine, &mut self.measure_cache);
+        if attachments || !self.layout.measures_as_before(layout, measure) {
             self.layout.mark_dirty(layout);
             self.needs_layout = true;
             self.resize_settling = true;
@@ -562,8 +761,10 @@ impl<M: TextEngine> Core<M> {
                 .then(|| self.key(*id).ok())
                 .flatten()
         }));
+        // A shown overlay is in the view: not every hint of a document.
         holders.extend(
-            self.overlays
+            self.overlay_state
+                .near
                 .iter()
                 .filter_map(|&o| self.overlay(o).and_then(|o| o.host))
                 .filter_map(|id| self.key(id).ok()),
@@ -587,6 +788,11 @@ impl<M: TextEngine> Core<M> {
                 return false;
             }
             let node = &self.nodes[k as usize];
+            // A hint not shown has no view to keep: made again with its
+            // anchor's, its host is worked out again.
+            if node.is_overlay() && !node.created {
+                continue;
+            }
             let keeps = matches!(
                 node.kind,
                 Kind::Input
@@ -600,9 +806,9 @@ impl<M: TextEngine> Core<M> {
                     | Kind::List
                     | Kind::Stack
             ) || node.kind.is_root()
-                || node.component.is_some()
+                || node.rare().component.is_some()
                 // Its animation bindings go with its view.
-                || !node.animated.is_empty()
+                || !node.rare().animated.is_empty()
                 || node.states & live != 0
                 || node.layout.is_some() && self.never_culled(k)
                 || holders.contains(&k);
@@ -630,15 +836,14 @@ impl<M: TextEngine> Core<M> {
             order.push(k);
             stack.extend(node.children.iter().copied());
         }
-        if !order.is_empty() {
-            self.dirty_overlays();
-        }
+        // The overlays in it go out of the view, shown or not.
+        self.queue_overlays_in(key, true);
         for &k in order.iter().rev() {
             let node = &mut self.nodes[k as usize];
             node.created = false;
             node.culled = true;
             node.emitted = None;
-            node.overflow = None;
+            node.set_rare(None, |r| &mut r.overflow);
             let (id, layout, text) = (node.id, node.layout, node.kind == Kind::Text);
             self.mount.push(MountItem::Delete { id });
             if text
@@ -669,13 +874,45 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Asks JS to render the row of placeholder `key` (once).
+    /// Asks JS (or the Rust `each` it stands in for) to render the row of
+    /// placeholder `key` (once).
     pub(super) fn ask_row(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
         if !node.row_asked {
             node.row_asked = true;
-            self.asked_rows.push(node.id);
+            match self.rust_rows.remove(&node.id) {
+                Some(row) => self.rust_asked.push(row),
+                None => self.asked_rows.push(node.id),
+            }
         }
+    }
+
+    /// View `id`, new, stands in for a row of a Rust `each` that `row`
+    /// makes (`ElKind::RowPlaceholder`).
+    pub(super) fn row_placeholder(&mut self, id: crate::NodeId, row: std::rc::Rc<dyn Fn()>) {
+        match self.key(id) {
+            Ok(key) if self.nodes[key as usize].kind == Kind::View => {
+                self.placeholder(key);
+                self.rust_rows.insert(id, row);
+            }
+            // Not a view that can wait: its row is made now.
+            _ => self.rust_asked.push(row),
+        }
+    }
+
+    /// Makes the Rust rows asked for ([`Core::ask_row`]): their `each`s
+    /// queue them as patches, applied with the views'.
+    pub(super) fn make_rust_rows(&mut self) {
+        if self.rust_asked.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rust_asked);
+        let _entered = self.components.runtime.enter();
+        crate::element::batch(|| {
+            for row in rows {
+                row();
+            }
+        });
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
@@ -693,6 +930,7 @@ impl<M: TextEngine> Core<M> {
                 .get(key as usize)
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
+                self.rust_rows.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }

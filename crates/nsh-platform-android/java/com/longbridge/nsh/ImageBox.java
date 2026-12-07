@@ -61,7 +61,7 @@ final class ImageBox extends View implements Node {
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
     String uri;
-    /** Size the pending load decodes at. */
+    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -78,9 +78,17 @@ final class ImageBox extends View implements Node {
         setBackground(decor);
     }
 
+    Mounter mounter;
+
     @Override
     public int nodeId() {
         return id;
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        if (mounter != null) mounter.keyframeVisibility(id, isVisible);
     }
 
     @Override
@@ -109,10 +117,14 @@ final class ImageBox extends View implements Node {
     String placeholderUri;
     int blurPx;
     int fadeMs = -1;
-    /** Size the pending placeholder load decodes at. */
+    /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
+    boolean imageSettled;
+    /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
+    boolean placeholderSettled;
     /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
     boolean transientSource, transientPlaceholder;
     final Images.Callback placeholderCallback;

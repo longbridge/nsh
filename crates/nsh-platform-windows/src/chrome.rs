@@ -65,7 +65,8 @@ use windows::{
                 CreateDIBSection, CreateSolidBrush, DIB_RGB_COLORS, DT_CENTER, DT_HIDEPREFIX,
                 DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect, GetMonitorInfoW,
                 GetSysColor, GetWindowDC, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-                MonitorFromWindow, ReleaseDC, SetBkMode, SetTextColor, TRANSPARENT,
+                MonitorFromRect, MonitorFromWindow, ReleaseDC, SetBkMode, SetTextColor,
+                TRANSPARENT,
             },
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -187,6 +188,12 @@ pub(crate) struct Chrome {
     /// The loads of its icons, which it opens once it has or after
     /// [`ICON_WAIT`].
     popup_icons: RefCell<Vec<crate::image::Load>>,
+    /// The app's context menu (`DesktopCommand::PopupMenu`) is tracking
+    /// now: [`close_app_popup`] ends it.
+    tracking_app_popup: Cell<bool>,
+    /// [`close_app_popup`] ended it: its answer is settled, so its close is
+    /// not reported (it would settle a menu shown after it).
+    app_popup_ended: Cell<bool>,
     /// The app's context menu tracking now, and the item a test chose
     /// from it (`nsh test --target windows`), carried out once it closes.
     #[cfg(feature = "dev")]
@@ -196,6 +203,10 @@ pub(crate) struct Chrome {
     /// Whether the app listens to quit requests, the request it has not
     /// answered yet, and its options ([`crate::quit_request`]).
     pub(crate) quit_requests: crate::quit_request::QuitRequests,
+    /// Window whose `WM_NCRBUTTONDOWN` on a `windowDrag` view was delivered
+    /// to an app context menu, so the paired `WM_NCRBUTTONUP` is consumed
+    /// instead of opening the system title-bar menu.
+    nc_rbutton: Cell<Option<HWND>>,
 }
 
 impl Chrome {
@@ -305,6 +316,24 @@ fn caption_height(hwnd: HWND) -> f32 {
         .map_or(DEFAULT_CAPTION_HEIGHT, |h| h.0)
 }
 
+/// Where the drawn caption buttons sit, in points: `(top, bottom, right)`,
+/// their band's top and bottom edges and its gap from the window's right
+/// edge. With `titleBar.controlsOffset` the band moves `x` in from the
+/// right edge and `y` down from the top, staying centered in the bar (the
+/// same inset below it), so the hover fill stays inside an app's inset
+/// header; else it fills the bar in the window's corner, as Windows' own.
+fn caption_band(hwnd: HWND) -> (f32, f32, f32) {
+    let height = caption_height(hwnd);
+    let offset = crate::window::shell(hwnd).and_then(|s| s.attrs().title_bar.controls_offset);
+    match offset {
+        Some(p) => {
+            let top = p.y.0.clamp(0.0, height / 2.0);
+            (top, height - top, p.x.0.max(0.0))
+        }
+        None => (0.0, height, 0.0),
+    }
+}
+
 /// The resize border's thickness in pixels (also what a maximized window
 /// hangs off its monitor by).
 fn frame_thickness(hwnd: HWND) -> i32 {
@@ -345,7 +374,10 @@ pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
         Some(attrs) if attrs.hidden_title_bar() => Edges {
             top: Points(caption_height(hwnd)),
-            right: Points(crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH),
+            right: Points(
+                caption_band(hwnd).2
+                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
+            ),
             bottom: Points(0.0),
             left: Points(0.0),
         },
@@ -404,7 +436,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     // there.
     if !top_level(hwnd) {
         match command {
-            DesktopCommand::PopupMenu { .. } | DesktopCommand::SetMenuLabels(_) => {}
+            DesktopCommand::PopupMenu { .. }
+            | DesktopCommand::ClosePopupMenu
+            | DesktopCommand::SetMenuLabels(_) => {}
             DesktopCommand::RegisterGlobalShortcut { id, .. } => {
                 crate::global_shortcut::answer(surface, *id, false);
                 return;
@@ -452,7 +486,11 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::PerformMenuRole(role) => {
             // SAFETY: reads this thread's active window.
             let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
-            let hwnd = if active.0.is_null() { surface.hwnd() } else { active };
+            let hwnd = if active.0.is_null() {
+                surface.hwnd()
+            } else {
+                active
+            };
             choose(surface, hwnd, 0, Some(*role), None);
         }
         // Quits as above, then the runner starts the app again; an
@@ -483,6 +521,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
                 c.app_popup(items.clone(), at.map(|p| (p.x.0, p.y.0))),
             )
         }
+        DesktopCommand::ClosePopupMenu => close_app_popup(surface),
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, shortcut);
@@ -528,6 +567,25 @@ pub(crate) fn popup(surface: &Surface, hwnd: HWND, menu: Popup) {
         .collect();
     *surface.chrome.popup_icons.borrow_mut() = loads;
     crate::image::after(ICON_WAIT, move || post_popup(hwnd));
+}
+
+/// The owner that showed the app's context menu went
+/// (`DesktopCommand::ClosePopupMenu`, #4484): one still waiting to show does
+/// not, one tracking ends with nothing chosen. A menu of the platform's own
+/// (a text field's) is left alone.
+pub(crate) fn close_app_popup(surface: &Surface) {
+    let c = &surface.chrome;
+    let waiting = c.popup.borrow().as_ref().is_some_and(|p| p.awaited);
+    if waiting {
+        let popup = c.popup.borrow_mut().take();
+        let icons = std::mem::take(&mut *c.popup_icons.borrow_mut());
+        drop(popup);
+        drop(icons);
+    } else if c.tracking_app_popup.get() {
+        c.app_popup_ended.set(true);
+        // SAFETY: ends the menu this thread tracks, the app's.
+        let _ = unsafe { EndMenu() };
+    }
 }
 
 /// An item of a menu of the platform's own ([`popup_actions`]).
@@ -709,41 +767,45 @@ pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
     Some(LRESULT(0))
 }
 
-/// `WM_GETMINMAXINFO`: a frameless window's maximized rect is its
-/// monitor's work area grown by the frame border, which `WM_NCCALCSIZE`
-/// insets back out when zoomed. The client then lands on the work area
-/// and the taskbar keeps its strip; left to the system, a frameless
-/// window's maximized rect covers the whole monitor.
-pub(crate) fn nc_max_size(hwnd: HWND, info: &mut MINMAXINFO) {
-    if !frameless(hwnd) {
+/// Fit a frameless window's maximized position to the target work area.
+/// Windows has already adjusted its proposed rectangle for the target
+/// monitor by `WM_WINDOWPOSCHANGING`. The outer rectangle includes the frame
+/// border that `WM_NCCALCSIZE` insets when maximized.
+pub(crate) fn fit_maximized_frame(hwnd: HWND, pos: &mut WINDOWPOS) {
+    if pos.flags.contains(SWP_NOSIZE) || !zoomed(hwnd) || !frameless(hwnd) {
         return;
     }
+    let no_move = pos.flags.contains(SWP_NOMOVE);
     let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: plain calls with a local out value.
+    // SAFETY: plain calls with local input and output rectangles.
     let ok = unsafe {
-        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let m = if no_move {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            let proposed = RECT {
+                left: pos.x,
+                top: pos.y,
+                right: pos.x + pos.cx,
+                bottom: pos.y + pos.cy,
+            };
+            MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST)
+        };
         GetMonitorInfoW(m, &mut monitor).as_bool()
     };
     if !ok {
         return;
     }
-    let (work, origin) = (monitor.rcWork, monitor.rcMonitor);
+    let work = monitor.rcWork;
     let inset = frame_thickness(hwnd);
-    // `ptMaxPosition` is relative to the monitor's origin, not the
-    // virtual screen: the system places it on the monitor the window
-    // maximizes on. The track sizes stay `track_sizes`', so a user can
-    // still drag the window across monitors.
-    info.ptMaxPosition = POINT {
-        x: work.left - origin.left - inset,
-        y: work.top - origin.top - inset,
-    };
-    info.ptMaxSize = POINT {
-        x: (work.right - work.left) + inset * 2,
-        y: (work.bottom - work.top) + inset * 2,
-    };
+    if !no_move {
+        pos.x = work.left - inset;
+        pos.y = work.top - inset;
+    }
+    pos.cx = work.right - work.left + inset * 2;
+    pos.cy = work.bottom - work.top + inset * 2;
 }
 
 /// What the system's frame of `hwnd` leaves invisible around a window in
@@ -782,10 +844,11 @@ fn top_border(hwnd: HWND) -> i32 {
 /// hit test code.
 fn caption_at(surface: &Surface, hwnd: HWND, x: f32, y: f32) -> Option<u32> {
     let attrs = framed_attrs(hwnd).filter(|a| a.hidden_title_bar())?;
-    if !(0.0..caption_height(hwnd)).contains(&y) {
+    let (top, bottom, right) = caption_band(hwnd);
+    if !(top..bottom).contains(&y) {
         return None;
     }
-    let from_right = client_width(surface, hwnd) - x;
+    let from_right = client_width(surface, hwnd) - right - x;
     if from_right < 0.0 {
         return None;
     }
@@ -1250,6 +1313,9 @@ fn held(surface: &Surface, hwnd: HWND) -> bool {
 /// lost the foreground, or the press went stale): forgotten, the capture
 /// let go, and the hold ended.
 pub(crate) fn press_lost(surface: &Surface, hwnd: HWND) {
+    if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+        surface.chrome.nc_rbutton.set(None);
+    }
     if take_press(surface, hwnd).is_none() {
         return;
     }
@@ -1263,6 +1329,7 @@ pub(crate) fn press_lost(surface: &Surface, hwnd: HWND) {
 /// The app stopped (its views are gone): its held press is forgotten, and
 /// what the views heard of the pointer with it.
 pub(crate) fn reset_hover(surface: &Surface) {
+    surface.chrome.nc_rbutton.set(None);
     let press = surface.input.window_press.borrow_mut().take();
     for hwnd in press.map(|p| p.hwnd).into_iter().chain([surface.hwnd()]) {
         if let Some(cell) = crate::window::tracking(hwnd) {
@@ -1515,6 +1582,17 @@ pub(crate) fn nc_mouse(
         WM_NCLBUTTONDOWN if code == HTCAPTION && !crate::window::from_touch() => {
             hold_press(surface, hwnd, (p.x, p.y), (x, y), lparam)
         }
+        WM_NCRBUTTONDOWN | WM_NCRBUTTONDBLCLK => {
+            if code == HTCAPTION && !crate::window::from_touch() {
+                nc_context_menu(surface, hwnd, (x, y))
+            } else {
+                if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+                    surface.chrome.nc_rbutton.set(None);
+                }
+                None
+            }
+        }
+        WM_NCRBUTTONUP => nc_context_menu_up(surface, hwnd),
         WM_NCLBUTTONUP if is_button(code) => {
             if shell.pressed.replace(0) == code {
                 let attrs = shell.attrs();
@@ -1538,6 +1616,34 @@ pub(crate) fn nc_mouse(
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+/// `WM_NCRBUTTONDOWN` / `WM_NCRBUTTONDBLCLK` on `HTCAPTION` at `at`
+/// (client points): when an app `windowDrag` view sits there and handles a
+/// context menu, deliver it and remember `hwnd` so the paired
+/// `WM_NCRBUTTONUP` is consumed instead of letting `DefWindowProc` open the
+/// system title-bar menu. Plain drag regions with no listener return `None`
+/// so the system window menu keeps working.
+fn nc_context_menu(surface: &Rc<Surface>, hwnd: HWND, at: (f32, f32)) -> Option<LRESULT> {
+    surface.chrome.nc_rbutton.set(None);
+    crate::input::drag_view(surface, at.0, at.1)?;
+    if crate::input::context_menu(surface, at.0, at.1, crate::window::modifiers()) {
+        surface.chrome.nc_rbutton.set(Some(hwnd));
+        Some(LRESULT(0))
+    } else {
+        None
+    }
+}
+
+/// Consumes `WM_NCRBUTTONUP` when [`nc_context_menu`] handled the
+/// corresponding right-button press on `hwnd`.
+fn nc_context_menu_up(surface: &Surface, hwnd: HWND) -> Option<LRESULT> {
+    if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+        surface.chrome.nc_rbutton.set(None);
+        Some(LRESULT(0))
+    } else {
+        None
     }
 }
 
@@ -1818,12 +1924,13 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
     let px = 1.0 / scale;
     let snap = |v: f32| (v * scale).round() / scale + px / 2.0;
     let glyph = 10.0;
-    let caption = caption_height(hwnd);
+    let (band_top, bottom, right) = caption_band(hwnd);
+    let caption = bottom - band_top;
     for (i, code) in crate::shell::caption_buttons(&attrs)
         .into_iter()
         .enumerate()
     {
-        let x = width - BUTTON_WIDTH * (i + 1) as f32;
+        let x = width - right - BUTTON_WIDTH * (i + 1) as f32;
         // A window that cannot close shows its close button dimmed, inert.
         let enabled = code != HTCLOSE || attrs.closable;
         let hovered = enabled && shell.hover.get() == code;
@@ -1859,7 +1966,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             if let Some(bg) = background
                 && let Ok(brush) = dc.CreateSolidColorBrush(&color_f(bg), None)
             {
-                dc.FillRectangle(&rect_f(x, 0.0, BUTTON_WIDTH, caption), &brush);
+                dc.FillRectangle(&rect_f(x, band_top, BUTTON_WIDTH, caption), &brush);
             }
             let Ok(brush) = dc.CreateSolidColorBrush(&color_f(foreground), None) else {
                 continue;
@@ -1879,7 +1986,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
                 dc.DrawText(
                     units,
                     &format,
-                    &rect_f(x, 0.0, BUTTON_WIDTH, caption),
+                    &rect_f(x, band_top, BUTTON_WIDTH, caption),
                     &brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
@@ -1887,7 +1994,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
                 continue;
             }
             let left = snap(x + (BUTTON_WIDTH - glyph) / 2.0);
-            let top = snap((caption - glyph) / 2.0);
+            let top = snap(band_top + (caption - glyph) / 2.0);
             let (right, bottom) = (left + glyph - px, top + glyph - px);
             let line = |a: (f32, f32), b: (f32, f32)| {
                 dc.DrawLine(
@@ -2424,6 +2531,9 @@ fn take_bar(surface: &Surface, hwnd: HWND) -> Option<Bar> {
 /// with it, destroyed here, not by the system, so that no bar is left
 /// naming a menu that is gone.
 pub(crate) fn window_destroyed(surface: &Surface, hwnd: HWND) {
+    if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+        surface.chrome.nc_rbutton.set(None);
+    }
     let Some(mut bar) = take_bar(surface, hwnd) else {
         return;
     };
@@ -2477,7 +2587,12 @@ fn choose(
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
         }
         Some(MenuRole::Zoom) => toggle_maximize(hwnd),
-        Some(MenuRole::ToggleFullScreen) => crate::window::toggle_full_screen(hwnd),
+        // A window that cannot go full screen (a dialog) stays as it is.
+        Some(MenuRole::ToggleFullScreen) => {
+            if crate::app_window::full_screen_eligible(hwnd) {
+                crate::window::toggle_full_screen(hwnd);
+            }
+        }
         // The area the app's menu is for, as its own menu would.
         Some(role)
             if area.is_some_and(|area| crate::selectable_view::menu_role(surface, area, role)) => {}
@@ -2508,6 +2623,7 @@ fn choose(
                     extended: false,
                     sys: false,
                     translated: false,
+                    time: None,
                 },
             );
         }
@@ -2586,6 +2702,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         if actions.is_empty() {
             *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
         }
+        surface.chrome.tracking_app_popup.set(awaited);
         let chosen = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD
@@ -2598,6 +2715,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             hwnd,
             None,
         );
+        surface.chrome.tracking_app_popup.set(false);
         drop(loads);
         let _ = DestroyMenu(menu);
         chosen.0 as usize
@@ -2616,8 +2734,8 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             None => choose(surface, hwnd, entry.id, entry.role, area.as_ref()),
         }
     }
-    // The app's `Menu.popup` promise settles.
-    if awaited {
+    // The app's `Menu.popup` promise settles, unless the core closed it.
+    if awaited && !surface.chrome.app_popup_ended.replace(false) {
         surface.event(
             ROOT_ID,
             EventKind::Menu,
@@ -2669,7 +2787,8 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
 
 /// A key pressed: the application menu's item with that shortcut is
 /// chosen (true), before the app gets the key; its role acts on the window
-/// the key was pressed in.
+/// the key was pressed in. Full screen's, in a window that cannot go full
+/// screen, chooses nothing: the key goes on to the app.
 pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(key) = shortcut_key(event.vk) else {
         return false;
@@ -2695,6 +2814,11 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     match found {
         Some((id, role)) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
+            if role == Some(MenuRole::ToggleFullScreen)
+                && !crate::app_window::full_screen_eligible(hwnd)
+            {
+                return false;
+            }
             choose(surface, hwnd, id, role, None);
             true
         }
@@ -3003,6 +3127,60 @@ mod tests {
         assert!(!press_held(&surface, hwnd));
     }
 
+    #[test]
+    fn window_drag_right_click_delivers_context_menu_only_when_handled() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        let bar = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 40.0),
+        );
+        bar.state_mut().props.window_drag = Some(true);
+        let hwnd = HWND::default();
+
+        // Without an `onContextMenu` listener, fall through to `DefWindowProc`
+        // so the standard Windows title-bar system menu still opens.
+        assert!(nc_context_menu(&surface, hwnd, (20.0, 15.0)).is_none());
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        // With `onContextMenu`, consume both the press and its paired release.
+        bar.state_mut().events.set(EventKind::ContextMenu, true);
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        assert_eq!(nc_context_menu_up(&surface, hwnd), Some(LRESULT(0)));
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        // Outside the `windowDrag` view, leave non-client right-clicks alone.
+        assert!(nc_context_menu(&surface, hwnd, (20.0, 80.0)).is_none());
+
+        // Losing activation, resetting hover, or destroying the window clears
+        // any pending release suppression.
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        press_lost(&surface, hwnd);
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        reset_hover(&surface);
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        window_destroyed(&surface, hwnd);
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+    }
+
     /// A role-only item reads the translated label, else the English
     /// default, with its shortcut after a tab.
     #[test]
@@ -3124,6 +3302,7 @@ mod tests {
                     extended: false,
                     sys: false,
                     translated: false,
+                    time: None,
                 },
             );
             let popup = surface.chrome.app_popup(Arc::from([]), None);

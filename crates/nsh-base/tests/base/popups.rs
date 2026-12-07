@@ -5,7 +5,8 @@
 //! taken back; with reduced motion, or no ending look, it goes at once and
 //! nothing more is sent. On its way out it takes no keys: the focus is the
 //! trigger's again as a menu or popover closes, so Return during its exit
-//! chooses nothing in it and opens it again, its keys working as before. A tooltip's `delay` of `Infinity` never ends and
+//! chooses nothing in it and opens it again, its keys working as before, and Escape
+//! and back go to what is under it (the app's own Escape, a popover around a menu). A tooltip's `delay` of `Infinity` never ends and
 //! one of `NaN` is none; the focus the keyboard moves to its trigger shows
 //! a tooltip, except on macOS and iOS, until it leaves (Escape is not the tooltip's), while a
 //! press or a tap that gives the trigger the focus leaves it to the
@@ -459,6 +460,75 @@ fn a_menu_opened_again_on_its_way_out_takes_its_keys_again() {
     app.app.press_key("down").unwrap();
     app.app.press_key("enter").unwrap();
     app.app.wait_for("text:chose:[Save]").unwrap();
+}
+
+/// [`KeyMenuScreen`]'s menu, the app counting the Escapes it hears itself
+/// (`on_key`).
+#[component]
+fn EscapeMenuScreen() -> impl IntoElement {
+    let escapes = signal(0u32);
+    on_key("escape", move |_| escapes.update(|n| *n += 1));
+    view()
+        .child(key_menu_screen())
+        .child(text(move || format!("escapes:{}", escapes.get())))
+}
+
+#[test]
+fn a_menu_on_its_way_out_leaves_escape_to_the_app() {
+    let mut app = start(nsh_testing::windowed_root::<EscapeMenuScreen>(), false);
+    app.app.press_key("escape").unwrap();
+    app.app.wait_for("text:escapes:1").unwrap();
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Save").unwrap();
+    app.app.press_key("escape").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(app.app.shows("escapes:1"), "the open menu's Escape");
+    // Return on the trigger, which has the focus again, opens it again.
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Save").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:[Save]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Save"), "kept while it goes");
+    app.app.press_key("escape").unwrap();
+    app.app.wait_for("text:escapes:2").unwrap();
+}
+
+/// A popover around a menu fading for 120 ms on its way out, the items
+/// chosen on screen.
+#[component]
+fn MenuInPopoverScreen() -> impl IntoElement {
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        popover()
+            .trigger(
+                view()
+                    .test_id("trigger")
+                    .w(px(100.0))
+                    .h(px(30.0))
+                    .child(text("Details")),
+            )
+            .child(view().child(text("Body")).child(key_menu_screen())),
+    )
+}
+
+#[test]
+fn a_menu_on_its_way_out_leaves_escape_to_the_popover_under_it() {
+    let mut app = start(nsh_testing::windowed_root::<MenuInPopoverScreen>(), false);
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+    app.app.press("id:file").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.press("Save").unwrap();
+    app.app.wait_for("text:chose:[Save]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Save"), "kept while it goes");
+    app.app.press_key("escape").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!app.app.shows("Body"), "the popover took the Escape");
 }
 
 /// A menu whose `open` the app controls, its trigger a view around a

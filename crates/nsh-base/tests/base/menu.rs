@@ -1487,7 +1487,7 @@ fn other() -> Point<Points> {
 }
 
 #[test]
-fn a_secondary_click_on_the_trigger_of_an_open_context_menu_opens_it_there() {
+fn a_secondary_click_on_the_trigger_of_an_open_context_menu_only_closes_it() {
     for controlled in [false, true] {
         let mut app = start_on(
             nsh_testing::windowed_root_with::<RowMenu>(move || RowMenuProps { controlled }),
@@ -1496,20 +1496,17 @@ fn a_secondary_click_on_the_trigger_of_an_open_context_menu_opens_it_there() {
         right_click_at(&mut app, "row", row(), point(px(50.0), px(110.0)));
         app.app.wait_for("Rename").unwrap();
         app.app.wait_for("text:at:50 110").unwrap();
-        // Again on the row, somewhere else: the menu goes there, open.
+        // Again on the row, somewhere else: the click closes the menu and
+        // opens none, as a click outside a platform's menu does.
+        right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
+        app.app
+            .wait_for_gone("Rename", std::time::Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("controlled {controlled}: {e}"));
+        app.app.wait_for("text:changes:oc").unwrap();
+        // The next one opens it there.
         right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
         app.app.wait_for("text:at:200 130").unwrap();
-        assert!(
-            app.app.shows("Rename"),
-            "controlled {controlled}: still open"
-        );
-        // And again on the same spot.
-        right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
-        app.app.idle(std::time::Duration::from_millis(300)).unwrap();
-        assert!(
-            app.app.shows("Rename"),
-            "controlled {controlled}: still open"
-        );
+        app.app.wait_for("text:changes:oco").unwrap();
         assert_eq!(
             app.app.screen().count("Rename").unwrap(),
             1,
@@ -2325,4 +2322,48 @@ fn a_held_finger_on_a_nested_trigger_opens_the_inner_menu_alone() {
     hold_on(&mut app, vec![row]);
     app.app.wait_for("Row item").unwrap();
     assert!(!app.app.shows("Chip item"));
+}
+
+/// An enabled `ContextMenu`'s trigger, a disabled one's and a plain view
+/// listening to `onContextMenu`.
+#[component]
+fn LinkTriggers() -> impl IntoElement {
+    let trigger = |label: &'static str| view().w(px(80.0)).h(px(30.0)).child(text(label));
+    view()
+        .child(
+            context_menu()
+                .trigger(trigger("Enabled"))
+                .child(menu_item().child(text("Open"))),
+        )
+        .child(
+            context_menu()
+                .disabled(true)
+                .trigger(trigger("Disabled"))
+                .child(menu_item().child(text("Open"))),
+        )
+        .child(trigger("Plain").on_context_menu(|_: &ContextMenuEvent| {}))
+}
+
+#[test]
+fn the_web_marks_an_enabled_context_menus_trigger_only() {
+    // The web's `contextMenu` gives the trigger the menu of a link inside
+    // it; the other backends have no link menu, so no mark is sent.
+    for (os, marked) in [(Os::Web, 1), (Os::MacOs, 0)] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<LinkTriggers>());
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        let seen = Arc::new(Mutex::new(HashMap::<NodeId, bool>::new()));
+        let log = seen.clone();
+        app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item {
+                    log.lock().unwrap().insert(*id, props.context_menu_trigger);
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("Plain").unwrap();
+        let marks = seen.lock().unwrap().values().filter(|on| **on).count();
+        assert_eq!(marks, marked, "{os:?}");
+    }
 }

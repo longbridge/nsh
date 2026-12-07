@@ -3587,12 +3587,18 @@ dependencies = [
  "nsh-i18n",
  "nsh-js",
  "oxc",
+ "oxc_resolver",
  "oxc_sourcemap",
  "resvg",
  "rolldown",
  "rolldown_common",
+ "rolldown_devtools",
+ "rolldown_devtools_action",
  "rolldown_error",
+ "rolldown_fs",
  "rolldown_sourcemap",
+ "rolldown_std_utils",
+ "rolldown_tracing",
  "serde_json",
  "string_wizard",
  "tokio",
@@ -3888,6 +3894,7 @@ name = "nsh-macros"
 version = "0.8.0"
 dependencies = [
  "imagesize",
+ "log",
  "nsh-core",
  "proc-macro2",
  "quote",
@@ -4149,6 +4156,7 @@ dependencies = [
  "nsh-platform-tui",
  "ratatui-core",
  "ratatui-crossterm",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

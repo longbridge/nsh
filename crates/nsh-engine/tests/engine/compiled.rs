@@ -1128,7 +1128,7 @@ mount(() => (
     <Input
       placeholder="A much longer placeholder"
       style={{ width: 300, height: 40 }}
-      onContentSizeChange={({ size: e }) => size.set(`${e.width}x${e.height}`)}
+      onContentSizeChange={({ size: e }) => size.set(`${e.width}x${Math.round(e.height * 100) / 100}`)}
     />
     <Text>{`size ${size()}`}</Text>
   </View>
@@ -1165,14 +1165,15 @@ fn inputs_report_their_text_size_as_it_changes() {
         }
     };
     let (input, empty) = wait("");
-    // An empty line (ApproxTextEngine gives its zero-width space a width).
-    assert_eq!(empty, "size 8x17");
+    // An empty line (ApproxTextEngine gives its zero-width space a width),
+    // its height exact rather than rounded up to a pixel (#4717).
+    assert_eq!(empty, "size 8x16.8");
     let control = engine.control();
     let mut last = empty;
     for (count, (text, want)) in [
-        ("ab", "size 16x17"),
-        ("abc", "size 24x17"),
-        ("", "size 8x17"),
+        ("ab", "size 16x16.8"),
+        ("abc", "size 24x16.8"),
+        ("", "size 8x16.8"),
     ]
     .into_iter()
     .enumerate()
@@ -1511,6 +1512,15 @@ fn dialogs_render_their_parts_and_close_from_the_backdrop() {
         i,
         MountItem::Insert { parent, child, before: Some(b) } if *parent == modal && *child == backdrop && *b == parts[0]
     )));
+    // Its presses are the pointer's: assistive technologies don't get an
+    // unnamed button (Escape and the dialog's controls close it).
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::ViewProps { id, props } if *id == backdrop && props.accessibility.hidden
+        )),
+        "the backdrop is hidden from assistive technologies"
+    );
     // Pressing it closes the dialog although `open` stays true.
     control.dispatch_event(backdrop, EventKind::Press, EventPayload::None);
     let batch = next(&rx, |b| {

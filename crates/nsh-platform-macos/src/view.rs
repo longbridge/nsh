@@ -42,7 +42,7 @@ use std::{
 
 use nsh_core::{
     Bounds, EventMask, Matrix, NodeId, PointerEvents, Points, ROOT_ID, ViewKind, ViewProps,
-    ViewStyle, animation::AnimValues,
+    ViewStyle, animation::AnimValues, desktop::MenuRole,
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -51,9 +51,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventType,
-    NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
-    NSWindowOrderingMode,
+    NSAccessibility, NSApplication, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
+    NSEvent, NSEventType, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -136,7 +136,11 @@ pub(crate) struct Native {
     pub(crate) rect: Bounds<Points>,
     /// The child it is hosted directly above in the node's container (a
     /// lifted input's pad), or `None` for a subview of the node's view.
-    pub(crate) above: Option<Retained<NSView>>,
+    /// Weak: that child is the root of the subtree holding the input, so a
+    /// strong reference here would keep the whole subtree, the input and
+    /// its state included, alive after the child is deleted, and the
+    /// input's drop, which forgets this entry, would never run (#4473).
+    pub(crate) above: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Everything the mounter set on one view.
@@ -471,6 +475,9 @@ pub(crate) struct Ivars {
     /// The last `setHidden` value written to this `NSView`
     /// ([`NshView::sync_hidden`]).
     ns_hidden: Cell<bool>,
+    /// A unit test's answer for a root in no window ([`NshView::top_shown`]).
+    #[cfg(test)]
+    test_top_shown: Cell<Option<bool>>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
     /// Its layer shows its shift, its `NSView` frame not yet
@@ -502,6 +509,10 @@ pub(crate) struct Ivars {
     /// hierarchy, holds its leaves and clips them when the view clips.
     /// Kept once made, in its own view's layer while it is a view.
     cell_box: RefCell<Option<Retained<CALayer>>>,
+    /// Whether it has its backing layer yet: a mounted plain view gets one
+    /// only once it goes into the view hierarchy or needs one
+    /// ([`NshView::ensure_backed`], #2066).
+    backed: Cell<bool>,
     /// Its children in their order, once a cell leaf went into it: its
     /// layer's sublayers do not keep it among child views, which AppKit
     /// restacks (none until then, as for most views).
@@ -858,7 +869,7 @@ define_class!(
                 let view = NshView(self.retain());
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID {
+                if view.id() != ROOT_ID && !crate::popup::refocusing() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
                     // view, as a field does; one a click focuses is
@@ -1004,21 +1015,68 @@ define_class!(
             self.pointer(event);
         }
 
-        /// The Edit menu's Copy (Cmd+C): the selected text.
+        /// The Edit menu's Copy (Cmd+C): what the focused view binds to
+        /// the key (a table's cells), else the selected text.
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.input_surface()
+                && !self.menu_binding(&surface, MenuRole::Copy, true)
+            {
                 crate::text::copy(&surface);
             }
         }
 
-        /// The Edit menu's Select All (Cmd+A): a selectable text's or a
-        /// selectable view's.
+        /// The Edit menu's Select All (Cmd+A): what the focused view binds
+        /// to the key, else a selectable text's or a selectable view's.
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.input_surface()
+                && !self.menu_binding(&surface, MenuRole::SelectAll, true)
+            {
                 crate::text::select_all(&surface);
             }
+        }
+
+        /// The Edit menu's Cut (Cmd+X): what the focused view binds to the
+        /// key (an editor's selection); nothing else cuts here.
+        #[unsafe(method(cut:))]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            if let Some(surface) = self.input_surface() {
+                self.menu_binding(&surface, MenuRole::Cut, true);
+            }
+        }
+
+        /// The Edit menu's Paste (Cmd+V): what the focused view binds to the
+        /// key; nothing else pastes here.
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            if let Some(surface) = self.input_surface() {
+                self.menu_binding(&surface, MenuRole::Paste, true);
+            }
+        }
+
+        /// Copy is enabled when it copies something: a binding of its key
+        /// where the focus is, or selected text; Cut and Paste when their
+        /// key has a binding there.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &objc2_app_kit::NSMenuItem) -> objc2::runtime::Bool {
+            let action = item.action();
+            let role = if action == Some(sel!(copy:)) {
+                MenuRole::Copy
+            } else if action == Some(sel!(cut:)) {
+                MenuRole::Cut
+            } else if action == Some(sel!(paste:)) {
+                MenuRole::Paste
+            } else {
+                return objc2::runtime::Bool::YES;
+            };
+            let Some(surface) = self.content_surface()
+            else {
+                return objc2::runtime::Bool::NO;
+            };
+            let acts = (role == MenuRole::Copy && crate::text::can_copy(&surface))
+                || self.menu_binding(&surface, role, false);
+            objc2::runtime::Bool::new(acts)
         }
 
         /// AppKit Services can take the selected text as plain text.
@@ -1030,9 +1088,12 @@ define_class!(
         ) -> *mut AnyObject {
             // SAFETY: an immutable AppKit constant.
             let text = unsafe { objc2_app_kit::NSPasteboardTypeString };
+            // AppKit asks for each type by its legacy name too, for the
+            // services that declare `NSStringPboardType`.
+            let legacy = objc2_foundation::ns_string!("NSStringPboardType");
             if ret.is_none()
-                && send.is_some_and(|t| t.isEqualToString(text))
-                && self.surface().is_some_and(|s| crate::text::can_copy(&s))
+                && send.is_some_and(|t| t.isEqualToString(text) || t.isEqualToString(legacy))
+                && self.content_surface().is_some_and(|s| crate::text::can_copy(&s))
             {
                 return self as *const Self as *mut AnyObject;
             }
@@ -1044,7 +1105,7 @@ define_class!(
         /// knowledge panel for the selected text, at the mouse.
         #[unsafe(method(nshLookUp:))]
         fn look_up(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1069,8 +1130,37 @@ define_class!(
             board: &objc2_app_kit::NSPasteboard,
             _types: &NSArray<NSString>,
         ) -> bool {
-            self.surface()
+            self.content_surface()
                 .is_some_and(|s| crate::text::write_selection(&s, board))
+        }
+
+        /// Speech > Start Speaking: reads the selected text aloud with the
+        /// system voice, as `NSTextView`'s item does.
+        #[unsafe(method(startSpeaking:))]
+        fn start_speaking(&self, _sender: Option<&AnyObject>) {
+            if let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) {
+                crate::text::start_speaking(&text);
+            }
+        }
+
+        /// Speech > Stop Speaking.
+        #[unsafe(method(stopSpeaking:))]
+        fn stop_speaking(&self, _sender: Option<&AnyObject>) {
+            crate::text::stop_speaking();
+        }
+
+        /// Share… in a selection's context menu: the system share picker
+        /// for the selected text, at the mouse.
+        #[unsafe(method(nshShare:))]
+        fn share(&self, _sender: Option<&AnyObject>) {
+            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+                return;
+            };
+            let Some(window) = self.window() else {
+                return;
+            };
+            let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            crate::text::share(self, &text, at);
         }
 
         #[unsafe(method(keyDown:))]
@@ -1589,11 +1679,30 @@ impl ViewObj {
             }
             parent = superview(&view);
         }
+        // A view of an overlay shown in a panel of its own
+        // ([`crate::popup`]): its root view is its logical ancestor.
+        if crate::popup::any_open() {
+            let mut parent = NshView::from_ns(self).and_then(|v| v.parent_view());
+            while let Some(view) = parent {
+                if let Some(surface) = view.0.input_surface() {
+                    return Some(surface);
+                }
+                parent = view.parent_view();
+            }
+        }
         None
     }
 
     fn surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.ivars().surface.borrow().upgrade()
+    }
+
+    /// The surface whose content this root view shows: its own, or that of
+    /// the app whose window it is ([`NshView::set_window_of`]). The
+    /// selection's menu items and Services read the selection from it.
+    fn content_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        self.surface()
+            .or_else(|| self.ivars().window.borrow().upgrade())
     }
 
     /// The surface an event reaching this view goes to, when it is a root:
@@ -1618,6 +1727,25 @@ impl ViewObj {
         }
         crate::input::enter(&surface, Some(root));
         Some(surface)
+    }
+
+    /// An Edit menu command chosen in the menu rather than by its key
+    /// (Copy's Cmd+C): whether a binding of its key takes it where the
+    /// focus is, reported when `fire`. A pressed key already ran the
+    /// bindings in the keyboard monitor before the menu's key equivalent
+    /// reached here, so a key-down in flight takes nothing.
+    fn menu_binding(&self, surface: &std::rc::Rc<Surface>, role: MenuRole, fire: bool) -> bool {
+        let pressed = NSApplication::sharedApplication(self.mtm())
+            .currentEvent()
+            .is_some_and(|e| e.r#type() == NSEventType::KeyDown);
+        if fire && pressed {
+            return false;
+        }
+        let (Some(window), Some(stroke)) = (self.window(), crate::keymap::menu_keystroke(role))
+        else {
+            return false;
+        };
+        crate::keymap::command(surface, &window, stroke, fire)
     }
 
     /// What the root's `hitTest:` returns inside it: a hosted AppKit view
@@ -1864,7 +1992,10 @@ fn holds_focus(container: &NSView, view: &NSView) -> bool {
     if superview(view).as_deref() != Some(container) {
         return false;
     }
-    let Some(responder) = view.window().and_then(|w| w.firstResponder()) else {
+    let Some(responder) = view
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
         return false;
     };
     responder
@@ -2052,6 +2183,29 @@ pub(crate) fn scripted<R>(event: &NSEvent, f: impl FnOnce() -> R) -> R {
 }
 
 /// `view`'s superview.
+/// Whether `view` is `ancestor` or in its subtree, as `isDescendantOf:`,
+/// with the views of an overlay shown in a panel of its own
+/// ([`crate::popup`]) counted in its root's: AppKit sees them in the panel,
+/// while the keyboard focus, the keys and the modals treat them as part of
+/// the window they belong to. A native view inside one of ours (an input's
+/// editor) is in what that view is in.
+pub(crate) fn is_descendant(view: &NSView, ancestor: &NSView) -> bool {
+    if view.isDescendantOf(ancestor) {
+        return true;
+    }
+    if !crate::popup::any_open() {
+        return false;
+    }
+    let mut at = Some(view.retain());
+    while let Some(v) = at {
+        if let Some(ours) = NshView::from_ns(&v) {
+            return ours.is_within(ancestor);
+        }
+        at = superview(&v);
+    }
+    false
+}
+
 pub(crate) fn superview(view: &NSView) -> Option<Retained<NSView>> {
     // SAFETY: a plain getter, on the main thread (views are main-thread
     // only); AppKit keeps the superview alive while `view` is in it.
@@ -2100,9 +2254,72 @@ impl std::ops::Deref for NshView {
     }
 }
 
+/// The marker used to allocate a content layer's delegate. In production it
+/// comes from the main-thread view; unit tests run on libtest workers, where
+/// the delegate (a plain `NSObject` subclass) and its detached `CALayer` are
+/// still thread-confined and safe to allocate.
+fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
+    #[cfg(test)]
+    {
+        if let Some(mtm) = MainThreadMarker::new() {
+            return mtm;
+        }
+        // SAFETY: the marker is used only to allocate `Drawer`, an NSObject
+        // subclass, and never to touch `view` or a shared AppKit object.
+        unsafe { MainThreadMarker::new_unchecked() }
+    }
+    #[cfg(not(test))]
+    MainThreadMarker::from(_view)
+}
+
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
+        Self::new_with(mtm, id, kind, false)
+    }
+
+    /// A new, detached view of node `id` for the mounter. A plain view is
+    /// made with no backing layer: most in a dense page are boxes whose
+    /// layer is their parent's (cell leaves), and making the backing layer
+    /// is more than half of what a view costs to create (#2066). It gets
+    /// one when it goes into the view hierarchy, or when anything but a
+    /// frame, a bare style, events, props or accessibility comes for it
+    /// ([`NshView::ensure_backed`]).
+    pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
+        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+    }
+
+    /// Gives it its backing layer if it was made without one, with what
+    /// its layer shows written again: its leaves' box, decoration,
+    /// opacity, transform and visibility.
+    pub(crate) fn ensure_backed(&self) {
+        if self.ivars().backed.replace(true) {
+            return;
+        }
+        setup(self.ns());
+        if self.is_leaf_layer() {
+            // Its box shows it in its parent's layer.
+        } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
+            // Its leaves went in its box while it had no layer: they go in
+            // its layer, where a view's leaves are (a container it gets
+            // later takes them from there).
+            let host = self.ns().layer();
+            crate::surface::quiet(|| {
+                // SAFETY: a main-thread read of the box's sublayers. Copied
+                // first: moving one out of the box mutates the array.
+                if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
+                    for leaf in leaves.to_vec() {
+                        host.addSublayer(&leaf);
+                    }
+                }
+                b.removeFromSuperlayer();
+            });
+        }
+        self.restyle();
+        self.set_layer_geometry();
+    }
+
+    fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
             container: RefCell::new(None),
@@ -2123,6 +2340,8 @@ impl NshView {
             parent: RefCell::new(None),
             parent_id: Cell::new(None),
             ns_hidden: Cell::new(false),
+            #[cfg(test)]
+            test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
             layer_shifted: Cell::new(false),
             leaf_of: Cell::new(0),
@@ -2133,10 +2352,13 @@ impl NshView {
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             kids_order: RefCell::new(Vec::new()),
+            backed: Cell::new(!lazy),
         });
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
-        setup(&obj);
+        if !lazy {
+            setup(&obj);
+        }
         let view = NshView(obj);
         if kind == ViewKind::Scroll {
             view.ensure_container();
@@ -2416,8 +2638,12 @@ impl NshView {
         if !state.draws() {
             return None;
         }
-        if state.text.is_some() {
-            return Some(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        if let Some(drawn) = &state.text {
+            let width = crate::text::drawn_width(drawn, size.width, state.clips());
+            return Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width, size.height),
+            ));
         }
         state.canvas.as_ref()?.content_bounds(size)
     }
@@ -2475,6 +2701,30 @@ impl NshView {
         shown
     }
 
+    /// Shows `moved`, its text painted again into a new atlas, if its
+    /// content layer shows the text's place in the atlas at `from`
+    /// ([`crate::text::show_moved`]); whether it did.
+    pub(crate) fn show_moved(&self, moved: crate::text::Raster, from: usize) -> bool {
+        if !self.ivars().rastered.get() {
+            return false;
+        }
+        let Some(layer) = self
+            .ivars()
+            .content
+            .borrow()
+            .as_ref()
+            .map(|(l, _)| l.clone())
+        else {
+            return false;
+        };
+        // SAFETY: reading the layer's contents.
+        let contents = unsafe { layer.contents() };
+        if contents.is_none_or(|c| Retained::as_ptr(&c) as usize != from) {
+            return false;
+        }
+        crate::text::show_moved(self, &layer, moved)
+    }
+
     /// Forgets what its canvas's content layer painted when the whole layer
     /// is invalidated.
     fn clear_canvas_painted(&self) {
@@ -2527,7 +2777,7 @@ impl NshView {
             let Some(host) = self.ns().layer() else {
                 return false;
             };
-            let mtm = MainThreadMarker::from(&*self.0);
+            let mtm = content_delegate_mtm(&self.0);
             let drawer = mtm
                 .alloc::<Drawer>()
                 .set_ivars(objc2::rc::Weak::from_retained(&self.0));
@@ -2588,7 +2838,7 @@ impl NshView {
 
     /// A new content layer at `bounds` (in no layer), kept as its content.
     fn new_content_layer(&self, bounds: CGRect) -> Retained<CALayer> {
-        let mtm = MainThreadMarker::from(&*self.0);
+        let mtm = content_delegate_mtm(&self.0);
         let drawer = mtm
             .alloc::<Drawer>()
             .set_ivars(objc2::rc::Weak::from_retained(&self.0));
@@ -2679,6 +2929,8 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
+        // One with no layer yet keeps its box until it gets one
+        // ([`NshView::ensure_backed`]).
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves.
@@ -3121,7 +3373,7 @@ impl NshView {
 
     /// Where its layer is: its frame's origin, or with
     /// [`NshView::shift_layer`] the origin its shift puts it at.
-    fn layer_origin(&self) -> NSPoint {
+    pub(crate) fn layer_origin(&self) -> NSPoint {
         if self.ivars().layer_shifted.get() {
             self.placed_rect().origin
         } else {
@@ -3389,6 +3641,7 @@ impl NshView {
     }
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        self.ensure_backed();
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -3651,6 +3904,11 @@ impl NshView {
         if let Some(b) = &*self.ivars().cell_box.borrow() {
             return Some(b.clone());
         }
+        // One with no layer yet holds them in its box, which goes in its
+        // layer once it has one ([`NshView::ensure_backed`]).
+        if !self.ivars().backed.get() {
+            return Some(self.cell_box_layer());
+        }
         self.container().layer()
     }
 
@@ -3723,6 +3981,14 @@ impl NshView {
             && s.input_count == 0
     }
 
+    /// The window whose first responder it is when it has the keyboard
+    /// focus: its own, or for a view of an overlay shown in a panel of its
+    /// own ([`crate::popup`]) the window the panel belongs to, which keeps
+    /// the keyboard.
+    pub(crate) fn key_window(&self) -> Option<Retained<objc2_app_kit::NSWindow>> {
+        self.ns().window().map(crate::popup::key_window)
+    }
+
     /// Whether it is `ancestor` or in its subtree: `isDescendantOf:`, which
     /// for a leaf (in no view hierarchy) asks of its parent.
     pub(crate) fn is_within(&self, ancestor: &NSView) -> bool {
@@ -3730,8 +3996,25 @@ impl NshView {
             Some(parent) => {
                 std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.is_within(ancestor)
             }
-            None => self.ns().isDescendantOf(ancestor),
+            None => {
+                self.ns().isDescendantOf(ancestor)
+                    || (crate::popup::any_open() && self.logically_within(ancestor))
+            }
         }
+    }
+
+    /// Whether `ancestor` is it or one of its logical parents: a view of an
+    /// overlay shown in a panel of its own ([`crate::popup`]) is not in its
+    /// root view's AppKit hierarchy.
+    fn logically_within(&self, ancestor: &NSView) -> bool {
+        let mut at = Some(self.clone());
+        while let Some(view) = at {
+            if std::ptr::eq::<NSView>(view.ns(), ancestor) {
+                return true;
+            }
+            at = view.parent_view();
+        }
+        false
     }
 
     /// Whether its layer is in its parent's with no view in the hierarchy.
@@ -3915,24 +4198,35 @@ impl NshView {
     /// at `rect` (the node's coordinates) for picking. A lifted input's pad
     /// lives here rather than among the node's subviews, so siblings stacked
     /// over the transformed subtree that holds the input stay over it.
+    /// Above an overlay shown in a panel of its own, it goes into that
+    /// panel ([`NshView::raised_container`]).
     pub(crate) fn set_raised(&self, view: &NSView, rect: Bounds<Points>, anchor: &NSView) {
         {
             let mut s = self.state_mut();
             match s.natives.iter_mut().find(|n| &*n.view == view) {
                 Some(n) => {
                     n.rect = rect;
-                    n.above = Some(Retained::from(anchor));
+                    n.above = Some(objc2::rc::Weak::new(anchor));
                 }
                 None => s.natives.push(Native {
                     view: Retained::from(view),
                     rect,
-                    above: Some(Retained::from(anchor)),
+                    above: Some(objc2::rc::Weak::new(anchor)),
                 }),
             }
         }
-        let container = self.container();
+        let container = self.raised_container(anchor);
         container.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, Some(anchor));
         view.setFrame(container_frame(self, rect));
+    }
+
+    /// Where a native raised directly above `anchor`, one of its children,
+    /// lives: the node's container, or for an overlay of this root view
+    /// moved into a panel of its own (`crate::popup`), the panel's host,
+    /// which has the container's coordinates. In the container, behind the
+    /// panel and in another window, the native would not show.
+    fn raised_container(&self, anchor: &NSView) -> Retained<NSView> {
+        crate::popup::host_of(self, anchor).unwrap_or_else(|| self.container())
     }
 
     /// Whether `view` is one of this view's natives raised into its
@@ -3946,24 +4240,25 @@ impl NshView {
 
     /// Puts each raised native back directly above its anchor: moving a
     /// child in the container (a reparent, an insert) can leave a pad below
-    /// it. A pad whose anchor left the container is taken out; placing its
-    /// input again hosts it anew.
+    /// it. A pad whose anchor left the container (or was freed) is taken
+    /// out; placing its input again hosts it anew.
     pub(crate) fn raise_natives(&self) {
-        let raised: Vec<(Retained<NSView>, Retained<NSView>, Bounds<Points>)> = self
+        type Raised = (Retained<NSView>, Option<Retained<NSView>>, Bounds<Points>);
+        let raised: Vec<Raised> = self
             .state()
             .natives
             .iter()
-            .filter_map(|n| {
-                n.above
-                    .as_ref()
-                    .map(|a| (n.view.clone(), a.clone(), n.rect))
-            })
+            .filter_map(|n| n.above.as_ref().map(|a| (n.view.clone(), a.load(), n.rect)))
             .collect();
         if raised.is_empty() {
             return;
         }
-        let container = self.container();
         for (view, anchor, rect) in raised {
+            let Some(anchor) = anchor else {
+                view.removeFromSuperview();
+                continue;
+            };
+            let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
                 continue;
@@ -4018,7 +4313,7 @@ impl NshView {
     }
 
     /// Whether `view` is hosted by this view: a subview of it or of its
-    /// container (a raised native).
+    /// container, or of the panel of one of its overlays (a raised native).
     fn hosts(&self, view: &NSView) -> bool {
         let Some(superview) = superview(view) else {
             return false;
@@ -4027,6 +4322,7 @@ impl NshView {
             || self
                 .container_view()
                 .is_some_and(|c| std::ptr::eq(&*superview, &*c))
+            || crate::popup::is_host_of(self, &superview)
     }
 
     /// Whether the pointer may target it (`pointerEvents` and visibility).
@@ -4074,8 +4370,27 @@ impl NshView {
     /// Whether a top-level view (one with no `NshView` parent) is in a window
     /// and neither it nor any host ancestor is hidden.
     pub(crate) fn top_shown(&self) -> bool {
+        #[cfg(test)]
+        if let Some(shown) = self.ivars().test_top_shown.get() {
+            return shown;
+        }
         let ns = self.ns();
         ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
+    }
+
+    /// Answers as though this root were in a window, for unit tests that open none.
+    #[cfg(test)]
+    pub(crate) fn set_test_top_shown(&self, shown: bool) {
+        self.ivars().test_top_shown.set(Some(shown));
+        crate::sight::moved();
+    }
+
+    /// Whether it was ever placed. A view inserted and not placed yet sits
+    /// at its parent's origin with no size, and what it holds shows there:
+    /// its clip and decor come with its first placement.
+    pub(crate) fn placed_once(&self) -> bool {
+        let f = self.ivars().ns_frame.get();
+        f.size.width != 0.0 || f.size.height != 0.0 || f.origin.x != 0.0 || f.origin.y != 0.0
     }
 
     /// Its placed frame as a [`crate::sight::Span`], read from the cached
@@ -4121,6 +4436,14 @@ impl NshView {
     /// around it is `visibility: hidden`. `display: none` (an empty frame
     /// on each view it holds) hides no NSView, so AppKit's key view loop
     /// still holds them.
+    ///
+    /// A disabled view around it takes it out too, the fields in it
+    /// included: a disabled view's subtree is no stop of Tab, as in the
+    /// headless runner, the GTK host and a browser's disabled `fieldset`,
+    /// and a focus inside leaves it as it is disabled
+    /// ([`crate::input::release_hidden_focus`]). The view's own `disabled`
+    /// is left to its caller (a stop's [`nsh_core::ViewProps::focus_stop`],
+    /// an input's field).
     pub(crate) fn seen_by_keys(&self) -> bool {
         let size = self.state().frame.size;
         if size.width <= Points(0.0) || size.height <= Points(0.0) {
@@ -4128,8 +4451,14 @@ impl NshView {
         }
         let mut at = Some(self.clone());
         while let Some(view) = at {
-            if view.state().style.hidden || view.state().modal_exiting {
-                return false;
+            {
+                let state = view.state();
+                if state.style.hidden
+                    || state.modal_exiting
+                    || (state.props.accessibility.state.disabled && view != *self)
+                {
+                    return false;
+                }
             }
             at = view.parent_view();
         }
@@ -4167,7 +4496,9 @@ impl crate::sight::Tree for Views {
     }
 
     fn parent(&self, node: &NshView) -> Option<NshView> {
+        // An overlay in a panel of its own is the top of what shows there.
         node.parent_view()
+            .filter(|_| !crate::popup::any_open() || !crate::popup::adopted(node))
     }
 
     fn hidden(&self, node: &NshView) -> bool {
