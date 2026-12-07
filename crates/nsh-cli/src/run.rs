@@ -1183,11 +1183,13 @@ pub(crate) fn package_ios(
         crate::runtime::IOS_SIMULATOR_TRIPLE,
         crate::module_meta::Platform::Ios,
     );
+    let embedded_entitlements = crate::rust_app::current().is_some();
     package_ios_with(
         work,
         host,
         config,
         &meta,
+        embedded_entitlements,
         |app, extensions, entitlements_file| {
             // The app's signature seals its extensions': they
             // are signed first.
@@ -1216,6 +1218,7 @@ fn package_ios_with(
     host: &Path,
     config: &crate::package::AppConfig,
     meta: &crate::module_meta::ModuleMeta,
+    embedded_entitlements: bool,
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
     let app = work.join("ios").join(format!("{APP_NAME}.app"));
@@ -1234,20 +1237,28 @@ fn package_ios_with(
     let strings_changed = crate::apple::write_localized_info(&app, &localized)?;
     let installed = install_binary(host, &app.join("nsh-ios-host"))?;
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
-    // The app's entitlements, as its simulator package has them: an app
-    // group the host shares with the app's extensions, for one.
-    let entitlements = config.ios.entitlements(crate::apple::ApplePlatform::Ios)?;
+    // When the simulator host was built through `RustApp`, it already embeds
+    // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
+    // Passing `--entitlements` to ad-hoc `codesign` would split entitlements
+    // across two stores and fail AMFI on restricted keys (such as
+    // `keychain-access-groups` or `aps-environment`) on Apple Silicon
+    // simulators. Prebuilt pure-TSX hosts keep signing with `--entitlements`.
     let entitlements_file = work.join("ios").join(format!("{APP_NAME}.entitlements"));
-    let entitlements_changed = if entitlements.is_empty() {
+    let entitlements_changed = if embedded_entitlements {
         fs::remove_file(&entitlements_file).is_ok()
     } else {
-        let mut xml = Vec::new();
-        plist::Value::Dictionary(entitlements).to_writer_xml(&mut xml)?;
-        let changed = fs::read(&entitlements_file).ok() != Some(xml.clone());
-        if changed {
-            fs::write(&entitlements_file, &xml)?;
+        let entitlements = config.ios.entitlements(crate::apple::ApplePlatform::Ios)?;
+        if entitlements.is_empty() {
+            fs::remove_file(&entitlements_file).is_ok()
+        } else {
+            let mut xml = Vec::new();
+            plist::Value::Dictionary(entitlements).to_writer_xml(&mut xml)?;
+            let changed = fs::read(&entitlements_file).ok() != Some(xml.clone());
+            if changed {
+                fs::write(&entitlements_file, &xml)?;
+            }
+            changed
         }
-        changed
     };
     if installed
         || info_changed
@@ -2559,7 +2570,7 @@ mod tests {
         let meta = crate::module_meta::ModuleMeta::default();
         let signs = std::cell::Cell::new(0usize);
         let package = |cfg: &crate::package::AppConfig| {
-            super::package_ios_with(&work, &host, cfg, &meta, |app, _, _| {
+            super::package_ios_with(&work, &host, cfg, &meta, false, |app, _, _| {
                 signs.set(signs.get() + 1);
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
                 Ok(())
@@ -2628,6 +2639,54 @@ mod tests {
         // Identical updated inputs avoid re-signing again.
         package(&config_v2);
         assert_eq!(signs.get(), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn package_ios_omits_codesign_entitlements_when_embedded_in_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-package-ios-embedded-ent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host v1").unwrap();
+        let work = dir.join("work");
+        let meta = crate::module_meta::ModuleMeta::default();
+        let cfg: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "entitlements": {
+                    "com.apple.security.application-groups": ["group.com.acme.notes"],
+                    "keychain-access-groups": ["TEAMID.com.acme.shared"]
+                }
+            }
+        }))
+        .unwrap();
+
+        // Prebuilt pure-TSX host (embedded_entitlements = false) writes the
+        // entitlements plist for ad-hoc codesign.
+        let saw_entitlements = std::cell::Cell::new(false);
+        super::package_ios_with(&work, &host, &cfg, &meta, false, |app, _, ent| {
+            saw_entitlements.set(ent.exists());
+            std::fs::create_dir_all(app.join("_CodeSignature"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(saw_entitlements.get());
+
+        // RustApp-linked host (embedded_entitlements = true) removes the
+        // codesign entitlements file so ad-hoc codesign runs without
+        // `--entitlements` and avoids AMFI / split-brain conflicts.
+        let saw_entitlements_after = std::cell::Cell::new(true);
+        super::package_ios_with(&work, &host, &cfg, &meta, true, |app, _, ent| {
+            saw_entitlements_after.set(ent.exists());
+            std::fs::create_dir_all(app.join("_CodeSignature"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!saw_entitlements_after.get());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

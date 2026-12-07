@@ -348,6 +348,8 @@ final class TextLayouts {
         final float density;
         /** How far each paragraph's first line starts in, in pixels. */
         final float indent;
+        /** The paragraph's line height in pixels (its strut's), or 0. */
+        float lineHeightPx;
         /** Natural width (px), computed once. */
         private int desired = -1;
         /** Recent layouts by width: measuring and the final layout reuse them. */
@@ -689,6 +691,7 @@ final class TextLayouts {
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
                 truncate, density, Math.max(0.0f, indent) * density, direction);
         if (owner != null) owner.prepared = prepared;
+        if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
         return prepared;
     }
 
@@ -726,7 +729,12 @@ final class TextLayouts {
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
         float w = (float) Math.ceil(Math.min(max + p.negativeSpacing(), width)) / p.density;
-        float h = layout.getLineTop(lines) / p.density;
+        int top = layout.getLineTop(lines);
+        // Lines all on the line height's grid (`linePixels`): the exact
+        // height, as a view of `lines` times the line height, which the
+        // layout lands on device pixels the same way.
+        float h = (p.lineHeightPx >= 1 && lines > 0 && top == Math.round(lines * p.lineHeightPx)
+                ? lines * p.lineHeightPx : top) / p.density;
         return ((long) Float.floatToRawIntBits(w) << 32) | (Float.floatToRawIntBits(h) & 0xffffffffL);
     }
 
@@ -1304,19 +1312,34 @@ final class TextLayouts {
     }
 
     /**
+     * A line {@code heightPx} tall whose top is at {@code v}, in whole pixels: the lines land on the grid of
+     * exact multiples of the line height, rounded (59.72 px lines are 60, 59, 60, ... tall), so that a paragraph
+     * of n lines is {@code round(n * heightPx)} tall, as n views of that height laid out one under another, and
+     * not n times the rounded height (a TextView rounds each line: 22.75 dp at 2.625 is 60 px, 2.8 px more over ten
+     * lines). A line off the grid (under a taller one) takes the nearest pixel.
+     */
+    static int linePixels(float heightPx, int v) {
+        int nearest = Math.max(1, Math.round(heightPx));
+        if (heightPx < 1) return nearest;
+        int line = Math.round(v / heightPx);
+        int pixels = Math.round((line + 1) * heightPx) - v;
+        return pixels >= 1 && pixels >= Math.floor(heightPx) && pixels <= Math.ceil(heightPx) ? pixels : nearest;
+    }
+
+    /**
      * The paragraph's strut: a line of runs no larger than it takes its line box, as on iOS; a line with a larger
      * run or an attachment keeps its runs' {@link ExactLineHeight}s.
      */
     static final class Strut implements LineHeightSpan {
-        private final int ascent, descent, sizePx, runs;
+        private final int fontAscent, fontDescent, sizePx, runs;
+        private final float lineHeightPx;
         private final int[] starts, ends, sizes;
 
         Strut(int fontAscent, int fontDescent, float lineHeightPx, int sizePx, int runs, int[] starts, int[] ends,
               int[] sizes) {
-            int extra = Math.max(1, Math.round(lineHeightPx)) - (fontDescent - fontAscent);
-            int top = extra / 2;
-            this.ascent = fontAscent - top;
-            this.descent = fontDescent + extra - top;
+            this.fontAscent = fontAscent;
+            this.fontDescent = fontDescent;
+            this.lineHeightPx = lineHeightPx;
             this.sizePx = sizePx;
             this.runs = runs;
             this.starts = starts;
@@ -1325,7 +1348,7 @@ final class TextLayouts {
         }
 
         @Override
-        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int lineHeight,
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
                                  Paint.FontMetricsInt fm) {
             if (fm.descent - fm.ascent <= 0) return;
             if (text instanceof Spanned && ((Spanned) text).getSpans(start, end, Attachment.class).length > 0) return;
@@ -1339,29 +1362,29 @@ final class TextLayouts {
             for (int i = lo; i < runs && starts[i] < end; i++) {
                 if (sizes[i] > sizePx) return;
             }
-            fm.ascent = ascent;
-            fm.top = ascent;
-            fm.descent = descent;
-            fm.bottom = descent;
+            int extra = linePixels(lineHeightPx, v) - (fontDescent - fontAscent);
+            int top = extra / 2;
+            fm.ascent = fontAscent - top;
+            fm.top = fm.ascent;
+            fm.descent = fontDescent + extra - top;
+            fm.bottom = fm.descent;
         }
     }
 
     /** `lineHeight`: every line exactly this tall, extra space split around the glyphs. */
     private static final class ExactLineHeight implements LineHeightSpan {
-        private final int height;
+        private final float height;
 
         ExactLineHeight(float height) {
-            // To the nearest pixel, as a TextView's lineHeight in dp is
-            // (getDimensionPixelSize): rounded up, 21 dp at 2.625 is 56
-            // pixels, a third of a point taller than the design's line.
-            this.height = Math.max(1, Math.round(height));
+            this.height = height;
         }
 
         @Override
-        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int lineHeight,
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int v,
                                  Paint.FontMetricsInt fm) {
             int current = fm.descent - fm.ascent;
             if (current <= 0) return;
+            int height = linePixels(this.height, v);
             Attachment[] attachments = text instanceof Spanned
                     ? ((Spanned) text).getSpans(start, end, Attachment.class)
                     : null;

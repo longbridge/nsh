@@ -835,10 +835,30 @@ final class InputBox extends FrameLayout implements Node {
 
         @Override
         public boolean deleteSurroundingText(int before, int after) {
-            if (before > 0 || after > 0) key("Backspace");
+            deleted(before, after);
             boolean done = super.deleteSurroundingText(before, after);
             syncComposition();
             return done;
+        }
+
+        /**
+         * Keyboards that delete by code points (Hex, FlorisBoard) call this
+         * rather than {@link #deleteSurroundingText}: over an empty field
+         * (an editor's sink) it changes nothing and still returns true, so
+         * the keyboard sends no KEYCODE_DEL either; the key is all there is.
+         */
+        @Override
+        public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+            deleted(before, after);
+            boolean done = super.deleteSurroundingTextInCodePoints(before, after);
+            syncComposition();
+            return done;
+        }
+
+        /** A deletion around the caret, as the key it stands for: back over text before it, else forward. */
+        private void deleted(int before, int after) {
+            if (before > 0) key("Backspace");
+            else if (after > 0) key("Delete");
         }
 
         @Override
