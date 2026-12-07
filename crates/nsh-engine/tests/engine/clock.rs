@@ -3,7 +3,10 @@
 //! order, each at its time; `Date` and `performance.now()` follow it.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -327,6 +330,111 @@ fn a_clock_that_moves_with_frames_runs_them_at_the_display_pace() {
     engine.control().frame();
     advance(&engine, 0);
     assert_eq!(shown(&rx, &mut last), "60 frames, the last at 1000");
+}
+
+/// The test's [`Sink`], counting the frames the engine asks the platform
+/// for ([`nsh_engine::MountSink::request_frame`]).
+struct Asking {
+    batches: crossbeam_channel::Sender<MountBatch>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl nsh_engine::MountSink for Asking {
+    fn submit(&self, batch: MountBatch) {
+        let _ = self.batches.send(batch);
+    }
+    fn request_frame(&self) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+    }
+    fn report_error(&self, message: &str) {
+        panic!("the app failed: {message}");
+    }
+    fn report(&self, error: &nsh_engine::AppError) {
+        panic!("the app failed: {error:?}");
+    }
+}
+
+/// Holds `engine`'s clock, or lets it move again, and waits until it took it.
+fn hold(engine: &Engine, held: bool) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    engine.control().hold_clock(held, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// Waits until the engine handled what was sent to it so far.
+fn flushed(engine: &Engine) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    engine.control().flush(move |_| {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// Waits until the engine asked the platform for `frames` frames.
+fn asked(asked: &AtomicUsize, frames: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while asked.load(Ordering::SeqCst) < frames {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine asked for {} frames",
+            asked.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_held_clock_keeps_the_frames_the_app_asks_for_until_a_move_runs_them() {
+    let dir = crate::temporary_root().join(format!("nsh-clock-held-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(&entry, FRAMES).unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ui_sets: Vec::new(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
+    let config = EngineConfig {
+        clock: Clock::manual(start_time()).with_frames(),
+        // SAFETY: compiled just now by this runtime.
+        ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let asks = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        Asking {
+            batches: tx,
+            asked: asks.clone(),
+        },
+    )
+    .unwrap();
+    let mut last = String::new();
+    // The app asked for its first frame: the platform was asked for it.
+    asked(&asks, 1);
+    hold(&engine, true);
+    // The platform's frame came, and waits for the test: nothing ran.
+    engine.control().frame();
+    flushed(&engine);
+    assert_eq!(shown(&rx, &mut last), "0 frames, the last at 0");
+    // A move runs it, and those after it a display frame apart.
+    advance(&engine, 120);
+    assert_eq!(shown(&rx, &mut last), "7 frames, the last at 117");
+    // Let go: the frame the app asked for since is asked for again (the
+    // platform gave the one it was asked for, and asks no more until it is).
+    hold(&engine, false);
+    asked(&asks, 2);
+    // The platform's frames move the clock again.
+    engine.control().frame();
+    advance(&engine, 0);
+    assert_eq!(shown(&rx, &mut last), "8 frames, the last at 133");
 }
 
 /// A Rust root with nothing to wake the engine after its first frame.

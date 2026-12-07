@@ -128,6 +128,45 @@ pub struct Model {
     changed: Condvar,
     /// What the test set the app up with ([`Model::set_up`]).
     setup: Mutex<Option<Setup>>,
+    /// A test holds the app's manual clock ([`Model::move_clock`] with
+    /// [`ClockChange::Pause`]): its platform's animations are timed by it
+    /// meanwhile ([`Model::clock_held`]).
+    clock_held: std::sync::atomic::AtomicBool,
+    /// The hold now on, if any: when it began and where the engine's clock
+    /// stood then ([`Model::hold`]).
+    #[cfg(target_os = "windows")]
+    hold: Mutex<Option<Hold>>,
+    /// How the last hold ended ([`Release`]): what a platform that times its
+    /// animations by the held clock takes to let them go on from where they
+    /// stood, in place of jumping by the hold's real time
+    /// ([`Model::take_release`]).
+    #[cfg(target_os = "windows")]
+    released: Mutex<Option<Release>>,
+}
+
+/// The beginning of a hold of the app's manual clock ([`Model::hold`]): for
+/// a platform that times its animations by the engine's clock while it is
+/// held.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+pub struct Hold {
+    /// When the engine took the hold.
+    pub at: std::time::Instant,
+    /// Where the engine's clock stood then.
+    pub clock: nsh_core::time::Instant,
+}
+
+/// How a hold of the app's manual clock ended ([`Model::take_release`]): for
+/// a platform that times its animations by the engine's clock while it is
+/// held.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+pub struct Release {
+    /// How far the engine's clock moved through the hold: what the test
+    /// moved it.
+    pub moved: std::time::Duration,
+    /// How long the hold lasted, in real time.
+    pub held: std::time::Duration,
 }
 
 /// What a test session's app starts with, in place of the platform's.
@@ -399,6 +438,11 @@ impl Model {
                 (Some(_), None) => return Err("the app's engine did not start".into()),
             }
         };
+        match change {
+            ClockChange::Pause => return self.hold_clock(&engine, &clock, true),
+            ClockChange::Resume => return self.hold_clock(&engine, &clock, false),
+            _ => {}
+        }
         let by = match change {
             ClockChange::RunFor { ms } => Duration::from_millis(ms),
             ClockChange::FastForward { ms } => {
@@ -409,6 +453,8 @@ impl Model {
                 clock.set_system_time(unix_time(unix_ms));
                 return Ok(());
             }
+            // (Held or let go above.)
+            ClockChange::Pause | ClockChange::Resume => unreachable!("held above"),
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -435,6 +481,110 @@ impl Model {
             engine.advance_clock(by, || {});
             Ok(())
         }
+    }
+
+    /// Holds the app's manual clock, or lets it move again ([`Model::move_clock`]
+    /// with [`ClockChange::Pause`], `clock.pause()`): the engine's frames no
+    /// longer move it, and one the app asks for waits for the test's next
+    /// move. Whether the app's animations can be held to the clock is the
+    /// platform's: where they keep a time of their own, this is an error.
+    fn hold_clock(
+        &self,
+        engine: &nsh_engine::EngineControl,
+        clock: &nsh_core::time::Clock,
+        held: bool,
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (engine, clock, held);
+            Err(crate::failure::unsupported_here(
+                if held { "clock.pause" } else { "clock.resume" },
+                "with `--target` it runs on Windows only for now; run the test without `--target`",
+            ))
+        }
+        // (Windows times its animations by the engine's clock while a test
+        // holds it.)
+        #[cfg(target_os = "windows")]
+        {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let clock = clock.clone();
+            engine.hold_clock(held, move || {
+                // Where the engine's clock stands as the hold takes effect,
+                // read on its thread, before a frame moves it again.
+                let _ = tx.send(Hold {
+                    at: std::time::Instant::now(),
+                    clock: clock.now(),
+                });
+            });
+            let took = rx.recv_timeout(CLOCK_TIMEOUT);
+            let taken = took.map_err(|_| {
+                format!(
+                    "the app's engine did not {} its clock in {} s",
+                    if held { "hold" } else { "release" },
+                    CLOCK_TIMEOUT.as_secs()
+                )
+            })?;
+            let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
+            let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+            if held {
+                // A hold is on: how the last one ended is no one's to take.
+                // The flag comes last: what reads it set finds the hold.
+                *released = None;
+                *hold = Some(taken);
+                self.clock_held
+                    .store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                // The flag comes last here too: what reads it clear finds
+                // how the hold ended.
+                *released = hold.take().map(|began| Release {
+                    moved: taken.clock.saturating_duration_since(began.clock),
+                    held: taken.at.saturating_duration_since(began.at),
+                });
+                self.clock_held
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    /// The hold of the app's manual clock now on ([`Model::clock_held`]):
+    /// when it began, and where the engine's clock stood then. A platform
+    /// that times its animations by the engine's clock while it is held goes
+    /// by where they stood then.
+    #[cfg(target_os = "windows")]
+    pub fn hold(&self) -> Option<Hold> {
+        *self.hold.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How the last hold of the app's manual clock ended ([`Model::clock_held`]):
+    /// given once, to what goes on from where the engine's clock stood then
+    /// (the Windows surface, for the animations it times by the held clock).
+    #[cfg(target_os = "windows")]
+    pub fn take_release(&self) -> Option<Release> {
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Whether a test holds the app's manual clock (`clock.pause()`): a
+    /// platform that times its animations by the engine's clock does so
+    /// meanwhile ([`Model::clock`]), and what waits for an animation to end
+    /// does not, as the clock stands until the test moves it.
+    #[cfg(target_os = "windows")]
+    pub fn clock_held(&self) -> bool {
+        self.clock_held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The app's manual clock ([`Model::clock_held`]), once the test set the
+    /// app up.
+    #[cfg(target_os = "windows")]
+    pub fn clock(&self) -> Option<nsh_core::time::Clock> {
+        self.setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.clock.clone())
     }
 
     /// The text on the test's clipboard (after [`Model::set_up`]).
@@ -593,6 +743,13 @@ pub trait Scene: Send + Sync {
     /// the agent moves as time passes in a step (a long press's hold) and
     /// in a wait (`waitFor`, `waitUntil`).
     fn manual_clock(&self) -> bool {
+        false
+    }
+    /// Whether a test holds the manual clock ([`Model::move_clock`] with
+    /// [`ClockChange::Pause`]): then no step and no wait moves it, and the
+    /// animations, which a platform times by it, are not a change to wait
+    /// for.
+    fn clock_held(&self) -> bool {
         false
     }
     /// The embedding app sends event `name` to the app
@@ -837,6 +994,10 @@ impl Scene for Model {
     fn manual_clock(&self) -> bool {
         let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         setup.as_ref().is_some_and(|s| s.clock.is_some())
+    }
+    #[cfg(target_os = "windows")]
+    fn clock_held(&self) -> bool {
+        Model::clock_held(self)
     }
     fn send_host_event(&self, name: &str, data: serde_json::Value) -> Result<(), String> {
         Model::send_host_event(self, name, data)
@@ -1985,7 +2146,7 @@ impl Agent {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
                 let left = Duration::from_millis(ms);
-                if self.scene.manual_clock() {
+                if self.scene.manual_clock() && !self.scene.clock_held() {
                     self.next_frame(seen, left)?;
                 } else {
                     self.scene.wait_for_batch(seen, left);
@@ -2941,7 +3102,8 @@ impl Agent {
         Selector::parse(selector)?;
         let deadline = Instant::now() + timeout;
         // On a manual clock: how far the wait moved it.
-        let mut moved = self.scene.manual_clock().then_some(Duration::ZERO);
+        let mut moved =
+            (self.scene.manual_clock() && !self.scene.clock_held()).then_some(Duration::ZERO);
         loop {
             let seen = self.scene.activity()?.batches;
             let holds = self.scene.matches(selector)? != gone;
@@ -2993,7 +3155,8 @@ impl Agent {
     /// animation that ends by itself runs ([`Native::animating`]), or a
     /// window of the app's own waits to show ([`Native::opening`]).
     fn changing(&self) -> bool {
-        self.native.animating() || self.native.opening()
+        // (A held clock stops the animations too: they wait for the test.)
+        (!self.scene.clock_held() && self.native.animating()) || self.native.opening()
     }
 
     /// [`Agent::settled`], but not again for an app that has not changed

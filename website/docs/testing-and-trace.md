@@ -391,8 +391,8 @@ are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_s
 | `await app.clock.runFor(ms)` | Moves the clock by `ms` milliseconds, one display frame at a time. Timers, `requestAnimationFrame`, native animations and delayed responses run as they come due, in order, each at its time. A route function's answer to a request made on the way is waited for, so it runs at the time it was asked. Resolves once the app is quiet. |
 | `await app.clock.fastForward(ms)` | Moves the clock by `ms` milliseconds at once, as a device waking from sleep does: the timers due meanwhile run once each. |
 | `app.clock.setSystemTime(time)` | Sets the wall time (`Date.now()`, `new Date()`) to a `Date` or milliseconds, moving no timer. |
-| `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless only for now. |
-| `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. |
+| `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless, and on Windows with `--target windows`: the platform's animations are timed by the held clock there, so a screenshot after a `runFor` shows that moment. The other real platforms reject it with `ERR_NSH_TEST_UNSUPPORTED`. |
+| `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. The animations a platform held to the clock (Windows) go on from where they stood. |
 
 In a test, `performance.now()` reads the same clock as the app while an app the test opened runs on one (the newest
 such app): the milliseconds it moved since the app started, unrounded, the value the app's own `performance.now()`
@@ -701,7 +701,9 @@ become the active app). The app runs as the target's platform (`platform.os`). A
 it does headless: `app.clock.runFor`, `fastForward` and `setSystemTime` move the app's time at once (timers,
 `requestAnimationFrame` a frame apart, `Date`), `app.wait(ms)`, `waitFor` and `waitUntil` move it too, and each frame
 the platform shows moves it a frame (1/60 s), so the app's time passes while it animates. The platform's own animations, and a route's
-`delay` and its `parts`' delays, take real time. The app's requests come to the test as they do headless: `network` routes answer them,
+`delay` and its `parts`' delays, take real time. `app.clock.pause()` works on Windows: its animations are timed by the held clock, so they stand
+until `runFor` moves it and go on from where they stood after `resume()`; the other real platforms reject it with
+`ERR_NSH_TEST_UNSUPPORTED`. The app's requests come to the test as they do headless: `network` routes answer them,
 a request no route matches fails, and `"live"` lets them through to the host's network; `app.requests()` lists them
 all. Sockets and WebSockets connect on the host's network with `"live"`, and are refused as headless otherwise. `storage` is in the app's storage when it starts, and `app.storage()` reads it from the app. `locale`,
 the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), hold whatever the platform reports,

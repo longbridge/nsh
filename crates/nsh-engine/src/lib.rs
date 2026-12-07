@@ -1716,6 +1716,9 @@ enum Message {
     /// Moves a manual clock forward by this much, then calls back; unless
     /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
     Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
+    /// A test holds the manual clock from now on, or lets it move again,
+    /// then calls back ([`EngineControl::hold_clock`]).
+    HoldClock(bool, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
     /// engine is idle, when the next timer is due and whether it is
     /// reading a bundled file ([`EngineControl::flush_until_due`]).
@@ -2075,6 +2078,18 @@ impl EngineControl {
             .tx
             .send(Message::Advance(by, advance.clone(), Box::new(done)));
         advance
+    }
+
+    /// A test holds the engine's manual clock from now on (`clock.pause()`
+    /// on a real platform), or lets it move again. Held, the display's
+    /// frames stop moving the clock ([`Clock::with_frames`]) and a frame the
+    /// app asks for waits for the test's next move of it
+    /// ([`EngineControl::advance_clock`]), which runs the frames on its way,
+    /// as a headless run's paused clock does. Then `done` runs, on the
+    /// engine's thread, once it took the hold. Nothing on the system's clock.
+    #[doc(hidden)]
+    pub fn hold_clock(&self, held: bool, done: impl FnOnce() + Send + 'static) {
+        let _ = self.tx.send(Message::HoldClock(held, Box::new(done)));
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -2723,6 +2738,10 @@ struct Driver<M: TextEngine + 'static> {
     /// When the last display frame ran, on a clock that moves with the
     /// display's frames: the next one comes a frame after it.
     last_frame: Option<Instant>,
+    /// A test holds the clock ([`EngineControl::hold_clock`]), and whether
+    /// the display's frames moved it before: held, they do not, and one the
+    /// app asks for waits for the test's next move of it.
+    clock_held: Option<bool>,
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
     _host: host_channel::HostAttachment,
@@ -3025,6 +3044,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock: config.clock.clone(),
             context: config.context.clone(),
             last_frame: None,
+            clock_held: None,
             _host: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             trial: trial.clone(),
@@ -3102,7 +3122,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) = message {
+            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
                 moves.push(message);
             } else if !handle(script, state, message) {
                 return None;
@@ -3251,9 +3271,30 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !advance.take() {
                     return true;
                 }
-                let running = self.advance(by, rx, self.clock.moves_with_frames());
+                let running = self.advance(by, rx, self.frames_on_the_way());
                 done();
                 running
+            }
+            Message::HoldClock(held, done) => {
+                // (Nothing holds the system's clock.)
+                if held && self.clock.is_manual() {
+                    // What it goes back to: the first of a run of holds notes it.
+                    self.clock_held
+                        .get_or_insert(self.clock.moves_with_frames());
+                    self.clock.move_with_frames(false);
+                } else if let Some(frames) = self.clock_held.take() {
+                    self.clock.move_with_frames(frames);
+                    // A frame the app asked for while the clock was held
+                    // waited for the test's move ([`Driver::handle`]): the
+                    // platform gave the frame it was asked for meanwhile, and
+                    // asks no more until asked again, so it is, for the frame
+                    // still waiting.
+                    if self.state.frame_requested {
+                        self.sink.request_frame();
+                    }
+                }
+                done();
+                true
             }
             Message::Flush(done) => {
                 let running = self.flush(rx);
@@ -3275,8 +3316,19 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let by = self.next_frame() - self.clock.now();
                 self.advance(by, rx, true)
             }
+            // A test holds the clock: a frame the app asks for waits for the
+            // test's next move of it, which runs it there, as on a headless
+            // run's paused clock.
+            Message::Frame if self.clock_held.is_some() => true,
             message => handle(self.script.as_ref(), &mut self.state, message),
         }
+    }
+
+    /// Whether a move of the clock runs the display's frames on the way
+    /// ([`Driver::advance`]): on a clock that moves with them, or one a test
+    /// holds, whose frames wait for the test's moves.
+    fn frames_on_the_way(&self) -> bool {
+        self.clock.moves_with_frames() || self.clock_held.is_some()
     }
 
     /// Moves a manual clock forward by `by` ([`EngineControl::advance_clock`]):
@@ -3343,6 +3395,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// again while that queues more, [`MAX_FLUSH_ROUNDS`] times at most.
     /// False on shutdown.
     fn flush(&mut self, rx: &Receiver<Message>) -> bool {
+        // (Not on a clock a test holds: its frames wait for the test's moves.)
         let frames = self.clock.moves_with_frames();
         for _ in 0..MAX_FLUSH_ROUNDS {
             while let Ok(message) = rx.try_recv() {
@@ -5242,7 +5295,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
-        Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),
+        Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+            unreachable!("the driver moves the clock")
+        }
         Message::Shutdown => return false,
     }
     true
