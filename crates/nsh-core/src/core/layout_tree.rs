@@ -535,6 +535,20 @@ impl<C> LayoutTree<C> {
         self.mark_stale(child);
     }
 
+    /// Replaces `parent`'s children with `children`, already the ones it
+    /// has in another order plus detached ones joining it. One dirty mark
+    /// covers the reorder; the children joining it are made stale as they
+    /// are placed.
+    pub(crate) fn replace_children(&mut self, parent: NodeId, children: &[NodeId]) {
+        for &child in children {
+            self.nodes[key(child)].parent = Some(parent);
+        }
+        let node = &mut self.nodes[key(parent)];
+        node.children.clear();
+        node.children.extend_from_slice(children);
+        self.mark_dirty(parent);
+    }
+
     /// Detaches `child` from `parent`.
     pub(crate) fn remove_child(&mut self, parent: NodeId, child: NodeId) {
         // Once: a child is in its parent once. (`retain` would look at

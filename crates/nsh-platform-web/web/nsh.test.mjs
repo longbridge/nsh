@@ -6973,6 +6973,52 @@ test("prefetching skips on-demand side modules, and a failed prefetch leaves the
   assert.deepEqual(gates, ["g", "g"]);
 });
 
+test("an event a side module's gate causes enters the engine after the gate returns, and its pump delay is kept", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  const memory = { buffer: new ArrayBuffer(1 << 12) };
+  const entries = [];
+  let depth = 0;
+  player.wasm = {
+    memory,
+    nsh_alloc: () => 8,
+    nsh_dealloc() {},
+    // The gate's batch moves the focus, and the focus listener reports
+    // it through `call` (`keyFocus` -> `setState`) while the gate runs.
+    nsh_after_gate: (p, l) => {
+      entries.push(depth > 0 ? "gate inside an entry" : `gate ${player.str(p, l)}`);
+      depth++;
+      try {
+        player.call(() => {
+          entries.push(depth > 0 ? "event inside the gate" : "event");
+          return -1;
+        });
+      } finally {
+        depth--;
+      }
+      return 16;
+    },
+  };
+  player.depth = 0;
+  const delays = [];
+  player.schedule = (delay) => delays.push(delay);
+  await player.loadSide("nsh_part_fields", table);
+  assert.deepEqual(entries, ["gate g", "event"]);
+  assert.deepEqual(delays, [16, -1]);
+});
+
+test("a gate that runs after the engine trapped does not enter it", async () => {
+  const table = { nsh_part_fields: { url: "fields.wasm", gate: "g", needs: [] } };
+  const { player } = sidePlayer();
+  delete player.afterGate;
+  let entered = 0;
+  player.wasm = { memory: { buffer: new ArrayBuffer(64) }, nsh_alloc: () => 8, nsh_dealloc() {}, nsh_after_gate: () => entered++ };
+  player.trapped = true;
+  await player.loadSide("nsh_part_fields", table);
+  assert.equal(entered, 0);
+});
+
 /** A minimal DOM parent with ordered children, recording every node moved. */
 function fakeHost() {
   const host = { kids: [], moved: [] };
