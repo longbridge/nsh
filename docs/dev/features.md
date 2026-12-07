@@ -79,9 +79,10 @@ The `nsh init` template's crate names the platform crate with only `svg` (and `n
 `RUST_APP_PLATFORM` feature, so development has every component, and `nsh package` only with those the app's Rust code
 may use, by the names it spells (`rust_code_features`: `TextView`/`markdown` keep `highlight` and `math`, `Editor`
 `editor`, `RichEditor` `rich-editor`, `plot`/`chart` `plot`, `Terminal` `term`, `EmojiPicker` `emoji-picker`, `Shader`
-or `gpu_view` `shader`, `WebSocket` and `updater` theirs; Linux's `sound` when it calls `load_sound`), plus those
+or `gpu_view` `shader`, `WebSocket` `websocket`, `updater`/`prompt_for_update`/`UpdatePrompt` `updater`; Linux's `sound` when it calls `load_sound`), plus those
 `nsh.json` `"features"` keeps. A name kept by mistake only keeps a feature. A feature the code needs but does not spell
-(a TeX formula in Markdown loaded at run time) goes in `"features"` or the app's own dependency line. `cargo run` on the
+(a TeX formula in Markdown loaded at run time), or that a crates.io or git dependency uses (only the app's crates and
+its local path dependencies are read), goes in `"features"` or the app's own dependency line. `cargo run` on the
 app's manifest builds only what that manifest names (`svg`): add features there to try shaders, formulas or the emoji
 picker without `nsh run`. `nsh-base`'s defaults stay on in the template, so its
 Rust API compiles as before; an app that writes `nsh-base = { …, default-features = false }` drops those parts too.

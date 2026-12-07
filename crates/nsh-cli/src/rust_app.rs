@@ -445,7 +445,12 @@ fn code_name_features(word: &str) -> &'static [&'static str] {
         &["term"]
     } else if has("websocket") {
         &["websocket"]
-    } else if has("updater") {
+    } else if has("updater")
+        || has("updateprompt")
+        || has("promptforupdate")
+        || has("updatepresenter")
+        || word == "packageversion"
+    {
         &["updater"]
     } else {
         &[]
@@ -6241,6 +6246,10 @@ mod tests {
         assert_eq!(case("Terminal"), ["term"]);
         assert_eq!(case("WebSocket"), ["websocket"]);
         assert_eq!(case("updater"), ["updater"]);
+        assert_eq!(case("prompt_for_update"), ["updater"]);
+        assert_eq!(case("UpdatePromptOptions"), ["updater"]);
+        assert_eq!(case("set_update_presenter"), ["updater"]);
+        assert_eq!(case("PackageVersion"), ["updater"]);
 
         let dir =
             std::env::temp_dir().join(format!("nsh-rust-code-features-{}", std::process::id()));
