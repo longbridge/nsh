@@ -402,8 +402,8 @@ fn files(data: &IDataObject) -> Vec<String> {
 fn decode_wide(bytes: &[u8]) -> Option<String> {
     let bounded = &bytes[..bytes.len().min(MAX_WIDE_URL_BYTES)];
     let mut units = Vec::new();
-    for pair in bounded.chunks_exact(2) {
-        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+    for pair in bounded.as_chunks::<2>().0 {
+        let unit = u16::from_le_bytes(*pair);
         if unit == 0 {
             if units.is_empty() {
                 return None;

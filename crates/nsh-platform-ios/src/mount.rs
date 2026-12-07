@@ -2770,6 +2770,12 @@ impl Mounter {
     /// The native view whose subtree Tab walks from `view`: the modal view
     /// it is in, else the surface's root, so Tab never enters the stops a
     /// presented modal covers. `None` when the view is in neither.
+    ///
+    /// A presented modal covers what is under it: from the surface root
+    /// (the responder while no view has the focus) or a view the modal
+    /// covers, Tab walks the topmost modal presented over it instead, so
+    /// the first Tab after a dialog opens with nothing focused reaches the
+    /// dialog's first stop rather than a control behind it.
     pub(crate) fn focus_scope(&self, view: &UIView) -> Option<Retained<UIView>> {
         let mut current: Option<Retained<UIView>> = Some(view.retain());
         while let Some(v) = current {
@@ -2778,11 +2784,41 @@ impl Mounter {
                 && let Some(slot) = self.slot(tag as NodeId)
                 && matches!(&slot.native, Native::Modal(_) | Native::Root(_))
             {
-                return Some(v);
+                return Some(self.modal_over(&v).unwrap_or(v));
             }
             current = v.superview();
         }
         None
+    }
+
+    /// The view of the topmost modal presented over `scope` (the surface
+    /// root or a modal's view), in its window; `None` when none is.
+    fn modal_over(&self, scope: &UIView) -> Option<Retained<UIView>> {
+        let window = scope.window()?;
+        let mut next = crate::navigation::controller_of(scope)?.presentedViewController();
+        let mut top = None;
+        while let Some(controller) = next {
+            if let Some(modal) = self.views.iter().find_map(|(_, slot)| match &slot.native {
+                Native::Modal(modal)
+                    if modal.presented
+                        && std::ptr::eq(
+                            Retained::as_ptr(&modal.controller).cast::<u8>(),
+                            Retained::as_ptr(&controller).cast::<u8>(),
+                        ) =>
+                {
+                    Some(modal)
+                }
+                _ => None,
+            }) && modal
+                .view
+                .window()
+                .is_some_and(|w| std::ptr::eq::<objc2_ui_kit::UIWindow>(&*w, &*window))
+            {
+                top = Some(Retained::into_super(modal.view.clone()));
+            }
+            next = controller.presentedViewController();
+        }
+        top
     }
 
     /// Return pressed in an input that submits (`submitBehavior`): reports
