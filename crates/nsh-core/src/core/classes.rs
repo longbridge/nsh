@@ -14,6 +14,7 @@ use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
     mount::MountItem,
+    ops::Command,
     ops::{EventKind, EventPayload, NodeId, ResizeMode},
     platform::{Appearance, ColorScheme, InputModality},
     props::PointerEvents,
@@ -676,6 +677,17 @@ impl<M: TextEngine> Core<M> {
                 k = node.parent;
             }
         }
+        // The focus inside a subtree taken out of the window but kept (a
+        // ref holds it): no platform reports it left, as it reports only
+        // another view taking it, so the core blurs it here (#4757).
+        if let (Some((key, id)), Some(&(top, top_id))) = (focus, chain.last())
+            && top != self.root
+            && !self.windows.contains_key(&top_id)
+        {
+            chain.clear();
+            self.focus = None;
+            self.blur_detached_focus(key, id);
+        }
         if chain == self.focus_chain {
             self.focus_scratch = chain;
             return;
@@ -714,6 +726,23 @@ impl<M: TextEngine> Core<M> {
         }
         self.focus_scratch = old;
         self.focus_within_changed = true;
+    }
+
+    /// View `key` (`id`) had the keyboard focus as its subtree was taken
+    /// out of the window: off its `focus:` state, its `onBlur` heard as a
+    /// platform reports it, and the platform told to drop it.
+    fn blur_detached_focus(&mut self, key: Key, id: NodeId) {
+        let node = &mut self.nodes[key as usize];
+        let hears = node.events.contains(EventKind::Blur);
+        if node.states & state::FOCUSED != 0 {
+            node.states &= !state::FOCUSED;
+            self.states_changed(key);
+        }
+        if hears {
+            self.events
+                .push(JsEvent::Event(id, EventKind::Blur, EventPayload::None));
+        }
+        self.commands.push((id, Command::Blur));
     }
 
     /// Whether the keyboard focus is on view `id` or a view inside it

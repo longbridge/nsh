@@ -61,7 +61,10 @@ impl Renders {
         if self.holders.is_empty() {
             return None;
         }
-        self.holders.get(&id).map(|&(_, host)| host).filter(|&h| h != 0)
+        self.holders
+            .get(&id)
+            .map(|&(_, host)| host)
+            .filter(|&h| h != 0)
     }
 }
 

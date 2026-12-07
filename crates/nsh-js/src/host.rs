@@ -2176,7 +2176,10 @@ report(throwing);"#
         assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
         // Changing to `false` aborts without starting a load; back to `true` loads again.
         assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
-        assert_eq!(step(r#"route.set("settings/account");"#), ["load 3:true:false"]);
+        assert_eq!(
+            step(r#"route.set("settings/account");"#),
+            ["load 3:true:false"]
+        );
     }
 
     #[test]
