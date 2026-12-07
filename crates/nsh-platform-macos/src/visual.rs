@@ -1201,7 +1201,14 @@ impl Visual {
                 layer.setMasksToBounds(false);
                 let mask = mask_layer(&layer);
                 mask.setFrame(local);
-                mask.setPath(Some(&rounded(local, radii)));
+                // rounded() places the top corners at minY. For the unflipped
+                // glass host, minY is the visual bottom.
+                let mut mask_radii = radii;
+                if kind == BackdropKind::Glass {
+                    std::mem::swap(&mut mask_radii.top_left, &mut mask_radii.bottom_left);
+                    std::mem::swap(&mut mask_radii.top_right, &mut mask_radii.bottom_right);
+                }
+                mask.setPath(Some(&rounded(local, mask_radii)));
             }
         }
     }
