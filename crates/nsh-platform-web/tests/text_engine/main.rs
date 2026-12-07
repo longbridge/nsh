@@ -67,3 +67,4 @@ mod edits;
 mod line_box;
 mod register_font;
 mod style_runs;
+mod trailing_spaces;
