@@ -201,6 +201,33 @@ pub(super) enum PendingScroll {
     To { offset: f32, animated: bool },
 }
 
+/// Records an issued scroll, dropping earlier entries it makes redundant:
+/// an instant `To` supersedes all earlier pending scrolls in both `replay` and
+/// `replay_shown`, and consecutive animated `To` entries collapse to the
+/// latest target/sequence so platforms omitting no-op scroll events cannot
+/// grow `pending` unboundedly.
+pub(super) fn push_pending(
+    pending: &mut Vec<(u32, PendingScroll)>,
+    issued: u32,
+    scroll: PendingScroll,
+) {
+    match scroll {
+        PendingScroll::To {
+            animated: false, ..
+        } => pending.clear(),
+        PendingScroll::To { animated: true, .. } => {
+            if matches!(
+                pending.last(),
+                Some((_, PendingScroll::To { animated: true, .. }))
+            ) {
+                pending.pop();
+            }
+        }
+        PendingScroll::By(_) => {}
+    }
+    pending.push((issued, scroll));
+}
+
 /// Where the platform's reported `offset` ends up once the `pending`
 /// scrolls (issued, not applied yet) are applied.
 pub(super) fn replay(offset: f32, pending: &[(u32, PendingScroll)]) -> f32 {
@@ -611,6 +638,7 @@ impl ListState {
         start: f32,
         offset: f32,
         viewport: f32,
+        min: f32,
         max: f32,
         settled: bool,
     ) -> bool {
@@ -623,7 +651,7 @@ impl ListState {
             pin.at -= shift;
         }
         self.outer_start = start;
-        self.limits = (-start, (max - start).max(-start));
+        self.limits = (min - start, (max - start).max(min - start));
         let resized = viewport != self.viewport;
         self.viewport = viewport;
         let before = self.offset;
@@ -639,7 +667,7 @@ impl ListState {
 
     /// The offsets the list can be scrolled to: its own content's, or in
     /// parent mode its view's, in the list's coordinates.
-    fn offset_limits(&self) -> (f32, f32) {
+    pub(super) fn offset_limits(&self) -> (f32, f32) {
         if self.parent {
             self.limits
         } else {
@@ -717,17 +745,14 @@ impl ListState {
         }
         self.items_changed = true;
         self.pin = None;
+        if diff.is_lazy() {
+            self.reorder_sparse(diff);
+            return;
+        }
         // Where each row went, once: the anchor and the cells read it.
         let indices = diff.new_indices();
-        let anchor = self.visible_anchor().and_then(|(cut, _)| {
-            let (first, _) = self.reading_anchor()?;
-            let top = self.natural_offset();
-            let bottom = top + self.viewport;
-            (first..self.count)
-                .take_while(|&i| self.item_at(i) < bottom)
-                .chain(cut..first)
-                .find_map(|i| Some((diff.stayed(&indices, i)?, self.item_at(i) - top)))
-        });
+        let at = |i: u32| indices.get(i as usize).copied().flatten();
+        let anchor = self.reorder_anchor(diff, at);
         let natural_before = self.natural_offset();
         let mut sizes = Vec::with_capacity(diff.new_len as usize);
         diff.for_each_source(|from, len| {
@@ -742,7 +767,83 @@ impl ListState {
         });
         self.sizes = sizes;
         self.count = diff.new_len;
-        self.follow_items(|i| indices.get(i as usize).copied().flatten());
+        self.follow_items(at);
+        self.kept.sort_unstable();
+        self.rebuild_offsets();
+        self.after_items_changed(anchor, natural_before);
+    }
+
+    /// The first visible item that kept its order, and where it starts in
+    /// the viewport ([`Self::reorder`]); `at` gives an old row's new index.
+    fn reorder_anchor(
+        &self,
+        diff: &ListDiff,
+        at: impl Fn(u32) -> Option<u32>,
+    ) -> Option<(u32, f32)> {
+        self.visible_anchor().and_then(|(cut, _)| {
+            let (first, _) = self.reading_anchor()?;
+            let top = self.natural_offset();
+            let bottom = top + self.viewport;
+            (first..self.count)
+                .take_while(|&i| self.item_at(i) < bottom)
+                .chain(cut..first)
+                .find_map(|i| Some((diff.stayed(&at, i)?, self.item_at(i) - top)))
+        })
+    }
+
+    /// [`Self::reorder`] by a diff whose rows are not paired yet: only the
+    /// rows with state here (a measured size, a cell, kept rendered, the
+    /// rows the anchor asks about) need to know where they went; every
+    /// other row is unmeasured and has no cell, as a new row is, so it
+    /// starts as one wherever it went.
+    fn reorder_sparse(&mut self, diff: &ListDiff) {
+        let mut olds: Vec<u32> = self
+            .sizes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_nan())
+            .map(|(i, _)| i as u32)
+            .collect();
+        olds.extend_from_slice(&self.kept);
+        for s in &self.slots {
+            olds.extend(
+                [s.placed, s.index, s.requested, s.rendered]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        // The rows the anchor asks about, and their neighbors.
+        if let Some((cut, _)) = self.visible_anchor()
+            && let Some((first, _)) = self.reading_anchor()
+        {
+            let top = self.natural_offset();
+            let bottom = top + self.viewport;
+            for i in (first..self.count)
+                .take_while(|&i| self.item_at(i) < bottom)
+                .chain(cut..first)
+            {
+                olds.extend(
+                    [i.wrapping_sub(1), i, i + 1]
+                        .into_iter()
+                        .filter(|&i| i < self.count),
+                );
+            }
+        }
+        olds.sort_unstable();
+        olds.dedup();
+        let news = diff.new_indices_of(&olds);
+        let at = |i: u32| olds.binary_search(&i).ok().and_then(|n| news[n]);
+        let anchor = self.reorder_anchor(diff, at);
+        let natural_before = self.natural_offset();
+        let mut sizes = vec![f32::NAN; diff.new_len as usize];
+        for (&i, &to) in olds.iter().zip(&news) {
+            if let (Some(&size), Some(to)) = (self.sizes.get(i as usize), to) {
+                sizes[to as usize] = size;
+            }
+        }
+        self.sizes = sizes;
+        self.count = diff.new_len;
+        self.follow_items(at);
         self.kept.sort_unstable();
         self.rebuild_offsets();
         self.after_items_changed(anchor, natural_before);
@@ -1018,8 +1119,11 @@ impl ListState {
     /// Records a `ScrollTo` sent to the platform.
     pub(super) fn issue_scroll_to(&mut self, offset: f32, animated: bool) {
         self.issued += 1;
-        self.pending
-            .push((self.issued, PendingScroll::To { offset, animated }));
+        push_pending(
+            &mut self.pending,
+            self.issued,
+            PendingScroll::To { offset, animated },
+        );
     }
 
     /// The platform reports its offset after applying `applied` of the
@@ -1027,8 +1131,10 @@ impl ListState {
     /// report that predates them does not move the window backwards.
     pub(super) fn reported(&mut self, offset: f32, applied: u32) {
         self.pending.retain(|&(n, _)| n > applied);
-        let at = replay(offset, &self.pending);
-        self.moved_to(at, self.pending.is_empty());
+        // Any uncommitted splice anchor shifts the pending coordinate frame
+        // after every already-issued scroll until `commit` emits its ScrollBy.
+        let at = replay(offset, &self.pending) + self.splice_anchor;
+        self.moved_to(at, self.settled());
     }
 
     /// Where `reported`, the platform's last reported offset, shows the
@@ -1037,9 +1143,10 @@ impl ListState {
         replay_shown(reported, &self.pending)
     }
 
-    /// No scroll the core issued is waiting for the platform.
+    /// No scroll the core issued (or uncommitted splice anchor) is waiting for
+    /// the platform.
     pub(super) fn settled(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.splice_anchor == 0.0
     }
 
     /// The list is at `at`; `settled`: with every scroll the core issued
@@ -3758,7 +3865,7 @@ mod tests {
     fn in_page(start: f32, offset: f32, max: f32) -> ListState {
         let mut l = list(100, 50.0, 0.0);
         l.set_parent(true);
-        l.set_outer(start, offset, 400.0, max, true);
+        l.set_outer(start, offset, 400.0, 0.0, max, true);
         l
     }
 
@@ -3795,7 +3902,7 @@ mod tests {
         l.set_parent(true);
         let mut binds = Vec::new();
         for (offset, fires) in [(0.0, false), (1100.0, false), (1300.0, true)] {
-            l.set_outer(1000.0, offset, 400.0, 1600.0, true);
+            l.set_outer(1000.0, offset, 400.0, 0.0, 1600.0, true);
             assert_eq!(l.update_window(&mut binds).end, fires, "at {offset}");
         }
     }
@@ -3877,7 +3984,7 @@ mod tests {
         assert_eq!(last.start, 100.0 + 1500.0 - 20.0);
         assert_eq!(last.end, 100.0 + 5000.0 - 50.0 - 20.0);
         // Pinned in list coordinates, as in a list of its own.
-        l.set_outer(100.0, 1700.0, 400.0, 4700.0, true);
+        l.set_outer(100.0, 1700.0, 400.0, 0.0, 4700.0, true);
         assert_eq!(l.active_sticky(), Some(30));
     }
 
@@ -3895,10 +4002,10 @@ mod tests {
         );
         // A header above the list grows by 40: the page did not scroll,
         // the list moved.
-        l.set_outer(140.0, 600.0, 400.0, 4740.0, true);
+        l.set_outer(140.0, 600.0, 400.0, 0.0, 4740.0, true);
         assert!(l.pinned());
         // The user scrolls.
-        l.set_outer(140.0, 900.0, 400.0, 4740.0, true);
+        l.set_outer(140.0, 900.0, 400.0, 0.0, 4740.0, true);
         assert!(!l.pinned());
     }
 
@@ -4223,6 +4330,95 @@ mod tests {
         l.splice(100, 0, 10);
         lay_out(&mut l, &[(15, 80.0), (30, 80.0)]);
         assert_eq!(at(&l), before);
+    }
+
+    #[test]
+    fn repeated_scroll_to_collapses_pending_while_preserving_replay_and_shown() {
+        let mut l = list(100, 50.0, 400.0);
+        l.issue_scroll_by(30.0);
+        l.issue_scroll_to(100.0, true);
+        l.issue_scroll_to(200.0, true);
+        l.issue_scroll_to(300.0, true);
+        assert_eq!(l.issued, 4);
+        assert_eq!(
+            l.pending,
+            vec![
+                (1, PendingScroll::By(30.0)),
+                (
+                    4,
+                    PendingScroll::To {
+                        offset: 300.0,
+                        animated: true,
+                    }
+                ),
+            ]
+        );
+        // Replay uses the latest animated target while replay_shown preserves the
+        // pre-animation relative shift and skips the unapplied animated jump.
+        assert_eq!(replay(50.0, &l.pending), 300.0);
+        assert_eq!(replay_shown(50.0, &l.pending), 80.0);
+
+        // An instant ScrollTo supersedes every earlier pending entry.
+        l.issue_scroll_to(400.0, false);
+        assert_eq!(l.issued, 5);
+        assert_eq!(
+            l.pending,
+            vec![(
+                5,
+                PendingScroll::To {
+                    offset: 400.0,
+                    animated: false,
+                }
+            )]
+        );
+        assert_eq!(replay(50.0, &l.pending), 400.0);
+        assert_eq!(replay_shown(50.0, &l.pending), 400.0);
+
+        // A stale report before seq 5 keeps the pending target; seq 5 settles it.
+        l.reported(50.0, 4);
+        assert!(!l.settled());
+        assert_eq!(l.offset, 400.0);
+        l.reported(400.0, 5);
+        assert!(l.settled());
+        assert_eq!(l.offset, 400.0);
+    }
+
+    #[test]
+    fn pre_commit_scroll_report_preserves_uncommitted_splice_anchor() {
+        let mut l = list(100, 50.0, 400.0);
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        l.reported(200.0, 0);
+        assert_eq!(l.offset, 200.0);
+
+        // Prepending two rows above the viewport shifts offset and accumulates
+        // splice_anchor until commit emits ScrollBy.
+        l.splice(0, 0, 2);
+        assert_eq!(l.offset, 300.0);
+        // A platform scroll report arriving before commit must keep the
+        // uncommitted splice anchor instead of jumping back to pre-splice coords.
+        l.reported(200.0, 0);
+        assert_eq!(l.offset, 300.0);
+        assert!(!l.settled());
+
+        // A second pre-commit prepend compounds with the first.
+        l.splice(0, 0, 1);
+        assert_eq!(l.offset, 350.0);
+        l.reported(210.0, 0);
+        assert_eq!(l.offset, 360.0);
+        assert!(!l.settled());
+
+        // Commit hands the anchor off to PendingScroll::By; stale reports keep
+        // the shifted offset, and the acked report settles cleanly.
+        let anchor = l.take_splice_anchor();
+        assert_eq!(anchor, 150.0);
+        l.issue_scroll_by(anchor);
+        l.reported(210.0, 0);
+        assert_eq!(l.offset, 360.0);
+        assert!(!l.settled());
+        l.reported(360.0, 1);
+        assert_eq!(l.offset, 360.0);
+        assert!(l.settled());
     }
 }
 

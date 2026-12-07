@@ -107,7 +107,11 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
   const live = pulse(props.running);
   // The live point's ring, built once: redraws reuse the same animated nodes.
   const ringAlpha = live.interpolate({ inputRange: [0, 1], outputRange: [0.45, 0] });
-  const ringRadius = live.interpolate({ inputRange: [0, 1], outputRange: [3, 13] });
+  const ringScale = live.interpolate({ inputRange: [0, 1], outputRange: [3 / 13, 1] });
+  // Where the live point is: its ring is a view over the canvas, so the
+  // pulse animates natively instead of redrawing the chart every frame.
+  const liveX = createAnimatedValue(0);
+  const liveY = createAnimatedValue(0);
   // The minutes are one array mutated in place: every run is a change.
   const data = computed(() => candles(props.stock, period()), { equals: false });
   const step = () => bodies[period()] + 2;
@@ -209,12 +213,9 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     }
     // The live point, pulsing natively.
     const ly = Y(last);
+    liveX.set(now);
+    liveY.set(ly);
     cx.fillStyle = tone;
-    cx.globalAlpha = ringAlpha;
-    cx.beginPath();
-    cx.arc(now, ly, ringRadius, 0, Math.PI * 2);
-    cx.fill();
-    cx.globalAlpha = 1;
     cx.beginPath();
     cx.arc(now, ly, 3, 0, Math.PI * 2);
     cx.fill();
@@ -367,6 +368,23 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             cx.fillText(p(last), width - 4, ly);
           }}
         />
+        <If when={intraday()}>
+          <View
+            style={{
+              pointerEvents: "none",
+              position: "absolute",
+              top: -13,
+              left: -13,
+              width: 26,
+              height: 26,
+              borderRadius: 13,
+              backgroundColor: toneOf(data()[data().length - 1].c - prevClose()),
+              opacity: ringAlpha,
+              translate: [liveX, liveY],
+              scale: ringScale,
+            }}
+          />
+        </If>
         {/* The crosshair over the canvas, moved by animated values. */}
         <View style={{ pointerEvents: "none", position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: shown }}>
           <View

@@ -2973,12 +2973,14 @@ fn tray_clicks_report_the_icons_bounds() {
         panic!("the tray set again: {set_again:?}");
     };
     assert_ne!(second.click, first.click);
-    // The first tray's click is gone: had it run, `null` would show twice.
+    // The replaced tray's click still runs once, for a click queued against
+    // it before the tray was set again (#4667).
     click(first.click, None);
+    wait("1200,0 30x24 | open 0 | null | null");
     click(second.click, Some(frame));
-    wait("1200,0 30x24 | open 0 | null | replaced");
+    wait("1200,0 30x24 | open 0 | null | null | replaced");
     click(item(second, "Remove"), None);
-    let removed = wait("1200,0 30x24 | open 0 | null | replaced | removed");
+    let removed = wait("1200,0 30x24 | open 0 | null | null | replaced | removed");
     assert_eq!(trays(&removed), [None]);
 }
 
@@ -3413,6 +3415,48 @@ fn locale_and_font_scale_follow_the_environment() {
     engine.control().set_environment(environment);
     let after = until(&rx, |b| shows(b, "de-DE 1.234,5 1.5"));
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
+}
+
+/// Persian's data, as the bundle of an app listing it carries it: numbers
+/// and dates in its own digits, which `resolvedOptions()` names. The date
+/// is written in UTC, so the test holds in every machine's zone.
+const PERSIAN: &str = r#"import { mount, Text } from "nsh";
+import { locale } from "nsh";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ languages: { fa: PERSIAN } }));
+
+const date = new Date(Date.UTC(2026, 9, 16));
+
+mount(() => (
+  <Text>{`${locale()} ${new Intl.NumberFormat().resolvedOptions().numberingSystem} ${new Intl.NumberFormat().format(1234.5)} ${new Intl.DateTimeFormat("fa", { year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC" }).format(date)}`}</Text>
+));
+"#;
+
+#[test]
+fn persian_data_writes_its_own_digits() {
+    let app = PERSIAN.replace("PERSIAN", nsh_i18n::language_data("fa").unwrap());
+    let (engine, rx) = start(&app);
+    // The device's language is not Persian's: Latin digits, as before.
+    let first = until(&rx, |b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        first
+            .iter()
+            .any(|b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"))
+    );
+    let mut environment = Environment::default();
+    nsh_engine::HostEnvironment {
+        locale: nsh_engine::Locale::parse("fa-IR"),
+        font_scale: None,
+    }
+    .apply(&mut environment);
+    engine.control().set_environment(environment);
+    let after = until(&rx, |b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        after
+            .iter()
+            .any(|b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"))
+    );
 }
 
 const BASE_BUTTON: &str = r#"import { mount, signal, Text } from "nsh";

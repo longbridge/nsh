@@ -1202,7 +1202,9 @@ impl Surface {
         self.base.borrow().is_some()
             && crate::window::shell(self.hwnd()).is_none_or(|shell| {
                 let attrs = shell.attrs();
-                attrs.transparent || attrs.backdrop != nsh_core::desktop::Backdrop::None
+                attrs.transparent
+                    || crate::shell::system_backdrop(attrs.backdrop)
+                        != nsh_core::desktop::Backdrop::None
             })
     }
 
@@ -4214,5 +4216,96 @@ mod tests {
             surface.views.get(502).is_none(),
             "deferred stop must clear mounted views once nav borrow drops"
         );
+    }
+
+    #[test]
+    fn hiding_window_drops_cached_image_bitmaps_and_repaints_on_restore() {
+        use nsh_core::{Point, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        std::thread::spawn(|| {
+            if crate::gfx::get().is_err() {
+                return;
+            }
+            let surface = Surface::new(Environment::default());
+            let window = TestWindow(
+                crate::window::create(&surface, "NSH image bitmap trim", (160, 120), None, false)
+                    .unwrap(),
+            );
+            let hwnd = window.0;
+            pump();
+
+            let (w, h) = surface.size();
+            let img = NshView::new(2, ViewKind::Image);
+            img.insert_before(&surface.root, None);
+            {
+                let mut s = img.state_mut();
+                s.frame = Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(w), Points(h)),
+                );
+                s.image = Some(crate::image::ImageState::loaded_for_test(64, 64.0));
+            }
+
+            // Show and paint -> uploads the 64x64 image GPU bitmap into `BITMAPS`.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            pump();
+            surface.invalidate();
+            surface.paint();
+            assert!(surface.swap.borrow().is_some());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (1, 64 * 64 * 4),
+                "painting an image view must cache its GPU bitmap"
+            );
+
+            // Hide -> releases swap chain, trims gfx, and must drop cached image GPU bitmaps
+            // while keeping the decoded CPU picture on the image view.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            pump();
+            assert!(surface.swap.borrow().is_none());
+            assert!(crate::gfx::is_trimmed());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (0, 0),
+                "hiding last paintable window must drop cached image GPU BITMAPS"
+            );
+            assert!(
+                img.state()
+                    .image
+                    .as_ref()
+                    .is_some_and(crate::image::ImageState::has_picture_for_test),
+                "hiding window must preserve decoded CPU picture on the view"
+            );
+
+            // Show again -> message loop repaints and lazily recreates the GPU bitmap.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            assert!(
+                pump_until(std::time::Duration::from_secs(2), || {
+                    surface.swap.borrow().is_some()
+                }),
+                "restoring hidden window must repaint its swap chain"
+            );
+            assert!(!crate::gfx::is_trimmed());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (1, 64 * 64 * 4),
+                "restoring hidden window must lazily recreate the cached image GPU bitmap"
+            );
+
+            drop(window);
+            drop(surface);
+        })
+        .join()
+        .expect("isolated surface image trim thread panicked");
     }
 }

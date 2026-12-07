@@ -906,6 +906,7 @@ final class Mounter {
                         }
                     }
                 }, (image, error) -> placeholderDone(self[0], image));
+                self[0].mounter = this;
                 v = self[0];
                 break;
             }
@@ -1619,6 +1620,17 @@ final class Mounter {
         });
         keyframeAnimators.put(id, a);
         a.start();
+        if (v instanceof Node) keyframeVisibility(id, v.isShown() && v.getWindowVisibility() == View.VISIBLE);
+    }
+
+    void keyframeVisibility(int id, boolean visible) {
+        ValueAnimator animator = keyframeAnimators.get(id);
+        if (animator == null || animator.getRepeatCount() != ValueAnimator.INFINITE) return;
+        if (visible && animator.isPaused()) {
+            animator.resume();
+        } else if (!visible && !animator.isPaused()) {
+            animator.pause();
+        }
     }
 
     // --- Interaction states (`active:`, `hover:`, `focus:`) ---------------
@@ -1974,6 +1986,7 @@ final class Mounter {
         int keyParent = b.getInt();
         if (keyParent >= 0) keyParents.put(id, keyParent);
         else keyParents.delete(id);
+        boolean sheetScrollHandoff = b.getInt() != 0;
         if (v == null) return;
         if (v instanceof TextBox) ((TextBox) v).continuesText = continuesText;
         SelectableView area = selectableViews.get(id);
@@ -1995,6 +2008,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
@@ -3392,6 +3406,10 @@ final class Mounter {
                 (v != null ? v : host).announceForAccessibility(text);
                 break;
             }
+            case 70:
+                // ref.commitComposition(): the keyboard's composition ends, committed.
+                if (v instanceof InputBox) ((InputBox) v).commitComposition();
+                break;
             case 65: {
                 // ref.insertText(text): in place of the input's selection.
                 String text = (String) objects[b.getInt()];

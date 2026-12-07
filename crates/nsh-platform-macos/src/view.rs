@@ -136,7 +136,11 @@ pub(crate) struct Native {
     pub(crate) rect: Bounds<Points>,
     /// The child it is hosted directly above in the node's container (a
     /// lifted input's pad), or `None` for a subview of the node's view.
-    pub(crate) above: Option<Retained<NSView>>,
+    /// Weak: that child is the root of the subtree holding the input, so a
+    /// strong reference here would keep the whole subtree, the input and
+    /// its state included, alive after the child is deleted, and the
+    /// input's drop, which forgets this entry, would never run (#4473).
+    pub(crate) above: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Everything the mounter set on one view.
@@ -471,6 +475,9 @@ pub(crate) struct Ivars {
     /// The last `setHidden` value written to this `NSView`
     /// ([`NshView::sync_hidden`]).
     ns_hidden: Cell<bool>,
+    /// A unit test's answer for a root in no window ([`NshView::top_shown`]).
+    #[cfg(test)]
+    test_top_shown: Cell<Option<bool>>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
     /// Its layer shows its shift, its `NSView` frame not yet
@@ -2203,6 +2210,24 @@ impl std::ops::Deref for NshView {
     }
 }
 
+/// The marker used to allocate a content layer's delegate. In production it
+/// comes from the main-thread view; unit tests run on libtest workers, where
+/// the delegate (a plain `NSObject` subclass) and its detached `CALayer` are
+/// still thread-confined and safe to allocate.
+fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
+    #[cfg(test)]
+    {
+        if let Some(mtm) = MainThreadMarker::new() {
+            return mtm;
+        }
+        // SAFETY: the marker is used only to allocate `Drawer`, an NSObject
+        // subclass, and never to touch `view` or a shared AppKit object.
+        unsafe { MainThreadMarker::new_unchecked() }
+    }
+    #[cfg(not(test))]
+    MainThreadMarker::from(_view)
+}
+
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
@@ -2226,6 +2251,8 @@ impl NshView {
             parent: RefCell::new(None),
             parent_id: Cell::new(None),
             ns_hidden: Cell::new(false),
+            #[cfg(test)]
+            test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
             layer_shifted: Cell::new(false),
             leaf_of: Cell::new(0),
@@ -2582,6 +2609,30 @@ impl NshView {
         shown
     }
 
+    /// Shows `moved`, its text painted again into a new atlas, if its
+    /// content layer shows the text's place in the atlas at `from`
+    /// ([`crate::text::show_moved`]); whether it did.
+    pub(crate) fn show_moved(&self, moved: crate::text::Raster, from: usize) -> bool {
+        if !self.ivars().rastered.get() {
+            return false;
+        }
+        let Some(layer) = self
+            .ivars()
+            .content
+            .borrow()
+            .as_ref()
+            .map(|(l, _)| l.clone())
+        else {
+            return false;
+        };
+        // SAFETY: reading the layer's contents.
+        let contents = unsafe { layer.contents() };
+        if contents.is_none_or(|c| Retained::as_ptr(&c) as usize != from) {
+            return false;
+        }
+        crate::text::show_moved(self, &layer, moved)
+    }
+
     /// Forgets what its canvas's content layer painted when the whole layer
     /// is invalidated.
     fn clear_canvas_painted(&self) {
@@ -2634,7 +2685,7 @@ impl NshView {
             let Some(host) = self.ns().layer() else {
                 return false;
             };
-            let mtm = MainThreadMarker::from(&*self.0);
+            let mtm = content_delegate_mtm(&self.0);
             let drawer = mtm
                 .alloc::<Drawer>()
                 .set_ivars(objc2::rc::Weak::from_retained(&self.0));
@@ -2695,7 +2746,7 @@ impl NshView {
 
     /// A new content layer at `bounds` (in no layer), kept as its content.
     fn new_content_layer(&self, bounds: CGRect) -> Retained<CALayer> {
-        let mtm = MainThreadMarker::from(&*self.0);
+        let mtm = content_delegate_mtm(&self.0);
         let drawer = mtm
             .alloc::<Drawer>()
             .set_ivars(objc2::rc::Weak::from_retained(&self.0));
@@ -4055,12 +4106,12 @@ impl NshView {
             match s.natives.iter_mut().find(|n| &*n.view == view) {
                 Some(n) => {
                     n.rect = rect;
-                    n.above = Some(Retained::from(anchor));
+                    n.above = Some(objc2::rc::Weak::new(anchor));
                 }
                 None => s.natives.push(Native {
                     view: Retained::from(view),
                     rect,
-                    above: Some(Retained::from(anchor)),
+                    above: Some(objc2::rc::Weak::new(anchor)),
                 }),
             }
         }
@@ -4089,23 +4140,24 @@ impl NshView {
 
     /// Puts each raised native back directly above its anchor: moving a
     /// child in the container (a reparent, an insert) can leave a pad below
-    /// it. A pad whose anchor left the container is taken out; placing its
-    /// input again hosts it anew.
+    /// it. A pad whose anchor left the container (or was freed) is taken
+    /// out; placing its input again hosts it anew.
     pub(crate) fn raise_natives(&self) {
-        let raised: Vec<(Retained<NSView>, Retained<NSView>, Bounds<Points>)> = self
+        type Raised = (Retained<NSView>, Option<Retained<NSView>>, Bounds<Points>);
+        let raised: Vec<Raised> = self
             .state()
             .natives
             .iter()
-            .filter_map(|n| {
-                n.above
-                    .as_ref()
-                    .map(|a| (n.view.clone(), a.clone(), n.rect))
-            })
+            .filter_map(|n| n.above.as_ref().map(|a| (n.view.clone(), a.load(), n.rect)))
             .collect();
         if raised.is_empty() {
             return;
         }
         for (view, anchor, rect) in raised {
+            let Some(anchor) = anchor else {
+                view.removeFromSuperview();
+                continue;
+            };
             let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
@@ -4218,8 +4270,19 @@ impl NshView {
     /// Whether a top-level view (one with no `NshView` parent) is in a window
     /// and neither it nor any host ancestor is hidden.
     pub(crate) fn top_shown(&self) -> bool {
+        #[cfg(test)]
+        if let Some(shown) = self.ivars().test_top_shown.get() {
+            return shown;
+        }
         let ns = self.ns();
         ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
+    }
+
+    /// Answers as though this root were in a window, for unit tests that open none.
+    #[cfg(test)]
+    pub(crate) fn set_test_top_shown(&self, shown: bool) {
+        self.ivars().test_top_shown.set(Some(shown));
+        crate::sight::moved();
     }
 
     /// Whether it was ever placed. A view inserted and not placed yet sits
@@ -4273,6 +4336,14 @@ impl NshView {
     /// around it is `visibility: hidden`. `display: none` (an empty frame
     /// on each view it holds) hides no NSView, so AppKit's key view loop
     /// still holds them.
+    ///
+    /// A disabled view around it takes it out too, the fields in it
+    /// included: a disabled view's subtree is no stop of Tab, as in the
+    /// headless runner, the GTK host and a browser's disabled `fieldset`,
+    /// and a focus inside leaves it as it is disabled
+    /// ([`crate::input::release_hidden_focus`]). The view's own `disabled`
+    /// is left to its caller (a stop's [`nsh_core::ViewProps::focus_stop`],
+    /// an input's field).
     pub(crate) fn seen_by_keys(&self) -> bool {
         let size = self.state().frame.size;
         if size.width <= Points(0.0) || size.height <= Points(0.0) {
@@ -4280,8 +4351,14 @@ impl NshView {
         }
         let mut at = Some(self.clone());
         while let Some(view) = at {
-            if view.state().style.hidden || view.state().modal_exiting {
-                return false;
+            {
+                let state = view.state();
+                if state.style.hidden
+                    || state.modal_exiting
+                    || (state.props.accessibility.state.disabled && view != *self)
+                {
+                    return false;
+                }
             }
             at = view.parent_view();
         }

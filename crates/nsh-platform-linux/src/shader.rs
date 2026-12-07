@@ -548,7 +548,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
 /// Whether `state` draws its children through its shader now
 /// ([`draw_effect`]).
 pub(crate) fn effect(state: &ViewState) -> bool {
-    state.shader.as_ref().is_some_and(ShaderState::replaces)
+    state.shader.as_deref().is_some_and(ShaderState::replaces)
 }
 
 /// Draws an effect: `view`'s children into its picture, then the shader's

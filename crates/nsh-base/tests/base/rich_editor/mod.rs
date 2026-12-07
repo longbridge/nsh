@@ -1134,3 +1134,34 @@ fn a_node_views_block_takes_the_focused_node_part() {
         .unwrap();
     assert_ne!(text_color(&app, stock), RED);
 }
+
+/// `bulletMarker` typed red, leaving `orderedMarker` unset.
+#[component]
+fn TypedBulletMarker(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.bullet_marker = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+#[test]
+fn bullet_and_ordered_markers_are_styled_apart() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "bulletList", "content": [item("one", None)]},
+        {"type": "orderedList", "content": [item("two", None)]},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<TypedBulletMarker>(
+            move || HarnessProps {
+                session: Some(session(doc.clone())),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    see(&mut app, "1.");
+    assert_eq!(text_color(&app, "id:editor >> text:•"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:1."), RED);
+}

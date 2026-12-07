@@ -388,10 +388,10 @@ impl<M: TextEngine> Core<M> {
             ..Attrs::default()
         };
         let active_group = node.parts.as_ref().and_then(|p| p.active_group());
-        if node.projected != 0 || !node.data.is_empty() || active_group.is_some() {
+        if node.projected != 0 || !node.rare().data.is_empty() || active_group.is_some() {
             let r = js.rare_mut();
             r.projected_states = node.projected;
-            r.projected_data = node.data.to_vec();
+            r.projected_data = node.rare().data.to_vec();
             r.projected_active = active_group;
         }
         if let Some(props) = &node.props {

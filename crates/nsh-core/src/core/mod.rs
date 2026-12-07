@@ -4,6 +4,7 @@ mod components;
 mod cull;
 mod focus_ring;
 mod follow;
+mod layout_cache;
 mod layout_scope;
 mod layout_tree;
 mod list;
@@ -39,7 +40,6 @@ pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabi
 
 use std::{rc::Rc, sync::Arc};
 
-use slab::Slab;
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
@@ -51,6 +51,7 @@ use self::{
 };
 use crate::{
     animation::AnimationProp,
+    chunked_slab::Slab,
     geometry::{Bounds, Percentage, Point, Points, Size, rect, size_pt},
     mount::{
         InputConfig, ModalConfig, MountBatch, MountItem, NativeProps, ScreenConfig, ScrollBehavior,
@@ -70,6 +71,25 @@ use crate::{
 /// Slab index of a node. Internal links use keys, never ids, to avoid the
 /// id -> key indirection on hot paths.
 type Key = u32;
+
+/// A font file registered while the WOFF decoder loads
+/// ([`Core::register_font`]).
+struct WaitingFont {
+    data: Vec<u8>,
+    /// What its registration gives once it is registered or refused.
+    then: ThenFont,
+}
+
+/// What a font that waited for the WOFF decoder gives once it is
+/// registered or refused: what its registration would have given then.
+enum ThenFont {
+    /// The answer of `register_font` (`registerFont`): its family name, or
+    /// why it was refused.
+    Answer(crate::element::AnswerSlot<Result<String, String>>),
+    /// What the caller of [`Core::register_font_or_report`] does with the
+    /// error it would have been returned.
+    Report(Box<dyn FnOnce(String)>),
+}
 
 /// A raw text run with no node of its own ([`Core::runs`]).
 struct Run {
@@ -338,7 +358,7 @@ impl Kind {
     }
 
     /// Whether its layout node's style is derived from the one JS set,
-    /// which the node then keeps too ([`Node::base_layout`]).
+    /// which the node then keeps too ([`Rare::base_layout`]).
     fn derives_layout(self) -> bool {
         matches!(
             self,
@@ -690,22 +710,8 @@ struct Node {
     /// Layout node. Present exactly for nodes that render a native view.
     /// Raw text and spans have none.
     layout: Option<LayoutId>,
-    /// The style JS set, for kinds whose taffy style is derived from it
-    /// and views made overlays by `position: fixed`; for a span, which has
-    /// no layout node, what a layout node takes when it is a block again.
-    base_layout: Option<Box<taffy::Style>>,
     view_style: Sparse<ViewStyle>,
     text_style: Sparse<TextStyle>,
-    /// SVG's paint properties as written on the node (inherited by the
-    /// canvases inside it); `None` while it sets none.
-    paint: Option<Rc<PaintStyle>>,
-    animated: Vec<(AnimationProp, crate::animation::NodeId)>,
-    /// What a canvas draws.
-    drawing: Option<Arc<crate::canvas::Drawing>>,
-    /// A shader's program, uniforms and layer.
-    shader: Option<Box<ShaderNode>>,
-    /// The `style` prop as written, applied over the class styles.
-    inline_style: StylePatch,
     /// `class` / `classList` as set.
     class_names: Option<Box<classes::ClassNames>>,
     /// Their parsed form.
@@ -723,14 +729,6 @@ struct Node {
     /// (`ElementRef::hover_at`): its classes and the `group-hover:`
     /// classes inside it read it with its own states.
     passed_hover: bool,
-    /// In a terminal, its fill as it rests, while an interaction state
-    /// (hover, press, focus) styles another: the terminal's layout reads
-    /// this one, so a hover's fill never moves what is around it.
-    resting_fill: Option<Color>,
-    /// The `data-*` attributes it shows as a part of a component
-    /// (`Prop::ProjectedData`), sorted: its `data-*:` classes read them,
-    /// and the `group-data-*:` classes inside it.
-    data: Box<[&'static str]>,
     /// What only some nodes have: state styles, the styles of a page's
     /// header or a list's content ([`classes::NodeParts`]).
     parts: Option<Box<classes::NodeParts>>,
@@ -745,8 +743,6 @@ struct Node {
     /// what it took where it was. A raw text takes nothing: its block
     /// builds it.
     inherits: Rc<Inherited>,
-    /// CSS's `perspective` its style gives its children.
-    child_perspective: Option<Points>,
     /// The `ch` its classes were resolved with (`max-w-prose`).
     ch: f32,
     /// Its classes contain a font-relative length.
@@ -766,56 +762,20 @@ struct Node {
     /// out on its own over the viewport, not one of the view's children
     /// for their classes.
     decoration: bool,
-    /// In a terminal, the sides its layout gives a border Cell (bits: top,
-    /// right, bottom, left): the others are mounted without a border, so
-    /// the platform draws one exactly where the layout reserved it. `None`
-    /// off a terminal: the border as styled.
-    cell_border: Option<u8>,
     /// Its focus ring was last mounted inside its border box, as an
     /// ancestor would clip it outside (`focus_ring.rs`).
     ring_inside: bool,
-    /// In a terminal, its layout laid it out as its accessibility label in
-    /// place of its content (`terminal_layout`'s icon controls): mounted as
-    /// [`ViewStyle::shows_label`], so the platform draws the label exactly
-    /// where the layout gave it a row ([`ViewStyle::label_arrow_only`]
-    /// when it is a popup trigger's arrow alone).
-    cell_label: terminal_layout::Labelled,
-    /// The multiline input a built-in bar is beside, at its frame and just
-    /// above it (a bar of a scroll view draws above all of its children).
-    beside: Key,
     /// What its view takes from the `pointer-events-*` classes around it
     /// (`classes.rs` `update_pointer_events`); an explicit prop wins.
     class_pointer: crate::props::PointerEvents,
     /// A `pointer-events-auto` is inside it, under a `pointer-events-none`
     /// (scratch of `update_pointer_events`).
     pointer_auto_inside: bool,
-    /// `position: sticky`: its insets, where it sticks in the viewport of
-    /// the scroll view around it ([`Core::update_sticky_views`]).
-    sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
-    /// The element its frame follows (`View::follow`, `follow.rs`).
-    follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
-    /// The inset padding and margin components set: added to the style's.
-    insets: Option<Box<[EdgeInsets; 2]>>,
-    /// Its padding's and margin's `env()` terms and the insets they came
-    /// to when its style was last applied ([`Core::sync_env`]).
-    env: Option<Box<(crate::style::EnvEdges, [EdgeInsets; 2])>>,
     events: EventMask,
-    /// Keyboard ancestry for a portaled view: its logical parent, when the
-    /// native parent it is inserted into differs (`sync_key_parents`).
-    key_parent: Option<NodeId>,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
     /// `verticalAlign`: where it sits in its line as an attachment.
     vertical_align: crate::style::VerticalAlign,
-    /// `copyText`: what a copy of its text gives in its place as an
-    /// attachment (or as the content of a render placed there).
-    copy_text: Option<Arc<str>>,
-    /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
-    /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
-    clears_keyboard: bool,
     /// Laid out right to left (the resolved `direction`).
     rtl: bool,
     /// `direction`: `None` inherits.
@@ -826,22 +786,13 @@ struct Node {
     props: Option<Box<ViewProps>>,
     /// Raw text content.
     text: String,
-    /// Paragraph settings of a text block or input.
-    paragraph: Paragraph,
-    image: Option<Box<ImageState>>,
     scroll: Option<Box<ScrollState>>,
     list: Option<Box<ListState>>,
     input: Option<Box<InputState>>,
     /// Screens, modals and header items.
     root: Option<Box<RootState>>,
-    /// Switches, sliders, activity indicators, web views and videos.
-    control: Option<Box<NativeProps>>,
-    /// A registered native component (`<native>`).
-    component: Option<Box<ComponentState>>,
     /// Recycling slot (or role) of a list cell.
     slot: Option<CellSlot>,
-    /// Animated values driven by gestures on the view.
-    gestures: GestureValues,
     /// Keeps pan listeners and values while their native gesture is disabled.
     pan_enabled: bool,
     /// The native view exists.
@@ -855,9 +806,6 @@ struct Node {
     row_asked: bool,
     /// Last frame sent to the platform.
     frame: Bounds<Points>,
-    /// The area descendants cover outside the bounds, as last mounted
-    /// (`MountItem::Overflow`).
-    overflow: Option<Bounds<Points>>,
     dirty: u32,
     queued: bool,
     /// In `Core::pending_text`.
@@ -890,6 +838,85 @@ struct Node {
     /// from assistive technology, which reads the window's rows in their
     /// order ([`Core::set_left_behind`]).
     left_behind: bool,
+    /// What the overlays have it listen to ([`overlay::watch`]): touches
+    /// for an overlay's `onPressOutside`, the pointer for a hint's.
+    overlay_watched: u8,
+    /// Whether a child of it was ever stacked apart (`zIndex`, sticky, a
+    /// bar): its native children are placed by rank, not just in order.
+    ranked_children: bool,
+    /// What few nodes set ([`Rare`]); `None` while all of it is default.
+    rare: Option<Box<Rare>>,
+}
+
+/// The parts of a [`Node`] that few nodes set, kept apart so that the
+/// others take no room for them: a long list holds many thousands of nodes.
+struct Rare {
+    /// The `style` prop as written, applied over the class styles.
+    inline_style: StylePatch,
+    image: Option<Box<ImageState>>,
+    /// Switches, sliders, activity indicators, web views and videos.
+    control: Option<Box<NativeProps>>,
+    /// A registered native component (`<native>`).
+    component: Option<Box<ComponentState>>,
+    /// SVG's paint properties as written on the node (inherited by the
+    /// canvases inside it); `None` while it sets none.
+    paint: Option<Rc<PaintStyle>>,
+    animated: Vec<(AnimationProp, crate::animation::NodeId)>,
+    /// What a canvas draws.
+    drawing: Option<Arc<crate::canvas::Drawing>>,
+    /// A shader's program, uniforms and layer.
+    shader: Option<Box<ShaderNode>>,
+    /// The `data-*` attributes it shows as a part of a component
+    /// (`Prop::ProjectedData`), sorted: its `data-*:` classes read them,
+    /// and the `group-data-*:` classes inside it.
+    data: Box<[&'static str]>,
+    /// The inset padding and margin components set: added to the style's.
+    insets: Option<Box<[EdgeInsets; 2]>>,
+    /// Its padding's and margin's `env()` terms and the insets they came
+    /// to when its style was last applied ([`Core::sync_env`]).
+    env: Option<Box<(crate::style::EnvEdges, [EdgeInsets; 2])>>,
+    /// In a terminal, its fill as it rests, while an interaction state
+    /// (hover, press, focus) styles another: the terminal's layout reads
+    /// this one, so a hover's fill never moves what is around it.
+    resting_fill: Option<Color>,
+    /// CSS's `perspective` its style gives its children.
+    child_perspective: Option<Points>,
+    /// In a terminal, the sides its layout gives a border Cell (bits: top,
+    /// right, bottom, left): the others are mounted without a border, so
+    /// the platform draws one exactly where the layout reserved it. `None`
+    /// off a terminal: the border as styled.
+    cell_border: Option<u8>,
+    /// In a terminal, its layout laid it out as its accessibility label in
+    /// place of its content (`terminal_layout`'s icon controls): mounted as
+    /// [`ViewStyle::shows_label`], so the platform draws the label exactly
+    /// where the layout gave it a row ([`ViewStyle::label_arrow_only`]
+    /// when it is a popup trigger's arrow alone).
+    cell_label: terminal_layout::Labelled,
+    /// The multiline input a built-in bar is beside, at its frame and just
+    /// above it (a bar of a scroll view draws above all of its children).
+    beside: Key,
+    /// `position: sticky`: its insets, where it sticks in the viewport of
+    /// the scroll view around it ([`Core::update_sticky_views`]).
+    sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
+    /// The element its frame follows (`View::follow`, `follow.rs`).
+    follow: Option<Box<follow::Following>>,
+    /// `objectFit` (and the `object-*` classes): how its image or video
+    /// fits its box.
+    object_fit: Option<ResizeMode>,
+    /// Keyboard ancestry for a portaled view: its logical parent, when the
+    /// native parent it is inserted into differs (`sync_key_parents`).
+    key_parent: Option<NodeId>,
+    /// `copyText`: what a copy of its text gives in its place as an
+    /// attachment (or as the content of a render placed there).
+    copy_text: Option<Arc<str>>,
+    /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
+    /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
+    clears_keyboard: bool,
+    /// Animated values driven by gestures on the view.
+    gestures: GestureValues,
+    /// The area descendants cover outside the bounds, as last mounted
+    /// (`MountItem::Overflow`).
+    overflow: Option<Bounds<Points>>,
     /// `android={{ elevation }}`.
     elevation: Points,
     /// Its corners follow its parent's ([`Prop::ParentCorners`]).
@@ -903,12 +930,104 @@ struct Node {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
-    /// What the overlays have it listen to ([`overlay::watch`]): touches
-    /// for an overlay's `onPressOutside`, the pointer for a hint's.
-    overlay_watched: u8,
-    /// Whether a child of it was ever stacked apart (`zIndex`, sticky, a
-    /// bar): its native children are placed by rank, not just in order.
-    ranked_children: bool,
+    /// Paragraph settings of a text block or input; most leave them all
+    /// as they are by default.
+    paragraph: Paragraph,
+    /// The style JS set, for kinds whose taffy style is derived from it
+    /// and views made overlays by `position: fixed`; for a span, which has
+    /// no layout node, what a layout node takes when it is a block again.
+    base_layout: Option<Box<taffy::Style>>,
+}
+
+impl Rare {
+    /// What a node of `kind` starts with, `None` for most kinds.
+    fn of(kind: Kind) -> Option<Box<Self>> {
+        let control = match kind {
+            Kind::WebView => Some(NativeProps::WebView(Box::default())),
+            Kind::Video => Some(NativeProps::Video(Box::<VideoProps>::default())),
+            _ => None,
+        };
+        let image = matches!(kind, Kind::Image);
+        let shader = matches!(kind, Kind::Shader);
+        let component = matches!(kind, Kind::Native | Kind::GpuView);
+        (control.is_some() || image || shader || component).then(|| {
+            Box::new(Self {
+                image: image.then(Box::default),
+                component: component.then(Box::default),
+                control: control.map(Box::new),
+                shader: shader.then(Box::default),
+                ..Self::default()
+            })
+        })
+    }
+}
+
+impl Default for Rare {
+    fn default() -> Self {
+        Self {
+            inline_style: StylePatch::default(),
+            image: None,
+            component: None,
+            control: None,
+            animated: Vec::new(),
+            data: Box::default(),
+            paint: None,
+            drawing: None,
+            shader: None,
+            insets: None,
+            env: None,
+            resting_fill: None,
+            child_perspective: None,
+            cell_border: None,
+            cell_label: terminal_layout::Labelled::No,
+            beside: NO_KEY,
+            sticky: None,
+            follow: None,
+            object_fit: None,
+            key_parent: None,
+            copy_text: None,
+            clears_keyboard: false,
+            gestures: GestureValues::default(),
+            overflow: None,
+            elevation: Points::ZERO,
+            parent_corners: false,
+            backdrop_material: crate::BackdropMaterial::default(),
+            macos_backdrop: None,
+            windows_backdrop: None,
+            attached: Vec::new(),
+            paragraph: Paragraph::default(),
+            base_layout: None,
+        }
+    }
+}
+
+thread_local! {
+    /// What a node without its [`Rare`] parts reads of them.
+    static NO_RARE: &'static Rare = Box::leak(Box::default());
+}
+
+impl Node {
+    /// Its rare parts, the defaults while it has set none.
+    fn rare(&self) -> &Rare {
+        match &self.rare {
+            Some(rare) => rare,
+            None => NO_RARE.with(|r| *r),
+        }
+    }
+
+    /// Its rare parts, to change.
+    fn rare_mut(&mut self) -> &mut Rare {
+        self.rare.get_or_insert_default()
+    }
+
+    /// Sets a rare part to `value`, keeping a node that has none without
+    /// them while `value` is their default.
+    fn set_rare<T: PartialEq>(&mut self, value: T, field: impl Fn(&mut Rare) -> &mut T) {
+        if self.rare.is_none() && *field(&mut Rare::default()) == value {
+            return;
+        }
+        *field(self.rare_mut()) = value;
+    }
 }
 
 impl Node {
@@ -981,20 +1100,20 @@ impl Node {
     /// then in order; a built-in scroll bar above all of them (a list's
     /// sticky headers included), as it draws over the viewport.
     fn stack_rank(&self) -> (i32, bool) {
-        if self.decoration && self.beside == NO_KEY {
+        if self.decoration && self.rare().beside == NO_KEY {
             return (i32::MAX, true);
         }
-        (self.z_index, self.sticky.is_some())
+        (self.z_index, self.rare().sticky.is_some())
     }
 
     /// The view style as platforms take it: translations by a fraction of
     /// the size resolved with the current frame, a spare list cell hidden.
     fn mounted_view_style(&self) -> Box<ViewStyle> {
         let mut style = Box::new(self.view_style.clone());
-        style.elevation = self.elevation;
-        style.backdrop_material = self.backdrop_material;
-        style.macos_backdrop = self.macos_backdrop;
-        style.windows_backdrop = self.windows_backdrop;
+        style.elevation = self.rare().elevation;
+        style.backdrop_material = self.rare().backdrop_material;
+        style.macos_backdrop = self.rare().macos_backdrop;
+        style.windows_backdrop = self.rare().windows_backdrop;
         // A list in its parent's viewport is a plain view clipping its
         // cells (a scroll view clips its content).
         if self.list.as_ref().is_some_and(|l| l.parent) {
@@ -1003,9 +1122,9 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
-        style.shows_label = self.cell_label != terminal_layout::Labelled::No;
-        style.label_arrow_only = self.cell_label == terminal_layout::Labelled::Arrow;
-        if let Some(sides) = self.cell_border {
+        style.shows_label = self.rare().cell_label != terminal_layout::Labelled::No;
+        style.label_arrow_only = self.rare().cell_label == terminal_layout::Labelled::Arrow;
+        if let Some(sides) = self.rare().cell_border {
             let w = &mut style.borders.widths;
             for (bit, side) in [&mut w.top, &mut w.right, &mut w.bottom, &mut w.left]
                 .into_iter()
@@ -1018,7 +1137,12 @@ impl Node {
         }
         // A canvas whose drawing fills with its background shows it there
         // only (`Painter::fill_background_from_view`).
-        if self.kind == Kind::Canvas && self.drawing.as_ref().is_some_and(|d| d.paints_background())
+        if self.kind == Kind::Canvas
+            && self
+                .rare()
+                .drawing
+                .as_ref()
+                .is_some_and(|d| d.paints_background())
         {
             style.background_color = crate::style::Color::TRANSPARENT;
             style.clear_background_images();
@@ -1056,7 +1180,7 @@ impl Node {
             .as_ref()
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.tab_after);
-        props.key_parent = self.key_parent;
+        props.key_parent = self.rare().key_parent;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
@@ -1086,14 +1210,8 @@ impl Node {
             children: Vec::new(),
             height: 0,
             layout: None,
-            base_layout: None,
             view_style: Sparse::default(),
             text_style: Sparse::default(),
-            paint: None,
-            animated: Vec::new(),
-            drawing: None,
-            shader: matches!(kind, Kind::Shader).then(Box::default),
-            inline_style: StylePatch::default(),
             class_names: None,
             classes: None,
             class_props: None,
@@ -1106,13 +1224,10 @@ impl Node {
             },
             projected: 0,
             passed_hover: false,
-            resting_fill: None,
-            data: Box::default(),
             parts: None,
             positional: Positional::NONE,
             spaced: false,
             inherits: inherited.clone(),
-            child_perspective: None,
             ch: 0.0,
             reads_ch: false,
             color_used: None,
@@ -1121,58 +1236,31 @@ impl Node {
             wants_fixed: false,
             fixed_view: false,
             decoration: false,
-            cell_border: None,
             ring_inside: false,
-            cell_label: terminal_layout::Labelled::No,
-            beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
             pointer_auto_inside: false,
-            sticky: None,
-            follow: None,
-            object_fit: None,
-            insets: None,
-            env: None,
             events: EventMask::default(),
-            key_parent: None,
             z_index: 0,
             vertical_align: crate::style::VerticalAlign::Baseline,
-            copy_text: None,
-            clears_keyboard: false,
             rtl: false,
             direction: None,
             has_logical: false,
             props: None,
             text: String::new(),
-            paragraph: Paragraph::default(),
-            image: matches!(kind, Kind::Image).then(Box::default),
             scroll: matches!(kind, Kind::Scroll | Kind::List).then(Box::default),
             list: matches!(kind, Kind::List).then(|| Box::new(ListState::new())),
             input: matches!(kind, Kind::Input).then(Box::default),
             root: kind.is_root().then(Box::default),
-            control: match kind {
-                Kind::WebView => Some(NativeProps::WebView(Box::default())),
-                Kind::Video => Some(NativeProps::Video(Box::<VideoProps>::default())),
-                _ => None,
-            }
-            .map(Box::new),
-            component: matches!(kind, Kind::Native | Kind::GpuView).then(Box::default),
             slot: None,
-            gestures: GestureValues::default(),
             pan_enabled: true,
             created: false,
             culled: false,
             placeholder: false,
             row_asked: false,
             frame: Bounds::UNSET,
-            overflow: None,
-            attached: Vec::new(),
             overlay_watched: 0,
             ranked_children: false,
-            elevation: Points::ZERO,
-            parent_corners: false,
-            backdrop_material: crate::BackdropMaterial::default(),
-            macos_backdrop: None,
-            windows_backdrop: None,
+            rare: Rare::of(kind),
             dirty: 0,
             queued: false,
             text_queued: false,
@@ -1288,7 +1376,7 @@ type Wrap = (Option<bool>, Option<bool>, Option<Color>, Option<bool>);
 fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
     let (mut no_wrap, mut selectable, mut highlight, mut pretty) = (None, None, None, None);
     if !matches!(node.kind, Kind::Text | Kind::Input) {
-        highlight = node.paragraph.selection_color;
+        highlight = node.rare().paragraph.selection_color;
     }
     if let Some(c) = node.class_props.as_deref() {
         if c.no_wrap.is_some() {
@@ -1484,6 +1572,16 @@ struct Retags {
     retagged: rustc_hash::FxHashMap<NodeId, usize>,
 }
 
+/// A region reorder whose logical and layout child vectors were rebuilt at
+/// once. While it is active, the inserts that move its rows still run all
+/// of their node-level work but do not move the children in those vectors
+/// again one by one.
+struct ReorderBatch {
+    parent: Key,
+    /// Where every child is in the parent's rebuilt logical vector, by key.
+    positions: rustc_hash::FxHashMap<Key, usize>,
+}
+
 /// The shadow tree of one surface.
 ///
 /// Feed it [`Op`]s with [`Core::apply`], then call [`Core::commit`] once per
@@ -1577,6 +1675,11 @@ pub struct Core<M: TextEngine> {
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
+    /// The placeholders of Rust `each` rows, with what makes their rows
+    /// (`ElKind::RowPlaceholder`), and those asked for, made in the next
+    /// round of a commit.
+    rust_rows: rustc_hash::FxHashMap<NodeId, Rc<dyn Fn()>>,
+    rust_asked: Vec<Rc<dyn Fn()>>,
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
@@ -1687,6 +1790,9 @@ pub struct Core<M: TextEngine> {
     root: Key,
     viewport: Size<Points>,
     mount: Vec<MountItem>,
+    /// The region reorder being applied, while its child vectors stay in
+    /// their rebuilt order ([`ReorderBatch`]).
+    reorder_batch: Option<ReorderBatch>,
     track_tree_order: bool,
     tree_order_changed: bool,
     /// The tree changed: the shown overlays' places in the Tab order are
@@ -1842,6 +1948,10 @@ pub struct Core<M: TextEngine> {
     /// The advance of each font's `0` (CSS's `ch`), by family, size,
     /// weight and italic.
     zero_advances: rustc_hash::FxHashMap<(Option<crate::style::FontFamily>, u32, u16, bool), f32>,
+    /// Font files registered while the WOFF decoder loads
+    /// ([`crate::text::woff`]), in order, each with the answer of the
+    /// `register_font` that waits for it: registered once it is there.
+    waiting_fonts: Vec<WaitingFont>,
     /// Nodes with lengths in `ch` styled since the last commit, perhaps
     /// before the views around them (and their fonts) were in place
     /// ([`Core::sync_ch`]).
@@ -2058,6 +2168,8 @@ impl<M: TextEngine> Core<M> {
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
             asked_rows: Vec::new(),
+            rust_rows: rustc_hash::FxHashMap::default(),
+            rust_asked: Vec::new(),
             placeholders_resized: false,
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -2100,6 +2212,7 @@ impl<M: TextEngine> Core<M> {
             root,
             viewport,
             mount: Vec::new(),
+            reorder_batch: None,
             track_tree_order: false,
             tree_order_changed: false,
             tab_places_stale: false,
@@ -2147,6 +2260,7 @@ impl<M: TextEngine> Core<M> {
             passed_hovers: Default::default(),
             fixed_changed: Vec::new(),
             zero_advances: Default::default(),
+            waiting_fonts: Vec::new(),
             ch_styled: Vec::new(),
             ch_readers: 0,
             color_changed: Vec::new(),
@@ -2258,7 +2372,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.snap_to_window_margin = margin;
-        for (_, node) in &mut self.nodes {
+        for (_, node) in self.nodes.iter_mut() {
             if let Some(root) = node.root.as_mut()
                 && let Some(overlay) = root.overlay.as_mut()
                 && !overlay.margin_set
@@ -2359,7 +2473,8 @@ impl<M: TextEngine> Core<M> {
             .nodes
             .iter()
             .filter(|(_, n)| {
-                n.image
+                n.rare()
+                    .image
                     .as_ref()
                     .is_some_and(|i| changes(&i.source) || changes(&i.options.placeholder))
             })
@@ -2661,8 +2776,10 @@ impl<M: TextEngine> Core<M> {
             if issued {
                 scroll.target = None;
             }
-            if !scroll.dependents.is_empty() {
+            if !scroll.pending.is_empty() {
                 scroll.pending.retain(|&(n, _)| n > applied);
+            }
+            if !scroll.dependents.is_empty() {
                 dependents = true;
             }
         }
@@ -2967,22 +3084,112 @@ impl<M: TextEngine> Core<M> {
     /// answer to events taken already ([`crate::element::after_answer`]):
     /// the engine commits again rather than leave them for later input.
     pub fn has_due_answers(&self) -> bool {
-        self.components.executor.has_due_answers()
+        self.components.executor.has_due_answers() || !self.rust_asked.is_empty()
     }
 
     /// Registers a custom font (TrueType, OpenType, WOFF or WOFF2 data) with
     /// the text engine. Text measured before is measured again.
+    ///
+    /// A web runtime may load its WOFF decoder when a font first needs it:
+    /// such a font, and any registered after it until then, is registered
+    /// once the decoder is there ([`Core::fonts_changed`]), and its error is
+    /// logged then. A caller that reports the error uses
+    /// [`Core::register_font_or_report`].
     pub fn register_font(&mut self, data: &[u8]) -> Result<(), String> {
+        self.register_font_or_report(data, |err| log::error!("font failed: {err}"))
+    }
+
+    /// [`Core::register_font`] for a caller that reports its error. `Ok`
+    /// means registered, or queued for the WOFF decoder: a queued font that
+    /// then fails is not returned an error but gives `report` the one it
+    /// would have been returned, later, so that the caller reports it as
+    /// one that fails at once. `report` is never called for a font that
+    /// registers now or returns `Err`.
+    #[doc(hidden)]
+    pub fn register_font_or_report(
+        &mut self,
+        data: &[u8],
+        report: impl FnOnce(String) + 'static,
+    ) -> Result<(), String> {
+        if self.queue_for_woff(data, move || ThenFont::Report(Box::new(report))) {
+            return Ok(());
+        }
+        self.register_font_now(data)
+    }
+
+    /// Queues font file `data` until the WOFF decoder is there, with what
+    /// `then` makes, when it needs the decoder (asking the platform for it)
+    /// or fonts queued before it wait: fonts register in the order they
+    /// came. Whether it queued it; otherwise the font registers now.
+    fn queue_for_woff(&mut self, data: &[u8], then: impl FnOnce() -> ThenFont) -> bool {
+        if !crate::text::woff::request_if_missing(data) && self.waiting_fonts.is_empty() {
+            return false;
+        }
+        self.waiting_fonts.push(WaitingFont {
+            data: data.to_vec(),
+            then: then(),
+        });
+        true
+    }
+
+    /// Registers font file `data` with the text engine as it is.
+    fn register_font_now(&mut self, data: &[u8]) -> Result<(), String> {
         self.text_engine
             .register_font(&crate::text::font_data(data)?)?;
         self.fonts_changed();
         Ok(())
     }
 
+    /// Registers font file `data` for `registerFont`, which `answer` answers
+    /// with its family name (a font without one is refused): now, or once
+    /// the WOFF decoder is there ([`Core::queue_for_woff`]).
+    pub(crate) fn register_font_answering(
+        &mut self,
+        data: &[u8],
+        answer: crate::element::AnswerSlot<Result<String, String>>,
+    ) {
+        if self.queue_for_woff(data, || ThenFont::Answer(answer.clone())) {
+            return;
+        }
+        let family = self.register_font_family(data);
+        answer.borrow_mut().deliver(family);
+    }
+
+    /// Registers font file `data` and gives its family name: a font without
+    /// one is refused.
+    fn register_font_family(&mut self, data: &[u8]) -> Result<String, String> {
+        crate::text::font_family(data)
+            .and_then(|family| self.register_font_now(data).map(|()| family))
+    }
+
+    /// Registers the fonts that waited for the WOFF decoder, in order, once
+    /// the platform answered for it: with the decoder, or refused when it
+    /// did not load. A font queued again meanwhile asked for it anew: they
+    /// all wait for that answer.
+    fn register_waiting_fonts(&mut self) {
+        if self.waiting_fonts.is_empty() || crate::text::woff::loading() {
+            return;
+        }
+        for font in std::mem::take(&mut self.waiting_fonts) {
+            match font.then {
+                ThenFont::Answer(answer) => {
+                    let family = self.register_font_family(&font.data);
+                    answer.borrow_mut().deliver(family);
+                }
+                ThenFont::Report(report) => {
+                    if let Err(err) = self.register_font_now(&font.data) {
+                        report(err);
+                    }
+                }
+            }
+        }
+    }
+
     /// The text engine's fonts changed (a font the platform loads
-    /// asynchronously became usable): text measured before is measured
-    /// again.
+    /// asynchronously became usable, or the WOFF decoder fonts waited for):
+    /// text measured before is measured again.
     pub fn fonts_changed(&mut self) {
+        self.register_waiting_fonts();
         self.zero_advances.clear();
         self.ch_changed(self.root);
         self.measure_cache.clear();
@@ -3311,7 +3518,7 @@ impl<M: TextEngine> Core<M> {
                 self.insert(parent, child, before)?;
                 // Its corners follow its new parent's.
                 if let Ok(key) = self.key(child)
-                    && self.nodes[key as usize].parent_corners
+                    && self.nodes[key as usize].rare().parent_corners
                 {
                     self.mark(key, dirty::VIEW);
                 }
@@ -3356,25 +3563,34 @@ impl<M: TextEngine> Core<M> {
                 self.check_canvas_images(&mut drawing);
                 let node = &mut self.nodes[key as usize];
                 let slots_changed = node
+                    .rare()
                     .drawing
                     .as_ref()
                     .map_or(!drawing.slots.is_empty(), |d| d.slots != drawing.slots);
-                if node.drawing.as_deref() == Some(&*drawing) {
+                if node.rare().drawing.as_deref() == Some(&*drawing) {
                     return Ok(());
                 }
                 // An empty drawing on a canvas that has drawn nothing shows
                 // nothing new (a component's canvas before its first layout).
-                if node.drawing.is_none() && drawing.ops.is_empty() && drawing.nodes.is_empty() {
+                if node.rare().drawing.is_none()
+                    && drawing.ops.is_empty()
+                    && drawing.nodes.is_empty()
+                {
                     return Ok(());
                 }
                 // Whether the view draws its background (it does not where
                 // the drawing fills with it).
-                let background_moved = node.drawing.as_ref().is_some_and(|d| d.paints_background())
+                let background_moved = node
+                    .rare()
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|d| d.paints_background())
                     != drawing.paints_background();
                 // A drawing fitting a view box lays its canvas out at its
                 // natural size, as an image.
                 let natural = drawing.fit().map(|fit| fit.size);
                 if node
+                    .rare()
                     .drawing
                     .as_ref()
                     .and_then(|d| d.fit())
@@ -3388,7 +3604,7 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
                 let node = &mut self.nodes[key as usize];
-                node.drawing = Some(Arc::from(drawing));
+                node.set_rare(Some(Arc::from(drawing)), |r| &mut r.drawing);
                 let flags = dirty::CANVAS
                     | if slots_changed { dirty::ANIMATION } else { 0 }
                     | if background_moved { dirty::VIEW } else { 0 };
@@ -3951,6 +4167,8 @@ impl<M: TextEngine> Core<M> {
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
                 && self.scrollbars_pending.is_empty()
+                // Rust rows culling asked for are made in this batch.
+                && self.rust_asked.is_empty()
             {
                 break;
             }
@@ -4051,6 +4269,8 @@ impl<M: TextEngine> Core<M> {
         if !self.scrollbars_pending.is_empty() {
             self.sync_scrollbars();
         }
+        // The Rust rows culling asked for, made with the views.
+        self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
         // The children that moved, the app's and those the components just
@@ -4271,14 +4491,19 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            // A Tab that closed the popup moves on from its trigger,
-            // however the popup opened: the key says where the focus goes.
-            let past = past.filter(|_| !moved).and_then(|forward| {
-                let key = self.key(id).ok()?;
-                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
-            });
-            if let Some(to) = past {
-                self.commands.push((to, Command::Focus));
+            // A Tab that closed the popup (or left a view unhandled) moves on
+            // from `id`, however it opened: the key says where the focus goes.
+            if let Some(forward) = past {
+                if !moved
+                    && let Ok(key) = self.key(id)
+                    && let Some(to) = self.tab_neighbor(key, forward, from).or_else(|| {
+                        self.focus
+                            .is_none_or(|(_, focused)| focused != id)
+                            .then_some(id)
+                    })
+                {
+                    self.commands.push((to, Command::Focus));
+                }
             } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
@@ -4631,8 +4856,9 @@ impl<M: TextEngine> Core<M> {
         let mut custom_layout = None;
         if let Some(role) = shader_role(tag) {
             self.nodes[key as usize]
-                .shader
-                .as_mut()
+                .rare
+                .as_deref_mut()
+                .and_then(|r| r.shader.as_mut())
                 .expect("a shader node")
                 .role = role;
             if matches!(
@@ -4854,19 +5080,28 @@ impl<M: TextEngine> Core<M> {
             worded,
             clamped,
             radius,
-            fill: node.resting_fill.unwrap_or(view.background_color),
+            fill: node.rare().resting_fill.unwrap_or(view.background_color),
             interactive: {
                 let events = self.nodes[key as usize].events;
                 pressable(events) || HANDLED.iter().any(|&e| events.contains(e))
             },
             animated_fill: self.nodes[key as usize]
+                .rare()
                 .animated
                 .iter()
                 .any(|(p, _)| matches!(p, AnimationProp::BackgroundColor)),
             border_color,
             splitter: match view.cursor {
-                crate::Cursor::ColResize => terminal_layout::Splitter::Columns,
-                crate::Cursor::RowResize => terminal_layout::Splitter::Rows,
+                // Every horizontal or vertical resize cursor, as when
+                // they all were the dividers' (#4535).
+                crate::Cursor::ColResize
+                | crate::Cursor::EwResize
+                | crate::Cursor::EResize
+                | crate::Cursor::WResize => terminal_layout::Splitter::Columns,
+                crate::Cursor::RowResize
+                | crate::Cursor::NsResize
+                | crate::Cursor::NResize
+                | crate::Cursor::SResize => terminal_layout::Splitter::Rows,
                 _ => terminal_layout::Splitter::No,
             },
             left_out,
@@ -4911,7 +5146,7 @@ impl<M: TextEngine> Core<M> {
                 .layout
                 .map(|l| self.layout.style(l).clone())
                 .unwrap_or_else(crate::style::unstyled_layout);
-            self.nodes[key as usize].base_layout = Some(Box::new(style));
+            self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
         }
         let node = &mut self.nodes[key as usize];
         if kind == Kind::Text {
@@ -4981,13 +5216,21 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.created = false;
         node.kind = kind;
-        node.image = fresh.image;
         node.scroll = fresh.scroll;
         node.list = fresh.list;
         node.input = fresh.input;
         node.root = fresh.root;
-        node.control = fresh.control;
-        node.component = fresh.component;
+        let fresh = fresh.rare.map(|r| *r).unwrap_or_default();
+        if node.rare.is_some()
+            || fresh.image.is_some()
+            || fresh.control.is_some()
+            || fresh.component.is_some()
+        {
+            let rare = node.rare_mut();
+            rare.image = fresh.image;
+            rare.control = fresh.control;
+            rare.component = fresh.component;
+        }
         let layout = node.layout.expect("a view has a layout");
         // What it passes on follows its kind (a text passes on its color,
         // alignment and indent only).
@@ -5135,7 +5378,7 @@ impl<M: TextEngine> Core<M> {
         };
         let style = scaled(
             self.inherited_text_style(key).inherit(&node.text_style),
-            node.paragraph.font_multiplier(self.font_scale),
+            node.rare().paragraph.font_multiplier(self.font_scale),
         );
         text.paragraph_strut = Some(style);
         if multiline {
@@ -5171,7 +5414,7 @@ impl<M: TextEngine> Core<M> {
     /// for scroll containers and list cells.
     fn sync_layout_style(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
-        let (Some(layout), Some(base)) = (node.layout, node.base_layout.as_deref()) else {
+        let (Some(layout), Some(base)) = (node.layout, node.rare().base_layout.as_deref()) else {
             return;
         };
         let mut style = base.clone();
@@ -5244,8 +5487,8 @@ impl<M: TextEngine> Core<M> {
     ) -> Result<(), ApplyError> {
         let key = self.key(id)?;
         let node = &mut self.nodes[key as usize];
-        node.inline_style = patch;
-        if node.classes.is_some() || node.spaced || node.inline_style.reads_current_color() {
+        node.set_rare(patch, |r| &mut r.inline_style);
+        if node.classes.is_some() || node.spaced || node.rare().inline_style.reads_current_color() {
             self.restyle(key);
             return Ok(());
         }
@@ -5267,7 +5510,7 @@ impl<M: TextEngine> Core<M> {
             .filter_map(|&id| self.slots.get(id as usize).copied())
             .filter(|&c| {
                 let n = &self.nodes[c as usize];
-                n.parent_corners && n.parent == key
+                n.rare().parent_corners && n.parent == key
             })
             .collect();
         for c in children {
@@ -5391,12 +5634,12 @@ impl<M: TextEngine> Core<M> {
             .is_some_and(|l| self.layout.displays_none(l));
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
-        if node.sticky.as_deref() != sticky.as_ref() {
+        if node.rare().sticky.as_deref() != sticky.as_ref() {
             self.set_sticky(key, sticky.map(Box::new));
         }
         let node = &mut self.nodes[key as usize];
-        if node.child_perspective != perspective {
-            node.child_perspective = perspective;
+        if node.rare().child_perspective != perspective {
+            node.set_rare(perspective, |r| &mut r.child_perspective);
             // Its children's transforms compose it (their animated steps
             // move by its steps).
             let children = node.children.clone();
@@ -5405,11 +5648,12 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let node = &mut self.nodes[key as usize];
-        if node.object_fit != object_fit {
-            node.object_fit = object_fit;
-            if node.image.is_some() {
+        if node.rare().object_fit != object_fit {
+            node.set_rare(object_fit, |r| &mut r.object_fit);
+            if node.rare().image.is_some() {
                 self.mark(key, dirty::IMAGE);
-            } else if let Some(control) = node.control.as_mut() {
+            } else if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut())
+            {
                 // A video is contained by default.
                 let fit = object_fit.unwrap_or(ResizeMode::Contain);
                 apply_native(control, NativeProp::VideoResizeMode(fit));
@@ -5436,18 +5680,23 @@ impl<M: TextEngine> Core<M> {
         let id = node.id;
         match env {
             Some(env) => {
-                node.env = Some(Box::new(env));
+                node.set_rare(Some(Box::new(env)), |r| &mut r.env);
                 self.env_styled.insert(id);
             }
             None => {
-                if node.env.take().is_some() {
+                if node
+                    .rare
+                    .as_deref_mut()
+                    .and_then(|r| r.env.take())
+                    .is_some()
+                {
                     self.env_styled.remove(&id);
                 }
             }
         }
         let node = &mut self.nodes[key as usize];
-        let mut extra = node.insets.as_deref().copied();
-        if let Some((_, applied)) = node.env.as_deref() {
+        let mut extra = node.rare().insets.as_deref().copied();
+        if let Some((_, applied)) = node.rare().env.as_deref() {
             let sum = |a: EdgeInsets, b: EdgeInsets| EdgeInsets {
                 top: a.top + b.top,
                 right: a.right + b.right,
@@ -5514,8 +5763,8 @@ impl<M: TextEngine> Core<M> {
         let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
         let color_passed =
             !text_same && passed_color(node, &node.text_style) != passed_color(node, text.get());
-        let animation_changed = node.animated != animated;
-        let paint_changed = !opt_rc_eq(node.paint.as_ref(), paint.as_ref());
+        let animation_changed = node.rare().animated != animated;
+        let paint_changed = !opt_rc_eq(node.rare().paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
         // An attachment's place in its line is part of its block's text.
         let align_changed =
@@ -5526,9 +5775,9 @@ impl<M: TextEngine> Core<M> {
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
-            node.paint = paint;
+            node.set_rare(paint, |r| &mut r.paint);
         }
-        node.animated = animated;
+        node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.vertical_align = vertical_align;
         // Its fill, border and corners (`terminal_layout::Role`).
@@ -5552,7 +5801,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if node.kind.derives_layout() || node.fixed_view {
-            keep_base(&mut node.base_layout, layout);
+            keep_base(&mut node.rare_mut().base_layout, layout);
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
             // A style that only changed what is painted lays nothing out.
@@ -5564,8 +5813,9 @@ impl<M: TextEngine> Core<M> {
             // part of its block's text (horizontal: room in the line;
             // vertical: its background's).
             let padding = |l: &taffy::Style| l.padding;
-            let padded = node.base_layout.as_deref().map(padding) != Some(padding(layout.get()));
-            keep_base(&mut node.base_layout, layout);
+            let padded =
+                node.rare().base_layout.as_deref().map(padding) != Some(padding(layout.get()));
+            keep_base(&mut node.rare_mut().base_layout, layout);
             if padded && node.inline {
                 self.mark_text_block(key);
             }
@@ -5585,6 +5835,7 @@ impl<M: TextEngine> Core<M> {
             // A drawing filling with the view's background paints the new
             // one.
             if self.nodes[key as usize]
+                .rare()
                 .drawing
                 .as_ref()
                 .is_some_and(|d| d.paints_background())
@@ -5592,19 +5843,25 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::CANVAS;
             }
         }
-        if position_changed && self.nodes[key as usize].image.is_some() {
+        if position_changed && self.nodes[key as usize].rare().image.is_some() {
             flags |= dirty::IMAGE;
         }
         if accent_changed {
             self.sync_accent(key);
         }
         // A sticky view's animated inset is part of its range.
-        self.sticky_changed |= animation_changed && self.nodes[key as usize].sticky.is_some();
+        self.sticky_changed |=
+            animation_changed && self.nodes[key as usize].rare().sticky.is_some();
         let parent = self.nodes[key as usize].parent;
-        let in_perspective =
-            parent != NO_KEY && self.nodes[parent as usize].child_perspective.is_some();
+        let in_perspective = parent != NO_KEY
+            && self.nodes[parent as usize]
+                .rare()
+                .child_perspective
+                .is_some();
         if animation_changed
-            || view_changed && in_perspective && !self.nodes[key as usize].animated.is_empty()
+            || view_changed
+                && in_perspective
+                && !self.nodes[key as usize].rare().animated.is_empty()
         {
             // Its animated steps move with its parent's perspective.
             flags |= dirty::ANIMATION;
@@ -5653,13 +5910,19 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         if node.kind == Kind::Canvas {
             if node
+                .rare()
                 .drawing
                 .as_ref()
                 .is_some_and(|d| !d.view_paints.is_empty())
             {
                 self.mark(key, dirty::CANVAS);
             }
-        } else if node.image.as_ref().is_some_and(|i| i.svg_current_color) {
+        } else if node
+            .rare()
+            .image
+            .as_ref()
+            .is_some_and(|i| i.svg_current_color)
+        {
             self.mark(key, dirty::IMAGE);
         }
     }
@@ -5703,7 +5966,7 @@ impl<M: TextEngine> Core<M> {
             if !node.created {
                 continue;
             }
-            let Some(drawing) = &node.drawing else {
+            let Some(drawing) = &node.rare().drawing else {
                 continue;
             };
             let (id, drawing) = (node.id, self.mounted_drawing(key, drawing));
@@ -5719,7 +5982,7 @@ impl<M: TextEngine> Core<M> {
     fn resolved_paint(&self, key: Key) -> (PaintStyle, crate::style::Color) {
         let node = &self.nodes[key as usize];
         let inherited = &node.inherits;
-        let paint = match node.paint.as_deref() {
+        let paint = match node.rare().paint.as_deref() {
             Some(own) => own.inherit(&inherited.paint),
             None => inherited.paint.clone(),
         };
@@ -5776,7 +6039,11 @@ impl<M: TextEngine> Core<M> {
         // A spaced child's margin is on its end side.
         let logical = node.has_logical || node.spaced;
         let kind = node.kind;
-        if let Some(base) = node.base_layout.as_deref_mut() {
+        if let Some(base) = node
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.base_layout.as_deref_mut())
+        {
             base.direction = direction;
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
@@ -6165,7 +6432,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The `allowOrigin` of the web view `key`, when it has one.
     fn web_origin(&self, key: Key) -> Option<&crate::access::WebOrigin> {
-        match self.nodes[key as usize].control.as_deref() {
+        match self.nodes[key as usize].rare().control.as_deref() {
             Some(NativeProps::WebView(p)) => p.allow_origin.as_ref(),
             _ => None,
         }
@@ -6181,7 +6448,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let access = &self.access;
-        let Some(NativeProps::WebView(p)) = self.nodes[key as usize].control.as_deref_mut() else {
+        let Some(NativeProps::WebView(p)) = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.control.as_deref_mut())
+        else {
             return;
         };
         let origin = p.allow_origin.clone();
@@ -6324,6 +6595,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let Some(layer) = self.nodes[key as usize]
+                .rare()
                 .shader
                 .as_ref()
                 .and_then(|s| s.layer.as_ref())
@@ -6467,7 +6739,7 @@ impl<M: TextEngine> Core<M> {
     pub fn shader_pipeline_refused(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
-        let state = node.shader.as_ref()?;
+        let state = node.rare().shader.as_ref()?;
         if state.refused_revision == revision || state.layer.as_ref()?.source_revision != revision {
             return None;
         }
@@ -6480,7 +6752,11 @@ impl<M: TextEngine> Core<M> {
         if !node.mounted_events().contains(EventKind::Error) {
             return None;
         }
-        self.nodes[key as usize].shader.as_mut()?.refused_revision = revision;
+        self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())?
+            .refused_revision = revision;
         Some(EventPayload::Error {
             message: "Shader pipeline refused".into(),
         })
@@ -6497,7 +6773,11 @@ impl<M: TextEngine> Core<M> {
         pending.retain(|&(id, revision)| {
             let Ok(key) = self.key(id) else { return false };
             let node = &self.nodes[key as usize];
-            let layer = node.shader.as_ref().and_then(|state| state.layer.as_ref());
+            let layer = node
+                .rare()
+                .shader
+                .as_ref()
+                .and_then(|state| state.layer.as_ref());
             if layer.is_none_or(|layer| layer.source_revision != revision) {
                 return false;
             }
@@ -6515,7 +6795,11 @@ impl<M: TextEngine> Core<M> {
     /// changed; a transition whose `value` changed starts.
     fn set_shader_prop(&mut self, key: Key, prop: Prop) {
         let id = self.nodes[key as usize].id;
-        let Some(state) = self.nodes[key as usize].shader.as_mut() else {
+        let Some(state) = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())
+        else {
             log::warn!(target: "js", "shader props are a `<Shader>`'s; node {id} is not one");
             return;
         };
@@ -6529,8 +6813,9 @@ impl<M: TextEngine> Core<M> {
                 if let Some(source) = source {
                     let compiled = self.compile(&source);
                     let state = self.nodes[key as usize]
-                        .shader
-                        .as_mut()
+                        .rare
+                        .as_deref_mut()
+                        .and_then(|r| r.shader.as_mut())
                         .expect("shader node");
                     match compiled {
                         Ok(shader) => state.shader = Some(shader),
@@ -6553,8 +6838,9 @@ impl<M: TextEngine> Core<M> {
             _ => return,
         }
         let state = self.nodes[key as usize]
-            .shader
-            .as_mut()
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())
             .expect("shader node");
         use crate::shader::ShaderRole as R;
         let transition = matches!(state.role, R::Transition | R::ScreenTransition);
@@ -6611,8 +6897,9 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let state = self.nodes[key as usize]
-            .shader
-            .as_mut()
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())
             .expect("shader node");
         if layer.as_ref().is_some_and(|l| {
             !l.shader.inputs().is_empty() || matches!(l.role, R::Screen | R::ScreenTransition)
@@ -6806,7 +7093,7 @@ impl<M: TextEngine> Core<M> {
         let mut slop_moved = false;
         match prop {
             Prop::Source(source) => {
-                if let Some(image) = node.image.as_mut() {
+                if let Some(image) = node.rare.as_deref_mut().and_then(|r| r.image.as_mut()) {
                     // A `data:` URI is decoded here, once, not by every
                     // platform at every load.
                     let source = source.map(ImageSource::inline);
@@ -6825,7 +7112,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Image(option) => {
-                if let Some(image) = node.image.as_mut() {
+                if let Some(image) = node.rare.as_deref_mut().and_then(|r| r.image.as_mut()) {
                     match option {
                         ImageProp::Placeholder(source) => {
                             image.options.placeholder = source.map(ImageSource::inline)
@@ -7108,7 +7395,8 @@ impl<M: TextEngine> Core<M> {
                 for value in [x, y].into_iter().flatten() {
                     self.reach.drive(value);
                 }
-                (node.gestures.pan_x, node.gestures.pan_y) = (x, y);
+                node.set_rare(x, |r| &mut r.gestures.pan_x);
+                node.set_rare(y, |r| &mut r.gestures.pan_y);
                 flags |= dirty::PAN;
             }
             Prop::PanEnabled(enabled) => {
@@ -7124,29 +7412,36 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::SheetScrollHandoff(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.sheet_scroll_handoff != value {
+                    props.sheet_scroll_handoff = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::PinchValue(value) => {
                 if let Some(value) = value {
                     self.reach.drive(value);
                 }
-                node.gestures.pinch = value;
+                node.set_rare(value, |r| &mut r.gestures.pinch);
                 flags |= dirty::PAN;
             }
             Prop::RotationValue(value) => {
                 if let Some(value) = value {
                     self.reach.drive(value);
                 }
-                node.gestures.rotation = value;
+                node.set_rare(value, |r| &mut r.gestures.rotation);
                 flags |= dirty::PAN;
             }
             Prop::AllowFontScaling(allow) => {
-                if node.paragraph.allow_font_scaling != allow {
-                    node.paragraph.allow_font_scaling = allow;
+                if node.rare().paragraph.allow_font_scaling != allow {
+                    node.rare_mut().paragraph.allow_font_scaling = allow;
                     self.font_settings_changed(key);
                 }
             }
             Prop::SelectionColor(color) if node.input.is_none() => {
-                if node.paragraph.selection_color != color {
-                    node.paragraph.selection_color = color;
+                if node.rare().paragraph.selection_color != color {
+                    node.rare_mut().paragraph.selection_color = color;
                     if node.kind == Kind::Text {
                         self.mark_text_block(key);
                     } else {
@@ -7157,13 +7452,15 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::AdjustsFontSizeToFit(_) | Prop::MinimumFontScale(_) => {
-                let before = (node.paragraph.fit, node.paragraph.min_font_scale);
+                let before = node.rare().paragraph;
+                let mut after = before;
                 match prop {
-                    Prop::AdjustsFontSizeToFit(on) => node.paragraph.fit = on,
-                    Prop::MinimumFontScale(min) => node.paragraph.min_font_scale = min,
+                    Prop::AdjustsFontSizeToFit(on) => after.fit = on,
+                    Prop::MinimumFontScale(min) => after.min_font_scale = min,
                     _ => {}
                 }
-                if (node.paragraph.fit, node.paragraph.min_font_scale) != before {
+                if (after.fit, after.min_font_scale) != (before.fit, before.min_font_scale) {
+                    node.rare_mut().paragraph = after;
                     self.queue_text(key);
                     if let Some(layout) = self.nodes[key as usize].layout
                         && let Some(LeafContext::Text(cx)) =
@@ -7174,8 +7471,8 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::MaxFontSizeMultiplier(max) => {
-                if node.paragraph.max_font_multiplier != max {
-                    node.paragraph.max_font_multiplier = max;
+                if node.rare().paragraph.max_font_multiplier != max {
+                    node.rare_mut().paragraph.max_font_multiplier = max;
                     self.font_settings_changed(key);
                 }
             }
@@ -7215,10 +7512,13 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::InsetPadding(insets) | Prop::InsetMargin(insets) => {
                 let slot = usize::from(matches!(prop, Prop::InsetMargin(_)));
-                let mut all = node.insets.as_deref().copied().unwrap_or_default();
+                let mut all = node.rare().insets.as_deref().copied().unwrap_or_default();
                 if all[slot] != insets {
                     all[slot] = insets;
-                    node.insets = (all != <[EdgeInsets; 2]>::default()).then(|| Box::new(all));
+                    node.set_rare(
+                        (all != <[EdgeInsets; 2]>::default()).then(|| Box::new(all)),
+                        |r| &mut r.insets,
+                    );
                     self.restyle(key);
                 }
                 return Ok(());
@@ -7286,14 +7586,14 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Elevation(value) => {
                 let value = value.max(Points::ZERO);
-                if node.elevation != value {
-                    node.elevation = value;
+                if node.rare().elevation != value {
+                    node.set_rare(value, |r| &mut r.elevation);
                     flags |= dirty::VIEW;
                 }
             }
             Prop::ParentCorners(value) => {
-                if node.parent_corners != value {
-                    node.parent_corners = value;
+                if node.rare().parent_corners != value {
+                    node.set_rare(value, |r| &mut r.parent_corners);
                     flags |= dirty::VIEW;
                     if value {
                         self.parent_cornered.insert(id);
@@ -7310,20 +7610,20 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::BackdropMaterial(value) => {
-                if node.backdrop_material != value {
-                    node.backdrop_material = value;
+                if node.rare().backdrop_material != value {
+                    node.set_rare(value, |r| &mut r.backdrop_material);
                     flags |= dirty::VIEW;
                 }
             }
             Prop::MacOsBackdrop(value) => {
-                if node.macos_backdrop != value {
-                    node.macos_backdrop = value;
+                if node.rare().macos_backdrop != value {
+                    node.set_rare(value, |r| &mut r.macos_backdrop);
                     flags |= dirty::VIEW;
                 }
             }
             Prop::WindowsBackdrop(value) => {
-                if node.windows_backdrop != value {
-                    node.windows_backdrop = value;
+                if node.rare().windows_backdrop != value {
+                    node.set_rare(value, |r| &mut r.windows_backdrop);
                     flags |= dirty::VIEW;
                 }
             }
@@ -7411,16 +7711,16 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::ClearsKeyboard(value) => {
-                if node.clears_keyboard != value {
+                if node.rare().clears_keyboard != value {
                     // The `env()` terms in its subtree may come to
                     // something else: `sync_env` compares them all at the
                     // end of the commit and restyles the ones that did.
-                    node.clears_keyboard = value;
+                    node.set_rare(value, |r| &mut r.clears_keyboard);
                 }
             }
             Prop::CopyText(value) => {
-                if node.copy_text != value {
-                    node.copy_text = value;
+                if node.rare().copy_text != value {
+                    node.set_rare(value, |r| &mut r.copy_text);
                     // Its block's text holds it; a render's content's is
                     // its placeholder's (`Core::attachment_copy_text`).
                     copy_text_changed = true;
@@ -7668,6 +7968,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::Closing(closing)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.closing != closing
+                {
+                    state.closing = closing;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7690,7 +7999,11 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
-                    OverlayProp::Trigger(_) | OverlayProp::StaysOpen(_) => unreachable!(),
+                    OverlayProp::Trigger(_)
+                    | OverlayProp::StaysOpen(_)
+                    | OverlayProp::Closing(_) => {
+                        unreachable!()
+                    }
                 });
                 if matches!(prop, OverlayProp::Margin(_))
                     && let Some(state) = self.overlay_mut(key)
@@ -7726,7 +8039,8 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Component(name) => {
                 let created = node.created;
-                if let Some(component) = node.component.as_mut() {
+                if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
+                {
                     match &component.name {
                         // Named after its native view was made (a Rust
                         // component whose root is `native()` takes its
@@ -7753,7 +8067,8 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::ComponentPropBinding(name, value) => {
-                if let Some(component) = node.component.as_mut() {
+                if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
+                {
                     let slot = match component.slots.iter().position(|k| *k == name) {
                         Some(s) => Some(s as u16),
                         None if value.is_none() => None,
@@ -7783,7 +8098,8 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::ComponentProp(name, value) => {
-                if let Some(component) = node.component.as_mut() {
+                if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
+                {
                     let at = component.props.iter().position(|(k, _)| *k == name);
                     match (at, value) {
                         (Some(i), Some(v)) => component.props[i].1 = v,
@@ -7808,7 +8124,7 @@ impl<M: TextEngine> Core<M> {
                 // The platforms make a web view with its website data store
                 // and the URL schemes it serves, from its first props.
                 if node.created
-                    && let Some(NativeProps::WebView(p)) = node.control.as_deref()
+                    && let Some(NativeProps::WebView(p)) = node.rare().control.as_deref()
                 {
                     let changed = match &prop {
                         NativeProp::Incognito(on) => Some(("`incognito` is", *on != p.incognito)),
@@ -7834,7 +8150,7 @@ impl<M: TextEngine> Core<M> {
                         return Ok(());
                     }
                 }
-                if let Some(control) = node.control.as_mut() {
+                if let Some(control) = node.rare.as_deref_mut().and_then(|r| r.control.as_mut()) {
                     apply_native(control, prop);
                     flags |= dirty::NATIVE;
                 }
@@ -8104,6 +8420,37 @@ impl<M: TextEngine> Core<M> {
         child_id: NodeId,
         before: Option<NodeId>,
     ) -> Result<(), ApplyError> {
+        self.insert_with_mode::<false>(parent_id, child_id, before)
+    }
+
+    /// Inserts a row of the active reorder batch. Its logical and layout
+    /// child vectors already have their final order, so only the node-level
+    /// work and the native move of an insert remain.
+    pub(super) fn insert_in_reorder_batch(
+        &mut self,
+        parent_id: NodeId,
+        child_id: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), ApplyError> {
+        // Applying the rows used to be one op each: culling still sees the
+        // same kind of activity, though the vector moves are batched.
+        self.cull_epoch += 1;
+        self.insert_with_mode::<true>(parent_id, child_id, before)?;
+        // Its corners follow its new parent's, as applying an Insert op does.
+        if let Ok(key) = self.key(child_id)
+            && self.nodes[key as usize].rare().parent_corners
+        {
+            self.mark(key, dirty::VIEW);
+        }
+        Ok(())
+    }
+
+    fn insert_with_mode<const IN_REORDER_BATCH: bool>(
+        &mut self,
+        parent_id: NodeId,
+        child_id: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), ApplyError> {
         let parent = self.key(parent_id)?;
         if !self.runs.is_empty() || !self.folded.is_empty() {
             if self.fold_run(parent, parent_id, child_id, before) {
@@ -8149,6 +8496,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if self.nodes[parent as usize]
+            .rare()
             .shader
             .as_ref()
             .is_some_and(|s| {
@@ -8176,7 +8524,7 @@ impl<M: TextEngine> Core<M> {
         // parent has no native view.
         let parent_created = self.nodes[parent as usize].created;
         if self.nodes[child as usize].parent != NO_KEY {
-            self.unlink(child, !parent_created);
+            self.unlink_with_mode::<IN_REORDER_BATCH>(child, !parent_created);
         }
 
         let p = &self.nodes[parent as usize];
@@ -8192,13 +8540,20 @@ impl<M: TextEngine> Core<M> {
             self.warn_text_outside_text(parent, child);
         }
         let p = &self.nodes[parent as usize];
-        let pos = match before {
-            Some(b) => {
-                let (pos, looked) = position_from_ends(&p.children, &b).expect("anchor is a child");
-                self.placing(looked);
-                pos
+        let pos = if IN_REORDER_BATCH {
+            let batch = self.reorder_batch.as_ref().expect("reorder batch");
+            debug_assert_eq!(batch.parent, parent);
+            *batch.positions.get(&child).expect("batched reorder child")
+        } else {
+            match before {
+                Some(b) => {
+                    let (pos, looked) =
+                        position_from_ends(&p.children, &b).expect("anchor is a child");
+                    self.placing(looked);
+                    pos
+                }
+                None => p.children.len(),
             }
-            None => p.children.len(),
         };
         self.set_inline(child, inline);
         if !inline {
@@ -8211,8 +8566,10 @@ impl<M: TextEngine> Core<M> {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
-        self.shifting(self.nodes[parent as usize].children.len() - pos);
-        self.nodes[parent as usize].children.insert(pos, child);
+        if !IN_REORDER_BATCH {
+            self.shifting(self.nodes[parent as usize].children.len() - pos);
+            self.nodes[parent as usize].children.insert(pos, child);
+        }
         self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
@@ -8228,7 +8585,11 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(child);
-        if self.nodes[parent as usize].child_perspective.is_some() {
+        if self.nodes[parent as usize]
+            .rare()
+            .child_perspective
+            .is_some()
+        {
             self.mark(child, dirty::VIEW | dirty::ANIMATION);
         }
         // It takes what the views here pass on, as CSS styles a node where
@@ -8286,7 +8647,8 @@ impl<M: TextEngine> Core<M> {
         if let Some(child_layout) = self.nodes[child as usize].layout {
             // List cells, screens, modals and header items stay independent
             // layout roots.
-            if self.nodes[parent as usize].list.is_none()
+            if !IN_REORDER_BATCH
+                && self.nodes[parent as usize].list.is_none()
                 && !self.nodes[child as usize].is_layout_root()
             {
                 let index = self.layout_index_at(parent, pos);
@@ -8351,6 +8713,10 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     fn unlink(&mut self, key: Key, emit_remove: bool) {
+        self.unlink_with_mode::<false>(key, emit_remove)
+    }
+
+    fn unlink_with_mode<const IN_REORDER_BATCH: bool>(&mut self, key: Key, emit_remove: bool) {
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
@@ -8359,12 +8725,15 @@ impl<M: TextEngine> Core<M> {
             self.restoring_modal_focus = true;
         }
         let parent = self.nodes[key as usize].parent;
-        let siblings = &mut self.nodes[parent as usize].children;
-        let pos = siblings
-            .iter()
-            .position(|&c| c == key)
-            .expect("child of parent");
-        siblings.remove(pos);
+        let kind = self.nodes[key as usize].kind;
+        if !IN_REORDER_BATCH {
+            let siblings = &mut self.nodes[parent as usize].children;
+            let pos = siblings
+                .iter()
+                .position(|&c| c == key)
+                .expect("child of parent");
+            siblings.remove(pos);
+        }
         self.key_content_changed(parent);
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
@@ -8383,7 +8752,11 @@ impl<M: TextEngine> Core<M> {
             // The focus left the views around it with it.
             self.focus_moved = true;
         }
-        if self.nodes[parent as usize].child_perspective.is_some() {
+        if self.nodes[parent as usize]
+            .rare()
+            .child_perspective
+            .is_some()
+        {
             // Without the perspective wherever it goes next.
             self.mark(key, dirty::VIEW | dirty::ANIMATION);
         }
@@ -8409,7 +8782,6 @@ impl<M: TextEngine> Core<M> {
             self.mark_text_block(parent);
             return;
         }
-        let kind = self.nodes[key as usize].kind;
         if kind == Kind::InputAccessory {
             self.accessory_attached(key, false);
         }
@@ -8417,7 +8789,8 @@ impl<M: TextEngine> Core<M> {
             self.mark(parent, dirty::SCREEN);
         }
         if let Some(layout) = layout {
-            if self.nodes[parent as usize].list.is_none()
+            if !IN_REORDER_BATCH
+                && self.nodes[parent as usize].list.is_none()
                 && !self.nodes[key as usize].is_layout_root()
             {
                 let parent_layout = self.nodes[parent as usize]
@@ -8553,7 +8926,7 @@ impl<M: TextEngine> Core<M> {
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
-        if node.parent_corners {
+        if node.rare().parent_corners {
             self.parent_cornered.remove(&id);
         }
         if node.class_props.as_ref().and_then(|c| c.pointer_events)
@@ -8564,11 +8937,11 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::List {
             self.lists.retain(|&k| k != key);
         }
-        if node.sticky.is_some() {
+        if node.rare().sticky.is_some() {
             self.sticky_nodes.retain(|&k| k != key);
             self.sticky_changed = true;
         }
-        if node.follow.is_some() {
+        if node.rare().follow.is_some() {
             self.release_follower(key);
         }
         if !self.relators.is_empty() {
@@ -8931,10 +9304,11 @@ impl<M: TextEngine> Core<M> {
         {
             scope = self.nodes[scope as usize].parent;
         }
+        let terminal = self.components.environment.idiom == crate::platform::Idiom::Terminal;
         let mut stops = Vec::new();
         let mut at = None;
-        let mut stack = vec![scope];
-        while let Some(k) = stack.pop() {
+        let mut stack = vec![(scope, false)];
+        while let Some((k, ancestor_disabled)) = stack.pop() {
             let node = &self.nodes[k as usize];
             let hidden = (k != scope && node.kind == Kind::Modal)
                 || Some(k) == skip
@@ -8943,10 +9317,15 @@ impl<M: TextEngine> Core<M> {
             if hidden {
                 continue;
             }
-            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let disabled = ancestor_disabled || node.states & crate::tailwind::state::DISABLED != 0;
             let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            // Inline text spans have no native view of their own (Command::Focus
+            // would be dropped as uncreated), so skip them as targets while
+            // still walking any inline-block attachments beneath them.
             let stop = !disabled
+                && !(node.inline && node.kind == Kind::Text)
                 && match node.input {
+                    Some(ref input) if terminal => focusable.unwrap_or(input.config.editable),
                     Some(_) => focusable != Some(false),
                     None => {
                         focusable == Some(true)
@@ -8960,7 +9339,7 @@ impl<M: TextEngine> Core<M> {
             } else if stop {
                 stops.push(node.id);
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children.iter().rev().map(|&c| (c, disabled)));
         }
         let at = at?;
         let n = stops.len();
@@ -9157,8 +9536,8 @@ impl<M: TextEngine> Core<M> {
                 // Block -> span: spans have no layout node or native view; the
                 // span keeps the style for when it is a block again.
                 if let Some(l) = node.layout.take() {
-                    if node.base_layout.is_none() {
-                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    if node.rare().base_layout.is_none() {
+                        node.rare_mut().base_layout = Some(Box::new(self.layout.style(l).clone()));
                     }
                     self.layout.remove(l);
                 }
@@ -9170,9 +9549,12 @@ impl<M: TextEngine> Core<M> {
                 // A fixed text keeps its style: the layout node takes it with
                 // the position it is fixed at ([`Self::sync_layout_style`]).
                 let style = if node.fixed_view {
-                    node.base_layout.as_deref().cloned()
+                    node.rare().base_layout.as_deref().cloned()
                 } else {
-                    node.base_layout.take().map(|b| *b)
+                    node.rare
+                        .as_deref_mut()
+                        .and_then(|r| r.base_layout.take())
+                        .map(|b| *b)
                 }
                 .unwrap_or_default();
                 let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
@@ -9218,7 +9600,7 @@ impl<M: TextEngine> Core<M> {
         // `laid_follower` of it, so `place_follower` has nothing to place:
         // lay it out again, which does.
         if culled_frame.is_some()
-            && self.nodes[key as usize].follow.is_some()
+            && self.nodes[key as usize].rare().follow.is_some()
             && let Some(layout) = self.nodes[key as usize].layout
         {
             self.layout.mark_dirty(layout);
@@ -9246,7 +9628,9 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         if kind == Kind::Text && has_attachments {
             // Its attachments' views go inside the new view.
-            node.attached.clear();
+            if let Some(rare) = node.rare.as_deref_mut() {
+                rare.attached.clear();
+            }
             flags |= dirty::TEXT_BUILD;
         }
         self.mount.push(MountItem::Create {
@@ -9257,7 +9641,11 @@ impl<M: TextEngine> Core<M> {
                 kind.view_kind()
             },
         });
-        if let Some(component) = self.nodes[key as usize].component.as_mut() {
+        if let Some(component) = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.component.as_mut())
+        {
             // Unnamed, it is named later in this commit (`set_prop`), or
             // never: the flush of its props says which.
             if let Some(name) = &component.name {
@@ -9292,6 +9680,7 @@ impl<M: TextEngine> Core<M> {
             }
             if kind == Kind::Canvas
                 && self.nodes[key as usize]
+                    .rare()
                     .drawing
                     .as_ref()
                     .is_some_and(|d| d.fit().is_some())
@@ -9363,10 +9752,10 @@ impl<M: TextEngine> Core<M> {
         let parent_list = node.list.as_ref().is_some_and(|l| l.parent);
         let mut flags = 0;
         if !node.view_style.is_default()
-            || node.elevation != Points::ZERO
-            || node.backdrop_material != crate::BackdropMaterial::default()
-            || node.macos_backdrop.is_some()
-            || node.windows_backdrop.is_some()
+            || node.rare().elevation != Points::ZERO
+            || node.rare().backdrop_material != crate::BackdropMaterial::default()
+            || node.rare().macos_backdrop.is_some()
+            || node.rare().windows_backdrop.is_some()
             || parent_list
             || node.spare
             || node.hidden_in_text
@@ -9379,7 +9768,12 @@ impl<M: TextEngine> Core<M> {
         if kind == Kind::Text {
             flags |= dirty::TEXT_MOUNT;
         }
-        if node.image.as_ref().is_some_and(|i| i.source.is_some()) {
+        if node
+            .rare()
+            .image
+            .as_ref()
+            .is_some_and(|i| i.source.is_some())
+        {
             flags |= dirty::IMAGE;
         }
         if let Some(scroll) = &node.scroll
@@ -9393,10 +9787,19 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::REFRESHING;
             }
         }
-        if !node.animated.is_empty()
-            || node.drawing.as_ref().is_some_and(|d| !d.slots.is_empty())
-            || node.component.as_ref().is_some_and(|c| !c.slots.is_empty())
+        if !node.rare().animated.is_empty()
             || node
+                .rare()
+                .drawing
+                .as_ref()
+                .is_some_and(|d| !d.slots.is_empty())
+            || node
+                .rare()
+                .component
+                .as_ref()
+                .is_some_and(|c| !c.slots.is_empty())
+            || node
+                .rare()
                 .shader
                 .as_ref()
                 .and_then(|s| s.layer.as_ref())
@@ -9404,13 +9807,18 @@ impl<M: TextEngine> Core<M> {
         {
             flags |= dirty::ANIMATION;
         }
-        if node.drawing.is_some() {
+        if node.rare().drawing.is_some() {
             flags |= dirty::CANVAS;
         }
-        if node.shader.as_ref().is_some_and(|s| s.layer.is_some()) {
+        if node
+            .rare()
+            .shader
+            .as_ref()
+            .is_some_and(|s| s.layer.is_some())
+        {
             flags |= dirty::SHADER;
         }
-        if !node.gestures.is_empty() {
+        if !node.rare().gestures.is_empty() {
             flags |= dirty::PAN;
         }
         // What its classes and styles say of `pointer-events` was worked out
@@ -9428,7 +9836,7 @@ impl<M: TextEngine> Core<M> {
             Kind::Modal => flags |= dirty::MODAL,
             _ => {}
         }
-        if node.control.is_some() {
+        if node.rare().control.is_some() {
             flags |= dirty::NATIVE;
         }
         if let Some(list) = node.list.as_mut() {
@@ -9441,7 +9849,7 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::INPUT_VALUE;
             }
         }
-        if let Some(component) = node.component.as_mut() {
+        if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) {
             // The new component gets every property, and its slots' names.
             component.changed = component.props.iter().map(|(k, _)| k.clone()).collect();
             component.slots_changed.set(!component.slots.is_empty());
@@ -9457,7 +9865,7 @@ impl<M: TextEngine> Core<M> {
     fn set_gpu_source(&mut self, key: Key, id: NodeId, source: Option<crate::gpu::GpuSource>) {
         let node = &mut self.nodes[key as usize];
         let created = node.created;
-        let Some(component) = node.component.as_mut() else {
+        let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };
         if component.source == source {
@@ -9486,7 +9894,8 @@ impl<M: TextEngine> Core<M> {
         if flags & (dirty::VIEW | dirty::ANIMATION) != 0
             && (node.culled
                 || !self.culling.is_empty()
-                    && (!node.animated.is_empty() || !node.view_style.transform.ops().is_empty()))
+                    && (!node.rare().animated.is_empty()
+                        || !node.view_style.transform.ops().is_empty()))
         {
             self.cull_dirty = true;
         }
@@ -9563,11 +9972,11 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             if flags & dirty::IMAGE != 0
-                && let Some(image) = &node.image
+                && let Some(image) = &node.rare().image
             {
                 // The style's `objectFit`; an image covers its box by
                 // default.
-                let resize_mode = node.object_fit.unwrap_or_default();
+                let resize_mode = node.rare().object_fit.unwrap_or_default();
                 // Bundled assets with variants: the one for the screen.
                 let ratio = self.components.environment.pixel_ratio;
                 self.mount.push(MountItem::Image {
@@ -9618,14 +10027,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             if flags & dirty::ANIMATION != 0 {
-                let mut bindings = node.animated.clone();
+                let mut bindings = node.rare().animated.clone();
                 // A sticky view's animated inset is its scroll view's
                 // (`sticky.rs`); other views' insets do not animate.
                 if bindings
                     .iter()
                     .any(|(p, _)| matches!(p, AnimationProp::StickyTop | AnimationProp::StickyLeft))
                 {
-                    if node.sticky.is_none() && !self.inset_warned {
+                    if node.rare().sticky.is_none() && !self.inset_warned {
                         self.inset_warned = true;
                         log::warn!(
                             target: "js",
@@ -9645,7 +10054,7 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                 }
-                if let Some(d) = &node.drawing {
+                if let Some(d) = &node.rare().drawing {
                     bindings.extend(
                         d.slots
                             .iter()
@@ -9653,7 +10062,7 @@ impl<M: TextEngine> Core<M> {
                             .map(|(i, &n)| (AnimationProp::CanvasArg(i as u16), n)),
                     );
                 }
-                if let Some(layer) = node.shader.as_ref().and_then(|s| s.layer.as_ref()) {
+                if let Some(layer) = node.rare().shader.as_ref().and_then(|s| s.layer.as_ref()) {
                     bindings.extend(
                         layer
                             .nodes
@@ -9662,7 +10071,7 @@ impl<M: TextEngine> Core<M> {
                             .map(|(i, &n)| (AnimationProp::CanvasArg(i as u16), n)),
                     );
                 }
-                if let Some(component) = &node.component {
+                if let Some(component) = &node.rare().component {
                     bindings.extend(
                         component
                             .bound
@@ -9670,7 +10079,7 @@ impl<M: TextEngine> Core<M> {
                             .map(|&(s, n)| (AnimationProp::ComponentSlot(s), n)),
                     );
                 }
-                if let Some(component) = &node.component
+                if let Some(component) = &node.rare().component
                     && component.slots_changed.replace(false)
                 {
                     self.mount.push(MountItem::ComponentPropSlots {
@@ -9682,7 +10091,7 @@ impl<M: TextEngine> Core<M> {
                     .push(MountItem::AnimationBindings { id, bindings });
             }
             if flags & dirty::CANVAS != 0
-                && let Some(drawing) = &node.drawing
+                && let Some(drawing) = &node.rare().drawing
             {
                 if drawing.fit().is_some() {
                     // Its size comes with this round's layout.
@@ -9693,7 +10102,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             if flags & dirty::SHADER != 0
-                && let Some(shader) = &node.shader
+                && let Some(shader) = &node.rare().shader
             {
                 self.mount.push(MountItem::Shader {
                     id,
@@ -9701,7 +10110,7 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             if flags & dirty::PAN != 0 {
-                let mut values = node.gestures;
+                let mut values = node.rare().gestures;
                 if !node.pan_enabled {
                     values.pan_x = None;
                     values.pan_y = None;
@@ -9730,13 +10139,16 @@ impl<M: TextEngine> Core<M> {
             }
             if flags & dirty::COMPONENT != 0
                 && self.nodes[key as usize].kind == Kind::Native
-                && let Some(component) = self.nodes[key as usize].component.as_ref()
+                && let Some(component) = self.nodes[key as usize].rare().component.as_ref()
                 && component.name.is_none()
             {
                 log::warn!(target: "js", "a <native> element without `component`");
             }
             if flags & dirty::COMPONENT != 0
-                && let Some(component) = self.nodes[key as usize].component.as_mut()
+                && let Some(component) = self.nodes[key as usize]
+                    .rare
+                    .as_deref_mut()
+                    .and_then(|r| r.component.as_mut())
                 && !component.changed.is_empty()
             {
                 let changed = std::mem::take(&mut component.changed);
@@ -9762,7 +10174,7 @@ impl<M: TextEngine> Core<M> {
             }
             let node = &self.nodes[key as usize];
             if flags & dirty::NATIVE != 0
-                && let Some(control) = &node.control
+                && let Some(control) = &node.rare().control
             {
                 self.mount.push(MountItem::NativeProps {
                     id,
@@ -9821,7 +10233,7 @@ impl<M: TextEngine> Core<M> {
                         .or(class.and_then(|c| c.caret_color));
                     config.style = scaled(
                         self.inherited_text_style(key).inherit(&node.text_style),
-                        node.paragraph.font_multiplier(self.font_scale),
+                        node.rare().paragraph.font_multiplier(self.font_scale),
                     );
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
@@ -9931,7 +10343,7 @@ impl<M: TextEngine> Core<M> {
     fn sync_accent(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
         let accent = node.view_style.accent_color;
-        let Some(component) = node.component.as_mut() else {
+        let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };
         let value = accent.map(|Color(c)| crate::JsonValue::from(format!("#{c:08X}")));
@@ -9985,7 +10397,7 @@ impl<M: TextEngine> Core<M> {
             wrap: wrap_over(node, inherited.wrap),
             align: align.or(inherited.align),
             indent: self.own_indent(key).or(inherited.indent),
-            paint: match node.paint.as_deref() {
+            paint: match node.rare().paint.as_deref() {
                 Some(own) => own.inherit(&inherited.paint),
                 None => inherited.paint.clone(),
             },
@@ -9996,12 +10408,12 @@ impl<M: TextEngine> Core<M> {
     /// it passes on what it takes ([`Core::passed_on`]).
     fn passes_own(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        if node.paint.is_some()
+        if node.rare().paint.is_some()
             || node.class_props.as_deref().is_some_and(|c| {
                 c.no_wrap.is_some() || c.selectable.is_some() || c.selection_color.is_some()
             })
             || (!matches!(node.kind, Kind::Text | Kind::Input)
-                && node.paragraph.selection_color.is_some())
+                && node.rare().paragraph.selection_color.is_some())
         {
             return true;
         }
@@ -10099,7 +10511,7 @@ impl<M: TextEngine> Core<M> {
             // from the inside out passes through several).
             if old.color != new.color
                 && !node.color_queued
-                && (node.inline_style.reads_current_color()
+                && (node.rare().inline_style.reads_current_color()
                     || node
                         .classes
                         .as_ref()
@@ -10277,13 +10689,14 @@ impl<M: TextEngine> Core<M> {
             shadow: node.text_style.shadow(),
             selectable,
             selection_color: node
+                .rare()
                 .paragraph
                 .selection_color
                 .or(node.text_style.selection_color)
                 .or(highlight),
             ..AttributedText::default()
         };
-        let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let multiplier = node.rare().paragraph.font_multiplier(self.font_scale);
         let options = crate::TextOptions::default().indent(
             self.inherited_text_indent(key)
                 .map(|indent| indent * multiplier),
@@ -10297,6 +10710,8 @@ impl<M: TextEngine> Core<M> {
             next_baseline: 0,
         };
         self.collect_text(key, base, &mut text, &mut parts, false);
+        // Kept for as long as the block shows it: no room past its runs.
+        text.spans.shrink_to_fit();
         let TextAttachments {
             alignments,
             spacers,
@@ -10386,7 +10801,7 @@ impl<M: TextEngine> Core<M> {
             // only the text is mounted again. Attachments are placed by its
             // final layout, laid out again with the rest.
             let attachments =
-                !cx.alignments.is_empty() || !self.nodes[key as usize].attached.is_empty();
+                !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
             let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
             // A text sized by its style never resizes its box: no need to
             // typeset it to know.
@@ -10558,11 +10973,11 @@ impl<M: TextEngine> Core<M> {
     /// content's alignment. An empty one copies as nothing, as unset.
     fn attachment_copy_text(&self, key: Key) -> Option<&Arc<str>> {
         let node = &self.nodes[key as usize];
-        let copy = match &node.copy_text {
+        let copy = match &node.rare().copy_text {
             Some(copy) => Some(copy),
             None if self.components.renders.is_place(node.id) => self
                 .render_content(key)
-                .and_then(|content| self.nodes[content as usize].copy_text.as_ref()),
+                .and_then(|content| self.nodes[content as usize].rare().copy_text.as_ref()),
             None => None,
         };
         copy.filter(|c| !c.is_empty())
@@ -10691,11 +11106,15 @@ impl<M: TextEngine> Core<M> {
         let mut keys = Vec::new();
         self.attachments_of(key, &mut keys);
         let block = &self.nodes[key as usize];
-        if keys.is_empty() && block.attached.is_empty() {
+        if keys.is_empty() && block.rare().attached.is_empty() {
             return false;
         }
         let (block_id, created) = (block.id, block.created);
-        let old = std::mem::take(&mut self.nodes[key as usize].attached);
+        let old = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .map(|r| std::mem::take(&mut r.attached))
+            .unwrap_or_default();
         let mut inserted = false;
         for &a in &keys {
             let id = self.nodes[a as usize].id;
@@ -10740,7 +11159,8 @@ impl<M: TextEngine> Core<M> {
         }
         let ids: Vec<NodeId> = keys.iter().map(|&a| self.nodes[a as usize].id).collect();
         let has = !ids.is_empty();
-        self.nodes[key as usize].attached = if created { ids } else { Vec::new() };
+        self.nodes[key as usize]
+            .set_rare(if created { ids } else { Vec::new() }, |r| &mut r.attached);
         match (has, self.attachment_blocks.contains(&key)) {
             (true, false) => self.attachment_blocks.push(key),
             (false, true) => self.attachment_blocks.retain(|&k| k != key),
@@ -10758,7 +11178,7 @@ impl<M: TextEngine> Core<M> {
             let Some(node) = self.nodes.get(key as usize) else {
                 continue;
             };
-            let dirty = node.attached.iter().any(|&id| {
+            let dirty = node.rare().attached.iter().any(|&id| {
                 self.key(id).is_ok_and(|k| {
                     self.nodes[k as usize]
                         .layout
@@ -11044,6 +11464,13 @@ impl<M: TextEngine> Core<M> {
         self.header_heights != crate::NO_NATIVE_HEADER
     }
 
+    /// Whether the screen's native header draws a large title: only UIKit
+    /// has one. Elsewhere (Android) `headerLargeTitle` changes nothing and
+    /// the content stays below the opaque bar.
+    fn native_large_title(&self, screen: &ScreenConfig) -> bool {
+        screen.large_title && self.components.environment.os == crate::platform::Os::Ios
+    }
+
     /// The size of screen `key`: its stack's (`None` outside a stack).
     fn screen_size(&self, key: Key) -> Option<Size<Points>> {
         let parent = self.nodes[key as usize].parent;
@@ -11154,9 +11581,10 @@ impl<M: TextEngine> Core<M> {
                     return;
                 };
                 let c = &root.screen;
+                let large_title = self.native_large_title(c);
                 let measured = root
                     .header
-                    .filter(|_| !c.large_title && !c.header_transparent);
+                    .filter(|_| !large_title && !c.header_transparent);
                 let header = if !native_header {
                     drawn_header
                 } else if !c.header_visible {
@@ -11164,7 +11592,7 @@ impl<M: TextEngine> Core<M> {
                 } else if let Some(measured) = measured {
                     measured
                 } else {
-                    let bar = if c.large_title {
+                    let bar = if large_title {
                         self.header_heights.1
                     } else {
                         self.header_heights.0
@@ -11273,13 +11701,15 @@ impl<M: TextEngine> Core<M> {
                 // natively).
                 Kind::Screen
                     if native_header
-                        && (root.screen.header_transparent || root.screen.large_title) =>
+                        && (root.screen.header_transparent
+                            || self.native_large_title(&root.screen)) =>
                 {
                     0.0
                 }
                 _ => header,
             };
             let mut style = self.nodes[key as usize]
+                .rare()
                 .base_layout
                 .as_deref()
                 .cloned()
@@ -11609,10 +12039,8 @@ impl<M: TextEngine> Core<M> {
             let align_vertical = node.text_style.align_vertical.unwrap_or_default();
             let report_lines = node.events.contains(EventKind::TextLayout);
             // Shrinking stops at a tenth: smaller is unreadable anyway.
-            let fit = node
-                .paragraph
-                .fit
-                .then_some(node.paragraph.min_font_scale.max(0.1));
+            let paragraph = node.rare().paragraph;
+            let fit = paragraph.fit.then_some(paragraph.min_font_scale.max(0.1));
             let (id, created, Some(layout)) = (node.id, node.created, node.layout) else {
                 continue;
             };
@@ -11889,7 +12317,11 @@ impl<M: TextEngine> Core<M> {
                 points.retain(|_| indices.next().is_none_or(|i| !cx.spacers.contains(&i)));
             }
         }
-        let attached = std::mem::take(&mut self.nodes[key as usize].attached);
+        let attached = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .map(|r| std::mem::take(&mut r.attached))
+            .unwrap_or_default();
         for (i, &id) in attached.iter().enumerate() {
             let Ok(a) = self.key(id) else { continue };
             let Some(l) = self.nodes[a as usize].layout else {
@@ -11903,7 +12335,7 @@ impl<M: TextEngine> Core<M> {
             };
             self.set_frame(a, rect(x, y, size.width, size.height));
         }
-        self.nodes[key as usize].attached = attached;
+        self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
     }
 
     /// Emits the frame of `key` and its subtree (if changed).
@@ -11943,7 +12375,7 @@ impl<M: TextEngine> Core<M> {
         if hidden {
             self.layout.emitted(layout);
             self.nodes[key as usize].emitted = None;
-            if self.nodes[key as usize].follow.is_some() {
+            if self.nodes[key as usize].rare().follow.is_some() {
                 self.laid_follower(key, None, false, (0.0, 0.0));
             }
             self.set_frame(key, Bounds::default());
@@ -12049,7 +12481,7 @@ impl<M: TextEngine> Core<M> {
             frame.origin = self.overlay_origin(key, frame);
         }
         // A multiline input's bar: over it, laid out on its own.
-        let beside = self.nodes[key as usize].beside;
+        let beside = self.nodes[key as usize].rare().beside;
         if beside != NO_KEY {
             frame.origin = self.nodes[beside as usize].frame.origin;
         } else if self.nodes[key as usize].decoration {
@@ -12060,7 +12492,7 @@ impl<M: TextEngine> Core<M> {
             frame.origin.x.0 += offset.x;
             frame.origin.y.0 += offset.y;
         }
-        if self.nodes[key as usize].follow.is_some() {
+        if self.nodes[key as usize].rare().follow.is_some() {
             // Its frame along the main axis is the element's it follows,
             // laid out by now or not: placed once every frame is out.
             let column = self.layout.parent(layout).is_some_and(|p| {
@@ -12146,11 +12578,11 @@ impl<M: TextEngine> Core<M> {
         });
         let label = self.layout.labelled(layout);
         let node = &mut self.nodes[key as usize];
-        if node.cell_border == sides && node.cell_label == label {
+        if node.rare().cell_border == sides && node.rare().cell_label == label {
             return;
         }
-        node.cell_border = sides;
-        node.cell_label = label;
+        node.set_rare(sides, |r| &mut r.cell_border);
+        node.set_rare(label, |r| &mut r.cell_label);
         let id = node.id;
         let style = self.mounted_view_style(key);
         self.mount.push(MountItem::ViewStyle { id, style });
@@ -12206,7 +12638,7 @@ impl<M: TextEngine> Core<M> {
                 let style = self.mounted_view_style(key);
                 self.mount.push(MountItem::ViewStyle { id, style });
             }
-            if node.child_perspective.is_some() {
+            if node.rare().child_perspective.is_some() {
                 // Its center moved for its children.
                 let children = node.children.clone();
                 for c in children {
@@ -12218,7 +12650,12 @@ impl<M: TextEngine> Core<M> {
             }
             // A view box fits into the new size.
             let node = &self.nodes[key as usize];
-            if node.kind == Kind::Canvas && node.drawing.as_ref().is_some_and(|d| d.fit().is_some())
+            if node.kind == Kind::Canvas
+                && node
+                    .rare()
+                    .drawing
+                    .as_ref()
+                    .is_some_and(|d| d.fit().is_some())
             {
                 self.fitted_pending.push(key);
             }
@@ -12298,6 +12735,25 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+
+    /// The earliest index in `self.mount` where a newly issued `ScrollBy` for
+    /// `id` may be placed without overtaking an earlier counted scroll
+    /// (`ScrollBy` or `Command::ScrollTo`) already emitted for `id` in this batch.
+    pub(super) fn after_mounted_scroll(&self, id: NodeId) -> usize {
+        self.mount
+            .iter()
+            .rposition(|item| match item {
+                MountItem::Command {
+                    id: target,
+                    command: Command::ScrollTo { .. },
+                } => *target == id,
+                MountItem::ScrollBy { id: target, dx, dy } => {
+                    *target == id && (dx.0 != 0.0 || dy.0 != 0.0)
+                }
+                _ => false,
+            })
+            .map_or(0, |at| at + 1)
     }
 
     /// Measures rendered cells, keeps the visible content anchored, picks
@@ -12443,7 +12899,7 @@ impl<M: TextEngine> Core<M> {
                 .list
                 .as_mut()
                 .expect("list")
-                .set_outer(o.start, o.offset, o.viewport, o.max, o.settled),
+                .set_outer(o.start, o.offset, o.viewport, o.min, o.max, o.settled),
             None => false,
         };
         let node = &self.nodes[key as usize];
@@ -12533,6 +12989,16 @@ impl<M: TextEngine> Core<M> {
             }
             _ => (0.0, 0.0),
         };
+        let asked_instant = outer
+            .is_none()
+            .then(|| {
+                self.nodes[key as usize]
+                    .scroll
+                    .as_ref()
+                    .and_then(|s| s.asked)
+                    .and_then(|a| a.instant_target())
+            })
+            .flatten();
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
@@ -12545,6 +13011,12 @@ impl<M: TextEngine> Core<M> {
         let spliced = list.take_splice_anchor();
         anchor += spliced;
         let kept = anchor;
+        // Reconcile any queued instant outer scroll against this round's
+        // refreshed bounds before computing the window (e.g. a nested list
+        // truncated in the same commit that asked the outer list to jump).
+        if let Some(target) = asked_instant {
+            list.jump(list.clamped(target));
+        }
         // A row growing under its own layout animation (a reveal) moves
         // the end while its frames slide: a scroll to the new end would
         // land at once, ahead of them, so the list keeps its place.
@@ -12984,12 +13456,15 @@ impl<M: TextEngine> Core<M> {
         // Platforms clamp the offset to the content and the viewport:
         // scroll before the viewport grows or the content shrinks, and
         // after the content grows (a shrinking viewport's frame comes
-        // first anyway).
-        let frame_at = grew
+        // first anyway), without overtaking an earlier counted scroll for
+        // this view already emitted in this batch.
+        let frame_at = (grew && scroll_by.is_some())
             .then(|| {
-                self.mount
+                let after = self.after_mounted_scroll(id);
+                self.mount[after..]
                     .iter()
                     .position(|m| matches!(m, MountItem::Frame { id: f, .. } if *f == id))
+                    .map(|offset| after + offset)
             })
             .flatten();
         match (scroll_by, frame_at) {
@@ -14390,7 +14865,7 @@ fn disabling_changes(events: EventMask) -> bool {
 /// points (its block is right to left when `rtl`). Percentages, of no box
 /// a span has, count as none.
 fn span_padding(node: &Node, rtl: bool) -> (f32, f32) {
-    let Some(style) = node.base_layout.as_deref() else {
+    let Some(style) = node.rare().base_layout.as_deref() else {
         return (0.0, 0.0);
     };
     let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
@@ -14405,7 +14880,7 @@ fn span_padding(node: &Node, rtl: bool) -> (f32, f32) {
 /// a CSS inline box's): the line keeps its height. Percentages count as
 /// none.
 fn span_vertical_padding(node: &Node) -> (Points, Points) {
-    let Some(style) = node.base_layout.as_deref() else {
+    let Some(style) = node.rare().base_layout.as_deref() else {
         return (Points::ZERO, Points::ZERO);
     };
     let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
@@ -14638,14 +15113,24 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
     }
 }
 
+/// The empty text every text leaf starts with, shared: a nested run of
+/// text is a text leaf that never gets content of its own, and an empty
+/// text per leaf would stay allocated for each.
+fn empty_text() -> Arc<AttributedText> {
+    thread_local! {
+        static EMPTY: Arc<AttributedText> = Arc::default();
+    }
+    EMPTY.with(Arc::clone)
+}
+
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
 /// input measures like a text block holding its text or placeholder) their
 /// text, images their image, native components the size they report.
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
-            Arc::default(),
-        )))),
+        Kind::Text | Kind::Input => {
+            Some(LeafContext::Text(Box::new(TextContext::new(empty_text()))))
+        }
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,

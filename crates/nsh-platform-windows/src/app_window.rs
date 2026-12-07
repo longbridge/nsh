@@ -457,7 +457,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     let composed = resolved.transparent
-        || resolved.backdrop != Backdrop::None
+        || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
     let hwnd = match crate::window::create_app_window(
@@ -863,7 +863,9 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     };
     let attrs = crate::window::shell(window.hwnd).map(|s| s.attrs());
     let clear = window.composition.is_some()
-        && attrs.is_some_and(|a| a.transparent || a.backdrop != Backdrop::None);
+        && attrs.is_some_and(|a| {
+            a.transparent || crate::shell::system_backdrop(a.backdrop) != Backdrop::None
+        });
     if clear {
         Color::TRANSPARENT
     } else if crate::shell::dark(surface, window.hwnd) {

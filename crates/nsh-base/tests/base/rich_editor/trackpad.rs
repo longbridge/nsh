@@ -238,7 +238,7 @@ fn on_ios_the_trackpad_moves_the_caret_across_a_table_wider_than_the_editor() {
     let c1 = text_box(&app, "c1").origin.x;
     let c2 = (text_box(&app, "c2").origin.x - c1).0;
     let c5 = (text_box(&app, "c5").origin.x - c1).0;
-    assert!(!table_shows(&app.screen(), "c5"));
+    assert!(!table_shows(app.screen(), "c5"));
     trackpad(&mut app, "start", Some(START));
     trackpad(&mut app, "move", Some(moved(START, c5, 0.0)));
     see(&mut app, "Sel 28-28");

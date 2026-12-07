@@ -60,7 +60,8 @@
   (`nsh-platform-windows` `image.rs`; type-checked, not run): the same, posting back to the UI thread
   that asked with `UiThread::invoke`; WIC decodes and its scaler (Fant) shrinks to the bucket, the `image` crate for animations and what
   WIC cannot read; a `Frame` keeps its premultiplied BGRA pixels and makes its Direct2D bitmap when first drawn,
-  which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss replaces it);
+  which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss or `gfx::trim` replaces it);
+  `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
   SVG raster; each frame reserves two page-rounded stores at its actual CGImage row stride,

@@ -149,7 +149,12 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   port wrote its own.
 - Imported source directories and theme files outside the entry directory are watched too, using the last
   successful bundle's dependencies. The gallery and website demos share `examples/nsh-gallery-ui`; saving one of
-  its components or its theme rebuilds the app as saving a file inside the app does.
+  its components or its theme rebuilds the app as saving a file inside the app does. After a successful build,
+  `DevSession` filters file events against the bundle's recorded `watch_files` (plus app configuration `nsh.json` /
+  `nsh.lock` and `locales/` files, canonicalizing missing paths from their nearest existing ancestor so deletions of
+  imported files still rebuild) so unrelated scripts or test fixtures in the same directory do not reload the app.
+  After a build failure, filtering widens back to directory-level source matching so creating a missing imported
+  file recovers automatically.
 - Bytecode version negotiation: the client reports `BYTECODE_VERSION` in its handshake; on a mismatch the server sends JS source instead
   (an empty version, the web host's, asks for source without a warning).
 - Limits: hosts run the app on its own, without limits, unless `--limits` asks for an embedding app's
@@ -452,13 +457,20 @@ time, and no step or wait waits for them, as a browser's test runner does not wa
 (`MountSink::report`: an exception that escaped a callback, a bundle that did not load, a stopped VM; an asset's
 failure is the log's only). The model keeps inputs' text and edit count as platforms do: a value JS sets for fewer
 edits than were typed is dropped. `headless::StubNetwork` (routes by `"<METHOD> <URL>"`, `*` matching any text, others
-fail: a `StubResponse`, which may fail the request with `error` or come after `delay`, or a `StubHandler` that answers
+fail: a `StubResponse`, which may fail the request with `error`, come after `delay`, send its body in `parts`
+(each a `clock.at` on the network's clock, counted in `Awaited::on_clock`) and stay `open` (counted in
+`Awaited::held` until its task is cancelled or dropped with the app, so a step on a manual clock does not wait for
+it), or a `StubHandler` that answers
 through a `StubReply` whenever it likes) and `headless::MemoryStorage` (entries given up front) stand in for the
 device's services; `RecordingNetwork` keeps the requests a network gets. On a manual clock (`EngineConfig::clock`,
 `architecture.md` "Time") the driver moves the app's time: the engine's frame requests set a flag instead of waking a
 sleeping thread, and while it is set or a native animation that ends by itself runs, every wait (`pump`) takes a frame at once
 (`Headless::frame`: `advance_clock` by a frame's time, the frame, the animator's tick on the clock's time); `wait`,
-a long press's hold and scroll frames move the clock by their time; `run_for` / `fast_forward` / `set_system_time` are
+a long press's hold and scroll frames move the clock by their time, and before each frame of such a move
+(`Headless::elapse`) the driver waits for a stub route function's answer still owed (`Awaited::elsewhere`) and runs it
+at the clock's present time, so its `delay` and what it sets off count from the frame it was asked in, whatever the
+function's real time (`Headless::await_route_answers`; a function that holds its answer past the 2 s settle limit is
+waited for once per move); `run_for` / `fast_forward` / `set_system_time` are
 the test's (`app.clock`); after `pause_clock` (`app.clock.pause()`, `Headless.clock_paused`) only those and gestures
 move it: `wants_frames` is false, so neither settling nor `pump` runs a frame, `wait` passes real time, and
 `wait_until` / `next_frame` / `quiet` wait in real time; `fast_forward` then delivers a wanted frame once, at its time; a loop that never ends takes no frames of its own (it would move the clock for as long as
@@ -468,9 +480,13 @@ responses back as the clock's alarms. A step settles without waiting for quiet (
 queues more (a task's wake, a response answered at once), then answer, after the batches of what ran, whether it is
 idle (nothing left queued or due now, no request in flight); the step returns once that answer is idle, the batches
 applied brought none, and no frame is wanted. While a request is in flight (its answer comes from another thread: a
-handler, the test's JS) or work keeps coming, it waits for 100 ms of quiet as on the system's clock. Work the app hands
-to other threads that has not woken the engine yet (file I/O, a task awaiting a thread) is not waited for: `waitFor`
-waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock a frame at a time
+handler, the test's JS) or work keeps coming, it waits for 100 ms of quiet as on the system's clock. A bundled file
+the engine is reading (`fetch("asset:/…")`, read on the blocking pool; the flush's answer says so, `Net::reading`)
+ends by itself in real time: the step waits for it, by the 2 s settle limit at most, and neither the quiet window nor
+a stub network whose answers all wait for the clock or are held open ends the step before it lands. Work the app
+hands to other threads that has not woken the engine yet (the app's own file I/O, a task awaiting a thread) is not
+waited for: `waitFor` waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock
+a frame at a time
 (`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
 bring (such as a route's JS function) 1 ms of real time to arrive. Once the clock has moved by the timeout, it waits
 for the rest of that real-time deadline for work from outside the app. The 2 s settle limits stay, `waitFor` timeouts
@@ -577,7 +593,11 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
 - It writes an entry for the file in `<app>/.nsh/test/` that imports it and then calls `run` of the internal set
   `nsh/test/runner`, at the file's path in the app (`src/core/typing.test.ts` → `src/core/typing.test.ts.run.js`;
   in a `TestRun::work_dir` outside the app, below the nearest directory holding both, or one named by a hash of the
-  file's directory: `run.rs` `entry_path`), so parallel runs of same-named files never share one; it builds it
+  file's directory: `run.rs` `entry_path`), so parallel runs of same-named files never share one. Before `run` (and
+  after the file's top level, which its import runs first), the entry makes the VM's `performance.now()` read
+  `nsh/test/runner`'s `performanceNow` (`Session::performance_now`: the newest open app's manual clock since the app
+  started, its own `performance.now()`; on a host, `--target`, the headless-only error), falling back to the system's;
+  `Date` and `performance`'s other members, `timeOrigin` included, stay the system's. It builds it
   through `TestRun::compile` (`Entry::TestFile`: the app's sets plus `nsh_testing::test_sets()`). The file's source
   map gets its sources relative to the current directory, so failures name `App.test.tsx:12:5`.
 - The test file runs on an engine of its own (the VM). As it loads, `test`, `describe`, the hooks and the variants
@@ -639,7 +659,7 @@ holds; with `--trace` that is the headless trace of the app: every batch under i
 An app this command line serves runs in its process (`TestRun::compile` builds with the CLI's sets). An app with Rust
 crates of its own runs in its headless runner (`.nsh/rust/test`, `nsh_testing::runner`, `runner.rs`), which links the
 app's crates and `nsh-testing` without its feature `bundle`: no bundler. `nsh` starts it with a `TestRequest` (JSON) as
-its argument, the protocol version and `BYTECODE_VERSION` checked; the runner's `TestRun::compile` asks `nsh` to build
+its argument. The runner checks protocol version 5 and `BYTECODE_VERSION`. Its `TestRun::compile` asks `nsh` to build
 each entry (`RunnerMessage::Build` on its stderr, one JSON line), `nsh` writes the bytecode and source map into
 `.nsh/test/build` and answers with a `Reply` on the runner's stdin, or `Reply::Root` for a Rust app's `nsh.json` (or its
 directory): the runner then makes the app's root (`app_root()`), so `open(".")` starts a Rust app. Results, file
@@ -649,6 +669,10 @@ the development hosts built with its crates (`runtime::test_host`, `test_web`, `
 runners have no dev server client). A Rust app's hosts know its root (the platforms' `set_root`, Android's `root!`, the
 web runtime's `rust_app!`); for its `nsh.json` the test session's server publishes no bundle but
 `DevServer::publish_root` (`ServerMessage::Root`, after the test's setup), and the host runs the root.
+
+For `--coverage`, `TestRequest.coverage_root` gives the absolute app directory to use for source paths.
+The runner sends a `RunnerMessage::Coverage` snapshot when a test or app VM retires. The CLI merges the snapshots
+and writes `.nsh/coverage/lcov.info` after the test summary, even if a runner exits with an error.
 
 `--trace` on a real platform is the host's: the test's setup says so (`DevServer::set_test_trace`,
 `ServerMessage::TestSetup`'s `trace`), the host's engine runs with `EngineConfig::trace` (`Model::set_up_engine`), so
@@ -1254,6 +1278,18 @@ them itself: Cargo passes a dependency's `rustc-link-arg` to that package's own 
 binary that links it. The declarations are read once per workspace and set of triples, and again when
 a development session restarts (`module_meta::clear_cache`); a failed reading fails the build rather
 than linking without what a crate needs.
+
+For iOS Simulator triples (`aarch64-apple-ios-sim` and `x86_64-apple-ios`, never physical iOS devices
+or Mac Catalyst), `RustApp::build_with` also writes `simulator.xcent` beside the generated `build.rs`
+and links it into Mach-O `__TEXT,__entitlements` via `-Xlinker -sectcreate`, matching Xcode's simulated
+entitlements. The plist unifies `application-identifier` (`FAKETEAMID.<bundle_id>`), default or merged
+`keychain-access-groups`, `nsh.json` `ios.entitlements` (and crate `ios.entitlements` plus `links`
+associated domains for packaged apps), so Rust crates and `nshm` using Apple Keychain work without
+`-34018` (`errSecMissingEntitlement`). Because the unified entitlements live in `__TEXT,__entitlements`,
+`nsh run` and `nsh package --target ios-simulator` ad-hoc sign `RustApp`-linked simulator bundles
+without `codesign --entitlements`, avoiding both split-brain entitlements and Apple Silicon AMFI
+launch rejections on restricted keys. Prebuilt pure-TSX simulator binaries (which have no app Rust
+code and cannot call Keychain directly) continue using the prebuilt runtime and ad-hoc signing.
 
 ## Finding the runtimes
 

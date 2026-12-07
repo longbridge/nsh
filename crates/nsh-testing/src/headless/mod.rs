@@ -756,7 +756,9 @@ impl Headless {
 
     /// The step `clock.runFor(<ms>)`: moves the app's manual clock by
     /// `time`, a display frame at a time (timers, frames and native
-    /// animations run as they come due), then settles. A paused clock
+    /// animations run as they come due), then settles. Before each frame
+    /// it waits for a stub route function's answer still owed and runs it
+    /// at the present time ([`Headless::await_route_answers`]). A paused clock
     /// ([`Headless::pause_clock`]) stays paused, with a frame the app asks
     /// for after it waiting for the next move.
     pub fn run_for(&mut self, time: Duration) -> Result<(), String> {
@@ -905,19 +907,25 @@ impl Headless {
     }
 
     /// [`Headless::flush`], also with when the engine's next timer is due
-    /// ([`EngineControl::flush_until_due`]).
-    fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>) {
+    /// and whether it is at work of its own: reading a bundled file
+    /// ([`EngineControl::flush_until_due`]), or not done by `deadline`.
+    fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>, bool) {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.engine.control().flush_until_due(move |idle, due| {
-            let _ = tx.send((idle, due));
-        });
+        self.engine
+            .control()
+            .flush_until_due(move |idle, due, reading| {
+                let _ = tx.send((idle, due, reading));
+            });
         match rx.recv_deadline(deadline) {
             Ok(answer) => answer,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None),
+            // Still running what it was sent: work of its own, which a
+            // manual clock's wait doesn't take for quiet (its limit ends
+            // the wait).
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None, true),
             // A gone engine sends nothing more.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.await_stop();
-                (true, None)
+                (true, None, false)
             }
         }
     }
@@ -1001,11 +1009,47 @@ impl Headless {
             return;
         }
         let end = self.clock.now() + time;
+        let mut patient = true;
         while !self.exited && !self.clock_failed() && self.clock.now() < end {
+            // A route function's answer to a request made in the last frame
+            // runs before the clock moves on, however long the function
+            // takes in real time (`SETTLE` at most, once per move).
+            patient = patient && self.await_route_answers(Instant::now() + SETTLE);
             let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
             self.frame(by);
             self.drain();
         }
+    }
+
+    /// On a manual clock, holds the clock while a stub route's function is
+    /// still working out an answer, then runs the answers at the clock's
+    /// present time: a move never passes a request whose answer is on its
+    /// way, so what the answer sets off (its own `delay` included) counts
+    /// from the frame it was asked in, not from how far the clock got
+    /// meanwhile. False when the answers didn't all come by `deadline` (a
+    /// function that holds its answer): the caller then waits for no
+    /// answer, that one or a later request's, for the rest of its move.
+    fn await_route_answers(&mut self, deadline: Instant) -> bool {
+        if !self.stub.as_ref().is_some_and(|(a, _)| a.elsewhere()) {
+            return true;
+        }
+        let Some((awaited, wake)) = self.stub.clone() else {
+            return true;
+        };
+        while awaited.elsewhere() && !self.exited && !self.engine_stopped() {
+            crossbeam_channel::select_biased! {
+                recv(self.errors) -> error => match error {
+                    // Kept for the step's check; the answer is still owed.
+                    Ok(error) => self.seen.push(error),
+                    Err(_) => return true,
+                },
+                recv(wake) -> _ => {}
+                default(deadline.saturating_duration_since(Instant::now())) => return false,
+            }
+        }
+        self.flush(Instant::now() + SETTLE);
+        self.drain();
+        true
     }
 
     /// The embedding app's channel with the app (`nsh/host`): its launch
@@ -1395,6 +1439,7 @@ impl Headless {
         self.modals_presented(before);
         self.modals_closed();
         self.leave_covered_pages();
+        self.leave_disabled_views();
         self.exited |= batch.items.iter().any(|item| {
             matches!(
                 item,
@@ -1413,6 +1458,10 @@ impl Headless {
                     id,
                     command: Command::InsertText(text),
                 } => self.insert_text(*id, text),
+                MountItem::Command {
+                    id,
+                    command: Command::CommitComposition,
+                } => self.commit_composition(*id),
                 MountItem::Command {
                     id,
                     command: Command::ClearSelection,
@@ -1809,9 +1858,11 @@ impl Headless {
     /// it): false if the limit ended it. Idle is asked, not waited for:
     /// the engine ran everything sent to it and due now, its batches came
     /// and were applied, it wants no frame and no native animation that
-    /// ends by itself runs. While a request is in flight (its answer comes
-    /// from elsewhere) or work keeps coming, it waits for the batches to
-    /// stop for [`QUIET`], as on the system's clock.
+    /// ends by itself runs. While the engine reads a bundled file, which
+    /// ends by itself in real time, it waits for the read, `limit` at most.
+    /// While a request is in flight (its answer comes from elsewhere) or
+    /// work keeps coming, it waits for the batches to stop for [`QUIET`],
+    /// as on the system's clock.
     fn idle_on_manual_clock(&mut self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         let clock_end = self.clock.now() + limit;
@@ -1829,7 +1880,8 @@ impl Headless {
             }
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
-            let idle = self.flush(end);
+            let routes_answered = self.stub.as_ref().map(|(a, _)| a.answered());
+            let (idle, _, own_work) = self.flush_until_due(end);
             self.drain();
             // An animation that ended in the drain was reported after the
             // engine said it was idle: the next flush runs what its end
@@ -1849,11 +1901,26 @@ impl Headless {
                 }
                 return true;
             }
-            // The stub network's answers all wait for the clock to move:
-            // waiting in real time brings none of them.
+            // A bundled file being read (or a flush not answered yet) ends
+            // by itself, and what it sets off may draw nothing: the engine
+            // is asked again a frame on.
+            if own_work {
+                match self.pump((Instant::now() + FRAME).min(end)) {
+                    Pumped::Batch | Pumped::Timeout => continue,
+                    Pumped::Error | Pumped::Exited => return true,
+                }
+            }
+            // The stub network's answers all wait for the clock to move, or
+            // are held open: waiting in real time brings none of them.
             if self.host.calls_in_flight() == 0
-                && self.stub.as_ref().is_some_and(|(a, _)| a.only_on_clock())
+                && let Some((awaited, _)) = &self.stub
+                && awaited.none_in_real_time()
             {
+                // A route function's answer that came after the flush waits
+                // on the engine's queue: the next flush runs it.
+                if Some(awaited.answered()) != routes_answered {
+                    continue;
+                }
                 return true;
             }
             // What comes from elsewhere comes in real time.
@@ -1913,7 +1980,7 @@ impl Headless {
             }
             let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
-            let (idle, due) = self.flush_until_due(end);
+            let (idle, due, _) = self.flush_until_due(end);
             self.drain();
             if self.applied != applied || !self.errors.is_empty() {
                 last = Instant::now();
@@ -2236,7 +2303,7 @@ impl Headless {
     }
 
     /// The step `wait(<ms>)`: applies batches for `time` (timers and
-    /// animations run). On a paused clock the time is real time only
+    /// animations run; on a manual clock, as `clock.runFor` moves it). On a paused clock the time is real time only
     /// ([`Headless::pause_clock`]).
     pub fn wait(&mut self, time: Duration) -> Result<(), String> {
         self.step(format!("wait({})", time.as_millis()));
@@ -2851,6 +2918,30 @@ impl Headless {
         self.report_edit(id, payload);
     }
 
+    /// `commitComposition`: what input `id` composes goes into its text as
+    /// the user's commit (one `onChange`), then the composition ends. A
+    /// value the app set while it composed stays instead, as the platforms
+    /// apply such a value at the composition's end, in place of what was
+    /// composed.
+    fn commit_composition(&mut self, id: NodeId) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        let Some(composed) = input.composition.clone() else {
+            return;
+        };
+        if !input.valued_while_composing {
+            input.text.push_str(&composed);
+            input.count += 1;
+            let payload = EventPayload::Text {
+                text: input.text.clone(),
+                count: input.count,
+            };
+            self.report_edit(id, payload);
+        }
+        self.set_composition(id, None);
+    }
+
     /// The step `submit(<selector>)`: the return key in the input
     /// `selector` names, as its `submitBehavior` says: `onSubmit`
     /// (and the focus leaves it, by default in a single line), or a line
@@ -2899,6 +2990,7 @@ impl Headless {
             ),
         ]);
         input.composition = marked;
+        input.valued_while_composing = false;
         self.engine.control().input_composing(id, shown);
         self.send(id, EventKind::CompositionChange, payload);
     }
@@ -3905,12 +3997,21 @@ mod tests {
 
     /// `Fetcher` on a manual clock, its requests answered by `route`.
     fn fetcher_on_stub(route: StubRoute) -> Headless {
+        on_stub::<Fetcher>(route)
+    }
+
+    /// `Root` on a manual clock, its requests to `https://api.test/x`
+    /// answered by `route`.
+    fn on_stub<Root: nsh_core::element::Component>(route: StubRoute) -> Headless
+    where
+        Root::Props: Default,
+    {
         let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
         let network = Arc::new(
             StubNetwork::new([("GET https://api.test/x".to_owned(), route)])
                 .with_clock(clock.clone()),
         );
-        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        let mut config = EngineConfig::new(crate::windowed_root::<Root>());
         config.clock = clock;
         config.network = Some(network.clone());
         let mut app = Headless::start(config).unwrap();
@@ -3966,6 +4067,186 @@ mod tests {
         assert!(took < QUIET * STEPS / 2, "{took:?}");
     }
 
+    /// A press that fetches `https://api.test/slow`, and one that fetches
+    /// `https://api.test/fast` and counts its answers.
+    #[component]
+    fn SlowAndFast() -> impl IntoElement {
+        let fast = signal(0u32);
+        view()
+            .child(text(move || format!("Fast: {}", fast.get())))
+            .child(
+                view()
+                    .on_press(|| {
+                        spawn(async {
+                            let _ = nsh_core::element::fetch("https://api.test/slow").await;
+                        });
+                    })
+                    .child(text("Slow")),
+            )
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            if nsh_core::element::fetch("https://api.test/fast")
+                                .await
+                                .is_ok()
+                            {
+                                fast.update(|n| *n += 1);
+                            }
+                        });
+                    })
+                    .child(text("Fast")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_runs_a_route_function_answer_that_lands_beside_its_flush() {
+        const STEPS: u32 = 100;
+        let tries = AtomicUsize::new(0);
+        let handler: StubHandler = Arc::new(move |_request, reply: StubReply| {
+            // Answered from another thread after 0 to 90 µs of real
+            // time. The race is between that thread and the step's
+            // flush, so only a real delay can put an answer inside the
+            // flush or just after it; stepping through the range lands
+            // some of the answers there.
+            let spin = tries.fetch_add(1, Ordering::SeqCst) % 10;
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_micros(10 * spin as u64);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                reply.send(StubResponse::default());
+            });
+        });
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([
+                (
+                    "GET https://api.test/slow".to_owned(),
+                    StubRoute::Response(StubResponse {
+                        delay: Duration::from_secs(60),
+                        ..StubResponse::default()
+                    }),
+                ),
+                (
+                    "GET https://api.test/fast".to_owned(),
+                    StubRoute::Handler(handler),
+                ),
+            ])
+            .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<SlowAndFast>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        // Its answer waits on the clock for the whole test.
+        app.press("Slow").unwrap();
+        let mut early = Vec::new();
+        for step in 1..=STEPS {
+            app.press("Fast").unwrap();
+            if !app.shows(&format!("Fast: {step}")) {
+                early.push(step);
+                app.wait_for(&format!("Fast: {step}")).unwrap();
+            }
+        }
+        assert!(
+            early.is_empty(),
+            "steps that ended before their answer ran: {early:?}"
+        );
+    }
+
+    /// A press that waits 100 ms, fetches `https://api.test/x`, then shows
+    /// "followed" 200 ms after the answer.
+    #[component]
+    fn TimedFetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            timer(Duration::from_millis(100)).await;
+                            let _ = nsh_core::element::fetch("https://api.test/x").await;
+                            status.set("answered".to_owned());
+                            timer(Duration::from_millis(200)).await;
+                            status.set("followed".to_owned());
+                        });
+                    })
+                    .child(text("Go")),
+            )
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_move_waits_for_a_route_function_answer() {
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, in more real time than the move's
+            // remaining frames take to run (the neighbouring tests' 5 ms
+            // would let them race).
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                reply.send(StubResponse::default());
+            });
+        });
+        let mut app = on_stub::<TimedFetcher>(StubRoute::Handler(handler));
+        app.press("Go").unwrap();
+        // The request goes in the frame ending at about 112 ms and its
+        // answer runs there: the follow-up is due at about 312 ms, inside
+        // the move.
+        app.run_for(Duration::from_millis(400)).unwrap();
+        assert!(app.shows("Status: followed"), "{:?}", app.screen().texts());
+    }
+
+    /// A response that sends its body and stays open.
+    fn held_open() -> StubResponse {
+        StubResponse {
+            body: b"first".to_vec(),
+            parts: vec![(Duration::from_millis(100), b"second".to_vec())],
+            open: true,
+            ..StubResponse::default()
+        }
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_does_not_wait_for_a_response_held_open() {
+        const STEPS: u32 = 20;
+        let mut app = fetcher_on_stub(StubRoute::Response(held_open()));
+        app.press("Go").unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        let started = Instant::now();
+        for _ in 0..STEPS {
+            app.press("Noop").unwrap();
+        }
+        // Its parts came; waiting in real time brings nothing more, so no
+        // step waits for a quiet window.
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn a_response_held_open_closes_with_its_app() {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([("GET https://api.test/x".to_owned(), held_open())])
+                .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        app.press("Go").unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        // Its parts came, and only the open response is owed.
+        assert!(network.awaited.none_in_real_time());
+        drop(app);
+        assert!(!network.awaited.none_in_real_time());
+    }
+
     /// An avatar that falls back to initials when its picture fails, and a
     /// logo whose `src` a press changes.
     #[component]
@@ -4014,6 +4295,123 @@ mod tests {
         assert!(app.shows("logo failed: false"));
         app.press("Switch").unwrap();
         app.wait_for("text:logo failed: true").unwrap();
+    }
+
+    /// A press that, 10 ms later, reads the bundled `asset:/data.txt` and
+    /// shows it (the timer lets the press's step end before the read
+    /// starts), and one that fetches `https://api.test/x`.
+    #[component]
+    fn Reader() -> impl IntoElement {
+        let file = signal(String::from("unread"));
+        view()
+            .child(text(move || format!("File: {}", file.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            timer(Duration::from_millis(10)).await;
+                            let read = nsh_core::element::fetch("asset:/data.txt").await;
+                            file.set(read.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Read")),
+            )
+            .child(
+                view()
+                    .on_press(|| {
+                        spawn(async {
+                            let _ = nsh_core::element::fetch("https://api.test/x").await;
+                        });
+                    })
+                    .child(text("Go")),
+            )
+    }
+
+    /// Bundled files whose `data.txt` reads `loaded` once the sender paired
+    /// with the receiver sends, and fails once that sender is dropped.
+    struct HeldAssets(crossbeam_channel::Receiver<()>);
+
+    impl nsh_engine::Assets for HeldAssets {
+        fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+            if !uri.ends_with("data.txt") {
+                return Err(format!("{uri}: no such file"));
+            }
+            self.0.recv().map_err(|_| "never read".to_owned())?;
+            Ok(b"loaded".to_vec())
+        }
+    }
+
+    /// `Reader` on a manual clock with its `data.txt` held, with no
+    /// network stack or with one whose answers to `https://api.test/x` come
+    /// a minute later on the clock; and the sender that lets the file be
+    /// read. Bind them as `(app, release)`: `release` drops first, so a
+    /// failing test ends the read it holds.
+    fn reader_with_held_file(network: bool) -> (Headless, crossbeam_channel::Sender<()>) {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let (release, held) = crossbeam_channel::bounded(1);
+        let mut config = EngineConfig::new(crate::windowed_root::<Reader>());
+        config.clock = clock.clone();
+        config.assets = Some(Arc::new(HeldAssets(held)));
+        let stub = network.then(|| {
+            Arc::new(
+                StubNetwork::new([(
+                    "GET https://api.test/x".to_owned(),
+                    StubResponse {
+                        delay: Duration::from_secs(60),
+                        ..StubResponse::default()
+                    },
+                )])
+                .with_clock(clock),
+            )
+        });
+        config.network = stub
+            .clone()
+            .map(|stub| stub as Arc<dyn nsh_engine::Network>);
+        let mut app = Headless::start(config).unwrap();
+        if let Some(stub) = &stub {
+            app.watch_stub(stub);
+        }
+        app.first_render().unwrap();
+        (app, release)
+    }
+
+    /// Starts `Reader`'s read of its file (held until `release` lets it),
+    /// checks that a step's wait does not call the app done meanwhile,
+    /// then lets the file be read: the wait ends with it shown.
+    fn wait_for_held_read(app: &mut Headless, release: &crossbeam_channel::Sender<()>) {
+        app.press("Read").unwrap();
+        app.elapse(Duration::from_millis(10));
+        assert!(
+            !app.idle_on_manual_clock(Duration::from_millis(500)),
+            "a wait called the app done while it read a file: {:?}",
+            app.screen().texts()
+        );
+        assert!(app.shows("File: unread"), "{:?}", app.screen().texts());
+        release.send(()).unwrap();
+        assert!(app.idle_on_manual_clock(SETTLE));
+        assert!(app.shows("File: loaded"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_waits_for_a_bundled_file_being_read() {
+        let (mut app, release) = reader_with_held_file(true);
+        wait_for_held_read(&mut app, &release);
+    }
+
+    #[test]
+    fn a_bundled_file_read_with_no_network_stack_ends() {
+        let (mut app, release) = reader_with_held_file(false);
+        wait_for_held_read(&mut app, &release);
+        // The read is over: the engine waits on nothing.
+        assert!(app.flush(Instant::now() + SETTLE));
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_response_due_on_the_clock_does_not_end_a_read() {
+        let (mut app, release) = reader_with_held_file(true);
+        // A request whose answer waits for the clock stays open throughout.
+        app.press("Go").unwrap();
+        wait_for_held_read(&mut app, &release);
     }
 
     /// Opens a page or a help address and shows whether it opened.
@@ -4912,6 +5310,161 @@ mod tests {
         assert_eq!(focus(&app), Some(last));
         app.press_key("shift+tab").unwrap();
         assert_eq!(focus(&app), Some(first));
+    }
+
+    /// A region with a button and an input between two buttons; `d`
+    /// toggles the region's `disabled`, `f`/`g` call `focus()` on the
+    /// input and the button in it, `a` mounts an `autoFocus` input in it.
+    #[component]
+    fn DisabledRegion() -> impl IntoElement {
+        let off = signal(false);
+        let late = signal(false);
+        let presses = signal(0_u32);
+        let field = element_ref();
+        let inner = element_ref();
+        on_key("f1", move |_| off.update(|d| *d = !*d));
+        on_key("f2", move |_| field.focus());
+        on_key("f3", move |_| inner.focus());
+        on_key("f4", move |_| late.set(true));
+        let dialog = signal(false);
+        let focuses = signal(0_u32);
+        on_key("f5", move |_| dialog.set(true));
+        view()
+            .flex_1()
+            .child(text(move || format!("focuses {}", focuses.get())))
+            .child(text(move || format!("presses {}", presses.get())))
+            .child(
+                view()
+                    .test_id("before")
+                    .on_press(move || {})
+                    .child(text("before")),
+            )
+            .child(
+                view()
+                    .test_id("region")
+                    .disabled(move || off.get())
+                    .child(
+                        view()
+                            .test_id("inner")
+                            .element_ref(&inner)
+                            .on_press(move || presses.update(|n| *n += 1))
+                            .child(text("inner")),
+                    )
+                    .child(
+                        input()
+                            .test_id("field")
+                            .element_ref(&field)
+                            .on_focus(move |_: &()| focuses.update(|n| *n += 1)),
+                    )
+                    .child(dynamic(move || {
+                        late.get().then(|| input().test_id("late").auto_focus(true))
+                    })),
+            )
+            .child(
+                view()
+                    .test_id("after")
+                    .on_press(move || {})
+                    .child(text("after")),
+            )
+            .child(dynamic(move || {
+                dialog.get().then(|| {
+                    nsh_base::dialog()
+                        .close_on_escape(true)
+                        .on_close(move || dialog.set(false))
+                        .child(view().test_id("ok").on_press(move || {}).child(text("ok")))
+                })
+            }))
+    }
+
+    #[test]
+    fn focus_on_an_input_in_a_disabled_view_does_nothing() {
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let Pick::One(field) = app.screen().view(&Selector::parse("id:field").unwrap()) else {
+            panic!("one field");
+        };
+        app.press_key("f1").unwrap();
+        app.press_key("f2").unwrap();
+        assert_eq!(app.screen().focused(), None);
+        app.press_key("z").unwrap();
+        assert_eq!(app.screen().input(field).map(|i| i.text.as_str()), Some(""));
+        assert_eq!(app.screen().count("text:focuses 0"), Ok(1));
+    }
+
+    #[test]
+    fn a_closed_dialog_gives_no_focus_back_into_a_view_that_turned_disabled() {
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        app.press_key("f2").unwrap();
+        assert_eq!(app.screen().count("text:focuses 1"), Ok(1));
+        app.press_key("f5").unwrap();
+        app.wait_for("id:ok").unwrap();
+        app.press_key("f1").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:ok", Duration::from_secs(2)).unwrap();
+        // The input it would give the focus back to is in a disabled view:
+        // it hears no focus, and nothing takes it.
+        assert_eq!(app.screen().focused().or(app.screen().key_focus()), None);
+        assert_eq!(app.screen().count("text:focuses 1"), Ok(1));
+    }
+
+    #[test]
+    fn a_disabled_view_keeps_the_focus_out_of_its_subtree_as_a_fieldset() {
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let id = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap()) {
+            Pick::One(id) => id,
+            _ => panic!("{s} is shown"),
+        };
+        let (before, after) = (id(&app, "id:before"), id(&app, "id:after"));
+        let (inner, field) = (id(&app, "id:inner"), id(&app, "id:field"));
+        let focus = |app: &Headless| app.screen().focused().or(app.screen().key_focus());
+        let text = |app: &Headless, id| app.screen().input(id).map(|i| i.text.clone());
+        // Enabled: Tab goes through the region, `focus()` reaches the input.
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(inner));
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(field));
+        app.press_key("x").unwrap();
+        assert_eq!(text(&app, field).as_deref(), Some("x"));
+        // Turns disabled with the focus in the input: it leaves, and keys
+        // no longer edit it.
+        app.press_key("f1").unwrap();
+        assert_eq!(focus(&app), None);
+        app.press_key("y").unwrap();
+        assert_eq!(text(&app, field).as_deref(), Some("x"));
+        // Tab and Shift+Tab pass over the region.
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        app.press_key("tab").unwrap();
+        assert_eq!(focus(&app), Some(after));
+        app.press_key("shift+tab").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        // `focus()` on the input or the button inside does nothing.
+        app.press_key("f2").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        app.press_key("z").unwrap();
+        assert_eq!(text(&app, field).as_deref(), Some("x"));
+        app.press_key("f3").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        // An `autoFocus` input mounting inside takes no focus.
+        app.press_key("f4").unwrap();
+        app.wait_for("id:late").unwrap();
+        assert_eq!(focus(&app), Some(before));
+        // Enabled again: the controls take the focus.
+        app.press_key("f1").unwrap();
+        app.press_key("f2").unwrap();
+        assert_eq!(focus(&app), Some(field));
+        app.press_key("f3").unwrap();
+        assert_eq!(focus(&app), Some(inner));
+        // Turns disabled with the focus on the button inside: it leaves,
+        // and Enter presses nothing.
+        app.press_key("f1").unwrap();
+        assert_eq!(focus(&app), None);
+        app.press_key("return").unwrap();
+        assert_eq!(app.screen().count("text:presses 0"), Ok(1));
     }
 
     /// A page with two buttons and a dialog over it, open at first, with

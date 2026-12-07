@@ -242,9 +242,10 @@ define_class!(
         /// inserted as `pasteBehavior` says, within `maxLength`.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
-            if pasting(self.as_ref(), self.ivars()) {
-                if self.ivars().max_length.get().is_some() {
-                    paste_text(self.as_ref(), &objc2_ui_kit::UIPasteboard::generalPasteboard());
+            let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+            if pasting_from(self.as_ref(), self.ivars(), &board) {
+                if pastes_own_text(self.ivars(), &board) {
+                    paste_text(self.as_ref(), self.ivars(), &board);
                 } else {
                     // SAFETY: calling the superclass implementation.
                     let _: () = unsafe { msg_send![super(self), paste: sender] };
@@ -337,6 +338,15 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        /// UIKit's focus engine passes over an input inside a `disabled`
+        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        #[unsafe(method(canBecomeFocused))]
+        fn can_become_focused(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
+            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -523,9 +533,10 @@ define_class!(
         /// inserted as `pasteBehavior` says, within `maxLength`.
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
-            if pasting(self.as_ref(), self.ivars()) {
-                if self.ivars().max_length.get().is_some() {
-                    paste_text(self.as_ref(), &objc2_ui_kit::UIPasteboard::generalPasteboard());
+            let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
+            if pasting_from(self.as_ref(), self.ivars(), &board) {
+                if pastes_own_text(self.ivars(), &board) {
+                    paste_text(self.as_ref(), self.ivars(), &board);
                 } else {
                     // SAFETY: calling the superclass implementation.
                     let _: () = unsafe { msg_send![super(self), paste: sender] };
@@ -654,6 +665,15 @@ define_class!(
             }
         }
 
+        /// UIKit's focus engine passes over an input inside a `disabled`
+        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        #[unsafe(method(canBecomeFocused))]
+        fn can_become_focused(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
+            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+        }
+
         #[unsafe(method(didMoveToWindow))]
         fn did_move_to_window(&self) {
             // SAFETY: UIView's `didMoveToWindow`, on the main thread.
@@ -663,19 +683,9 @@ define_class!(
     }
 );
 
-/// A paste into input `view`: reports what the general pasteboard holds
-/// (`onPaste`) if the app listens; whether the input then inserts its text
-/// (the superclass's `paste:`). The pasteboard is read only here, on the
-/// user's paste.
-fn pasting(view: &UIView, ivars: &InputIvars) -> bool {
-    pasting_from(
-        view,
-        ivars,
-        &objc2_ui_kit::UIPasteboard::generalPasteboard(),
-    )
-}
-
-/// [`pasting`] from `board`.
+/// A paste into input `view` from `board`: reports what it holds
+/// (`onPaste`) if the app listens; whether the input then inserts its text.
+/// The pasteboard is read only here, on the user's paste.
 fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
     if ivars.paste_listens.get() {
         let paste = crate::system::pasted(board, ivars.paste_max_size.get());
@@ -683,6 +693,16 @@ fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPaste
     }
     // SAFETY: a plain getter (no paste notice).
     ivars.paste_inserts.get() && unsafe { board.hasStrings() }
+}
+
+/// Whether a paste from `board` inserts its text itself ([`paste_text`])
+/// rather than as the superclass's `paste:` does: within `maxLength`, and
+/// while the app listens to pastes and `board` holds a text file, whose text
+/// the superclass would insert though `onPaste` reported it as a file
+/// ([`crate::system::pasted_text`]).
+fn pastes_own_text(ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
+    ivars.max_length.get().is_some()
+        || ivars.paste_listens.get() && crate::system::holds_text_files(board)
 }
 
 /// A test's paste (`nsh test --target ios`): `content` on a pasteboard of
@@ -716,10 +736,41 @@ pub(crate) fn test_paste(
         set_items(&board, content);
     }
     if pasting_from(view, ivars, &board) {
-        paste_text(view, &board);
+        paste_text(view, ivars, &board);
     }
     // SAFETY: a plain getter; the test's pasteboard is not used again.
     objc2_ui_kit::UIPasteboard::removePasteboardWithName(&*unsafe { board.name() });
+    Ok(())
+}
+
+/// A test's input method (`nsh test --target ios`): composes `text` in the
+/// focused input as one does, marked text at the caret in place of what it
+/// composed (UITextInput's `setMarkedText:selectedRange:`), reported as the
+/// keyboard's edits are; an empty `text` ends the composition with nothing
+/// committed.
+#[cfg(feature = "dev")]
+pub(crate) fn test_compose(window: &objc2_ui_kit::UIWindow, text: &str) -> Result<(), String> {
+    let responder = crate::synth::first_responder(window).ok_or("no input has the focus")?;
+    let view: &UIView = if let Some(field) = responder.downcast_ref::<Field>() {
+        field.as_ref()
+    } else if let Some(area) = responder.downcast_ref::<Area>() {
+        area.as_ref()
+    } else {
+        return Err("no input of the app has the focus".into());
+    };
+    let marked = NSString::from_str(text);
+    // SAFETY: UITextField and UITextView adopt UITextInput, on the main
+    // thread, with a selection inside the marked text.
+    unsafe {
+        let _: () = msg_send![
+            view,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0)
+        ];
+        if text.is_empty() {
+            let _: () = msg_send![view, unmarkText];
+        }
+    }
     Ok(())
 }
 
@@ -834,13 +885,20 @@ fn set_providers(board: &objc2_ui_kit::UIPasteboard, content: &nsh_core::PasteEv
         unsafe { msg_send![board, setItemProviders: &*NSArray::from_retained_slice(&providers)] };
 }
 
-/// Pastes `board`'s text into input `view`, cut to what `maxLength` leaves
-/// room for between user-perceived characters ([`clip_chars`]), as a
-/// browser's `maxlength`. Not UIKit's `paste:`: a paste of it the delegate
-/// refuses leaves an undo step that crashes the app.
-fn paste_text(view: &UIView, board: &objc2_ui_kit::UIPasteboard) {
-    // SAFETY: a plain getter, read on the user's paste.
-    let (Some(text), Some((start, end))) = (unsafe { board.string() }, selection(view)) else {
+/// Pastes `board`'s text into input `view` (while the app listens to
+/// pastes, without its text files', which `onPaste` reported as files),
+/// cut to what `maxLength` leaves room for between user-perceived
+/// characters ([`clip_chars`]), as a browser's `maxlength`. Not UIKit's
+/// `paste:`: a paste of it the delegate refuses leaves an undo step that
+/// crashes the app.
+fn paste_text(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) {
+    let text = if ivars.paste_listens.get() {
+        crate::system::pasted_text(board)
+    } else {
+        // SAFETY: a plain getter, read on the user's paste.
+        unsafe { board.string() }
+    };
+    let (Some(text), Some((start, end))) = (text, selection(view)) else {
         return;
     };
     let range = NSRange::new(start as usize, (end - start) as usize);
@@ -1465,6 +1523,37 @@ impl Input {
         }
     }
 
+    /// `commitComposition`: ends the input method's composition. A value
+    /// JS wrote during it, based on every edit, is set now: setting the
+    /// text ends the marked text and the keyboard's session, and the
+    /// composition's end is returned to report. Otherwise the marked text
+    /// stays as text (UITextInput's `unmarkText`): UIKit reports it with a
+    /// change callback of its own after this turn, which ends the
+    /// composition (`Mounter::input_edited`). A value set before that
+    /// callback would be overwritten by the text UIKit puts back. A value
+    /// not based on every edit (a keyboard edit came after it) stays held
+    /// for that end, which decides on it as on any other.
+    pub(crate) fn commit_composition(&mut self) -> Option<(bool, String)> {
+        let marked = marked_text(self.editor_view()).is_some();
+        if !marked && self.composition.is_none() {
+            return None;
+        }
+        let (edits, current) = (self.count, self.text() == self.known);
+        if let Some((text, _)) = self
+            .pending
+            .take_if(|(_, count)| current && *count == edits)
+        {
+            self.composition = None;
+            self.set_text(&text);
+            return Some((false, String::new()));
+        }
+        if marked {
+            // SAFETY: UITextField and UITextView adopt UITextInput.
+            let _: () = unsafe { msg_send![self.editor_view(), unmarkText] };
+        }
+        None
+    }
+
     /// The view that edits (first responder).
     pub(crate) fn editor_view(&self) -> &UIView {
         match &self.editor {
@@ -1658,6 +1747,7 @@ impl Input {
         let reports = config.report_scroll;
         self.config = Some(config);
         self.sync_locale(false);
+        self.layout_placeholder();
         self.update_placeholder();
         if reload {
             self.reload_keyboard();
@@ -1827,7 +1917,7 @@ impl Input {
                 field.ivars().insets.set(insets);
                 field.setNeedsLayout();
             }
-            Editor::Area { view, placeholder } => {
+            Editor::Area { view, .. } => {
                 // At the content box, as every platform's editor is: the
                 // scroll view clips its text there, so text scrolled past
                 // it never shows in the padding or under the border. Its
@@ -1846,19 +1936,31 @@ impl Input {
                     bottom: 0.0,
                     right: 0.0,
                 });
-                let width = content.size.width.0 as CGFloat;
-                placeholder.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(width, content.size.height.0 as CGFloat),
-                ));
-                placeholder.sizeToFit();
-                let size = placeholder.frame().size;
-                placeholder.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(width, size.height),
-                ));
             }
         }
+        self.layout_placeholder();
+    }
+
+    /// Sizes the text area's placeholder to its words at the content box's
+    /// width. The words come with the configuration and the width with the
+    /// content box, in either order: a batch can lay an input out before it
+    /// configures it, and a text area that takes a line's place gets the
+    /// content box before its words.
+    fn layout_placeholder(&self) {
+        let Editor::Area { placeholder, .. } = &self.editor else {
+            return;
+        };
+        let width = self.content.size.width.0 as CGFloat;
+        placeholder.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, self.content.size.height.0 as CGFloat),
+        ));
+        placeholder.sizeToFit();
+        let size = placeholder.frame().size;
+        placeholder.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, size.height),
+        ));
     }
 
     /// Shows the text area's placeholder while it is empty.
@@ -2352,6 +2454,72 @@ mod tests {
         assert!(field.ivars().focus_when_shown.get());
     }
 
+    /// `commitComposition` with a value JS wrote while the field had an
+    /// edit not reported yet: the value is not set then, and stays held for
+    /// the composition's end, which applies it if JS saw every edit by then
+    /// rather than losing it.
+    #[test]
+    fn a_value_commit_composition_cannot_set_waits_for_the_compositions_end() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the test above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Never dropped, even by a failed assertion: dropping the mounter's
+        // cell waits for the main thread, which no test runs.
+        let target = std::mem::ManuallyDrop::new(EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        ));
+        let mut input = super::Input::new(mtm, 1, &target);
+        let Editor::Line(field) = &input.editor else {
+            unreachable!("a new input has a single line");
+        };
+        let field = field.clone();
+
+        // "hi ok" reported (one edit), "ok" composing; JS empties it.
+        input.set_text("hi ok");
+        input.count = 1;
+        assert_eq!(input.compose(Some("ok".into())), Some((true, "ok".into())));
+        assert!(!input.set_value("", 1));
+
+        // A change UIKit has not reported yet: the value is not set over it.
+        field.setText(Some(&NSString::from_str("hi okx")));
+        assert_eq!(input.commit_composition(), None);
+        assert_eq!(input.text(), "hi okx");
+
+        // The change is gone again before its callback, and the end finds
+        // the text JS knows: the held value applies there.
+        field.setText(Some(&NSString::from_str("hi ok")));
+        assert_eq!(input.compose(None), Some((false, String::new())));
+        assert_eq!(input.text(), "");
+        assert_eq!(input.known, "");
+    }
+
     #[cfg(feature = "js")]
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
@@ -2502,5 +2670,93 @@ mod tests {
         assert!(reports_trackpad(true, true));
         assert!(!reports_trackpad(true, false));
         assert!(!reports_trackpad(false, true));
+    }
+
+    /// A text area's placeholder is sized to its words at the content box's
+    /// width whichever comes first: a batch can lay an input out (its
+    /// content box) before it configures it (its placeholder). Sized only
+    /// with the content box, the placeholder had no words then, and stayed
+    /// zero points tall.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_area_placeholder_is_laid_out_with_its_words_and_its_content_box() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            MountBatch,
+            prelude::{IntoElement, component, view},
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the input and its views are made, used and dropped on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+        let placeholder_frame = |input: &Input| match &input.editor {
+            Editor::Area { placeholder, .. } => placeholder.frame(),
+            Editor::Line(_) => panic!("a multiline input has a text area"),
+        };
+        let content = Bounds::new(point(px(10.0), px(7.0)), size(px(200.0), px(24.0)));
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        config.placeholder = "Add a note (optional)".into();
+
+        // The content box, then the configuration.
+        let mut first = Input::new(mtm, 2, &target);
+        first.set_content(content);
+        first.configure(config.clone(), &target, mtm);
+        let content_first = placeholder_frame(&first);
+
+        // The configuration, then the content box.
+        let mut second = Input::new(mtm, 4, &target);
+        second.configure(config.clone(), &target, mtm);
+        second.set_content(content);
+        let config_first = placeholder_frame(&second);
+
+        // Longer words, wrapped at the content box's width.
+        config.placeholder = "Add a note (optional), one line after another".repeat(3);
+        first.configure(config, &target, mtm);
+        let wrapped = placeholder_frame(&first);
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop((first, second, target));
+        drop(engine);
+        if let Ok(bound) = Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(content_first.size.width, 200.0);
+        assert!(content_first.size.height > 0.0, "{content_first:?}");
+        assert_eq!(config_first, content_first);
+        assert_eq!(wrapped.size.width, 200.0);
+        assert!(
+            wrapped.size.height > content_first.size.height,
+            "{wrapped:?}"
+        );
     }
 }

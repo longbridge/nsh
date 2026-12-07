@@ -19,6 +19,8 @@ use std::{
 use nsh_core::{
     AccessibilityValue, PropertyValue, StyleDecl, StyleKey,
     element::{EventKind, EventPayload, Style},
+    keymap::Modifiers,
+    platform::Idiom,
     prelude::*,
 };
 use serde_json::Value;
@@ -174,9 +176,32 @@ fn handle_layer(rv: Rv) -> impl IntoElement {
         .child(super::touch::caret_handles(rv))
 }
 
+/// Where a mouse drag on a backend that reports the mouse as a finger
+/// (Mac Catalyst) began, in the root, and the modifiers held.
+type DragFrom = (Point<Points>, Modifiers);
+
 /// The content box: what presses and drags select in.
 fn content(rv: Rv) -> impl IntoElement {
     let desktop = is_desktop();
+    // Mac Catalyst runs the iOS backend, which reports the mouse (or the
+    // trackpad) as a finger: there a drag selects as the mouse's does on
+    // macOS, from where the button went down (#4414). Its presses stay a
+    // finger's taps (a click places the caret, a Shift+click extends).
+    // UIKit's Mac idiom is Catalyst's alone.
+    let mouse_drags = !desktop && (is_catalyst() || idiom() == Idiom::Mac);
+    // Where such a drag began and with which modifiers, from the moment it
+    // is claimed to its grant; and whether the responder is that drag
+    // (rather than a long press's sweep).
+    let drag_from: Rc<Cell<Option<DragFrom>>> = Rc::default();
+    let mouse_drag = Rc::new(Cell::new(false));
+    let (from_down, from_claim, from_grant) = (drag_from.clone(), drag_from.clone(), drag_from);
+    let (grant_mouse, move_mouse, up_mouse, end_mouse) = (
+        mouse_drag.clone(),
+        mouse_drag.clone(),
+        mouse_drag.clone(),
+        mouse_drag,
+    );
+    let move_claim = rv.clone();
     let (down, tap, mov, up, end) = (rv.clone(), rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let (long, lift, armed, sweep) = (rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let over = rv.clone();
@@ -208,7 +233,10 @@ fn content(rv: Rv) -> impl IntoElement {
             (true, EventPayload::Press(e)) if !down.on_checkbox(e.position) => {
                 down.press(e.position, e.page_position, e.modifiers, e.clicks.max(1))
             }
-            (false, _) => down.touch_down(),
+            (false, _) => {
+                from_down.set(None);
+                down.touch_down()
+            }
             _ => {}
         }
     })
@@ -264,31 +292,69 @@ fn content(rv: Rv) -> impl IntoElement {
         }
     }))
     .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
-        if !desktop && armed.sweep_armed() {
+        if desktop {
+            return;
+        }
+        if armed.sweep_armed() {
+            from_claim.set(None);
+            return request.claim();
+        }
+        // Catalyst's mouse, once it moved past a press's slop, as iOS's
+        // press fails then (a click that wobbles stays a click); not from a
+        // task's checkbox (as the desktop's claim on start).
+        let delta = request.event.gesture.delta;
+        if !mouse_drags || delta.x.0.hypot(delta.y.0) <= nsh_core::input::PRESS_SLOP.0 {
+            return;
+        }
+        let origin = request.event.gesture.origin;
+        let on_checkbox = move_claim.page_shift().is_some_and(|shift| {
+            move_claim.on_checkbox(Point::new(origin.x + shift.x, origin.y + shift.y))
+        });
+        if !on_checkbox {
+            from_claim.set(Some((origin, request.event.modifiers)));
             request.claim();
         }
     }))
     .keep_touches(true)
     .on_responder_grant(move |_: &ResponderEvent| {
-        if !desktop {
-            sweep.begin_sweep();
+        if desktop {
+            return;
+        }
+        // A claim refused leaves its origin behind: a long press's sweep
+        // still wins.
+        match from_grant.take().filter(|_| !sweep.sweep_armed()) {
+            // The mouse presses where its button went down, then drags.
+            Some((origin, modifiers)) => {
+                grant_mouse.set(true);
+                sweep.pointer_press(origin, modifiers);
+            }
+            None => {
+                grant_mouse.set(false);
+                sweep.begin_sweep();
+            }
         }
     })
-    .on_responder_move(move |e: &ResponderEvent| match desktop {
-        true => mov.drag_to(e.page),
-        false => mov.sweep_to(e.page),
-    })
-    .on_responder_release(move |_: &ResponderEvent| match desktop {
-        true => up.release(),
-        false => up.end_sweep(),
-    })
-    .on_responder_terminate(move |_: &ResponderEvent| match desktop {
-        true => {
-            end.cancel_table_press();
-            end.release()
-        }
-        false => end.end_sweep(),
-    })
+    .on_responder_move(
+        move |e: &ResponderEvent| match desktop || move_mouse.get() {
+            true => mov.drag_to(e.page),
+            false => mov.sweep_to(e.page),
+        },
+    )
+    .on_responder_release(
+        move |_: &ResponderEvent| match desktop || up_mouse.replace(false) {
+            true => up.release(),
+            false => up.end_sweep(),
+        },
+    )
+    .on_responder_terminate(
+        move |_: &ResponderEvent| match desktop || end_mouse.replace(false) {
+            true => {
+                end.cancel_table_press();
+                end.release()
+            }
+            false => end.end_sweep(),
+        },
+    )
     // Keep the intrinsic extent separate from the content box, whose
     // min-height fills the viewport. In particular, a parent must be able
     // to shrink an overestimated height and discover offscreen blocks
@@ -495,10 +561,16 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         let geo = rv.geo.borrow();
         block_pitches(&geo, items)
     };
-    let viewport = rv.viewport.get().height.0;
-    let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
-    let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
-    let bottom = rv.scroll_y.get().0 + viewport * (1.0 + OVERSCAN);
+    let size = rv.viewport.get();
+    let resizing = rv.window_resizing(size);
+    let viewport = if size.height.0 > 0.0 {
+        size.height.0
+    } else {
+        1000.0
+    };
+    let scroll_y = rv.scroll_y.get().0;
+    let top = scroll_y - viewport * OVERSCAN;
+    let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
     for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
@@ -511,7 +583,25 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         y += h;
     }
     let mut start = start.min(n.saturating_sub(1)) / WINDOW_STEP * WINDOW_STEP;
-    let mut end = end.div_ceil(WINDOW_STEP) * WINDOW_STEP;
+    let mut end = (end.div_ceil(WINDOW_STEP) * WINDOW_STEP).min(n);
+    // While the viewport is being resized, the window does not grow: a
+    // zoom to full screen would otherwise mount twice the blocks in its
+    // first steps and re-wrap them all at every step after. It keeps the
+    // blocks mounted that the new one also wants, as long as they still
+    // cover the visible part; the resize's end takes the new one.
+    if resizing {
+        let (was_start, was_end) = rv.mounted_window.get();
+        let (kept_start, kept_end) = (start.max(was_start), end.min(was_end));
+        if kept_start < kept_end {
+            let kept_top: f32 = pitches[..kept_start].iter().sum();
+            let kept_bottom: f32 = kept_top + pitches[kept_start..kept_end].iter().sum::<f32>();
+            if (kept_start == 0 || kept_top <= scroll_y)
+                && (kept_end == n || kept_bottom >= scroll_y + viewport)
+            {
+                (start, end) = (kept_start, kept_end);
+            }
+        }
+    }
     // The selection's blocks stay mounted: the caret, the keys and the
     // input method need their text. A selection far from the viewport
     // widens the window to it only when it is near; otherwise scrolling to
@@ -567,6 +657,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
         window_rv.doc_rev.get();
         window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
+        window_rv.window_settled.get();
         let tree = window_rv.tree.borrow();
         let items = tree
             .children
@@ -1108,6 +1199,10 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
         rv.doc_rev.get();
         let it = item.get();
         let label = marker_text(&rv, &it, terminal)?;
+        let part = match list_marker(&rv, &it)? {
+            ListMarker::Bullet => Part::BulletMarker,
+            ListMarker::Ordered => Part::OrderedMarker,
+        };
         // The first line's typography (and the space above it), so the
         // marker sits on that line's baseline as a browser's does; the
         // marker's part comes after it.
@@ -1124,7 +1219,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                     .filter(|t| first_line_class(t))
                     .map(str::to_owned)
                     .collect();
-                list.extend(c.part(Part::ListMarker).cloned().map(|s| s.to_string()));
+                list.extend(c.part(part).cloned().map(|s| s.to_string()));
                 parts::join(list)
             })
         };
@@ -1149,7 +1244,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                 .inline_style(move || {
                     props
                         .styles
-                        .with(|s| s.part(Part::ListMarker).cloned().unwrap_or_default())
+                        .with(|s| s.part(part).cloned().unwrap_or_default())
                 }),
         )
     })
@@ -2450,6 +2545,14 @@ fn sink(rv: Rv) -> impl IntoElement {
             state.selection().resolved_from().parent().ty().is_code()
         })
     };
+    let input_read_only = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.track_notified();
+            rv.props.editable.get();
+            !rv.editable()
+        })
+    };
     let (change, composition, key, paste, focus, blur) = (
         rv.clone(),
         rv.clone(),
@@ -2466,6 +2569,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     let doc_text = Rc::new(RefCell::new(DocText::default()));
     input()
         .element_ref(&rv.input)
+        .focusable(true)
         .absolute()
         .left(move || Length::from(at.get().x))
         .top(move || Length::from(at.get().y))
@@ -2478,6 +2582,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         .text_color(AdaptiveColor::TRANSPARENT)
         .caret(false)
         .multiline(true)
+        .readonly(move || input_read_only.get())
         // The app's scroll bars (`Scrollbar.setTheme`) are for what people
         // see: a thumb here would show at the caret once the text it
         // holds overflows.

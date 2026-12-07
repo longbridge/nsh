@@ -505,6 +505,9 @@ fn rust_on_demand(name: &str) -> bool {
 /// Shaders: the core's compiler of their sources and their translation to
 /// GLSL ES (`nsh-platform-web`'s `shader.rs`).
 const SHADER_GATE: &str = "nsh_feature_shader";
+/// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
+/// the app ships or registers needs ([`GatePlan::place_woff`]).
+const WOFF_GATE: &str = "nsh_feature_woff";
 /// `EmojiPicker`'s emoji, which the page fetches for the first picker.
 const EMOJI_FILE: &str = "nsh-emoji.bin";
 
@@ -914,6 +917,11 @@ struct GatePlan {
     /// By set, the components every import of it links though the app
     /// imports only some of them ([`kept_with_set`]).
     kept_with_set: BTreeMap<String, KeptWithSet>,
+    /// Whether the app may register a WOFF or WOFF2 font while it runs
+    /// ([`registers_fonts`]): the decoder's gate ([`WOFF_GATE`]) is then a
+    /// side module the runtime asks for with the first such font, unless
+    /// `main` has it ([`GatePlan::place_woff`]).
+    woff_later: bool,
 }
 
 /// Components of one of an app's UI sets that every import of the set
@@ -1110,13 +1118,16 @@ impl GatePlan {
                 unmatched_imports(uses, app_sets, &mut unmatched);
             }
             let uses: Vec<&nsh_bundler::NativeUse> = built.native_use.iter().collect();
-            return Self {
+            let mut plan = Self {
                 main: linked_gates_of(built.native_use.as_ref(), app_sets),
                 chunks: BTreeMap::new(),
                 whole,
                 unmatched,
                 kept_with_set: kept_with_set(&uses, app_sets),
+                woff_later: false,
             };
+            plan.place_woff(built, &uses, app_sets, false);
+            return plan;
         };
         let mut whole = whole_because(entry).map(|why| Whole {
             why,
@@ -1155,13 +1166,58 @@ impl GatePlan {
                 plan.insert(id.to_owned(), gates);
             }
         }
-        Self {
+        let mut plan = Self {
             main,
             chunks: plan,
             whole,
             unmatched,
             kept_with_set,
+            woff_later: false,
+        };
+        plan.place_woff(built, &every, app_sets, true);
+        plan
+    }
+
+    /// Places the WOFF decoder's gate ([`WOFF_GATE`]) for `built`, whose
+    /// code uses `uses` (`per_chunk`: each chunk's gates are known). The
+    /// fonts the app ships are read synchronously as it starts or imports
+    /// them, so the decoder is there first: in `main` for a WOFF or WOFF2
+    /// file the entry or a chunk it imports statically names, or no code
+    /// names (a UI set's, registered as the app starts); with the chunk
+    /// that names one otherwise. A font the app registers while it runs
+    /// ([`registers_fonts`]) loads the gate on demand ([`GatePlan::lazy`]).
+    /// An app that does neither leaves the decoder out.
+    fn place_woff(
+        &mut self,
+        built: &Built,
+        uses: &[&nsh_bundler::NativeUse],
+        app_sets: &[AppSet],
+        per_chunk: bool,
+    ) {
+        if self.main.iter().any(|g| g == WOFF_GATE) {
+            return;
         }
+        let woff: Vec<String> = built
+            .assets_for(Some(nsh_core::platform::Os::Web))
+            .filter(|asset| is_font(&asset.path) && is_woff_file(&asset.source))
+            .map(|asset| asset.path.clone())
+            .collect();
+        let (eager, by_chunk) = font_loads(&woff, &built.code, &built.chunks);
+        let at_start = !eager.is_empty()
+            || by_chunk
+                .keys()
+                .any(|id| !per_chunk || built.entry_imports.iter().any(|e| e == id));
+        if at_start {
+            self.main.push(WOFF_GATE.to_owned());
+            return;
+        }
+        for id in by_chunk.keys() {
+            let gates = self.chunks.entry(id.clone()).or_default();
+            if !gates.iter().any(|g| g == WOFF_GATE) {
+                gates.push(WOFF_GATE.to_owned());
+            }
+        }
+        self.woff_later = uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -1171,6 +1227,10 @@ impl GatePlan {
         // view is.
         if set.contains(TEXT_VIEW_GATE) || self.main.iter().any(|g| g == TEXT_VIEW_GATE) {
             set.insert(MATH_GATE);
+        }
+        // The WOFF decoder: asked for by the first font that needs it.
+        if self.woff_later && !self.main.iter().any(|g| g == WOFF_GATE) {
+            set.insert(WOFF_GATE);
         }
         set.into_iter().collect()
     }
@@ -1461,6 +1521,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
         gates.push("nsh_std_crypto".into());
         gates.push("nsh_std_url".into());
         gates.push("nsh_feature_shader".into());
+        gates.push(WOFF_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -1545,6 +1606,32 @@ const SHADER_EXPORTS: &[&str] = &[
     "ScreenEffect",
     "ScreenTransition",
 ];
+
+/// Whether code that uses `uses` may register a font while it runs, which
+/// may be a WOFF or WOFF2 file: it imports `registerFont` from `nsh` (or
+/// `nsh` whole), or one of the app's own UI sets, whose Rust code may
+/// (`register_font`).
+fn registers_fonts(uses: &nsh_bundler::NativeUse, app_sets: &[AppSet]) -> bool {
+    uses.imports
+        .iter()
+        .any(|(module, imported)| match module.as_str() {
+            "nsh" => match imported {
+                nsh_bundler::Imported::All => true,
+                nsh_bundler::Imported::Names(names) => names.iter().any(|n| n == "registerFont"),
+            },
+            module => app_sets.iter().any(|s| s.serves(module)),
+        })
+}
+
+/// Whether the file at `path` is a WOFF or WOFF2 font, by its signature
+/// (what the core's decoder reads, whatever the file is named).
+fn is_woff_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut signature = [0; 4];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .is_ok_and(|()| matches!(&signature, b"wOFF" | b"wOF2"))
+}
 
 /// The part of `nsh/base` beyond its core that exports `name`.
 fn part_of(name: &str) -> Option<&'static str> {
@@ -2492,6 +2579,121 @@ mod tests {
     }
 
     #[test]
+    fn the_woff_decoder_is_linked_only_for_an_app_that_ships_or_registers_a_woff_font() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-woff-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Only the signature is read.
+        let woff2 = dir.join("Brand.woff2");
+        fs::write(&woff2, b"wOF2\0\x01\0\0").unwrap();
+        let ttf = dir.join("Body.ttf");
+        fs::write(&ttf, b"\0\x01\0\0").unwrap();
+        let asset = |path: &str, source: &Path| crate::build::Asset {
+            path: path.to_owned(),
+            source: source.to_owned(),
+            targets: Vec::new(),
+        };
+        let wasm = prune::tests::module_named(WOFF_GATE, "nsh_core::text::woff::decode");
+        let exports = prune::exports(&wasm).unwrap();
+        let split = |built: &Built| {
+            let (keep, lazy) = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            (
+                keep.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                lazy.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            )
+        };
+        let blank = || {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.assets.clear();
+            built.entry_native_use = Some(uses(&[("nsh", Some(&["Text", "View"]))]));
+            built.native_use = built.entry_native_use.clone();
+            built
+        };
+        // What the main module keeps and what is a side module.
+        let none: (Vec<String>, Vec<String>) = (vec!["a".into()], Vec::new());
+        let linked: (Vec<String>, Vec<String>) = (vec![WOFF_GATE.into(), "a".into()], Vec::new());
+        let on_demand: (Vec<String>, Vec<String>) = (vec!["a".into()], vec![WOFF_GATE.into()]);
+
+        // A blank app (`nsh init --template ts`): no decoder, not even a
+        // side module.
+        let mut built = blank();
+        let plan = GatePlan::of(&built);
+        assert!(!plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(!plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&built), none);
+
+        // A TrueType font needs none either.
+        built.assets.push(asset("fonts/Body.ttf", &ttf));
+        built.code = r#"font("asset:/fonts/Body.ttf")"#.into();
+        assert_eq!(split(&built), none);
+
+        // A WOFF2 font the entry imports is read as the app starts: the
+        // decoder is in the main module.
+        built.assets.push(asset("fonts/Brand.woff2", &woff2));
+        built.code = r#"font("asset:/fonts/Brand.woff2")"#.into();
+        assert_eq!(split(&built), linked);
+
+        // One only a chunk loaded later imports: the chunk's side module,
+        // loaded before it runs.
+        built.code = String::new();
+        let mut later = chunk("Later.js", r#"font("asset:/fonts/Brand.woff2")"#);
+        later.native_use = Some(uses(&[("nsh", Some(&["Text"]))]));
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert_eq!(plan.chunks["Later.js"], [WOFF_GATE]);
+        assert_eq!(split(&built), on_demand);
+        // Imported by the entry, it is read as the app starts.
+        built.entry_imports.push("Later.js".into());
+        assert_eq!(split(&built), linked);
+        // So is one no code names, which a UI set registers.
+        built.entry_imports.clear();
+        built.chunks.clear();
+        assert_eq!(split(&built), linked);
+
+        // An app that registers fonts while it runs, without one of its own:
+        // the runtime asks for the decoder with the first WOFF font.
+        for registers in [
+            uses(&[("nsh", Some(&["Text", "registerFont"]))]),
+            uses(&[("nsh", None)]),
+        ] {
+            let mut built = blank();
+            built.entry_native_use = Some(registers.clone());
+            built.native_use = Some(registers);
+            assert_eq!(split(&built), on_demand);
+        }
+        // So does one that registers fonts only in a chunk it loads later.
+        let mut built = blank();
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(uses(&[("nsh", Some(&["registerFont"]))]));
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert!(plan.chunks.is_empty(), "the chunk itself loads no gate");
+        assert_eq!(split(&built), on_demand);
+
+        // A shared runtime has the gate as a side module, which the page
+        // loads before the app starts when its first screen reads a WOFF
+        // font.
+        let mut built = blank();
+        built.assets.push(asset("fonts/Brand.woff2", &woff2));
+        built.code = r#"font("asset:/fonts/Brand.woff2")"#.into();
+        let plan = GatePlan::of(&built);
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!((keep, lazy), (vec!["a"], vec![WOFF_GATE]));
+        let published = BTreeSet::from([WOFF_GATE.to_owned()]);
+        assert_eq!(plan.entry_sides(&published, false), [WOFF_GATE]);
+        // Without one, the page loads it the first time a font needs it.
+        let plan = GatePlan::of(&blank());
+        assert!(plan.entry_sides(&published, false).is_empty());
+
+        // A build whose use is unknown keeps it, as every gate.
+        let mut built = blank();
+        built.entry_native_use = None;
+        built.native_use = None;
+        assert_eq!(split(&built), linked);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn names_carry_the_digest_of_the_content() {
         let a = hashed_name("assets/img/logo@2x.png", b"one");
         assert!(a.starts_with("assets/img/logo@2x."), "{a}");
@@ -3194,7 +3396,9 @@ mod tests {
             gates(&[("nsh", Some(&["mount", "Shader"]))]),
             ["nsh_feature_shader"]
         );
-        let every = nsh_base::parts::ALL.len() + 4;
+        // The parts, the three standard modules, shaders and the WOFF
+        // decoder.
+        let every = nsh_base::parts::ALL.len() + 5;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;

@@ -12,6 +12,7 @@
 //! their order are [`DiffRun::Kept`] and the others [`DiffRun::Moved`].
 
 use std::hash::{BuildHasher, Hash};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use rustc_hash::FxHashMap;
@@ -91,7 +92,34 @@ pub struct ListDiff {
 struct Matched {
     start: u32,
     end: u32,
-    sources: Vec<u32>,
+    sources: OnceLock<Vec<u32>>,
+    /// The rows' keys, old and new, when the pairing is worked out only
+    /// when asked for ([`ListDiff::of_keys`]): where a few rows went is
+    /// found without pairing every row.
+    keys: Option<Keys>,
+}
+
+/// A list's keys, old and new.
+type Keys = (Rc<[u64]>, Rc<[u64]>);
+
+impl Matched {
+    /// Each new row's old index past `start`, or [`NONE`].
+    fn sources(&self) -> &[u32] {
+        self.sources.get_or_init(|| {
+            let (old, new) = self.keys.as_ref().expect("a pairing or its keys");
+            let (start, end) = (self.start as usize, self.end as usize);
+            match_keys(
+                &old[start..old.len() - end],
+                &new[start..new.len() - end],
+                |k| Some(*k),
+            )
+        })
+    }
+
+    /// Whether the rows are not paired yet.
+    fn lazy(&self) -> bool {
+        self.sources.get().is_none()
+    }
 }
 
 impl PartialEq for ListDiff {
@@ -142,10 +170,49 @@ impl ListDiff {
             matched: Some(Matched {
                 start: start as u32,
                 end: end as u32,
-                sources,
+                sources: OnceLock::from(sources),
+                keys: None,
             }),
             runs: OnceLock::new(),
         })
+    }
+
+    /// [`ListDiff::new`] of shared keys, pairing the rows only when asked
+    /// for: where a few rows went (the rows a list measured or shows,
+    /// [`Self::new_indices_of`]) is found in two passes over the keys,
+    /// without a table of every row.
+    pub(crate) fn of_keys(old: Rc<[u64]>, new: Rc<[u64]>) -> Option<Self> {
+        let start = old
+            .iter()
+            .zip(new.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = old[start..]
+            .iter()
+            .rev()
+            .zip(new[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if start + end == old.len() && start + end == new.len() {
+            return None;
+        }
+        Some(Self {
+            old_len: old.len() as u32,
+            new_len: new.len() as u32,
+            matched: Some(Matched {
+                start: start as u32,
+                end: end as u32,
+                sources: OnceLock::new(),
+                keys: Some((old, new)),
+            }),
+            runs: OnceLock::new(),
+        })
+    }
+
+    /// Whether the rows are not paired yet: where a few went is cheaper
+    /// asked for alone ([`Self::new_indices_of`]) than from every row's.
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.matched.as_ref().is_some_and(Matched::lazy)
     }
 
     /// The new rows in order, as runs of rows kept, moved or inserted.
@@ -161,8 +228,9 @@ impl ListDiff {
             });
             // Which of the rows paired keep their order: the longest
             // increasing run of old rows.
-            let kept = longest_increasing(&m.sources);
-            for (j, &i) in m.sources.iter().enumerate() {
+            let sources = m.sources();
+            let kept = longest_increasing(sources);
+            for (j, &i) in sources.iter().enumerate() {
                 diff.push(if i == NONE {
                     DiffRun::Inserted { len: 1 }
                 } else if kept[j] {
@@ -209,7 +277,7 @@ impl ListDiff {
             f(Some(0), m.start);
         }
         let mut pending: Option<(Option<u32>, u32)> = None;
-        for &i in &m.sources {
+        for &i in m.sources() {
             let from = (i != NONE).then(|| m.start + i);
             match &mut pending {
                 Some((Some(at), len)) if from == Some(*at + *len) => *len += 1,
@@ -235,8 +303,8 @@ impl ListDiff {
     /// the rows around it; `None` when it moved or went. For a diff of
     /// keys this asks only its neighbors (one of them still beside it on
     /// the same side), not which rows the whole list kept in order.
-    pub(crate) fn stayed(&self, indices: &[Option<u32>], old: u32) -> Option<u32> {
-        let to = indices.get(old as usize).copied().flatten()?;
+    pub(crate) fn stayed(&self, indices: impl Fn(u32) -> Option<u32>, old: u32) -> Option<u32> {
+        let to = indices(old)?;
         let Some(m) = &self.matched else {
             return match self.new_index(old) {
                 Some((_, false)) => Some(to),
@@ -248,7 +316,7 @@ impl ListDiff {
         }
         // A neighbor still beside it on its side, or one still in the list
         // at all (when none is, nothing says the row moved).
-        let neighbor = |n: Option<u32>| n.and_then(|n| indices.get(n as usize).copied().flatten());
+        let neighbor = |n: Option<u32>| n.and_then(&indices);
         let (before, after) = (neighbor(old.checked_sub(1)), neighbor(Some(old + 1)));
         let stays = (before.is_some() && before == to.checked_sub(1))
             || after == Some(to + 1)
@@ -277,13 +345,15 @@ impl ListDiff {
         let (old_len, new_len) = (before + self.old_len + after, before + self.new_len + after);
         if let Some(m) = self.matched {
             // The rows around stayed as the first and last ones did.
+            let sources = m.sources().to_vec();
             return Self {
                 old_len,
                 new_len,
                 matched: Some(Matched {
                     start: before + m.start,
                     end: m.end + after,
-                    sources: m.sources,
+                    sources: OnceLock::from(sources),
+                    keys: None,
                 }),
                 runs: OnceLock::new(),
             };
@@ -357,11 +427,29 @@ impl ListDiff {
             // row: one paired there would be a row kept between two
             // changes, or a move.
             let removed = self.old_len - m.start - m.end;
-            return m.sources.iter().all(|&i| i == NONE).then_some((
-                m.start,
-                removed,
-                m.sources.len() as u32,
-            ));
+            let inserted = self.new_len - m.start - m.end;
+            if m.lazy()
+                && let Some((old, new)) = &m.keys
+            {
+                // One key on both sides past the rows that stayed is no
+                // splice: the first new row's, or (a row moved to the end)
+                // the last one's, found by one scan without a table.
+                let (s, e) = (m.start as usize, m.end as usize);
+                let middle_old = &old[s..old.len() - e];
+                let middle_new = &new[s..new.len() - e];
+                if [middle_new.first(), middle_new.last()]
+                    .into_iter()
+                    .flatten()
+                    .any(|k| middle_old.contains(k))
+                {
+                    return None;
+                }
+            }
+            return m
+                .sources()
+                .iter()
+                .all(|&i| i == NONE)
+                .then_some((m.start, removed, inserted));
         }
         let mut runs = self.runs();
         let mut at = 0;
@@ -389,7 +477,7 @@ impl ListDiff {
             for i in 0..m.start {
                 out[i as usize] = Some(i);
             }
-            for (j, &i) in m.sources.iter().enumerate() {
+            for (j, &i) in m.sources().iter().enumerate() {
                 if i != NONE {
                     out[(m.start + i) as usize] = Some(m.start + j as u32);
                 }
@@ -436,6 +524,13 @@ impl ListDiff {
         if olds.is_empty() {
             return out;
         }
+        if let Some(m) = &self.matched
+            && m.lazy()
+            && let Some((old, new)) = &m.keys
+        {
+            sparse_new_indices(m.start, m.end, old, new, olds, &mut out);
+            return out;
+        }
         let mut sorted: Vec<(u32, usize)> = olds.iter().copied().zip(0..).collect();
         sorted.sort_unstable();
         let mut at = 0;
@@ -452,6 +547,78 @@ impl ListDiff {
             at += len;
         });
         out
+    }
+}
+
+/// [`ListDiff::new_indices_of`] from the keys, for `olds` rows: for each of
+/// them, which occurrence of its key it is in the old rows past the `start`
+/// that stayed, then where that occurrence is in the new rows. Two passes
+/// over the keys, looking each up in a table of only `olds`' keys (which
+/// stays in the caches), in place of pairing every row.
+fn sparse_new_indices(
+    start: u32,
+    end: u32,
+    old: &[u64],
+    new: &[u64],
+    olds: &[u32],
+    out: &mut [Option<u32>],
+) {
+    let (old_len, new_len) = (old.len() as u32, new.len() as u32);
+    // Of each key asked for: the rows asked (`(old row, olds index)`,
+    // sorted), and the occurrence each is.
+    let mut asked: FxHashMap<u64, Vec<(u32, usize)>> = FxHashMap::default();
+    for (n, &i) in olds.iter().enumerate() {
+        if i >= old_len {
+            continue;
+        }
+        if i < start {
+            out[n] = Some(i);
+        } else if i >= old_len - end {
+            out[n] = Some(i + new_len - old_len);
+        } else {
+            asked.entry(old[i as usize]).or_default().push((i, n));
+        }
+    }
+    if asked.is_empty() {
+        return;
+    }
+    for rows in asked.values_mut() {
+        rows.sort_unstable();
+    }
+    // (rows seen, rows asked passed) per key, then the occurrence wanted
+    // of each asked row: `(key, occurrence, olds index)`.
+    let mut seen: FxHashMap<u64, (u32, usize)> = FxHashMap::default();
+    let mut wanted: FxHashMap<u64, Vec<(u32, usize)>> = FxHashMap::default();
+    for i in start..old_len - end {
+        let k = old[i as usize];
+        let Some(rows) = asked.get(&k) else {
+            continue;
+        };
+        let (count, passed) = seen.entry(k).or_default();
+        // (A row asked for twice is in `rows` twice.)
+        while let Some(&(row, n)) = rows.get(*passed)
+            && row == i
+        {
+            wanted.entry(k).or_default().push((*count, n));
+            *passed += 1;
+        }
+        *count += 1;
+    }
+    // Each wanted occurrence among the new rows (in order, as found).
+    let mut seen: FxHashMap<u64, (u32, usize)> = FxHashMap::default();
+    for j in start..new_len - end {
+        let k = new[j as usize];
+        let Some(occurrences) = wanted.get(&k) else {
+            continue;
+        };
+        let (count, passed) = seen.entry(k).or_default();
+        while let Some(&(occurrence, n)) = occurrences.get(*passed)
+            && occurrence == *count
+        {
+            out[n] = Some(j);
+            *passed += 1;
+        }
+        *count += 1;
     }
 }
 
@@ -614,6 +781,69 @@ fn longest_increasing(sources: &[u32]) -> Vec<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_diff_of_a_long_list_finds_rows_as_the_pairing_does() {
+        // Long enough for the pairing to split the rows by hash.
+        let len = super::PARTITION_MIN as u64 + 1000;
+        let old: Vec<u64> = (0..len).map(|i| i % (len / 3)).collect();
+        let mut new: Vec<u64> = old.iter().rev().copied().collect();
+        new[10] = u64::MAX;
+        let full = ListDiff::new(&old, &new).unwrap();
+        let lazy = ListDiff::of_keys(old.clone().into(), new.into()).unwrap();
+        let olds: Vec<u32> = (0..len as u32)
+            .step_by(97)
+            .chain([0, 1, len as u32 - 1])
+            .collect();
+        assert_eq!(lazy.new_indices_of(&olds), full.new_indices_of(&olds));
+        assert_eq!(lazy.as_splice(), None);
+        assert!(lazy.is_lazy());
+    }
+
+    #[test]
+    fn keys_diff_finds_rows_as_the_pairing_does() {
+        // Shuffles with repeated keys, rows gone and rows new.
+        let mut seed = 7u64;
+        let mut rand = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for round in 0..300 {
+            let len = 1 + rand(40) as usize;
+            let old: Vec<u64> = (0..len)
+                .map(|_| rand(if round % 2 == 0 { 8 } else { 1000 }))
+                .collect();
+            let mut new = old.clone();
+            for _ in 0..rand(6) {
+                let (a, b) = (
+                    rand(new.len() as u64) as usize,
+                    rand(new.len() as u64) as usize,
+                );
+                new.swap(a, b);
+            }
+            if rand(3) == 0 && new.len() > 1 {
+                new.remove(rand(new.len() as u64) as usize);
+            }
+            if rand(3) == 0 {
+                new.insert(rand(new.len() as u64 + 1) as usize, 5000 + rand(5));
+            }
+            let full = ListDiff::new(&old, &new);
+            let lazy = ListDiff::of_keys(old.clone().into(), new.clone().into());
+            assert_eq!(full.is_none(), lazy.is_none(), "{old:?} {new:?}");
+            let (Some(full), Some(lazy)) = (full, lazy) else {
+                continue;
+            };
+            let olds: Vec<u32> = (0..old.len() as u32 + 2).collect();
+            assert!(lazy.is_lazy());
+            let sparse = lazy.new_indices_of(&olds);
+            assert!(lazy.is_lazy());
+            assert_eq!(sparse, full.new_indices_of(&olds), "{old:?} {new:?}");
+            assert_eq!(lazy.as_splice(), full.as_splice(), "{old:?} {new:?}");
+            assert_eq!(lazy.runs(), full.runs(), "{old:?} {new:?}");
+        }
+    }
+
     use super::{DiffRun, ListDiff};
 
     fn diff(old: &[u32], new: &[u32]) -> Option<ListDiff> {
@@ -779,7 +1009,10 @@ mod tests {
     fn a_row_stays_beside_its_neighbors_or_alone() {
         let stayed = |old: &[u32], new: &[u32], row: u32| {
             let d = diff(old, new).unwrap();
-            d.stayed(&d.new_indices(), row)
+            {
+                let ix = d.new_indices();
+                d.stayed(|i| ix.get(i as usize).copied().flatten(), row)
+            }
         };
         // Its neighbors replaced: nothing says it moved.
         assert_eq!(stayed(&[1, 2, 3], &[9, 2, 8], 1), Some(1));
@@ -816,7 +1049,7 @@ mod tests {
             let indices = d.new_indices();
             for i in 0..d.old_len {
                 // A row that stayed is where the diff put it.
-                if let Some(to) = d.stayed(&indices, i) {
+                if let Some(to) = d.stayed(|n| indices.get(n as usize).copied().flatten(), i) {
                     assert_eq!(Some(to), indices[i as usize]);
                 }
             }

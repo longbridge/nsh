@@ -13,6 +13,7 @@ import { createHot } from "./hot.js";
 import { createKeymap } from "./keymap.js";
 import { createEnvironment } from "./environment.js";
 import { createComponents } from "./components.js";
+import { createLists } from "./list.js";
 
 const path = process.env.NSH_BROWSER_WASM;
 
@@ -699,6 +700,68 @@ test("virtualized lists recycle owners and preserve the last item while data shr
   close();
 });
 
+test("virtualized lists make no new cell for a row past the end after data shrinks", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const calls = [];
+  const invoke = (op, args) => calls.push([op, args]);
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), rows = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) {
+      const row = { id: item().id };
+      rows.push(row);
+      return row.id;
+    },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1"]);
+
+  data.set(all.slice(0, 2));
+  assert.doesNotThrow(() => lists.bind(id, [[2, 4]]));
+  assert.equal(rows.length, 2);
+  lists.bind(id, [[1, 1]]);
+  assert.equal(rows.length, 2);
+
+  data.set(all);
+  lists.bind(id, [[2, 4]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close } = await fixture();
@@ -806,6 +869,59 @@ test("list reads props.each once per reactive change across empty, separator and
   assert.equal(reads, 3);
   dispose();
   close();
+});
+
+test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as changes", () => {
+  const splicesOnRebuild = (keyExtractor, nextIds = ["a", "b", "c", "d"]) => {
+    const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+    const effects = [], setProps = [];
+    let nextNodeId = 0;
+    const reactive = {
+      getOwner: () => null,
+      cleanup() {},
+      untracked: f => f(),
+      batch: f => f(),
+      runWithOwner: (owner, f) => f(),
+      root: f => f(() => {}),
+      signal(value) {
+        const get = () => value;
+        get.set = next => { value = next; };
+        return get;
+      },
+      computed(fn) {
+        let previous;
+        return () => { previous = fn(previous); return previous; };
+      },
+      renderEffect(fn) { effects.push(fn); fn(); },
+    };
+    const dom = {
+      rt: {
+        element(kind) {
+          const node = { kind };
+          nextNodeId += 2;
+          values.nodeIds.set(node, nextNodeId);
+          return node;
+        },
+        prop(node, key, value) { setProps.push([key, value]); },
+        append() {},
+        insert() {},
+      },
+      listen() {},
+    };
+    const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
+    const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
+    lists.render({ get each() { return data(); }, keyExtractor, children: () => null });
+    data.set(nextIds.map(id => ({ id })));
+    for (const effect of effects) effect();
+    return setProps.filter(([key]) => key === "splice").map(([, value]) => value);
+  };
+
+  assert.deepEqual(splicesOnRebuild(item => item.id), [[3, 0, 1]]);
+  assert.deepEqual(splicesOnRebuild(), [[0, 3, 4]]);
+  assert.deepEqual(splicesOnRebuild(item => {
+    if (item.id === "b") throw new Error("missing key");
+    return item.id;
+  }, ["a", "b", "c"]), [[1, 1, 1]]);
 });
 
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
@@ -1278,4 +1394,48 @@ test("native video loads nest their size as the native JS host does", { skip: !p
   try {
     assert.deepEqual(f.videoLoadEvent(), { duration: 12.5, size: { width: 1920, height: 1080 } });
   } finally { f.close(); }
+});
+
+test("released DOM nodes and disposed row lists reject stale operations including re-entrant dispose", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  let disposedRows = 0;
+  let stopInner = null;
+  const items = api.signal(["a", "b"]);
+  api.root(stop => {
+    stopInner = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, dom.rt.each(items, item => {
+      api.cleanup(() => disposedRows++);
+      if (item() === "dispose-now") stopInner();
+      return dom.rt.text(item());
+    }, item => item));
+  });
+  assert.equal(disposedRows, 0);
+  // Trigger re-entrant disposal mid-update: both previous and newly created rows must dispose cleanly.
+  items.set(["a", "dispose-now"]);
+  assert.equal(disposedRows, 3);
+
+  // Explicitly create and dispose row lists; slot reuse bumps generation so
+  // stale handles fail cleanly and never alias a newly allocated list.
+  const listId = invoke(310, []);
+  invoke(312, [listId]);
+  const reusedListId = invoke(310, []);
+  assert.notEqual(reusedListId, listId);
+  assert.throws(() => invoke(311, [listId, ["x"], () => ({ output: null, dispose() {} }), null]), /row list disposed/);
+  invoke(312, [reusedListId]);
+
+  // Creating, populating, and releasing nodes drops them from the active table and rejects stale ops.
+  const released = [];
+  for (let i = 0; i < 64; i++) {
+    const parent = dom.rt.element("view");
+    const child = dom.rt.text("row-" + i);
+    dom.rt.append(parent, child);
+    const parentId = values.nodeIds.get(parent);
+    const childId = values.nodeIds.get(child);
+    invoke(307, [parentId]);
+    invoke(307, [childId]);
+    released.push(parent);
+  }
+  assert.throws(() => dom.rt.prop(released[0], "testID", "stale"), /released node/);
+  close();
 });

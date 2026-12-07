@@ -315,6 +315,24 @@ fn caption_height(hwnd: HWND) -> f32 {
         .map_or(DEFAULT_CAPTION_HEIGHT, |h| h.0)
 }
 
+/// Where the drawn caption buttons sit, in points: `(top, bottom, right)`,
+/// their band's top and bottom edges and its gap from the window's right
+/// edge. With `titleBar.controlsOffset` the band moves `x` in from the
+/// right edge and `y` down from the top, staying centered in the bar (the
+/// same inset below it), so the hover fill stays inside an app's inset
+/// header; else it fills the bar in the window's corner, as Windows' own.
+fn caption_band(hwnd: HWND) -> (f32, f32, f32) {
+    let height = caption_height(hwnd);
+    let offset = crate::window::shell(hwnd).and_then(|s| s.attrs().title_bar.controls_offset);
+    match offset {
+        Some(p) => {
+            let top = p.y.0.clamp(0.0, height / 2.0);
+            (top, height - top, p.x.0.max(0.0))
+        }
+        None => (0.0, height, 0.0),
+    }
+}
+
 /// The resize border's thickness in pixels (also what a maximized window
 /// hangs off its monitor by).
 fn frame_thickness(hwnd: HWND) -> i32 {
@@ -355,7 +373,10 @@ pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
         Some(attrs) if attrs.hidden_title_bar() => Edges {
             top: Points(caption_height(hwnd)),
-            right: Points(crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH),
+            right: Points(
+                caption_band(hwnd).2
+                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
+            ),
             bottom: Points(0.0),
             left: Points(0.0),
         },
@@ -818,10 +839,11 @@ fn top_border(hwnd: HWND) -> i32 {
 /// hit test code.
 fn caption_at(surface: &Surface, hwnd: HWND, x: f32, y: f32) -> Option<u32> {
     let attrs = framed_attrs(hwnd).filter(|a| a.hidden_title_bar())?;
-    if !(0.0..caption_height(hwnd)).contains(&y) {
+    let (top, bottom, right) = caption_band(hwnd);
+    if !(top..bottom).contains(&y) {
         return None;
     }
-    let from_right = client_width(surface, hwnd) - x;
+    let from_right = client_width(surface, hwnd) - right - x;
     if from_right < 0.0 {
         return None;
     }
@@ -1897,12 +1919,13 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
     let px = 1.0 / scale;
     let snap = |v: f32| (v * scale).round() / scale + px / 2.0;
     let glyph = 10.0;
-    let caption = caption_height(hwnd);
+    let (band_top, bottom, right) = caption_band(hwnd);
+    let caption = bottom - band_top;
     for (i, code) in crate::shell::caption_buttons(&attrs)
         .into_iter()
         .enumerate()
     {
-        let x = width - BUTTON_WIDTH * (i + 1) as f32;
+        let x = width - right - BUTTON_WIDTH * (i + 1) as f32;
         // A window that cannot close shows its close button dimmed, inert.
         let enabled = code != HTCLOSE || attrs.closable;
         let hovered = enabled && shell.hover.get() == code;
@@ -1938,7 +1961,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             if let Some(bg) = background
                 && let Ok(brush) = dc.CreateSolidColorBrush(&color_f(bg), None)
             {
-                dc.FillRectangle(&rect_f(x, 0.0, BUTTON_WIDTH, caption), &brush);
+                dc.FillRectangle(&rect_f(x, band_top, BUTTON_WIDTH, caption), &brush);
             }
             let Ok(brush) = dc.CreateSolidColorBrush(&color_f(foreground), None) else {
                 continue;
@@ -1958,7 +1981,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
                 dc.DrawText(
                     units,
                     &format,
-                    &rect_f(x, 0.0, BUTTON_WIDTH, caption),
+                    &rect_f(x, band_top, BUTTON_WIDTH, caption),
                     &brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
@@ -1966,7 +1989,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
                 continue;
             }
             let left = snap(x + (BUTTON_WIDTH - glyph) / 2.0);
-            let top = snap((caption - glyph) / 2.0);
+            let top = snap(band_top + (caption - glyph) / 2.0);
             let (right, bottom) = (left + glyph - px, top + glyph - px);
             let line = |a: (f32, f32), b: (f32, f32)| {
                 dc.DrawLine(

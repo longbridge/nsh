@@ -718,6 +718,10 @@ pub(crate) enum ElKind {
     /// [`super::Each`]): a region of its parent's children, reconciled on
     /// its own.
     Region(super::flow::Region),
+    /// A view standing in for a row of an [`super::each`] not made yet
+    /// ([`crate::Op::Placeholder`]): the core calls the function once the
+    /// row would show, and the row replaces it.
+    RowPlaceholder(Rc<dyn Fn()>),
 }
 
 /// An element as the core expands it (opaque).
@@ -2324,6 +2328,13 @@ pub trait Interactive: Element {
     /// Other platforms keep their normal pan and scroll arbitration.
     fn pan_scroll_handoff(mut self, enabled: impl IntoReactive<bool>) -> Self {
         super::host::bind_prop(self.node(), enabled, Prop::PanScrollHandoff);
+        self
+    }
+
+    /// Enables Android's drag sharing for a bottom sheet whose upper detent is at y = 0.
+    #[doc(hidden)]
+    fn sheet_scroll_handoff(mut self, enabled: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), enabled, Prop::SheetScrollHandoff);
         self
     }
 

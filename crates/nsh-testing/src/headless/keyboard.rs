@@ -544,6 +544,7 @@ impl Headless {
                         .screen
                         .focus_scope(self.screen.window_of(view))
                         .is_none_or(|scope| self.screen.within(view, scope))
+                    && !self.screen.in_disabled_view(view)
                     && (self.screen.input(view).is_some()
                         || self.screen.tab_stops().contains(&view))
             });
@@ -561,6 +562,17 @@ impl Headless {
     pub(super) fn leave_covered_pages(&mut self) {
         let current = self.screen.focused().or(self.screen.key_focus());
         if current.is_some_and(|id| self.screen.on_covered_page(id)) {
+            self.move_focus(None);
+        }
+    }
+
+    /// The keyboard focus in a view that turned disabled (itself or a
+    /// view around it) leaves it, as a browser's focus leaves a fieldset
+    /// that turns disabled: the view hears its blur. Nothing gets it
+    /// instead.
+    pub(super) fn leave_disabled_views(&mut self) {
+        let current = self.screen.focused().or(self.screen.key_focus());
+        if current.is_some_and(|id| self.screen.in_disabled_view(id)) {
             self.move_focus(None);
         }
     }
@@ -676,7 +688,9 @@ impl Headless {
             };
             let id = *id;
             match command {
-                Command::Focus if self.screen.input(id).is_some() => {
+                Command::Focus
+                    if self.screen.input(id).is_some() && !self.screen.in_disabled_view(id) =>
+                {
                     to = None;
                     key = None;
                 }

@@ -357,7 +357,9 @@ gallery 运行在 1200 × 800 的窗口里，所有读数都由 `examples/galler
 
 </div>
 
-Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7–3.7 ms，CPU 33–36%；这里显示每秒 52 次刷新，它只画 36–38 帧，主线程每帧在 tick 上花 8.0–8.7 ms（其中 2.5 ms 在重放 canvas），GPU 一列为 0%。gallery 的第一页显示同类实时数据，读数相同（每秒 31–33 帧，帧 p95 14.9–15.8 ms，CPU 53–54%）。原因是 0.8.1 还是这台机器锁屏，目前还不知道，需要在 MacBook Pro 上重测。
+Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7–3.7 ms，CPU 33–36%；这里显示每秒 52 次刷新，它只画 36–38 帧，主线程每帧在 tick 上花 8.0–8.7 ms（其中 2.5 ms 在重放 canvas），GPU 一列为 0%。gallery 的第一页显示同类实时数据，读数相同（每秒 31–33 帧，帧 p95 14.9–15.8 ms，CPU 53–54%）。
+
+在 MacBook Pro（Apple M3，内置 120 Hz 屏亮着且未锁屏，发布版 0.8.1 和 `v0.8.1` gallery）上重测：Stocks 每秒画 116–119 帧（共 120），帧 p95 6.7–6.8 ms，2% 的帧超过一次刷新，CPU 67–71%，主线程每帧在 tick 上花 2.9 ms；Canvas 每秒 111–119 帧，3.8–5.0 ms，12–17%；Animations 每秒 119 帧，1.0–2.8 ms，14–18%。Mac mini 上的 36–38 帧多半来自锁屏。同一台机器上把发布版 0.8.0（其 gallery 的 Stocks 页与 0.8.1 相同）和 0.8.1 交替运行：较安静的几轮里 0.8.0 是 6.8–6.9 ms、67–73%，0.8.1 是 9.0 ms、73%，而上面 0.8.1 的第一次运行是 6.7–6.8 ms；较忙的几轮两者都是 8.3–36 ms。测量时这台机器同时在跑其他工作（8 核负载 10–16，最后几轮超过 100），这些差别在噪声范围内，看不出 0.8.1 有明确的回退；这些数字只能看作上限。Stocks 的耗时和 CPU 约为此前 MacBook Pro 数据的两倍，原因需要在空闲的机器上再测。
 
 ### 每个页面
 
@@ -600,44 +602,96 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 
 ## iOS（UIKit）
 
-以下数字测于 0.8.1 之前，尚未用 0.8.1 重测。测量环境：iOS 模拟器（iPhone 18 Pro Max，运行在上面那台 MacBook Pro 上），release 构建，与上面相同的浏览流程（`perf.py --target ios`：
-`nsh test --target ios --fps`，以 UIKit 收到的手指触摸操作）。模拟器以 60 Hz 呈现；在配有 ProMotion 屏幕的 iPhone 上，NSH 的 display link
+以下是 NSH 0.8.1 的数字（发布版 `nsh`、它的预编译 iOS 运行时 `nsh-ios-macos-arm64` 和 `v0.8.1` 的 gallery）。测量环境：iOS 模拟器（iPhone 18 Pro，iOS 27.0，运行在上面那台 MacBook Pro 上），与上面相同的浏览流程（`perf.py --target ios`：
+`nsh test --target ios --fps`，以 UIKit 收到的手指触摸操作），分几段运行，每段重新打开 gallery。`v0.8.1` 的 `perf.py` 会指定窗口尺寸，`--target ios` 不接受，所以这几次运行去掉了它。模拟器以 60 Hz 呈现；在配有 ProMotion 屏幕的 iPhone 上，NSH 的 display link
 以屏幕的 120 Hz 运行（`nsh package` 构建的应用和开发宿主通过 `CADisableMinimumFrameDurationOnPhone` 请求它）。阶段是 *tick*（原生动画）、
-*drain*（应用引擎的批次）和 *scroll*（跟随滚动视图的工作：列表、吸顶单元格、绑定的值）。
+*drain*（应用引擎的批次）和 *scroll*（跟随滚动视图的工作：列表、吸顶单元格、绑定的值）。测量时这台 Mac 同时在跑其他工作（其他模拟器和构建，8 核负载 30 到 250 以上），CPU 和帧耗时只能看作上限。
 
 <div class="data-table">
 
-| 页面 | 帧的来源 | FPS | 帧 p95 | CPU |
-|---|---|---|---|---|
-| Home，滚动中 | 滚动 | 60 | 0.1 ms | 6% |
-| Stocks | 实时数据、原生循环 | 60 | 0.3 ms | 22% |
-| Stocks，滚动中 | 实时数据、滚动 | 60 | 0.3 ms | 25% |
-| Photos，滚动中 | 滚动 | 60 | 1.2 ms | 6% |
-| Lists，滚动中 | 滚动 | 60 | 1.1 ms | 8% |
-| Scrolling，滚动中 | 滚动 | 60 | 0.1 ms | 7% |
-| Navigation，滚动中 | 滚动 | 60 | 0.2 ms | 7% |
-| Form，滚动中 | 滚动 | 60 | 0.3 ms | 7% |
-| Gestures | 弹簧、脉动的圆环 | 60 | 0.3 ms | 3% |
-| Animations | 原生循环 | 60 | 0.7 ms | 6% |
-| Canvas | 原生循环 | 60 | 0.4 ms | 16% |
-| Styles | 摆动的变换 | 60 | 0.4 ms | 4% |
-| Tailwind，滚动中 | 滚动 | 60 | 0.2 ms | 7% |
-| Text，滚动中 | 滚动 | 60 | 0.1 ms | 7% |
-| Text View，滚动中 | 滚动 | 60 | 0.1 ms | 6% |
-| Images，滚动中 | 滚动 | 60 | 0.1 ms | 5% |
-| Components，滚动中 | 滚动 | 60 | 0.2 ms | 6% |
-| Overlays，滚动中 | 滚动 | 60 | 0.1 ms | 6% |
-| Menus，滚动中 | 滚动 | 60 | 0.2 ms | 7% |
-| Controls，滚动中 | 滚动、过渡 | 60 | 0.2 ms | 5% |
-| Web and video，滚动中 | 滚动 | 60 | 0.1 ms | 8% |
-| System | `requestAnimationFrame`、定时器 | 60 | 0.3 ms | 4% |
-| Standard APIs，滚动中 | 滚动 | 60 | 0.1 ms | 7% |
-| Storage，滚动中 | 滚动 | 60 | 0.1 ms | 8% |
+| 页面 | 帧的来源 | FPS | 帧 p95 | 超过一次刷新 | CPU |
+|---|---|---|---|---|---|
+| Home，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Text，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 5% |
+| Image，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 8% |
+| Scroll，滚动中 | 滚动 | 60 | 0.1 ms | 1% | 6% |
+| List，滚动中 | 滚动 | 60 | 1.2 ms | 0% | 10% |
+| Canvas | 静止时也在动 | 60 | 0.3 ms | 0% | 11% |
+| Canvas，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 14% |
+| Shader | 静止时也在动 | 60 | 0.2 ms | 0% | 13% |
+| Shader，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 8% |
+| WebView，滚动中 | 滚动 | 60 | 0.2 ms | 1% | 8% |
+| Video，滚动中 | 滚动 | 60 | 0.1 ms | 1% | 8% |
+| Accordion，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 8% |
+| Avatar，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 9% |
+| Button，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 8% |
+| Carousel | 静止时也在动 | 60 | 0.4 ms | 1% | 3% |
+| Carousel，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 8% |
+| Checkbox，滚动中 | 滚动 | 60 | 0.4 ms | 0% | 9% |
+| Collapsible，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 9% |
+| Combobox，滚动中 | 滚动 | 60 | 0.4 ms | 1% | 11% |
+| DataTable | 静止时也在动 | 30 | 0.2 ms | 0% | 20% |
+| DataTable，滚动中 | 滚动 | 30 | 0.2 ms | 0% | 20% |
+| DatePicker，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 6% |
+| DiffView，滚动中 | 滚动 | 60 | 0.1 ms | 1% | 8% |
+| Dock，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Editor，滚动中 | 滚动 | 60 | 0.2 ms | 1% | 12% |
+| EmojiPicker，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 10% |
+| HoverCard，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| Input，滚动中 | 滚动 | 60 | 0.5 ms | 0% | 11% |
+| Link，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| Menu，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| NavStack，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 11% |
+| NumberInput，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 10% |
+| OtpInput，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 12% |
+| Pagination，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 9% |
+| Plot，滚动中 | 滚动 | 60 | 0.7 ms | 0% | 19% |
+| Popover，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 9% |
+| Progress | 静止时也在动 | 60 | 0.4 ms | 0% | 5% |
+| Progress，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 7% |
+| Radio，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 6% |
+| RichEditor，滚动中 | 滚动 | 60 | 0.1 ms | 2% | 9% |
+| Select，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 7% |
+| Sheet，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 11% |
+| Slider，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 10% |
+| SplitView，滚动中 | 滚动 | 60 | 0.2 ms | 1% | 11% |
+| Switch，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 7% |
+| Tabs，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 6% |
+| Terminal，滚动中 | 滚动 | 60 | 0.1 ms | 1% | 7% |
+| TextView，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 6% |
+| Toast，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 9% |
+| Toggle，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 10% |
+| Toolbar，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 11% |
+| Tooltip，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 7% |
+| Standard APIs，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| Sound，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| URL scheme，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Windows，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Tray，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Global shortcut，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 8% |
+| Tree，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 9% |
+| Stocks | 静止时也在动 | 60 | 0.3 ms | 0% | 21% |
+| Stocks，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 22% |
+| Photos，滚动中 | 滚动 | 60 | 0.8 ms | 2% | 5% |
+| Block editor，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 10% |
+| Styles | 静止时也在动 | 60 | 0.2 ms | 1% | 3% |
+| Styles，滚动中 | 滚动 | 60 | 0.5 ms | 0% | 8% |
+| Tailwind，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 9% |
+| Patterns，滚动中 | 滚动 | 60 | 0.3 ms | 1% | 5% |
+| Animations | 静止时也在动 | 60 | 0.6 ms | 0% | 5% |
+| Animations，滚动中 | 滚动 | 60 | 0.6 ms | 0% | 9% |
+| Gestures | 静止时也在动 | 60 | 0.2 ms | 0% | 2% |
+| Gestures，滚动中 | 滚动 | 60 | 0.3 ms | 0% | 8% |
+| Collapsing header，滚动中 | 滚动 | 60 | 1.6 ms | 0% | 10% |
+| System | 静止时也在动 | 60 | 0.2 ms | 0% | 4% |
+| System，滚动中 | 滚动 | 60 | 0.2 ms | 0% | 5% |
+| Storage，滚动中 | 滚动 | 60 | 0.2 ms | 1% | 8% |
+| Updater，滚动中 | 滚动 | 60 | 0.1 ms | 0% | 10% |
 
 </div>
 
-*FPS* 与上面一样是有东西在动时的速率：达到模拟器的 60 时，每一帧都在上一帧之后的下一次刷新到来。没有任何东西在动的页面不绘制帧，
-静止时 CPU 为 1–2%。进程在 gallery 首页占用 40 MB，浏览完全部页面后约 180 MB（有意缓存的图片、Text View 页的文档）。
+*FPS* 与上面一样是有东西在动时的速率（以相邻帧间隔的中位数换算）：达到模拟器的 60 时，每一帧都在上一帧之后的下一次刷新到来。没有任何东西在动的页面不绘制帧，
+静止时 CPU 为 1–2%，表中不列。Command 页不在浏览流程里（`label:Command` 匹配到两个视图），手机的首页没有 Keyboard 页。浏览流程分五段运行，每段重新打开 gallery（Tree 到 Notifications、Text 到 Input、Link 到 SplitView、Switch 到 TextView、Toast 到 Global shortcut）；模拟器里的开发宿主断开连接时一段就结束，下一段从后面的页面接着测。本地的 `perf.py` 在启动后先回到首页，并滚动首页直到页面的入口出现再点击。Notifications 页滚动时宿主不再执行步骤，所以它没有滚动读数。进程在 gallery 首页占用 90–96 MB，在 Text 到 Input 这一段的 24 个页面后增长到 229 MB（有意缓存的图片、编辑器的文档）。DataTable 每秒画 30 帧：它的帧跟随每秒 29–30 次 commit。
 
 在 iPhone 17 Pro（ProMotion，120 Hz）上，以开发宿主单独运行一个 demo，动画页面每次刷新都绘制一帧：
 

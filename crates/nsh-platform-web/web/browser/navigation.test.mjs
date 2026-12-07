@@ -55,3 +55,9 @@ test("a dialog's backdrop takes the pointer's presses but is no stop of Tab and 
   other.listeners.get("modal:onRequestClose")({ reason: "cancel" });
   assert.deepEqual(escaped, ["cancel"]);
 });
+
+test("a dialog is a dialog for assistive technologies unless the app gives it another role", () => {
+  const { nav } = fakeNavigation();
+  assert.equal(nav.Dialog({ open: true, accessibilityLabel: "Search", children: null })().props.role, "dialog");
+  assert.equal(nav.Dialog({ open: true, role: "alertdialog", accessibilityLabel: "Delete?", children: null })().props.role, "alertdialog");
+});

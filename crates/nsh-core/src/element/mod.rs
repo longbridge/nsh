@@ -114,6 +114,8 @@ pub use self::host::{Modal, Screen, Stack};
 pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
+#[doc(hidden)]
+pub use self::tokens::resolve_color_vars;
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,

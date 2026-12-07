@@ -204,10 +204,14 @@
   does.
 - **Line heights**: unitless values inherit as multipliers. Percentages and `em` resolve against the element's
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
-- **`cursor`** keeps resize axes in the core: `nwse-resize` / `nw-resize` / `se-resize` are `Cursor::NwseResize`,
-  `nesw-resize` / `ne-resize` / `sw-resize` are `Cursor::NeswResize`. Windows, Linux, Android, the web and GPUI use
-  the corresponding diagonal cursors. AppKit uses its frame resize cursors on macOS 15 and later; macOS 14 keeps
-  the open-hand fallback. iPad and Mac Catalyst use UIKit's pointer effects.
+- **`cursor`** keeps every resize keyword in the core, as CSS draws them: `col-resize` / `row-resize` are a
+  divider's (arrows on both sides of a bar), `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or
+  corner's both ways (no bar), `n-resize` … `sw-resize` one edge or corner moving outward (#4535). The web and GTK
+  take the CSS names. AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
+  the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
+  styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
+  iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
+  cursor as a divider.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
@@ -295,7 +299,7 @@
   (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time) and nowhere else, so give a glass
   view a blur to fall back to), `glassTintColor` (the tint of the native glass on iOS 26 and macOS 26;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
-  filter included; iOS, macOS, Android, Linux and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
+  filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
   path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
   testing to, `HitArea::clipped` for the desktops; it transitions between two insets and changes at once to or from
   `none`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
@@ -479,9 +483,9 @@ scroll view too; **grids** take their columns from the template
   their header converts exactly (the nearest row), not by the spacing rule above. A **native component** takes its
   explicit size: the platform draws a component registered with it there and leaves the Cells of others blank. A
   **text input** keeps one column after its text, where the caret is when the text fills a line.
-- A **divider the user drags** (a view whose cursor is `col-resize` or `row-resize`: a resizable panel's handle, a
-  dock's split) is one Cell across its axis, as long as its parent lays it out along it, and never left out; what it
-  holds is laid out as hidden (the platform draws its line). One pinned on its parent's edge (absolute at `right: 0`,
+- A **divider the user drags** (a view whose cursor is `col-resize`, `row-resize` or another horizontal or vertical
+  resize cursor: a resizable panel's handle, a dock's split) is one Cell across its axis, as long as its parent lays
+  it out along it, and never left out; what it holds is laid out as hidden (the platform draws its line). One pinned on its parent's edge (absolute at `right: 0`,
   a column header's resize handle) is that edge's line: its Cell is out of the parent's content, as a border's.
 - A **frame around one frame** and nothing else (a bordered box without padding of its own whose only child, through
   boxes without border or padding, is a bordered box: a pane around a bordered list) draws one line, the inner one,

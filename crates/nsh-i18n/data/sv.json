@@ -6,10 +6,15 @@
     "indian": false,
     "minus": "−",
     "percent": " %",
+    "exponential": "×10^",
     "currencyBefore": false,
     "currencySpace": " ",
     "compactShort": [[3, " tn"], [6, " mn"], [9, " md"], [12, " bn"]],
     "compactLong": []
+  },
+  "numberingSystems": {
+    "arab": {"group": " ", "minus": "؜−", "exponential": "×۱۰^"},
+    "arabext": {"decimal": ",", "group": " ", "minus": "‎−‎"}
   },
   "dates": {
     "hour12": false,

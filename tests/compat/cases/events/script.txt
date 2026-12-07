@@ -340,6 +340,11 @@ expect Committed: 腾
 event id:compose onCompositionChange composing=false text=""
 expect Composition: ended []
 covers [events] onCompositionChange
+# The app ends a composition itself (`commitComposition`): the call is made
+# without throwing; what it commits is the platforms' (the gallery's
+# input-commit-composition test checks it headless and on macOS).
+tap id:commit
+expect Commit composition: yes
 # events-pinch
 tap id:case-events-pinch
 expect Pinch: none

@@ -110,7 +110,7 @@
     }
   },
   "regions": {
-    "CH": {"numbers": {"group": "’", "decimal": ".", "currencyBefore": true, "currencySpace": " "}},
-    "AT": {"numbers": {"group": " ", "currencyBefore": true}}
+    "CH": {"numbers": {"group": "'", "percent": "%", "decimal": ".", "currencyBefore": true, "currencySpace": " "}},
+    "AT": {"numbers": {"group": " ", "currencyGroup": ".", "currencyBefore": true}}
   }
 }

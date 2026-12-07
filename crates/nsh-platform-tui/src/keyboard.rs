@@ -270,13 +270,17 @@ impl Keyboard {
                 input_scope(tree, g.id) == scope
                     && tree.get(g.id).is_some_and(|view| {
                         let editable = view.input.as_ref().is_some_and(|config| config.editable);
+                        let subcell_input = editable
+                            || (view.input.is_some() && view.props.focusable == Some(true));
                         // A field narrower than a Cell (an editor's sink
                         // at its caret, 1 pt wide) is laid out without
-                        // columns, yet takes the typing as on the other
-                        // platforms; a control without Cells is not there.
+                        // columns, yet takes focus and keyboard navigation
+                        // as on the other platforms (including when
+                        // read-only and explicitly focusable); a control
+                        // without Cells is not there.
                         !view.props.accessibility.state.disabled
                             && view.props.focus_stop(has_press(view.events) || editable)
-                            && (editable
+                            && (subcell_input
                                 || (g.bounds.right > g.bounds.left
                                     && g.bounds.bottom > g.bounds.top))
                     })
@@ -874,6 +878,25 @@ impl Keyboard {
         command_key: bool,
         control: &EngineControl,
     ) -> bool {
+        let found = self.find(tree, stroke, repeat, command_key);
+        if let Some(id) = found.fired() {
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(id as f64)),
+            );
+        }
+        found.consumed()
+    }
+
+    /// Whether one of the app's bindings would take `stroke` (fire it or
+    /// hear it), without firing it.
+    #[cfg(feature = "dev")]
+    pub(crate) fn binds(&self, tree: &Mounter, stroke: Keystroke, command_key: bool) -> bool {
+        !matches!(self.find(tree, stroke, false, command_key), KeyMatch::None)
+    }
+
+    fn find(&self, tree: &Mounter, stroke: Keystroke, repeat: bool, command_key: bool) -> KeyMatch {
         let editing = self
             .focused
             .and_then(|id| tree.get(id))
@@ -892,14 +915,7 @@ impl Keyboard {
             command.modifiers.cmd = true;
             found = tree.keymap.find(command, editing, repeat);
         }
-        if let Some(id) = found.fired() {
-            control.dispatch_event(
-                ROOT_ID,
-                EventKind::KeyCommand,
-                EventPayload::Value(PayloadValue::Number(id as f64)),
-            );
-        }
-        found.consumed()
+        found
     }
 
     /// A key no binding took (`stroke`, or none the keymap can name) that
@@ -928,7 +944,8 @@ impl Keyboard {
             .and_then(|id| tree.get(id))
             .is_some_and(|v| v.kind == ViewKind::Input);
         // A binding passing the key through took it.
-        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None) {
+        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None)
+        {
             return false;
         }
         let mut focus = nsh_core::keymap::KeyFocus::default();

@@ -133,7 +133,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::sync_culled`] never comes back to).
     pub(super) fn never_culled(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.follow.is_some()
+        node.rare().follow.is_some()
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
@@ -150,7 +150,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
         use crate::{animation::AnimationProp, transform::TransformKind};
         let node = &self.nodes[key as usize];
-        if node.sticky.is_some() {
+        if node.rare().sticky.is_some() {
             return None;
         }
         let ops = node.view_style.transform.ops();
@@ -160,6 +160,7 @@ impl<M: TextEngine> Core<M> {
         let (mut x, mut y) = (0.0f32, 0.0f32);
         for (i, op) in ops.iter().enumerate() {
             let animated = node
+                .rare()
                 .animated
                 .iter()
                 .find(|(prop, _)| *prop == AnimationProp::Transform(i as u8))
@@ -558,9 +559,9 @@ impl<M: TextEngine> Core<M> {
             let plain = c.layout.is_some()
                 && !c.is_layout_root()
                 && !c.is_overlay()
-                && c.follow.is_none()
+                && c.rare().follow.is_none()
                 && !c.decoration
-                && c.sticky.is_none()
+                && c.rare().sticky.is_none()
                 && c.view_style.transform.ops().is_empty()
                 && f.origin.x.0.is_finite()
                 && t.is_finite()
@@ -703,7 +704,7 @@ impl<M: TextEngine> Core<M> {
         // out again for each row a scroll makes. Attachments are placed by
         // a final layout, laid out again with the rest.
         let attachments =
-            !cx.alignments.is_empty() || !self.nodes[key as usize].attached.is_empty();
+            !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
         let measure = super::leaf_measure(&self.text_engine, &mut self.measure_cache);
         if attachments || !self.layout.measures_as_before(layout, measure) {
             self.layout.mark_dirty(layout);
@@ -775,9 +776,9 @@ impl<M: TextEngine> Core<M> {
                     | Kind::List
                     | Kind::Stack
             ) || node.kind.is_root()
-                || node.component.is_some()
+                || node.rare().component.is_some()
                 // Its animation bindings go with its view.
-                || !node.animated.is_empty()
+                || !node.rare().animated.is_empty()
                 || node.states & live != 0
                 || node.layout.is_some() && self.never_culled(k)
                 || holders.contains(&k);
@@ -812,7 +813,7 @@ impl<M: TextEngine> Core<M> {
             node.created = false;
             node.culled = true;
             node.emitted = None;
-            node.overflow = None;
+            node.set_rare(None, |r| &mut r.overflow);
             let (id, layout, text) = (node.id, node.layout, node.kind == Kind::Text);
             self.mount.push(MountItem::Delete { id });
             if text
@@ -843,13 +844,45 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Asks JS to render the row of placeholder `key` (once).
+    /// Asks JS (or the Rust `each` it stands in for) to render the row of
+    /// placeholder `key` (once).
     pub(super) fn ask_row(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
         if !node.row_asked {
             node.row_asked = true;
-            self.asked_rows.push(node.id);
+            match self.rust_rows.remove(&node.id) {
+                Some(row) => self.rust_asked.push(row),
+                None => self.asked_rows.push(node.id),
+            }
         }
+    }
+
+    /// View `id`, new, stands in for a row of a Rust `each` that `row`
+    /// makes (`ElKind::RowPlaceholder`).
+    pub(super) fn row_placeholder(&mut self, id: crate::NodeId, row: std::rc::Rc<dyn Fn()>) {
+        match self.key(id) {
+            Ok(key) if self.nodes[key as usize].kind == Kind::View => {
+                self.placeholder(key);
+                self.rust_rows.insert(id, row);
+            }
+            // Not a view that can wait: its row is made now.
+            _ => self.rust_asked.push(row),
+        }
+    }
+
+    /// Makes the Rust rows asked for ([`Core::ask_row`]): their `each`s
+    /// queue them as patches, applied with the views'.
+    pub(super) fn make_rust_rows(&mut self) {
+        if self.rust_asked.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rust_asked);
+        let _entered = self.components.runtime.enter();
+        crate::element::batch(|| {
+            for row in rows {
+                row();
+            }
+        });
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
@@ -867,6 +900,7 @@ impl<M: TextEngine> Core<M> {
                 .get(key as usize)
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
+                self.rust_rows.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }

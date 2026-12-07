@@ -183,7 +183,7 @@ go elsewhere under these rules rather than into them.
   a terminal (`Idiom::desktop_on`, `Environment::desktop()`); everything else is mobile, Mac Catalyst included (it
   runs the iOS backend: `ios={{…}}` applies). `desktop={{…}}` props, `platform.select({ desktop, mobile })`,
   `platform.desktop`, `platform.idiom === "desktop"` (`Idiom::reported_on`; a terminal reports `"terminal"`), Rust's
-  `is_desktop()` and `nsh-base`'s per-device presentation (a menu's also by an iPad's horizontal size class:
+  `is_desktop()` and `nsh-base`'s per-device presentation (a menu's also by a tablet's horizontal size class:
   `components.md` "Popups") all follow it; nothing apps see defines desktop otherwise. `"mac"` stays UIKit's Mac idiom under
   Catalyst (mobile), `platform.catalyst` is Catalyst in either idiom (`Os::is_catalyst`). The one narrower check is
   `nsh/desktop`'s `isAvailable` (`Os::is_desktop`): where its window and menu APIs work, the desktop OSes (decided by
@@ -1034,6 +1034,15 @@ already follow: Playwright's `pauseAt(time)` jumps to `time` and pauses there; N
 pauses where the clock stands (a test that wants a jump first calls `fastForward` or `runFor`). As there, a frame the
 app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. Native
 agents reject both for now. A test-driver extension without a corresponding GPUI control API.
+
+## Test stub response parts
+
+A `StubResponse`'s `parts` (`{ body, delay }[]`, Rust's `Vec<(Duration, Vec<u8>)>`) and `open` are data on the
+response, as WireMock's chunked dribble delay and an MSW response with a `ReadableStream` body describe a body sent
+over time, not a streaming handle on `StubReply` with a lifecycle of its own. Each part's `delay` counts from the
+part before it, as a route's `delay` counts from the request, so a test writes the gaps a server leaves. `open` says
+what the response does after its last part: it stays open, its body never ending, until an abort or the app's end
+closes it.
 
 ## Test multi-touch
 

@@ -74,6 +74,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Opacity factor while pressed, or NaN. */
     /** Pan axis lock: 0 free, 1 horizontal, 2 vertical. */
     int panAxis;
+    boolean sheetScrollHandoff;
     boolean pinchable, rotatable;
     /**
      * The area descendants cover outside the bounds (px, own coordinates;
@@ -452,6 +453,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         // Its subtree left the window, maybe before its node is deleted:
         // the surface shows as it is (moved, it takes it back when attached).
@@ -680,7 +687,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
         if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
             Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath);
-            if (decor.continuous && canvas.isHardwareAccelerated() && outside(shape, inset)) {
+            // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
+            // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
+            // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
+            // 17). A box holding one clips to the path instead, which draws its children once.
+            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }
@@ -1373,6 +1384,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean pannable() {
         return wants(Native.PAN_START) || wants(Native.PAN_END) || mounter.hasPan(id);
+    }
+
+    /** A detented sheet's pan can share a vertical drag with its scroll view while enabled. */
+    boolean sharesSheetScroll() {
+        return sheetScrollHandoff && panAxis == 2;
     }
 
     private boolean twoFinger() {

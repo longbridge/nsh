@@ -2213,9 +2213,10 @@
 					return next;
 				}
 			});
+			const sourceKey = sourced && typeof source === "function" && typeof source.set !== "function" && typeof reactive.computed === "function" ? reactive.computed(source) : source;
 			reactive.renderEffect(() => {
 				trigger();
-				const key = sourced ? typeof source === "function" ? source() : source : void 0;
+				const key = sourced ? typeof sourceKey === "function" ? sourceKey() : sourceKey : void 0;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();
@@ -2318,8 +2319,18 @@
 				const next = props.each ?? [], old = previous ?? [];
 				if (old.length && old !== next) {
 					let start = 0, end = old.length, nextEnd = next.length;
-					while (start < end && start < nextEnd && old[start] === next[start]) start++;
-					while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) {
+					const keyed = typeof props.keyExtractor === "function";
+					const same = (i, j) => {
+						if (old[i] === next[j]) return true;
+						if (!keyed) return false;
+						try {
+							return props.keyExtractor(old[i], i) === props.keyExtractor(next[j], j);
+						} catch {
+							return false;
+						}
+					};
+					while (start < end && start < nextEnd && same(start, start)) start++;
+					while (end > start && nextEnd > start && same(end - 1, nextEnd - 1)) {
 						end--;
 						nextEnd--;
 					}
@@ -2464,6 +2475,7 @@
 								existing.index.set(first);
 								continue;
 							}
+							if (first >= reactive.untracked(() => state.items().length)) continue;
 							const entry = reactive.runWithOwner(state.owner, () => reactive.root((dispose) => {
 								const index = reactive.signal(first);
 								let previous;
@@ -3421,6 +3433,7 @@
 			"injectJavaScript",
 			"postMessage",
 			"insertText",
+			"commitComposition",
 			"sendInput",
 			"load",
 			"seek"
@@ -4459,11 +4472,22 @@
 				]);
 			},
 			measureText(text) {
-				return { width: call(603, [
-					this.font,
+				const font = this.font, width = call(603, [
+					font,
 					this.fontVariantNumeric,
 					String(text)
-				]) };
+				]);
+				let extent = null;
+				const box = () => extent ??= call(606, [font]);
+				return {
+					width,
+					get fontBoundingBoxAscent() {
+						return box()[0];
+					},
+					get fontBoundingBoxDescent() {
+						return box()[1];
+					}
+				};
 			},
 			isPointInPath(...args) {
 				const path = isPath(args[0]) ? snapshot(args.shift()) : null;
@@ -5249,6 +5273,7 @@
 						"children",
 						"style",
 						"class",
+						"role",
 						"backdropStyle",
 						"backdropClass",
 						"backdropTestID",
@@ -5259,6 +5284,7 @@
 						"onCancel",
 						"onOpenChange"
 					]));
+					rt.bindProp(node, "role", () => props.role ?? "dialog");
 					const hasBackdrop = () => props.backdropClass != null || props.backdropStyle != null;
 					const slide = hasBackdrop() && (props.animation == null || props.animation === "slide") && props.style?.translate == null && !environment.api.reduceMotion();
 					if (slide) rt.prop(node, "animation", "fade");

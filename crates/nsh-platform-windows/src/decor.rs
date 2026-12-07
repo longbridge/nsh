@@ -59,10 +59,11 @@ use windows::{
             },
             D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_TARGET,
             D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
-            D2D1_DASH_STYLE_CUSTOM, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER,
-            D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-            D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Brush, ID2D1CommandList, ID2D1DeviceContext,
-            ID2D1Factory, ID2D1Geometry, ID2D1GeometrySink, ID2D1Image, ID2D1StrokeStyle,
+            D2D1_DASH_STYLE_CUSTOM, D2D1_EXTEND_MODE_CLAMP, D2D1_IMAGE_BRUSH_PROPERTIES,
+            D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND,
+            D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            ID2D1Brush, ID2D1CommandList, ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
+            ID2D1GeometrySink, ID2D1Image, ID2D1StrokeStyle,
         },
         Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     },
@@ -145,6 +146,44 @@ pub(crate) fn outset(state: &ViewState) -> f32 {
         o += layer::filters_outset(&e.filters);
     }
     o.ceil()
+}
+
+/// True if the view has a `maskImage`.
+pub(crate) fn masked(state: &ViewState) -> bool {
+    state
+        .style
+        .effects
+        .as_ref()
+        .is_some_and(|e| !e.mask_images.is_empty())
+}
+
+/// The brush whose alpha masks the view (in its coordinates): the topmost
+/// gradient of its `maskImage`, as the other backends draw it. `None` when
+/// the mask lets nothing through (an empty box) or could not be made; the
+/// view then draws nothing, as an all-transparent mask hides it.
+pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
+    let g = state.style.effects.as_ref()?.mask_images.first()?;
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    match gradient::paint(cx, g, w, h)? {
+        Paint::Brush(brush) => Some(brush),
+        // A conic gradient's bitmap covers the box in its points.
+        Paint::Bitmap(baked) => {
+            let props = D2D1_IMAGE_BRUSH_PROPERTIES {
+                sourceRectangle: rect_f(0.0, 0.0, baked.width, baked.height),
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let image: ID2D1Image = baked.bitmap.cast().ok()?;
+            // SAFETY: a COM call on the live context with a live image.
+            let brush = unsafe { cx.dc.CreateImageBrush(&image, &props, None) }
+                .map_err(|err| log::debug!("decor: mask brush not made: {err}"))
+                .ok()?;
+            // SAFETY: a COM call on a live brush.
+            unsafe { brush.SetTransform(&Matrix3x2::translation(baked.x, baked.y)) };
+            brush.cast().ok()
+        }
+    }
 }
 
 /// True if the view is drawn offscreen and composited as one image

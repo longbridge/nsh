@@ -140,7 +140,7 @@ edit), a `max-height` shrinks the scroll view, which scrolls from then on, and a
 as before. A block is a view keyed by id whose classes and styles are its node's
 part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and the
 `selectedNode` part. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
-is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `listMarker` part, absolutely
+is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `bulletMarker` or `orderedMarker` part, absolutely
 placed in the indent before the item (`•`, `◦`, `▪` by bulleted depth, or the number from the list's
 `extra.listMarkerStart` attribute, `order` by default), as TextView places its markers; it is not in the document and
 takes no positions; a task item (`extra.render = "task"`) is a row of a `Checkbox` filling the `taskCheckbox` part's
@@ -364,9 +364,10 @@ Each table's handles and grips are a region of their own (`table_controls`), pla
 (`Rv::table_layout`). Every block reports its frame in an event of its own, so a region over all the tables, run again
 on `layout_rev`, laid every table out again for each block: the first commit of a long document with tables grew with
 its square. A table's region follows its own revision (`Rv::watch_table`), which `Rv::table_moved` moves when the
-table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::table_holders` lists the tables
-in each box, the document's included), and the selection's table (a memo of its block) wakes only the two tables a
-change of it concerns. The drop line is a region of its own too (`drop_line`).
+table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::tables` lists the
+document's tables in order, and `Tree::table_holders` those in each other box), and the selection's table
+(a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
+(`drop_line`).
 
 ## The JS API (`rich_editor/js/`)
 

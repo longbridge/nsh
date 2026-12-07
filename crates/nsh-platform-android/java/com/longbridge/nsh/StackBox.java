@@ -84,6 +84,12 @@ final class StackBox extends FrameLayout implements Node {
         return id;
     }
 
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
     int depth() {
         return shown.size();
     }
@@ -265,7 +271,8 @@ final class StackBox extends FrameLayout implements Node {
         screen.setLayerType(showsWebView(screen) ? LAYER_TYPE_NONE : LAYER_TYPE_HARDWARE, null);
     }
 
-    private static boolean showsWebView(View view) {
+    /** Whether `view` is a web view or has one below it. */
+    static boolean showsWebView(View view) {
         if (view instanceof WebBox) return true;
         if (!(view instanceof ViewGroup)) return false;
         ViewGroup group = (ViewGroup) view;
