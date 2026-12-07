@@ -611,16 +611,28 @@ impl CoreTextEngine {
             unsafe { kCTParagraphStyleAttributeName },
             paragraph.as_ref(),
         );
+        // Only where the language changes the glyphs or line breaking:
+        // CoreText opens a line break iterator per line in tagged text
+        // (`nsh_platform_apple::core_text::language_ranges`).
         if let Some(locale) = text.locale {
             let language = CFString::from_str(locale.as_str());
-            set(
-                CFRange {
-                    location: 0,
-                    length,
-                },
-                unsafe { kCTLanguageAttributeName },
-                language.as_ref(),
-            );
+            for range in
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
+            {
+                let end = (range.end as CFIndex).min(length);
+                let location = range.start as CFIndex;
+                if location >= end {
+                    break;
+                }
+                set(
+                    CFRange {
+                        location,
+                        length: end - location,
+                    },
+                    unsafe { kCTLanguageAttributeName },
+                    language.as_ref(),
+                );
+            }
         }
         for span in &text.spans {
             let range = CFRange {
@@ -5715,5 +5727,21 @@ mod cjk_locale_shaping {
         assert_ne!(by_tag("zh-TW"), by_tag("zh-HK"));
         assert_ne!(by_tag("zh-CN"), by_tag("ja"));
         assert_ne!(by_tag("ja"), by_tag("ko"));
+    }
+
+    /// Only the CJK characters carry the language
+    /// (`core_text::language_ranges`): next to Latin text they keep their
+    /// variants.
+    #[test]
+    fn cjk_variants_hold_in_mixed_text() {
+        let sample = "Hi 直骨海";
+        assert_ne!(
+            rasterize_line("zh-CN", sample),
+            rasterize_line("zh-TW", sample)
+        );
+        assert_ne!(
+            rasterize_line("zh-CN", sample),
+            rasterize_line("ja", sample)
+        );
     }
 }
