@@ -366,9 +366,11 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
-        // A plain view is made with no backing layer (#2066): what writes
-        // only to its view, its frame or its leaves' box can come first;
-        // anything else gets it its layer first.
+        // A plain view is made with no backing layer (#2066). Items that
+        // write only to its view, its state, its frame or its leaves' box
+        // can come before it has one; any other item about it gets it its
+        // layer first. Items about no view only reach views that already
+        // have their layer, or write state that `ensure_backed` reads.
         if !matches!(
             item,
             MountItem::Create { .. }
@@ -382,6 +384,7 @@ impl Mounter {
                 | MountItem::TrackStates { .. }
                 | MountItem::ViewProps { .. }
                 | MountItem::AccessibilityLabel { .. }
+                | MountItem::Overflow { .. }
         ) && let Some(view) = item.view().and_then(|id| self.views.get(&id))
         {
             view.ensure_backed();

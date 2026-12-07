@@ -2259,9 +2259,22 @@ impl NshView {
             return;
         }
         setup(self.ns());
-        if !self.is_leaf_layer() && self.ivars().cell_box.borrow().is_some() {
-            // Its leaves went in its box while it had no layer.
-            self.unleaf_content_layer();
+        if self.is_leaf_layer() {
+            // Its box shows it in its parent's layer.
+        } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
+            // Its leaves went in its box while it had no layer: they go in
+            // its layer, where a view's leaves are (a container it gets
+            // later takes them from there).
+            let host = self.ns().layer();
+            crate::surface::quiet(|| {
+                // SAFETY: a main-thread read of the box's sublayers.
+                if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
+                    for leaf in leaves.iter() {
+                        host.addSublayer(&leaf);
+                    }
+                }
+                b.removeFromSuperlayer();
+            });
         }
         self.restyle();
         self.set_layer_geometry();
