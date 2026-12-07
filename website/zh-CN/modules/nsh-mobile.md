@@ -113,7 +113,7 @@ fn sections() -> impl IntoElement {
 }
 ```
 
-`TabBar` 来自 `nsh/mobile`，在 Rust 中是 `nsh_core::mobile`。选中状态属于应用：一次点按通过 `onChange` 报告该标签的索引（`{ index }`），标签栏像系统的一样立即显示这次选择，应用显示那一部分并把索引作为 `selectedIndex` 传回。样式没有给定高度时，高度是系统的。标签栏不在视野中时（`hidden`，或被推入页面的 `hidesBottomBarWhenPushed` 移出底部）不接收触摸：落在它留下的区域上的点按会到达下面的视图，因此应用画在那里的控件（例如浮动的操作栏）可以点按。在 Rust 中，`tab_bar()` 创建它，每个 prop 一个 setter（`.items(..)`、`.selected_index(..)`），每个事件一个监听方法（`.on_change(..)`），以及带类型的样式方法；`TabBarItem::new(title).icon(name).badge(text)` 创建一个标签。
+`TabBar` 来自 `nsh/mobile`，在 Rust 中是 `nsh_core::mobile`。选中状态属于应用：一次点按通过 `onChange` 报告该标签的索引（`{ index }`），标签栏像系统的一样立即显示这次选择，应用显示那一部分并把索引作为 `selectedIndex` 传回。样式没有给定高度时，高度是系统的。标签栏不在视野中时（`hidden`，或被推入页面的 `hidesBottomBarWhenPushed` 移出底部）不接收触摸：落在它留下的区域上的点按会到达下面的视图，因此应用画在那里的控件（例如浮动的操作栏）可以点按。在 Rust 中，`tab_bar()` 创建它，每个 prop 一个 setter（`.items(..)`、`.selected_index(..)`），每个事件一个监听方法（`.on_change(..)`），以及带类型的样式方法；`TabBarItem::new(title).icon(name).selected_icon(name).badge(text)` 创建一个标签。
 
 ### Props
 
@@ -131,6 +131,7 @@ fn sections() -> impl IntoElement {
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | 标签的标题，屏幕阅读器会读出它。 |
 | `icon` | `.icon(name)`、`.icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签的图标。字符串是平台对它的称呼：iOS 上是 [SF Symbol](https://developer.apple.com/sf-symbols/)（`"house"`），Android 上是应用的 drawable（`nsh.json` 旁的 `android/res/drawable/home.xml` 写作 `"home"`，`"android:ic_menu_search"` 是系统的）。`nsh package --target android` 会把 `android/res/` 编译进 APK，目录结构与 Gradle 模块的 `src/main/res/` 相同（矢量 drawable、按密度放置的 PNG）；`nsh run` 的开发宿主只有系统的。用 `platform.select` 按平台选择。`<Icon svg={markup} />` 是一份 SVG 文档，在两个平台上相同（见下文）；`<Icon symbol="house" />` 与 `"house"` 相同。 |
+| `selectedIcon` | `.selected_icon(name)`、`.selected_icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签被选中时的图标，写法与 `icon` 相同，例如线框图标对应的实心图标。选中变化时由标签栏自己切换两者，`items` 保持不变。不设置（默认）时两种状态都显示 `icon`。 |
 | `badge` | `.badge(text)` | `string` | 标签的角标：一段文字，例如 `"3"` 或 `"New"`，或者 `""` 表示没有文字的角标；不设置（默认）则不显示。采用系统的角标外观，屏幕阅读器会随标签的标题读出它：它的文字；`""` 则读出系统对没有文字的角标的说法（VoiceOver 的；在 Android 上是系统的“新通知”，使用设备的语言）。 |
 
 `Icon` 描述标签的图标：平台符号（`symbol`）或 SVG 文档（`svg`）。标签栏按屏幕像素密度把 SVG 绘制到图标区域（iOS 为 24 pt，Android 为 24 dp），并像对待符号一样，根据选中状态和当前外观按图标的透明度着色。`Icon` 不接受尺寸或颜色，两者都由标签栏决定。它只用作标签的图标，在其他位置不渲染任何内容。
@@ -159,6 +160,24 @@ let items = vec![
     TabBarItem::new("搜索").icon("magnifyingglass"),
 ];
 ```
+
+给标签设置 `selectedIcon`，它被选中时就显示另一个图标，即 iOS 的 `selectedImage` 和 Android 的选中状态。不要按 `selectedIndex` 去换 `icon`，改用它：标签栏同时保留两个图标，并以自己的选中动画切换。
+
+```tsx
+const libraryFilled =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 3h18v18H3z"/></svg>';
+
+<TabBar
+  items={[
+    { title: "首页", icon: "house", selectedIcon: "house.fill" },
+    { title: "图书馆", icon: <Icon svg={library} />, selectedIcon: <Icon svg={libraryFilled} /> },
+  ]}
+  selectedIndex={selected()}
+  onChange={({ index }) => selected.set(index)}
+/>
+```
+
+选中图标的 SVG 绘制完成之前，标签显示它的 `symbol`，没有时显示 `icon`。
 
 标签变化时，标签栏会保留已经绘制好的 SVG 图标，所以更新角标或标题不会重新绘制它们。
 
