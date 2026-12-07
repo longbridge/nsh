@@ -696,7 +696,13 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
         }
     }
     if raised.is_empty() {
-        return relock(cwd, names);
+        let result = relock(cwd, names);
+        if result.is_ok()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            rust_app::spawn_prebuild(&exe, &app.dir);
+        }
+        return result;
     }
     let config = app.dir.join("nsh.json");
     let original = fs::read(&config)?;

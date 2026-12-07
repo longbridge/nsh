@@ -1634,7 +1634,8 @@ fn shared_workspace(
                 "Building the app's nshm anew: {}",
                 reasons.join(", ")
             )),
-            _ => ui::note("Building the app's nshm: no earlier build of them on this machine"),
+            Some(_) => ui::note("Building the app's nshm anew"),
+            None => ui::note("Building the app's nshm: no earlier build of them on this machine"),
         }
     }
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1685,7 +1686,10 @@ pub(crate) fn spawn_prebuild(exe: &Path, app_dir: &Path) {
         || config
             .get("dependencies")
             .and_then(serde_json::Value::as_object)
-            .is_none_or(serde_json::Map::is_empty)
+            .is_none_or(|deps| {
+                // A directory's nshm builds in the app's own workspace.
+                deps.is_empty() || deps.values().any(|d| d.get("path").is_some())
+            })
     {
         return;
     }
@@ -1700,20 +1704,24 @@ pub(crate) fn spawn_prebuild(exe: &Path, app_dir: &Path) {
         return;
     };
     let mut cmd = Command::new(exe);
+    if ui::verbose() {
+        cmd.arg("--verbose");
+    }
     cmd.arg("prebuild")
         .arg(app_dir)
         .current_dir(app_dir)
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err);
-    // Not ended with the terminal or the command that started it.
+    // Not ended with the terminal or the command that started it; on
+    // Windows with a hidden console, which Cargo and rustc inherit.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(
         &mut cmd,
         windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
-            | windows_sys::Win32::System::Threading::DETACHED_PROCESS,
+            | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
     );
     match cmd.spawn() {
         Ok(_) => ui::note(format!(
@@ -6408,9 +6416,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A record holds when NSH's home moves (a CI cache restored under
-    /// another home) and when the binary's time changes but not its bytes;
-    /// other bytes are built again.
     /// A new shared build says which of its inputs changed since the
     /// earlier build of the same nshm: nsh, an nshm's version or features,
     /// one added or removed, the Apple minimums.
@@ -6461,6 +6466,9 @@ mod tests {
         assert!(!now.shares_nshm(&other));
     }
 
+    /// A record holds when NSH's home moves (a CI cache restored under
+    /// another home) and when the binary's time changes but not its bytes;
+    /// other bytes are built again.
     #[test]
     fn a_built_record_survives_a_moved_home_and_a_new_time() {
         use std::time::{Duration, SystemTime};
