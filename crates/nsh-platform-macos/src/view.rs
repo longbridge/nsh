@@ -2297,7 +2297,14 @@ impl NshView {
     pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
         // Local bench (#2066): NSH_BENCH_EAGER_LAYER=1 makes it as before.
         let eager = std::env::var_os("NSH_BENCH_EAGER_LAYER").is_some();
-        Self::new_with(mtm, id, kind, kind == ViewKind::View && !eager)
+        // NSH_BENCH_EAGER_TEXT=1: texts made with their layer (before T-J0471).
+        let eager_text = std::env::var_os("NSH_BENCH_EAGER_TEXT").is_some();
+        let lazy = match kind {
+            ViewKind::View => !eager,
+            ViewKind::Text => !eager && !eager_text,
+            _ => false,
+        };
+        Self::new_with(mtm, id, kind, lazy)
     }
 
     /// Gives it its backing layer if it was made without one, with what
@@ -2316,6 +2323,11 @@ impl NshView {
         probe(4, || setup(self.ns()));
         if self.is_leaf_layer() {
             // Its box shows it in its parent's layer.
+        } else if let Some((content, _)) = &*self.ivars().content.borrow()
+            && content.superlayer().is_none()
+            && let Some(host) = self.ns().layer()
+        {
+            host.addSublayer(content);
         } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
             // Its leaves went in its box while it had no layer: they go in
             // its layer, where a view's leaves are (a container it gets
@@ -2324,7 +2336,7 @@ impl NshView {
             crate::surface::quiet(|| {
                 // SAFETY: a main-thread read of the box's sublayers.
                 if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
-                    for leaf in leaves.iter() {
+                    for leaf in leaves.to_vec() {
                         host.addSublayer(&leaf);
                     }
                 }
@@ -2825,10 +2837,15 @@ impl NshView {
             self.clip_content(&layer);
             return Some((layer, frame_changed));
         }
-        let host = self.ns().layer()?;
+        let host = self.ns().layer();
+        if host.is_none() && self.ivars().backed.get() {
+            return None;
+        }
         let layer = self.new_content_layer(bounds);
-        host.addSublayer(&layer);
-        self.clip_content(&layer);
+        if let Some(host) = host {
+            host.addSublayer(&layer);
+            self.clip_content(&layer);
+        }
         Some((layer, true))
     }
 
