@@ -122,6 +122,9 @@ final class Native {
      */
     static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
 
+    /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
+    static native void trimCaches();
+
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.

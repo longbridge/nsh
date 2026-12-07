@@ -1167,6 +1167,19 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
         .unwrap_or_else(|_| JByteArray::default())
 }
 
+/// `Native.trimCaches()`: the app is in the background or the system runs
+/// short of memory (`Caches.java`). Drops the process's decoded images and
+/// drawings no element shows, as the desktop backends do in the background.
+/// Called on the UI thread: the budget's caches are only locked for as long
+/// as an entry is looked up or added, never across an engine's turn.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_trimCaches<'local>(
+    _: JNIEnv<'local>,
+    _: JClass<'local>,
+) {
+    nsh_core::image::budget().clear();
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     mut env: JNIEnv<'_>,

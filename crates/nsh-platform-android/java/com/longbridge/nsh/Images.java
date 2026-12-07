@@ -132,6 +132,15 @@ final class Images {
             return bytes.length;
         }
     };
+    /**
+     * Drops the decoded images and the prefetched bytes ({@link Caches}). The views keep what they show; a
+     * request finds nothing cached and loads again.
+     */
+    static void clearCaches() {
+        CACHE.evictAll();
+        DATA.evictAll();
+    }
+
     /** Progress reports at most this often (ms). */
     private static final long PROGRESS_INTERVAL = 100;
 
