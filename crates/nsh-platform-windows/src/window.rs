@@ -1983,10 +1983,10 @@ fn window_api(
                 };
                 Some(LRESULT(1))
             });
-            if attrs.frameless()
+            if attrs.custom_caption()
                 && let Some(id) = data.window
             {
-                crate::app_window::prepare_resize(surface, id, *rect);
+                crate::app_window::prepare_resize(surface, id, *rect, attrs.frameless());
             }
             result
         }
