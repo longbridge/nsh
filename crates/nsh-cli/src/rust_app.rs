@@ -3119,6 +3119,22 @@ impl RustApp {
         )
     }
 
+    /// Writes the release runners' crates again (`<os>-app`), after
+    /// [`set_runner_parts`] chose the parts of `nsh/base` they register:
+    /// the workspace of an app with crates is written before `nsh package`
+    /// knows what its bundle imports.
+    pub(crate) fn write_release_runners(&self) -> anyhow::Result<()> {
+        for (dir, lib) in [
+            ("ios-app", "nsh-ios-app"),
+            ("linux-app", "nsh-linux-app"),
+            ("macos-app", "nsh-macos-app"),
+            ("windows-app", "nsh-windows-app"),
+        ] {
+            self.write_host(&self.workspace, dir, lib, "release runner")?;
+        }
+        Ok(())
+    }
+
     /// The generated workspace.
     fn write_workspace(&self) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");

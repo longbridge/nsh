@@ -278,6 +278,10 @@ fn rust_files(name: &str, id: &str, source: Option<&Path>) -> Vec<(&'static str,
 /// for `src/main.rs`, with features chosen so `cargo run` runs the Rust root
 /// without linking QuickJS. Its own workspace, so an app inside another
 /// project builds on its own.
+/// A crate of a TSX app (not `desktop`) takes `nsh-base` without its default
+/// features: they would turn on the editors, charts, terminal and highlighting
+/// in every release runner, whatever the bundle reaches (#4781). A crate
+/// whose Rust code makes one of them names it: `features = ["editor"]`.
 fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let dep = |name: &str, extra: &str| match source {
@@ -289,7 +293,14 @@ fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
         None => format!("{{ version = {version:?}{extra} }}"),
     };
     let core = dep("nsh-core", "");
-    let base = dep("nsh-base", "");
+    let base = dep(
+        "nsh-base",
+        if desktop {
+            ""
+        } else {
+            ", default-features = false"
+        },
+    );
     let mut manifest = format!(
         r#"[package]
 name = {package:?}
@@ -800,7 +811,20 @@ mod tests {
                 "{local}"
             );
             assert!(!local.contains(&format!("{version:?}")), "{local}");
+            // A TSX app's crate keeps `nsh package` trimming the runner.
+            assert_eq!(
+                local.contains("nsh-base\", default-features = false }"),
+                !desktop,
+                "{local}"
+            );
         }
+        assert!(
+            manifest("app", None, false).contains(&format!(
+                "nsh-base = {{ version = {version:?}, default-features = false }}"
+            )),
+            "{}",
+            manifest("app", None, false)
+        );
         // Only a checkout, and only for apps with crates.
         let dir = directory("not-a-checkout");
         let error = init(&dir.join("app"), None, Template::Mixed, Some(&dir))

@@ -1716,13 +1716,21 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let has_crates = crate::rust_app::current().is_some();
     // A TSX app's own runner registers only the parts of `nsh/base` its
     // bundle imports, as a prebuilt runner linked for it has
-    // (`link_macos_runner`): set before `trimmed_runner` writes it.
-    if !has_crates && let Some(uses) = built.native_use.as_ref() {
+    // (`link_macos_runner`): set before `trimmed_runner` writes it. So does
+    // an app with crates, whose workspace is written already: its Rust
+    // code makes `nsh/base`'s components by type (`by_name` too, off the
+    // web), which links them where used, not by the set.
+    if !crate::rust_app::is_root(&entry)
+        && let Some(uses) = built.native_use.as_ref()
+    {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
             Default::default(),
         ));
+        if let Some(app) = crate::rust_app::current() {
+            app.write_release_runners()?;
+        }
     }
     if options.target == PackageTarget::Tui {
         return package_tui(&options, config, &name, &id, &built);
