@@ -193,7 +193,7 @@ function mount<P extends object>(app: Component<P>, props?: P): () => void;
 
 Renders `app` into the app root and returns a function that removes it. Every app's entry file ends with `mount(App)`.
 
-On the desktops the app root has no surface of its own: it owns the app's state, events and window registry, and its top-level children are `<Window>` scenes. An app declares every window it can show, including the first; a plain view returned from the app root, or no top-level `<Window>` at all, throws with a message saying so. The first window takes nsh.json's [`window`](../modules/nsh-desktop.md#the-app-host-and-the-first-window) launch defaults. Off the desktops (a phone, the web page, an embedded `NshAppView`) `<Window>` shows its content in the one surface, so the same app runs there.
+On the desktops the app root has no surface of its own: it owns the app's state, events and window registry, and its top-level children are `<Window>` scenes. An app declares its windows with `<Window>`. A plain view returned from the app root, or no top-level `<Window>` at all, renders in the implicit first window (`id` `"main"`), as released apps' main window did; a root that declares `<Window>` scenes gets only those. The first window takes nsh.json's [`window`](../modules/nsh-desktop.md#the-app-host-and-the-first-window) launch defaults. Off the desktops (a phone, the web page, an embedded `NshAppView`) `<Window>` shows its content in the one surface, so the same app runs there.
 
 ```tsx
 import { mount, View } from "nsh";
@@ -307,7 +307,7 @@ back the theme the app was built with.
 
 The theme is read whole: when a value cannot be read (a color NSH does not know, such as `#zz`, `lab()` or
 `rgb(255 0 0)garbage`, a `var()`
-that names no color, or a value that is no color in one appearance where the other's is), `setTheme` throws a
+that names no color or number, an unreadable `calc()`, or a value that is no color in one appearance where the other's is), `setTheme` throws a
 `TypeError` that names each one, and the theme shown stays. Values of no kind a token has, such as shadows, are left
 out as they are from `nsh.json`'s. Build the new theme from the app's own, so the tokens its classes name keep a value
 (`bg-up` when `up` is in `nsh.json`'s theme), and change what differs. Rust: `set_tokens(theme.into())` of an

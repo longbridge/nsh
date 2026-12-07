@@ -1546,6 +1546,16 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   instead of resizing the canvas to each view and transferring it whole: ~0.1 ms a view (`drawShader`) instead of
   ~0.65 ms, and of ~1.6 ms with the screen effect, whose size the canvas took and gave back on every frame; the page
   without the screen effect ~0.3 ms of `shaderFrame` a frame instead of ~2 ms.
+- Switching to a dense screen with many new text styles (fonts and line heights) in one batch, 2026-12-06: the
+  reproduction app of issue #4661 (a sidebar and a list, then a schedule with ~34 new font and line height pairs),
+  headless Chromium at 1280×800 with the CPU slowed 4×, a trace of the switch and of the first mount, two interleaved
+  rounds of five runs (medians per round; layout counts are exact, times were taken on a loaded host). Text line
+  metrics are now measured once per batch, before the batch changes the page, instead of as each run is placed.
+  The switch: 261 → 171 `Layout`s, 9 → 2 of them over 50 dirty objects (a layout of much of the page),
+  `UpdateLayoutTree` 101 / 111 ms → 19 / 13 ms, longest task 512 / 574 ms → 316 / 246 ms. The first mount:
+  99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
+  213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
+  before and after).
 
 ## Linux startup memory budget
 
@@ -1602,6 +1612,38 @@ with 25 s of steps minus the same with 1 s (`/usr/bin/time`, user + sys), two ru
 objects (2000 conversations of 100 messages) and setting a text every second 0.83 / 0.87% → 0.21 / 0.12% of a core;
 the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
 costs grows with what the app holds.
+
+## The engine's turn under a stream of messages
+
+The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
+the idle collection. It took every queued message first, so a stream that never let the queue empty (messages each
+handled more slowly than the next arrived) held the turn off for as long as it lasted: no timer ran, nothing was
+committed, and the ops JS queued (`Shared.ops`, each style change carrying its decoded style) grew with every message.
+The idle collection was skipped too: it was only asked when the queue was empty, though `IDLE_GC_LONGEST` promises one
+every 5 s to an engine that is never quiet.
+
+Seen in an embedding macOS app that forwards a WebSocket's frames through `HostChannel`. With its window covered for a
+while, App Nap slowed the engine thread enough that about 22 events a second, 7–17 ms each awake and 5–6 times that
+napped, outran it. The window stopped drawing and its footprint grew by about 13 MB a second, past 1.4 GB in a few
+minutes; `malloc_history` showed `Dom::push` growing a 268 MB `Vec<Op>` and 95,000 decoded styles alive. When the stream
+stopped, one turn applied them all, and the buffers along the commit path kept their size (blocks of 393, 213 and
+153 MB).
+
+The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
+A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
+them lasts longer than a frame, or the queue stays full past the longest wait.
+
+Debug build, headless (`tests/engine/host_channel.rs`), `work` events of 4–5 ms each sent about every millisecond:
+
+| | before | after |
+| --- | --- | --- |
+| a 10 ms timer's text committed in 600 ms of the stream | 0 | 30 (three runs) |
+| idle collections in 7 s of the stream, an app with nothing moving | 0 | 1, 5.0 s in |
+
+`examples/counter` with `nsh test --trace`, three runs each: unchanged, one commit of 56 ops / 50 mount items /
+15 nodes (330–660 µs before, 320–660 µs after) and one collection.
 
 ## The performance monitor (`nsh_engine::perf`)
 

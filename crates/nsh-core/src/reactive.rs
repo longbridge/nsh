@@ -258,6 +258,9 @@ pub struct Graph<H: Host> {
     free: Vec<u32>,
     listener: u32,
     owner: u32,
+    /// The innermost running computation ([`NONE`] outside any run,
+    /// [`DISPOSED`] once it was disposed while it ran).
+    running: u32,
     /// Solid's `Updates`: computations to run in this round (`None`: not
     /// in a round).
     updates: Option<Vec<u32>>,
@@ -286,6 +289,7 @@ impl<H: Host> Graph<H> {
             free: Vec::new(),
             listener: NONE,
             owner: NONE,
+            running: NONE,
             updates: None,
             effects: None,
             exec: 0,
@@ -627,6 +631,41 @@ impl<H: Host> Graph<H> {
     /// then, which the rest of the disposed one's run would track into.
     fn leave_listener(&mut self, saved: SavedOwner) {
         self.listener = self.kept(saved, NONE);
+    }
+
+    /// Makes `id` the running computation; returns the previous one with its
+    /// generation, to put back with [`Self::leave_running`].
+    #[inline]
+    fn enter_running(&mut self, id: u32) -> (u32, u32) {
+        let previous = std::mem::replace(&mut self.running, id);
+        let generation = if is_node(previous) {
+            self.nodes[previous as usize].generation
+        } else {
+            0
+        };
+        (previous, generation)
+    }
+
+    /// Puts back the running computation [`Self::enter_running`] saved:
+    /// [`DISPOSED`] if it was disposed meanwhile.
+    #[inline]
+    fn leave_running(&mut self, (id, generation): (u32, u32)) {
+        self.running = if !is_node(id) {
+            id
+        } else {
+            let n = &self.nodes[id as usize];
+            if n.kind != Kind::Free && n.generation == generation && !n.disposed {
+                id
+            } else {
+                DISPOSED
+            }
+        };
+    }
+
+    /// Whether the innermost running computation was disposed while it ran.
+    #[inline]
+    pub(crate) fn running_disposed(&self) -> bool {
+        self.running == DISPOSED
     }
 
     /// Whether a live owner owns what runs now.
@@ -1094,6 +1133,7 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     // `NONE`/`DISPOSED` when it returns.
     let listener = graph.enter_listener(id);
     let owner = graph.enter_owner(id);
+    let running = graph.enter_running(id);
     graph.run_seq += 1;
     let run = graph.run_seq;
     let n = &mut graph.nodes[id as usize];
@@ -1104,6 +1144,7 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     let graph = g(h);
     graph.leave_listener(listener);
     graph.leave_owner(owner);
+    graph.leave_running(running);
     // The run let the node go (its owner was disposed: a list letting a
     // cell's content go) and its slot was freed, maybe made another node
     // since: the result is no one's.
@@ -1311,13 +1352,17 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     // going, its cleanups, a flush they start) neither tracks into it, runs
     // it again nor disposes it again. Each would leave links to its slot
     // once the slot is freed, or free the slot twice.
-    let n = &mut g(h).nodes[id as usize];
+    let graph = g(h);
+    let n = &mut graph.nodes[id as usize];
     n.disposed = true;
     n.disposing = true;
     // Code running under it goes on under no owner it could reuse the slot
     // of: what it makes from now on goes at once (its cleanups' too).
-    if g(h).owner == id {
-        g(h).owner = DISPOSED;
+    if graph.owner == id {
+        graph.owner = DISPOSED;
+    }
+    if graph.running == id {
+        graph.running = DISPOSED;
     }
     clean_node(h, id);
     let graph = g(h);

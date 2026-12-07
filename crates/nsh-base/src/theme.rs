@@ -11,7 +11,7 @@
 //! tweakcn and shadcn's themes export): `{ "cssVars": { "theme": { … },
 //! "light": { "primary": "oklch(0.205 0 0)", … }, "dark": { … } } }`,
 //! values as CSS writes them (colors, `var(--ring)`, `color-mix()`,
-//! lengths in `rem` or `px`, font family lists). An app's
+//! lengths in `rem` or `px` with `var()` and `calc()`, font family lists). An app's
 //! (`nsh.json` `"theme"`) goes over the default ([`DEFAULT_THEME`], shadcn's
 //! `neutral`); names it adds (`surface`, `up`, `radius-card`) are the app's
 //! own tokens, as variables a CSS theme adds are.
@@ -312,19 +312,101 @@ impl From<Theme> for Tokens {
     }
 }
 
-/// Whether `value` is written as a color, which a theme means as one: a hex
-/// color, a CSS color function or a `var()` alone. A value of no kind a
-/// token has (a shadow, a length in `em`) is not.
-fn written_as_color(value: &str) -> bool {
+/// A CSS color.
+fn color(value: &str) -> Option<Hsla> {
+    Color::parse(value).map(Hsla::from)
+}
+
+/// Maximum combined nesting depth of variable lookups, `var()` fallbacks,
+/// `calc()`, and parenthesized sub-expressions.
+const MAX_EXPR_DEPTH: usize = 64;
+
+/// Whether `c` is a CSS identifier character (matching CSS Syntax Level 3).
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
+}
+
+/// The slice immediately after the closing `)` matching the first `(` (where
+/// `rest` begins right after that `(`), or `None` if unclosed.
+fn suffix_after_call(rest: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(&rest[i + 1..]);
+        }
+    }
+    None
+}
+
+/// Whether `s` contains a `)` without a matching `(` before it.
+fn has_unmatched_close(s: &str) -> bool {
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `suffix` immediately after a CSS function's closing `)` is an
+/// attached bare identifier other than `inset` (a typo like `rgb(...)garbage`
+/// rather than a shadow component).
+fn attached_identifier(suffix: &str) -> bool {
+    let end = suffix.find(|c| !is_ident_char(c)).unwrap_or(suffix.len());
+    let (name, tail) = suffix.split_at(end);
+    name.trim_start_matches('-')
+        .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii())
+        && !name.eq_ignore_ascii_case("inset")
+        && !tail.starts_with(['(', '\\'])
+}
+
+/// Whether `value` is written as a color function or standalone `var()`,
+/// excluding `calc()`.
+fn written_as_color_or_var(value: &str) -> bool {
+    matches!(
+        unreadable_reason(value),
+        Some("is no color" | "is no color or number")
+    )
+}
+
+/// Why `value` is listed in `ignored` when it parsed as neither a color nor a
+/// number (`None`: a CSS value of no kind a token has, such as a shadow or a
+/// length in `em`, left out without a warning).
+fn unreadable_reason(value: &str) -> Option<&'static str> {
     let value = value.trim();
     if value.starts_with('#') {
-        return true;
+        return Some("is no color");
     }
-    let Some((function, rest)) = value.split_once('(') else {
-        return false;
+    let (function, rest) = value.split_once('(')?;
+    let name = function.trim();
+    let stands_alone = match suffix_after_call(rest) {
+        None => true,
+        Some(s) => s.is_empty() || has_unmatched_close(s) || attached_identifier(s),
     };
-    if !matches!(
-        function.trim().to_ascii_lowercase().as_str(),
+    if !stands_alone {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("var") {
+        return Some("is no color or number");
+    }
+    if name.eq_ignore_ascii_case("calc") {
+        return Some("is no number");
+    }
+    let color_fn = matches!(
+        name.to_ascii_lowercase().as_str(),
         "rgb"
             | "rgba"
             | "hsl"
@@ -337,55 +419,390 @@ fn written_as_color(value: &str) -> bool {
             | "color"
             | "color-mix"
             | "light-dark"
-            | "var"
-    ) {
-        return false;
-    }
-    if value.ends_with(')') {
-        return true;
-    }
-    // A shadow may start with a color function. Its next component need
-    // not be separated by whitespace, but an attached bare name other than inset
-    // cannot follow the color.
-    let mut depth = 1;
-    for (i, c) in rest.char_indices() {
-        depth += match c {
-            '(' => 1,
-            ')' => -1,
-            _ => 0,
-        };
-        if depth == 0 {
-            let suffix = &rest[i + 1..];
-            let end = suffix
-                .find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                .unwrap_or(suffix.len());
-            let (name, tail) = suffix.split_at(end);
-            return name
-                .trim_start_matches('-')
-                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii())
-                && !name.eq_ignore_ascii_case("inset")
-                && !tail.starts_with(['(', '\\']);
-        }
-    }
-    true
+    );
+    color_fn.then_some("is no color")
 }
 
-/// A CSS length in points: `0.625rem`, `10px`, `10`.
-fn length(value: &str) -> Option<f32> {
-    let value = value.trim();
-    let (number, scale) = if let Some(n) = value.strip_suffix("rem") {
-        (n, REM)
-    } else if let Some(n) = value.strip_suffix("px") {
-        (n, 1.0)
+/// Prefixes an indirect error from a referenced token with the top-level
+/// token `owner` being resolved.
+fn qualify_error(owner: &str, err: ThemeError) -> ThemeError {
+    let prefix = format!("`{owner}`");
+    if err.0.starts_with(&prefix) {
+        err
     } else {
-        (value, 1.0)
+        ThemeError(format!("{prefix}: {}", err.0))
+    }
+}
+
+/// Finds the first ASCII case-insensitive standalone `var(` in `s` (not
+/// preceded by an identifier character or backslash, so `foo-var(...)` stays
+/// untouched).
+fn find_var_open(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (i, w) in bytes.windows(4).enumerate() {
+        if w.eq_ignore_ascii_case(b"var(")
+            && !s[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_ident_char(c) || c == '\\')
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Splits a `var(...)` call starting right after `var(` into the variable name
+/// without `--`, its optional fallback text, and the byte length consumed
+/// including the closing `)`.
+fn parse_var_call<'a>(
+    name: &str,
+    after_open: &'a str,
+) -> Result<(&'a str, Option<&'a str>, usize), ThemeError> {
+    let mut depth = 1usize;
+    let end = after_open
+        .char_indices()
+        .find(|&(_, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
+        .map(|(i, _)| i)
+        .ok_or_else(|| ThemeError(format!("`{name}`: unclosed var()")))?;
+    let args = &after_open[..end];
+    let (raw_var, fallback) = match args.split_once(',') {
+        Some((v, f)) => (v.trim(), Some(f.trim())),
+        None => (args.trim(), None),
     };
-    number
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|n| n.is_finite())
-        .map(|n| n * scale)
+    let Some(var) = raw_var
+        .strip_prefix("--")
+        .filter(|v| !v.is_empty() && v.chars().all(is_ident_char))
+    else {
+        return Err(ThemeError(format!(
+            "`{name}`: var() names no `--` variable"
+        )));
+    };
+    Ok((var, fallback, end + 1))
+}
+
+/// The number `name` is in `vars`, with `var(--x[, fallback])` and `calc()`
+/// (`+ - * /` over `px`, `rem`, and unitless numbers) resolved in points: the
+/// file's, else `base`'s. `None` when it is no number. A name that names itself
+/// is an error.
+fn resolve_number(
+    name: &str,
+    vars: &FxHashMap<String, String>,
+    base: &Tokens,
+) -> Result<Option<f32>, ThemeError> {
+    let mut seen = FxHashSet::default();
+    let mut cache = FxHashMap::default();
+    resolve_number_inner(name, vars, base, &mut seen, &mut cache, 0)
+        .map(|v| v.map(|n| if n == 0.0 { 0.0 } else { n }))
+        .map_err(|e| qualify_error(name, e))
+}
+
+fn resolve_number_inner(
+    name: &str,
+    vars: &FxHashMap<String, String>,
+    base: &Tokens,
+    seen: &mut FxHashSet<String>,
+    cache: &mut FxHashMap<String, f32>,
+    depth: usize,
+) -> Result<Option<f32>, ThemeError> {
+    if let Some(&cached) = cache.get(name) {
+        return Ok(Some(cached));
+    }
+    let Some(value) = vars.get(name) else {
+        return Ok(base.number(name));
+    };
+    if name.starts_with("font-") {
+        return Ok(None);
+    }
+    if !seen.insert(name.to_owned()) {
+        return Err(ThemeError(format!("`{name}` names itself")));
+    }
+    if depth >= MAX_EXPR_DEPTH {
+        seen.remove(name);
+        return Ok(None);
+    }
+    let result = NumberParser {
+        name,
+        input: value,
+        pos: 0,
+        vars,
+        base,
+        seen,
+        cache,
+        depth: depth + 1,
+    }
+    .parse_value();
+    seen.remove(name);
+    let value = result?;
+    if depth > 0
+        && let Some(n) = value
+    {
+        cache.insert(name.to_owned(), n);
+    }
+    Ok(value)
+}
+
+struct NumberParser<'a> {
+    name: &'a str,
+    input: &'a str,
+    pos: usize,
+    vars: &'a FxHashMap<String, String>,
+    base: &'a Tokens,
+    seen: &'a mut FxHashSet<String>,
+    cache: &'a mut FxHashMap<String, f32>,
+    depth: usize,
+}
+
+impl<'a> NumberParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        let rest = self.rest();
+        let trimmed = rest.trim_start();
+        self.pos += rest.len() - trimmed.len();
+    }
+
+    fn starts_with_ci(&self, prefix: &str) -> bool {
+        self.rest()
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    /// Parses a standalone number token value: a literal length/number,
+    /// `var(--x[, fallback])`, or `calc(...)`.
+    fn parse_value(&mut self) -> Result<Option<f32>, ThemeError> {
+        self.skip_ws();
+        let value = if self.starts_with_ci("calc(") {
+            self.parse_group("calc(".len())?
+        } else if self.starts_with_ci("var(") {
+            self.parse_var()?
+        } else {
+            self.parse_signed_literal()
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        self.skip_ws();
+        Ok((self.pos == self.input.len()).then_some(value))
+    }
+
+    fn parse_group(&mut self, open_len: usize) -> Result<Option<f32>, ThemeError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Ok(None);
+        }
+        self.pos += open_len;
+        self.depth += 1;
+        let inner = self.parse_add_sub();
+        self.depth -= 1;
+        let Some(value) = inner? else {
+            return Ok(None);
+        };
+        self.skip_ws();
+        if self.peek_byte() != Some(b')') {
+            return Ok(None);
+        }
+        self.pos += 1;
+        Ok(Some(value))
+    }
+
+    fn parse_add_sub(&mut self) -> Result<Option<f32>, ThemeError> {
+        let Some(mut acc) = self.parse_mul_div()? else {
+            return Ok(None);
+        };
+        loop {
+            let before_ws = self.pos;
+            self.skip_ws();
+            let Some(op @ (b'+' | b'-')) = self.peek_byte() else {
+                self.pos = before_ws;
+                break;
+            };
+            // CSS `calc()` requires whitespace on both sides of binary `+` and `-`.
+            if self.pos == before_ws {
+                return Ok(None);
+            }
+            self.pos += 1;
+            let after_op = self.pos;
+            self.skip_ws();
+            if self.pos == after_op {
+                return Ok(None);
+            }
+            let Some(rhs) = self.parse_mul_div()? else {
+                return Ok(None);
+            };
+            let next = if op == b'+' { acc + rhs } else { acc - rhs };
+            if !next.is_finite() {
+                return Ok(None);
+            }
+            acc = next;
+        }
+        Ok(Some(acc))
+    }
+
+    fn parse_mul_div(&mut self) -> Result<Option<f32>, ThemeError> {
+        let Some(mut acc) = self.parse_primary()? else {
+            return Ok(None);
+        };
+        loop {
+            let saved = self.pos;
+            self.skip_ws();
+            let Some(op @ (b'*' | b'/')) = self.peek_byte() else {
+                self.pos = saved;
+                break;
+            };
+            self.pos += 1;
+            let Some(rhs) = self.parse_primary()? else {
+                return Ok(None);
+            };
+            if op == b'/' && rhs == 0.0 {
+                return Ok(None);
+            }
+            let next = if op == b'*' { acc * rhs } else { acc / rhs };
+            if !next.is_finite() {
+                return Ok(None);
+            }
+            acc = next;
+        }
+        Ok(Some(acc))
+    }
+
+    fn parse_primary(&mut self) -> Result<Option<f32>, ThemeError> {
+        self.skip_ws();
+        if self.starts_with_ci("calc(") {
+            return self.parse_group("calc(".len());
+        }
+        if self.starts_with_ci("var(") {
+            return self.parse_var();
+        }
+        if self.peek_byte() == Some(b'(') {
+            return self.parse_group(1);
+        }
+        Ok(self.parse_signed_literal())
+    }
+
+    fn parse_var(&mut self) -> Result<Option<f32>, ThemeError> {
+        self.pos += "var(".len();
+        let (var, fallback, consumed) = parse_var_call(self.name, self.rest())?;
+        self.pos += consumed;
+        if self.vars.contains_key(var) {
+            return resolve_number_inner(
+                var, self.vars, self.base, self.seen, self.cache, self.depth,
+            );
+        }
+        if let Some(value) = self.base.number(var) {
+            return Ok(Some(value));
+        }
+        if self.base.color(var).is_some() || self.base.font(var).is_some() {
+            return Ok(None);
+        }
+        let Some(fallback) = fallback else {
+            return Ok(None);
+        };
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Ok(None);
+        }
+        NumberParser {
+            name: self.name,
+            input: fallback,
+            pos: 0,
+            vars: self.vars,
+            base: self.base,
+            seen: self.seen,
+            cache: self.cache,
+            depth: self.depth + 1,
+        }
+        .parse_value()
+    }
+
+    fn parse_signed_literal(&mut self) -> Option<f32> {
+        let neg = match self.peek_byte() {
+            Some(b'+') => {
+                self.pos += 1;
+                false
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                true
+            }
+            _ => false,
+        };
+        let value = self.parse_unsigned_literal()?;
+        Some(if neg { -value } else { value })
+    }
+
+    fn parse_unsigned_literal(&mut self) -> Option<f32> {
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        let mut has_digits = false;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            has_digits = true;
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            has_digits = true;
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if !has_digits {
+            return None;
+        }
+        // Only consume an exponent when followed by digits, so units starting
+        // with `e` (`10em`) stay part of the unit suffix.
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let mut exp = i + 1;
+            if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                exp += 1;
+            }
+            if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                i = exp + 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+        }
+        let number: f32 = self.input[start..i].parse().ok()?;
+        let unit_start = i;
+        if self.input[i..].starts_with('%') {
+            i += 1;
+        } else {
+            for (offset, c) in self.input[i..].char_indices() {
+                if is_ident_char(c) {
+                    i = unit_start + offset + c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        let unit = &self.input[unit_start..i];
+        let scale = if unit.is_empty() || unit.eq_ignore_ascii_case("px") {
+            1.0
+        } else if unit.eq_ignore_ascii_case("rem") {
+            REM
+        } else {
+            return None;
+        };
+        let value = number * scale;
+        if !value.is_finite() {
+            return None;
+        }
+        self.pos = i;
+        Some(value)
+    }
 }
 
 /// The family of a CSS `font-family` list that the platform draws with:
@@ -417,7 +834,7 @@ fn font_family(value: &str) -> Option<&str> {
 /// `primary` when they set one, a color they name (`var(--brand)`) and do
 /// not set is the app's, and one they give only in `dark` keeps the app's
 /// light color. Read alone, what they leave to the app is the default
-/// theme's, or none when the default has no such color.
+/// theme's, or none when the default has no such token.
 pub fn theme_overrides(json: &str) -> Result<Tokens, ThemeError> {
     let mut tokens = Tokens::default();
     for what in apply_onto(&mut tokens, &DEFAULT_TOKENS, json, Layer::Overrides)? {
@@ -443,7 +860,7 @@ fn apply(tokens: &mut Tokens, json: &str) -> Result<Vec<String>, ThemeError> {
     apply_onto(tokens, &base, json, Layer::Theme)
 }
 
-/// Sets the tokens of theme file `json` in `tokens`; a color it names and
+/// Sets the tokens of theme file `json` in `tokens`; a token it names and
 /// does not set is `base`'s. Returns what it left out.
 fn apply_onto(
     tokens: &mut Tokens,
@@ -464,14 +881,14 @@ fn apply_onto(
 
 /// Applies shadcn's `cssVars`: `theme`'s values in both appearances,
 /// `light`'s in the light one (and the dark one when `dark` leaves them
-/// out), `dark`'s in the dark one. A color may name another
-/// (`var(--ring)`, in `color-mix()` too) of the same appearance: the
-/// file's or the one under it. Values of no kind a token has (shadows,
-/// letter spacing) are left out, as they are of no Tailwind utility NSH
-/// draws with a token. A value written as a color that is none is left
-/// out, and one that is no color where the other appearance has a color
-/// gives way to that color; both are listed in `ignored`. A color naming
-/// others, or an override's given in `dark` only, keeps how it was written
+/// out), `dark`'s in the dark one. Colors and numbers may name other tokens
+/// (`var(--ring)`, in `color-mix()` and `calc()` too): the file's or the one
+/// under it. Values of no kind a token has (shadows, letter spacing) are left
+/// out, as they are of no Tailwind utility NSH draws with a token. A value
+/// written as a color, `var()`, or `calc()` that cannot be read is left out,
+/// and one that is no color where the other appearance has a color gives way
+/// to that color; both are listed in `ignored`. A color naming others, or an
+/// override's given in `dark` only, keeps how it was written
 /// ([`Tokens::set_color_source`]), so it follows the tokens laid over or
 /// under these, per appearance.
 fn apply_css_vars(
@@ -516,18 +933,15 @@ fn apply_css_vars(
     names.sort();
     names.dedup();
     for name in names {
-        let value = dark_vars.get(name).or_else(|| light_vars.get(name));
-        let Some(value) = value else { continue };
         if name.starts_with("font-") {
-            if let Some(family) = font_family(value) {
+            if let Some(family) = dark_vars.get(name).and_then(|v| font_family(v)) {
                 tokens.set_font(name, family);
             }
             continue;
         }
-        let resolve = |vars: &FxHashMap<String, String>, dark: bool| {
-            resolve_color(name, vars, base, dark, &mut FxHashSet::default())
-        };
-        let (light, dark) = match (resolve(&light_vars, false), resolve(&dark_vars, true)) {
+        let light_color = resolve_color(name, &light_vars, base, false);
+        let dark_color = resolve_color(name, &dark_vars, base, true);
+        let (light_color, dark_color) = match (light_color, dark_color) {
             (Ok(light), Ok(dark)) => (light, dark),
             (Err(e), _) | (_, Err(e)) => {
                 ignored.push(e.0);
@@ -535,18 +949,23 @@ fn apply_css_vars(
             }
         };
         // An override's `var()` naming a color `base` does not have may
-        // name the app's: it is worked out when laid over them. One naming
-        // a number (`var(--radius)`) is no color anywhere.
+        // name the app's: it is worked out when laid over them. Values
+        // naming a non-color of `base` (a number, a font family) or `calc()`
+        // are not deferred as color sources.
         let deferred = |v: &str| {
-            layer == Layer::Overrides && v.contains("var(") && !names_a_non_color(v, base)
+            layer == Layer::Overrides
+                && find_var_open(v).is_some()
+                && written_as_color_or_var(v)
+                && !names_a_non_color(v, base)
         };
         let reported = |v: &str| !deferred(v);
-        match (light, dark) {
+        let mut is_number = false;
+        match (light_color, dark_color) {
             (Some(l), Some(d)) => tokens.set_color(name, AdaptiveColor { light: l, dark: d }),
             (Some(c), None) | (None, Some(c)) => {
                 // Set in one appearance only, the color is both's; given in
                 // the other too, that value is no color.
-                let (other, vars) = match light {
+                let (other, vars) = match light_color {
                     Some(_) => ("dark", &dark_vars),
                     None => ("light", &light_vars),
                 };
@@ -558,29 +977,64 @@ fn apply_css_vars(
                 tokens.set_color(name, c.into());
             }
             (None, None) => {
-                if let Some(n) = length(value) {
+                let light_raw = light_vars.get(name).map(String::as_str);
+                let dark_raw = dark_vars.get(name).map(String::as_str);
+                let dark_num = resolve_number(name, &dark_vars, base);
+                let light_num = if dark.is_empty() {
+                    dark_num.clone()
+                } else {
+                    match light_raw {
+                        Some(_) => resolve_number(name, &light_vars, base),
+                        None => Ok(None),
+                    }
+                };
+                let (light_num, dark_num) = match (light_num, dark_num) {
+                    (Ok(l), Ok(d)) => (l, d),
+                    (Err(e), _) | (_, Err(e)) => {
+                        ignored.push(e.0);
+                        continue;
+                    }
+                };
+                if let Some(n) = dark_num.or(light_num) {
                     tokens.set_number(name, n);
+                    is_number = true;
                 }
-                let mut given: Vec<&String> = [light_vars.get(name), dark_vars.get(name)]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                given.dedup();
-                for v in given
-                    .into_iter()
-                    .filter(|v| written_as_color(v) && reported(v))
-                {
-                    ignored.push(format!("`{name}`: {v} is no color"));
+                let mut last_reported: Option<&str> = None;
+                for (appearance, raw, resolved) in [
+                    ("light", light_raw, light_num),
+                    ("dark", dark_raw, dark_num),
+                ] {
+                    if resolved.is_some() {
+                        continue;
+                    }
+                    let Some(v) = raw else { continue };
+                    if last_reported == Some(v) {
+                        continue;
+                    }
+                    last_reported = Some(v);
+                    if !reported(v) {
+                        continue;
+                    }
+                    if let Some(reason) = unreadable_reason(v) {
+                        if light_raw == dark_raw && light_num.is_some() != dark_num.is_some() {
+                            ignored.push(format!(
+                                "`{name}`: {v} {reason} in the {appearance} appearance"
+                            ));
+                        } else {
+                            ignored.push(format!("`{name}`: {v} {reason}"));
+                        }
+                    }
                 }
             }
         }
         let (light_value, dark_value) = (light_vars.get(name), dark_vars.get(name));
         let given = [light_value, dark_value].into_iter().flatten();
-        let mut derived = given.filter(|v| v.contains("var(") && written_as_color(v));
-        let colored = light.is_some() || dark.is_some();
+        let mut derived =
+            given.filter(|v| find_var_open(v).is_some() && written_as_color_or_var(v));
+        let colored = light_color.is_some() || dark_color.is_some();
         // Given in `dark` only, an override's light color is the app's.
         let dark_only = layer == Layer::Overrides && light_value.is_none() && colored;
-        if derived.any(|v| colored || deferred(v)) || dark_only {
+        if (!is_number && derived.any(|v| colored || deferred(v))) || dark_only {
             // Not written in `light`: an override leaves it to the tokens
             // it is laid over; a whole theme has what is under it now (the
             // default's), which stays its own over others' tokens.
@@ -599,12 +1053,18 @@ fn apply_css_vars(
 /// Whether CSS value `value` names a token of `base` that is no color (a
 /// number, a font family).
 fn names_a_non_color(value: &str, base: &Tokens) -> bool {
-    let mut found = false;
-    let _ = nsh_core::element::resolve_color_vars("", value, |var| {
-        found |= base.color(var).is_none() && base.get(var).is_some();
-        Ok(Some(Hsla::default()))
-    });
-    found
+    let mut rest = value;
+    while let Some(start) = find_var_open(rest) {
+        let after_open = &rest[start + "var(".len()..];
+        let Ok((var, _, consumed)) = parse_var_call("", after_open) else {
+            return false;
+        };
+        if base.color(var).is_none() && base.get(var).is_some() {
+            return true;
+        }
+        rest = &after_open[consumed..];
+    }
+    false
 }
 
 /// The color `name` is in `vars` (of one appearance), with the colors it
@@ -616,22 +1076,110 @@ fn resolve_color(
     vars: &FxHashMap<String, String>,
     base: &Tokens,
     dark: bool,
-    seen: &mut FxHashSet<String>,
 ) -> Result<Option<Hsla>, ThemeError> {
-    let Some(value) = vars.get(name) else {
-        return Ok(base
-            .color(name)
-            .map(|c| if dark { c.dark } else { c.light }));
+    let mut seen = FxHashSet::default();
+    let mut cache = FxHashMap::default();
+    let mut resolver = ColorResolver {
+        vars,
+        base,
+        dark,
+        seen: &mut seen,
+        cache: &mut cache,
     };
-    if !seen.insert(name.to_owned()) {
-        return Err(ThemeError(format!("`{name}` names itself")));
+    resolver
+        .resolve(name, 0)
+        .map_err(|e| qualify_error(name, e))
+}
+
+struct ColorResolver<'a> {
+    vars: &'a FxHashMap<String, String>,
+    base: &'a Tokens,
+    dark: bool,
+    seen: &'a mut FxHashSet<String>,
+    cache: &'a mut FxHashMap<String, Hsla>,
+}
+
+impl ColorResolver<'_> {
+    fn resolve(&mut self, name: &str, depth: usize) -> Result<Option<Hsla>, ThemeError> {
+        if let Some(&cached) = self.cache.get(name) {
+            return Ok(Some(cached));
+        }
+        let Some(value) = self.vars.get(name) else {
+            return Ok(self
+                .base
+                .color(name)
+                .map(|c| if self.dark { c.dark } else { c.light }));
+        };
+        if name.starts_with("font-")
+            || value
+                .trim_start()
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("calc("))
+        {
+            return Ok(None);
+        }
+        if !self.seen.insert(name.to_owned()) {
+            return Err(ThemeError(format!("`{name}` names itself")));
+        }
+        if depth >= MAX_EXPR_DEPTH {
+            self.seen.remove(name);
+            return Ok(None);
+        }
+        let expanded = self.expand(name, value, depth + 1);
+        self.seen.remove(name);
+        let Some(text) = expanded? else {
+            return Ok(None);
+        };
+        let resolved = color(&text);
+        if depth > 0
+            && let Some(c) = resolved
+        {
+            self.cache.insert(name.to_owned(), c);
+        }
+        Ok(resolved)
     }
-    let color = nsh_core::element::resolve_color_vars(name, value, |var| {
-        resolve_color(var, vars, base, dark, seen).map_err(|e| e.0)
-    })
-    .map_err(ThemeError)?;
-    seen.remove(name);
-    Ok(color)
+
+    /// Expands `var(--x[, fallback])` references in `text`, including nested
+    /// `var()` calls inside fallbacks.
+    fn expand(
+        &mut self,
+        current: &str,
+        text: &str,
+        depth: usize,
+    ) -> Result<Option<String>, ThemeError> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = find_var_open(rest) {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + "var(".len()..];
+            let (var, fallback, consumed) = parse_var_call(current, after_open)?;
+            match self.resolve(var, depth)? {
+                Some(c) => out.push_str(&format!("#{:08x}", Color::from(c).0)),
+                None => {
+                    // Only use the fallback when `var` is undefined in both the
+                    // file and `base`, matching `NumberParser::parse_var`.
+                    let defined = self.vars.contains_key(var)
+                        || self.base.number(var).is_some()
+                        || self.base.font(var).is_some();
+                    match fallback {
+                        Some(f) if !defined => {
+                            if depth >= MAX_EXPR_DEPTH {
+                                return Ok(None);
+                            }
+                            let Some(expanded) = self.expand(current, f, depth + 1)? else {
+                                return Ok(None);
+                            };
+                            out.push_str(&expanded);
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            rest = &after_open[consumed..];
+        }
+        out.push_str(rest);
+        Ok(Some(out))
+    }
 }
 
 #[cfg(test)]
@@ -859,7 +1407,7 @@ mod tests {
                 "`brand`: #12 is no color in the dark appearance",
                 "`edge`: #zzz is no color",
                 "`glow`: lab(50% 40 59) is no color",
-                "`ink`: var(--nothing) is no color",
+                "`ink`: var(--nothing) is no color or number",
             ]
         );
         // As before: a color given in one appearance only is both's, and
@@ -909,6 +1457,387 @@ mod tests {
         assert_eq!(tokens.color("background"), None);
         assert_eq!(theme_overrides("{}").unwrap().colors().count(), 0);
         assert!(theme_overrides("not json").is_err());
+    }
+
+    #[test]
+    fn number_tokens_resolve_var_and_calc() {
+        let mut map = serde_json::Map::from_iter([
+            ("radius".into(), "0.5rem".into()),
+            ("zero-radius".into(), "0".into()),
+            ("json-num".into(), 8.into()),
+        ]);
+        let cases = [
+            ("radius-card", "var(--radius)", 8.0),
+            ("radius-popover", "calc(var(--radius) + 4px)", 12.0),
+            ("radius-sm", "calc(var(--radius) - 4px)", 4.0),
+            ("radius-md", "calc(var(--radius) - 2px)", 6.0),
+            ("radius-xl", "calc(var(--radius) * 1.5)", 12.0),
+            ("radius-half", "calc(var(--radius) / 2)", 4.0),
+            ("tight-mul", "calc(var(--radius)*1.5)", 12.0),
+            ("tight-div", "calc(var(--radius)/2)", 4.0),
+            ("chained", "var(--radius-popover)", 12.0),
+            ("repeated", "calc(var(--radius) + var(--radius))", 16.0),
+            ("mixed", "calc(.5rem + +4px)", 12.0),
+            ("precedence", "calc(2px + 4px * 3)", 14.0),
+            ("left-assoc", "calc(10px - 4px - 2px)", 4.0),
+            ("div-assoc", "calc(24px / 6 / 2)", 2.0),
+            ("parens", "calc((var(--radius) + 4px) / 2)", 6.0),
+            ("nested-calc", "calc(calc(var(--radius) + 2px) * 2)", 20.0),
+            ("neg-mul", "calc(var(--radius) * -1)", -8.0),
+            ("sub-from-zero", "calc(0px - var(--radius))", -8.0),
+            ("sub-neg", "calc(var(--radius) - -4px)", 12.0),
+            ("ratio", "calc(14px / 7px)", 2.0),
+            ("unitless-math", "calc(1.5 * 2 + 0.5)", 3.5),
+            ("upper", "CALC(VAR(--radius) + 4PX)", 12.0),
+            ("sci", "1e1px", 10.0),
+            ("neg-lit", "-4px", -4.0),
+            ("pos-lit", "+4px", 4.0),
+            ("from-zero-radius", "calc(var(--zero-radius) + 4px)", 4.0),
+            ("from-json-num", "calc(var(--json-num) + 4px)", 12.0),
+        ];
+        for (name, expr, _) in cases {
+            map.insert(name.into(), expr.into());
+        }
+        let json = serde_json::json!({ "cssVars": { "theme": map } }).to_string();
+        let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(theme.radius, px(8.0));
+        for (name, _, expected) in cases {
+            assert_eq!(theme.number(name), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn number_var_uses_base_and_fallbacks() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "from-base": "var(--radius)",
+                "base-sub": "calc(var(--radius) - 4px)",
+                "base-mul-add": "calc(var(--radius) * 1.5 + 2px)",
+                "base-div-sub": "calc(var(--radius) / 2 - 1px)",
+                "base-div-by-var": "calc(20px / var(--radius))",
+                "fb-lit": "var(--missing, 12px)",
+                "fb-var": "var(--missing, var(--radius))",
+                "fb-calc": "var(--missing, calc(var(--radius) + 2px))",
+                "fb-font-missing": "var(--font-size, 14px)",
+                "fb-color-var": "var(--missing, var(--primary))",
+                "fb-color-nested": "var(--missing, var(--also-missing, #ff0000))",
+                "num-over-color-fb": "var(--radius, #ff0000)",
+                "upper-color": "VAR(--primary)",
+                "upper-color-fb": "VAR(--missing, #ff0000)"
+            } } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        // Default radius is 0.625rem = 10 pt.
+        for (name, expected) in [
+            ("from-base", 10.0),
+            ("base-sub", 6.0),
+            ("base-mul-add", 17.0),
+            ("base-div-sub", 4.0),
+            ("base-div-by-var", 2.0),
+            ("fb-lit", 12.0),
+            ("fb-var", 10.0),
+            ("fb-calc", 12.0),
+            ("fb-font-missing", 14.0),
+            ("num-over-color-fb", 10.0),
+        ] {
+            assert_eq!(theme.number(name), Some(expected), "{name}");
+        }
+        assert_eq!(theme.color("num-over-color-fb"), None);
+        assert_eq!(theme.color("fb-color-var"), Some(Theme::default().primary));
+        assert_eq!(hex(theme.color("fb-color-nested").unwrap().light), 0xff0000);
+        assert_eq!(theme.color("upper-color"), Some(Theme::default().primary));
+        assert_eq!(hex(theme.color("upper-color-fb").unwrap().light), 0xff0000);
+
+        // Numeric `font-*` tokens already present in `base` remain readable.
+        let mut base = Tokens::default();
+        base.set_number("font-size", 16.0);
+        let mut out = Tokens::default();
+        let ignored = apply_onto(
+            &mut out,
+            &base,
+            r#"{ "cssVars": { "theme": { "text-lg": "calc(var(--font-size) + 2px)" } } }"#,
+            Layer::Theme,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(out.number("text-lg"), Some(18.0));
+
+        let overrides = theme_overrides(
+            r##"{ "cssVars": { "theme": { "radius-sm": "calc(var(--radius) - 4px)" } } }"##,
+        )
+        .unwrap();
+        assert_eq!(overrides.number("radius-sm"), Some(6.0));
+
+        // Defined non-color/non-number tokens never trigger a fallback, and
+        // `font-*` keys defined in the file are font tokens, not colors or numbers.
+        let (theme, mut ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "font-sans": "Inter, sans-serif",
+                "font-size": "12px",
+                "font-color": "#ff0000",
+                "letter-spacing": "0em",
+                "shadow-sm": "0 1px 2px #0000",
+                "bad": "calc(100% - 4px)",
+                "from-font": "var(--font-sans, #ff0000)",
+                "from-font-num": "var(--font-size)",
+                "from-font-color": "var(--font-color)",
+                "from-tracking": "var(--letter-spacing, #ff0000)",
+                "from-shadow": "var(--shadow-sm, #ff0000)",
+                "from-bad": "var(--bad, #ff0000)"
+            } } }"##,
+        )
+        .unwrap();
+        for key in [
+            "from-font",
+            "from-font-num",
+            "from-font-color",
+            "from-tracking",
+            "from-shadow",
+            "from-bad",
+        ] {
+            assert_eq!(theme.color(key), None, "{key}");
+            assert_eq!(theme.number(key), None, "{key}");
+        }
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                "`bad`: calc(100% - 4px) is no number",
+                "`from-bad`: var(--bad, #ff0000) is no color or number",
+                "`from-font-color`: var(--font-color) is no color or number",
+                "`from-font-num`: var(--font-size) is no color or number",
+                "`from-font`: var(--font-sans, #ff0000) is no color or number",
+                "`from-shadow`: var(--shadow-sm, #ff0000) is no color or number",
+                "`from-tracking`: var(--letter-spacing, #ff0000) is no color or number",
+            ]
+        );
+    }
+
+    #[test]
+    fn number_and_color_var_cycles_and_dag_memoization() {
+        let (theme, mut ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "base": "8px",
+                "radius": "calc(var(--radius) + 4px)",
+                "a": "calc(var(--b) + 4px)",
+                "b": "calc(var(--a) + 4px)",
+                "c": "var(--missing, var(--c))",
+                "self-num": "calc(var(--base) + var(--self-num))",
+                "nx": "calc(var(--base) + var(--ny))",
+                "ny": "calc(var(--base) + var(--nx))",
+                "fb-num": "var(--missing, calc(var(--base) + var(--fb-num)))",
+                "second-op": "calc(var(--base) + var(--a))"
+            } } }"##,
+        )
+        .unwrap();
+        assert_eq!(theme.number("base"), Some(8.0));
+        for key in ["a", "b", "c", "self-num", "nx", "ny", "fb-num", "second-op"] {
+            assert_eq!(theme.number(key), None, "{key}");
+        }
+        // Self-referencing `radius` keeps the default theme's radius.
+        assert_eq!(theme.radius, Theme::default().radius);
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                "`a` names itself",
+                "`b` names itself",
+                "`c` names itself",
+                "`fb-num` names itself",
+                "`nx` names itself",
+                "`ny` names itself",
+                "`radius` names itself",
+                "`second-op`: `a` names itself",
+                "`self-num` names itself",
+            ]
+        );
+
+        // Shared 24-level DAGs evaluate in linear time for numbers, colors,
+        // and `calc()` expressions over a color leaf.
+        let dag = |leaf: &str, step: fn(usize) -> String| {
+            let mut map = serde_json::Map::from_iter([("v0".into(), leaf.into())]);
+            for i in 1..=24 {
+                map.insert(format!("v{i}"), step(i - 1).into());
+            }
+            Theme::from_json_lenient(
+                &serde_json::json!({ "cssVars": { "theme": map } }).to_string(),
+            )
+            .unwrap()
+        };
+        let (theme, ignored) = dag("1px", |p| format!("calc(var(--v{p}) + var(--v{p}))"));
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(theme.number("v24"), Some((1u32 << 24) as f32));
+
+        let (theme, ignored) = dag("#ff0000", |p| {
+            format!("color-mix(in srgb, var(--v{p}) 50%, var(--v{p}))")
+        });
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(hex(theme.color("v24").unwrap().light), 0xff0000);
+
+        let (theme, ignored) = dag("#ff0000", |p| format!("calc(var(--v{p}) + var(--v{p}))"));
+        assert_eq!(theme.number("v24"), None);
+        assert_eq!(ignored.len(), 24);
+
+        // Variable chains past `MAX_EXPR_DEPTH` stop instead of overflowing the stack.
+        let mut chain = serde_json::Map::from_iter([("v0".into(), "1px".into())]);
+        for i in 1..=MAX_EXPR_DEPTH {
+            chain.insert(format!("v{i}"), format!("var(--v{})", i - 1).into());
+        }
+        let (theme, _) = Theme::from_json_lenient(
+            &serde_json::json!({ "cssVars": { "theme": chain } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(theme.number(&format!("v{}", MAX_EXPR_DEPTH - 1)), Some(1.0));
+        assert_eq!(theme.number(&format!("v{MAX_EXPR_DEPTH}")), None);
+    }
+
+    #[test]
+    fn shadows_and_non_token_values_keep_their_import_behavior() {
+        for value in [
+            "calc(0px + 1px) 1px 2px #0000",
+            "calc(1px + 1px) 2px 4px hsl(0 0% 0% / 0.1)",
+            "calc(1px + 1px) +2px 4px #0000",
+            "calc(1px + 1px) -2px 4px #0000",
+            "var(--shadow-x) var(--shadow-y) 4px hsl(0 0% 0% / 0.1)",
+            "rgb(0 0 0 / 0.1) 0px 1px 2px, 0px 2px 4px hsl(0 0% 0% / 0.1)",
+            "foo-var(1)",
+            "myVar(1)",
+        ] {
+            let json = serde_json::json!({"cssVars": {"theme": {"shadow-sm": value}}}).to_string();
+            let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+            assert!(ignored.is_empty(), "{value}: {ignored:?}");
+            assert_eq!(theme.tokens().get("shadow-sm"), None);
+        }
+    }
+
+    #[test]
+    fn unreadable_calc_and_number_var_values_are_listed() {
+        let deep = format!(
+            "calc({}1px{})",
+            "(".repeat(MAX_EXPR_DEPTH),
+            ")".repeat(MAX_EXPR_DEPTH)
+        );
+        let bad_calc = [
+            "calc(100% - 4px)",
+            "calc(1rem + 2em)",
+            "calc(var(--missing) + 4px)",
+            "calc(var(--primary) + 4px)",
+            "calc(var(--primary, 8px) + 4px)",
+            "calc(10px / 0)",
+            "calc(10px / (4px - 4px))",
+            "calc(min(8px, 12px))",
+            "calc()",
+            "calc(10px + 4px",
+            "calc(var(--radius) + 4px))",
+            "calc(10px) )",
+            "calc(10px) foo)",
+            "calc(10px)garbage",
+            "calc(10px 4px)",
+            "calc(var(--radius)+4px)",
+            "calc(var(--radius)-4px)",
+            "calc(10px -4px)",
+            "calc(10px-4px)",
+            "calc(10px --4px)",
+            "calc(10px +-4px)",
+            "calc(-var(--radius))",
+            "calc(--4px)",
+            "calc(- - 4px)",
+            "calc(- 4px)",
+            "calc(1e38px * 10)",
+            deep.as_str(),
+        ];
+        for value in bad_calc {
+            let json =
+                serde_json::json!({"cssVars": {"theme": {"radius-card": value}}}).to_string();
+            let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+            assert_eq!(theme.number("radius-card"), None, "{value}");
+            assert_eq!(
+                ignored,
+                [format!("`radius-card`: {value} is no number")],
+                "{value}"
+            );
+        }
+
+        // Unmatched closing parentheses are reported on colors and `var()` too.
+        for (value, reason) in [
+            ("rgb(255 0 0))", "is no color"),
+            ("rgb(255 0 0) )", "is no color"),
+            ("rgb(255 0 0) extra)", "is no color"),
+            ("var(--radius))", "is no color or number"),
+            ("var(--radius) )", "is no color or number"),
+            ("var(--primary))", "is no color or number"),
+            ("var(--primary) extra)", "is no color or number"),
+        ] {
+            let json = serde_json::json!({"cssVars": {"theme": {"x": value}}}).to_string();
+            let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+            assert_eq!(theme.tokens().get("x"), None, "{value}");
+            assert_eq!(ignored, [format!("`x`: {value} {reason}")], "{value}");
+        }
+
+        for value in [
+            "var(--)",
+            "var(--radius + 4px, 12px)",
+            "var(--a b, #ff0000)",
+            "var(--a:b, 12px)",
+            "var(--a#b, 12px)",
+            "var(--a!important)",
+        ] {
+            let json = serde_json::json!({"cssVars": {"theme": {"r": value}}}).to_string();
+            let (theme, ignored) = Theme::from_json_lenient(&json).unwrap();
+            assert_eq!(theme.tokens().get("r"), None, "{value}");
+            assert_eq!(ignored, ["`r`: var() names no `--` variable"], "{value}");
+        }
+
+        // Indirect syntax errors name the offending referenced token.
+        let (_, mut ignored) = Theme::from_json_lenient(
+            r#"{ "cssVars": {
+                "theme": {
+                    "base": "8px",
+                    "radius": "var(oops)",
+                    "radius-card": "var(--radius)",
+                    "radius-popover": "calc(var(--base) + var(--radius))"
+                },
+                "light": {
+                    "primary": "var(--accent",
+                    "ring": "var(--primary)"
+                }
+            } }"#,
+        )
+        .unwrap();
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                "`primary`: unclosed var()",
+                "`radius-card`: `radius`: var() names no `--` variable",
+                "`radius-popover`: `radius`: var() names no `--` variable",
+                "`radius`: var() names no `--` variable",
+                "`ring`: `primary`: unclosed var()",
+            ]
+        );
+
+        // Light and dark keep a valid numeric value symmetrically while still
+        // reporting the invalid appearance.
+        for (json, expected) in [
+            (
+                r#"{ "cssVars": { "light": { "r": "calc(100% - 4px)" }, "dark": { "r": "12px" } } }"#,
+                "`r`: calc(100% - 4px) is no number",
+            ),
+            (
+                r#"{ "cssVars": { "light": { "r": "12px" }, "dark": { "r": "calc(100% - 4px)" } } }"#,
+                "`r`: calc(100% - 4px) is no number",
+            ),
+            (
+                r#"{ "cssVars": { "theme": { "r": "calc(var(--extra) + 4px)" }, "dark": { "extra": "8px" } } }"#,
+                "`r`: calc(var(--extra) + 4px) is no number in the light appearance",
+            ),
+        ] {
+            let (theme, ignored) = Theme::from_json_lenient(json).unwrap();
+            assert_eq!(theme.number("r"), Some(12.0), "{json}");
+            assert_eq!(ignored, [expected], "{json}");
+        }
     }
 
     /// Overrides laid over an app's tokens go over its theme as written:
@@ -1033,7 +1962,7 @@ mod tests {
             r##"{ "cssVars": { "light": { "primary": "#ff0000" }, "dark": { "ring": "var(--brand)" } } }"##,
         );
         assert_eq!(rgb("ring"), (0xff0000, 0x008800));
-        // Overrides naming a number keep no color source.
+        // Overrides naming a number resolve as numbers and keep no color source.
         let mut tokens = Tokens::default();
         let ignored = apply_onto(
             &mut tokens,
@@ -1042,7 +1971,32 @@ mod tests {
             Layer::Overrides,
         )
         .unwrap();
-        assert_eq!(ignored, ["`radius-card`: var(--radius) is no color"]);
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(tokens.number("radius-card"), Some(10.0));
+        assert_eq!(tokens.color("radius-card"), None);
+        assert_eq!(tokens.over(&app).color("radius-card"), None);
+        // Overrides naming a font or an unreadable `calc()` are reported and
+        // keep no color source.
+        let mut base = DEFAULT_TOKENS.clone();
+        base.set_font("font-sans", "Inter");
+        let mut tokens = Tokens::default();
+        let ignored = apply_onto(
+            &mut tokens,
+            &base,
+            r##"{ "cssVars": { "light": {
+                "from-font": "var(--font-sans)",
+                "from-calc": "calc(var(--brand) + 4px)"
+            } } }"##,
+            Layer::Overrides,
+        )
+        .unwrap();
+        assert_eq!(
+            ignored,
+            [
+                "`from-calc`: calc(var(--brand) + 4px) is no number",
+                "`from-font`: var(--font-sans) is no color or number",
+            ]
+        );
         assert!(tokens.is_empty());
     }
 
