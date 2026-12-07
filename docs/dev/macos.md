@@ -38,6 +38,8 @@ NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- 
 NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
+NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```

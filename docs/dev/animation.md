@@ -173,6 +173,9 @@
   text (`transition::recolor` decides) on a display link that runs only while one moves (`interaction.rs`
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
   runs a `ValueAnimator` on the view's transition (reduced motion: animators off, at once).
+  Infinite style keyframes on Android views pause while the view, an ancestor, or its window is hidden, and
+  resume from the held position when shown again. Finite keyframes keep their timing, and scroll clipping
+  does not pause a keyframe.
 - **Web**: animated values run in Rust as elsewhere; layout animations, transitions, keyframes and screen transitions
   are Web Animations and CSS made to match the Linux backend (`web.md` "Animation"); a text's color is a CSS
   transition of its element's `color`, which its runs inherit.

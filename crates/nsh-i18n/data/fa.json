@@ -123,6 +123,8 @@
     "AF": {
       "numbers": {"currencySpace": " ", "currencyMark": ""},
       "dates": {
+        "numeric": [["month", "/"], ["day", "/"], ["year", ""]],
+        "short": [["year", "/"], ["month", "/"], ["day", ""]],
         "names": {
           "months": [
             "جنوری",

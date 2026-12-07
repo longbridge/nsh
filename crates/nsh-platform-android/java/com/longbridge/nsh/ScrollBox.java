@@ -177,6 +177,12 @@ final class ScrollBox extends FrameLayout implements Node {
         return id;
     }
 
+    @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        mounter.keyframeVisibility(id, isVisible);
+    }
+
     private void build() {
         if (scroller != null) {
             scroller.removeView(content);
