@@ -562,7 +562,9 @@ reads as a document:
 
 A press on a link is the app's `onOpen`, so the app navigates as it always does; a crawler follows the `href`, a
 click with a modifier key or the middle button opens it in a new tab, and a right click shows the browser's menu for
-links (open in a new tab, copy the link) unless the app shows its own with `onContextMenu`.
+links (open in a new tab, copy the link) unless the link listens with `onContextMenu` itself or is inside a
+`ContextMenu`'s trigger, which shows its menu for everything in the trigger, as on the other platforms. A view or page
+that listens with `onContextMenu` around a link leaves the link's menu to the browser.
 
 ### Titles and descriptions
 

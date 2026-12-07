@@ -1051,6 +1051,10 @@ public class NshView extends FrameLayout {
     private void activityState(Activity activity, int state) {
         if (activity != activity(getContext())) return;
         activityLifecycle = state;
+        if (state != 2 && jsFrameHeld) {
+            jsFrameHeld = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
         updateLifecycle();
     }
 
@@ -1409,12 +1413,26 @@ public class NshView extends FrameLayout {
     // --- Called by libnsh (any thread) ----------------------------------------------
 
     private final Choreographer.FrameCallback jsFrame = nanos -> {
+        if (handle == 0) return;
+        if (activityLifecycle == 2) {
+            // Stopped since it was registered: held as well.
+            jsFrameHeld = true;
+            return;
+        }
         if (!windowShown) {
             jsFrameParked = true;
             return;
         }
-        if (handle != 0) Native.frame(handle);
+        Native.frame(handle);
     };
+
+    /**
+     * JS asked for a frame while the activity was stopped: it waits until the activity starts again, as
+     * `requestAnimationFrame` waits on the other platforms while the app is out of sight (iOS and macOS fire no
+     * display link then, a browser no animation frame). Choreographer keeps sending a stopped activity's process
+     * vsyncs, so a loop on `next_frame()` would go on drawing what nobody sees.
+     */
+    private boolean jsFrameHeld;
 
     /** Where a shader's frames show. */
     interface ShaderFrames {
@@ -1465,9 +1483,24 @@ public class NshView extends FrameLayout {
         super.dispatchDraw(canvas);
     }
 
-    /** JS waits for a display frame (`requestAnimationFrame`). */
+    private final Runnable postJsFrame = () -> {
+        if (activityLifecycle == 2) {
+            jsFrameHeld = true;
+        } else {
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    };
+
+    /**
+     * JS waits for a display frame (`requestAnimationFrame`). The request is an
+     * asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until the next traversal, so a
+     * plain post would register the callback one vsync late and drop a frame.
+     */
     void requestJsFrame() {
-        main.post(() -> Choreographer.getInstance().postFrameCallback(jsFrame));
+        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {

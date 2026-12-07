@@ -509,6 +509,10 @@ pub(crate) struct Ivars {
     /// hierarchy, holds its leaves and clips them when the view clips.
     /// Kept once made, in its own view's layer while it is a view.
     cell_box: RefCell<Option<Retained<CALayer>>>,
+    /// Whether it has its backing layer yet: a mounted plain view gets one
+    /// only once it goes into the view hierarchy or needs one
+    /// ([`NshView::ensure_backed`], #2066).
+    backed: Cell<bool>,
     /// Its children in their order, once a cell leaf went into it: its
     /// layer's sublayers do not keep it among child views, which AppKit
     /// restacks (none until then, as for most views).
@@ -1066,7 +1070,7 @@ define_class!(
             } else {
                 return objc2::runtime::Bool::YES;
             };
-            let Some(surface) = self.surface().or_else(|| self.ivars().window.borrow().upgrade())
+            let Some(surface) = self.content_surface()
             else {
                 return objc2::runtime::Bool::NO;
             };
@@ -1084,9 +1088,12 @@ define_class!(
         ) -> *mut AnyObject {
             // SAFETY: an immutable AppKit constant.
             let text = unsafe { objc2_app_kit::NSPasteboardTypeString };
+            // AppKit asks for each type by its legacy name too, for the
+            // services that declare `NSStringPboardType`.
+            let legacy = objc2_foundation::ns_string!("NSStringPboardType");
             if ret.is_none()
-                && send.is_some_and(|t| t.isEqualToString(text))
-                && self.surface().is_some_and(|s| crate::text::can_copy(&s))
+                && send.is_some_and(|t| t.isEqualToString(text) || t.isEqualToString(legacy))
+                && self.content_surface().is_some_and(|s| crate::text::can_copy(&s))
             {
                 return self as *const Self as *mut AnyObject;
             }
@@ -1098,7 +1105,7 @@ define_class!(
         /// knowledge panel for the selected text, at the mouse.
         #[unsafe(method(nshLookUp:))]
         fn look_up(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1123,8 +1130,37 @@ define_class!(
             board: &objc2_app_kit::NSPasteboard,
             _types: &NSArray<NSString>,
         ) -> bool {
-            self.surface()
+            self.content_surface()
                 .is_some_and(|s| crate::text::write_selection(&s, board))
+        }
+
+        /// Speech > Start Speaking: reads the selected text aloud with the
+        /// system voice, as `NSTextView`'s item does.
+        #[unsafe(method(startSpeaking:))]
+        fn start_speaking(&self, _sender: Option<&AnyObject>) {
+            if let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) {
+                crate::text::start_speaking(&text);
+            }
+        }
+
+        /// Speech > Stop Speaking.
+        #[unsafe(method(stopSpeaking:))]
+        fn stop_speaking(&self, _sender: Option<&AnyObject>) {
+            crate::text::stop_speaking();
+        }
+
+        /// Share… in a selection's context menu: the system share picker
+        /// for the selected text, at the mouse.
+        #[unsafe(method(nshShare:))]
+        fn share(&self, _sender: Option<&AnyObject>) {
+            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+                return;
+            };
+            let Some(window) = self.window() else {
+                return;
+            };
+            let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            crate::text::share(self, &text, at);
         }
 
         #[unsafe(method(keyDown:))]
@@ -1659,6 +1695,14 @@ impl ViewObj {
 
     fn surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.ivars().surface.borrow().upgrade()
+    }
+
+    /// The surface whose content this root view shows: its own, or that of
+    /// the app whose window it is ([`NshView::set_window_of`]). The
+    /// selection's menu items and Services read the selection from it.
+    fn content_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        self.surface()
+            .or_else(|| self.ivars().window.borrow().upgrade())
     }
 
     /// The surface an event reaching this view goes to, when it is a root:
@@ -2231,6 +2275,51 @@ fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
+        Self::new_with(mtm, id, kind, false)
+    }
+
+    /// A new, detached view of node `id` for the mounter. A plain view is
+    /// made with no backing layer: most in a dense page are boxes whose
+    /// layer is their parent's (cell leaves), and making the backing layer
+    /// is more than half of what a view costs to create (#2066). It gets
+    /// one when it goes into the view hierarchy, or when anything but a
+    /// frame, a bare style, events, props or accessibility comes for it
+    /// ([`NshView::ensure_backed`]).
+    pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
+        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+    }
+
+    /// Gives it its backing layer if it was made without one, with what
+    /// its layer shows written again: its leaves' box, decoration,
+    /// opacity, transform and visibility.
+    pub(crate) fn ensure_backed(&self) {
+        if self.ivars().backed.replace(true) {
+            return;
+        }
+        setup(self.ns());
+        if self.is_leaf_layer() {
+            // Its box shows it in its parent's layer.
+        } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
+            // Its leaves went in its box while it had no layer: they go in
+            // its layer, where a view's leaves are (a container it gets
+            // later takes them from there).
+            let host = self.ns().layer();
+            crate::surface::quiet(|| {
+                // SAFETY: a main-thread read of the box's sublayers. Copied
+                // first: moving one out of the box mutates the array.
+                if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
+                    for leaf in leaves.to_vec() {
+                        host.addSublayer(&leaf);
+                    }
+                }
+                b.removeFromSuperlayer();
+            });
+        }
+        self.restyle();
+        self.set_layer_geometry();
+    }
+
+    fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
             container: RefCell::new(None),
@@ -2263,10 +2352,13 @@ impl NshView {
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             kids_order: RefCell::new(Vec::new()),
+            backed: Cell::new(!lazy),
         });
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
-        setup(&obj);
+        if !lazy {
+            setup(&obj);
+        }
         let view = NshView(obj);
         if kind == ViewKind::Scroll {
             view.ensure_container();
@@ -2837,6 +2929,8 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
+        // One with no layer yet keeps its box until it gets one
+        // ([`NshView::ensure_backed`]).
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves.
@@ -3547,6 +3641,7 @@ impl NshView {
     }
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        self.ensure_backed();
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -3808,6 +3903,11 @@ impl NshView {
     fn leaf_host_layer(&self) -> Option<Retained<CALayer>> {
         if let Some(b) = &*self.ivars().cell_box.borrow() {
             return Some(b.clone());
+        }
+        // One with no layer yet holds them in its box, which goes in its
+        // layer once it has one ([`NshView::ensure_backed`]).
+        if !self.ivars().backed.get() {
+            return Some(self.cell_box_layer());
         }
         self.container().layer()
     }

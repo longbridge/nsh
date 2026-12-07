@@ -231,14 +231,17 @@ when the pixel scale changes.
 
 - **The window's shortcuts** (`Surface::shortcuts`, wherever the focus is): the standalone app's F11 (`app.rs`: full
   screen on the window's monitor, `window::toggle_full_screen`; an embedded `AppView` has none) and the dev host's
-  Ctrl+R and F5 (`dev.rs`). Alt+F4 is `DefWindowProc`'s.
+  Ctrl+R and F5 (`dev.rs`). F11 acts on the window the key went to and no other (`app_window::full_screen_target`); in
+  one that cannot go full screen (`full_screen_eligible`: a dialog, panel or popup the app did not make resizable and
+  maximizable, a window a modal one disabled) it goes on down this list. Alt+F4 is `DefWindowProc`'s.
 - **Dialogs** (`system.rs`): Tab and the arrows between their buttons, Return / Space, Escape.
 - **The app's shortcuts** (`nsh`'s `keymap`, `keymap.rs`; see "App shortcuts" below), then **the focused custom
   view's raw keys** (`keyboard.rs`; see "Hardware keys on custom views" below): its `KeyDown` is dispatched whatever
   its capture rules say, and a `capture_keys` rule of the view or its enabled ancestors consumes the key before
   everything after this. A consumed key was taken out of `TranslateMessage` before the loop translated it, so it
   made no characters.
-- **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted).
+- **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted; the full screen item's, F11 by
+  default, only in a window that can go full screen, as above).
 - **The focused field** (`text_input.rs`): arrows (Ctrl: by word; Alt+Left / Right are left for navigation), Home /
   End (Ctrl: the text's edges), Up / Down and Page Up / Down in a multiline field, Backspace / Delete (Ctrl: a word),
   Ctrl+A / C / X / V / Z / Y, Ctrl+Shift+Z, Ctrl+Insert / Shift+Insert / Shift+Delete. Return does what

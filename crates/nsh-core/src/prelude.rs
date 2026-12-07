@@ -271,8 +271,6 @@ pub use crate::element::{
     load_sound,
 };
 #[allow(deprecated)]
-pub use crate::element::{Modal, Screen, Stack};
-#[allow(deprecated)]
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).

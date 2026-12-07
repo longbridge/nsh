@@ -272,7 +272,6 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
         &number,
         &number_format,
         &locale.numbers,
-        locale.tag.as_str(),
     );
     let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
     let mut parts = Vec::with_capacity(number_parts.len() + 2);

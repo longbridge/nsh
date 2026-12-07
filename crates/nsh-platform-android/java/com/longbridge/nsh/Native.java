@@ -413,6 +413,12 @@ final class Native {
     static native boolean shaderSize(long handle, int id, int width, int height);
 
     /**
+     * Shader view `id`'s frames go to `surface` (a `TextureView`'s), with no
+     * read-back, or are read back again (null). Whether libnsh presents to it.
+     */
+    static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
+
+    /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,
      * 2 from, 3 to): {@code height} rows of {@code width} premultiplied RGBA
      * pixels {@code stride} bytes apart in a direct buffer (null: none);

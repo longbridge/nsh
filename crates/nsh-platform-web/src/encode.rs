@@ -894,6 +894,11 @@ fn props_json(p: &ViewProps) -> String {
     if let Some(h) = &p.href {
         let _ = write!(s, ",\"href\":{}", json_str(h));
     }
+    // A `ContextMenu`'s trigger: it takes the context menu of a link
+    // inside it (`contextMenu`).
+    if p.context_menu_trigger {
+        s.push_str(",\"contextMenuTrigger\":true");
+    }
     // Unset leaves it to the presses (`ViewProps::focus_stop`).
     if let Some(focusable) = p.focusable {
         let _ = write!(s, ",\"focusable\":{focusable}");
@@ -2091,6 +2096,14 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_context_menus_trigger_mark_reaches_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("contextMenuTrigger"));
+        props.context_menu_trigger = true;
+        assert!(props_json(&props).contains(r#","contextMenuTrigger":true"#));
     }
 
     #[test]

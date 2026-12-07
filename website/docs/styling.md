@@ -322,6 +322,19 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 `"clear"` takes less color from the background. Pair it with `backdropFilter` for the blur shown on earlier iOS
 versions and other platforms. The glass follows the view's size and rounded corners.
 
+Glass belongs to no particular container: any view can have it, the window's sidebar as well as the panel of a
+`Dialog`, a `Sheet`, a `Popover`, a `HoverCard` or a menu, which take it through their `class` / `style` or
+`popupClass` / `popupStyle`. A popover that reaches past the window, in a panel of its own on macOS, still takes in
+the window's content behind it. The classes `glass`, `glass-clear` and `glass-none` set `glassEffect` (`"regular"`,
+`"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
+the glass and hides it.
+
+```tsx
+<Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
+  <Text>Shared with 3 people</Text>
+</Sheet>
+```
+
 `glassTintColor` tints that glass on iOS 26 and macOS 26: `null` (or removing the key) restores the system's default.
 An explicit transparent color is a tint, not a reset. It draws nothing without `glassEffect`, and the blur fallback
 on earlier systems is unchanged. Rust accepts static colors directly or a `Signal<Option<AdaptiveColor>>`:

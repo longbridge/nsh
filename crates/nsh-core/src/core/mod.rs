@@ -7422,6 +7422,13 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::ContextMenuTrigger(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.context_menu_trigger != value {
+                    props.context_menu_trigger = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::PinchValue(value) => {
                 if let Some(value) = value {
                     self.reach.drive(value);
@@ -14062,8 +14069,8 @@ fn estimate_text(
         lines = lines.min(text.max_lines);
     }
     let height = match line {
-        // As the engine rounds a measurement (`measure_text`): a line of
-        // the height it set measures that height.
+        // As `measure_text` keeps a measured height: a line of the height
+        // it set measures that height.
         Some(line) => line * lines as f32,
         None => Points((lines as f32 * approx).ceil()),
     };
@@ -14104,9 +14111,7 @@ fn line_height<M: TextEngine>(
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
     let size = Size::new(Points::ZERO, height);
-    let line = cache
-        .on_cells(size)
-        .map_or_else(|| ceil_to_pixel(height, cache.pixel_ratio()), |s| s.height);
+    let line = cache.on_cells(size).map_or(height, |s| s.height);
     cache.learn_line(span.style, text.paragraph_strut, line);
     Some(line)
 }
@@ -14529,14 +14534,18 @@ fn measure_text<M: TextEngine>(
             let prepared = cx
                 .prepared
                 .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
-            // Round up so rendering never truncates the last glyph, to a
-            // device pixel: to a whole point the box grows past the text by
-            // up to a point, all of it below the last line.
+            // Round the width up to a device pixel so the text is never
+            // laid out narrower than it measured (and wraps).
             let ratio = cache.pixel_ratio();
             let on_pixels = |size: Size<Points>| {
-                cache
-                    .on_cells(size)
-                    .unwrap_or_else(|| size.map(|v| ceil_to_pixel(v, ratio)))
+                cache.on_cells(size).unwrap_or_else(|| {
+                    // Only the width: a wider text box keeps the last
+                    // glyph on its line. The height stays exact, so a
+                    // fractional line height stacks as a View of that
+                    // height does, snapped once by layout rounding
+                    // instead of a pixel up per label (#4717).
+                    Size::new(ceil_to_pixel(size.width, ratio), size.height)
+                })
             };
             // Growing: measured a little wider, the next widths are known
             // too, unless a line takes another word by then.

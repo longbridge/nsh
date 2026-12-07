@@ -47,11 +47,11 @@ use crate::{
             TransactionOrigin,
         },
         tables::{CellSelection, cell_around, is_table, table_role},
-        transform::drop_point,
+        transform::{Mapping, drop_point},
     },
     sink_text::{
-        SinkEdit, common_prefix, deleted_text, exact_deletion, is_replacement, sink_edit,
-        utf16_to_byte,
+        SinkEdit, common_prefix, composed_beyond, deleted_text, exact_deletion, is_replacement,
+        sink_edit, utf16_to_byte,
     },
 };
 
@@ -241,6 +241,9 @@ struct Sink {
     /// The sink's text last reported while composing, taken when the
     /// composition ends.
     held: Option<String>,
+    /// The composition's text as the platform last reported it, which
+    /// may begin with text the document holds (`composed_beyond`).
+    composed: String,
     /// The sink's edit is being applied on iOS: the keys it makes leave the
     /// sink as the platform holds it, checked once they ran.
     editing: bool,
@@ -469,6 +472,9 @@ pub(crate) struct Rv {
     pub(crate) table_revs: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<u64>>>>,
     /// Position of the current `NodeSelection`, `None` for any other selection.
     pub(crate) node_sel_pos: Signal<Option<usize>>,
+    /// The fold of each `details` block, by block id: its spec's `open` is
+    /// the state it is first drawn in, and the view's from then on.
+    details: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<bool>>>>,
 }
 
 impl Rv {
@@ -535,6 +541,7 @@ impl Rv {
             sel_rects: Rc::default(),
             table_revs: Rc::default(),
             node_sel_pos: signal(None),
+            details: Rc::default(),
         };
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
@@ -767,6 +774,63 @@ impl Rv {
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
         self.tree.borrow().pos(id)
+    }
+
+    /// The fold of the `details` block `id`: whether its content shows,
+    /// starting as `initial` says. The view keeps it, so folding is not an
+    /// edit; a block that goes away and comes back (a long document's
+    /// window) comes back as it was.
+    pub(crate) fn details_open(&self, id: u64, initial: impl FnOnce() -> bool) -> Signal<bool> {
+        let mut folds = self.details.borrow_mut();
+        if let Some(open) = folds.get(&id) {
+            return *open;
+        }
+        // The fold outlives the block that made it: a folded block's
+        // content, a block inside one, unmounts while the fold stays.
+        let open = self.scroll_owner.run(|| signal(initial()));
+        folds.insert(id, open);
+        open
+    }
+
+    /// The content of the closed `details` blocks: the ranges of the
+    /// document that are not drawn.
+    fn hidden_ranges(&self) -> Vec<Hidden> {
+        let folds = self.details.borrow();
+        if folds.is_empty() {
+            return Vec::new();
+        }
+        let tree = self.tree.borrow();
+        let mut hidden = Vec::new();
+        for (id, open) in folds.iter() {
+            if open.get_untracked() {
+                continue;
+            }
+            if let Some(range) = details_span(&tree, *id) {
+                hidden.push(range);
+            }
+        }
+        hidden
+    }
+
+    /// `from`..`to` of `doc` moved out of content that is not drawn, when
+    /// either end is in it: to the end of the outermost closed block's
+    /// summary line, which is drawn. `mapping` carries the ranges into
+    /// `doc` when it is a transaction's document.
+    pub(crate) fn visible_selection(
+        &self,
+        doc: &Node,
+        from: usize,
+        to: usize,
+        mapping: Option<&Mapping>,
+    ) -> Option<Selection> {
+        let mut hidden = self.hidden_ranges();
+        if hidden.is_empty() {
+            return None;
+        }
+        if let Some(mapping) = mapping {
+            hidden = hidden.iter().map(|range| range.mapped(mapping)).collect();
+        }
+        escape(doc, &hidden, from, to)
     }
 
     /// Whether block `id` is selected (a node selection holds it) and
@@ -1056,9 +1120,24 @@ impl Rv {
     // Committing.
 
     pub(crate) fn dispatch(&self, tr: Transaction) {
+        let tr = self.keep_selection_in_view(tr);
         if let Err(e) = self.session.dispatch(tr) {
             log::warn!("RichEditor: a transaction was refused: {e}");
         }
+    }
+
+    /// `tr` with its selection moved out of content that is not drawn (a
+    /// closed `details`), when any end of it lands there.
+    fn keep_selection_in_view(&self, mut tr: Transaction) -> Transaction {
+        let selection = tr.selection();
+        let doc = tr.doc().clone();
+        let Some(fixed) =
+            self.visible_selection(&doc, selection.from(), selection.to(), Some(&tr.mapping))
+        else {
+            return tr;
+        };
+        tr.set_selection(fixed);
+        tr
     }
 
     /// Subscribes the caller to session state notifications without exposing
@@ -1146,6 +1225,8 @@ impl Rv {
             sink.held = Some(text.to_owned());
             drop(sink);
             self.sink_value.set(text.to_owned());
+            // The composition is reported before the text holding it.
+            self.show_composition();
             return;
         }
         self.sink_edited(text);
@@ -1581,18 +1662,36 @@ impl Rv {
                 sink.composition = Some(id);
             }
             sink.composing = composing;
+            sink.composed = if composing {
+                text.to_owned()
+            } else {
+                String::new()
+            };
             (if composing { None } else { sink.held.take() }, changed)
         };
         self.session.set_composing(composing);
         if let Some(held) = held {
             self.sink_edited(&held);
         }
-        self.composition
-            .set((composing && !text.is_empty()).then(|| text.to_owned()));
+        self.show_composition();
         // Observers can unmount the editor, so publish the transition only
         // after its sink and composition state have reached their final values.
         if changed {
             self.cx.emit(RichEditorEvent::CompositionChange(composing));
+        }
+    }
+
+    /// Draws the composition at the caret: what of it the document does not
+    /// hold yet ([`composed_beyond`]).
+    fn show_composition(&self) {
+        let shown = {
+            let sink = self.sink.borrow();
+            let held = sink.held.as_deref().unwrap_or(&sink.text);
+            let shown = composed_beyond(&sink.text, held, &sink.composed);
+            (sink.composing && !shown.is_empty()).then(|| shown.to_owned())
+        };
+        if self.composition.with_untracked(|now| *now != shown) {
+            self.composition.set(shown);
         }
     }
 
@@ -4020,6 +4119,64 @@ fn node_has_table(node: &Node) -> bool {
         return false;
     }
     (0..node.content().child_count()).any(|i| node_has_table(node.content().child(i)))
+}
+
+/// A range of the document that is not drawn (the content of a closed
+/// `details`), and where a caret in it goes instead.
+#[derive(Clone, Copy)]
+struct Hidden {
+    start: usize,
+    end: usize,
+    /// The end of the block's summary line, which is always drawn.
+    escape: usize,
+}
+
+impl Hidden {
+    /// It in `mapping`'s document: inserted content is inside it, deleted
+    /// content leaves it.
+    fn mapped(&self, mapping: &Mapping) -> Hidden {
+        Hidden {
+            start: mapping.map(self.start, 1),
+            end: mapping.map(self.end, -1),
+            escape: mapping.map(self.escape, -1),
+        }
+    }
+}
+
+/// What a `details` block `id` hides and where a caret in it goes, from the
+/// tree's positions.
+fn details_span(tree: &Tree, id: u64) -> Option<Hidden> {
+    let children = tree.children.get(&id)?;
+    let content = children
+        .iter()
+        .find(|b| b.node.ty().name() == crate::rich_editor::details::CONTENT)?;
+    let start = tree.pos(content.id)?;
+    let escape = match children
+        .iter()
+        .find(|b| b.node.ty().name() == crate::rich_editor::details::SUMMARY)
+    {
+        Some(summary) => tree.pos(summary.id)? + summary.node.node_size() - 1,
+        None => tree.pos(id)?,
+    };
+    Some(Hidden {
+        start,
+        end: start + content.node.node_size(),
+        escape,
+    })
+}
+
+/// `from`..`to` moved to the summary line of the outermost closed block
+/// around either end, when one is in content that is not drawn.
+fn escape(doc: &Node, hidden: &[Hidden], from: usize, to: usize) -> Option<Selection> {
+    let around = |pos: usize| {
+        hidden
+            .iter()
+            .filter(|range| range.start < pos && pos < range.end)
+            .min_by_key(|range| range.start)
+    };
+    let out = around(from).or_else(|| around(to))?;
+    let there = doc.resolve(out.escape).ok()?;
+    Some(Selection::near(&there, -1))
 }
 
 /// Block `id` and the blocks in it, however deep.
