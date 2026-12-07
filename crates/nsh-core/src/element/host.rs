@@ -204,18 +204,6 @@ host_element! {
     Dialog
 }
 
-/// The old name of [`NavStack`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
-pub type Stack = NavStack;
-
-/// The old name of [`NavPage`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
-pub type Screen = NavPage;
-
-/// The old name of [`Dialog`].
-#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
-pub type Modal = Dialog;
-
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
     /// of `nsh/ios`), made by [`input_accessory_view`]: its children are its

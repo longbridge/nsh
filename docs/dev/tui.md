@@ -968,7 +968,7 @@ this one transition.
 The app's shortcuts and its menus' are matched first, as on the desktops; the raw transition follows, before the
 terminal's defaults (Tab's traversal, Return and Space pressing, Escape going back, scrolling). A transition is
 reported once, on the focused view (or the text view of a focused link): the engine bubbles it to the enabled
-ancestors that listen, in this surface's window — a dialog (`Modal`, `nsh_base::dialog()`) is the keyboard
+ancestors that listen, in this surface's window — a dialog (`Dialog`, `nsh_base::dialog()`) is the keyboard
 boundary, as a window is on the desktops, and so is a sheet (`nsh_base::sheet()`), a dialog on every platform. A
 portaled `Overlay` is mounted in a root view, but its logical parent is the view that declared it: interest and
 capture follow that logical parent (the core's `ViewProps::key_parent`), as the engine's bubbling does, so a
