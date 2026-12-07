@@ -59,7 +59,12 @@
   `StylePatch::apply_defaults` applies before the classes) and the typed `.flex()`, while views that set no display
   keep React Native's column; `block` /
   `flow-root` use Taffy's block layout, and so do `inline` / `inline-block`: a browser blockifies inline boxes in flex
-  and grid containers, which every NSH parent but a block is (there is no inline formatting context). Variants: `dark:`, `sm:`…`2xl:` / `max-*:` / `min-[..]:`, `portrait:` /
+  and grid containers, which every NSH parent but a block is (there is no inline formatting context). Variants: `dark:`, `sm:`…`2xl:` / `max-*:` / `min-[..]:`, container queries `@sm:`…`@7xl:` / `@max-*:` / `@[..]:` (`/name` for
+  `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
+  laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
+  resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
+  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /
   `focus:` / `focus-within:` (text inputs always report their focus, so the views around one read it) / `disabled:` / `enabled:` / `selected:` (`accessibilityState.selected`, a `Button`'s

@@ -212,7 +212,7 @@ fn widths_without_a_color_are_current_color() {
         let mut style = Style::default();
         list.apply_with(
             &cx,
-            &no_data,
+            &NO_TREE,
             &theme,
             current,
             DEFAULT_CH,
@@ -1494,9 +1494,14 @@ fn styled_data(classes: &str, own: &[&str], group: &[&str], states: u16) -> Styl
         position: 0,
         group: &groups,
     };
+    let container = |_: &str| None;
+    let tree = Tree {
+        data: &data,
+        container: &container,
+    };
     list.apply_with(
         &context,
-        &data,
+        &tree,
         &theme,
         CurrentColor::default(),
         DEFAULT_CH,
@@ -2713,4 +2718,80 @@ fn set_theme_reparses_cached_tokens() {
     assert!(tailwind.token_cache.entries.is_empty());
     let after = tailwind.get("p-4").0;
     assert_ne!(before, after);
+}
+
+#[test]
+fn container_queries_parse_as_tailwind_4() {
+    let theme = themed();
+    assert_eq!(parse(&theme, "@container").containers(), &["".into()]);
+    assert_eq!(
+        parse(&theme, "@container/side flex").containers(),
+        &["side".into()]
+    );
+    for classes in [
+        "@md:p-8",
+        "@max-md:p-8",
+        "@min-md:p-8",
+        "@[480px]:p-8",
+        "@max-[30rem]:p-8",
+        "@md/side:p-8",
+        "@[480px]/side:p-8",
+        "@sm:@max-lg:flex-row",
+    ] {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}");
+        assert_ne!(list.deps() & deps::CONTAINER, 0, "{classes}");
+    }
+    // Unknown sizes, two containers at once, a name in brackets.
+    for classes in ["@huge:p-8", "@md/a:@lg/b:p-2", "@:p-2", "@md/[x]:p-2"] {
+        assert_eq!(parse(&theme, classes).unknown().len(), 1, "{classes}");
+    }
+}
+
+#[test]
+fn container_queries_compare_the_container_width() {
+    let theme = themed();
+    let resolve = |classes: &str, width: Option<f32>| {
+        let list = parse(&theme, classes);
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(1024.0, 768.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let data = |_: Option<&str>, _: &str| false;
+        let container = |name: &str| if name == "side" { Some(100.0) } else { width };
+        let tree = Tree {
+            data: &data,
+            container: &container,
+        };
+        let mut style = Style::default();
+        list.apply_with(
+            &cx,
+            &tree,
+            &theme,
+            CurrentColor::default(),
+            DEFAULT_CH,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        style.layout.padding.left
+    };
+    let p = |n: f32| taffy::LengthPercentage::length(n);
+    // `@md` is 28rem: 448 points, inclusive as `min-width`.
+    assert_eq!(resolve("p-2 @md:p-8", Some(447.0)), p(8.0));
+    assert_eq!(resolve("p-2 @md:p-8", Some(448.0)), p(32.0));
+    assert_eq!(resolve("p-2 @md:p-8", None), p(8.0));
+    // `@max-md` below 448; after `@md` in the string, ordered first.
+    assert_eq!(resolve("@max-md:p-1 p-2", Some(447.0)), p(4.0));
+    assert_eq!(resolve("@max-md:p-1 p-2", Some(448.0)), p(8.0));
+    // Arbitrary widths, ordered narrowest first whatever the string.
+    assert_eq!(resolve("@[600px]:p-4 @[300px]:p-8", Some(700.0)), p(16.0));
+    // A named query reads its own container.
+    assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
+    assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
 }

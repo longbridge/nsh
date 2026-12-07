@@ -10569,6 +10569,141 @@ fn dark_mode_and_breakpoints_restyle_natively() {
     assert_eq!(frame_of(&batch, 3).unwrap().origin.x.0, 32.0);
 }
 
+/// Container queries (#4818): `@md:` reads the content width of the
+/// nearest `@container`, known after layout; the core resolves the classes
+/// again and lays out in the same commit, so no frame shows the old style.
+#[test]
+fn container_queries_follow_the_container_width() {
+    let mut c = core();
+    // The container is as wide as the window, less its padding.
+    view_with_classes(&mut c, 2, "@container w-full px-4");
+    let mut ops = Vec::new();
+    for (id, parent, classes) in [
+        (3, 2, "p-2 @md:p-8 @max-[300px]:p-1"),
+        (5, 2, "@container/side w-[200px]"),
+        (6, 5, "p-2 @md:p-8 @[100px]/side:p-4"),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            class_op(id, classes),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    for (id, parent) in [(4, 3), (7, 6)] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.set_viewport(size_pt(390.0, 844.0));
+    // 390 - 32 = 358 points of content: below `@md` (28rem, 448).
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+    // The named container is 200 wide: `@[100px]/side` holds, and `@md`
+    // reads it too (the nearest container), so it stays narrow.
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 16.0);
+    // The window widens: the container crosses `@md` in the same commit.
+    c.set_viewport(size_pt(1024.0, 768.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 32.0);
+    // 320 - 32 = 288 content points: `@max-[300px]` holds.
+    c.set_viewport(size_pt(320.0, 768.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 4.0);
+}
+
+/// A view inserted into a container laid out in an earlier commit resolves
+/// its `@md:` classes against it (they were set while it was detached), and
+/// a container whose padding alone changes resolves what is in it again.
+#[test]
+fn container_queries_follow_inserts_and_padding() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "@container w-full");
+    c.set_viewport(size_pt(1024.0, 768.0));
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "p-2 @md:p-8"),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 32.0);
+    // 1024 - 600 = 424 content points: below `@md`, same frame.
+    apply(&mut c, vec![class_op(2, "@container w-full px-[300px]")]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+}
+
+/// Without an `@container` around, a container query does not match (as
+/// CSS), whatever the window; a view that becomes one restyles what is in
+/// it.
+#[test]
+fn container_queries_need_a_container() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, "p-2 @sm:p-8"),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.set_viewport(size_pt(1024.0, 768.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+    apply(&mut c, vec![class_op(2, "@container w-full")]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 32.0);
+}
+
 /// Under the window model the host's root view keeps its size while the
 /// app's primary window is resized: width variants follow the window the
 /// platform reports, as `windowSize()` does (#3526).
