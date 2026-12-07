@@ -7977,6 +7977,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.escape_only != escape_only
+                {
+                    state.escape_only = escape_only;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -8001,7 +8010,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::StaysOpen(_)
-                    | OverlayProp::Closing(_) => {
+                    | OverlayProp::Closing(_)
+                    | OverlayProp::EscapeOnly(_) => {
                         unreachable!()
                     }
                 });
