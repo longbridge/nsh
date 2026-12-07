@@ -131,7 +131,7 @@
   "terminalLabel": "The chat in a terminal",
   "surfaces": {
     "Windows": {
-      "input": "NSH’s editor, IMM32"
+      "input": "RichEdit, TSF"
     },
     "Web": {
       "text": "The browser’s",

@@ -131,7 +131,7 @@
   "terminalLabel": "终端里的聊天",
   "surfaces": {
     "Windows": {
-      "input": "NSH 编辑器，IMM32"
+      "input": "RichEdit，TSF"
     },
     "Web": {
       "text": "浏览器",
