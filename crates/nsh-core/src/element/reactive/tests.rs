@@ -194,6 +194,51 @@ fn a_live_run_reading_a_disposed_node_is_still_a_failure() {
 }
 
 #[test]
+fn a_computation_disposed_in_a_nested_read_stops_quietly() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (a, b)) = create_root(|| (signal(0), signal(0)));
+    let row_owner: Rc<Cell<Option<Owner>>> = Rc::default();
+    let ran = Rc::new(Cell::new(false));
+    let (dispose_row, still_ran) = (row_owner.clone(), ran.clone());
+    let killer = outer.run(move || {
+        computed(move || {
+            let n = b.get();
+            if n == 1 {
+                dispose_row.get().expect("the row owner").dispose();
+            }
+            n
+        })
+    });
+    let (owner, ()) = create_root(move || {
+        let sibling = signal(0);
+        let still_ran = still_ran.clone();
+        computed(move || {
+            let n = a.get();
+            if n == 1 {
+                // Nested live memo disposes this row's owner.
+                killer.get();
+                // Back in the disposed row memo: reading a sibling stops quietly.
+                sibling.get();
+                still_ran.set(true);
+            }
+            n
+        });
+    });
+    row_owner.set(Some(owner));
+    batch(|| {
+        a.set(1);
+        b.set(1);
+    });
+    assert!(!ran.get(), "the outer run stopped once its owner went");
+    assert!(
+        runtime.take_failures().is_empty(),
+        "disposal during a nested read is no failure"
+    );
+    outer.dispose();
+}
+
+#[test]
 #[should_panic(expected = "after its owner was disposed")]
 fn reading_a_disposed_signal_panics() {
     let runtime = Runtime::default();
@@ -478,4 +523,44 @@ fn a_computation_let_go_by_its_cleanup_leaves_the_nodes_in_its_slot_alone() {
     assert_eq!(*cleaned.borrow(), [0; 8]);
     outer.dispose();
     assert_eq!(*cleaned.borrow(), [1; 8]);
+}
+
+/// Large list memo update benchmark: 10k row memos updated 100 times.
+/// `cargo test --release -p nsh-core --lib bench_list_memo_updates -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_list_memo_updates() {
+    use std::{hint::black_box, time::Instant};
+
+    const ROWS: usize = 10_000;
+    const UPDATES: usize = 100;
+
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (owner, (trigger, memos)) = create_root(|| {
+        let trigger = signal(0usize);
+        let memos: Vec<Memo<usize>> = (0..ROWS)
+            .map(|row| computed(move || black_box(trigger.get().wrapping_add(row))))
+            .collect();
+        (trigger, memos)
+    });
+
+    for i in 1..=5 {
+        trigger.set(black_box(i));
+    }
+
+    let start = Instant::now();
+    for i in 6..6 + UPDATES {
+        trigger.set(black_box(i));
+    }
+    let elapsed = start.elapsed();
+
+    assert_eq!(memos[ROWS - 1].get(), (5 + UPDATES) + (ROWS - 1));
+    assert!(runtime.take_failures().is_empty());
+    eprintln!(
+        "bench_list_memo_updates: {ROWS} rows x {UPDATES} updates = {:.3} ms ({:.1} ns/call)",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_nanos() as f64 / (ROWS * UPDATES) as f64,
+    );
+    owner.dispose();
 }

@@ -146,19 +146,6 @@ thread_local! {
         reason = "it is const; clippy misreads Android's expansion"
     )]
     static CURRENT: Cell<*mut r::Graph<Rust>> = const { Cell::new(std::ptr::null_mut()) };
-    /// The computations running on this thread, innermost last, with
-    /// their generations ([`r::Host::call`]).
-    static RUNNING: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Whether the innermost running computation was disposed while it ran
-/// (its slot freed or reused, or its node disposed).
-fn running_was_let_go() -> bool {
-    let Some((id, generation)) = RUNNING.with_borrow(|r| r.last().copied()) else {
-        return false;
-    };
-    let graph = graph();
-    !graph.live(id, generation, u32::MAX) || graph.disposed(id)
 }
 
 /// Unwinds a computation that was disposed while it ran ([`Handle::expect`]):
@@ -218,21 +205,7 @@ unsafe impl r::Host for Rust {
     fn free_equals(self, _: Compare) {}
 
     fn call(self, f: &Func, prev: Value) -> Option<Value> {
-        // `run_computation` entered the computation as the owner.
-        let running = {
-            // SAFETY: a short borrow.
-            let graph = unsafe { self.graph() };
-            let id = graph.owner();
-            (id < DISPOSED).then(|| (id, graph.generation(id)))
-        };
-        if let Some(running) = running {
-            RUNNING.with_borrow_mut(|r| r.push(running));
-        }
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev)));
-        if running.is_some() {
-            RUNNING.with_borrow_mut(|r| r.pop());
-        }
-        match result {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev))) {
             Ok(value) => Some(value),
             // The run was let go: `run_computation` discards whatever it
             // returns.
@@ -403,16 +376,15 @@ impl Handle {
     /// The node, or a panic naming where the handle was made.
     #[track_caller]
     fn expect(self, what: &str) -> u32 {
-        // A read in a computation that a read before it disposed (a list
-        // letting the row go while one of the row's memos catches up):
-        // its sibling handles are gone with it. The run stops, unseen.
-        if !self.live() && running_was_let_go() {
-            std::panic::resume_unwind(Box::new(DisposedRun));
+        if !self.live() {
+            // A read in a computation that a read before it disposed (a list
+            // letting the row go while one of the row's memos catches up):
+            // its sibling handles are gone with it. The run stops, unseen.
+            if graph().running_disposed() {
+                std::panic::resume_unwind(Box::new(DisposedRun));
+            }
+            panic!("{what} read or written after its owner was disposed");
         }
-        assert!(
-            self.live(),
-            "{what} read or written after its owner was disposed"
-        );
         self.id
     }
 }
