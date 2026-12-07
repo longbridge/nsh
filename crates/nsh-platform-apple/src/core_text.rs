@@ -922,6 +922,110 @@ mod tests {
         assert!(unsafe { is_attachment_run(attach_run) });
     }
 
+    fn attributed(text: &str) -> CFRetained<CFMutableAttributedString> {
+        let attr = CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+        let content = CFString::from_str(text);
+        // SAFETY: valid mutable attributed string and whole range.
+        unsafe {
+            CFMutableAttributedString::replace_string(
+                Some(&*attr),
+                CFRange {
+                    location: 0,
+                    length: 0,
+                },
+                Some(&content),
+            );
+            CFMutableAttributedString::set_attribute(
+                Some(&*attr),
+                CFRange {
+                    location: 0,
+                    length: text.encode_utf16().count() as CFIndex,
+                },
+                Some(kCTFontAttributeName),
+                Some(test_font().as_ref()),
+            );
+        }
+        attr
+    }
+
+    /// An end ellipsis follows no whitespace on every backend (#4681).
+    /// CoreText is where the other backends' rule comes from: its end
+    /// truncation never ends a line after whitespace, so the macOS and iOS
+    /// engines, which truncate with it, need no cut of their own. This holds
+    /// them to it, at every width.
+    #[test]
+    fn an_end_truncation_follows_no_whitespace() {
+        let source = "Cache layer for the catalogue service and the details of it";
+        let units: Vec<u16> = source.encode_utf16().collect();
+        let attr = attributed(source);
+        let token = attributed("\u{2026}");
+        // SAFETY: a valid range and CFNumber value.
+        unsafe {
+            CFMutableAttributedString::set_attribute(
+                Some(&*token),
+                CFRange {
+                    location: 0,
+                    length: 1,
+                },
+                Some(ellipsis_key()),
+                Some(objc2_core_foundation::CFNumber::new_i32(1).as_ref()),
+            );
+        }
+        // SAFETY: valid attributed strings.
+        let (rest, token) = unsafe {
+            (
+                CTLine::with_attributed_string(&attr),
+                CTLine::with_attributed_string(&token),
+            )
+        };
+        let key: *const CFString = ellipsis_key();
+        let (mut at_word_end, mut inside) = (0, 0);
+        for quarter in 80..1200 {
+            let width = quarter as f64 / 4.0;
+            // SAFETY: valid lines. Too narrow for the token: no line.
+            let Some(shown) = (unsafe {
+                rest.truncated_line(
+                    width,
+                    objc2_core_text::CTLineTruncationType::End,
+                    Some(&token),
+                )
+            }) else {
+                continue;
+            };
+            // Where the text shown ends: the token's run is the ellipsis.
+            let mut cut = None;
+            // SAFETY: the line's own run array (of CTRuns).
+            unsafe {
+                let runs = shown.glyph_runs();
+                for r in 0..runs.count() {
+                    let run = &*runs.value_at_index(r).cast::<CTRun>();
+                    if !run.attributes().contains_ptr_key(key.cast()) {
+                        let range = run.string_range();
+                        cut = cut.max(Some(range.location + range.length));
+                    }
+                }
+            }
+            let Some(cut) = cut.filter(|&c| (c as usize) < units.len()) else {
+                // It fits.
+                continue;
+            };
+            let space = |i: usize| char::from_u32(units[i].into()).is_some_and(char::is_whitespace);
+            assert!(
+                !space(cut as usize - 1),
+                "{width}pt: the ellipsis follows a space, at {cut}"
+            );
+            if space(cut as usize) {
+                at_word_end += 1;
+            } else {
+                inside += 1;
+            }
+        }
+        assert!(
+            at_word_end >= 20 && inside >= 20,
+            "{at_word_end} cuts at a word's end, {inside} inside one: the widths prove nothing"
+        );
+    }
+
     #[test]
     fn truncated_line_x_aligns_rtl_and_clip_overflow() {
         let short = make_line("مرحبا");
