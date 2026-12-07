@@ -60,6 +60,9 @@ pub(crate) struct NshPlugin {
     /// The Rust modules of the app's nshm its target leaves out, by
     /// specifier, with their package: a static import of one is refused.
     pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
+    /// The specifiers `nsh.json` `"resolve"` `"alias"` replaces: Rolldown's
+    /// resolver applies them, so the builtins below are not refused first.
+    pub(crate) aliased: Arc<std::collections::BTreeSet<String>>,
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
@@ -638,9 +641,11 @@ impl Plugin for NshPlugin {
             ))));
         }
         // Rolldown may otherwise replace unsupported Node builtins with browser
-        // shims. These are absent from the reference runtime catalog.
-        if ["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
-            || spec.starts_with("node:")
+        // shims. These are absent from the reference runtime catalog, unless
+        // the app gives one a stand-in with an alias.
+        if !self.aliased.contains(spec)
+            && (["events", "assert", "util", "string_decoder", "fs"].contains(&spec)
+                || spec.starts_with("node:"))
             || spec.starts_with("@nsh/llrt-types/")
             || spec.starts_with("nsh:")
         {
