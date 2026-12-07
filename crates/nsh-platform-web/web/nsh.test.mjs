@@ -7914,6 +7914,103 @@ test("a link of text has the browser's menu unless its text shows one", () => {
   assert.deepEqual(menu(link), [true, true, [8]]);
 });
 
+test("a ContextMenu's trigger takes the menu of a link inside it; a plain view's or page's leaves it to the browser", () => {
+  const { player } = fakePlayer();
+  const node = (id, localName, props) => ({
+    _id: id,
+    _events: new Set(),
+    _props: props,
+    localName,
+    hasAttribute: (name) => localName === "a" && name === "href",
+    matches: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 20 }),
+  });
+  const listening = (el) => (el._events.add("onContextMenu"), el);
+  player.point = () => [0, 0];
+  player.cssZoom = () => 1;
+  const handled = [];
+  player.event = (id) => handled.push(id);
+  const menu = (target, ancestors) => {
+    handled.length = 0;
+    player.viewOf = () => ancestors[0];
+    player.ancestors = () => ancestors;
+    let prevented = false;
+    const shown = player.contextMenu({ target, button: 2, pointerType: "mouse", clientX: 5, clientY: 5,
+      preventDefault: () => { prevented = true; } });
+    return [shown, prevented, [...handled]];
+  };
+  const text = node(8, "span");
+  const link = node(6, "a");
+  const trigger = listening(node(4, "div", { contextMenuTrigger: true }));
+  const page = listening(node(2, "div"));
+  const textLink = { closest: (selector) => (selector === "a.nsh-link[href]" ? textLink : null) };
+  // A `Link` that is the trigger: its own menu.
+  const linkTrigger = listening(node(6, "a", { contextMenuTrigger: true }));
+  assert.deepEqual(menu(text, [text, linkTrigger, page]), [true, true, [6]]);
+  // A `Link` inside a trigger, and a link of a text inside one: the trigger's.
+  assert.deepEqual(menu(text, [text, link, trigger, page]), [true, true, [4]]);
+  assert.deepEqual(menu(textLink, [text, trigger, page]), [true, true, [4]]);
+  // No menu around the link: the browser's.
+  assert.deepEqual(menu(text, [text, link]), [true, false, []]);
+  // A page's menu (a plain view listening) leaves links to the browser.
+  assert.deepEqual(menu(text, [text, link, page]), [true, false, []]);
+  assert.deepEqual(menu(textLink, [text, page]), [true, false, []]);
+  // A trigger whose mark is off (a disabled `ContextMenu`) is a plain view.
+  const off = listening(node(4, "div", { contextMenuTrigger: false }));
+  assert.deepEqual(menu(text, [text, link, off]), [true, false, []]);
+});
+
+test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigger open the trigger's menu", () => {
+  const { player } = fakePlayer();
+  const savedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  try {
+    const link = {
+      _id: 6,
+      _events: new Set(),
+      localName: "a",
+      hasAttribute: (name) => name === "href",
+      matches: () => false,
+      closest: () => null,
+    };
+    const trigger = {
+      _id: 4,
+      _events: new Set(["onContextMenu"]),
+      _props: { contextMenuTrigger: true },
+      localName: "div",
+      hasAttribute: () => false,
+      matches: () => false,
+      getBoundingClientRect: () => ({ left: 10, top: 0, right: 110, bottom: 20 }),
+    };
+    player.viewOf = () => link;
+    player.ancestors = () => [link, trigger];
+    player.point = (at) => [at.clientX, at.clientY];
+    player.cssZoom = () => 1;
+    player.modifiersChanged = () => {};
+    player.takesKeys = () => true;
+    player.focusedLinkPress = () => null;
+    player.shortcut = () => -1;
+    player.typedKey = () => false;
+    player.root = { contains: () => true };
+    const opened = [];
+    player.event = (id, name, payload) => opened.push([id, name, payload.pointerType, payload.position]);
+    for (const key of [{ key: "F10", shiftKey: true }, { key: "ContextMenu" }]) {
+      globalThis.document = { activeElement: link };
+      let prevented = false;
+      player.keyDown({ target: link, composedPath: () => [], preventDefault: () => { prevented = true; }, stopPropagation() {}, ...key });
+      delete globalThis.document;
+      assert.ok(prevented, key.key);
+    }
+    // No pointer: placed at the trigger's bottom-start corner.
+    assert.deepEqual(opened, [
+      [4, "onContextMenu", null, { x: 0, y: 20 }],
+      [4, "onContextMenu", null, { x: 0, y: 20 }],
+    ]);
+  } finally {
+    globalThis.getComputedStyle = savedStyle;
+  }
+});
+
 test("a web view's relative URL is the site's where the page names its base", () => {
   const savedLocation = globalThis.location;
   // Opened at one of the app's routes, below the site's base.

@@ -2426,6 +2426,15 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Marks the view as a `ContextMenu`'s trigger ([`Prop::ContextMenuTrigger`]):
+    /// on the web it takes the context menu of a link inside it. `nsh-base`'s
+    /// `ContextMenu` sets it; apps use that.
+    #[doc(hidden)]
+    fn __context_menu_trigger(mut self, on: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), on, Prop::ContextMenuTrigger);
+        self
+    }
+
     /// Where the view goes as a link, carried to the platform as data
     /// ([`Prop::Href`]). `nsh-base`'s `Link` sets it from its `href`, and
     /// `TextView` on the span of each of its links; apps use those.

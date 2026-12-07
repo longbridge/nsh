@@ -2583,6 +2583,15 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         .child(props.trigger.place(move |trigger| {
             let on_menu = opener.clone();
             let on_hold = opener.clone();
+            // On the web a right click or a keyboard menu on a link inside
+            // the trigger is the trigger's too, as on the other backends,
+            // where no link has a menu of its own; an enabled trigger only,
+            // so a disabled one leaves the browser's link menu.
+            let trigger = if os() == Os::Web {
+                trigger.__context_menu_trigger(move || !disabled.get())
+            } else {
+                trigger
+            };
             trigger
                 .element_ref(&anchor)
                 .on_context_menu(move |e: &ContextMenuEvent| {
