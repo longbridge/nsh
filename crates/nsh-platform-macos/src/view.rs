@@ -2220,6 +2220,10 @@ thread_local! {
     /// The views the batch being applied gives the `Cell` role: their props
     /// arrive after their `Insert`, as the mount is bottom-up (#2066).
     pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+    /// The views the batch being applied gives a listener, tracked states
+    /// or props a box cannot answer for: those come after their `Insert`
+    /// too, and a view boxed meanwhile would become a view again (#2066).
+    pub(crate) static VIEW_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
@@ -3992,7 +3996,7 @@ impl NshView {
 
     /// [`Self::box_ok`] but for its child views.
     fn box_style_ok(&self, need_cell: bool) -> bool {
-        if self.kind() != ViewKind::View {
+        if self.kind() != ViewKind::View || VIEW_IDS.with_borrow(|ids| ids.contains(&self.id())) {
             return false;
         }
         let s = self.state();
