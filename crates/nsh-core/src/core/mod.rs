@@ -5842,7 +5842,7 @@ impl<M: TextEngine> Core<M> {
         // take the new ones.
         self.mark_parent_corners(key);
         let mut flags = 0;
-        if view_changed {
+        if view_changed || (!self.nodes[key as usize].is_overlay() && hid_before != hid_after) {
             flags |= dirty::VIEW;
             // A drawing filling with the view's background paints the new
             // one.
@@ -9778,6 +9778,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(layout) = node.layout {
             self.layout.mark_stale(layout);
         }
+        let displays_none = !self.nodes[key as usize].is_overlay()
+            && self.nodes[key as usize]
+                .layout
+                .is_some_and(|l| self.layout.style(l).display == taffy::Display::None);
         let node = &mut self.nodes[key as usize];
         // A list in its parent's viewport is a plain view clipping its
         // cells (`Node::mounted_view_style`), with no scroll view's config.
@@ -9791,6 +9795,7 @@ impl<M: TextEngine> Core<M> {
             || parent_list
             || node.spare
             || node.hidden_in_text
+            || displays_none
         {
             flags |= dirty::VIEW;
         }

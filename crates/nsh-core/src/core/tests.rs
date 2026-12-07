@@ -5013,6 +5013,69 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
 }
 
 #[test]
+fn display_none_hides_and_restores_view_style() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            style_op(10, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+        ],
+    );
+    let initial = c.commit().unwrap();
+    assert_eq!(hidden_in(&initial, 10).0, Some(true));
+    assert_eq!(hidden_in(&initial, 11).0, None);
+
+    // Showing the container restores `style.hidden = false`.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(hidden_in(&shown, 10).0, Some(false));
+
+    // Hiding again emits `style.hidden = true` on the container only.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("display", StyleValue::Str("none"))])],
+    );
+    let hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&hidden, 10).0, Some(true));
+    assert_eq!(hidden_in(&hidden, 11).0, None);
+
+    // Explicit `visibility: hidden` keeps the node hidden when `display` returns.
+    apply(
+        &mut c,
+        vec![style_op(
+            10,
+            &[
+                ("display", StyleValue::Str("flex")),
+                ("visibility", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let still_hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&still_hidden, 10).0, Some(true));
+}
+
+#[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();
     thousand_rows(&mut c);
