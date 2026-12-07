@@ -131,6 +131,7 @@ pub struct Model {
     /// A test holds the app's manual clock ([`Model::move_clock`] with
     /// [`ClockChange::Pause`]): its platform's animations are timed by it
     /// meanwhile ([`Model::clock_held`]).
+    #[cfg(target_os = "windows")]
     clock_held: std::sync::atomic::AtomicBool,
     /// The hold now on, if any: when it began and where the engine's clock
     /// stood then ([`Model::hold`]).
