@@ -2178,6 +2178,55 @@ thread_local! {
     pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
 }
 
+thread_local! {
+    /// Local bench (#2066): [count, ns] per probe.
+    pub(crate) static PROBE: std::cell::RefCell<[(u32, u64); 8]> = std::cell::RefCell::new([(0, 0); 8]);
+}
+pub(crate) fn probe<R>(k: usize, f: impl FnOnce() -> R) -> R {
+    let t = std::time::Instant::now();
+    let r = f();
+    let ns = t.elapsed().as_nanos() as u64;
+    PROBE.with_borrow_mut(|p| {
+        p[k].0 += 1;
+        p[k].1 += ns;
+    });
+    r
+}
+thread_local! {
+    pub(crate) static WHY: std::cell::RefCell<std::collections::BTreeMap<String, u32>> = Default::default();
+}
+pub(crate) fn why(k: String) {
+    WHY.with_borrow_mut(|m| *m.entry(k).or_default() += 1);
+}
+pub(crate) fn probe_report() -> String {
+    let w = WHY.with_borrow_mut(|m| {
+        let s = format!("{m:?}");
+        m.clear();
+        s
+    });
+    log::info!(target: "nsh::bench", "why {w}");
+    let names = [
+        "ens_backed",
+        "ins_view",
+        "ins_leaf",
+        "ns_init",
+        "setup",
+        "restyle_geo",
+        "addSubview",
+        "kind_create",
+    ];
+    PROBE.with_borrow_mut(|p| {
+        let s = names
+            .iter()
+            .zip(p.iter())
+            .map(|(n, (c, ns))| format!("{n} {c}/{:.2}", *ns as f64 / 1e6))
+            .collect::<Vec<_>>()
+            .join(" ");
+        *p = [(0, 0); 8];
+        s
+    })
+}
+
 /// Makes `view` layer-backed with the policies every view of ours uses.
 fn setup(view: &NSView) {
     view.setWantsLayer(true);
@@ -2255,10 +2304,16 @@ impl NshView {
     /// its layer shows written again: its leaves' box, decoration,
     /// opacity, transform and visibility.
     pub(crate) fn ensure_backed(&self) {
+        if self.ivars().backed.get() {
+            return;
+        }
+        probe(0, || self.ensure_backed_inner())
+    }
+    fn ensure_backed_inner(&self) {
         if self.ivars().backed.replace(true) {
             return;
         }
-        setup(self.ns());
+        probe(4, || setup(self.ns()));
         if self.is_leaf_layer() {
             // Its box shows it in its parent's layer.
         } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
@@ -2276,8 +2331,10 @@ impl NshView {
                 b.removeFromSuperlayer();
             });
         }
-        self.restyle();
-        self.set_layer_geometry();
+        probe(5, || {
+            self.restyle();
+            self.set_layer_geometry();
+        });
     }
 
     fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
@@ -2316,7 +2373,9 @@ impl NshView {
             backed: Cell::new(!lazy),
         });
         // SAFETY: NSView's designated initializer.
-        let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
+        let obj: Retained<ViewObj> = probe(3, || unsafe {
+            msg_send![super(obj), initWithFrame: NSRect::ZERO]
+        });
         if !lazy {
             setup(&obj);
         }
@@ -3578,18 +3637,39 @@ impl NshView {
     }
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        probe(1, || self.insert_view_inner(parent, before))
+    }
+    fn insert_view_inner(&self, parent: &NshView, before: Option<&NshView>) {
+        {
+            let st = self.state();
+            let k = format!(
+                "{:?} pk={:?} deco={} ev={} props={} tr={} cellparent={} kids={}",
+                st.kind,
+                parent.kind(),
+                !crate::decor::bare_but_clip(&st),
+                st.events != Default::default(),
+                *st.props != Default::default(),
+                st.tracked,
+                parent.is_cell_leaf(),
+                self.has_leaves()
+            );
+            drop(st);
+            why(k);
+        }
         self.ensure_backed();
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
-        match Self::stacked_under(parent, &container, before) {
-            Some(above) => container.addSubview_positioned_relativeTo(
-                self.ns(),
-                NSWindowOrderingMode::Below,
-                Some(&above),
-            ),
-            None => container.addSubview(self.ns()),
-        }
+        probe(6, || {
+            match Self::stacked_under(parent, &container, before) {
+                Some(above) => container.addSubview_positioned_relativeTo(
+                    self.ns(),
+                    NSWindowOrderingMode::Below,
+                    Some(&above),
+                ),
+                None => container.addSubview(self.ns()),
+            }
+        });
         parent.raise_natives();
         let inputs = self.state().input_count;
         parent.track_inputs(inputs, true);
@@ -3608,6 +3688,9 @@ impl NshView {
     /// a view's layer out of a view-backed layer that has no such subview,
     /// but leaves a layer of no view alone.
     fn insert_leaf(&self, parent: &NshView, before: Option<&NshView>) {
+        probe(2, || self.insert_leaf_inner(parent, before))
+    }
+    fn insert_leaf_inner(&self, parent: &NshView, before: Option<&NshView>) {
         let Some(parent_layer) = parent.leaf_host_layer() else {
             return self.insert_view(parent, before);
         };

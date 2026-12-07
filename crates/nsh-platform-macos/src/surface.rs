@@ -873,7 +873,9 @@ impl Surface {
                 self.write_animations();
                 let a = t.elapsed();
                 self.revisit();
-                if std::env::var_os("NSH_BENCH_MOUNT").is_some() && t.elapsed().as_secs_f64() > 0.001 {
+                if std::env::var_os("NSH_BENCH_MOUNT").is_some()
+                    && t.elapsed().as_secs_f64() > 0.001
+                {
                     log::info!(target: "nsh::bench", "drain write_animations {:.2} revisit {:.2}", a.as_secs_f64() * 1000.0, (t.elapsed() - a).as_secs_f64() * 1000.0);
                 }
             }
@@ -998,7 +1000,12 @@ impl Surface {
         }
         crate::access::prepare(batch);
         let bench = std::env::var_os("NSH_BENCH_MOUNT").is_some()
-            && batch.items.iter().filter(|i| matches!(i, MountItem::Create { .. })).count() >= 50;
+            && batch
+                .items
+                .iter()
+                .filter(|i| matches!(i, MountItem::Create { .. }))
+                .count()
+                >= 50;
         let t0 = std::time::Instant::now();
         let mut kinds: [(u32, f64); 6] = [(0, 0.0); 6];
         self.mounter.borrow_mut().begin_batch(&batch.items);
@@ -1064,6 +1071,7 @@ impl Surface {
                 self.mounter.borrow().views.len(),
                 parts.join(" ")
             );
+            log::info!(target: "nsh::bench", "probe {}", crate::view::probe_report());
         }
     }
 

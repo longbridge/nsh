@@ -391,7 +391,7 @@ impl Mounter {
         }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::mounted(surface.mtm, *id, *kind);
+                let view = crate::view::probe(7, || NshView::mounted(surface.mtm, *id, *kind));
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
