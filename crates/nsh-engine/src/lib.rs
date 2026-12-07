@@ -2548,6 +2548,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             }
         });
         self.driver.state.core.set_task_notify(notify.clone());
+        self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
         self.wake = Some(wake);
     }
@@ -2994,6 +2995,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             net: Net {
                 network: config.network.clone(),
                 tx,
+                notify: NetNotify::default(),
                 queue: NetworkQueue::default(),
                 inflight: FxHashMap::default(),
                 tasks: Vec::new(),
@@ -3772,6 +3774,11 @@ enum Requester {
 struct Net {
     network: Option<Arc<dyn Network>>,
     tx: Sender<Message>,
+    /// Wakes an in-process host ([`LocalEngine::set_wake`]) when a
+    /// response's event arrives outside a pump: a test's stubbed route
+    /// answers from the host's own callbacks, and nothing else may pump
+    /// before the app's next input.
+    notify: NetNotify,
     queue: NetworkQueue,
     inflight: FxHashMap<Requester, Inflight>,
     /// The tasks' requests taken from the core, and those they gave up
@@ -3789,6 +3796,27 @@ struct Net {
     /// tasks').
     #[cfg(not(target_arch = "wasm32"))]
     runtime: tokio::runtime::Handle,
+}
+
+/// The host's wake-up for what the network reports from outside a pump
+/// (`None`: a host that blocks on the engine's queue needs none).
+#[derive(Clone, Default)]
+struct NetNotify(Arc<std::sync::Mutex<Option<Wake>>>);
+
+/// A host's wake-up ([`LocalEngine::set_wake`]).
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl NetNotify {
+    fn set(&self, notify: Wake) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
+    fn wake(&self) {
+        let notify = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
 }
 
 /// The task of a request for a bundled file while it is read: the read
@@ -3948,8 +3976,10 @@ impl Net {
             return;
         };
         let tx = self.tx.clone();
+        let notify = self.notify.clone();
         let events: FetchEvents = Box::new(move |event| {
             let _ = tx.send(Message::Fetch(id, hop, event));
+            notify.wake();
         });
         let task = network.fetch(request, events);
         self.inflight.insert(
@@ -4013,10 +4043,12 @@ impl Net {
         {
             let assets = assets.clone();
             let tx = self.tx.clone();
+            let notify = self.notify.clone();
             // The read reports itself; nothing awaits its handle.
             drop(self.runtime.spawn_blocking(move || {
                 let bytes = assets.read(&file);
                 let _ = tx.send(Message::AssetRead(who, hop, request, bytes));
+                notify.wake();
             }));
         }
         #[cfg(target_arch = "wasm32")]
