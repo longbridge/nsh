@@ -201,8 +201,10 @@ mod tests {
         assert_eq!(event.code.as_str(), "");
         assert_eq!(event.modifiers, Modifiers::default());
         assert!(!event.repeat && !event.default_prevented && !event.cancelled);
-        let mut cancelled = KeyEvent::default();
-        cancelled.cancelled = true;
+        let cancelled = KeyEvent {
+            cancelled: true,
+            ..Default::default()
+        };
         assert_ne!(event, cancelled);
     }
 
