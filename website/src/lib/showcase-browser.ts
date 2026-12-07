@@ -41,14 +41,14 @@ export function selectShowcases<T extends BrowsedApp>(apps: T[], { query = '', c
   };
 }
 
-/** Six editorial selections per page: three rows of two cards. */
+/** Six editorial selections per page. */
 export function paginateFeatured<T extends { featured: boolean }>(apps: T[], requestedPage = 1) {
   return paginate(apps.filter((app) => app.featured), requestedPage, 6);
 }
 
-/** Eight filtered and sorted catalog entries per page: four rows of two cards. */
+/** Nine filtered and sorted catalog entries per page. */
 export function paginateAll<T>(apps: T[], requestedPage = 1) {
-  return paginate(apps, requestedPage, 8);
+  return paginate(apps, requestedPage, 9);
 }
 
 function paginate<T>(apps: T[], requestedPage: number, pageSize: number) {
