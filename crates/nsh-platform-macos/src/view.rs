@@ -475,6 +475,9 @@ pub(crate) struct Ivars {
     /// The last `setHidden` value written to this `NSView`
     /// ([`NshView::sync_hidden`]).
     ns_hidden: Cell<bool>,
+    /// A unit test's answer for a root in no window ([`NshView::top_shown`]).
+    #[cfg(test)]
+    test_top_shown: Cell<Option<bool>>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
     /// Its layer shows its shift, its `NSView` frame not yet
@@ -2207,6 +2210,24 @@ impl std::ops::Deref for NshView {
     }
 }
 
+/// The marker used to allocate a content layer's delegate. In production it
+/// comes from the main-thread view; unit tests run on libtest workers, where
+/// the delegate (a plain `NSObject` subclass) and its detached `CALayer` are
+/// still thread-confined and safe to allocate.
+fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
+    #[cfg(test)]
+    {
+        if let Some(mtm) = MainThreadMarker::new() {
+            return mtm;
+        }
+        // SAFETY: the marker is used only to allocate `Drawer`, an NSObject
+        // subclass, and never to touch `view` or a shared AppKit object.
+        unsafe { MainThreadMarker::new_unchecked() }
+    }
+    #[cfg(not(test))]
+    MainThreadMarker::from(_view)
+}
+
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
@@ -2230,6 +2251,8 @@ impl NshView {
             parent: RefCell::new(None),
             parent_id: Cell::new(None),
             ns_hidden: Cell::new(false),
+            #[cfg(test)]
+            test_top_shown: Cell::new(None),
             ns_frame: Cell::new(NSRect::ZERO),
             layer_shifted: Cell::new(false),
             leaf_of: Cell::new(0),
@@ -2662,7 +2685,7 @@ impl NshView {
             let Some(host) = self.ns().layer() else {
                 return false;
             };
-            let mtm = MainThreadMarker::from(&*self.0);
+            let mtm = content_delegate_mtm(&self.0);
             let drawer = mtm
                 .alloc::<Drawer>()
                 .set_ivars(objc2::rc::Weak::from_retained(&self.0));
@@ -2723,7 +2746,7 @@ impl NshView {
 
     /// A new content layer at `bounds` (in no layer), kept as its content.
     fn new_content_layer(&self, bounds: CGRect) -> Retained<CALayer> {
-        let mtm = MainThreadMarker::from(&*self.0);
+        let mtm = content_delegate_mtm(&self.0);
         let drawer = mtm
             .alloc::<Drawer>()
             .set_ivars(objc2::rc::Weak::from_retained(&self.0));
@@ -4247,8 +4270,19 @@ impl NshView {
     /// Whether a top-level view (one with no `NshView` parent) is in a window
     /// and neither it nor any host ancestor is hidden.
     pub(crate) fn top_shown(&self) -> bool {
+        #[cfg(test)]
+        if let Some(shown) = self.ivars().test_top_shown.get() {
+            return shown;
+        }
         let ns = self.ns();
         ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
+    }
+
+    /// Answers as though this root were in a window, for unit tests that open none.
+    #[cfg(test)]
+    pub(crate) fn set_test_top_shown(&self, shown: bool) {
+        self.ivars().test_top_shown.set(Some(shown));
+        crate::sight::moved();
     }
 
     /// Whether it was ever placed. A view inserted and not placed yet sits
