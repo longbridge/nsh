@@ -848,7 +848,7 @@ Here is the counter example with one press (`echo 'await app.press("+1")' | nsh 
 
 ```text
 ✓ bundled App.tsx (3255 B in 6.2 ms)
-perf commit: 56 ops, 271µs (list js 5µs), 49 mount items, 21 nodes
+perf commit: 56 ops, 271µs (list js 5µs), 50 mount items, 15 nodes
 perf first frame: eval 187µs, total 820µs
 ── open(App.tsx): 49 items
    LayoutDirection { rtl: false }
@@ -863,7 +863,7 @@ perf first frame: eval 187µs, total 820µs
    Text { id: 14, text: "0", content: 36x77 @ 0,0 }
 perf event Press on view 26
 perf event js: 413µs
-perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 24 nodes
+perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 18 nodes
 ── press(+1): 7 items
    Create { id: 42, kind: Text }
    Insert { parent: 32, child: 42, before: None }

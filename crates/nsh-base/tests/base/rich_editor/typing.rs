@@ -536,6 +536,129 @@ fn on_ios_the_sink_holds_the_text_before_the_caret() {
     assert_eq!(sink(&app).as_deref(), Some("one"));
 }
 
+/// On iOS a transaction the app dispatches through the session (a toolbar
+/// button inserting text at the caret) refills the sink with the text
+/// before the caret: UIKit's next Delete acts on what the sink holds, so a
+/// stale sink would delete in text the document no longer has there
+/// (#4854).
+#[test]
+fn on_ios_an_app_transaction_refills_the_sink() {
+    let made = session(paragraphs(&[""]));
+    let app_session = made.clone();
+    let mut app = start_session(move || made.clone(), Os::Ios, true, Idiom::Desktop);
+    focus(&mut app);
+    sink_text(&mut app, "a");
+    sink_text(&mut app, "ab");
+    sink_text(&mut app, "abc");
+    see(&mut app, &doc("abc"));
+    see(&mut app, "Sel 4-4");
+    // The app inserts `/` at the caret, as a toolbar button does.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    tr.insert_text("/", None, None);
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, &doc("abc/"));
+    see(&mut app, "Sel 5-5");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(sink(&app).as_deref(), Some("abc/"));
+    // UIKit's Delete takes the last character of what the sink holds: the
+    // `/`, then the `c`.
+    sink_text(&mut app, "abc");
+    see(&mut app, &doc("abc"));
+    see(&mut app, "Sel 4-4");
+    sink_text(&mut app, "ab");
+    see(&mut app, &doc("ab"));
+    see(&mut app, "Sel 3-3");
+    // Typing goes on at the caret.
+    sink_text(&mut app, "abd");
+    see(&mut app, &doc("abd"));
+    // A caret the app moves elsewhere also refills it.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    let at = state.doc().resolve(2).unwrap();
+    tr.set_selection(TextSelection::new(at.clone(), at).into());
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, "Sel 2-2");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(sink(&app).as_deref(), Some("a"));
+    sink_text(&mut app, "");
+    see(&mut app, &doc("bd"));
+    see(&mut app, "Sel 1-1");
+}
+
+/// The app's transaction leaves a composition alone: the sink holds the
+/// input method's text until it commits, which goes in at the caret.
+#[test]
+fn on_ios_an_app_transaction_leaves_a_composition() {
+    let made = session(paragraphs(&["x"]));
+    let app_session = made.clone();
+    let mut app = start_session(move || made.clone(), Os::Ios, true, Idiom::Desktop);
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 2-2");
+    assert_eq!(sink(&app).as_deref(), Some("x"));
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "xni");
+    // The app inserts text before it, as a sync of a remote edit might.
+    let state = app_session.state();
+    let mut tr = state.tr();
+    tr.insert_text("/", Some(1), Some(1));
+    app_session.dispatch(tr).unwrap();
+    see(&mut app, &doc("/x"));
+    app.wait(Duration::from_millis(50)).unwrap();
+    // Not set to the text before the caret ("/x") while composing.
+    assert_eq!(sink(&app).as_deref(), Some("x"));
+    sink_text(&mut app, "x你");
+    compose(&mut app, false, "");
+    see(&mut app, &doc("/x你"));
+}
+
+/// The editor's caret following the sink's (Gboard's space bar) is the
+/// view's own move: the sink keeps the text the platform moves through,
+/// though it is no longer the text before the caret's last
+/// `SINK_CONTEXT` bytes (#4854 refills only the app's changes).
+#[test]
+fn on_android_a_followed_caret_keeps_a_long_sink() {
+    let line: String = (0..200u8).map(|i| char::from(b'a' + i % 26)).collect();
+    let held = line[72..].to_owned();
+    let mut app = start_on(paragraphs(&[&line]), Os::Android, false);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 201-201");
+    assert_eq!(sink(&app).as_deref(), Some(held.as_str()));
+    sink_caret(&mut app, 120);
+    see(&mut app, "Sel 193-193");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(sink(&app).as_deref(), Some(held.as_str()));
+}
+
+/// An app that answers the view's own caret move with a transaction (a
+/// listener inserting text at the caret) changes the text before the
+/// caret: the sink is set to it.
+#[test]
+fn on_ios_an_app_answering_a_followed_caret_refills_the_sink() {
+    let made = session(paragraphs(&["ab"]));
+    let answer = made.clone();
+    made.subscribe(Arc::new(move |state| {
+        let s = state.selection();
+        if s.empty() && s.head() == 2 && doc_text(state.doc()) == "ab" {
+            let mut tr = state.tr();
+            tr.insert_text("/", None, None);
+            answer.dispatch(tr).unwrap();
+        }
+    }));
+    let mut app = start_session(move || made.clone(), Os::Ios, true, Idiom::Desktop);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 3-3");
+    assert_eq!(sink(&app).as_deref(), Some("ab"));
+    sink_caret(&mut app, 1);
+    see(&mut app, &doc("a/b"));
+    see(&mut app, "Sel 3-3");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(sink(&app).as_deref(), Some("a/"));
+}
+
 /// A deletion the platform makes in the sink is replayed as one Backspace
 /// per grapheme it took, as each deletes one: on iOS the sink holds the
 /// text before the caret, where UIKit deletes a skin-toned emoji or a

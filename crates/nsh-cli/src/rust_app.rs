@@ -377,6 +377,138 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
     found
 }
 
+/// The platform crate features a Rust app's own code may need, by the
+/// names a source file under one of its crates' directories spells
+/// ([`rust_code_use`]'s reading): a name that, without case and
+/// underscores, has `shader`, `screentransition` or `screeneffect` (or
+/// is `gpuview`) keeps `shader`;
+/// `emojipicker` `emoji-picker`; `textview`, `markdown`, `math` or
+/// `richeditor` `math` and `highlight`; `editor` or `diffview` `editor`
+/// and `highlight`; `richeditor` `rich-editor`; `plot` or `chart` `plot`;
+/// `terminal` `term`; `websocket` and `updater` theirs. A name kept by
+/// mistake only keeps a feature; one missed leaves a component out of the
+/// package, so the list errs on keeping.
+pub(crate) fn rust_code_features(app: &RustApp) -> Vec<&'static str> {
+    fn read(dir: &Path, found: &mut Vec<&'static str>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name();
+            if path.is_dir() {
+                if name != "target" && !name.to_string_lossy().starts_with('.') {
+                    read(&path, found);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && let Ok(s) = std::fs::read_to_string(&path)
+            {
+                for word in s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    for feature in code_name_features(word) {
+                        if !found.contains(feature) {
+                            found.push(feature);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for dir in &app.watched {
+        read(dir, &mut found);
+    }
+    found
+}
+
+/// The platform crate features a name in a Rust app's code may need
+/// ([`rust_code_features`]).
+fn code_name_features(word: &str) -> &'static [&'static str] {
+    let word: String = word
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let has = |part: &str| word.contains(part);
+    if has("richeditor") {
+        &["rich-editor", "editor", "highlight", "math"]
+    } else if has("textview") || has("markdown") || has("math") {
+        &["highlight", "math"]
+    } else if has("editor") || has("diffview") {
+        &["editor", "highlight"]
+    } else if has("shader") || word == "gpuview" || has("screentransition") || has("screeneffect") {
+        &["shader"]
+    } else if has("emojipicker") {
+        &["emoji-picker"]
+    } else if has("plot") || has("chart") {
+        &["plot"]
+    } else if has("terminal") {
+        &["term"]
+    } else if has("websocket") {
+        &["websocket"]
+    } else if has("updater")
+        || has("updateprompt")
+        || has("promptforupdate")
+        || has("updatepresenter")
+        || word == "packageversion"
+    {
+        &["updater"]
+    } else {
+        &[]
+    }
+}
+
+/// The features a Rust app's `nsh.json` keeps (`"features"`), which its
+/// package has whatever its code spells ([`rust_runner_features`]).
+static RUST_KEPT_FEATURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes a Rust app's package keep `features` ([`RUST_KEPT_FEATURES`]).
+pub(crate) fn set_rust_kept_features(features: Vec<String>) {
+    *RUST_KEPT_FEATURES.lock().unwrap_or_else(|e| e.into_inner()) = features;
+}
+
+/// The cargo arguments that turn a Rust app's runner's (`rust-<platform>`)
+/// platform crate features on, on top of those the app's crates name
+/// (#3961): every feature [`rust_app_platform`] names for `nsh run`
+/// (`release` false), so development has every component, and for a
+/// package only those `code` says its Rust code may need
+/// ([`rust_code_features`]; Linux's `sound` when it may load one,
+/// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]). An app whose crates name the platform crate with
+/// only a few features (the `nsh init` template, [`rust_template_platform`])
+/// thus packages only what it uses.
+fn rust_runner_features(
+    platform: Platform,
+    release: bool,
+    code: impl FnOnce() -> (Vec<&'static str>, bool),
+) -> Vec<String> {
+    let krate = match platform {
+        Platform::Linux => "nsh-platform-linux",
+        Platform::MacOs => "nsh-platform-macos",
+        Platform::Windows => "nsh-platform-windows",
+        Platform::IphoneOs | Platform::IphoneSimulator | Platform::MacCatalyst => {
+            "nsh-platform-ios"
+        }
+        Platform::Tui | Platform::Gpui => return Vec::new(),
+    };
+    let all = rust_app_platform_features(krate);
+    let kept: Vec<&str> = if release {
+        let (used, sound) = code();
+        let kept = RUST_KEPT_FEATURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        all.into_iter()
+            .filter(|f| used.contains(f) || *f == "sound" && sound || kept.iter().any(|k| k == f))
+            .collect()
+    } else {
+        all
+    };
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<String> = kept.iter().map(|f| format!("{krate}/{f}")).collect();
+    vec!["--features".into(), list.join(",")]
+}
+
 /// The cargo arguments that turn web views on in a Rust app's runner
 /// (`rust-<platform>`) on Linux and Windows, the platform crates whose
 /// `webview` is a feature (#2706). A package keeps it when
@@ -1247,6 +1379,39 @@ fn hack_spec(package: &serde_json::Value, node: Option<&serde_json::Value>) -> O
 /// and the standard JS modules, which a Rust app does not run, and those
 /// only some platform crates have ([`rust_app_platform`]).
 pub(crate) const RUST_APP_PLATFORM: &str = ", default-features = false, features = [\"shader\", \"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\", \"websocket\", \"updater\", \"svg\"]";
+
+/// The features [`rust_app_platform`] names for `platform`.
+fn rust_app_platform_features(platform: &str) -> Vec<&'static str> {
+    let own: &[&str] = match platform {
+        "nsh-platform-linux" => &["net", "sound"],
+        "nsh-platform-windows" => &["net"],
+        _ => &[],
+    };
+    let (_, list) = RUST_APP_PLATFORM
+        .split_once('[')
+        .expect("RUST_APP_PLATFORM lists features");
+    list.trim_end_matches(']')
+        .split(", ")
+        .map(|f| f.trim_matches('"'))
+        .chain(own.iter().copied())
+        .collect()
+}
+
+/// How the `nsh init` template's crate names the platform crate
+/// `platform`: only `svg` (an image's format depends on data, D-0695) and
+/// Linux's and Windows' `net` (`fetch` and remote images), as a TSX app's
+/// package keeps whatever it imports. `nsh run` turns every other feature
+/// on and a package those the app's code uses ([`rust_runner_features`]),
+/// so the editors, charts, shaders and the rest are not in every package
+/// (#3961).
+pub(crate) fn rust_template_platform(platform: &str) -> String {
+    match platform {
+        "nsh-platform-linux" | "nsh-platform-windows" => {
+            ", default-features = false, features = [\"svg\", \"net\"]".to_owned()
+        }
+        _ => ", default-features = false, features = [\"svg\"]".to_owned(),
+    }
+}
 
 /// [`RUST_APP_PLATFORM`] for the platform crate `platform` (Linux, macOS,
 /// Windows, iOS, Android), with the features only it has: `net` (HTTP on
@@ -4892,14 +5057,22 @@ opt-level = \"s\"
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let web_view = rust_runner_web_view(platform, || may_make_web_view(self));
+        let mut features = rust_runner_features(platform, release, || {
+            (rust_code_features(self), rust_code_use(self).sound)
+        });
+        features.extend(
+            rust_runner_web_view(platform, || may_make_web_view(self))
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let features: Vec<&str> = features.iter().map(String::as_str).collect();
         self.build_profiled(
             &self.workspace,
             &self.bin(dir),
             triple,
             release,
             release.then_some(RUNNER_PROFILE),
-            &web_view,
+            &features,
             &what,
         )
     }
@@ -6146,6 +6319,102 @@ mod tests {
         super::set_runner_features(vec!["js".into()]);
         assert!(super::rust_runner_web_view(Platform::Linux, || true).is_empty());
         *super::RUNNER_FEATURES.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages() {
+        use crate::runtime::Platform;
+        let unused = || -> (Vec<&'static str>, bool) { panic!("development reads no code") };
+        // `nsh run`: every feature the platform crate has of the list.
+        let dev = super::rust_runner_features(Platform::MacOs, false, unused);
+        assert_eq!(dev[0], "--features");
+        let all = super::rust_app_platform_features("nsh-platform-macos");
+        assert_eq!(
+            dev[1],
+            all.iter()
+                .map(|f| format!("nsh-platform-macos/{f}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(dev[1].contains("nsh-platform-macos/editor"), "{dev:?}");
+        let linux = super::rust_runner_features(Platform::Linux, false, unused);
+        assert!(linux[1].ends_with("nsh-platform-linux/net,nsh-platform-linux/sound"));
+        // A package: only what the code uses, of what the crate has.
+        assert!(super::rust_runner_features(Platform::MacOs, true, || (vec![], true)).is_empty());
+        assert_eq!(
+            super::rust_runner_features(Platform::MacOs, true, || (
+                vec!["plot", "net", "math"],
+                true
+            )),
+            [
+                "--features",
+                "nsh-platform-macos/math,nsh-platform-macos/plot"
+            ]
+        );
+        assert_eq!(
+            super::rust_runner_features(Platform::Linux, true, || (vec![], true)),
+            ["--features", "nsh-platform-linux/sound"]
+        );
+        // What `nsh.json` keeps, whatever the code spells.
+        super::set_rust_kept_features(vec!["math".into(), "js".into()]);
+        assert_eq!(
+            super::rust_runner_features(Platform::MacOs, true, || (vec![], false)),
+            ["--features", "nsh-platform-macos/math"]
+        );
+        super::set_rust_kept_features(Vec::new());
+        assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
+    }
+
+    #[test]
+    fn rust_code_names_keep_the_features_they_need() {
+        let case = |w: &str| super::code_name_features(w).to_vec();
+        assert!(case("text").is_empty());
+        assert!(case("View").is_empty());
+        assert_eq!(case("TextView"), ["highlight", "math"]);
+        assert_eq!(case("text_view"), ["highlight", "math"]);
+        assert_eq!(case("Editor"), ["editor", "highlight"]);
+        assert_eq!(case("diff_view"), ["editor", "highlight"]);
+        assert_eq!(
+            case("RichEditor"),
+            ["rich-editor", "editor", "highlight", "math"]
+        );
+        assert_eq!(case("gpu_view"), ["shader"]);
+        assert_eq!(case("ShaderEffect"), ["shader"]);
+        assert_eq!(case("screen_transition"), ["shader"]);
+        assert_eq!(case("emoji_picker"), ["emoji-picker"]);
+        assert_eq!(case("plot"), ["plot"]);
+        assert_eq!(case("Terminal"), ["term"]);
+        assert_eq!(case("WebSocket"), ["websocket"]);
+        assert_eq!(case("updater"), ["updater"]);
+        assert_eq!(case("prompt_for_update"), ["updater"]);
+        assert_eq!(case("UpdatePromptOptions"), ["updater"]);
+        assert_eq!(case("set_update_presenter"), ["updater"]);
+        assert_eq!(case("PackageVersion"), ["updater"]);
+
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-code-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(native.join("src")).unwrap();
+        std::fs::create_dir_all(native.join("target")).unwrap();
+        std::fs::write(native.join("target/x.rs"), "Terminal::new()").unwrap();
+        std::fs::write(
+            native.join("src/lib.rs"),
+            "fn view() -> View { text(\"hi\") }",
+        )
+        .unwrap();
+        let app = app(&dir, &[("app_native", native.clone())], None);
+        assert!(super::rust_code_features(&app).is_empty());
+        std::fs::write(
+            native.join("src/lib.rs"),
+            "use nsh_base::text_view; plot(data)",
+        )
+        .unwrap();
+        assert_eq!(
+            super::rust_code_features(&app),
+            ["highlight", "math", "plot"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

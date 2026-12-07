@@ -23,7 +23,7 @@ NSH 所说的 Native 有两层：平台的基础设施，以及平台的交互�
 | iOS | UIKit | CoreText | 系统的文本框与文本视图 |
 | Android | Android 视图 | `StaticLayout` | `EditText` |
 | macOS | AppKit、Core Animation | CoreText | `NSTextField`、`NSTextView` |
-| Windows | 用 Direct2D 绘制的 Win32 窗口 | DirectWrite | NSH 的编辑器，配合系统输入法（IMM32） |
+| Windows | 用 Direct2D 绘制的 Win32 窗口 | DirectWrite | Windows 的无窗口 RichEdit，配合系统输入法（IMM32、TSF） |
 | Linux | GTK 4 | Pango | GTK 的 `Text` 与 `TextView` |
 | Web | 用 CSS 设置样式的 HTML 元素 | 浏览器的字体 | 浏览器的输入框 |
 

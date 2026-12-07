@@ -321,18 +321,33 @@ pub(crate) struct PopupPresence {
     popup: ElementRef,
     /// A stale frame, timer or exit cannot finish a newer change.
     generation: Stored<u64>,
+    /// The next opening skips the starting look ([`Self::with_at_once`]).
+    at_once: Stored<bool>,
 }
 
 impl PopupPresence {
     /// The presence of a popup that is open while `open` says so, its
     /// part carrying `popup` ([`Self::popup`]).
     pub(crate) fn new(open: impl Fn() -> bool + 'static, looks: StateLooks) -> Self {
+        Self::with_at_once(open, looks, stored(false))
+    }
+
+    /// [`Self::new`], its next opening mounting it in its look at once,
+    /// skipping its starting look, while `at_once` says so (a tooltip the
+    /// pointer shows within the grace period of another:
+    /// [`nsh_core::element::HintReason::Instant`]); the opening clears it.
+    pub(crate) fn with_at_once(
+        open: impl Fn() -> bool + 'static,
+        looks: StateLooks,
+        at_once: Stored<bool>,
+    ) -> Self {
         let presence = Self {
             mounted: signal(false),
             status: signal(Status::Open),
             looks,
             popup: element_ref(),
             generation: stored(0),
+            at_once,
         };
         // Runs again only when it opens or closes (not when what `open`
         // reads changes and it stays as it was): each run is a change, and
@@ -358,7 +373,8 @@ impl PopupPresence {
                 return;
             }
             let generation = self.next_change();
-            let starting = !reduce_motion() && self.looks.has_starting();
+            let at_once = self.at_once.replace(false);
+            let starting = !reduce_motion() && !at_once && self.looks.has_starting();
             self.status.set(if starting {
                 Status::Starting
             } else {
