@@ -194,16 +194,15 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` hangs from the root without passing through a parked
-    /// (`spare` or `left_behind`) virtualized list cell or an unmounted
-    /// overlay / `position: fixed` host. When `require_created` is set, also
-    /// requires every layout node on the path to be created (excluding
-    /// scroll-culled subtrees that have no native view on screen).
-    fn in_live_tree(&self, mut key: Key, require_created: bool) -> bool {
+    /// (`spare` or `left_behind`) virtualized list cell, an uncreated
+    /// scroll-culled layout ancestor, or an unmounted overlay /
+    /// `position: fixed` host.
+    fn in_live_tree(&self, mut key: Key) -> bool {
         while key != super::NO_KEY {
             let node = &self.nodes[key as usize];
             if node.spare
                 || node.left_behind
-                || (require_created && node.layout.is_some() && !node.created)
+                || (node.layout.is_some() && !node.created)
                 || (node.is_overlay() && self.overlay(key).is_none_or(|s| s.host.is_none()))
             {
                 return false;
@@ -229,7 +228,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(id) = target.node()
                     && let Ok(k) = self.key(id)
                     && self.nodes[k as usize].created
-                    && self.in_live_tree(k, true)
+                    && self.in_live_tree(k)
                 {
                     let node_id = self.nodes[k as usize].id;
                     if !targets.contains(&node_id) {
@@ -249,16 +248,9 @@ impl<M: TextEngine> Core<M> {
                 .and_then(|t| self.key(t.node()?).ok())
                 .map(|k| (k, self.nodes[k as usize].id))
         };
-        // Only while it is live on screen: a region keeps an element it took
-        // out until it lets it go, and a virtualized list parks unused rows in
-        // hidden spare / left-behind cells.
-        let active_descendant = named(&r.active_descendant)
-            .filter(|&(k, _)| self.nodes[k as usize].created && self.in_live_tree(k, true))
-            .map(|(_, id)| id);
-        // Describing text is read from the core's own nodes, so a target
-        // outside a scroll viewport (culled / not yet created) still
-        // describes its field; parked list cells and closed overlays do not.
-        let describing = named(&r.described_by).filter(|&(k, _)| self.in_live_tree(k, false));
+        // Only while it is on screen: a region keeps an element it took
+        // out until it lets it go, and its text is no longer there.
+        let describing = named(&r.described_by).filter(|&(k, _)| self.in_tree(k));
         // Once its scroll view has a native scroll view of its own: a
         // culled one is made later, in the batch's next round, which sends
         // it then; a list in its parent's viewport scrolls with that view.
@@ -267,13 +259,13 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[k as usize];
             let scrolls = matches!(node.kind, Kind::Scroll | Kind::List)
                 && node.list.as_ref().is_none_or(|l| !l.parent);
-            (node.created && scrolls && self.in_live_tree(k, true)).then_some(ScrollEdgeElement {
+            (node.created && scrolls && self.in_tree(k)).then_some(ScrollEdgeElement {
                 scroll_view,
                 edge: t.edge,
             })
         });
         Resolved {
-            active_descendant,
+            active_descendant: named(&r.active_descendant).map(|(_, id)| id),
             described_by: describing.map(|(_, id)| id),
             description: r.described_by.as_ref().map(|_| {
                 describing

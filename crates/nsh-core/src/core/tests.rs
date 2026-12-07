@@ -7926,25 +7926,16 @@ fn controls_follow_scroll_culled_and_reclaimed_views() {
         ops.extend(child_view(10 + 2 * i, wrapper, 50.0, &[]));
     }
     ops.push(controls_op(ctrl, &[near_row, far_row]));
-    ops.push(Op::SetProp {
-        id: ctrl,
-        prop: Prop::Accessibility(AccessibilityProp::ActiveDescendant(Some(
-            crate::element::ElementTarget::of_node(far_row),
-        ))),
-    });
     apply(&mut c, ops);
 
     let first = c.commit().unwrap();
     assert!(created_in(&first).contains(&near_row) && !created_in(&first).contains(&far_row));
     assert_eq!(
-        a11y_in(&first, ctrl).map(|a| (a.controls.as_slice(), a.active_descendant)),
-        Some((&[near_row][..], None))
+        a11y_in(&first, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[near_row][..])
     );
 
-    for (y, gone, want, want_active) in [
-        (1900.0, near_row, &[far_row][..], Some(far_row)),
-        (950.0, far_row, &[], None),
-    ] {
+    for (y, gone, want) in [(1900.0, near_row, &[far_row][..]), (950.0, far_row, &[])] {
         c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
         let b = c.commit().unwrap();
         assert!(
@@ -7952,10 +7943,7 @@ fn controls_follow_scroll_culled_and_reclaimed_views() {
                 .iter()
                 .any(|i| matches!(i, MountItem::Delete { id } if *id == gone))
         );
-        assert_eq!(
-            a11y_in(&b, ctrl).map(|a| (a.controls.as_slice(), a.active_descendant)),
-            Some((want, want_active))
-        );
+        assert_eq!(a11y_in(&b, ctrl).map(|a| a.controls.as_slice()), Some(want));
     }
 }
 
@@ -8061,54 +8049,24 @@ fn controls_dedup_and_unrelated_commits_leave_relations_clean() {
 }
 
 #[test]
-fn relations_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() {
-    use AccessibilityProp as A;
-
-    use crate::{OverlayProp as O, element::ElementTarget};
-    let check = |b: &MountBatch, id, ctrls: &[NodeId], act, desc: Option<(NodeId, &str)>| {
+fn controls_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() {
+    use crate::OverlayProp as O;
+    let check = |b: &MountBatch, id, ctrls: &[NodeId]| {
         let a = a11y_in(b, id).expect("ViewProps");
-        assert_eq!((a.controls.as_slice(), a.active_descendant), (ctrls, act));
-        assert_eq!(
-            (a.described_by, a.description.as_deref()),
-            (desc.map(|d| d.0), desc.map(|d| d.1))
-        );
-    };
-    let link = |c: &mut Core<FakeEngine>, id, ctrls: &[NodeId], act, desc, label: &str| {
-        let a = |at, ap| Op::SetProp {
-            id: at,
-            prop: Prop::Accessibility(ap),
-        };
-        apply(
-            c,
-            vec![
-                a(desc, A::Label(Some(label.into()))),
-                controls_op(id, ctrls),
-                a(id, A::ActiveDescendant(Some(ElementTarget::of_node(act)))),
-                a(id, A::DescribedBy(Some(ElementTarget::of_node(desc)))),
-            ],
-        );
+        assert_eq!(a.controls.as_slice(), ctrls);
     };
 
     let mut c = core();
     thousand_rows(&mut c);
-    let (ctrl, r0, r3, r4, dr) = (50, 900, 902, 904, 906);
+    let (ctrl, r0, r3) = (50, 900, 902);
     views(&mut c, &[(ctrl, ROOT_ID, "")]);
     c.commit();
     let (mut next_id, mut cells) = (100, Vec::new());
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
     c.commit();
-    views(
-        &mut c,
-        &[
-            (r0, cells[0], ""),
-            (r3, cells[3], ""),
-            (r4, cells[4], ""),
-            (dr, cells[5], ""),
-        ],
-    );
-    link(&mut c, ctrl, &[r0, r3], r4, dr, "Row 5");
-    let d = Some((dr, "Row 5"));
-    check(&c.commit().unwrap(), ctrl, &[r0, r3], Some(r4), d);
+    views(&mut c, &[(r0, cells[0], ""), (r3, cells[3], "")]);
+    apply(&mut c, vec![controls_op(ctrl, &[r0, r3])]);
+    check(&c.commit().unwrap(), ctrl, &[r0, r3]);
     apply(
         &mut c,
         vec![Op::SetProp {
@@ -8116,7 +8074,7 @@ fn relations_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() 
             prop: Prop::Count(3),
         }],
     );
-    check(&c.commit().unwrap(), ctrl, &[r0], None, None);
+    check(&c.commit().unwrap(), ctrl, &[r0]);
     apply(
         &mut c,
         vec![Op::SetProp {
@@ -8126,10 +8084,10 @@ fn relations_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() 
     );
     c.commit();
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 22);
-    check(&c.commit().unwrap(), ctrl, &[r0, r3], Some(r4), d);
+    check(&c.commit().unwrap(), ctrl, &[r0, r3]);
     let cell0_key = c.key(cells[0]).unwrap();
     c.set_left_behind(cell0_key, true);
-    check(&c.commit().unwrap(), ctrl, &[r3], Some(r4), d);
+    check(&c.commit().unwrap(), ctrl, &[r3]);
     assert!(c.commit().is_none());
 
     let mut c = core();
@@ -8153,12 +8111,11 @@ fn relations_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() 
     ]);
     apply(&mut c, ops);
     views(&mut c, &[(panel, overlay, "")]);
-    link(&mut c, ctrl, &[panel, fixed], fixed, panel, "Hint");
-    let d = Some((panel, "Hint"));
-    check(&c.commit().unwrap(), ctrl, &[panel, fixed], Some(fixed), d);
-    for (open, disp, ctrls, act, desc) in [
-        (false, "none", &[][..], None, None),
-        (true, "flex", &[panel, fixed][..], Some(fixed), d),
+    apply(&mut c, vec![controls_op(ctrl, &[panel, fixed])]);
+    check(&c.commit().unwrap(), ctrl, &[panel, fixed]);
+    for (open, disp, ctrls) in [
+        (false, "none", &[][..]),
+        (true, "flex", &[panel, fixed][..]),
     ] {
         apply(
             &mut c,
@@ -8167,7 +8124,7 @@ fn relations_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() 
                 style_op(section, &[("display", StyleValue::Str(disp))]),
             ],
         );
-        check(&c.commit().unwrap(), ctrl, ctrls, act, desc);
+        check(&c.commit().unwrap(), ctrl, ctrls);
     }
     assert!(c.commit().is_none());
 }
@@ -8536,53 +8493,6 @@ fn accessibility_described_by_a_hidden_line_still_describes() {
     assert_eq!(
         described_in(&batch, 2),
         Some((Some("Enter a name.".into()), Some(4)))
-    );
-}
-
-#[test]
-fn accessibility_described_by_survives_scroll_culled_target() {
-    use crate::element::ElementTarget;
-    let mut c = core();
-    let (scroll, spacer, help, field) = (2, 4, 6, 8);
-    let mut ops = vec![
-        Op::Create {
-            id: field,
-            tag: Tag::View,
-        },
-        Op::Insert {
-            parent: ROOT_ID,
-            child: field,
-            before: None,
-        },
-        Op::Create {
-            id: scroll,
-            tag: Tag::Scroll,
-        },
-        Op::Insert {
-            parent: ROOT_ID,
-            child: scroll,
-            before: None,
-        },
-        style_op(scroll, &[("height", StyleValue::Number(100.0))]),
-    ];
-    ops.extend(child_view(spacer, scroll, 2000.0, &[]));
-    ops.extend(child_view(help, scroll, 50.0, &[]));
-    ops.push(Op::SetProp {
-        id: help,
-        prop: Prop::Accessibility(AccessibilityProp::Label(Some("Use 8+ characters".into()))),
-    });
-    ops.push(Op::SetProp {
-        id: field,
-        prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
-            ElementTarget::of_node(help),
-        ))),
-    });
-    apply(&mut c, ops);
-    let batch = c.commit().unwrap();
-    assert!(!created_in(&batch).contains(&help));
-    assert_eq!(
-        described_in(&batch, field),
-        Some((Some("Use 8+ characters".into()), Some(help)))
     );
 }
 

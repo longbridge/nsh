@@ -300,10 +300,7 @@ mod tests {
         let mut tr = state.tr();
         tr.insert_text("!", Some(9), Some(9));
         let after = set.map(&tr.mapping, tr.doc());
-        assert!(
-            after.ptr_eq(&set),
-            "typing at the end of the last one moves none"
-        );
+        assert!(after.ptr_eq(&set), "typing at the end of the last one moves none");
 
         let mut tr = state.tr();
         tr.insert_text("!", Some(4), Some(4));
@@ -312,9 +309,6 @@ mod tests {
         let ranges: Vec<_> = after.iter().map(|d| (d.from, d.to)).collect();
         assert_eq!(ranges, [(1, 4), (7, 10)]);
         assert_ne!(after, set);
-        assert_eq!(
-            after,
-            DecorationSet::create(tr.doc(), after.iter().cloned().collect())
-        );
+        assert_eq!(after, DecorationSet::create(tr.doc(), after.iter().cloned().collect()));
     }
 }

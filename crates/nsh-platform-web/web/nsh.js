@@ -2060,7 +2060,6 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
-    this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
     root._events = new Set();
@@ -2610,13 +2609,11 @@ class Player {
     // selection JS set with it in the batch is stale too (its offsets are
     // for the text JS had, not for what the user typed since).
     this.staleValues = null;
-    this.deletedIds = null;
     for (const item of batch) {
       const handler = this[`op_${item[0]}`];
       if (handler) handler.call(this, item);
     }
     this.staleValues = null;
-    this.deletedIds = null;
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -2669,7 +2666,7 @@ class Player {
     const pending = this.relating;
     this.relating = null;
     for (const el of pending) {
-      if (el._id != null && this.view(el._id) !== el) continue;
+      if (el.isConnected === false) continue;
       const p = el._props ?? {};
       // The element that keeps the focus: an input's field.
       const focused = el._field ?? el;
@@ -2812,8 +2809,6 @@ class Player {
     if (kind === "stack") el.classList.add("nsh-clip");
     if (this.layoutAnimation?.create) this.appearing.push(el);
     this.views.set(id, el);
-    const prevId = this.deletedIds?.get(id);
-    if (prevId) el.id = prevId;
   }
 
   op_i([, parentId, childId, beforeId]) {
@@ -2947,10 +2942,6 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     this.views.delete(id);
-    if (el.id) {
-      (this.deletedIds ??= new Map()).set(id, el.id);
-      el.removeAttribute("id");
-    }
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);

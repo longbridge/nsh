@@ -2365,8 +2365,8 @@ mod typed_key_tests {
     #[test]
     fn a_printable_key_goes_to_the_bindings_of_typed_characters() {
         let any = Keystroke::parse_with("a", false).unwrap();
-        let table =
-            Keymap::new(vec![]).with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
+        let table = Keymap::new(vec![])
+            .with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
         // Shift's capital and another layout's letters, in their case.
         assert_eq!(typed_match(&table, "A", 4, 0, false, false), 9.0);
         assert_eq!(typed_match(&table, "é", 0, 0, false, false), 9.0);

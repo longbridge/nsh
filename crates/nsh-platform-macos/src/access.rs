@@ -691,49 +691,16 @@ fn worth_reading(text: &str, said: &[String], gone: &[String]) -> bool {
 /// Whether `view` is in a window with nothing around it hidden from
 /// VoiceOver.
 fn is_shown(view: &NshView) -> bool {
-    let host = hosting(view.ns());
-    if host.window().is_none() || host.isHiddenOrHasHiddenAncestor() {
+    if view.ns().window().is_none() {
         return false;
     }
     let mut at = Some(view.clone());
     while let Some(v) = at {
-        if v.try_state().is_some_and(|s| {
-            s.access
-                .spec
-                .as_deref()
-                .map_or(s.props.accessibility.hidden || s.style.hidden, |spec| {
-                    spec.hidden
-                })
-        }) {
+        if v.try_state()
+            .is_some_and(|s| s.access.spec.as_deref().is_some_and(|spec| spec.hidden))
+        {
             return false;
         }
-        at = v.parent_view();
-    }
-    true
-}
-
-/// Whether `view` is visible and reachable in AppKit's accessibility tree.
-fn is_exposed(view: &NshView) -> bool {
-    if !is_shown(view) {
-        return false;
-    }
-    let Some(content) = view.try_state().map(|s| is_content(&s)) else {
-        return false;
-    };
-    if !content {
-        return true;
-    }
-    let mut at = view.parent_view();
-    while let Some(v) = at {
-        let Some(s) = v.try_state() else {
-            return false;
-        };
-        match reached(&s) {
-            Reached::Controls | Reached::None => return false,
-            Reached::All if s.access.ax.element && !is_content(&s) => return true,
-            Reached::All => {}
-        }
-        drop(s);
         at = v.parent_view();
     }
     true
@@ -776,14 +743,9 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
     new.role == Ax::Alert && !new.hidden && old.is_none_or(|o| o.role != Ax::Alert || o.hidden)
 }
 
-/// A view was created: it is no element until its props say so, except a
-/// scroll view which is an `AXScrollArea` even without explicit `ViewProps`.
+/// A view was created: it is no element until its props say so.
 pub(crate) fn created(view: &NshView) {
-    if view.kind() == ViewKind::Scroll {
-        update(view);
-    } else {
-        view.ns().setAccessibilityElement(false);
-    }
+    view.ns().setAccessibilityElement(false);
 }
 
 /// The view's props changed.
@@ -809,66 +771,32 @@ fn named(view: &NshView, id: Option<nsh_core::NodeId>) -> Option<NshView> {
     mounter.views.get(&id?).cloned()
 }
 
-/// `view`'s exposed AppKit accessibility element as an `NSObject`, or `None`
-/// when hidden, folded into a grouping ancestor, or not an element itself.
-fn accessible_object(view: &NshView) -> Option<Retained<AnyObject>> {
-    if !is_exposed(view) {
-        return None;
-    }
-    let element = if view
-        .try_state()
-        .is_some_and(|s| editor_owns_accessibility(&s))
-    {
-        let el = crate::text_input::accessibility_element(view);
-        if std::ptr::eq(&*el, view.ns())
-            || el.window().is_none()
-            || el.isHiddenOrHasHiddenAncestor()
-        {
-            return None;
-        }
-        if let Some(cell) = el
-            .downcast_ref::<objc2_app_kit::NSControl>()
-            .and_then(|c| c.cell())
-        {
-            return Some(Retained::into_super(cell).into());
-        }
-        el
-    } else if view.ns().isAccessibilityElement() {
-        view.ns().retain()
-    } else {
-        return None;
-    };
-    Some(Retained::into_super(Retained::into_super(
-        Retained::into_super(element),
-    )))
-}
-
 /// The view that is active inside `view` while it keeps the focus
 /// (`accessibilityActiveDescendant`): its `AXSelectedChildren`, as WebKit
 /// and Chromium answer for an ARIA active descendant.
 pub(crate) fn active_descendant(view: &NshView) -> Option<Retained<AnyObject>> {
     let id = view.try_state()?.props.accessibility.active_descendant;
-    named(view, id).as_ref().and_then(accessible_object)
+    named(view, id)
+        .map(|v| Retained::into_super(Retained::into_super(Retained::into_super(v.ns().retain()))))
 }
 
-/// The exposed AppKit elements `view` controls (`accessibilityControls`),
-/// matching whether the outer view (`for_editor = false`) or inner input
-/// editor (`for_editor = true`) owns its accessibility semantics.
-pub(crate) fn controlled(view: &NshView, for_editor: bool) -> Option<Retained<NSArray>> {
+/// The views whose content `view` controls (`accessibilityControls`), in
+/// declaration order: its `AXLinkedUIElements`, as WebKit gives ARIA's
+/// `aria-controls`.
+pub(crate) fn controlled(view: &NshView) -> Option<Retained<NSArray>> {
     let state = view.try_state()?;
-    if editor_owns_accessibility(&state) != for_editor {
+    let controls = &state.props.accessibility.controls;
+    if controls.is_empty() {
         return None;
     }
     let surface = view.surface()?;
     let mounter = surface.mounter.try_borrow().ok()?;
-    let views: Vec<_> = state
-        .props
-        .accessibility
-        .controls
+    let elements: Vec<Retained<AnyObject>> = controls
         .iter()
-        .filter_map(|id| mounter.views.get(id).and_then(accessible_object))
+        .filter_map(|id| mounter.views.get(id))
+        .map(|v| Retained::into_super(Retained::into_super(Retained::into_super(v.ns().retain()))))
         .collect();
-    (!views.is_empty()).then(|| NSArray::from_retained_slice(&views))
+    (!elements.is_empty()).then(|| NSArray::from_retained_slice(&elements))
 }
 
 /// What an input's editor answers as the element of the input
@@ -890,22 +818,16 @@ pub(crate) struct EditorField {
 /// `<input>` is; the input view is no element of its own ([`base_role`]).
 pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
     let s = view.try_state()?;
-    if !editor_owns_accessibility(&s) {
+    let a = &s.props.accessibility;
+    if s.kind != ViewKind::Input || !editor_is_element(a.role) {
         return None;
     }
-    let a = &s.props.accessibility;
     Some(EditorField {
         label: a.label.clone(),
         help: a.help_text(None),
         disabled: a.state.disabled,
         invalid: a.state.invalid,
     })
-}
-
-/// Whether `s` is an input whose inner editor carries its accessibility
-/// semantics rather than the outer [`NshView`].
-fn editor_owns_accessibility(s: &ViewState) -> bool {
-    s.kind == ViewKind::Input && editor_is_element(s.props.accessibility.role)
 }
 
 /// Whether an input with `role` is exposed through its editor
@@ -920,6 +842,8 @@ pub(crate) struct ComboboxField {
     pub(crate) expanded: bool,
     /// Its active descendant.
     pub(crate) active: Option<Retained<AnyObject>>,
+    /// The views it controls.
+    pub(crate) controls: Option<Retained<NSArray>>,
 }
 
 /// An input that is a combo box (`role="combobox"`): its field, which
@@ -937,6 +861,7 @@ pub(crate) fn combobox_field(view: &NshView) -> Option<ComboboxField> {
     Some(ComboboxField {
         expanded,
         active: active_descendant(view),
+        controls: controlled(view),
     })
 }
 
