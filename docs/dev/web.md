@@ -1059,6 +1059,16 @@ browsers' touches into what phones report:
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
+- **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
+  include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
+  `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
+  page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
+  Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
+  yields no acceptable link (comment-only, `javascript:`, `ftp:`), no `onFileDrop` fires and an entered destination
+  hears `onFileDragLeave`. `browser/events.rs` carries `links` on every file drag/drop event and prepends `uris`'
+  name-derived MIME types before `files`' types on `FileContents`, matching `nsh-js`.
 - **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
   CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
   and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show

@@ -2852,6 +2852,62 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     }
 }
 
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
+
+    use crate::chrome::{Action, LocalItem};
+    crate::chrome::close_edit_menu(surface);
+    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+        .into_iter()
+        .filter(|a| actions.contains(a))
+        .map(|a| {
+            let role = match a {
+                A::Cut => MenuRole::Cut,
+                A::Copy => MenuRole::Copy,
+                A::Paste => MenuRole::Paste,
+                _ => MenuRole::SelectAll,
+            };
+            let target = view.clone();
+            let action: Action = Rc::new(move |s: &Rc<Surface>| {
+                if a == A::Paste {
+                    if let Some(input) = input_of(&target) {
+                        paste(s, &target, &input);
+                    }
+                    return;
+                }
+                s.event(
+                    target.state().id,
+                    EventKind::EditAction,
+                    EventPayload::Map(vec![("action", PayloadValue::Str(a.js_name().into()))]),
+                );
+            });
+            LocalItem::Item {
+                role: Some(role),
+                label: String::new(),
+                enabled: true,
+                action,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    // The menus are placed from the main window; an app window is a
+    // top-level window of its own.
+    let at = crate::keyboard::in_main_window(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
+    crate::chrome::popup_edit_menu(surface, items, at);
+}
+
 /// A right click on field `view`, or the Menu key or Shift+F10 in it: it
 /// takes the focus (keeping its selection) and shows Windows' edit menu,
 /// each item RichEdit's own command, at `at` (in the window's points) or

@@ -1776,3 +1776,117 @@ fn changing_inline_mode_invalidates_cached_inline_highlights() {
     assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
     assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
 }
+
+/// A scroll the ref asks for once the view mounts, before its first layout
+/// (an app's effect on the ref), applies once the view has a size, as the
+/// same call made later does: `scrollToFile` and `goToHunk` alike, with
+/// soft wrap changing the rows' heights at that layout.
+#[test]
+fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
+    #[derive(Clone, PartialEq, Props)]
+    struct EarlyProps {
+        /// 0: `scrollToFile("d.txt")`, 1: `goToHunk(3)`.
+        call: u32,
+        /// The call is made as the view mounts, else only on a press.
+        early: bool,
+    }
+
+    #[component]
+    fn Early(props: EarlyProps) -> impl IntoElement {
+        let long = "x".repeat(180);
+        let mut patch = String::new();
+        for name in ["a", "b", "c", "d"] {
+            patch.push_str(&format!(
+                "diff --git a/{name}.txt b/{name}.txt\n--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1,1 +1,30 @@\n-{long}\n"
+            ));
+            for i in 0..30 {
+                patch.push_str(&format!("+{name}-line-{i}\n"));
+            }
+        }
+        let offset = signal(String::from("-"));
+        let dv = component_ref::<DiffView>();
+        let call = props.call;
+        let jump = move || {
+            let Some(api) = dv.api::<DiffViewApi>() else {
+                return;
+            };
+            match call {
+                0 => api.scroll_to_file("d.txt".to_string()),
+                _ => api.go_to_hunk(3),
+            }
+        };
+        if props.early {
+            nsh_core::element::after_render(jump);
+        }
+        view()
+            .w(px(390.0))
+            .h(px(260.0))
+            .child(text(move || format!("Offset {}", offset.get())))
+            .child(
+                view()
+                    .test_id("read")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = dv.api::<DiffViewApi>() {
+                            offset.set(format!("{}", api.scroll_offset().y.0));
+                        }
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("jump")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(jump),
+            )
+            .child(
+                view().w(px(390.0)).h(px(200.0)).child(
+                    diff_view()
+                        .component_ref(&dv)
+                        .patch(patch)
+                        .layout(DiffLayout::Unified)
+                        .soft_wrap(true)
+                        .size_full(),
+                ),
+            )
+    }
+
+    let start = |call: u32, early: bool| {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(390.0), px(260.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Early>(move || {
+                EarlyProps { call, early }
+            }))
+        })
+        .expect("starts");
+        see(&mut app, "Offset -");
+        app.wait(std::time::Duration::from_millis(600)).unwrap();
+        app
+    };
+    let read = |app: &mut Headless| -> f32 {
+        app.press("id:read").unwrap();
+        app.screen()
+            .texts()
+            .iter()
+            .find_map(|t| t.trim().strip_prefix("Offset ")?.parse().ok())
+            .expect("the offset reads")
+    };
+
+    for call in 0..2u32 {
+        // Where the same jump made after layout goes.
+        let mut late = start(call, false);
+        assert_eq!(read(&mut late), 0.0);
+        late.press("id:jump").unwrap();
+        late.wait(std::time::Duration::from_millis(600)).unwrap();
+        let expected = read(&mut late);
+        assert!(expected > 0.0, "call {call}: the late jump scrolled");
+
+        let mut app = start(call, true);
+        let y = read(&mut app);
+        assert!(
+            (y - expected).abs() < 1.0,
+            "call {call}: the early jump went where the late one does ({expected}), got {y}"
+        );
+    }
+}

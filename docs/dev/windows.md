@@ -688,15 +688,30 @@ features (`OleInitialize`); the standalone runner already does so. Registration
 ends when the last destination disappears or the surface stops.
 
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
-for `onFileDragEnter`. Moves between destinations reuse it. Enter and
-over callbacks convert screen pixels to client points and use retained view hit
-testing, stopping at a modal root. Eligible targets advertise Copy. Drop reads
-the local file list in native order and converts absolute paths to escaped file
-URLs, then releases the storage medium with `ReleaseStgMedium`; the drop
-event carries the drop point converted as the over callbacks do (client
-points, `pagePosition`, `EventPayload::FileDropAt`). Leave, drop,
-disablement and deletion clear the active destination. Applications decide what
-to do with the URLs; receiving a drop does not itself open or transfer a file.
+for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
+to render at entry and reporting no URL while `CF_HDROP` is offered. Moves
+between destinations reuse the retained offer. When `CF_HDROP` is not offered
+at entry, or yields no local file at drop, `DragEnter` and `Drop` read
+`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) and fall
+back to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
+bounded to `MAX_URL_LEN` characters plus NUL and filtered through
+`nsh_core::platform::web_link` (only absolute `http:`/`https:` URLs with a
+host; plain-text formats are ignored and an unreadable or rejected URL does not
+accept the drag). The URL format carries no per-item association with
+`CF_HDROP`, so a drag with local files delivers only the files (covering a
+browser dragging an image as a temporary file plus its URL); NSH does not read
+`FILEDESCRIPTOR`/`FILECONTENTS` on Windows, so an image a browser offers only
+as file contents plus its URL arrives as its link. Enter and over callbacks
+convert screen pixels to client points and use retained view hit testing,
+stopping at a modal root. Eligible targets advertise Copy for either files or a
+web link. Drop reads the local file list in native order and converts absolute
+paths to escaped file URLs, or reads the web link, releasing the storage medium
+with `ReleaseStgMedium`; local-only drags keep `EventPayload::FileDrop` /
+`EventPayload::FileDropAt`, while drags with links send
+`EventPayload::FileContents` with `links` (and `pagePosition` on drop). Leave,
+drop, disablement and deletion clear the active destination. Applications
+decide what to do with the URLs; receiving a drop does not itself open or
+transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories
