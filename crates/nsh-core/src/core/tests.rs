@@ -59105,21 +59105,40 @@ mod live_row_reorders {
         );
 
         let keys: Vec<u32> = (1..160).chain([0]).collect();
+        c.components.reorder_batch_plans.set(0);
         update(&mut c, &keys, &mut replay, &mut names);
-        assert_eq!(c.components.reorder_batch_plans.get(), 1);
-        let expected: Vec<NodeId> = initial[1..].iter().copied().chain([initial[0]]).collect();
-        assert_eq!(logical_children(&c, parent), expected);
+        let shifted: Vec<NodeId> = initial[1..].iter().copied().chain([initial[0]]).collect();
+        // Shifting the rows up brings the culled placeholder after the
+        // near range into it: the next round makes its row in the same
+        // slot (#4670) and places it with a plan of its own. Every other
+        // row, culled or not, keeps its node.
+        let expected = logical_children(&c, parent);
+        let mut made = 0;
+        for (&now, &before) in expected.iter().zip(&shifted) {
+            if now != before {
+                assert!(
+                    !initial.contains(&now) && c.key(before).is_err(),
+                    "only a placeholder is replaced, by its row"
+                );
+                made += 1;
+            }
+        }
+        assert!(made <= 1, "one placeholder comes into the near range");
+        assert_eq!(
+            c.components.reorder_batch_plans.get(),
+            1 + made,
+            "the culled keepers do not split the reorder into more batches"
+        );
         assert_eq!(layout_children(&c, parent), expected);
-        let created_order = |replay: &NativeReplay| {
-            expected
-                .iter()
-                .copied()
+        let created_order = |c: &Core<FakeEngine>, replay: &NativeReplay| {
+            logical_children(c, parent)
+                .into_iter()
                 .filter(|id| replay.created.contains(id))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             replay.children(parent),
-            created_order(&replay),
+            created_order(&c, &replay),
             "the native order of the created rows follows the logical order"
         );
 
@@ -59133,13 +59152,16 @@ mod live_row_reorders {
             replay.apply(&batch.items);
             note_test_ids(&mut names, &batch.items);
         }
+        // Row 159 moved up one slot; its placeholder gives way to the row.
+        let row159_now = logical_children(&c, parent)[158];
         assert!(
-            replay.created.contains(&row159),
+            replay.created.contains(&row159_now),
             "scrolling down creates the culled keeper"
         );
+        assert_ne!(row159_now, row159, "the placeholder was replaced");
         assert_eq!(
             replay.children(parent),
-            created_order(&replay),
+            created_order(&c, &replay),
             "a keeper created later joins at its logical place"
         );
     }
