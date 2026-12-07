@@ -4560,7 +4560,7 @@ opt-level = \"s\"
         if let Some(triple) = triple {
             cmd.args(["--target", triple]);
             if triple == "wasm32-unknown-unknown" {
-                crate::runtime::web_build_flags(&mut cmd);
+                crate::runtime::web_build_flags(&mut cmd, &workspace.join("Cargo.toml"));
             }
         }
         if let Some(profile) = profile {

@@ -502,7 +502,7 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
             .args(features)
             .args(["--target", WASM])
             .current_dir(root);
-        web_build_flags(&mut command);
+        web_build_flags(&mut command, &root.join("Cargo.toml"));
         // The C code of the dependencies (zstd) needs an `ar` that knows
         // WebAssembly objects.
         let ar = format!("AR_{}", WASM.replace('-', "_"));
@@ -923,16 +923,80 @@ fn note_build_outside_checkout(bin: &Path) {
 
 /// Selects the browser entropy provider for all dependencies of a web build.
 /// Cargo config arrays merge, preserving the workspace's stack link argument.
-pub(crate) fn web_build_flags(command: &mut Command) {
+/// getrandom 0.4's `wasm_js` feature selects its own backend, and forcing
+/// `custom` beside it does not compile (getrandom 0.4.3, E0599 in
+/// `Error::WEB_CRYPTO`), so a graph that enables the feature keeps it.
+pub(crate) fn web_build_flags(command: &mut Command, manifest: &Path) {
     append_web_flags(
         command,
         env::var_os("CARGO_ENCODED_RUSTFLAGS"),
         env::var_os("RUSTFLAGS")
             .or_else(|| env::var_os("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")),
+        !getrandom_uses_wasm_js(manifest),
     );
 }
 
-fn append_web_flags(command: &mut Command, encoded: Option<OsString>, plain: Option<OsString>) {
+/// Whether the resolved graph of `manifest` enables getrandom 0.4's
+/// `wasm_js` backend.
+fn getrandom_uses_wasm_js(manifest: &Path) -> bool {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let Ok(output) = Command::new(cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            "wasm32-unknown-unknown",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && serde_json::from_slice(&output.stdout).is_ok_and(|metadata| getrandom_wasm_js(&metadata))
+}
+
+/// [`getrandom_uses_wasm_js`] for `cargo metadata`'s output. Only 0.4 needs
+/// this: 0.3's custom backend compiles with the feature enabled.
+fn getrandom_wasm_js(metadata: &serde_json::Value) -> bool {
+    let mut packages = metadata["packages"].as_array().into_iter().flatten();
+    let nodes = metadata["resolve"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    packages.any(|package| {
+        package["name"].as_str() == Some("getrandom")
+            && package["version"]
+                .as_str()
+                .is_some_and(|version| version.starts_with("0.4."))
+            && nodes.clone().any(|node| {
+                node["id"] == package["id"]
+                    && node["features"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|feature| feature.as_str() == Some("wasm_js"))
+            })
+    })
+}
+
+fn append_web_flags(
+    command: &mut Command,
+    encoded: Option<OsString>,
+    plain: Option<OsString>,
+    custom: bool,
+) {
+    if !custom {
+        // Environment flags override Cargo config. An empty encoded value
+        // keeps a checkout's target rustflags (which carry `custom`) out of
+        // a generated app workspace built from it.
+        if encoded.is_none() && plain.is_none() {
+            command.env("CARGO_ENCODED_RUSTFLAGS", "");
+        }
+        return;
+    }
     // Environment flags override Cargo config, so append there when present.
     if let Some(mut flags) = encoded {
         if !flags.is_empty() {
@@ -1441,6 +1505,7 @@ mod tests {
                 &mut command,
                 encoded.map(OsString::from),
                 plain.map(OsString::from),
+                true,
             );
             assert_eq!(
                 command
@@ -1453,11 +1518,87 @@ mod tests {
             );
         }
         let mut command = Command::new("cargo");
-        super::append_web_flags(&mut command, None, None);
+        super::append_web_flags(&mut command, None, None, true);
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args[0], "--config");
         assert!(args[1].to_str().unwrap().contains("getrandom_backend"));
         assert!(command.get_envs().next().is_none());
+    }
+
+    /// getrandom 0.4.3's `custom` backend and `wasm_js` feature do not
+    /// compile together (E0599 in `Error::WEB_CRYPTO`), so a graph that
+    /// enables the feature must not have `custom` forced on it.
+    #[test]
+    fn web_entropy_leaves_getrandom_0_4_s_wasm_js_backend_alone() {
+        use std::{ffi::OsString, process::Command};
+
+        use serde_json::json;
+
+        let metadata = json!({
+            "packages": [
+                { "id": "getrandom@0.3.4", "name": "getrandom", "version": "0.3.4" },
+                { "id": "getrandom@0.4.3", "name": "getrandom", "version": "0.4.3" },
+            ],
+            "resolve": { "nodes": [
+                { "id": "getrandom@0.3.4", "features": ["wasm_js"] },
+                { "id": "getrandom@0.4.3", "features": ["wasm_js"] },
+            ] },
+        });
+        assert!(super::getrandom_wasm_js(&metadata));
+
+        // 0.3's custom backend compiles with the feature, so it does not
+        // need the flag left out.
+        let only_three = json!({
+            "packages": [
+                { "id": "getrandom@0.3.4", "name": "getrandom", "version": "0.3.4" },
+            ],
+            "resolve": { "nodes": [
+                { "id": "getrandom@0.3.4", "features": ["wasm_js"] },
+            ] },
+        });
+        assert!(!super::getrandom_wasm_js(&only_three));
+
+        // Without the feature, nsh's custom backend is still the provider.
+        let without = json!({
+            "packages": [
+                { "id": "getrandom@0.4.3", "name": "getrandom", "version": "0.4.3" },
+            ],
+            "resolve": { "nodes": [
+                { "id": "getrandom@0.4.3", "features": [] },
+            ] },
+        });
+        assert!(!super::getrandom_wasm_js(&without));
+
+        // No flag, and an empty encoded value keeps a checkout's target
+        // rustflags from forcing `custom` into the generated workspace.
+        let mut command = Command::new("cargo");
+        super::append_web_flags(&mut command, None, None, false);
+        assert!(command.get_args().next().is_none());
+        let encoded = command
+            .get_envs()
+            .find(|(name, _)| *name == "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(encoded.unwrap().1.unwrap(), "");
+
+        // What the caller set itself is kept, without `custom`: the child
+        // inherits it, so the command sets no flag of its own.
+        for (encoded, plain, key) in [
+            (
+                Some("-C link-arg=-zstack-size=8388608"),
+                None,
+                "CARGO_ENCODED_RUSTFLAGS",
+            ),
+            (None, Some("-C link-arg=-zstack-size=8388608"), "RUSTFLAGS"),
+        ] {
+            let mut command = Command::new("cargo");
+            super::append_web_flags(
+                &mut command,
+                encoded.map(OsString::from),
+                plain.map(OsString::from),
+                false,
+            );
+            assert!(command.get_envs().find(|(name, _)| *name == key).is_none());
+            assert!(command.get_args().next().is_none());
+        }
     }
 
     #[test]
