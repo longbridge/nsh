@@ -120,6 +120,10 @@ const ARIA_ROLES = {
   dropdownlist: "combobox",
 };
 
+/** The roles ARIA allows `aria-valuenow`, `aria-valuetext`, `aria-valuemin`
+ * and `aria-valuemax` on (ARIA 1.2, range widgets). */
+const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter"]);
+
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
   const next = value == null || value === false ? null : String(value);
@@ -793,23 +797,47 @@ function classSheet(id) {
 const RUNTIME_SHEET = Symbol.for("nsh.runtimeSheet");
 
 
+/** The `font` a run style's CSS starts with (`font:…;`, as the engine
+ * writes it): the CSS font the engine measured the run in, by which
+ * `metrics` keeps its ascent. Family names are in double quotes (`\`
+ * escaping) and may hold a `;`. Null for none. */
+function cssFont(text) {
+  if (!text?.startsWith("font:")) return null;
+  let quoted = false;
+  for (let i = 5; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (quoted) {
+      if (c === 92) i++;
+      else if (c === 34) quoted = false;
+    } else if (c === 34) {
+      quoted = true;
+    } else if (c === 59) {
+      return text.slice(5, i).trim() || null;
+    }
+  }
+  return text.slice(5).trim() || null;
+}
+
+/** The CSS font of run style class `name`; null for none. Read from the
+ * class's text, not its rule: the browser writes a rule's `font` its own
+ * way (with the run's line height in it, `400` left out, or empty beside
+ * `font-variant-numeric`), which is not the font the engine measured. */
+function runFont(name) {
+  return name ? cssFont(CLASSES.texts.get(name)) : null;
+}
+
 /** Adds (or, for a view's own rule, replaces) class `name` with `text`.
  * The class is doubled: it wins over the runtime's rules of a class and a
  * pseudo-class (`.nsh-v:focus`), as inline styles did. */
-/** The CSS font of run style class `name` (its `font` and the longhands a
- * `font` shorthand cannot say, as `font-variant-numeric`, leave its
- * `font` empty); null for none. */
-function runFont(name) {
-  const style = name && CLASSES.rules.get(name)?.style;
-  if (!style?.fontFamily) return null;
-  return style.font || `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-}
-
 function defineClass(name, text, replace, weight = 2) {
   const rule = CLASSES.rules.get(name);
   if (rule) {
-    if (replace) rule.style.cssText = text;
-    else if (CLASSES.texts.get(name) !== text) console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
+    if (replace) {
+      rule.style.cssText = text;
+      CLASSES.texts.set(name, text);
+    } else if (CLASSES.texts.get(name) !== text) {
+      console.warn(`[nsh] two styles named ${name}:`, CLASSES.texts.get(name), text);
+    }
     return;
   }
   const sheet = classSheet(replace ? "nsh-own" : "nsh-classes");
@@ -2068,48 +2096,73 @@ class Player {
   metrics(font) {
     let m = this.metricsCache.get(font);
     if (!m) {
-      this.measure.font = font;
-      const t = this.measure.measureText("Hg");
-      const x = this.measure.measureText("x");
-      // Ascent and descent as the DOM draws a run (`.nsh-run`: absolutely
-      // placed, `font` shorthand, so `line-height: normal`): where its
-      // baseline falls in its box. Canvas rounds its font box to whole
-      // pixels (Chrome), each font its own way, which put runs of two fonts
-      // on one line up to a pixel and a half apart on a phone.
-      const dom = this.domMetrics(font);
-      m = dom
-        ? [dom[0], dom[1], x.actualBoundingBoxAscent ?? 0]
-        : [t.fontBoundingBoxAscent ?? 0, t.fontBoundingBoxDescent ?? 0, x.actualBoundingBoxAscent ?? 0];
+      m = this.fontMetrics(font, this.domMetrics(font));
       this.metricsCache.set(font, m);
     }
     return m;
   }
 
+  /** `[ascent, descent, x-height]` of `font`, the ascent and descent as
+   * the DOM lays a run out (`dom`, from `domMetrics`), or canvas's
+   * without them. */
+  fontMetrics(font, dom) {
+    this.measure.font = font;
+    const x = this.measure.measureText("x");
+    // Ascent and descent as the DOM draws a run (`.nsh-run`: absolutely
+    // placed, `font` shorthand, so `line-height: normal`): where its
+    // baseline falls in its box. Canvas rounds its font box to whole
+    // pixels (Chrome), each font its own way, which put runs of two fonts
+    // on one line up to a pixel and a half apart on a phone.
+    if (dom) return [dom[0], dom[1], x.actualBoundingBoxAscent ?? 0];
+    const t = this.measure.measureText("Hg");
+    return [t.fontBoundingBoxAscent ?? 0, t.fontBoundingBoxDescent ?? 0, x.actualBoundingBoxAscent ?? 0];
+  }
+
   /** `[ascent, descent]` of a run in `font` as the DOM lays it out, or
    * null without a document to measure in. */
   domMetrics(font) {
+    const [height, ascent] = this.probeRuns([[font, 0]])?.[0] ?? [];
+    return height > 0 ? [ascent, height - ascent] : null;
+  }
+
+  /**
+   * Lays out a probe run (`.nsh-run`, "Hg") for each `[font, height]` of
+   * `lines`, in `font` with `line-height` `height` (0: the font's own,
+   * `normal`), all in one layout, and gives each one's `[height, baseline]`:
+   * its box's height and how far below its top its baseline is. Null
+   * without a document to measure in. The probes are contained: laying
+   * them out lays out nothing else of a page laid out already.
+   */
+  probeRuns(lines) {
     if (typeof document === "undefined" || !document.body) return null;
-    let probe = this.metricsProbe;
-    if (!probe || !probe.box.isConnected) {
-      const box = document.createElement("div");
+    let box = this.metricsProbe;
+    if (!box?.isConnected) {
+      box = this.metricsProbe = document.createElement("div");
       box.setAttribute("aria-hidden", "true");
-      box.style.cssText = "position:absolute;left:-10000px;top:0;visibility:hidden;pointer-events:none";
+      box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
+        + "visibility:hidden;pointer-events:none;contain:strict";
+      document.body.append(box);
+    }
+    const runs = lines.map(([font, height]) => {
       const run = document.createElement("span");
       run.className = "nsh-run";
       run.style.cssText = "left:0;top:0";
-      run.textContent = "Hg";
+      // `font` sets the line height too: the height after it.
+      run.style.font = font;
+      if (height) run.style.lineHeight = `${height}px`;
       const mark = document.createElement("i");
       mark.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
-      run.append(mark);
+      run.append("Hg", mark);
       box.append(run);
-      document.body.append(box);
-      probe = this.metricsProbe = { box, run, mark };
-    }
-    probe.run.style.font = font;
-    const top = probe.run.getBoundingClientRect();
-    const ascent = probe.mark.getBoundingClientRect().top - top.top;
-    if (!(top.height > 0)) return null;
-    return [ascent, top.height - ascent];
+      return run;
+    });
+    // Reads only: the first lays the probes out, the others read that layout.
+    const measured = runs.map((run) => {
+      const top = run.getBoundingClientRect();
+      return [top.height, run.lastChild.getBoundingClientRect().top - top.top];
+    });
+    for (const run of runs) run.remove();
+    return measured;
   }
 
   /**
@@ -2117,21 +2170,75 @@ class Player {
    * (points) has its baseline, as the DOM lays it out (half-leading around
    * the font's own ascent and descent, snapped as the browser snaps it);
    * null without a document to measure in. Kept per font and height:
-   * texts have few of either.
+   * texts have few of either. A batch measures those of its runs before it
+   * changes the page (`measureBatchBaselines`); this measures one it did not.
    */
   lineBaseline(font, height) {
     const key = `${height}|${font}`;
+    if (!this.lineBaselines?.has(key)) this.measureLineBaselines([[font, height]]);
+    return this.lineBaselines.get(key);
+  }
+
+  /**
+   * Measures the baselines (`lineBaseline`) of `lines`, `[font, height]`
+   * pairs, in one probe layout, beside a run in each font at its own
+   * height: a font that lays out at no height has none, and `metrics`
+   * keeps its ascent and descent (as `domMetrics` measures them).
+   */
+  measureLineBaselines(lines) {
     const cache = (this.lineBaselines ??= new Map());
-    if (cache.has(key)) return cache.get(key);
-    let baseline = null;
-    if (this.domMetrics(font)) {
-      const { run, mark } = this.metricsProbe;
-      run.style.lineHeight = `${height}px`;
-      baseline = mark.getBoundingClientRect().top - run.getBoundingClientRect().top;
-      run.style.lineHeight = "";
+    const fonts = [...new Set(lines.map(([font]) => font))];
+    const measured = this.probeRuns([...fonts.map((font) => [font, 0]), ...lines]);
+    const laidOut = new Set();
+    fonts.forEach((font, i) => {
+      const [height, ascent] = measured?.[i] ?? [];
+      if (!(height > 0)) return;
+      laidOut.add(font);
+      if (!this.metricsCache.has(font)) this.metricsCache.set(font, this.fontMetrics(font, [ascent, height - ascent]));
+    });
+    lines.forEach(([font, height], i) => {
+      cache.set(`${height}|${font}`, laidOut.has(font) ? measured[fonts.length + i][1] : null);
+    });
+  }
+
+  /**
+   * Measures the baselines of the runs batch `batch` places in lines of
+   * their own height (`placeRun`) that are not known yet, all at once and
+   * before it changes the page: measured as each run is placed, every new
+   * font and height would lay out again all the page the batch had
+   * changed so far.
+   */
+  measureBatchBaselines(batch) {
+    if (typeof document === "undefined" || !document.body) return;
+    let defined = null;
+    let lines = null;
+    // Style class -> its font, read once per batch.
+    const fonts = new Map();
+    for (const item of batch) {
+      if (item[0] === "css") {
+        // The batch defines a text's run styles before the text (`op_css`).
+        const name = this.styleClass(item[1]);
+        (defined ??= new Map()).set(name, item[2]);
+        fonts.delete(name);
+        continue;
+      }
+      if (item[0] !== "t" || !item[6]) continue;
+      const styles = item[7];
+      for (const run of item[6]) {
+        const height = run[7];
+        const name = height && this.styleClass(styles?.[run[3]]);
+        if (!name) continue;
+        let font = fonts.get(name);
+        if (font === undefined) {
+          font = cssFont(defined?.get(name) ?? CLASSES.texts.get(name));
+          fonts.set(name, font);
+        }
+        if (!font) continue;
+        const key = `${height}|${font}`;
+        if (!this.lineBaselines?.has(key)) (lines ??= new Map()).set(key, [font, height]);
+      }
     }
-    cache.set(key, baseline);
-    return baseline;
+    if (lines) this.measureLineBaselines([...lines.values()]);
   }
 
   /**
@@ -2252,6 +2359,8 @@ class Player {
     const root = this.root;
     root.textContent = "";
     root.append(this.live);
+    for (const el of [...(this.valued ?? [])]) this.dropValue(el);
+    if (this.values) root.append(this.values);
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
@@ -2812,6 +2921,7 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
     // for the text JS had, not for what the user typed since).
@@ -2866,7 +2976,8 @@ class Player {
    * `aria-controls`, `aria-describedby`) point at them by DOM id, after
    * the batch made them: a row may be made after the field naming it. A
    * view named that is not there yet is looked for again after the next
-   * batch. */
+   * batch. A value its content doesn't say describes it too, after the
+   * app's description (`valueNode`). */
   linkRelations() {
     const pending = this.relating;
     this.relating = null;
@@ -2882,15 +2993,83 @@ class Player {
       ]) {
         if (focused !== el) el.removeAttribute(name);
         const target = id == null ? null : this.view(id);
-        if (!target) {
-          focused.removeAttribute(name);
-          if (id != null) (this.relating ??= new Set()).add(el);
-          continue;
-        }
-        if (!target.id) target.id = this.domId(id);
-        focused.setAttribute(name, target.id);
+        if (target && !target.id) target.id = this.domId(id);
+        if (id != null && !target) (this.relating ??= new Set()).add(el);
+        const ids = [target?.id, name === "aria-describedby" && this.valueNode(el)?.id].filter(Boolean);
+        if (ids.length) focused.setAttribute(name, ids.join(" "));
+        else focused.removeAttribute(name);
       }
     }
+  }
+
+  /** The hidden node holding view `el`'s value, which describes it: the
+   * value of a role that takes no `aria-value*` (`updateAria`), while its
+   * content doesn't say it. Hidden, it is read only through the
+   * description, never a second time as text of the page. Its hint
+   * follows the value there: a description from `aria-describedby`
+   * replaces `aria-description`. */
+  valueNode(el) {
+    // An input's field holds its value (its props may come before it).
+    if (el._field) this.dropValue(el);
+    let node = el._valueNode;
+    if (el._value == null || this.saysValue(el)) {
+      node?.remove();
+      el._valueNode = null;
+      return null;
+    }
+    if (!node) {
+      node = el._valueNode = document.createElement("div");
+      node.id = `${this.domId(el._id)}-value`;
+    }
+    if (!this.values) {
+      this.values = document.createElement("div");
+      this.values.hidden = true;
+    }
+    if (this.values.parentNode !== this.root) this.root.append(this.values);
+    if (node.parentNode !== this.values) this.values.append(node);
+    const text = el._props?.hint ? `${el._value}, ${el._props.hint}` : el._value;
+    if (node.textContent !== text) node.textContent = text;
+    return node;
+  }
+
+  /** Whether view `el` says its value where a screen reader reads it:
+   * its name, or its content (a combo box's value, or the name of a view
+   * with no label of its own), holds the value's words in any spacing
+   * and punctuation (a select's chosen titles, one per chip). Texts on
+   * their way out don't count. */
+  saysValue(el) {
+    const words = (text) => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
+    const value = words(el._value);
+    if (value === "  ") return false;
+    const label = el.getAttribute("aria-label");
+    const read = [label ?? ""];
+    if (label == null || el.getAttribute("role") === "combobox") {
+      const gone = (view) => {
+        for (let e = view; e && e !== el; e = e.parentNode) if (e._dying || e._removing || e._leftWith) return true;
+        return false;
+      };
+      for (const view of [el, ...el.querySelectorAll("*")]) if (view._textLabel && !gone(view)) read.push(view._textLabel);
+    }
+    return words(read.join(" ")).includes(value);
+  }
+
+  /** Text in view `el` came, changed or went: the views around it whose
+   * value describes them look again at whether their content says it
+   * (`valueNode`), after the batch. */
+  contentChanged(el) {
+    if (!this.valued?.size) return;
+    for (let view = el; view && view !== this.root; view = view.parentNode) {
+      if (view._value != null) (this.relating ??= new Set()).add(view);
+    }
+  }
+
+  /** View `el`'s value no longer describes it (it is gone). */
+  dropValue(el) {
+    if (el._value == null) return;
+    el._value = null;
+    this.valued.delete(el);
+    el._valueNode?.remove();
+    el._valueNode = null;
   }
 
   /** `el` was placed or added in `parent`: when that is a scroll view's
@@ -3046,6 +3225,7 @@ class Player {
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
     // Into or out of a disabled view: its stops follow (`keysOff`).
     if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
+    this.contentChanged(child);
     if (this.leftPlaying?.size) this.videosBack(child);
     this.showHosted(child);
     this.readingChanged(host);
@@ -3100,6 +3280,7 @@ class Player {
       this.dismiss(el);
       return;
     }
+    this.contentChanged(el);
     const parent = el.parentNode;
     const focused = el.contains(document.activeElement);
     this.detach(el, parent);
@@ -3157,6 +3338,8 @@ class Player {
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
     this.dropComponent(el);
+    this.dropValue(el);
+    this.contentChanged(el);
     if (el._video) {
       this.leftPlaying?.delete(el);
       // A removed media element keeps playing until it is collected.
@@ -3416,6 +3599,7 @@ class Player {
       if (el._field) this.fieldAria(el, el._field);
       else el.setAttribute("aria-label", el._textLabel);
     }
+    this.contentChanged(el);
   }
 
   /**
@@ -3842,6 +4026,7 @@ class Player {
     for (const { name, value } of el.attributes) if (name !== "style") next.setAttribute(name, value);
     if (el.style.cssText) next.style.cssText = el.style.cssText;
     for (const key of Object.keys(el)) next[key] = el[key];
+    if (this.valued?.delete(el)) this.valued.add(next);
     next.append(...el.childNodes);
     el.replaceWith(next);
     this.views.set(el._id, next);
@@ -3879,7 +4064,10 @@ class Player {
       set("aria-label", p.label ?? el._textLabel);
       set("aria-description", p.hint);
     }
-    set("aria-disabled", p.disabled && "true");
+    // A stop in a disabled view (`updateFocusable`) is read as disabled
+    // too: ARIA applies an ancestor's `aria-disabled` only to descendants
+    // that can take the focus, and Chromium follows that.
+    set("aria-disabled", (p.disabled || el._keysOff) && "true");
     set("aria-selected", p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
@@ -3892,16 +4080,29 @@ class Player {
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
-    set("aria-valuemin", min);
-    set("aria-valuemax", max);
-    set("aria-valuenow", now);
-    set("aria-valuetext", text);
+    // On a range widget only: ARIA refuses `aria-value*` on any other role.
+    const range = RANGE_ROLES.has(role);
+    set("aria-valuemin", range ? min : null);
+    set("aria-valuemax", range ? max : null);
+    set("aria-valuenow", range ? now : null);
+    set("aria-valuetext", range ? text : null);
+    // Any other role's value (a combo box's, a button's) describes it
+    // (`valueNode`); an input's field holds its own.
+    const value = range || el._field ? null : (text ?? now);
+    if (value != null && value !== "") {
+      el._value = String(value);
+      (this.valued ??= new Set()).add(el);
+    } else if (el._value != null) {
+      el._value = null;
+      this.valued.delete(el);
+    }
     set("aria-live", p.live);
     set("aria-hidden", p.hidden && "true");
     set("aria-orientation", p.orientation);
-    if (p.activeDescendant != null || p.controls != null || p.describedBy != null || el._related) {
+    const related = p.activeDescendant != null || p.controls != null || p.describedBy != null || el._value != null;
+    if (related || el._related) {
       // Linked once the batch is applied (`linkRelations`).
-      el._related = p.activeDescendant != null || p.controls != null || p.describedBy != null;
+      el._related = related;
       (this.relating ??= new Set()).add(el);
     }
   }
@@ -3921,6 +4122,7 @@ class Player {
     const stop = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !p?.hidden && seen;
     const native = !el._a11yFocus && el.matches?.(NATIVE_STOPS);
     const off = (stop || (native && seen)) && this.keysOff(el);
+    el._keysOff = !!off;
     const focusable = stop && !off;
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
@@ -7275,6 +7477,8 @@ class Player {
     if (!this.history) return;
     this.pageUrl = null;
     this.pageUrlPush = false;
+    this.pageUrlDepth = null;
+    this.earlierUrls = null;
     this.endPopAnswer();
     const index = this.historyIndex;
     this.historyIndex = 0;
@@ -7350,7 +7554,9 @@ class Player {
    * (`syncHistory`); with `push` (`history: "push"`) an entry of its own
    * after it, unless the turn pushed a page's (which takes the address) or
    * it is the address shown. In one turn the last address wins, and a push
-   * wins over a replace. Resolved against `addressBase()`; one of another
+   * wins over a replace. An address of an earlier turn that is not written
+   * yet when a later turn pushes pages stays its own turn's
+   * (`keepEarlierUrl`). Resolved against `addressBase()`; one of another
    * origin is dropped (TS's `setUrl` throws for it first, in `runtime.js`). */
   setPageUrl(url, push = false) {
     if (!this.history) return;
@@ -7365,6 +7571,7 @@ class Player {
       console.warn(`[nsh] the app's address is not of the page's origin: ${resolved.href}`);
       return;
     }
+    this.keepEarlierUrl();
     this.pageUrl = resolved.href;
     if (push && this.earlyPushed) {
       // An entry of its own was written for this task's push already
@@ -7372,8 +7579,76 @@ class Player {
       push = false;
     }
     if (push) this.pageUrlPush = true;
-    this.pageUrlSets = (this.pageUrlSets ?? 0) + 1;
+    const sets = (this.pageUrlSets = (this.pageUrlSets ?? 0) + 1);
+    // The depth of the pages the turn leaves shown, once all of its batch
+    // is applied (`keepEarlierUrl`).
+    this.pageUrlDepth = null;
+    queueMicrotask(() => {
+      if (this.pageUrlSets === sets && this.pageUrl != null) this.pageUrlDepth = this.backDepth();
+    });
     this.syncHistorySoon(push);
+  }
+
+  /**
+   * The address of an earlier turn that is not written yet, now that a
+   * later turn sets one. The entries are written a task later
+   * (`syncHistorySoon`), and an animation frame can run before that task:
+   * the turns of two frames then reach one `syncHistory`. An address is the
+   * entry's of the pages its turn left shown: when a later turn pushed
+   * pages above them, it is written there before their entries
+   * (`writeEarlierUrls`), not on the entry of the pages pushed after it.
+   * Kept by depth, the last turn's at each.
+   */
+  keepEarlierUrl() {
+    if (this.pageUrl == null || this.pageUrlDepth == null) return;
+    (this.earlierUrls ??= new Map()).set(this.pageUrlDepth, { url: this.pageUrl, push: this.pageUrlPush });
+    this.pageUrl = null;
+    this.pageUrlPush = false;
+    this.pageUrlDepth = null;
+  }
+
+  /**
+   * Writes the addresses of earlier turns (`keepEarlierUrl`) when the
+   * pages shown went deeper than the entries: the current entry's address,
+   * an entry of its own for a push, and the entries pushed for the pages
+   * above it get the addresses their turns left. Returns them by depth for
+   * those entries. Otherwise (no page pushed, a traversal waited for, the
+   * app's own back entry current) the turns' addresses are one as before:
+   * the last wins, and a push over a replace.
+   */
+  writeEarlierUrls(depth, have, held) {
+    let earlier = this.earlierUrls;
+    this.earlierUrls = null;
+    const deeper = depth > have && !held && !this.ignoredPops;
+    if (deeper && this.pageUrl != null && this.pageUrlDepth != null && this.pageUrlDepth < depth) {
+      // A later turn pushed pages and set no address: this one is the
+      // entry's of the pages under them.
+      (earlier ??= new Map()).set(this.pageUrlDepth, { url: this.pageUrl, push: this.pageUrlPush });
+      this.pageUrl = null;
+      this.pageUrlPush = false;
+      this.pageUrlDepth = null;
+    }
+    if (!earlier?.size) return null;
+    if (!deeper) {
+      // The address set since is the turn's last (`keepEarlierUrl` keeps
+      // one only for the address that follows it).
+      for (const { push } of earlier.values()) if (push) this.pageUrlPush = true;
+      return null;
+    }
+    const current = earlier.get(have);
+    if (current && current.url !== location.href) {
+      try {
+        // Absolute: `setPageUrl` resolved it.
+        if (current.push) this.pushEntry(have, current.url);
+        else history.replaceState(history.state, "", current.url);
+        this.historyUrls[this.historyIndex] = current.url;
+        this.shownUrl = current.url;
+        if (!this.historyIndex) this.firstUrl = current.url;
+      } catch (error) {
+        this.showError(`UrlScheme.setUrl(${JSON.stringify(current.url)}): ${error?.message ?? error}`);
+      }
+    }
+    return earlier;
   }
 
   /** Whether an address pushed now can have its entry at once, in the task
@@ -7482,8 +7757,11 @@ class Player {
   syncHistory() {
     const depth = this.backDepth();
     const have = this.historyDepth;
-    if (depth > have && this.heldIndex === this.historyIndex && this.holdsBack()) this.liftHeldEntry();
-    for (let i = have + 1; i <= depth; i++) this.pushEntry(i);
+    const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
+    const earlier = this.writeEarlierUrls(depth, have, held);
+    if (held) this.liftHeldEntry();
+    for (let i = have + 1; i <= depth; i++) this.pushEntry(i, earlier?.get(i)?.url);
+    if (earlier && this.pageUrl == null) this.shownUrl = location.href;
     if (depth < have && this.takeOverEntry(depth)) {
       // The address is on the entry the page that went had (`takeOverEntry`).
     } else if (depth < have) {
@@ -7509,6 +7787,7 @@ class Player {
       const push = this.pageUrlPush && depth <= have && url !== location.href;
       this.pageUrl = null;
       this.pageUrlPush = false;
+      this.pageUrlDepth = null;
       try {
         // Absolute: `setPageUrl` resolved it.
         if (push) this.pushEntry(depth, url);
@@ -8221,7 +8500,7 @@ class Player {
   scopeFocus() {
     const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     for (const child of this.root.children) {
-      if (child === this.live || child.classList.contains("nsh-error")) continue;
+      if (child === this.live || child === this.values || child.classList.contains("nsh-error")) continue;
       child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
     }
   }

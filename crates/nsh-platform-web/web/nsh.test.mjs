@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -972,6 +972,103 @@ test("a text a line limit cut is named by all of it, not by its lines and their 
   el._props = { label: "Guards" };
   player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "…", 0, null]], [], false, null, null, [], [], [], sentence]);
   assert.equal(attrs.get("aria-label"), "The quick \nfox");
+});
+
+test("a run style's font is the font its CSS starts with, as the engine wrote it", () => {
+  // A family name is quoted and may hold a `;` or an escaped quote.
+  assert.equal(
+    cssFont('font:italic 700 13px "A;b", "C\\"D", sans-serif;line-height:18.5px;'),
+    'italic 700 13px "A;b", "C\\"D", sans-serif',
+  );
+  assert.equal(cssFont("font: 400 20px / 23px Arial;"), "400 20px / 23px Arial");
+  assert.equal(cssFont("font:400 13px sans-serif"), "400 13px sans-serif");
+  assert.equal(cssFont("color:red;font:400 13px sans-serif;"), null);
+  assert.equal(cssFont(undefined), null);
+});
+
+test("a batch measures the line baselines its runs need at once, before it changes the page", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  player.metricsCache = new Map();
+  player.measure = {
+    font: "",
+    measureText: () => ({ actualBoundingBoxAscent: 7, fontBoundingBoxAscent: 0, fontBoundingBoxDescent: 0 }),
+  };
+  Object.assign(player, {
+    staleValues: null,
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const order = [];
+  // Every run in a probe: 10 high at its own line height, its baseline at
+  // 8; in a line of `height`, half the difference lower.
+  player.probeRuns = (lines) => {
+    order.push(["probe", lines]);
+    return lines.map(([, height]) => (height ? [height, 8 + (height - 10) / 2] : [10, 8]));
+  };
+  // The class as `op_css` defines it, which `placeRun` reads.
+  player.op_css = ([, name, text]) => {
+    order.push(["css", name]);
+    CLASSES.texts.set(player.styleClass(name), text);
+  };
+  const placed = [];
+  player.op_t = ([, , , , , , runs, styles]) => {
+    order.push(["t"]);
+    for (const [, , , style, , , , height] of runs) {
+      const span = { style: {} };
+      player.placeRun(span, player.styleClass(styles[style]), 0, 0, height);
+      placed.push(span._lead ?? 0);
+    }
+  };
+  const a = '400 13px "Inter", sans-serif';
+  const b = '600 15px "Inter", sans-serif';
+  const texts = new Map([
+    ["nsh-0000000a", `font:${a};line-height:10px;`],
+    ["nsh-p1-i7t0", `font:${b};font-variant-numeric:tabular-nums;line-height:10px;`],
+  ]);
+  const savedDocument = globalThis.document;
+  globalThis.document = { body: {} };
+  try {
+    // [x, y, text, style, start, parts, after, lineHeight]
+    const run = (style, height) => [0, 0, "Hg", style, 0, null, null, height];
+    player.apply([
+      ["css", "nsh-0000000a", texts.get("nsh-0000000a")],
+      ["css", "i7t0", texts.get("nsh-p1-i7t0")],
+      ["t", 7, 0, 0, 0, 0, [run(0, 18), run(1, 18), run(0, 18), run(0, 24), run(1)], ["nsh-0000000a", "i7t0"], true, null],
+    ]);
+    // One probe layout, before the batch's first change: each font at its
+    // own height, then each new font and height once.
+    assert.deepEqual(order, [
+      ["probe", [[a, 0], [b, 0], [a, 18], [b, 18], [a, 24]]],
+      ["css", "nsh-0000000a"],
+      ["css", "i7t0"],
+      ["t"],
+    ]);
+    assert.deepEqual(placed, [4, 4, 4, 7, 0]);
+    assert.deepEqual(player.metricsCache.get(a), [8, 2, 7]);
+    // Known now: a batch of the same runs measures nothing.
+    order.length = 0;
+    placed.length = 0;
+    player.apply([["t", 7, 0, 0, 0, 0, [run(0, 18), run(1, 24)], ["nsh-0000000a", "i7t0"], true, null]]);
+    assert.deepEqual(order, [["probe", [[b, 0], [b, 24]]], ["t"]]);
+    assert.deepEqual(placed, [4, 7]);
+    // A font that lays out at no height has no line baseline.
+    player.probeRuns = (lines) => lines.map(() => [0, 0]);
+    assert.equal(player.lineBaseline("400 0px sans-serif", 20), null);
+    assert.equal(player.metricsCache.has("400 0px sans-serif"), false);
+    // Without a document nothing is measured: the run keeps its font's
+    // own line box.
+    delete player.probeRuns;
+    globalThis.document = undefined;
+    placed.length = 0;
+    player.apply([["t", 7, 0, 0, 0, 0, [run(0, 30)], ["nsh-0000000a"], true, null]]);
+    assert.deepEqual(placed, [0]);
+    assert.equal(player.lineBaselines.get(`30|${a}`), null);
+  } finally {
+    globalThis.document = savedDocument;
+    for (const name of texts.keys()) CLASSES.texts.delete(name);
+  }
 });
 
 test("a combo box's field names its highlighted row and its list by DOM id", () => {
@@ -5392,6 +5489,76 @@ function realSoon(player) {
   player.syncHistorySoon = Player.prototype.syncHistorySoon;
 }
 
+test("an address set a frame before a turn that opens a page stays the entry's under that page", async (t) => {
+  const { player, calls, app, entries, at } = historyPlayer(t);
+  realSoon(player);
+  // A turn gives the page shown another address and waits a frame...
+  player.setPageUrl("/new");
+  // ...which runs before the task that writes the entries: the next turn
+  // opens a modal with an address of its own.
+  await Promise.resolve();
+  app.depth = 1;
+  player.setPageUrl("/settings");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 0, 0, "https://a.test/new"],
+    ["push", 1, 1],
+    ["replace", 1, 1, "https://a.test/settings"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/settings"]);
+  assert.equal(at(), 1);
+  assert.equal(player.firstUrl, "https://a.test/new");
+});
+
+test("a turn that opens a page and sets no address leaves the earlier turn's on the entry under it", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  realSoon(player);
+  player.setPageUrl("/new");
+  await Promise.resolve();
+  app.depth = 1;
+  player.syncHistorySoon();
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["replace", 0, 0, "https://a.test/new"], ["push", 1, 1]]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/new"]);
+});
+
+test("an earlier turn's push stays an entry of its own under the page a later turn opens", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?item=1", true);
+  await Promise.resolve();
+  app.depth = 2;
+  player.setPageUrl("?item=1&detail=2");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["push", 1, 2, "https://a.test/inbox?item=1"],
+    ["push", 2, 3],
+    ["replace", 2, 3, "https://a.test/inbox?item=1&detail=2"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), [
+    "https://a.test/inbox",
+    "https://a.test/inbox",
+    "https://a.test/inbox?item=1",
+    "https://a.test/inbox?item=1&detail=2",
+  ]);
+});
+
+test("turns that open no page before their entries are written are one: the last address wins, and a push over a replace", async (t) => {
+  const { player, calls, app } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?tab=live", true);
+  await Promise.resolve();
+  player.setPageUrl("?tab=mine");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["push", 1, 2, "https://a.test/inbox?tab=mine"]]);
+});
+
 test("a push with no page open writes its entry in the task it came in, before the browser draws", (t) => {
   const { player, calls, user } = historyPlayer(t);
   realSoon(player);
@@ -8365,4 +8532,287 @@ test("one Ctrl + wheel notch pinches a view by one step in every browser", (t) =
   close(scale(-3, 1), 1.1, "a Firefox notch in");
   // A touchpad pinch sends small pixel deltas, which keep their rate.
   close(scale(-10, 0), Math.exp(0.1), "a touchpad pinch step");
+});
+
+test("a value is aria-value* on a range widget only", () => {
+  const { player } = fakePlayer();
+  const element = (props) => {
+    const attrs = new Map();
+    return {
+      attrs,
+      _props: props,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  // A date picker's trigger: a combo box with the picked date as its value text.
+  const picker = element({ role: "combobox", label: "When", value: [null, null, null, "Mar 4, 2026"] });
+  player.updateAria(picker);
+  assert.equal(picker.attrs.get("role"), "combobox");
+  assert.equal(picker.attrs.get("aria-label"), "When");
+  for (const name of ["aria-valuetext", "aria-valuenow", "aria-valuemin", "aria-valuemax"]) {
+    assert.equal(picker.attrs.has(name), false, name);
+  }
+  // A slider keeps every aria-value*.
+  const slider = element({ role: "adjustable", label: "Volume", value: [0, 100, 40, "40 percent"] });
+  player.updateAria(slider);
+  assert.equal(slider.attrs.get("role"), "slider");
+  assert.equal(slider.attrs.get("aria-label"), "Volume");
+  assert.equal(slider.attrs.get("aria-valuenow"), "40");
+  assert.equal(slider.attrs.get("aria-valuemin"), "0");
+  assert.equal(slider.attrs.get("aria-valuemax"), "100");
+  assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+});
+
+/** A player and a fake DOM for a value that describes its view: views with
+ * children, text views and the hidden nodes the player makes. */
+function describingPlayer() {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  const views = new Map();
+  player.view = (id) => views.get(id);
+  const made = [];
+  const node = (extra = {}) => {
+    const attrs = new Map();
+    const el = {
+      attrs,
+      id: "",
+      children: [],
+      parentNode: null,
+      style: {},
+      classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      hasAttribute: (name) => attrs.has(name),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+      querySelectorAll: () => el.children.flatMap((c) => [c, ...c.querySelectorAll("*")]),
+      contains: (other) => other === el || el.querySelectorAll("*").includes(other),
+      append(child) {
+        child.parentNode?.children.splice(child.parentNode.children.indexOf(child), 1);
+        child.parentNode = el;
+        el.children.push(child);
+      },
+      insertBefore(child) {
+        el.append(child);
+      },
+      remove() {
+        el.parentNode?.children.splice(el.parentNode.children.indexOf(el), 1);
+        el.parentNode = null;
+      },
+      ...extra,
+    };
+    return el;
+  };
+  player.root = node();
+  // The hidden nodes holding values, in the player's root.
+  const valueNodes = () => made.filter((n) => n.id.endsWith("-value"));
+  const shown = (n) => n.parentNode?.parentNode === player.root;
+  // A text view `id` in `parent`, saying `says`.
+  const text = (parent, id, says) => {
+    const words = node({ _id: id, _events: new Set() });
+    views.set(id, words);
+    parent.append(words);
+    player.updateRuns = () => true;
+    player.op_t(["t", id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], false, null]);
+    return words;
+  };
+  // View `id` with `props`, holding a text view that says `says`.
+  const view = (id, props, says) => {
+    const el = node({ _id: id, _props: props, _events: new Set() });
+    views.set(id, el);
+    if (says != null) text(el, id + 1, says);
+    return el;
+  };
+  const savedDocument = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const n = node();
+      made.push(n);
+      return n;
+    },
+  };
+  const restore = () => {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  };
+  // What the batch ends with (`apply`).
+  const settle = () => player.relating?.size && player.linkRelations();
+  const description = (el) =>
+    (el.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .filter(Boolean)
+      .map((id) => [...views.values(), ...valueNodes().filter(shown)].find((n) => n.id === id)?.textContent ?? `missing ${id}`);
+  return { player, views, valueNodes, shown, text, view, settle, description, restore };
+}
+
+test("a combo box's value is its description, not aria-value*, while its content doesn't say it", () => {
+  const { player, valueNodes, shown, view, settle, description, restore } = describingPlayer();
+  try {
+    // A date picker whose trigger says "Pick a date", with 2026/03/04 picked.
+    const picker = view(2, { role: "combobox", label: "Due", value: [null, null, null, "2026/03/04"] }, "Pick a date");
+    player.updateAria(picker);
+    settle();
+    for (const name of ["aria-valuetext", "aria-valuenow", "aria-valuemin", "aria-valuemax"]) {
+      assert.equal(picker.attrs.has(name), false, name);
+    }
+    assert.equal(picker.attrs.get("aria-label"), "Due", "the app's name stays");
+    assert.deepEqual(description(picker), ["2026/03/04"]);
+    assert.equal(valueNodes().length, 1);
+    assert.equal(player.values.hidden, true, "read through the description only");
+    // Another date: the same node says it.
+    picker._props = { ...picker._props, value: [null, null, null, "2026/03/05"] };
+    player.updateAria(picker);
+    settle();
+    assert.deepEqual(description(picker), ["2026/03/05"]);
+    assert.equal(valueNodes().length, 1);
+    // Its hint follows the value: the description replaces aria-description.
+    picker._props = { ...picker._props, hint: "Opens a calendar" };
+    player.updateAria(picker);
+    settle();
+    assert.deepEqual(description(picker), ["2026/03/05, Opens a calendar"]);
+    // Cleared: no description, and the node is gone.
+    picker._props = { role: "combobox", label: "Due" };
+    player.updateAria(picker);
+    settle();
+    assert.equal(picker.attrs.has("aria-describedby"), false);
+    assert.equal(shown(valueNodes()[0]), false);
+    assert.equal(player.valued.size, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("a trigger whose content says its value has no description, so the value is read once", () => {
+  const { player, views, valueNodes, shown, text, view, settle, description, restore } = describingPlayer();
+  try {
+    // A select's trigger saying its chosen title.
+    const select = view(2, { role: "combobox", label: "Size", value: [null, null, null, "Large"] }, "Large");
+    player.updateAria(select);
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().length, 0);
+    // Its text says something else: the value describes it, after the batch.
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Choose a size", 0, 0]], [], false, null]);
+    settle();
+    assert.deepEqual(description(select), ["Large"]);
+    // A word that holds the value's is not the value.
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Enlarge", 0, 0]], [], false, null]);
+    settle();
+    assert.deepEqual(description(select), ["Large"]);
+    // Two titles, one chip each, in other spacing and punctuation: said.
+    select._props = { ...select._props, value: [null, null, null, "Large, Tall"] };
+    player.updateAria(select);
+    player.op_t(["t", 3, 0, 0, 0, 0, [[0, 0, "Large", 0, 0]], [], false, null]);
+    text(select, 9, "Tall");
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    assert.equal(shown(valueNodes()[0]), false);
+    // A chip goes: the value describes it again.
+    Object.assign(player, { removals: [] });
+    player.op_r(["r", 9]);
+    settle();
+    assert.deepEqual(description(select), ["Large, Tall"]);
+    // Back, then inside a view animating out: it doesn't count either.
+    const chip = view(11, {});
+    chip.append(views.get(9));
+    views.get(9)._removing = false; // its removal finished (`finishRemovals`)
+    player.op_i(["i", 2, 11, null]);
+    settle();
+    assert.equal(select.attrs.has("aria-describedby"), false);
+    chip._dying = true;
+    player.contentChanged(chip);
+    settle();
+    assert.deepEqual(description(select), ["Large, Tall"]);
+    // A button's content is not read beside a label of its own: its value describes it.
+    const button = view(4, { role: "button", label: "Color", value: [null, null, null, "Red"] }, "Red");
+    player.updateAria(button);
+    settle();
+    assert.deepEqual(description(button), ["Red"]);
+    // Without one, its content names it.
+    button._props = { role: "button", value: [null, null, null, "Red"] };
+    player.updateAria(button);
+    settle();
+    assert.equal(button.attrs.has("aria-label"), false);
+    assert.equal(button.attrs.has("aria-describedby"), false);
+    // A text with a value, named by what it says, says it.
+    const words = text(view(12, {}), 13, "Red");
+    words._props = { role: "button", value: [null, null, null, "Red"] };
+    player.updateAria(words);
+    settle();
+    assert.equal(words.attrs.get("aria-label"), "Red");
+    assert.equal(words.attrs.has("aria-describedby"), false);
+  } finally {
+    restore();
+  }
+});
+
+test("a value's description follows the app's, and goes with its view", () => {
+  const { player, views, valueNodes, shown, view, settle, description, restore } = describingPlayer();
+  try {
+    const picker = view(2, { role: "combobox", label: "Due", describedBy: 6, value: [null, null, null, "2026/03/04"] }, "Pick a date");
+    player.updateAria(picker);
+    settle();
+    // The app's line is made later: the value describes it meanwhile.
+    assert.deepEqual(description(picker), ["2026/03/04"]);
+    const line = view(6, {});
+    line.textContent = "Due before the trip";
+    settle();
+    assert.equal(picker.attrs.get("aria-describedby"), "nsh-p1-v6 nsh-p1-v2-value");
+    assert.deepEqual(description(picker), ["Due before the trip", "2026/03/04"]);
+    // No value: the app's line alone.
+    picker._props = { role: "combobox", label: "Due", describedBy: 6 };
+    player.updateAria(picker);
+    settle();
+    assert.equal(picker.attrs.get("aria-describedby"), "nsh-p1-v6");
+    assert.equal(shown(valueNodes()[0]), false);
+    // A view deleted with a value takes its node along.
+    picker._props = { role: "combobox", label: "Due", value: [null, null, null, "2026/03/06"] };
+    player.updateAria(picker);
+    settle();
+    assert.equal(valueNodes().filter(shown).length, 1);
+    Object.assign(player, { views, mouseTracked: new Set(), wheelTracked: new Set() });
+    player.detach = () => {};
+    player.screenGone = () => {};
+    player.dropComponent = () => {};
+    player.op_d(["d", 2]);
+    assert.equal(valueNodes().filter(shown).length, 0);
+    assert.equal(player.valued.size, 0);
+    assert.equal(views.has(2), false);
+  } finally {
+    restore();
+  }
+});
+
+test("a range widget keeps aria-value* and no description; an input's field holds its value", () => {
+  const { player, valueNodes, shown, view, settle, restore } = describingPlayer();
+  try {
+    const slider = view(2, { role: "adjustable", label: "Volume", value: [0, 100, 40, "40 percent"] });
+    player.updateAria(slider);
+    settle();
+    assert.equal(slider.attrs.get("role"), "slider");
+    assert.equal(slider.attrs.get("aria-valuenow"), "40");
+    assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+    assert.equal(slider.attrs.has("aria-describedby"), false);
+    const field = view(4, {});
+    field.tagName = "INPUT";
+    const input = view(6, { role: "combobox", label: "Tags", value: [null, null, null, "Red"] });
+    input._field = field;
+    player.updateAria(input);
+    settle();
+    assert.equal(field.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().length, 0);
+    // Its props came before its field: the field takes no description.
+    const late = view(8, { role: "combobox", label: "Tags", value: [null, null, null, "Blue"] });
+    player.updateAria(late);
+    settle();
+    assert.equal(valueNodes().filter(shown).length, 1);
+    late._field = view(10, {});
+    player.fieldAria(late, late._field);
+    settle();
+    assert.equal(late._field.attrs.has("aria-describedby"), false);
+    assert.equal(valueNodes().filter(shown).length, 0);
+  } finally {
+    restore();
+  }
 });
