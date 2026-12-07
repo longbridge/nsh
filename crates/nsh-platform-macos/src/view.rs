@@ -1127,6 +1127,35 @@ define_class!(
                 .is_some_and(|s| crate::text::write_selection(&s, board))
         }
 
+        /// Speech > Start Speaking: reads the selected text aloud with the
+        /// system voice, as `NSTextView`'s item does.
+        #[unsafe(method(startSpeaking:))]
+        fn start_speaking(&self, _sender: Option<&AnyObject>) {
+            if let Some(text) = self.surface().and_then(|s| crate::text::selection_text(&s)) {
+                crate::text::start_speaking(&text);
+            }
+        }
+
+        /// Speech > Stop Speaking.
+        #[unsafe(method(stopSpeaking:))]
+        fn stop_speaking(&self, _sender: Option<&AnyObject>) {
+            crate::text::stop_speaking();
+        }
+
+        /// Share… in a selection's context menu: the system share picker
+        /// for the selected text, at the mouse.
+        #[unsafe(method(nshShare:))]
+        fn share(&self, _sender: Option<&AnyObject>) {
+            let Some(text) = self.surface().and_then(|s| crate::text::selection_text(&s)) else {
+                return;
+            };
+            let Some(window) = self.window() else {
+                return;
+            };
+            let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            crate::text::share(self, &text, at);
+        }
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let handled = self.keyboard_surface().is_some_and(|surface| {
