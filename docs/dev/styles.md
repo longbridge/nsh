@@ -321,9 +321,9 @@
   `textDecorationStyle` (`double` / `dotted` / `dashed` / `wavy`), `textDecorationThickness`, `textUnderlineOffset`, `em`
   letter spacing and unitless line heights (multiples), and `fontSmoothing` (CSS's `-webkit-font-smoothing`).
   Text defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance. Explicit
-  `auto` or `subpixel-antialiased` resets an inherited value. The web encoder writes explicit smoothing values as CSS
-  for each run, and macOS uses `CGContextSetShouldSmoothFonts` and
-  `SetShouldAntialias` per run. The browser setting takes effect on macOS. Other native backends use their platform's
+  `auto` (or the `subpixel-antialiased` class) resets an inherited value. The web encoder writes explicit smoothing
+  values as CSS for each run, and macOS turns off `CGContextSetShouldSmoothFonts` for `antialiased` runs. The browser
+  setting takes effect on macOS. Other native backends use their platform's
   text rendering. Translations by a fraction of the size (`translate-x-1/2`) are resolved by
   the core against the frame and sent again when the size changes.
   iOS: shadows are one `CALayer` per shadow with a `shadowPath` (outer shadows masked to outside the box, inset ones to the padding

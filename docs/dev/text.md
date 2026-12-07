@@ -18,7 +18,7 @@
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
   Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
   The setting affects drawing only and stays out of
-  `layout_eq`. macOS sets the context's font smoothing and antialiasing before drawing each run's glyphs. The web
+  `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
   Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to

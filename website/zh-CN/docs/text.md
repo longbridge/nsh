@@ -210,9 +210,9 @@ text("Made with ")
 | `textShadow` | CSS 的 `text-shadow`，字形后面的阴影：`"2px 2px 4px rgb(0 0 0 / 0.6)"`（偏移、模糊、颜色），或以数字写出的各层，`[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`；多层按最宽的一层绘制 | `.text_shadow([TextShadow { .. }])`、`.text_shadow_sm()` 等、`.text_shadow_color(..)` |
 | `fontVariant` | OpenType 特性：`["tabular-nums"]`、`"small-caps"`、`"oldstyle-nums"`、`"lining-nums"`、`"proportional-nums"` | `.tabular_nums()`、`.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.proportional_nums()` |
 | `writingDirection` | `"auto"`、`"ltr"`、`"rtl"`：段落的基础方向 | `.writing_direction(WritingDirection::Rtl)` |
-| `fontSmoothing` | 字形渲染方式，会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。`"none"` 在支持的渲染器上关闭抗锯齿。 | `.font_smoothing(FontSmoothing::Antialiased)` |
+| `fontSmoothing` | 字形渲染方式，会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。 | `.font_smoothing(FontSmoothing::Antialiased)` |
 
-这个设置在 macOS 的浏览器上生效。Web 上的文本和 `<Input>` 未设置时遵循 CSS 继承。显式设置 `"auto"` 或 `"subpixel-antialiased"` 可重置继承的值。macOS 的原生 `<Input>` 由 AppKit 渲染。
+这个设置在 macOS 的浏览器上生效。Web 上的文本和 `<Input>` 未设置时遵循 CSS 继承。设置 `"auto"`（或使用 `subpixel-antialiased` 类）可重置继承的值。macOS 的原生 `<Input>` 由 AppKit 渲染。
 
 文本元素同时也是视图：它支持背景、边框、圆角、内边距以及其他[视图样式](./styling.md)。
 

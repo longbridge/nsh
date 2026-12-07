@@ -3761,11 +3761,18 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
                 // the line's origin.
                 CGContext::set_text_matrix(c, run.text_matrix());
                 CGContext::set_text_position(c, line.origin.x, line.origin.y);
-                // Only the glyphs: decoration lines keep the context's
-                // smoothing, as in Safari.
-                let own = font_smoothing(cx, style.font_smoothing);
+                // `antialiased` (`fontSmoothing`, as Safari draws
+                // `-webkit-font-smoothing`): the glyphs without the font
+                // smoothing that darkens their stems, which the context
+                // allows (`raster::paint_into`). Only the glyphs: decoration
+                // lines keep the context's smoothing, as in Safari.
+                let antialiased = style.font_smoothing == Some(FontSmoothing::Antialiased);
+                if antialiased {
+                    CGContext::save_g_state(c);
+                    CGContext::set_should_smooth_fonts(c, false);
+                }
                 run.draw(cx, range);
-                if own {
+                if antialiased {
                     CGContext::restore_g_state(c);
                 }
             });
@@ -3777,25 +3784,6 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     }
     stretches.pieces = pieces;
     stretches.positions = positions;
-}
-
-/// Saves the graphics state and sets `smoothing` (`fontSmoothing`, as Safari
-/// draws `-webkit-font-smoothing`) when it is not the context's own, `Auto`
-/// and `SubpixelAntialiased` (macOS's font smoothing, where the context
-/// allows it, as `raster::paint_into` does): whether the caller restores.
-fn font_smoothing(cx: &CGContext, smoothing: Option<FontSmoothing>) -> bool {
-    let c = Some(cx);
-    let set = |antialias: bool, smooth: bool| {
-        CGContext::save_g_state(c);
-        CGContext::set_should_antialias(c, antialias);
-        CGContext::set_should_smooth_fonts(c, smooth);
-        true
-    };
-    match smoothing {
-        Some(FontSmoothing::None) => set(false, false),
-        Some(FontSmoothing::Antialiased) => set(true, false),
-        _ => false,
-    }
 }
 
 /// CoreText's underlines of a line, which a run does not draw and a line
@@ -4360,9 +4348,9 @@ mod tests {
 
     /// `fontSmoothing`, as Safari draws `-webkit-font-smoothing`:
     /// `antialiased` leaves out the font smoothing that darkens the stems,
-    /// `none` the antialiasing, and a span sets it for its glyphs alone.
+    /// unset draws as `auto`, and a span sets it for its glyphs alone.
     #[test]
-    fn font_smoothing_lightens_or_hardens_the_glyphs() {
+    fn font_smoothing_antialiased_lightens_the_glyphs() {
         use nsh_core::FontSmoothing;
         use objc2_core_foundation::{CGAffineTransform, CGFloat};
         use objc2_core_graphics::{
@@ -4448,11 +4436,6 @@ mod tests {
         assert_eq!(draw(&text(default_style)), (smoothed, smoothed_partial));
         assert!(antialiased < smoothed, "{antialiased} < {smoothed}");
         assert!(partial > 0);
-        assert_eq!(
-            draw(&text(style(FontSmoothing::SubpixelAntialiased))).0,
-            smoothed
-        );
-        assert_eq!(draw(&text(style(FontSmoothing::None))).1, 0);
         // A span's own: the smoothed half draws as it does alone.
         let mut mixed = AttributedText::default();
         mixed.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));

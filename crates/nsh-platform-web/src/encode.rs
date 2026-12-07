@@ -760,12 +760,8 @@ fn text_css(
     // An explicit reset also overrides smoothing inherited from the host page.
     css.push_str(match style.font_smoothing {
         Some(FontSmoothing::Auto) => "-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;",
-        Some(FontSmoothing::None) => "-webkit-font-smoothing:none;-moz-osx-font-smoothing:auto;",
         Some(FontSmoothing::Antialiased) => {
             "-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;"
-        }
-        Some(FontSmoothing::SubpixelAntialiased) => {
-            "-webkit-font-smoothing:subpixel-antialiased;-moz-osx-font-smoothing:auto;"
         }
         _ => "",
     });
@@ -2084,15 +2080,6 @@ mod tests {
         assert!(
             css(Some(FontSmoothing::Antialiased))
                 .contains("-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;")
-        );
-        assert!(
-            css(Some(FontSmoothing::None))
-                .contains("-webkit-font-smoothing:none;-moz-osx-font-smoothing:auto;")
-        );
-        assert!(
-            css(Some(FontSmoothing::SubpixelAntialiased)).contains(
-                "-webkit-font-smoothing:subpixel-antialiased;-moz-osx-font-smoothing:auto;"
-            )
         );
         assert!(
             css(Some(FontSmoothing::Auto))
