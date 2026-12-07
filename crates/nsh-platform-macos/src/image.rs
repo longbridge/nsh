@@ -1528,6 +1528,27 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// The larger decode `image` needs at `want`, if it needs one.
+fn resize_upgrade(
+    image: &ImageState,
+    want: Want,
+    density: impl FnOnce(&ImageSource) -> f32,
+) -> Option<(u64, ImageSource)> {
+    let (Some(picture), Some(source)) = (&image.image, &image.source) else {
+        return None;
+    };
+    if image.load.is_some() || image.pending {
+        return None;
+    }
+    // An empty box asks for natural size in `Want` so a first load cannot
+    // starve, but for an image already decoded it means the view is hidden.
+    if want.size.width.0 <= 0.0 && want.size.height.0 <= 0.0 {
+        return None;
+    }
+    let longest = want.longest(picture.natural, density(source), source.size);
+    (longest > picture.pixel_longest()).then(|| (image.generation, source.clone()))
+}
+
 /// `view`'s frame changed: an image now shown larger than it was decoded
 /// loads the larger size, showing the smaller one meanwhile.
 fn resized(surface: &Surface, view: &NshView) {
@@ -1537,20 +1558,14 @@ fn resized(surface: &Surface, view: &NshView) {
         let Some(image) = s.image.as_ref() else {
             return;
         };
-        let (Some(picture), Some(source)) = (&image.image, &image.source) else {
+        let Some(upgrade) = resize_upgrade(image, want, |source| {
+            context(surface, &source.uri)
+                .locate(source)
+                .map_or(1.0, |l| l.density())
+        }) else {
             return;
         };
-        if image.load.is_some() || image.pending {
-            return;
-        }
-        let density = context(surface, &source.uri)
-            .locate(source)
-            .map_or(1.0, |l| l.density());
-        let longest = want.longest(picture.natural, density, source.size);
-        if longest <= picture.pixel_longest() {
-            return;
-        }
-        (image.generation, source.clone())
+        upgrade
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -1929,6 +1944,162 @@ mod tests {
         assert_eq!((size.width.0, size.height.0), (11, 10));
         let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e30" height="1"/>"#;
         assert_eq!(reported(huge), Some((i32::MAX, 1)));
+    }
+
+    /// A blank PNG of `width` × `height` pixels.
+    fn png_of_size(width: usize, height: usize) -> Vec<u8> {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::{bitmap_context, encode};
+        use objc2_core_graphics::CGBitmapContextCreateImage;
+
+        let context = bitmap_context(width, height).unwrap();
+        let image = CGBitmapContextCreateImage(Some(&context)).unwrap();
+        encode(&image, ImageFormat::Png).unwrap()
+    }
+
+    /// A 2048 × 1536 bitmap, large enough that a small box downsamples it.
+    fn large_photo() -> &'static [u8] {
+        static PNG: std::sync::LazyLock<Vec<u8>> =
+            std::sync::LazyLock::new(|| png_of_size(2048, 1536));
+        PNG.as_slice()
+    }
+
+    fn want_at(width: f32, height: f32, scale: f32) -> Want {
+        Want {
+            size: Size::new(Points(width), Points(height)),
+            scale,
+            mode: ResizeMode::Contain,
+        }
+    }
+
+    fn photo_source() -> ImageSource {
+        ImageSource {
+            uri: "data:image/png;nsh-key=zero-box-upgrade-test".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The small bucket a 120 × 120 point box at 2× decodes the photo at.
+    fn small_photo() -> (Picture, Natural) {
+        let bytes = large_photo();
+        let natural = Natural::of(bytes).unwrap();
+        assert_eq!(natural, Natural::Pixels(2048, 1536));
+        let small = want_at(120.0, 120.0, 2.0);
+        let longest = small.longest(natural, 1.0, None);
+        assert_eq!(longest, 256);
+        let picture = decoded(bytes, longest).unwrap();
+        assert_eq!(picture.pixel_longest(), 256);
+        (picture, natural)
+    }
+
+    #[test]
+    fn a_shown_downsampled_image_does_not_upgrade_when_its_box_collapses() {
+        let (picture, natural) = small_photo();
+        let small = want_at(120.0, 120.0, 2.0);
+        let zero = want_at(0.0, 0.0, 2.0);
+        let mut image = ImageState {
+            generation: 17,
+            source: Some(photo_source()),
+            image: Some(picture),
+            ..Default::default()
+        };
+        let frames = image.image.as_ref().unwrap().frames.clone();
+
+        assert!(
+            resize_upgrade(&image, zero, |_| 1.0).is_none(),
+            "a 0×0 box must not start a natural-size decode"
+        );
+        let shown = image.image.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&frames, &shown.frames));
+        assert_eq!(shown.pixel_longest(), 256);
+        assert!(image.load.is_none() && !image.pending);
+        assert_eq!(image.generation, 17, "a resize is not another load");
+
+        assert!(
+            resize_upgrade(&image, small, |_| 1.0).is_none(),
+            "the original box reuses its original bucket"
+        );
+        let large = want_at(800.0, 800.0, 2.0);
+        let Some((generation, source)) = resize_upgrade(&image, large, |_| 1.0) else {
+            panic!("a genuinely larger box upgrades");
+        };
+        assert_eq!(generation, 17);
+        assert_eq!(source.uri.as_ref(), photo_source().uri.as_ref());
+        let longest = large.longest(natural, 1.0, None);
+        assert_eq!(longest, 2048);
+
+        // The resize completion shows the larger decode, still under the
+        // first load's generation (no second `load` event).
+        image.image = Some(decoded(large_photo(), longest).unwrap());
+        let shown = image.image.as_ref().unwrap();
+        assert_eq!(shown.pixel_longest(), 2048);
+        assert_eq!(image.generation, 17);
+        assert!(resize_upgrade(&image, large, |_| 1.0).is_none());
+    }
+
+    #[test]
+    fn a_load_landing_after_its_box_collapsed_does_not_upgrade_to_natural() {
+        let (picture, _) = small_photo();
+        let zero = want_at(0.0, 0.0, 2.0);
+        let mut image = ImageState {
+            generation: 23,
+            source: Some(photo_source()),
+            load: Some(Load {
+                ticket: None,
+                ids: (0, 0),
+            }),
+            ..Default::default()
+        };
+        assert!(resize_upgrade(&image, zero, |_| 1.0).is_none());
+
+        // The small decode lands after the collapse, as `loaded` puts it on
+        // screen and rechecks the current size.
+        image.load = None;
+        image.image = Some(picture);
+        assert!(
+            resize_upgrade(&image, zero, |_| 1.0).is_none(),
+            "the post-load recheck must keep the small bucket at 0×0"
+        );
+        assert_eq!(image.image.as_ref().unwrap().pixel_longest(), 256);
+        assert!(image.load.is_none() && !image.pending);
+        assert_eq!(image.generation, 23, "the first load ended only once");
+    }
+
+    #[test]
+    fn zero_initial_loads_and_single_axis_boxes_keep_their_own_meaning() {
+        let bytes = large_photo();
+        let natural = Natural::of(bytes).unwrap();
+        let zero = want_at(0.0, 0.0, 2.0);
+        assert_eq!(
+            zero.longest(natural, 1.0, None),
+            2048,
+            "a first load still uses natural size after a frame at 0×0"
+        );
+
+        let (picture, _) = small_photo();
+        let image = ImageState {
+            generation: 29,
+            source: Some(photo_source()),
+            image: Some(picture),
+            ..Default::default()
+        };
+        assert!(
+            resize_upgrade(&image, zero, |_| 1.0).is_none(),
+            "only a pending first load may treat 0×0 as natural size"
+        );
+
+        let wide = want_at(200.0, 0.0, 2.0);
+        assert_eq!(wide.longest(natural, 1.0, None), 512);
+        assert!(
+            resize_upgrade(&image, wide, |_| 1.0).is_some(),
+            "a known width alone is not a collapsed box"
+        );
+        let tall = want_at(0.0, 200.0, 2.0);
+        assert_eq!(tall.longest(natural, 1.0, None), 724);
+        assert!(
+            resize_upgrade(&image, tall, |_| 1.0).is_some(),
+            "a known height alone is not a collapsed box"
+        );
     }
 
     /// A 1 × 1 PNG.

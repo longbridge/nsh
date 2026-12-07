@@ -1570,6 +1570,16 @@ struct Retags {
     retagged: rustc_hash::FxHashMap<NodeId, usize>,
 }
 
+/// A region reorder whose logical and layout child vectors were rebuilt at
+/// once. While it is active, the inserts that move its rows still run all
+/// of their node-level work but do not move the children in those vectors
+/// again one by one.
+struct ReorderBatch {
+    parent: Key,
+    /// Where every child is in the parent's rebuilt logical vector, by key.
+    positions: rustc_hash::FxHashMap<Key, usize>,
+}
+
 /// The shadow tree of one surface.
 ///
 /// Feed it [`Op`]s with [`Core::apply`], then call [`Core::commit`] once per
@@ -1773,6 +1783,9 @@ pub struct Core<M: TextEngine> {
     root: Key,
     viewport: Size<Points>,
     mount: Vec<MountItem>,
+    /// The region reorder being applied, while its child vectors stay in
+    /// their rebuilt order ([`ReorderBatch`]).
+    reorder_batch: Option<ReorderBatch>,
     track_tree_order: bool,
     tree_order_changed: bool,
     /// The tree changed: the shown overlays' places in the Tab order are
@@ -2193,6 +2206,7 @@ impl<M: TextEngine> Core<M> {
             root,
             viewport,
             mount: Vec::new(),
+            reorder_batch: None,
             track_tree_order: false,
             tree_order_changed: false,
             tab_places_stale: false,
@@ -8399,6 +8413,37 @@ impl<M: TextEngine> Core<M> {
         child_id: NodeId,
         before: Option<NodeId>,
     ) -> Result<(), ApplyError> {
+        self.insert_with_mode::<false>(parent_id, child_id, before)
+    }
+
+    /// Inserts a row of the active reorder batch. Its logical and layout
+    /// child vectors already have their final order, so only the node-level
+    /// work and the native move of an insert remain.
+    pub(super) fn insert_in_reorder_batch(
+        &mut self,
+        parent_id: NodeId,
+        child_id: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), ApplyError> {
+        // Applying the rows used to be one op each: culling still sees the
+        // same kind of activity, though the vector moves are batched.
+        self.cull_epoch += 1;
+        self.insert_with_mode::<true>(parent_id, child_id, before)?;
+        // Its corners follow its new parent's, as applying an Insert op does.
+        if let Ok(key) = self.key(child_id)
+            && self.nodes[key as usize].rare().parent_corners
+        {
+            self.mark(key, dirty::VIEW);
+        }
+        Ok(())
+    }
+
+    fn insert_with_mode<const IN_REORDER_BATCH: bool>(
+        &mut self,
+        parent_id: NodeId,
+        child_id: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), ApplyError> {
         let parent = self.key(parent_id)?;
         if !self.runs.is_empty() || !self.folded.is_empty() {
             if self.fold_run(parent, parent_id, child_id, before) {
@@ -8472,7 +8517,7 @@ impl<M: TextEngine> Core<M> {
         // parent has no native view.
         let parent_created = self.nodes[parent as usize].created;
         if self.nodes[child as usize].parent != NO_KEY {
-            self.unlink(child, !parent_created);
+            self.unlink_with_mode::<IN_REORDER_BATCH>(child, !parent_created);
         }
 
         let p = &self.nodes[parent as usize];
@@ -8488,13 +8533,20 @@ impl<M: TextEngine> Core<M> {
             self.warn_text_outside_text(parent, child);
         }
         let p = &self.nodes[parent as usize];
-        let pos = match before {
-            Some(b) => {
-                let (pos, looked) = position_from_ends(&p.children, &b).expect("anchor is a child");
-                self.placing(looked);
-                pos
+        let pos = if IN_REORDER_BATCH {
+            let batch = self.reorder_batch.as_ref().expect("reorder batch");
+            debug_assert_eq!(batch.parent, parent);
+            *batch.positions.get(&child).expect("batched reorder child")
+        } else {
+            match before {
+                Some(b) => {
+                    let (pos, looked) =
+                        position_from_ends(&p.children, &b).expect("anchor is a child");
+                    self.placing(looked);
+                    pos
+                }
+                None => p.children.len(),
             }
-            None => p.children.len(),
         };
         self.set_inline(child, inline);
         if !inline {
@@ -8507,8 +8559,10 @@ impl<M: TextEngine> Core<M> {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
-        self.shifting(self.nodes[parent as usize].children.len() - pos);
-        self.nodes[parent as usize].children.insert(pos, child);
+        if !IN_REORDER_BATCH {
+            self.shifting(self.nodes[parent as usize].children.len() - pos);
+            self.nodes[parent as usize].children.insert(pos, child);
+        }
         self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
@@ -8586,7 +8640,8 @@ impl<M: TextEngine> Core<M> {
         if let Some(child_layout) = self.nodes[child as usize].layout {
             // List cells, screens, modals and header items stay independent
             // layout roots.
-            if self.nodes[parent as usize].list.is_none()
+            if !IN_REORDER_BATCH
+                && self.nodes[parent as usize].list.is_none()
                 && !self.nodes[child as usize].is_layout_root()
             {
                 let index = self.layout_index_at(parent, pos);
@@ -8651,6 +8706,10 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     fn unlink(&mut self, key: Key, emit_remove: bool) {
+        self.unlink_with_mode::<false>(key, emit_remove)
+    }
+
+    fn unlink_with_mode<const IN_REORDER_BATCH: bool>(&mut self, key: Key, emit_remove: bool) {
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
@@ -8659,12 +8718,15 @@ impl<M: TextEngine> Core<M> {
             self.restoring_modal_focus = true;
         }
         let parent = self.nodes[key as usize].parent;
-        let siblings = &mut self.nodes[parent as usize].children;
-        let pos = siblings
-            .iter()
-            .position(|&c| c == key)
-            .expect("child of parent");
-        siblings.remove(pos);
+        let kind = self.nodes[key as usize].kind;
+        if !IN_REORDER_BATCH {
+            let siblings = &mut self.nodes[parent as usize].children;
+            let pos = siblings
+                .iter()
+                .position(|&c| c == key)
+                .expect("child of parent");
+            siblings.remove(pos);
+        }
         self.key_content_changed(parent);
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
@@ -8713,7 +8775,6 @@ impl<M: TextEngine> Core<M> {
             self.mark_text_block(parent);
             return;
         }
-        let kind = self.nodes[key as usize].kind;
         if kind == Kind::InputAccessory {
             self.accessory_attached(key, false);
         }
@@ -8721,7 +8782,8 @@ impl<M: TextEngine> Core<M> {
             self.mark(parent, dirty::SCREEN);
         }
         if let Some(layout) = layout {
-            if self.nodes[parent as usize].list.is_none()
+            if !IN_REORDER_BATCH
+                && self.nodes[parent as usize].list.is_none()
                 && !self.nodes[key as usize].is_layout_root()
             {
                 let parent_layout = self.nodes[parent as usize]

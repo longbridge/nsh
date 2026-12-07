@@ -1820,11 +1820,14 @@ class Player {
 
   /**
    * What the runtime does once a gate ran after the app started: makes
-   * what it registered visible to the running engines.
+   * what it registered visible to the running engines. It enters the
+   * engine through `call`, like every entry that pumps: the batch it
+   * applies may move the focus, and the focus listener's own `call` then
+   * waits until this one returns instead of entering the engine inside it.
    */
   afterGate(gate) {
     if (typeof this.wasm.nsh_after_gate !== "function") return;
-    this.withStrings([gate], (p, l) => this.wasm.nsh_after_gate(p, l));
+    this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));
   }
 
   // Tests ---------------------------------------------------------------
@@ -7477,6 +7480,8 @@ class Player {
     if (!this.history) return;
     this.pageUrl = null;
     this.pageUrlPush = false;
+    this.pageUrlDepth = null;
+    this.earlierUrls = null;
     this.endPopAnswer();
     const index = this.historyIndex;
     this.historyIndex = 0;
@@ -7552,7 +7557,9 @@ class Player {
    * (`syncHistory`); with `push` (`history: "push"`) an entry of its own
    * after it, unless the turn pushed a page's (which takes the address) or
    * it is the address shown. In one turn the last address wins, and a push
-   * wins over a replace. Resolved against `addressBase()`; one of another
+   * wins over a replace. An address of an earlier turn that is not written
+   * yet when a later turn pushes pages stays its own turn's
+   * (`keepEarlierUrl`). Resolved against `addressBase()`; one of another
    * origin is dropped (TS's `setUrl` throws for it first, in `runtime.js`). */
   setPageUrl(url, push = false) {
     if (!this.history) return;
@@ -7567,6 +7574,7 @@ class Player {
       console.warn(`[nsh] the app's address is not of the page's origin: ${resolved.href}`);
       return;
     }
+    this.keepEarlierUrl();
     this.pageUrl = resolved.href;
     if (push && this.earlyPushed) {
       // An entry of its own was written for this task's push already
@@ -7574,8 +7582,76 @@ class Player {
       push = false;
     }
     if (push) this.pageUrlPush = true;
-    this.pageUrlSets = (this.pageUrlSets ?? 0) + 1;
+    const sets = (this.pageUrlSets = (this.pageUrlSets ?? 0) + 1);
+    // The depth of the pages the turn leaves shown, once all of its batch
+    // is applied (`keepEarlierUrl`).
+    this.pageUrlDepth = null;
+    queueMicrotask(() => {
+      if (this.pageUrlSets === sets && this.pageUrl != null) this.pageUrlDepth = this.backDepth();
+    });
     this.syncHistorySoon(push);
+  }
+
+  /**
+   * The address of an earlier turn that is not written yet, now that a
+   * later turn sets one. The entries are written a task later
+   * (`syncHistorySoon`), and an animation frame can run before that task:
+   * the turns of two frames then reach one `syncHistory`. An address is the
+   * entry's of the pages its turn left shown: when a later turn pushed
+   * pages above them, it is written there before their entries
+   * (`writeEarlierUrls`), not on the entry of the pages pushed after it.
+   * Kept by depth, the last turn's at each.
+   */
+  keepEarlierUrl() {
+    if (this.pageUrl == null || this.pageUrlDepth == null) return;
+    (this.earlierUrls ??= new Map()).set(this.pageUrlDepth, { url: this.pageUrl, push: this.pageUrlPush });
+    this.pageUrl = null;
+    this.pageUrlPush = false;
+    this.pageUrlDepth = null;
+  }
+
+  /**
+   * Writes the addresses of earlier turns (`keepEarlierUrl`) when the
+   * pages shown went deeper than the entries: the current entry's address,
+   * an entry of its own for a push, and the entries pushed for the pages
+   * above it get the addresses their turns left. Returns them by depth for
+   * those entries. Otherwise (no page pushed, a traversal waited for, the
+   * app's own back entry current) the turns' addresses are one as before:
+   * the last wins, and a push over a replace.
+   */
+  writeEarlierUrls(depth, have, held) {
+    let earlier = this.earlierUrls;
+    this.earlierUrls = null;
+    const deeper = depth > have && !held && !this.ignoredPops;
+    if (deeper && this.pageUrl != null && this.pageUrlDepth != null && this.pageUrlDepth < depth) {
+      // A later turn pushed pages and set no address: this one is the
+      // entry's of the pages under them.
+      (earlier ??= new Map()).set(this.pageUrlDepth, { url: this.pageUrl, push: this.pageUrlPush });
+      this.pageUrl = null;
+      this.pageUrlPush = false;
+      this.pageUrlDepth = null;
+    }
+    if (!earlier?.size) return null;
+    if (!deeper) {
+      // The address set since is the turn's last (`keepEarlierUrl` keeps
+      // one only for the address that follows it).
+      for (const { push } of earlier.values()) if (push) this.pageUrlPush = true;
+      return null;
+    }
+    const current = earlier.get(have);
+    if (current && current.url !== location.href) {
+      try {
+        // Absolute: `setPageUrl` resolved it.
+        if (current.push) this.pushEntry(have, current.url);
+        else history.replaceState(history.state, "", current.url);
+        this.historyUrls[this.historyIndex] = current.url;
+        this.shownUrl = current.url;
+        if (!this.historyIndex) this.firstUrl = current.url;
+      } catch (error) {
+        this.showError(`UrlScheme.setUrl(${JSON.stringify(current.url)}): ${error?.message ?? error}`);
+      }
+    }
+    return earlier;
   }
 
   /** Whether an address pushed now can have its entry at once, in the task
@@ -7684,8 +7760,11 @@ class Player {
   syncHistory() {
     const depth = this.backDepth();
     const have = this.historyDepth;
-    if (depth > have && this.heldIndex === this.historyIndex && this.holdsBack()) this.liftHeldEntry();
-    for (let i = have + 1; i <= depth; i++) this.pushEntry(i);
+    const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
+    const earlier = this.writeEarlierUrls(depth, have, held);
+    if (held) this.liftHeldEntry();
+    for (let i = have + 1; i <= depth; i++) this.pushEntry(i, earlier?.get(i)?.url);
+    if (earlier && this.pageUrl == null) this.shownUrl = location.href;
     if (depth < have && this.takeOverEntry(depth)) {
       // The address is on the entry the page that went had (`takeOverEntry`).
     } else if (depth < have) {
@@ -7711,6 +7790,7 @@ class Player {
       const push = this.pageUrlPush && depth <= have && url !== location.href;
       this.pageUrl = null;
       this.pageUrlPush = false;
+      this.pageUrlDepth = null;
       try {
         // Absolute: `setPageUrl` resolved it.
         if (push) this.pushEntry(depth, url);

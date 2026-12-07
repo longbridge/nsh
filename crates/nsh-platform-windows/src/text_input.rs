@@ -113,7 +113,7 @@ use windows::{
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
+                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
                 CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
                 EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
                 EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
@@ -1072,12 +1072,14 @@ impl InputState {
                     | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
-                    | CFM_BOLD
                     | CFM_ITALIC
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
                 cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                // The weight alone: with CFM_BOLD in the mask too, RichEdit
+                // takes the bold effect over wWeight, and no CFE_BOLD meant
+                // every weight drew at 400 (#4715).
                 cf.wWeight = style.font_weight;
                 cf.Base.dwEffects = if style.italic {
                     CFE_ITALIC
