@@ -18,8 +18,10 @@ use crate::rich_editor::state::Affinity;
 /// The block id of the document itself (its children's parent).
 pub(crate) const DOC: u64 = 0;
 
-/// The id of the slot a node view with an editable content slot renders
-/// its content in (a box measured in its block's box).
+/// The id of the box inside block `id` that its content is framed in when
+/// that box is not the block's own origin: a node view's editable content
+/// slot, and a `details` block's summary row past its marker (both measured
+/// in the block's box).
 pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }

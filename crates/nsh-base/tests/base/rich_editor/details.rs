@@ -33,6 +33,41 @@ fn details_then_paragraph() -> Value {
     })
 }
 
+/// Where the drawn caret stands, once it is there: the middle of its box,
+/// so the half width it is drawn with does not count.
+fn caret_at(app: &mut Headless) -> f32 {
+    let caret = |s: &nsh_testing::Screen| s.layout("id:rich-editor-caret").ok().flatten();
+    app.wait_until("the caret", Duration::from_secs(5), |s| caret(s).is_some())
+        .unwrap();
+    let caret = caret(app.screen()).expect("the caret is drawn");
+    caret.bounds.origin.x.0 + caret.bounds.size.width.0 * 0.5
+}
+
+/// The drawn text `line`, and the box it is drawn in.
+fn drawn(app: &Headless, line: &str) -> nsh_testing::LayoutNode {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == line))
+        .unwrap_or_else(|| panic!("{line} is drawn"))
+}
+
+/// Where the caret stands after `count` characters of the drawn text
+/// `line`: its left edge plus that many advances.
+fn edge_of(app: &Headless, line: &str, count: usize) -> f32 {
+    let text = drawn(app, line);
+    text.bounds.origin.x.0 + char_advance(&text.text.expect("drawn text").text) * count as f32
+}
+
+/// What the editor's sink holds, not the document its accessibility value
+/// reads.
+fn sink(app: &Headless) -> Option<String> {
+    app.screen()
+        .input_field_text("id:editor")
+        .unwrap()
+        .map(str::to_owned)
+}
+
 #[test]
 fn an_open_details_shows_its_summary_and_its_content() {
     let mut app = start(details_doc("标题", true, "里"));
@@ -143,6 +178,99 @@ fn keys_do_not_put_the_caret_into_closed_content() {
     // goes no further in.
     keys(&mut app, &["ArrowRight"; 6]);
     see(&mut app, "Sel 7-7");
+}
+
+/// The caret in a summary line stands where the summary's text is drawn:
+/// the marker before it belongs to the `details` block, so the line's text
+/// starts past it.
+#[test]
+fn a_caret_in_a_summary_stands_where_its_text_is() {
+    let mut app = start(details_then_paragraph());
+    app.press("text:标题").expect("the summary takes a press");
+    keys(&mut app, &["home"]);
+    see(&mut app, "Sel 2-2");
+    assert!(
+        (caret_at(&mut app) - edge_of(&app, "标题", 0)).abs() <= 1.0,
+        "the caret at the start of the summary is at its text's first character"
+    );
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert!(
+        (caret_at(&mut app) - edge_of(&app, "标题", 2)).abs() <= 1.0,
+        "the caret at the end of the summary is past its text's last character"
+    );
+}
+
+/// A press in the summary's text lands where that text is drawn: the
+/// marker before it is the `details` block's, so the line's text starts
+/// past it.
+#[test]
+fn a_press_in_a_summary_lands_where_its_text_is() {
+    let mut app = start(details_then_paragraph());
+    let text = drawn(&app, "标题").text.expect("drawn text");
+    // Just past the left edge of the second character.
+    let at = Point::new(px(char_advance(&text.text) + 1.0), px(2.0));
+    app.wait(Duration::from_millis(600)).unwrap();
+    app.press_at("text:标题", at).unwrap();
+    see(&mut app, "Sel 3-3");
+}
+
+/// Closing takes the caret out of the content it hides, to the end of the
+/// summary line: drawn where that text is, not where the caret stood.
+#[test]
+fn closing_draws_the_caret_at_the_end_of_the_summarys_text() {
+    let mut app = start(details_then_paragraph());
+    app.press("text:里").expect("the content takes a press");
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 8-8");
+    app.press("label:标题").unwrap();
+    app.wait_for_gone("text:里", Duration::from_secs(2))
+        .expect("the content goes away");
+    see(&mut app, "Sel 4-4");
+    assert!(
+        (caret_at(&mut app) - edge_of(&app, "标题", 2)).abs() <= 1.0,
+        "the caret closing leaves is at the end of the summary's text"
+    );
+}
+
+/// The sink holds the text before the caret for an input method: it
+/// follows the caret a fold moves, as it follows one a key moves.
+#[test]
+fn closing_takes_the_sinks_text_to_the_summary_line() {
+    let mut app = start_on(details_then_paragraph(), Os::MacOs, true);
+    app.press("text:里").expect("the content takes a press");
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 8-8");
+    assert_eq!(sink(&app).as_deref(), Some("里"));
+    app.press("label:标题").unwrap();
+    app.wait_for_gone("text:里", Duration::from_secs(2))
+        .expect("the content goes away");
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("标题"));
+}
+
+/// A key that stops at a closed block moves the caret as a fold does: the
+/// sink's text goes with it.
+#[test]
+fn a_key_stopping_at_a_closed_block_takes_the_sinks_text_there() {
+    let mut app = start_on(
+        json!({
+            "type": "doc",
+            "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "前" }] },
+                details("标题", false, "里")
+            ]
+        }),
+        Os::MacOs,
+        true,
+    );
+    app.press("text:前").expect("the paragraph takes a press");
+    see(&mut app, "Sel 2-2");
+    // Off the end of the paragraph the summary line comes first, then the
+    // closed block's hidden content: the caret stops at the line's end.
+    keys(&mut app, &["ArrowRight"; 6]);
+    see(&mut app, "Sel 7-7");
+    assert_eq!(sink(&app).as_deref(), Some("标题"));
 }
 
 #[test]

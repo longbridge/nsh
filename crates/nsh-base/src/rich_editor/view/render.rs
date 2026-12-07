@@ -479,6 +479,7 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
     let state_open = open;
     let mark_open = open;
     let content_rv = rv.clone();
+    let row_rv = rv.clone();
     view()
         .flex_col()
         .child(
@@ -510,11 +511,22 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
                                 .into_element()
                         })),
                 )
-                .child(view().flex_1().min_w(px(0.0)).child(details_child(
-                    rv.clone(),
-                    id,
-                    crate::rich_editor::details::SUMMARY,
-                ))),
+                // The summary's own box, past the marker: the blocks in it
+                // are framed there, so its place in the block is a frame of
+                // its own (`Geometry::origin`).
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .on_layout(move |b: &Bounds<Points>| {
+                            row_rv.set_frame(slot_id(id), Some(id), *b)
+                        })
+                        .child(details_child(
+                            rv.clone(),
+                            id,
+                            crate::rich_editor::details::SUMMARY,
+                        )),
+                ),
         )
         .child(dynamic(move || {
             open.get().then(|| {
@@ -524,7 +536,9 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
 }
 
 /// The children of `parent` of node type `name`, drawn as blocks: a
-/// `details` draws its summary and its content in places of its own.
+/// `details` draws its summary and its content in places of its own. The
+/// summary's blocks are framed in the row's box past the marker
+/// (`slot_id(parent)`), the content's in the block's own.
 fn details_child(rv: Rv, parent: u64, name: &'static str) -> AnyElement {
     let list_rv = rv.clone();
     let list = computed(move || {
@@ -538,7 +552,13 @@ fn details_child(rv: Rv, parent: u64, name: &'static str) -> AnyElement {
                 children
                     .iter()
                     .filter(|b| b.node.ty().name() == name)
-                    .cloned()
+                    .map(|b| BlockItem {
+                        parent: match name == crate::rich_editor::details::SUMMARY {
+                            true => slot_id(parent),
+                            false => parent,
+                        },
+                        ..b.clone()
+                    })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -2815,7 +2835,8 @@ impl Rv {
 
     /// Moves the caret out of content that is not drawn, when it is in a
     /// `details` block that just closed: it goes to the end of the block's
-    /// summary line, which is always drawn.
+    /// summary line, which is always drawn. The sink follows it, as it
+    /// follows a caret a key or a press moves.
     pub(crate) fn caret_out_of_hidden(&self) {
         let mut tr = {
             // The session's state, not the one drawn last: a press may have
@@ -2832,8 +2853,9 @@ impl Rv {
             tr
         };
         tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
-        if let Err(e) = self.session.dispatch(tr) {
-            log::warn!("RichEditor: a transaction was refused: {e}");
+        match self.session.dispatch(tr) {
+            Ok(()) => self.empty_sink(),
+            Err(e) => log::warn!("RichEditor: a transaction was refused: {e}"),
         }
     }
 

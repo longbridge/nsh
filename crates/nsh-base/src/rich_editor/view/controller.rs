@@ -1120,24 +1120,29 @@ impl Rv {
     // Committing.
 
     pub(crate) fn dispatch(&self, tr: Transaction) {
-        let tr = self.keep_selection_in_view(tr);
+        let (tr, moved) = self.keep_selection_in_view(tr);
         if let Err(e) = self.session.dispatch(tr) {
             log::warn!("RichEditor: a transaction was refused: {e}");
+            return;
+        }
+        if moved {
+            self.empty_sink();
         }
     }
 
     /// `tr` with its selection moved out of content that is not drawn (a
-    /// closed `details`), when any end of it lands there.
-    fn keep_selection_in_view(&self, mut tr: Transaction) -> Transaction {
+    /// closed `details`), when any end of it lands there, and whether it
+    /// moved: the sink then holds the text before the caret it left.
+    fn keep_selection_in_view(&self, mut tr: Transaction) -> (Transaction, bool) {
         let selection = tr.selection();
         let doc = tr.doc().clone();
         let Some(fixed) =
             self.visible_selection(&doc, selection.from(), selection.to(), Some(&tr.mapping))
         else {
-            return tr;
+            return (tr, false);
         };
         tr.set_selection(fixed);
-        tr
+        (tr, true)
     }
 
     /// Subscribes the caller to session state notifications without exposing
@@ -1595,7 +1600,7 @@ impl Rv {
     /// Empties the sink, unless an input method is composing there or its
     /// edit is being applied; on iOS, sets it to the text before the caret
     /// ([`Self::sink_context`]).
-    fn empty_sink(&self) {
+    pub(super) fn empty_sink(&self) {
         // The sink keeps the text the keyboard's trackpad started on until
         // it lets go (`floating_cursor`): UIKit's gesture selects in that
         // text as it goes, and the caret passes many places on the way.
