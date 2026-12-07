@@ -1694,7 +1694,8 @@ class Player {
     // What side modules import (`main`): the instance's own exports.
     this.mainExports = instance.exports;
     this.sideLoads = new Map();
-    // Side modules compiled ahead (`prefetchSides`), by name.
+    // Side modules compiled ahead (`prefetchSides`) or kept by a load
+    // whose needs failed (`instantiateSide`), by name.
     this.sideModules = new Map();
     this.trapped = false;
     // The glue's own setup (its view of the memory, wasm-bindgen's tables)
@@ -1725,9 +1726,10 @@ class Player {
   /**
    * Loads the side modules `names` (as `nsh package --target web` maps
    * them per chunk: the parts of `nsh/base`, standard modules and features
-   * the main module was published without) in parallel, each after the
-   * side modules it imports from, and calls each gate once. `table` is the
-   * page's `sides`: by name, `{ url, gate?, needs, onDemand? }` (`onDemand`:
+   * the main module was published without) in parallel: each downloads
+   * and compiles right away, and is instantiated after the side modules it
+   * imports from; each gate is called once. `table` is the page's `sides`:
+   * by name, `{ url, gate?, needs, onDemand? }` (`onDemand`:
    * only a load that needs it, a chunk's or `loadData`'s, fetches it;
    * `nsh package` marks every side module it writes so). A page awaits it
    * before a chunk that needs them runs (its `prepareChunk`).
@@ -1802,12 +1804,28 @@ class Player {
 
   async instantiateSide(name, { url, gate, needs }, table) {
     const imports = { main: this.mainExports };
-    const from = await Promise.all((needs ?? []).map((need) => this.loadSide(need, table)));
-    (needs ?? []).forEach((need, i) => { imports[need] = from[i]; });
-    // Compiled ahead when it was prefetched; else now, at full priority.
+    // Compiled ahead when it was prefetched or kept by an earlier load;
+    // else now, at full priority, while the side modules it needs load:
+    // only its instance waits for theirs.
     const ahead = this.sideModules.get(name);
     this.sideModules.delete(name);
-    const module = await (ahead?.catch(() => null) ?? null) ?? await this.compileSide(url);
+    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? this.compileSide(url)) : this.compileSide(url);
+    // A failure is the load's, once the side modules it needs are in; until
+    // then it is not unhandled.
+    compiled.catch(() => {});
+    let from;
+    try {
+      from = await Promise.all((needs ?? []).map((need) => this.loadSide(need, table)));
+    } catch (err) {
+      // Kept for the load that tries again, as a prefetched one is.
+      this.sideModules.set(name, compiled);
+      compiled.catch(() => {
+        if (this.sideModules.get(name) === compiled) this.sideModules.delete(name);
+      });
+      throw err;
+    }
+    (needs ?? []).forEach((need, i) => { imports[need] = from[i]; });
+    const module = await compiled;
     const instance = await WebAssembly.instantiate(module, imports);
     if (gate) {
       const register = instance.exports[gate];

@@ -6973,11 +6973,11 @@ test("a side module that failed keeps the modules it needs that loaded, and its 
   const shared = await player.loadSide("nsh_shared_1", table);
   await player.loadSide("nsh_part_fields", table);
   assert.equal(await player.loadSide("nsh_shared_1", table), shared);
-  assert.deepEqual(compiled, ["shared.wasm", "fields.wasm", "fields.wasm"]);
+  assert.deepEqual(compiled, ["fields.wasm", "shared.wasm", "fields.wasm"]);
   assert.deepEqual(gates, ["g"]);
 });
 
-test("a module that a failed one needs failing is loaded again too", async () => {
+test("a module that a failed one needs failing is loaded again too, and the one that needs it is not downloaded again", async () => {
   const table = {
     nsh_shared_1: { url: "shared.wasm", needs: [] },
     nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_shared_1"] },
@@ -6986,7 +6986,35 @@ test("a module that a failed one needs failing is loaded again too", async () =>
   await assert.rejects(player.loadSide("nsh_part_fields", table), /shared.wasm: HTTP 503/);
   assert.deepEqual(gates, []);
   await player.loadSide("nsh_part_fields", table);
-  assert.deepEqual(compiled, ["shared.wasm", "shared.wasm", "fields.wasm"]);
+  assert.deepEqual(compiled, ["fields.wasm", "shared.wasm", "shared.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module downloads while the side modules it needs load, and runs after them", async () => {
+  const table = {
+    nsh_shared_1: { url: "shared.wasm", needs: [] },
+    nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_shared_1"] },
+  };
+  const { player, compiled, gates } = sidePlayer();
+  const module = await WebAssembly.compile(SIDE_WASM);
+  const held = new Map();
+  player.compileSide = (url) => {
+    compiled.push(url);
+    return new Promise((resolve) => held.set(url, resolve));
+  };
+  const turns = async () => {
+    for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  // Both are requested before the one it needs is in.
+  assert.deepEqual(compiled.sort(), ["fields.wasm", "shared.wasm"]);
+  // Its own module is in; it waits for the one it needs.
+  held.get("fields.wasm")(module);
+  await turns();
+  assert.deepEqual(gates, []);
+  held.get("shared.wasm")(module);
+  await load;
   assert.deepEqual(gates, ["g"]);
 });
 
