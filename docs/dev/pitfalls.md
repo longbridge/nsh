@@ -91,6 +91,12 @@ Things that were found the hard way. Read the section of the area you change bef
   size, minimum or maximum height; the width unless one is in those widths or in its padding, border or margins. The node is still
   laid out with the whole parent size. A style property or a Taffy version that resolves something else against the parent's size
   must be added there, or its layout stays at the size it was first cached at (`layouts_follow_the_parent_sizes_their_percentages_read`).
+- **The frame walk passes over a subtree whose frames stand** (`Core::frames_stand`, for made views in `emit_frames_in` and culled
+  ones in `cull_frames_in`): nothing in it was laid out anew (`LayoutTree::stale`) and its origin moved by whole device pixels, so
+  every frame in it rounds as it did. Whatever else a frame is taken from must stop that there: a containing block above the
+  subtree (`Node::escapes`, which culled views keep too; without it a culled view placed absolutely further up kept its frame as the
+  made view around it moved), an overlay's or a scroll bar's own placement, a right-to-left parent's mirroring. A subtree hidden, or
+  made, forgets where it was emitted (`Node::emitted`) and is walked again (`culled_frames_kept_are_those_a_new_layout_gives`).
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
