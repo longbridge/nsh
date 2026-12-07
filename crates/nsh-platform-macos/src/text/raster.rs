@@ -80,7 +80,8 @@ pub(crate) struct Raster {
     surface: CFRetained<IOSurfaceRef>,
     /// Where in `surface` it is, in pixels from the top left, when the
     /// surface is an atlas shared with the batch's other texts
-    /// ([`Atlas`]); `None` when the surface is its own.
+    /// ([`Atlas`]) or a stepped surface of its own larger than it
+    /// ([`stepped`]); `None` when it is all of its own surface.
     place: Option<Place>,
     /// The layer size (points) and density it was painted for.
     size: CGSize,
@@ -337,6 +338,19 @@ const ATLAS_GAP: usize = 2;
 /// has surfaces of a few sizes to reuse rather than one per batch.
 const ATLAS_STEP: usize = 64;
 
+/// A text's own surface is this many pixels wider than its picture at
+/// most, and [`ATLAS_STEP`] taller: few enough sizes for the pool to reuse
+/// while a window is resized, at most about an eighth more pixels for a
+/// text too large for an atlas ([`ATLAS_ITEM_WIDTH`]); a short text alone
+/// in its batch takes at most 32 KiB more at 128 × 64.
+const SURFACE_STEP_X: usize = 128;
+
+/// `side` pixels and the [`ATLAS_GAP`] to clear past them, rounded up to a
+/// multiple of `step` (at most [`MAX_SIDE`]).
+fn stepped(side: usize, step: usize) -> usize {
+    ((side + ATLAS_GAP).div_ceil(step) * step).min(MAX_SIDE)
+}
+
 /// A text's place in an atlas: x, y, width and height in pixels from its
 /// top left.
 type Place = (usize, usize, usize, usize);
@@ -591,14 +605,36 @@ impl Job<'_> {
     fn paint(&self, scale: CGFloat) -> Option<Raster> {
         let laid = self.layout.downcast::<CoreTextLayout>()?;
         let (w, h) = self.pixels(scale)?;
-        let surface = POOL.take(w, h)?;
+        // A stepped size, so that a text whose size changes every frame (a
+        // paragraph while its window is resized) paints into a pooled
+        // surface rather than a new one per frame: a new surface's memory
+        // faults its pages in again, which cost more than its painting. The
+        // picture is the surface's top left `w` × `h`, shown through
+        // `contentsRect` as an atlas place is.
+        let surface = POOL.take(stepped(w, SURFACE_STEP_X), stepped(h, ATLAS_STEP))?;
+        let (sw, sh) = (surface.width(), surface.height());
         // SAFETY: the surface is this thread's alone (new, or a pooled one
         // nothing else holds or shows, see [`Pool::take`]): locked for
-        // writing while the context draws into its memory, `h` rows of
+        // writing while the context draws into its memory, `sh` rows of
         // `bytes_per_row` bytes, and unlocked before anyone else sees it.
         unsafe {
             if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
                 return None;
+            }
+            // A pooled surface holds what it showed before: the gaps to
+            // the picture's right and below are cleared, as an atlas
+            // place's are, so that nothing stale is where Core Animation
+            // samples its edges. The rest is never sampled.
+            if (sw, sh) != (w, h) {
+                let row = surface.bytes_per_row();
+                let origin = surface.base_address().as_ptr().cast::<u8>();
+                let right = (w + ATLAS_GAP).min(sw);
+                for r in 0..h {
+                    std::ptr::write_bytes(origin.add(r * row + w * 4), 0, (right - w) * 4);
+                }
+                for r in h..(h + ATLAS_GAP).min(sh) {
+                    std::ptr::write_bytes(origin.add(r * row), 0, right * 4);
+                }
             }
             let painted = paint_into(&surface, (w, h), scale, |cx| {
                 super::paint(cx, self.text, laid, self.content, None, None);
@@ -607,8 +643,8 @@ impl Job<'_> {
             painted?;
         }
         Some(Raster {
+            place: ((sw, sh) != (w, h)).then_some((0, 0, w, h)),
             surface,
-            place: None,
             size: self.size,
             scale,
             text: self.text.clone(),
@@ -1091,8 +1127,8 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, RETRIES, Rasters,
-        State, prerender,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, ATLAS_WIDTH, POOL, Place, Pool, QUIET,
+        RETRIES, Rasters, SURFACE_STEP_X, State, prerender, stepped,
     };
 
     /// What the probe layer paints.
@@ -1279,7 +1315,13 @@ mod tests {
             (points.width * scale).ceil() as usize,
             (points.height * scale).ceil() as usize,
         );
-        assert_eq!((raster.surface.width(), raster.surface.height()), (w, h));
+        // Alone in its batch, on a stepped surface of its own, at its top
+        // left.
+        assert_eq!(
+            (raster.surface.width(), raster.surface.height()),
+            (stepped(w, SURFACE_STEP_X), stepped(h, ATLAS_STEP))
+        );
+        assert_eq!(raster.place, Some((0, 0, w, h)));
 
         let (text, layout, content) = (text.clone(), layout.clone(), *content);
         let expected = drawn_by_core_animation(
@@ -1290,43 +1332,57 @@ mod tests {
                 super::super::paint(cx, &text, laid, content, None, None);
             }),
         );
-        assert_eq!((expected.w, expected.h), (w, h), "the backing store's size");
+        assert_matches(&raster.surface, (0, 0, w, h), &expected);
+        assert_clear_gaps(&raster.surface, &[(0, 0, w, h)]);
+    }
 
-        let surface = &raster.surface;
-        // SAFETY: locked for reading while its rows are compared; `'BGRA'`
-        // pixels, `h` rows of `bytes_per_row` bytes.
-        let (mut worst, mut differing, mut inked) = (0u8, 0usize, false);
-        unsafe {
-            assert_eq!(
-                surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()),
-                0
-            );
-            let base = surface.base_address().as_ptr().cast::<u8>();
-            let stride = surface.bytes_per_row();
-            for y in 0..h {
-                let row = std::slice::from_raw_parts(base.add(y * stride), w * 4);
-                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-                    let ours = [px[2], px[1], px[0], px[3]];
-                    let at = (y * w + x) * 4;
-                    let theirs = &expected.rgba[at..at + 4];
-                    inked |= ours[3] != 0;
-                    // Coverage must match exactly; colors to a step.
-                    assert_eq!(ours[3], theirs[3], "alpha at ({x}, {y})");
-                    let diff = (0..3)
-                        .map(|i| ours[i].abs_diff(theirs[i]))
-                        .max()
-                        .unwrap_or(0);
-                    worst = worst.max(diff);
-                    differing += usize::from(diff > 0);
-                }
-            }
-            surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
-        }
-        assert!(inked, "the text is painted");
+    /// A text alone in its batch whose view gets a few pixels wider every
+    /// frame (a paragraph while its window is resized) paints into the
+    /// same pooled surface once nothing shows the last one, rather than a
+    /// new surface per size; what the surface showed before is cleared
+    /// around the new picture.
+    #[test]
+    fn a_resized_text_paints_into_its_pooled_surface_again() {
+        let engine = CoreTextEngine::default();
+        let (item, _) = text_item(&engine, 3_000);
+        let MountItem::Text { text, layout, .. } = &item else {
+            unreachable!()
+        };
+        let scale: CGFloat = 1.0;
+        let batch = |extra: f32| MountBatch {
+            items: vec![
+                MountItem::Frame {
+                    id: 3_000,
+                    // A size no other test's text has, so the shared
+                    // pool's surfaces of its step (640 × 448) are this
+                    // test's.
+                    frame: Bounds::new(
+                        Point::default(),
+                        Size::new(Points(600.0 + extra), Points(431.0)),
+                    ),
+                },
+                item.clone(),
+            ],
+        };
+        let raster = prerender(&batch(0.0), scale, &mut State::default())
+            .take(3_000, text, layout)
+            .expect("a raster");
+        let first: *const IOSurfaceRef = &*raster.surface;
+        let place = raster.place.expect("smaller than its stepped surface");
+        drop(raster);
+        with_kept(&POOL, first, |surface| fill_surface(surface, 0xff));
+
+        let raster = prerender(&batch(3.0), scale, &mut State::default())
+            .take(3_000, text, layout)
+            .expect("a raster");
         assert!(
-            worst <= 2,
-            "colors differ by up to {worst} in {differing} pixels"
+            std::ptr::eq(&*raster.surface, first),
+            "the pooled surface is painted again"
         );
+        assert_eq!(place, (0, 0, 600, 431));
+        let resized = raster.place.expect("smaller than its stepped surface");
+        assert_eq!(resized, (0, 0, 603, 431));
+        assert_clear_gaps(&raster.surface, &[resized]);
     }
 
     /// A batch's small texts share one atlas, each in a place of its own
