@@ -4471,6 +4471,60 @@ mod tests {
             .collect()
     }
 
+    /// An end ellipsis follows no whitespace on any backend (#4681).
+    /// DirectWrite's trimming already ends a line at a word or inside one,
+    /// never after a space ("for the catalogue ..."), so the engine needs no
+    /// cut of its own; this holds it to the rule at every width, whichever
+    /// way the text is aligned.
+    #[test]
+    fn an_end_ellipsis_follows_no_whitespace() {
+        let engine = engine();
+        let source = "Cache layer for the catalogue service and the details of it";
+        let units: Vec<u16> = source.encode_utf16().collect();
+        let mut cut = 0;
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            for max_lines in [1, 2] {
+                for half in 60..=500 {
+                    let width = half as f32 / 2.0;
+                    let mut t = text(&[(source, plain(15.0))]);
+                    t.max_lines = max_lines;
+                    t.ellipsize = EllipsizeMode::Tail;
+                    t.align = align;
+                    let (_, layout) = layout_of(&engine, &t, Some(width));
+                    let l = layout.downcast::<WinLayout>().unwrap();
+                    let at = format!("{align:?}, {max_lines} lines, {width}px");
+                    let Some(line) = l.lines.last() else {
+                        continue;
+                    };
+                    let runs = &l.runs[line.runs.clone()];
+                    let Some(sign) = runs.iter().find(|r| r.sign) else {
+                        // It fits.
+                        continue;
+                    };
+                    cut += 1;
+                    // The last character shown, by its glyphs' clusters.
+                    let shown = runs
+                        .iter()
+                        .filter(|r| !r.sign)
+                        .flat_map(|r| r.indices.iter().copied())
+                        .max()
+                        .expect(&at);
+                    let c = char::from_u32(u32::from(units[shown as usize])).unwrap();
+                    assert!(!c.is_whitespace(), "{at}: the ellipsis follows {c:?}");
+                    // The sign stands against the shown text.
+                    let ink_end = runs
+                        .iter()
+                        .filter(|r| !r.sign)
+                        .map(|r| r.left() + r.width())
+                        .fold(f32::MIN, f32::max);
+                    let gap = sign.left() - ink_end;
+                    assert!(gap.abs() < 1.0, "{at}: a gap of {gap}px before the sign");
+                }
+            }
+        }
+        assert!(cut >= 20, "{cut} cut lines: the widths prove nothing");
+    }
+
     #[test]
     fn families() {
         assert_eq!(family_names(r#"'A\\B', 'A\"B'"#, "X"), [r"A\B", "A\"B"]);

@@ -208,6 +208,11 @@ drawing id:sep-1 fillStyle #0000ffff
 tap id:add
 expect 4. Item 4
 expect 3. Cherry
+expect Idx B
+expect Idx C
+tap id:prepend-indexed
+expect Idx A
+expect Idx B
 covers [nsh] List
 covers [nsh:rt] list
 covers [props] contentStyle

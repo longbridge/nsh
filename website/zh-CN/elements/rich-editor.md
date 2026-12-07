@@ -168,6 +168,8 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 />
 ```
 
+选区滚动进可视区域时（输入、移动光标、`scrollIntoView` 命令），编辑器与边缘保留 `scrollMargin` 的距离，与 ProseMirror 的 `scrollMargin` 相同：一个数字表示四边相同，或 `{ top, right, bottom, left }`。编辑器顶部浮着工具栏时，用 `scrollMargin={{ top: 58 }}` 让光标不被遮挡；布局不变。默认 0。
+
 ## Schema
 
 `defineSchema(spec)` 读取 ProseMirror 形式的 schema，并在出错时抛出错误说明哪里不对。节点类型声明它们的 `content`（内容表达式：`"inline*"`、`"paragraph+"`、`"(heading | paragraph) block*"`）、`group`、是否为 `inline` 或 `atom`、允许的 `marks`，以及带默认值和校验（`"string"`、`"number"`、`"boolean"`）的 `attrs`。第一个块类型是默认类型：回车创建的、填充必需内容的类型。spec 中其他的键作为类型的附加数据保留，供构建在编辑器之上的框架使用。
