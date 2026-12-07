@@ -10628,19 +10628,25 @@ class Player {
   /**
    * `onContextMenu` of the nearest view around `e`'s target that listens,
    * unless a field or selectable text is nearer (it keeps the browser's
-   * menu); true when a view took it. The browser raises `contextmenu` for
-   * pointer gestures and accessibility actions. `keyDown` handles the Menu
-   * key and Shift+F10 too: Chromium on macOS does not raise that event for
-   * them. Keyboard requests name no pointer and start at the view's
-   * bottom-start corner.
+   * menu); true when a view took it. A link on the way (a `Link`, a link
+   * of the text) keeps the browser's menu (open in a new tab, copy the
+   * link) unless the view that listens is a `ContextMenu`'s trigger
+   * (`contextMenuTrigger`), which takes it, as the other backends do; a
+   * plain view's or page's `onContextMenu` leaves it to the browser. The
+   * browser raises `contextmenu` for pointer gestures and accessibility
+   * actions. `keyDown` handles the Menu key and Shift+F10 too: Chromium on
+   * macOS does not raise that event for them. Keyboard requests name no
+   * pointer and start at the view's bottom-start corner.
    */
   contextMenu(e, keyboard = false) {
     const view = this.viewOf(e.target);
     if (!view) return false;
     // A link of text drawn as an `a` (`fillRun`), inside `view`.
     const textLink = e.target?.closest?.("a.nsh-link[href]") ?? null;
+    let link = false;
     for (const el of this.ancestors(view)) {
       if (el._events?.has("onContextMenu")) {
+        if (link && !el._props?.contextMenuTrigger) return true;
         e.preventDefault();
         const r = el.getBoundingClientRect();
         // Chromium can name a mouse for keyboard context menus, but no
@@ -10661,14 +10667,13 @@ class Player {
         });
         return true;
       }
-      // A link (`Link` with an `href`, or a link of the text that is `view`)
-      // the app shows no menu for has the browser's: open in a new tab,
-      // copy the link.
-      if (el.localName === "a" && el.hasAttribute("href")) return true;
-      if (el === view && textLink) return true;
-      if (el.matches(".nsh-field, .nsh-selectable")) return false;
+      // A link (`Link` with an `href`, or a link of the text that is
+      // `view`): the browser's menu, unless a `ContextMenu`'s trigger
+      // around it takes it.
+      if ((el.localName === "a" && el.hasAttribute("href")) || (el === view && textLink)) link = true;
+      else if (el.matches(".nsh-field, .nsh-selectable")) return link;
     }
-    return false;
+    return link;
   }
 
   /** Whether the browser handles presses at `target` itself: fields,

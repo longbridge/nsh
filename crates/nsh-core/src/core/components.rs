@@ -2976,7 +2976,16 @@ impl<M: TextEngine> Core<M> {
             let failed = self.report_failures();
             let woke = self.wake_waiting();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            // Last, once the commit's views settled: a Rust renderer's key
+            // whose placeholder went is released unless placed again.
+            if !changed
+                && !rendered
+                && !failed
+                && !woke
+                && !called
+                && !self.run_after_render()
+                && !crate::element::renderer::release_unplaced()
+            {
                 break;
             }
         }

@@ -798,6 +798,7 @@ impl WebItem {
         if self.closed.get() || self.closing.get() {
             return false;
         }
+        portal.commit();
         *self.portal.borrow_mut() = Some(portal);
         self.host.set(Some((window, hwnd)));
         self.rebind_retry.set((HWND::default(), 0));
@@ -1019,12 +1020,13 @@ impl WebItem {
                 return Err(None);
             }
             if self.host.get().map(|(_, h)| h) == Some(current_parent)
-                && self
+                && let Some(portal) = self
                     .portal
                     .borrow()
                     .as_ref()
-                    .is_some_and(|p| p.target() == &target)
+                    .filter(|p| p.target() == &target)
             {
+                portal.commit();
                 return Ok((current_parent, target));
             }
         }

@@ -1274,6 +1274,47 @@ mount(() => (
 void detached;
 "#;
 
+const MEASURE_IN_SEQUENCE: &str = r#"import { mount, signal, View, Text, type ViewRef } from "nsh";
+
+const shown = signal("waiting");
+const boxes: ViewRef[] = [];
+setTimeout(async () => {
+  let answered = 0;
+  for (let i = 0; i < 40; i++) {
+    if (await boxes[0].measure()) answered++;
+  }
+  const all = await Promise.all(boxes.map((b) => b.measure()));
+  shown.set(`sequence ${answered} all ${all.filter((m) => m).length}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Text>{shown()}</Text>
+    {[0, 1, 2, 3, 4].map((i) => (
+      <View ref={(n: ViewRef) => (boxes[i] = n)} style={{ width: 30, height: 16 }} />
+    ))}
+  </View>
+));
+"#;
+
+/// `ref.measure()` awaited one after another in an otherwise idle app
+/// answers every call: an answer that queues the next call past a turn's
+/// rounds runs in a turn of its own, without waiting for another event
+/// (#4762). Awaiting them all at once still answers in one go.
+#[test]
+fn measure_awaited_in_sequence_answers_every_call() {
+    let (_engine, rx) = start(MEASURE_IN_SEQUENCE);
+    let batches = until(&rx, |batch| {
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("sequence ")),
+        )
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, "sequence 40 all 5")),
+        "the calls were not all answered"
+    );
+}
+
 /// `ref.measure()` answers after layout, with the frame in the parent and
 /// the position in the root view, following the scroll view's offset.
 #[test]

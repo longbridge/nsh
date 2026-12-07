@@ -330,6 +330,25 @@ impl Mounter {
                 }
             }
         });
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                let (id, view) = match item {
+                    MountItem::Events { id, events } => (id, *events != Default::default()),
+                    MountItem::TrackStates { id, states } => (id, *states != 0),
+                    MountItem::ViewProps { id, props } => (id, {
+                        let mut props = (**props).clone();
+                        props.accessibility = Default::default();
+                        props.test_id = None;
+                        props != Default::default()
+                    }),
+                    _ => continue,
+                };
+                if view {
+                    ids.insert(*id);
+                }
+            }
+        });
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -342,6 +361,7 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
         // Texts the batch left alone, painted again out of sparse atlases.
         for (id, moved, from) in self.rasters.take_moved() {
             if let Some(view) = self.get(id) {
@@ -372,9 +392,32 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        // A plain view is made with no backing layer (#2066). Items that
+        // write only to its view, its state, its frame or its leaves' box
+        // can come before it has one; any other item about it gets it its
+        // layer first. Items about no view only reach views that already
+        // have their layer, or write state that `ensure_backed` reads.
+        if !matches!(
+            item,
+            MountItem::Create { .. }
+                | MountItem::Insert { .. }
+                | MountItem::Remove { .. }
+                | MountItem::Delete { .. }
+                | MountItem::Frame { .. }
+                | MountItem::ViewStyle { .. }
+                | MountItem::Text { .. }
+                | MountItem::Events { .. }
+                | MountItem::TrackStates { .. }
+                | MountItem::ViewProps { .. }
+                | MountItem::AccessibilityLabel { .. }
+                | MountItem::Overflow { .. }
+        ) && let Some(view) = item.view().and_then(|id| self.views.get(&id))
+        {
+            view.ensure_backed();
+        }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::new(surface.mtm, *id, *kind);
+                let view = NshView::mounted(surface.mtm, *id, *kind);
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
@@ -564,6 +607,11 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                // A decoration a box cannot draw (a border, a shadow,
+                // effects) needs its layer.
+                if !crate::decor::boxable(&view.state()) {
+                    view.ensure_backed();
+                }
                 if old.hidden != style.hidden {
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.

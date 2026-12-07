@@ -537,7 +537,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (presses nothing inside handled), keys named by their HID usage (`Key::from_hid_usage`) and the character they
   type, a `repeat` binding firing on a timer of its own while the key is held (UIKit sends a held key's press once);
   a Tab the table binds, or a mounted capture takes, becomes a prioritized `UIKeyCommand` so UIKit's focus traversal
-  does not take it first (Command+Tab stays the system's); Android in `NshView.dispatchKeyEvent` and a modal's
+  does not take it first (Command+Tab stays the system's), and a multiline input registers Tab and Shift+Tab the
+  same way so they move the focus instead of typing a tab (Option+Tab types one, as on macOS); Android in `NshView.dispatchKeyEvent` and a modal's
   container (one `KeyDispatch` per window, before the focused view, after the input method) through `Native.keyDown`
   / `keyUp` / `keyShortcut`, with the table kept in Rust (`keymap.rs`) and each view's `captureKeys` rule encoded in
   its `ViewProps` for `Mounter.java` / `KeyCaptures.java`, which decides on the UI thread. Both leave a composing

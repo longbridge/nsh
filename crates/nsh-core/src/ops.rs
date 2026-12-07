@@ -3978,6 +3978,11 @@ pub enum Prop {
     /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
     #[doc(hidden)]
     SheetScrollHandoff(bool),
+    /// Internal (components): the view is `nsh-base`'s `ContextMenu`
+    /// trigger. The web gives it the context menu of a link inside it,
+    /// which a plain view's `onContextMenu` leaves to the browser.
+    #[doc(hidden)]
+    ContextMenuTrigger(bool),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),

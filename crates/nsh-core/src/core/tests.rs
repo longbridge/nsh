@@ -47100,6 +47100,46 @@ fn a_fast_scroll_makes_its_content_ahead_by_its_steps() {
 }
 
 #[test]
+fn a_hidden_scroll_view_makes_none_of_what_it_culls() {
+    let row = |i: u32| 10 + 2 * i;
+    // Rows of 50 under a viewport of 100: the far ones wait.
+    let mut c = culled_rows(80, 50.0);
+    // Hidden (`display: none`): it and its rows are laid out at zero
+    // frames, and a zero frame must not count as showing. Every row would
+    // be made at once (a sidebar of conversations hidden as it slides
+    // shut made thousands of views in one batch).
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("display", StyleValue::Str("none")),
+                ("height", StyleValue::Number(100.0)),
+            ],
+        )],
+    );
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.is_empty(), "{made:?}");
+    // Shown again: what is near its viewport is made, the far rows wait.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("height", StyleValue::Number(100.0))])],
+    );
+    let mut made = Vec::new();
+    for _ in 0..200 {
+        made.extend(created_in(&c.commit().unwrap()));
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    assert!(!made.contains(&row(79)), "{made:?}");
+    // And they come as it scrolls to them.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(3900.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(79)), "{made:?}");
+}
+
+#[test]
 fn a_scroll_the_core_sent_makes_nothing_ahead() {
     let row = |i: u32| 10 + 2 * i;
     let mut c = culled_rows(80, 50.0);
@@ -59105,21 +59145,40 @@ mod live_row_reorders {
         );
 
         let keys: Vec<u32> = (1..160).chain([0]).collect();
+        c.components.reorder_batch_plans.set(0);
         update(&mut c, &keys, &mut replay, &mut names);
-        assert_eq!(c.components.reorder_batch_plans.get(), 1);
-        let expected: Vec<NodeId> = initial[1..].iter().copied().chain([initial[0]]).collect();
-        assert_eq!(logical_children(&c, parent), expected);
+        let shifted: Vec<NodeId> = initial[1..].iter().copied().chain([initial[0]]).collect();
+        // Shifting the rows up brings the culled placeholder after the
+        // near range into it: the next round makes its row in the same
+        // slot (#4670) and places it with a plan of its own. Every other
+        // row, culled or not, keeps its node.
+        let expected = logical_children(&c, parent);
+        let mut made = 0;
+        for (&now, &before) in expected.iter().zip(&shifted) {
+            if now != before {
+                assert!(
+                    !initial.contains(&now) && c.key(before).is_err(),
+                    "only a placeholder is replaced, by its row"
+                );
+                made += 1;
+            }
+        }
+        assert!(made <= 1, "one placeholder comes into the near range");
+        assert_eq!(
+            c.components.reorder_batch_plans.get(),
+            1 + made,
+            "the culled keepers do not split the reorder into more batches"
+        );
         assert_eq!(layout_children(&c, parent), expected);
-        let created_order = |replay: &NativeReplay| {
-            expected
-                .iter()
-                .copied()
+        let created_order = |c: &Core<FakeEngine>, replay: &NativeReplay| {
+            logical_children(c, parent)
+                .into_iter()
                 .filter(|id| replay.created.contains(id))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
             replay.children(parent),
-            created_order(&replay),
+            created_order(&c, &replay),
             "the native order of the created rows follows the logical order"
         );
 
@@ -59133,13 +59192,16 @@ mod live_row_reorders {
             replay.apply(&batch.items);
             note_test_ids(&mut names, &batch.items);
         }
+        // Row 159 moved up one slot; its placeholder gives way to the row.
+        let row159_now = logical_children(&c, parent)[158];
         assert!(
-            replay.created.contains(&row159),
+            replay.created.contains(&row159_now),
             "scrolling down creates the culled keeper"
         );
+        assert_ne!(row159_now, row159, "the placeholder was replaced");
         assert_eq!(
             replay.children(parent),
-            created_order(&replay),
+            created_order(&c, &replay),
             "a keeper created later joins at its logical place"
         );
     }
@@ -69878,4 +69940,174 @@ fn a_woff_request_made_again_before_the_refusal_is_handled_keeps_the_fonts_waiti
     c.fonts_changed();
     assert_eq!(fonts.borrow().len(), 2);
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
+}
+
+/// The focus inside a subtree taken out of the window while JS still holds
+/// it (a component ref keeps its node until the garbage collector frees
+/// it): the core blurs it, as no platform reports that, so its `onBlur`
+/// runs and its keys stop taking the app's (#4757). Put back, it is no
+/// focus until a view reports taking it again.
+#[test]
+fn the_focus_in_a_subtree_taken_out_but_kept_is_blurred() {
+    use crate::{element::JsEvent, tailwind::state::FOCUSED};
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Listen {
+                id: 3,
+                event: EventKind::Blur,
+                enabled: true,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c.set_states(3, FOCUSED);
+    c.commit();
+    assert!(c.has_focus_within(2));
+    let blurs = |c: &mut Core<FakeEngine>| {
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        events
+            .into_iter()
+            .filter(|e| matches!(e, JsEvent::Event(3, EventKind::Blur, _)))
+            .count()
+    };
+    assert_eq!(blurs(&mut c), 0);
+    // Taken out with the focus inside, not released.
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::Command {
+                id: 3,
+                command: Command::Blur
+            }
+        )),
+        "the platform drops it: {:?}",
+        batch.items
+    );
+    assert_eq!(blurs(&mut c), 1, "its onBlur runs");
+    assert!(!c.has_focus_within(2));
+    assert!(!c.has_focus_within(3));
+    // Put back: no focus, and no second blur.
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    })
+    .unwrap();
+    c.commit();
+    assert!(!c.has_focus_within(3));
+    assert_eq!(blurs(&mut c), 0);
+    // A view taking it again is the focus.
+    c.set_states(3, FOCUSED);
+    c.commit();
+    assert!(c.has_focus_within(2));
+}
+
+/// One line 22.75 points tall, as a label with `lineHeight: 22.75`.
+struct FractionalLineEngine;
+
+impl TextEngine for FractionalLineEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+        size_pt(10.0, 22.75)
+    }
+
+    fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+#[test]
+fn stacked_labels_with_a_fractional_line_height_end_where_views_do() {
+    // Ten labels with a 22.75 point line height beside ten 22.75 point
+    // Views: each label's height was rounded up to a device pixel, so the
+    // column of labels ended 0.25 point (1x) to 0.33 point (1.5x) a label
+    // lower (#4717). Both columns now snap once, at their edges.
+    for ratio in [1.0, 1.25, 1.5, 2.0, 2.625] {
+        let mut c = Core::new(FractionalLineEngine, size_pt(320.0, 480.0));
+        at_ratio(&mut c, ratio);
+        let mut ops = vec![];
+        let column = |ops: &mut Vec<Op>, id: NodeId| {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            });
+        };
+        column(&mut ops, 2);
+        column(&mut ops, 3);
+        ops.push(style_op(
+            ROOT_ID,
+            &[("flexDirection", StyleValue::Str("row"))],
+        ));
+        for i in 0..11u32 {
+            let (text, node, label) = (100 + i, 200 + i, 300 + i);
+            ops.push(Op::Create {
+                id: text,
+                tag: Tag::Text,
+            });
+            ops.push(Op::CreateText {
+                id: label,
+                text: "A".into(),
+            });
+            ops.push(Op::Insert {
+                parent: text,
+                child: label,
+                before: None,
+            });
+            ops.push(Op::Insert {
+                parent: 2,
+                child: text,
+                before: None,
+            });
+            ops.push(Op::Create {
+                id: node,
+                tag: Tag::View,
+            });
+            ops.push(style_op(node, &[("height", StyleValue::Number(22.75))]));
+            ops.push(Op::Insert {
+                parent: 3,
+                child: node,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let text_end = frame_of(&batch, 110).expect("text").origin.y.0;
+        let view_end = frame_of(&batch, 210).expect("view").origin.y.0;
+        assert!(
+            (text_end - view_end).abs() < 1.0 / ratio + 1.0e-3,
+            "at {ratio}: text {text_end}, view {view_end}"
+        );
+    }
 }

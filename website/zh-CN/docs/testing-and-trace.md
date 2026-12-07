@@ -229,7 +229,8 @@ await app.press("Sign out");
 expect(saved).toEqual([["token", null]]);
 ```
 
-参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。
+参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。使用 `--target` 时测试文件本身在 `nsh` 里运行，不在宿主里，所以它可以导入
+应用的原生模块，但不能调用：这些导出是占位，一用就抛错。要用这个模块，请通过 `open` 启动的应用。
 
 键对应一个导出或它自身的成员，例如类的静态方法：实例沿用类的方法，`#[class]` 导出的值替身会整个替换这个类。对不上任何导出或成员的键会被跳过，并在日志中给出警告。
 

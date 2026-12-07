@@ -2809,7 +2809,12 @@ impl TextEngine for DWriteTextEngine {
         {
             width = width.min(max.max(0.0));
         }
-        Size::new(Points(width.ceil()), Points(height.ceil()))
+        // The width rounds up so a measured width never wraps the text when
+        // laid out at it. The height stays exact: a fractional line height
+        // (22.75) must stack like a View of that height, and layout snaps the
+        // final edges to device pixels (rounding up per label accumulated
+        // 0.25 pt per line, #4717).
+        Size::new(Points(width.ceil()), Points(height))
     }
 
     fn first_baseline(&self, p: &Prepared, width: Points) -> Option<Points> {
@@ -4686,7 +4691,10 @@ mod tests {
             assert!((l.height.0 - 30.0).abs() < 0.01, "{l:?}");
             assert!((l.y.0 - 30.0 * i as f32).abs() < 0.01, "{l:?}");
         }
-        assert_eq!(size.height, Points((30.0 * lines.len() as f32).ceil()));
+        assert!(
+            (size.height.0 - 30.0 * lines.len() as f32).abs() < 0.01,
+            "{size:?}"
+        );
         // A bigger span only grows its own line.
         let small = plain(14.0);
         let t = text(&[
@@ -4831,7 +4839,24 @@ mod tests {
             (small_first.1 - plain_first.1).abs() < 0.01,
             "baseline: small first {small_first:?}, plain first {plain_first:?}"
         );
-        assert!((plain_first.0 - 23.0).abs() < 0.01, "{plain_first:?}");
+        assert!((plain_first.0 - 22.75).abs() < 0.01, "{plain_first:?}");
+    }
+
+    /// Single-line labels with a fractional line height measure exactly that
+    /// height, so ten of them stack as tall as ten Views of the same height
+    /// instead of 0.25 pt more each (#4717).
+    #[test]
+    fn a_fractional_line_height_is_not_rounded_up() {
+        let engine = engine();
+        let style = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: px(22.75),
+            ..Default::default()
+        };
+        let t = text(&[("A", style)]);
+        let size = engine.measure(&engine.prepare(&t), None);
+        assert!((size.height.0 - 22.75).abs() < 0.01, "{size:?}");
+        assert!((10.0 * size.height.0 - 227.5).abs() < 0.1, "{size:?}");
     }
 
     /// A text's first baseline (what `align-items: baseline` lines it up

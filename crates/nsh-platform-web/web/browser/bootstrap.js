@@ -6173,8 +6173,9 @@
 			}
 		};
 		async function fetch(input, init) {
-			if (base && (typeof input === "string" || input instanceof URL)) try {
-				input = new URL(String(input), base).href;
+			const relativeTo = base ?? (network ? target.document?.baseURI : null);
+			if (relativeTo && (typeof input === "string" || input instanceof URL)) try {
+				input = new URL(String(input), relativeTo).href;
 			} catch {}
 			const protocol = schemeOf(input);
 			if (protocol !== "asset:" && !(network && (protocol === "http:" || protocol === "https:"))) return nativeFetch.call(target, input, init);
