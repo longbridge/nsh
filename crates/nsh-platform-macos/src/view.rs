@@ -1070,7 +1070,7 @@ define_class!(
             } else {
                 return objc2::runtime::Bool::YES;
             };
-            let Some(surface) = self.surface().or_else(|| self.ivars().window.borrow().upgrade())
+            let Some(surface) = self.content_surface()
             else {
                 return objc2::runtime::Bool::NO;
             };
@@ -1088,9 +1088,12 @@ define_class!(
         ) -> *mut AnyObject {
             // SAFETY: an immutable AppKit constant.
             let text = unsafe { objc2_app_kit::NSPasteboardTypeString };
+            // AppKit asks for each type by its legacy name too, for the
+            // services that declare `NSStringPboardType`.
+            let legacy = objc2_foundation::ns_string!("NSStringPboardType");
             if ret.is_none()
-                && send.is_some_and(|t| t.isEqualToString(text))
-                && self.surface().is_some_and(|s| crate::text::can_copy(&s))
+                && send.is_some_and(|t| t.isEqualToString(text) || t.isEqualToString(legacy))
+                && self.content_surface().is_some_and(|s| crate::text::can_copy(&s))
             {
                 return self as *const Self as *mut AnyObject;
             }
@@ -1102,7 +1105,7 @@ define_class!(
         /// knowledge panel for the selected text, at the mouse.
         #[unsafe(method(nshLookUp:))]
         fn look_up(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1127,8 +1130,37 @@ define_class!(
             board: &objc2_app_kit::NSPasteboard,
             _types: &NSArray<NSString>,
         ) -> bool {
-            self.surface()
+            self.content_surface()
                 .is_some_and(|s| crate::text::write_selection(&s, board))
+        }
+
+        /// Speech > Start Speaking: reads the selected text aloud with the
+        /// system voice, as `NSTextView`'s item does.
+        #[unsafe(method(startSpeaking:))]
+        fn start_speaking(&self, _sender: Option<&AnyObject>) {
+            if let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) {
+                crate::text::start_speaking(&text);
+            }
+        }
+
+        /// Speech > Stop Speaking.
+        #[unsafe(method(stopSpeaking:))]
+        fn stop_speaking(&self, _sender: Option<&AnyObject>) {
+            crate::text::stop_speaking();
+        }
+
+        /// Share… in a selection's context menu: the system share picker
+        /// for the selected text, at the mouse.
+        #[unsafe(method(nshShare:))]
+        fn share(&self, _sender: Option<&AnyObject>) {
+            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+                return;
+            };
+            let Some(window) = self.window() else {
+                return;
+            };
+            let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            crate::text::share(self, &text, at);
         }
 
         #[unsafe(method(keyDown:))]
@@ -1663,6 +1695,14 @@ impl ViewObj {
 
     fn surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.ivars().surface.borrow().upgrade()
+    }
+
+    /// The surface whose content this root view shows: its own, or that of
+    /// the app whose window it is ([`NshView::set_window_of`]). The
+    /// selection's menu items and Services read the selection from it.
+    fn content_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        self.surface()
+            .or_else(|| self.ivars().window.borrow().upgrade())
     }
 
     /// The surface an event reaching this view goes to, when it is a root:
