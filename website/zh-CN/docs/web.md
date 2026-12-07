@@ -301,7 +301,8 @@ http://127.0.0.1:8080 {
 Cookie（包括 `HttpOnly` 的）属于代理的源，会随应用之后发往该源的请求一起发送。
 
 `nsh test --target web` 直接打开开发服务器的页面，测试不会经过这样的代理：请改用 `open` 的
-[`network` 路由](./testing-and-trace.md#模拟网络)应答应用的 API 请求。
+[`network` 路由](./testing-and-trace.md#模拟网络)应答应用的 API 请求。相对地址在那里按开发服务器的页面解析，
+所以路由用 `*` 匹配它：`"GET */api/items"`。
 
 ## 构建本站的播放器
 

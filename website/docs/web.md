@@ -345,7 +345,8 @@ pages whose `Origin` matches the `Host`. Caddy does both by default. The cookies
 included, then belong to the proxy's origin and go with the app's later requests to it.
 
 `nsh test --target web` opens the dev server's page directly, so tests do not pass through such a proxy: answer the
-app's API requests with `open`'s [`network` routes](./testing-and-trace.md#stubbing-the-network) instead.
+app's API requests with `open`'s [`network` routes](./testing-and-trace.md#stubbing-the-network) instead. A relative URL
+resolves against the dev server's page there, so a route matches it with `*`: `"GET */api/items"`.
 
 ## Build the website's player
 
