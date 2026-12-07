@@ -2976,7 +2976,15 @@ impl<M: TextEngine> Core<M> {
             let failed = self.report_failures();
             let woke = self.wake_waiting();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            let placed = self.flush_rust_renders();
+            if !changed
+                && !rendered
+                && !failed
+                && !woke
+                && !called
+                && !placed
+                && !self.run_after_render()
+            {
                 break;
             }
         }

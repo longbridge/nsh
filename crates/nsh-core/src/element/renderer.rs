@@ -44,8 +44,9 @@ enum Kind<T> {
         host: NodeId,
         func: Rc<dyn CallbackHandle>,
     },
-    /// A Rust view's closure.
-    Rust(Rc<dyn Fn(&T) -> AnyElement>),
+    /// A Rust view's closure, with the owner it was made under (what it
+    /// makes goes with that owner, wherever it is placed).
+    Rust(Rc<dyn Fn(&T) -> AnyElement>, super::Owner),
 }
 
 impl<T> Clone for Renderer<T> {
@@ -58,7 +59,7 @@ impl<T> Clone for Renderer<T> {
                     host: *host,
                     func: func.clone(),
                 },
-                Kind::Rust(f) => Kind::Rust(f.clone()),
+                Kind::Rust(f, owner) => Kind::Rust(f.clone(), *owner),
             },
         }
     }
@@ -80,7 +81,7 @@ impl<T> PartialEq for Renderer<T> {
                     func: g,
                 },
             ) => a == b && h == k && Rc::ptr_eq(f, g),
-            (Kind::Rust(a), Kind::Rust(b)) => Rc::ptr_eq(a, b),
+            (Kind::Rust(a, _), Kind::Rust(b, _)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -92,7 +93,7 @@ impl<T> fmt::Debug for Renderer<T> {
             Kind::Js { prop, host } | Kind::JsFn { prop, host, .. } => {
                 write!(f, "Renderer({prop} of {host})")
             }
-            Kind::Rust(_) => write!(f, "Renderer(<closure>)"),
+            Kind::Rust(..) => write!(f, "Renderer(<closure>)"),
         }
     }
 }
@@ -120,7 +121,10 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// A renderer of a Rust view: `f` makes the content for a value.
     pub fn new<E: IntoElement>(f: impl Fn(&T) -> E + 'static) -> Self {
         Self {
-            kind: Kind::Rust(Rc::new(move |value| f(value).into_element())),
+            kind: Kind::Rust(
+                Rc::new(move |value| f(value).into_element()),
+                super::Owner::current_or_detached(),
+            ),
         }
     }
 
@@ -157,12 +161,34 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     ///
     /// The app's JS function renders it after the commit that places it,
     /// and again only when it is placed with a value that differs; it is
-    /// released once no element of the key is placed. A Rust closure runs
-    /// each time this is called.
+    /// released once no element of the key is placed. A Rust closure's
+    /// content is made the same way, after the commit that places it, by
+    /// the core, under the owner the renderer was made under: it moves
+    /// with its key between the places that show it (a dock's panel going
+    /// to another group) instead of being made again (#4771).
     pub fn render(&self, key: impl Into<SharedString>, value: T) -> Rendered {
         let mut node = ElNode::new(Tag::View);
         match &self.kind {
-            Kind::Rust(f) => node.children.push(f(&value).0),
+            Kind::Rust(f, owner) => {
+                let id = Rc::as_ptr(f) as *const () as usize;
+                let f = f.clone();
+                let make: RustMake = Rc::new(move |value: &dyn RenderValue| {
+                    let value = value.as_any().downcast_ref::<T>().expect("its value");
+                    f(value)
+                });
+                node.attrs.rare_mut().render = Some(RenderAt(Rc::new(RenderPlace {
+                    host: 0,
+                    prop: "",
+                    key: key.into(),
+                    value: Rc::new(value),
+                    func: None,
+                    rust: Some(RustRender {
+                        id,
+                        make,
+                        owner: *owner,
+                    }),
+                })));
+            }
             Kind::Js { prop, host } => {
                 node.attrs.rare_mut().render = Some(RenderAt(Rc::new(RenderPlace {
                     host: *host,
@@ -170,6 +196,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     key: key.into(),
                     value: Rc::new(value),
                     func: None,
+                    rust: None,
                 })));
             }
             Kind::JsFn { prop, host, func } => {
@@ -179,6 +206,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     key: key.into(),
                     value: Rc::new(value),
                     func: Some(func.clone()),
+                    rust: None,
                 })));
             }
         }
@@ -208,7 +236,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             let at = place.with(|place| {
                 let (renderer, key, value, rev) = place.as_ref()?;
                 let (prop, host, func) = match &renderer.kind {
-                    Kind::Rust(_) => return None,
+                    Kind::Rust(..) => return None,
                     Kind::Js { prop, host } => (*prop, *host, None),
                     Kind::JsFn { prop, host, func } => (*prop, *host, Some(func.clone())),
                 };
@@ -221,6 +249,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                         rev: *rev,
                     }),
                     func,
+                    rust: None,
                 })))
             });
             if at.is_some() || attrs.rare.is_some() {
@@ -231,7 +260,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             place.with(|place| match place {
                 Some((
                     Renderer {
-                        kind: Kind::Rust(f),
+                        kind: Kind::Rust(f, _),
                     },
                     _,
                     value,
@@ -336,13 +365,40 @@ pub(crate) struct RenderPlace {
     /// The function to render with, held by the component
     /// ([`Renderer::__js_fn`]); `None`: the prop's.
     pub(crate) func: Option<Rc<dyn CallbackHandle>>,
+    /// A Rust closure's: the core makes its content itself.
+    pub(crate) rust: Option<RustRender>,
+}
+
+/// A Rust closure's content for a value, type erased.
+pub(crate) type RustMake = Rc<dyn Fn(&dyn RenderValue) -> AnyElement>;
+
+/// What a Rust closure's render needs: the closure (its address names its
+/// slot, the closure stays alive while the slot does), and the owner its
+/// content goes with.
+#[derive(Clone)]
+pub(crate) struct RustRender {
+    pub(crate) id: usize,
+    pub(crate) make: RustMake,
+    pub(crate) owner: super::Owner,
 }
 
 impl RenderPlace {
     /// The (prop, key) as JS names its holder (`componentRender`): the
-    /// prop, U+001F, the key.
+    /// prop, U+001F, the key. A Rust closure's: U+001E, its address,
+    /// U+001F, the key (no host: the closure is the renderer).
     pub(crate) fn slot(&self) -> std::sync::Arc<str> {
-        format!("{}\u{1f}{}", self.prop, self.key).into()
+        match &self.rust {
+            Some(r) => format!("\u{1e}{:x}\u{1f}{}", r.id, self.key).into(),
+            None => format!("{}\u{1f}{}", self.prop, self.key).into(),
+        }
+    }
+
+    /// Whether `other` places the same (prop, key) of the same renderer.
+    pub(crate) fn same_slot(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.prop == other.prop
+            && self.key == other.key
+            && self.rust.as_ref().map(|r| r.id) == other.rust.as_ref().map(|r| r.id)
     }
 }
 
@@ -355,7 +411,7 @@ impl PartialEq for RenderAt {
     fn eq(&self, other: &Self) -> bool {
         let (a, b) = (&*self.0, &*other.0);
         Rc::ptr_eq(&self.0, &other.0)
-            || (a.host == b.host && a.prop == b.prop && a.key == b.key && a.value.same(&*b.value))
+            || (a.same_slot(b) && a.value.same(&*b.value))
     }
 }
 
@@ -367,4 +423,63 @@ impl fmt::Debug for RenderAt {
             self.0.host, self.0.prop, self.0.key
         )
     }
+}
+
+/// The props of [`RustRenderHolder`]: the content to make.
+#[derive(Clone, Default)]
+pub(crate) struct RustRenderProps(Option<Rc<dyn Fn() -> AnyElement>>);
+
+impl PartialEq for RustRenderProps {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl super::Props for RustRenderProps {
+    fn spec(_: &mut super::TsTypes) -> Vec<super::PropSpec> {
+        Vec::new()
+    }
+
+    fn initial() -> Self {
+        Self(None)
+    }
+
+    fn set(&mut self, name: &str, _: Option<super::AnyValue>) -> Result<bool, PropError> {
+        Err(PropError(format!("unknown prop `{name}`")))
+    }
+
+    fn set_slot(&mut self, _: &str, _: Option<super::Slot>) -> bool {
+        false
+    }
+
+    fn set_children(&mut self, _: super::Children) -> bool {
+        false
+    }
+}
+
+/// The holder of a Rust closure's content (the core's, as JS's
+/// `componentRender` holder is JS's): a component of its own, so what the
+/// content makes goes with it, and it moves between placeholders whole.
+pub(crate) struct RustRenderHolder;
+
+impl super::Component for RustRenderHolder {
+    type Props = RustRenderProps;
+    type Event = super::NoEvent;
+
+    fn view(props: RustRenderProps, _: super::Scope<super::NoEvent>) -> impl IntoElement {
+        match props.0 {
+            Some(make) => make(),
+            None => super::view().into_element(),
+        }
+    }
+}
+
+/// The element of the holder of `make`'s content for `value`.
+pub(crate) fn rust_render_holder(make: RustMake, value: Rc<dyn RenderValue>) -> AnyElement {
+    let make: Rc<dyn Fn() -> AnyElement> = Rc::new(move || make(&*value));
+    <RustRenderHolder as super::Component>::element(RustRenderProps(Some(make))).into_element()
 }

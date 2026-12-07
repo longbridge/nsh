@@ -40,6 +40,10 @@ pub(super) struct Renders {
     holders: FxHashMap<NodeId, (Arc<str>, NodeId)>,
     /// The slots whose places changed since the last flush.
     dirty: Vec<(NodeId, Arc<str>)>,
+    /// The Rust closures' slots whose places changed: flushed while the
+    /// commit renders ([`Core::flush_rust_renders`]), as their content is
+    /// the core's to make.
+    rust_dirty: Vec<(NodeId, Arc<str>)>,
 }
 
 impl Renders {
@@ -55,6 +59,15 @@ impl Renders {
 }
 
 impl Renders {
+    /// Slot `key` of `place` is to flush.
+    fn mark(&mut self, place: &RenderPlace, key: (NodeId, Arc<str>)) {
+        if place.rust.is_some() {
+            self.rust_dirty.push(key);
+        } else {
+            self.dirty.push(key);
+        }
+    }
+
     /// The component host JS inserted holder `id` into, if `id` is a
     /// holder that was inserted.
     pub(super) fn holder_host(&self, id: NodeId) -> Option<NodeId> {
@@ -88,13 +101,11 @@ impl<M: TextEngine> Core<M> {
     ) {
         // The same (prop, key) with another value: the holder stays.
         if let (Some(old), Some(new)) = (old, new)
-            && old.0.host == new.0.host
-            && old.0.prop == new.0.prop
-            && old.0.key == new.0.key
+            && old.0.same_slot(&new.0)
         {
             let renders = &mut self.components.renders;
             renders.places.insert(id, new.0.clone());
-            renders.dirty.push((new.0.host, new.0.slot()));
+            renders.mark(&new.0, (new.0.host, new.0.slot()));
             return;
         }
         if old.is_some() {
@@ -117,7 +128,7 @@ impl<M: TextEngine> Core<M> {
             });
         entry.places.retain(|&p| p != id);
         entry.places.push(id);
-        renders.dirty.push(key);
+        renders.mark(&new.0, key);
     }
 
     /// Placeholder `id` no longer places its render (it changed or went):
@@ -137,7 +148,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(slot) = renders.slots.get_mut(&key) {
             slot.places.retain(|&p| p != id);
         }
-        renders.dirty.push(key);
+        renders.mark(&place, key);
         if let Some(holder) = leaves {
             self.detach_id(holder);
         }
@@ -240,6 +251,84 @@ impl<M: TextEngine> Core<M> {
         }
         out.sort_unstable();
         out.dedup();
+    }
+
+    /// While a commit renders: makes the content of the Rust closures'
+    /// renders placed with a value not made yet (in a holder of the core's,
+    /// a component under the closure's owner), puts holders in their
+    /// placeholders (a key placed somewhere else keeps its content), and
+    /// releases those no longer placed. Whether it changed anything (a
+    /// holder made renders in this round).
+    pub(super) fn flush_rust_renders(&mut self) -> bool {
+        if self.components.renders.rust_dirty.is_empty() {
+            return false;
+        }
+        let dirty = std::mem::take(&mut self.components.renders.rust_dirty);
+        for key in dirty {
+            let Some(slot) = self.components.renders.slots.get(&key) else {
+                continue;
+            };
+            let Some(&place) = slot.places.last() else {
+                let slot = self.components.renders.slots.remove(&key).expect("a slot");
+                if let Some(holder) = slot.holder {
+                    self.release_rust_holder(holder);
+                }
+                continue;
+            };
+            let renders = &mut self.components.renders;
+            let slot = renders.slots.get_mut(&key).expect("a slot");
+            let placed = renders.places[&place].clone();
+            if !slot.sent.as_ref().is_some_and(|v| v.same(&*placed.value)) {
+                slot.sent = Some(placed.value.clone());
+                let rust = placed.rust.clone().expect("a Rust render");
+                let el = crate::element::renderer::rust_render_holder(
+                    rust.make.clone(),
+                    placed.value.clone(),
+                );
+                let made = rust
+                    .owner
+                    .run(|| self.make_component(el, |_, _| {}))
+                    .expect("a component");
+                self.components
+                    .renders
+                    .holders
+                    .insert(made, (key.1.clone(), 0));
+                let old = self
+                    .components
+                    .renders
+                    .slots
+                    .get_mut(&key)
+                    .and_then(|slot| slot.holder.replace(made));
+                if let Some(old) = old {
+                    self.release_rust_holder(old);
+                }
+            }
+            let Some(holder) = self.components.renders.slots.get(&key).and_then(|s| s.holder)
+            else {
+                continue;
+            };
+            let placed = self.key(holder).is_ok_and(|k| {
+                let parent = self.nodes[k as usize].parent;
+                parent != NO_KEY && self.nodes[parent as usize].id == place
+            });
+            if !placed {
+                let _ = self.apply_op(Op::Insert {
+                    parent: place,
+                    child: holder,
+                    before: None,
+                });
+            }
+        }
+        true
+    }
+
+    /// Releases the core's holder `holder` of a Rust closure's content,
+    /// with what it made.
+    fn release_rust_holder(&mut self, holder: NodeId) {
+        self.components.renders.holders.remove(&holder);
+        self.detach_id(holder);
+        self.release_instance(holder);
+        let _ = self.release(holder);
     }
 
     /// After a commit's views: asks JS to render what is placed with a
