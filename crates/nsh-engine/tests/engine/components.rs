@@ -3563,6 +3563,46 @@ fn a_base_button_has_behavior_and_no_look() {
     );
 }
 
+const BASE_PLATFORM_HOST_PROPS: &str = r#"import { mount, Text } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <Button testID="save" android={{ ripple: { borderless: true } }}>
+    <Text>Save</Text>
+  </Button>
+));
+"#;
+
+/// A component's host takes the platform-only props of a view: a `Button`
+/// ripples on Android and is left as it was elsewhere.
+#[test]
+fn a_component_host_takes_the_platform_props_of_a_view() {
+    let ripple = |os| {
+        let (_engine, rx) = start_in(
+            BASE_PLATFORM_HOST_PROPS,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some("save") => {
+                    Some(props.ripple)
+                }
+                _ => None,
+            })
+            .expect("the button's view")
+    };
+    assert!(ripple(nsh_engine::Os::Android).is_some_and(|r| r.borderless));
+    assert!(ripple(nsh_engine::Os::Ios).is_none());
+}
+
 const BASE_ACCESSIBILITY_HOST_PROPS: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 
