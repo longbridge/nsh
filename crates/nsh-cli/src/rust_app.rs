@@ -1906,9 +1906,12 @@ pub(crate) fn prebuild_shared(dir: &Path) -> anyhow::Result<()> {
     // As `nsh run` for this machine: its host shares the describing
     // program's build (`shares_dev_build`).
     let unify = target != crate::run::Target::Web;
-    // `of` takes an entry and looks for the app from its directory; the
-    // app's `nsh.json` is one (a Rust app's entry), the directory is not.
-    let Some(app) = of(&dir.join("nsh.json"), unify, Some(target.os()))? else {
+    // `of` takes an entry and looks for the app from its directory: the
+    // app's entry as `nsh run` finds it (a Rust app's root `nsh.json`, else
+    // its `"entry"` or `App.tsx`), not the directory, whose parent is not
+    // the app's.
+    let entry = crate::entry::resolve(dir)?;
+    let Some(app) = of(&entry, unify, Some(target.os()))? else {
         ui::debug("no Rust in the app: nothing to build");
         return Ok(());
     };
