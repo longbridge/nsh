@@ -446,8 +446,8 @@ impl From<bool> for Next {
 }
 
 impl Surface {
-    /// A surface with no app yet.
-    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+    /// A surface with no app yet, not registered for the event monitors.
+    fn detached(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let root = NshView::new(mtm, ROOT_ID, nsh_core::ViewKind::View);
         let surface = Rc::new(Surface {
@@ -517,17 +517,33 @@ impl Surface {
             shaders: Default::default(),
             gpu: Default::default(),
         });
-        SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
+        root.set_surface(Rc::downgrade(&surface));
+        surface
+    }
+
+    /// A surface with no app yet.
+    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+        let surface = Self::detached(mtm, environment);
+        SURFACES.with(|s| s.borrow_mut().insert(surface.key, Rc::downgrade(&surface)));
         // CoreText's first use loads fonts and caches (tens of
         // milliseconds): done off the main thread before the first text.
         static PREWARM: std::sync::Once = std::sync::Once::new();
         PREWARM.call_once(|| {
             std::thread::spawn(crate::text::prewarm);
         });
-        root.set_surface(Rc::downgrade(&surface));
         crate::keyboard::install(&surface);
         crate::input::install(&surface);
         surface
+    }
+
+    /// A surface without the process-wide event monitors, for unit tests
+    /// that mount views without starting AppKit.
+    #[cfg(test)]
+    pub(crate) fn detached_for_tests(
+        mtm: MainThreadMarker,
+        environment: Environment,
+    ) -> Rc<Surface> {
+        Self::detached(mtm, environment)
     }
 
     /// The surface's key ([`Surface::with_key`]).

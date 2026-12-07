@@ -559,6 +559,19 @@ pub(crate) fn root_point(root: &NshView, event: &gdk::Event) -> Option<(f32, f32
     Some((p.x() - ox, p.y() - oy))
 }
 
+/// Whether `event` happened on the popup of one of `root`'s overlays (not
+/// on its window, nor on another popover such as a hosted widget's list).
+pub(crate) fn on_popup_of(root: &NshView, event: &gdk::Event) -> bool {
+    let Some(target) = event.surface() else {
+        return false;
+    };
+    OPEN.with_borrow(|o| {
+        o.iter().any(|p| {
+            p.popover.surface().as_ref() == Some(&target) && p.root.upgrade().as_ref() == Some(root)
+        })
+    })
+}
+
 /// Whether any popup is open on this thread: the root views' drawing
 /// checks no more otherwise.
 pub(crate) fn any_open() -> bool {
