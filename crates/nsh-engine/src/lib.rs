@@ -5261,26 +5261,34 @@ impl PacedBinds {
     }
 }
 
-/// Appends a commit's items to the frame's. A scroll view's content size
-/// that the frame already sets is updated to the later size (unless the
-/// view scrolls in between): a row relaid over two commits must not send
-/// the platform a transient size, which clamps the offset before the
-/// content grows back (a list jumping when a row expands).
+/// Appends a commit's items to the frame's. Every content size the frame
+/// sets for a scroll view takes the view's latest one, back to the view's
+/// last scroll (a scroll keeps the size it scrolled against): a row relaid
+/// over several commits must not send the platform a transient size, which
+/// clamps the offset before the content grows back (a list jumping when a
+/// row expands). Items keep their order; only sizes change.
 fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::MountItem>) {
     use nsh_core::MountItem;
     let start = frame.len();
     frame.extend(items);
-    for k in start..frame.len() {
-        let MountItem::ScrollContent { id, size } = frame[k] else {
-            continue;
-        };
-        let earlier = frame[..k].iter().rposition(|m| {
-            matches!(m, MountItem::ScrollContent { id: e, .. } | MountItem::ScrollBy { id: e, .. } if *e == id)
-        });
-        if let Some(j) = earlier
-            && let MountItem::ScrollContent { size: s, .. } = &mut frame[j]
-        {
-            *s = size;
+    // Every earlier extension left each view's sizes between its scrolls
+    // equal, so only a new size can change any.
+    if !frame[start..]
+        .iter()
+        .any(|m| matches!(m, MountItem::ScrollContent { .. }))
+    {
+        return;
+    }
+    // One pass from the end: each view's latest size since the scroll
+    // reached last, if any.
+    let mut latest = FxHashMap::default();
+    for item in frame.iter_mut().rev() {
+        match item {
+            MountItem::ScrollContent { id, size } => *size = *latest.entry(*id).or_insert(*size),
+            MountItem::ScrollBy { id, .. } => {
+                latest.remove(id);
+            }
+            _ => {}
         }
     }
 }
@@ -5396,8 +5404,9 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 mod tests {
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
-        use super::{Environment, Os};
         use nsh_core::tailwind::Platform;
+
+        use super::{Environment, Os};
         // iOS covers Mac Catalyst (it runs as `Os::Ios`).
         for (os, expected) in [
             (Os::Ios, Platform::Ios),
@@ -5637,6 +5646,70 @@ mod tests {
         ];
         super::extend_frame(&mut frame, vec![content(Points(544.0))]);
         assert_eq!(heights(&frame), [313.0, 544.0]);
+    }
+
+    #[test]
+    fn a_frame_sends_each_scroll_views_latest_content_size_between_scrolls() {
+        let content = |id, height| MountItem::ScrollContent {
+            id,
+            size: Size::new(Points(390.0), Points(height)),
+        };
+        let scroll = |id| MountItem::ScrollBy {
+            id,
+            dx: Points(0.0),
+            dy: Points(10.0),
+        };
+        // Each item as (scroll?, view, height), in order.
+        let items = |frame: &[MountItem]| -> Vec<(bool, nsh_core::NodeId, f32)> {
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::ScrollContent { id, size } => Some((false, *id, size.height.0)),
+                    MountItem::ScrollBy { id, .. } => Some((true, *id, 0.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A row of view 2 shrinks and grows back over three commits, with
+        // view 3 relaid in between: no transient size of either is sent.
+        let mut frame = vec![content(2, 900.0), content(3, 100.0)];
+        super::extend_frame(&mut frame, vec![content(2, 300.0), content(3, 200.0)]);
+        super::extend_frame(&mut frame, vec![content(2, 900.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+            ]
+        );
+        // View 2 scrolls: its sizes before keep what it scrolled against,
+        // while view 3's sizes still all take its latest.
+        super::extend_frame(
+            &mut frame,
+            vec![scroll(2), content(2, 500.0), content(3, 250.0)],
+        );
+        super::extend_frame(&mut frame, vec![content(2, 700.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (true, 2, 0.0),
+                (false, 2, 700.0),
+                (false, 3, 250.0),
+                (false, 2, 700.0),
+            ]
+        );
+        // A commit without content sizes changes none.
+        super::extend_frame(&mut frame, vec![scroll(3)]);
+        assert_eq!(items(&frame).len(), 10);
+        assert_eq!(items(&frame)[1], (false, 3, 250.0));
     }
 
     #[test]
