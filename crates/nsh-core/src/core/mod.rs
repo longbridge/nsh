@@ -4,6 +4,7 @@ mod components;
 mod cull;
 mod focus_ring;
 mod follow;
+mod layout_cache;
 mod layout_scope;
 mod layout_tree;
 mod list;
@@ -357,7 +358,7 @@ impl Kind {
     }
 
     /// Whether its layout node's style is derived from the one JS set,
-    /// which the node then keeps too ([`Node::base_layout`]).
+    /// which the node then keeps too ([`Rare::base_layout`]).
     fn derives_layout(self) -> bool {
         matches!(
             self,
@@ -709,10 +710,6 @@ struct Node {
     /// Layout node. Present exactly for nodes that render a native view.
     /// Raw text and spans have none.
     layout: Option<LayoutId>,
-    /// The style JS set, for kinds whose taffy style is derived from it
-    /// and views made overlays by `position: fixed`; for a span, which has
-    /// no layout node, what a layout node takes when it is a block again.
-    base_layout: Option<Box<taffy::Style>>,
     view_style: Sparse<ViewStyle>,
     text_style: Sparse<TextStyle>,
     /// `class` / `classList` as set.
@@ -789,8 +786,6 @@ struct Node {
     props: Option<Box<ViewProps>>,
     /// Raw text content.
     text: String,
-    /// Paragraph settings of a text block or input.
-    paragraph: Paragraph,
     scroll: Option<Box<ScrollState>>,
     list: Option<Box<ListState>>,
     input: Option<Box<InputState>>,
@@ -820,14 +815,17 @@ struct Node {
     /// Where its layout root had the origin of the view around it (its
     /// containing block), unrounded, and the ratio frames were rounded to
     /// ([`Core::frame_ratio`]), when its frame and
-    /// its subtree's were last emitted: while nothing in the subtree is laid
+    /// its subtree's were last emitted, or laid out while it was culled
+    /// ([`Core::cull_frames_in`]): while nothing in the subtree is laid
     /// out anew, a move of that origin by whole device pixels leaves every
-    /// frame in it as it was ([`Core::emit_frames_in`]). `None` until
-    /// emitted, or once they must be emitted again.
+    /// frame in it as it was ([`Core::frames_stand`]). `None` until
+    /// emitted, or once they must be emitted again: when it is hidden, and
+    /// when its native view is made ([`Core::mount_state`]).
     emitted: Option<(Origin, taffy::Size<f32>)>,
     /// A view in its subtree is placed in a containing block above it (a
     /// fixed one, or an absolute one in a static parent), so a move of the
-    /// subtree can move it in its parent.
+    /// subtree can move it in its parent. As of its last frames, made or
+    /// culled.
     escapes: bool,
     /// A list cell without an item, until the list places it again: it
     /// still shows its last row, so it is hidden from sight, touches and
@@ -935,6 +933,13 @@ struct Rare {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
+    /// Paragraph settings of a text block or input; most leave them all
+    /// as they are by default.
+    paragraph: Paragraph,
+    /// The style JS set, for kinds whose taffy style is derived from it
+    /// and views made overlays by `position: fixed`; for a span, which has
+    /// no layout node, what a layout node takes when it is a block again.
+    base_layout: Option<Box<taffy::Style>>,
 }
 
 impl Rare {
@@ -993,6 +998,8 @@ impl Default for Rare {
             macos_backdrop: None,
             windows_backdrop: None,
             attached: Vec::new(),
+            paragraph: Paragraph::default(),
+            base_layout: None,
         }
     }
 }
@@ -1243,7 +1250,6 @@ impl Node {
             has_logical: false,
             props: None,
             text: String::new(),
-            paragraph: Paragraph::default(),
             scroll: matches!(kind, Kind::Scroll | Kind::List).then(Box::default),
             list: matches!(kind, Kind::List).then(|| Box::new(ListState::new())),
             input: matches!(kind, Kind::Input).then(Box::default),
@@ -1257,7 +1263,6 @@ impl Node {
             frame: Bounds::UNSET,
             overlay_watched: 0,
             ranked_children: false,
-            base_layout: None,
             rare: Rare::of(kind),
             dirty: 0,
             queued: false,
@@ -1374,7 +1379,7 @@ type Wrap = (Option<bool>, Option<bool>, Option<Color>, Option<bool>);
 fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
     let (mut no_wrap, mut selectable, mut highlight, mut pretty) = (None, None, None, None);
     if !matches!(node.kind, Kind::Text | Kind::Input) {
-        highlight = node.paragraph.selection_color;
+        highlight = node.rare().paragraph.selection_color;
     }
     if let Some(c) = node.class_props.as_deref() {
         if c.no_wrap.is_some() {
@@ -1673,6 +1678,11 @@ pub struct Core<M: TextEngine> {
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
+    /// The placeholders of Rust `each` rows, with what makes their rows
+    /// (`ElKind::RowPlaceholder`), and those asked for, made in the next
+    /// round of a commit.
+    rust_rows: rustc_hash::FxHashMap<NodeId, Rc<dyn Fn()>>,
+    rust_asked: Vec<Rc<dyn Fn()>>,
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
@@ -2161,6 +2171,8 @@ impl<M: TextEngine> Core<M> {
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
             asked_rows: Vec::new(),
+            rust_rows: rustc_hash::FxHashMap::default(),
+            rust_asked: Vec::new(),
             placeholders_resized: false,
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
@@ -3075,7 +3087,7 @@ impl<M: TextEngine> Core<M> {
     /// answer to events taken already ([`crate::element::after_answer`]):
     /// the engine commits again rather than leave them for later input.
     pub fn has_due_answers(&self) -> bool {
-        self.components.executor.has_due_answers()
+        self.components.executor.has_due_answers() || !self.rust_asked.is_empty()
     }
 
     /// Registers a custom font (TrueType, OpenType, WOFF or WOFF2 data) with
@@ -4158,6 +4170,8 @@ impl<M: TextEngine> Core<M> {
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
                 && self.scrollbars_pending.is_empty()
+                // Rust rows culling asked for are made in this batch.
+                && self.rust_asked.is_empty()
             {
                 break;
             }
@@ -4258,6 +4272,8 @@ impl<M: TextEngine> Core<M> {
         if !self.scrollbars_pending.is_empty() {
             self.sync_scrollbars();
         }
+        // The Rust rows culling asked for, made with the views.
+        self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
         // The children that moved, the app's and those the components just
@@ -5133,7 +5149,7 @@ impl<M: TextEngine> Core<M> {
                 .layout
                 .map(|l| self.layout.style(l).clone())
                 .unwrap_or_else(crate::style::unstyled_layout);
-            self.nodes[key as usize].base_layout = Some(Box::new(style));
+            self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
         }
         let node = &mut self.nodes[key as usize];
         if kind == Kind::Text {
@@ -5365,7 +5381,7 @@ impl<M: TextEngine> Core<M> {
         };
         let style = scaled(
             self.inherited_text_style(key).inherit(&node.text_style),
-            node.paragraph.font_multiplier(self.font_scale),
+            node.rare().paragraph.font_multiplier(self.font_scale),
         );
         text.paragraph_strut = Some(style);
         if multiline {
@@ -5401,7 +5417,7 @@ impl<M: TextEngine> Core<M> {
     /// for scroll containers and list cells.
     fn sync_layout_style(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
-        let (Some(layout), Some(base)) = (node.layout, node.base_layout.as_deref()) else {
+        let (Some(layout), Some(base)) = (node.layout, node.rare().base_layout.as_deref()) else {
             return;
         };
         let mut style = base.clone();
@@ -5788,7 +5804,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if node.kind.derives_layout() || node.fixed_view {
-            keep_base(&mut node.base_layout, layout);
+            keep_base(&mut node.rare_mut().base_layout, layout);
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
             // A style that only changed what is painted lays nothing out.
@@ -5800,8 +5816,9 @@ impl<M: TextEngine> Core<M> {
             // part of its block's text (horizontal: room in the line;
             // vertical: its background's).
             let padding = |l: &taffy::Style| l.padding;
-            let padded = node.base_layout.as_deref().map(padding) != Some(padding(layout.get()));
-            keep_base(&mut node.base_layout, layout);
+            let padded =
+                node.rare().base_layout.as_deref().map(padding) != Some(padding(layout.get()));
+            keep_base(&mut node.rare_mut().base_layout, layout);
             if padded && node.inline {
                 self.mark_text_block(key);
             }
@@ -6025,7 +6042,11 @@ impl<M: TextEngine> Core<M> {
         // A spaced child's margin is on its end side.
         let logical = node.has_logical || node.spaced;
         let kind = node.kind;
-        if let Some(base) = node.base_layout.as_deref_mut() {
+        if let Some(base) = node
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.base_layout.as_deref_mut())
+        {
             base.direction = direction;
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
@@ -7416,14 +7437,14 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::PAN;
             }
             Prop::AllowFontScaling(allow) => {
-                if node.paragraph.allow_font_scaling != allow {
-                    node.paragraph.allow_font_scaling = allow;
+                if node.rare().paragraph.allow_font_scaling != allow {
+                    node.rare_mut().paragraph.allow_font_scaling = allow;
                     self.font_settings_changed(key);
                 }
             }
             Prop::SelectionColor(color) if node.input.is_none() => {
-                if node.paragraph.selection_color != color {
-                    node.paragraph.selection_color = color;
+                if node.rare().paragraph.selection_color != color {
+                    node.rare_mut().paragraph.selection_color = color;
                     if node.kind == Kind::Text {
                         self.mark_text_block(key);
                     } else {
@@ -7434,13 +7455,15 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::AdjustsFontSizeToFit(_) | Prop::MinimumFontScale(_) => {
-                let before = (node.paragraph.fit, node.paragraph.min_font_scale);
+                let before = node.rare().paragraph;
+                let mut after = before;
                 match prop {
-                    Prop::AdjustsFontSizeToFit(on) => node.paragraph.fit = on,
-                    Prop::MinimumFontScale(min) => node.paragraph.min_font_scale = min,
+                    Prop::AdjustsFontSizeToFit(on) => after.fit = on,
+                    Prop::MinimumFontScale(min) => after.min_font_scale = min,
                     _ => {}
                 }
-                if (node.paragraph.fit, node.paragraph.min_font_scale) != before {
+                if (after.fit, after.min_font_scale) != (before.fit, before.min_font_scale) {
+                    node.rare_mut().paragraph = after;
                     self.queue_text(key);
                     if let Some(layout) = self.nodes[key as usize].layout
                         && let Some(LeafContext::Text(cx)) =
@@ -7451,8 +7474,8 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::MaxFontSizeMultiplier(max) => {
-                if node.paragraph.max_font_multiplier != max {
-                    node.paragraph.max_font_multiplier = max;
+                if node.rare().paragraph.max_font_multiplier != max {
+                    node.rare_mut().paragraph.max_font_multiplier = max;
                     self.font_settings_changed(key);
                 }
             }
@@ -7957,6 +7980,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.escape_only != escape_only
+                {
+                    state.escape_only = escape_only;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7981,7 +8013,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::StaysOpen(_)
-                    | OverlayProp::Closing(_) => {
+                    | OverlayProp::Closing(_)
+                    | OverlayProp::EscapeOnly(_) => {
                         unreachable!()
                     }
                 });
@@ -9516,8 +9549,8 @@ impl<M: TextEngine> Core<M> {
                 // Block -> span: spans have no layout node or native view; the
                 // span keeps the style for when it is a block again.
                 if let Some(l) = node.layout.take() {
-                    if node.base_layout.is_none() {
-                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    if node.rare().base_layout.is_none() {
+                        node.rare_mut().base_layout = Some(Box::new(self.layout.style(l).clone()));
                     }
                     self.layout.remove(l);
                 }
@@ -9529,9 +9562,12 @@ impl<M: TextEngine> Core<M> {
                 // A fixed text keeps its style: the layout node takes it with
                 // the position it is fixed at ([`Self::sync_layout_style`]).
                 let style = if node.fixed_view {
-                    node.base_layout.as_deref().cloned()
+                    node.rare().base_layout.as_deref().cloned()
                 } else {
-                    node.base_layout.take().map(|b| *b)
+                    node.rare
+                        .as_deref_mut()
+                        .and_then(|r| r.base_layout.take())
+                        .map(|b| *b)
                 }
                 .unwrap_or_default();
                 let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
@@ -10210,7 +10246,7 @@ impl<M: TextEngine> Core<M> {
                         .or(class.and_then(|c| c.caret_color));
                     config.style = scaled(
                         self.inherited_text_style(key).inherit(&node.text_style),
-                        node.paragraph.font_multiplier(self.font_scale),
+                        node.rare().paragraph.font_multiplier(self.font_scale),
                     );
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
@@ -10390,7 +10426,7 @@ impl<M: TextEngine> Core<M> {
                 c.no_wrap.is_some() || c.selectable.is_some() || c.selection_color.is_some()
             })
             || (!matches!(node.kind, Kind::Text | Kind::Input)
-                && node.paragraph.selection_color.is_some())
+                && node.rare().paragraph.selection_color.is_some())
         {
             return true;
         }
@@ -10666,13 +10702,14 @@ impl<M: TextEngine> Core<M> {
             shadow: node.text_style.shadow(),
             selectable,
             selection_color: node
+                .rare()
                 .paragraph
                 .selection_color
                 .or(node.text_style.selection_color)
                 .or(highlight),
             ..AttributedText::default()
         };
-        let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let multiplier = node.rare().paragraph.font_multiplier(self.font_scale);
         let options = crate::TextOptions::default().indent(
             self.inherited_text_indent(key)
                 .map(|indent| indent * multiplier),
@@ -11685,6 +11722,7 @@ impl<M: TextEngine> Core<M> {
                 _ => header,
             };
             let mut style = self.nodes[key as usize]
+                .rare()
                 .base_layout
                 .as_deref()
                 .cloned()
@@ -12014,10 +12052,8 @@ impl<M: TextEngine> Core<M> {
             let align_vertical = node.text_style.align_vertical.unwrap_or_default();
             let report_lines = node.events.contains(EventKind::TextLayout);
             // Shrinking stops at a tenth: smaller is unreadable anyway.
-            let fit = node
-                .paragraph
-                .fit
-                .then_some(node.paragraph.min_font_scale.max(0.1));
+            let paragraph = node.rare().paragraph;
+            let fit = paragraph.fit.then_some(paragraph.min_font_scale.max(0.1));
             let (id, created, Some(layout)) = (node.id, node.created, node.layout) else {
                 continue;
             };
@@ -12395,26 +12431,9 @@ impl<M: TextEngine> Core<M> {
                     .parent(layout)
                     .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let ratio = self.frame_ratio();
-        // Nothing in the subtree was laid out anew and its origin moved by
-        // whole device pixels (or not at all), its edges as they were: every
-        // frame in it, relative to its parent, rounds as it did. A scroll
-        // that moves a table's rows walks the rows' origin, not each cell.
-        if !self.layout.stale(layout)
-            && !node.escapes
-            && !node.is_overlay()
-            && !node.decoration
-            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
-            && node.emitted.is_some_and(|(at, r)| {
-                let moved = |a: f32, b: f32, ratio: f32| {
-                    let d = (a - b) * ratio;
-                    d == d.round()
-                };
-                r == ratio
-                    && at.back == origin.back
-                    && moved(origin.at.x, at.at.x, ratio.width)
-                    && moved(origin.at.y, at.at.y, ratio.height)
-            })
-        {
+        // A scroll that moves a table's rows walks the rows' origin, not
+        // each cell.
+        if self.frames_stand(key, layout, origin, ratio) {
             self.nodes[key as usize].emitted = Some((origin, ratio));
             return;
         }
@@ -12534,6 +12553,39 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
         node.emitted = Some((origin, ratio));
+    }
+
+    /// Whether the frames of `key`'s subtree, last emitted from where its
+    /// containing block was then ([`Node::emitted`]), stand now that it is
+    /// at `origin`: nothing in the subtree was laid out anew and its origin
+    /// moved by whole device pixels (or not at all), its edges as they
+    /// were, so every frame in it, relative to its parent, rounds as it
+    /// did. Not when a view in it is placed in a containing block above it,
+    /// when it is an overlay or a scroll view's bar (placed on their own),
+    /// or when its parent mirrors it (right to left).
+    fn frames_stand(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> bool {
+        let node = &self.nodes[key as usize];
+        !self.layout.stale(layout)
+            && !node.escapes
+            && !node.is_overlay()
+            && !node.decoration
+            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
+            && node.emitted.is_some_and(|(at, r)| {
+                let moved = |a: f32, b: f32, ratio: f32| {
+                    let d = (a - b) * ratio;
+                    d == d.round()
+                };
+                r == ratio
+                    && at.back == origin.back
+                    && moved(origin.at.x, at.at.x, ratio.width)
+                    && moved(origin.at.y, at.at.y, ratio.height)
+            })
     }
 
     /// In a terminal, mounts node `key` without the borders its layout
@@ -14842,7 +14894,7 @@ fn disabling_changes(events: EventMask) -> bool {
 /// points (its block is right to left when `rtl`). Percentages, of no box
 /// a span has, count as none.
 fn span_padding(node: &Node, rtl: bool) -> (f32, f32) {
-    let Some(style) = node.base_layout.as_deref() else {
+    let Some(style) = node.rare().base_layout.as_deref() else {
         return (0.0, 0.0);
     };
     let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
@@ -14857,7 +14909,7 @@ fn span_padding(node: &Node, rtl: bool) -> (f32, f32) {
 /// a CSS inline box's): the line keeps its height. Percentages count as
 /// none.
 fn span_vertical_padding(node: &Node) -> (Points, Points) {
-    let Some(style) = node.base_layout.as_deref() else {
+    let Some(style) = node.rare().base_layout.as_deref() else {
         return (Points::ZERO, Points::ZERO);
     };
     let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
@@ -15090,14 +15142,24 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
     }
 }
 
+/// The empty text every text leaf starts with, shared: a nested run of
+/// text is a text leaf that never gets content of its own, and an empty
+/// text per leaf would stay allocated for each.
+fn empty_text() -> Arc<AttributedText> {
+    thread_local! {
+        static EMPTY: Arc<AttributedText> = Arc::default();
+    }
+    EMPTY.with(Arc::clone)
+}
+
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
 /// input measures like a text block holding its text or placeholder) their
 /// text, images their image, native components the size they report.
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
-            Arc::default(),
-        )))),
+        Kind::Text | Kind::Input => {
+            Some(LeafContext::Text(Box::new(TextContext::new(empty_text()))))
+        }
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,

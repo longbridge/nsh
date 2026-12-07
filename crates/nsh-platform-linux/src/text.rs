@@ -465,6 +465,9 @@ pub(crate) struct Prepared {
     /// The lines [`Self::reflow`] broke at the width the text was last
     /// configured for, when they stand for the layout's.
     reflowed: RefCell<Option<Reflowed>>,
+    /// Where the layout goes when this text is dropped, for the next text
+    /// prepared in the same direction to reuse.
+    pool: Rc<LayoutPool>,
 }
 
 /// No run of whitespace: Pango hangs (does not count) only one space a
@@ -551,6 +554,23 @@ impl Reflow {
     }
 }
 
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let mut pool = self.pool.borrow_mut();
+        if pool.len() < LAYOUT_POOL_SIZE {
+            pool.push(self.layout.clone());
+        }
+    }
+}
+
+/// Layouts of dropped texts: a text whose content changes is prepared
+/// again, and taking a layout from here skips making a new `PangoLayout`
+/// and finalizing the old one.
+type LayoutPool = RefCell<Vec<pango::Layout>>;
+
+/// At most this many spare layouts per direction.
+const LAYOUT_POOL_SIZE: usize = 256;
+
 /// What [`natural_line_heights`] measures the line heights from: the
 /// attributes without them, and its inputs.
 struct NaturalHeights {
@@ -571,7 +591,10 @@ pub(crate) struct PangoTextEngine {
     fonts: RefCell<FxHashMap<(pango::Font, u32), Arc<FontInfo>>>,
     /// The ascent and descent (Pango units) of each font description's
     /// primary face, by its string.
-    line_heights: RefCell<FxHashMap<String, (i32, i32)>>,
+    line_heights: RefCell<FxHashMap<pango::FontDescription, (i32, i32)>>,
+    /// Spare layouts made with `ltr` and with `rtl`.
+    ltr_pool: Rc<LayoutPool>,
+    rtl_pool: Rc<LayoutPool>,
 }
 
 /// Sets the line height of spans without one to their font's natural
@@ -850,13 +873,12 @@ impl PangoTextEngine {
         context: &pango::Context,
         desc: &pango::FontDescription,
     ) -> (i32, i32) {
-        let key = desc.to_string();
-        if let Some(&m) = self.line_heights.borrow().get(&key) {
+        if let Some(&m) = self.line_heights.borrow().get(desc) {
             return m;
         }
         let metrics = context.metrics(Some(desc), None);
         let m = (metrics.ascent(), metrics.descent());
-        self.line_heights.borrow_mut().insert(key, m);
+        self.line_heights.borrow_mut().insert(desc.clone(), m);
         m
     }
 
@@ -882,6 +904,8 @@ impl PangoTextEngine {
             ui_family,
             fonts: RefCell::default(),
             line_heights: RefCell::default(),
+            ltr_pool: Rc::default(),
+            rtl_pool: Rc::default(),
         }
     }
 
@@ -1316,8 +1340,24 @@ impl TextEngine for PangoTextEngine {
                 _ => text.rtl,
             },
         };
-        let context = if rtl { &self.rtl } else { &self.ltr };
-        let layout = pango::Layout::new(context);
+        let (context, pool) = if rtl {
+            (&self.rtl, &self.rtl_pool)
+        } else {
+            (&self.ltr, &self.ltr_pool)
+        };
+        let layout = match pool.borrow_mut().pop() {
+            Some(layout) => {
+                // Back to a new layout's settings that the code below and
+                // `configure` do not set every time.
+                layout.set_attributes(None);
+                layout.set_width(-1);
+                layout.set_height(-1);
+                layout.set_ellipsize(pango::EllipsizeMode::None);
+                layout.set_indent(0);
+                layout
+            }
+            None => pango::Layout::new(context),
+        };
         layout.set_text(s);
         layout.set_wrap(pango::WrapMode::WordChar);
         // Paragraph directions from their content (unless set); lines are
@@ -1540,6 +1580,7 @@ impl TextEngine for PangoTextEngine {
                 .max()
                 .unwrap_or(0),
             flush,
+            pool: pool.clone(),
         }
     }
 
