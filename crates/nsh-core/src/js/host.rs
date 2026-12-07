@@ -59,7 +59,9 @@ pub trait HostInput: Sized {
     }
     /// A decoded canvas path with constant coordinates, shared by a native
     /// recorder. Paths with animated slots must be decoded for each drawing:
-    /// their slot indices belong to that drawing alone.
+    /// their slot indices belong to that drawing alone. Runtime plumbing
+    /// between `nsh-js` and this decoder, not an app-facing API.
+    #[doc(hidden)]
     fn canvas_path(&self) -> Option<crate::canvas::Path> {
         None
     }
