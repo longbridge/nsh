@@ -4946,6 +4946,202 @@ fn scrolling_on_hides_no_cells() {
     assert!(hidden.is_empty(), "{hidden:?}");
 }
 
+/// A dialog in a view that goes `display: none` is taken off: the
+/// platforms present a modal over the whole window whatever is around it,
+/// so it would stay there, empty, over everything (#4815). Shown again, it
+/// is presented again with what it holds.
+#[test]
+fn a_dialog_in_a_hidden_view_is_taken_off_until_it_shows() {
+    let removed = |batch: &MountBatch, view: NodeId| {
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == view))
+    };
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let opened = c.commit().unwrap();
+    assert!(inserts(&opened).contains(&(3, 4, None)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("none"))])],
+    );
+    let hidden = c.commit().unwrap();
+    assert!(removed(&hidden, 4), "{:?}", hidden.items);
+    assert!(!removed(&hidden, 5), "what it holds stays in it");
+
+    // Nothing changed for it: no second removal.
+    apply(
+        &mut c,
+        vec![style_op(3, &[("opacity", StyleValue::Number(0.5))])],
+    );
+    let again = c.commit().unwrap();
+    assert!(!removed(&again, 4) && inserts(&again).is_empty());
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(inserts(&shown), [(3, 4, None)]);
+
+    // Hidden again and then removed by the app: its view is off already.
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("none"))])],
+    );
+    assert!(removed(&c.commit().unwrap(), 4));
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 4,
+        }],
+    );
+    let gone = c.commit().unwrap();
+    assert!(!removed(&gone, 4), "{:?}", gone.items);
+}
+
+/// A dialog inserted into a view that is `display: none` is presented
+/// only once that view shows.
+#[test]
+fn a_dialog_opened_in_a_hidden_view_waits_to_show() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            // Built first, then put in the tree, as a renderer mounts.
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !inserts(&batch).iter().any(|&(_, child, _)| child == 4),
+        "{:?}",
+        batch.items
+    );
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(inserts(&shown), [(3, 4, None)]);
+}
+
+/// A shown dialog moved into a hidden view leaves its place, and is
+/// presented in the new one once that shows.
+#[test]
+fn a_dialog_moved_into_a_hidden_view_is_taken_off() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("display", StyleValue::Str("none"))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    assert!(inserts(&c.commit().unwrap()).contains(&(3, 4, None)));
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 6,
+            child: 4,
+            before: None,
+        }],
+    );
+    let moved = c.commit().unwrap();
+    assert!(
+        moved
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == 4)),
+        "{:?}",
+        moved.items
+    );
+    assert!(!inserts(&moved).iter().any(|&(_, child, _)| child == 4));
+    apply(
+        &mut c,
+        vec![style_op(6, &[("display", StyleValue::Str("flex"))])],
+    );
+    assert_eq!(inserts(&c.commit().unwrap()), [(6, 4, None)]);
+}
+
 #[test]
 fn a_list_under_display_none_keeps_its_window_and_cells() {
     let mut c = core();
