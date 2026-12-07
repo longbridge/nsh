@@ -62317,13 +62317,15 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
 
     // 3. Toggle alignSelf on wrapper 5 (flex-end -> cleared back to baseline):
     //    Row 2 is now 39 tall (text 8 is 20 tall starting at y = 19), so 12.5-tall
-    //    wrapper 5 sits at 39 - 12.5 = 26.5 (rounded bottom-aligned: 26).
+    //    wrapper 5 sits at 39 - 12.5 = 26.5. Text heights stay exact (#4721), so layout
+    //    snaps the top edge to 27 and keeps the bottom on 39.
     c.apply(style_op(5, &[("alignSelf", StyleValue::Str("flex-end"))]))
         .unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     assert_eq!(frames[&2].size.height.0, 39.0);
-    assert_eq!(frames[&5].origin.y.0, 26.0);
+    assert_eq!(frames[&5].origin.y.0, 27.0);
+    assert_eq!(frames[&5].origin.y.0 + frames[&5].size.height.0, 39.0);
     c.apply(style_op(5, &[])).unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
@@ -62417,8 +62419,13 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     // Boxed holder is aligned by row 30's items-center instead of child 32's baseline:
-    // (37.5 - 12.5) / 2 = 12.5 -> 13.
-    assert_eq!(frames[&31].origin.y.0, 13.0);
+    // (37.5 - 12.5) / 2 = 12.5. Text heights stay exact (#4721), so which way 12.5 snaps
+    // depends on row 30's absolute position; assert the alignment, not the rounding.
+    assert!(
+        (frames[&31].origin.y.0 - 12.5).abs() <= 0.5,
+        "{}",
+        frames[&31].origin.y.0
+    );
     c.layout.assert_aligned_invariants();
 
     c.apply(Op::SetProp {
