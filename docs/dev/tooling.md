@@ -1433,7 +1433,7 @@ stay in `check`, where those steps already built their hosts. So do the jobs tha
 on `main` run every check on GitHub's runners.
 
 Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.
-Tag pushes dispatch both workflows using the source secret `PUBLISHER_DISPATCH_TOKEN`.
+Tag pushes dispatch both workflows using the source secret `NATIVE_SHELL_DISPATCH_TOKEN`.
 Publishing a stable draft dispatches a nightly refresh. Manual runs start directly
 in publisher. See its README for credentials and rerun commands.
 
