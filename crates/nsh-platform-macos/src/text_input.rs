@@ -5227,6 +5227,19 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     editor.breakUndoCoalescing();
 }
 
+/// Pastes into input `view` as the user's paste does (`paste:`, reported
+/// as `onPaste`): an edit menu's Paste. Nothing while it is not edited.
+pub(crate) fn paste(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let Some(editor) = input.editor.borrow().editing() else {
+        return;
+    };
+    // SAFETY: NSText's action method, with no sender.
+    let _: () = unsafe { msg_send![&*editor, paste: None::<&AnyObject>] };
+}
+
 /// `setSelection` (UTF-16 offsets).
 pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     let Some(input) = view.state().input.clone() else {

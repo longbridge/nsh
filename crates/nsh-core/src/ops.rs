@@ -3300,9 +3300,11 @@ pub enum Command {
     },
     /// Open the system's edit menu over `bounds` (in the root view) on an
     /// input that has the focus: the menu of a component that draws its
-    /// own text selection (`RichEditor`'s on touch screens). UIKit's
-    /// `UIEditMenuInteraction` on iOS, a floating `ActionMode` on Android;
-    /// platforms without such a menu ignore it. It offers `actions`, in the
+    /// own text selection (`RichEditor`'s on touch screens, and on a right
+    /// click on the desktops). UIKit's `UIEditMenuInteraction` on iOS, a
+    /// floating `ActionMode` on Android, a popover menu at `bounds` on
+    /// Linux, an `NSMenu` at `bounds`' origin on macOS; platforms without
+    /// such a menu ignore it. It offers `actions`, in the
     /// platform's order: Paste pastes into the input as the user's paste
     /// does (`onPaste`), the others are reported as
     /// [`EventKind::EditAction`]. The menu closes when an action is chosen.
@@ -4218,6 +4220,12 @@ pub enum Prop {
     /// its children: a node that only wraps its content. Set by
     /// components (`Element::__pass_position`), never by JS.
     PassPosition(bool),
+    /// The view's `onContextMenu` is a fallback: a secondary click on it
+    /// goes to the nearest view around it that listens, when one does,
+    /// as an app's menu around a component with a built-in one (a rich
+    /// editor's edit menu). Kept in the core, not mounted. Set by
+    /// components (`Element::__context_menu_fallback`), never by JS.
+    ContextMenuFallback(bool),
     /// `allowFontScaling`: follow the system text size (default true).
     #[prop(js = "allowFontScaling", default = true, on = TEXT | INPUT)]
     AllowFontScaling(bool),

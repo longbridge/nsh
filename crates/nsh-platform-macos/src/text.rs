@@ -3463,7 +3463,7 @@ fn look_up_title(text: &str, localize: impl Fn(&str, &str) -> String) -> String 
 /// `key`, in the language AppKit shows the app's menus in (the app's
 /// localizations against the user's languages, as for `NSTextView`'s menu),
 /// or `english` where AppKit has none. Only the public `NSBundle` lookup.
-fn appkit_title(key: &str, english: &str) -> String {
+pub(crate) fn appkit_title(key: &str, english: &str) -> String {
     use objc2_foundation::{NSBundle, NSString};
     let english = NSString::from_str(english);
     let Some(appkit) = NSBundle::bundleWithIdentifier(&NSString::from_str("com.apple.AppKit"))
