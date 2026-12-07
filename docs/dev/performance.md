@@ -710,7 +710,7 @@ marks and cell marks are separate signals so a row selection does not wake every
 `examples/counter/App.tsx` is unchanged (57 / 10 ops, 51 / 7 mount items, 21 / 24 nodes). macOS window
 screenshots of the bench before and after are pixel-identical.
 
-Batched region cleanup (2026-11-15, macOS arm64, Apple M4 Pro, against `9efc3a2c`): three interleaved before / after
+Batched region cleanup (2026-11-15, macOS arm64, Apple M6 Pro, against `9efc3a2c`): three interleaved before / after
 pairs, a fresh headless CLI process per sample. Both builds use the workspace's development profile with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and incremental compilation disabled. The 200-paragraph reproduction is
 `nsh test examples/bench/RichEditorMount.tsx --trace`, with `await app.wait(150)` on standard input.
@@ -1309,32 +1309,31 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   it replaced did (0.57ms).
   The native context records into a Rust list (`nsh-js` `canvas.rs`): the same 17 500 calls take ~1.0–1.1ms
   (~1.7ms in the former JS runtime, measured A/B), and 12 of them plus decoding one commit 21–22ms (61ms).
-- Retained SVG paths (`examples/bench/CanvasPaths.tsx`, Linux x86_64, 2026-12-03): QuickJS shares the parsed
-  geometry of `Path2D(svg)` across recordings. Against `59a945f`, three alternating before/after runs with
-  five warmups and 20 measured presses per mode per run: `event js` median / nearest-rank p95 of each
-  version's 60 samples, in microseconds:
+- Retained SVG paths (`examples/bench/CanvasPaths.tsx`): QuickJS keeps the source of `Path2D(svg)` and parses it on
+  first use, sharing the cached geometry across recordings, so a path that is never drawn is never parsed. Apple M6
+  (macOS, arm64), dev profile, 2026-12-07, against `4d1f776` (main) and the earlier version of this change that parsed
+  in the constructor (eager). Three alternating runs per version; 25 presses per mode, first five discarded: `event js`
+  median / nearest-rank p95 of each version's 60 samples, in microseconds:
 
-  | SVG line segments | Event | Before | After |
-  |---|---|---|---|
-  | 4 | 64 strokes of one retained path | 204 / 336 | 108 / 187 |
-  | 128 | 64 strokes of one retained path | 1432 / 1787 | 125.5 / 228 |
-  | 4 | 64 paths constructed and stroked once each | 283 / 366 | 283 / 374 |
-  | 128 | 64 paths constructed and stroked once each | 1523.5 / 1992 | 1509.5 / 2060 |
-  | 4 | 256 paths constructed and replaced, without drawing | 221 / 325 | 521 / 623 |
-  | 128 | 256 paths constructed and replaced, without drawing | 250.5 / 394 | 5255.5 / 6027 |
+  | SVG line segments | Event | main | eager | lazy (kept) |
+  |---|---|---|---|---|
+  | 4 | 64 strokes of one retained path | 542 / 682 | 235 / 259 | 245 / 279 |
+  | 128 | 64 strokes of one retained path | 5262.5 / 5649 | 271.5 / 374 | 268.5 / 329 |
+  | 4 | 64 paths constructed and stroked once each | 684 / 892 | 624 / 754 | 637 / 708 |
+  | 128 | 64 paths constructed and stroked once each | 5477 / 6610 | 5510.5 / 6792 | 5469.5 / 6974 |
+  | 4 | 256 paths constructed and replaced, without drawing | 572 / 620 | 1523 / 1673 | 608.5 / 660 |
+  | 128 | 256 paths constructed and replaced, without drawing | 602 / 667 | 20382 / 25078 | 650.5 / 669 |
 
-  Both CLIs were built with Rust 1.100.1 and the workspace's development optimization levels, with debug info
-  and incremental compilation disabled. The event includes the JS callback, recording and decoding, not native
-  painting; every redraw submits the same 1 op / 1 mount item / 9 nodes, and construction alone submits none.
-  Construction alone is slower because parsing now happens even for an unused path. Constructing and drawing
-  once costs about the same; reusing an unchanged SVG-only path avoids parsing and allocating its geometry on
-  each use. Composite paths still assemble their geometry, and recording snapshots still allocate their small
-  lists. The counter control (`nsh test examples/counter/App.tsx --trace`, three
-  alternating runs, 25 presses each, first five discarded) kept the same commit counts, including its initial
-  56 ops / 50 items / 15 nodes; event medians were 162.5 / 147µs and first frames 6.75–7.94 / 6.08–10.13ms.
-  To reproduce, run `nsh test examples/bench/CanvasPaths.tsx --trace` with 25 presses of each of `id:reuse`,
-  `id:fresh` and `id:construct` on standard input; discard each mode's first five `event js` samples. Change
-  `SEGMENTS` to 4 for the small path. Redirect the full trace, which prints every path operation.
+  Reusing an unchanged SVG-only path avoids parsing and allocating its geometry on each use (about 20× at 128
+  segments); constructing and drawing once costs the same; constructing without drawing stays within about 8% of main
+  (one small allocation per path), where parsing in the constructor was 34× slower. The event includes the JS
+  callback, recording and decoding, not native painting; every redraw submits the same 1 op / 1 mount item / 9 nodes,
+  and construction alone submits none. Composite paths still copy the cached geometry into a new path per drawing.
+  An earlier eager-parsing run on Linux x86_64 (2026-12-03) showed the same reuse gain and the construct-only
+  regression this lazy version removes. To reproduce, run `nsh test examples/bench/CanvasPaths.tsx --trace` with 25
+  presses of each of `id:reuse`, `id:fresh` and `id:construct` on standard input; discard each mode's first five
+  `event js` samples. Change `SEGMENTS` to 4 for the small path. Redirect the full trace, which prints every path
+  operation.
 - Canvas text on macOS (`cargo test --release -p nsh-platform-macos --lib bench_canvas_text -- --ignored --nocapture`,
   a 40 × 8 quote table of 320 `fillText`s painted into a 760 × 820 point bitmap at scale 2, Apple Silicon): with each
   canvas keeping its fonts and `CTLine`s (`canvas/lines.rs`), a paint with the same texts (a window being resized)
@@ -2013,7 +2012,7 @@ monitor measures the real writer. Apply + draw excludes the monitor's formatting
 | Terminal Long list, 500 rows | 1.144 / 2.242 ms | 0.128 / 1.177 / 0.193 ms | 3,674 B / 959 Cells |
 | DataTable, 10,000 × 24 | 1.103 / 2.592 ms | 0.169 / 1.189 / 0.205 ms | 7,446 B / 1,052 Cells |
 
-Measured on Apple M4 Max, macOS 27.0.1, on the `tui-backend` branch after the terminal's surfaces, borders and
+Measured on Apple M6 Max, macOS 27.0.1, on the `tui-backend` branch after the terminal's surfaces, borders and
 focus bands, 240 frames each: both workloads pass the budget. Drawing each surface's fill, frame and marks raised
 the Long list's draw from 0.474 to 1.177 ms; the DataTable's fell from 1.765 to 1.189 ms.
 Tickets changing terminal rendering, input or layout
@@ -2046,7 +2045,7 @@ The reported incident was 10–45% CPU per orphan after a tmux terminal was kill
 Source inspection found crossterm's default Unix read loop retrying EOF/EIO without returning to the host's
 shutdown flag. The fix selects its bounded reader, checks terminal lifetime, and makes input/output cancellable.
 The macOS debug host suite passes, including the one-second signal, hangup and full-output shutdown checks.
-Measured on Apple M4 Max, macOS 27.0.1, revision 4799709f. Repeat the same command
+Measured on Apple M6 Max, macOS 27.0.1, revision 4799709f. Repeat the same command
 before and after future scheduler or transport changes; the CPU sample excludes startup and termination.
 
 ## TUI development startup
