@@ -648,6 +648,77 @@ test("Projects and Docs each control just their direct rows", () => {
   assert.equal(projects.attrs.get("aria-controls"), "Design Docs");
 });
 
+test("detached live controllers still clear and update aria-controls while deleted ones are skipped", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  const make = (id, extra = {}) => {
+    const attrs = new Map();
+    return {
+      _id: id,
+      id: "",
+      isConnected: true,
+      attrs,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+      ...extra,
+    };
+  };
+  const ctrl = make(4, { _props: { controls: [6, 8] } });
+  const design = make(6);
+  const docs = make(8);
+  const removed = make(10, { _props: { controls: [99] } });
+  const views = new Map([[4, ctrl], [6, design], [8, docs]]);
+  player.views = views;
+  player.view = (id) => views.get(id);
+
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.get("aria-controls"), "nsh-p1-v6 nsh-p1-v8");
+
+  // Overlay closes: controller is detached in the same batch its controls clear.
+  ctrl.isConnected = false;
+  ctrl._props = {};
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.has("aria-controls"), false);
+
+  // Updated while detached: attributes are ready when re-inserted.
+  ctrl._props = { controls: [8, 6] };
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.get("aria-controls"), "nsh-p1-v8 nsh-p1-v6");
+
+  // A deleted view is skipped and not re-queued when its target is absent.
+  player.relating = new Set([removed]);
+  player.linkRelations();
+  assert.equal(removed.attrs.has("aria-controls"), false);
+  assert.equal(player.relating, null);
+});
+
+test("reset clears pending relation links from the replaced app", () => {
+  const { player } = fakePlayer();
+  resettable(player);
+  const attrs = new Map();
+  const pending = {
+    _id: 4,
+    id: "",
+    isConnected: true,
+    _props: { controls: [99] },
+    attrs,
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  player.views.set(4, pending);
+  player.updateAria(pending);
+  player.linkRelations();
+  assert.equal(player.relating?.has(pending), true);
+
+  player.reset();
+  assert.equal(player.relating, null);
+});
+
 test("a field names the line describing it by DOM id, followed as it comes and goes", () => {
   const { player } = fakePlayer();
   player.classPrefix = "nsh-p1-";

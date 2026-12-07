@@ -2060,6 +2060,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
     root._events = new Set();
@@ -2666,7 +2667,10 @@ class Player {
     const pending = this.relating;
     this.relating = null;
     for (const el of pending) {
-      if (el.isConnected === false) continue;
+      // Skip deleted views, not detached-but-live ones (e.g. a closed overlay):
+      // clearing or updating their attributes while detached keeps them in sync
+      // when they are re-inserted without a new ViewProps.
+      if (el._id != null && this.view(el._id) !== el) continue;
       const p = el._props ?? {};
       // The element that keeps the focus: an input's field.
       const focused = el._field ?? el;

@@ -8129,6 +8129,66 @@ fn controls_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() {
     assert!(c.commit().is_none());
 }
 
+#[test]
+fn controls_exclude_inline_text_spans_but_keep_inline_attachment_views() {
+    let mut c = core();
+    let (ctrl, para, span, raw, badge) = (2, 4, 6, 8, 10);
+    views(&mut c, &[(ctrl, ROOT_ID, "")]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: para,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: para,
+                before: None,
+            },
+            Op::Create {
+                id: span,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: para,
+                child: span,
+                before: None,
+            },
+            Op::CreateText {
+                id: raw,
+                text: "Label ".into(),
+            },
+            Op::Insert {
+                parent: span,
+                child: raw,
+                before: None,
+            },
+            Op::Create {
+                id: badge,
+                tag: Tag::View,
+            },
+            class_op(badge, "w-[10px] h-[10px]"),
+            Op::Insert {
+                parent: span,
+                child: badge,
+                before: None,
+            },
+            controls_op(ctrl, &[span, raw, badge]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let created = created_in(&batch);
+    assert!(created.contains(&para));
+    assert!(created.contains(&badge));
+    assert!(!created.contains(&span));
+    assert!(!created.contains(&raw));
+    assert_eq!(
+        a11y_in(&batch, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[badge][..])
+    );
+}
+
 /// The description and the view `accessibilityDescribedBy` names in one
 /// view's last `ViewProps` in `batch`.
 fn described_in(batch: &MountBatch, id: NodeId) -> Option<(Option<String>, Option<NodeId>)> {
