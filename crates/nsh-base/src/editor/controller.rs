@@ -788,11 +788,15 @@ impl Ed {
             let composed = st.composition.take().is_some();
             (st.editing(1, |e| e.insert(text)), composed)
         };
+        let edited = matches!(outcome, Outcome::Edited(_));
+        self.after_typing(outcome);
+        // Only once the rows follow the edit (`after_typing`): a change
+        // before it runs `follow_composition` at once, which redraws the
+        // composing row with the rows of the text before the edit, slicing
+        // the new text apart (#4825).
         if composed {
             self.composition_rev.update(|r| *r += 1);
         }
-        let edited = matches!(outcome, Outcome::Edited(_));
-        self.after_typing(outcome);
         if edited {
             self.completion_typed(text);
         }
