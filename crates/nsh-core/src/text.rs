@@ -631,6 +631,9 @@ fn is_emoji_presentation(c: &str) -> bool {
 
 /// The length of `s` in UTF-16 units.
 fn utf16_len(s: &str) -> u32 {
+    if s.is_ascii() {
+        return s.len() as u32;
+    }
     s.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
@@ -887,6 +890,65 @@ impl AttributedText {
             }
         });
         out
+    }
+
+    /// The UTF-16 length of [`Self::copied_text`] for `range`, without
+    /// allocating an intermediate `String`.
+    pub(crate) fn copied_utf16_len(&self, range: Range<u32>) -> u32 {
+        if range.start >= range.end {
+            return 0;
+        }
+        if !self.has_hidden() && self.copy_texts.is_empty() {
+            if self.text.is_ascii() {
+                let len = self.text.len() as u32;
+                let end = range.end.min(len);
+                let start = range.start.min(end);
+                return end - start;
+            }
+            let mut total = 0u32;
+            let mut at = 0u32;
+            for c in self.text.chars() {
+                let width = c.len_utf16() as u32;
+                let next = at + width;
+                if next > range.end {
+                    break;
+                }
+                if next > range.start && c != ATTACHMENT_CHAR {
+                    total += width;
+                }
+                at = next;
+            }
+            return total;
+        }
+        let mut total = 0u32;
+        if self.copy_texts.is_empty() {
+            self.each_shown(range, |s, _| {
+                total += if s.is_ascii() {
+                    s.len() as u32
+                } else {
+                    s.chars()
+                        .filter(|&c| c != ATTACHMENT_CHAR)
+                        .map(|c| c.len_utf16() as u32)
+                        .sum::<u32>()
+                };
+            });
+            return total;
+        }
+        let mut copies = self.copy_texts.iter().peekable();
+        self.each_shown(range, |s, mut at| {
+            for c in s.chars() {
+                if c == ATTACHMENT_CHAR {
+                    while copies.next_if(|t| t.index < at).is_some() {}
+                    if let Some(copy) = copies.next_if(|t| t.index == at) {
+                        total += utf16_len(&copy.text);
+                    }
+                } else {
+                    total += c.len_utf16() as u32;
+                }
+                at += c.len_utf16() as u32;
+            }
+        });
+        total
     }
 
     /// The characters of the UTF-16 range `range` as an HTML fragment, for
