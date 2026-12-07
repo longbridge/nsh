@@ -1719,7 +1719,11 @@ pub(crate) fn of(
             let _ = fs::remove_dir_all(&own);
         }
         let workspace = shared_workspace(&crates, unify, &minimums)?;
-        wait_for_prebuild(&workspace)?;
+        if IN_PREBUILD.load(std::sync::atomic::Ordering::Relaxed) {
+            hold_prebuild(&workspace)?;
+        } else {
+            wait_for_prebuild(&workspace)?;
+        }
         workspace
     } else {
         dir.join(".nsh/rust")
@@ -1911,6 +1915,9 @@ pub(crate) fn prebuild_shared(dir: &Path) -> anyhow::Result<()> {
     // its `"entry"` or `App.tsx`), not the directory, whose parent is not
     // the app's.
     let entry = crate::entry::resolve(dir)?;
+    // The build is held from the moment its directory is known (`of`,
+    // [`hold_prebuild`]), so an `nsh run` started meanwhile waits for it.
+    IN_PREBUILD.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(app) = of(&entry, unify, Some(target.os()))? else {
         ui::debug("no Rust in the app: nothing to build");
         return Ok(());
@@ -1919,12 +1926,6 @@ pub(crate) fn prebuild_shared(dir: &Path) -> anyhow::Result<()> {
         ui::debug("the app builds in its own workspace: nothing to build");
         return Ok(());
     }
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(app.workspace.join(PREBUILD_LOCK))?;
-    lock.lock()?;
     set_current(app.clone());
     let started = std::time::Instant::now();
     app.describe()?;
@@ -1933,6 +1934,25 @@ pub(crate) fn prebuild_shared(dir: &Path) -> anyhow::Result<()> {
         "built the app's nshm for `nsh run` in {}",
         ui::duration(started.elapsed())
     ));
+    Ok(())
+}
+
+/// Set in `nsh prebuild` ([`prebuild_shared`]): [`of`] then holds the
+/// shared build's [`PREBUILD_LOCK`] ([`hold_prebuild`]) instead of waiting
+/// on it.
+static IN_PREBUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Locks [`PREBUILD_LOCK`] in the shared build `workspace` for the rest of
+/// this process (`nsh prebuild`), after any other background build of it.
+fn hold_prebuild(workspace: &Path) -> anyhow::Result<()> {
+    static HELD: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(workspace.join(PREBUILD_LOCK))?;
+    file.lock()?;
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
     Ok(())
 }
 
@@ -1955,13 +1975,18 @@ fn wait_for_prebuild(workspace: &Path) -> anyhow::Result<()> {
                 .parent()
                 .map(|builds| builds.join(PREBUILD_LOG))
                 .unwrap_or_default();
-            let step = ui::Step::start(format!(
+            // A line, not a spinner: also in logs and with `--verbose`.
+            ui::note(format!(
                 "waiting for the background build of the app's nshm (log: {})",
                 ui::path(&log)
             ));
+            let started = std::time::Instant::now();
             file.lock()
                 .context("waiting for the background build of the app's nshm")?;
-            step.finish();
+            ui::done(format!(
+                "the background build finished after {}",
+                ui::duration(started.elapsed())
+            ));
             Ok(())
         }
         Err(std::fs::TryLockError::Error(_)) => Ok(()),
