@@ -844,13 +844,45 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Asks JS to render the row of placeholder `key` (once).
+    /// Asks JS (or the Rust `each` it stands in for) to render the row of
+    /// placeholder `key` (once).
     pub(super) fn ask_row(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
         if !node.row_asked {
             node.row_asked = true;
-            self.asked_rows.push(node.id);
+            match self.rust_rows.remove(&node.id) {
+                Some(row) => self.rust_asked.push(row),
+                None => self.asked_rows.push(node.id),
+            }
         }
+    }
+
+    /// View `id`, new, stands in for a row of a Rust `each` that `row`
+    /// makes (`ElKind::RowPlaceholder`).
+    pub(super) fn row_placeholder(&mut self, id: crate::NodeId, row: std::rc::Rc<dyn Fn()>) {
+        match self.key(id) {
+            Ok(key) if self.nodes[key as usize].kind == Kind::View => {
+                self.placeholder(key);
+                self.rust_rows.insert(id, row);
+            }
+            // Not a view that can wait: its row is made now.
+            _ => self.rust_asked.push(row),
+        }
+    }
+
+    /// Makes the Rust rows asked for ([`Core::ask_row`]): their `each`s
+    /// queue them as patches, applied with the views'.
+    pub(super) fn make_rust_rows(&mut self) {
+        if self.rust_asked.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rust_asked);
+        let _entered = self.components.runtime.enter();
+        crate::element::batch(|| {
+            for row in rows {
+                row();
+            }
+        });
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
@@ -868,6 +900,7 @@ impl<M: TextEngine> Core<M> {
                 .get(key as usize)
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
+                self.rust_rows.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }

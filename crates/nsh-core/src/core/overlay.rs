@@ -391,7 +391,7 @@ impl<M: TextEngine> Core<M> {
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
         let style = self.layout.style(layout).clone();
-        self.nodes[key as usize].base_layout = Some(Box::new(style));
+        self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
         self.roots.push(key);
         self.overlay_made(key, layout);
         self.dirty_overlays();
@@ -428,11 +428,13 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.fixed_view = false;
         node.root = None;
-        if let Some(base) = node.base_layout.as_deref() {
+        if let Some(base) = node.rare().base_layout.as_deref() {
             self.layout.set_style(layout, base.clone());
         }
-        if !node.kind.derives_layout() {
-            node.base_layout = None;
+        if !node.kind.derives_layout()
+            && let Some(rare) = node.rare.as_deref_mut()
+        {
+            rare.base_layout = None;
         }
         self.needs_layout = true;
     }

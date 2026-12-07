@@ -28039,6 +28039,57 @@ mod views {
         );
     }
 
+    /// Rows that look alike.
+    #[derive(Default)]
+    struct AlikeRows;
+
+    impl Component for AlikeRows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(_: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let items = signal(vec![1, 2, 3]);
+            ITEMS.with(|i| i.set(Some(items)));
+            view().child(each(
+                items,
+                |n| *n,
+                |item, _| {
+                    view()
+                        .h(px(20.0))
+                        .flex_row()
+                        .child(text(item.get_untracked().to_string()))
+                },
+            ))
+        }
+    }
+
+    #[test]
+    fn rows_that_look_alike_keep_one_set_of_declarations() {
+        let mut c = core();
+        c.mount_root(&Root::new::<AlikeRows>(|| RowsProps {}));
+        c.commit().unwrap();
+        let kept = |c: &Core<FakeEngine>| {
+            c.components
+                .kept_styles()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let styles = kept(&c);
+        assert_eq!(styles.len(), 3, "one style per row");
+        assert!(styles.iter().all(|s| s.shares_declarations(&styles[0])));
+        // Rows made after the first commit share them too.
+        let items = ITEMS.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            items.set(vec![1, 2, 3, 4]);
+        }
+        c.commit().unwrap();
+        let styles = kept(&c);
+        assert_eq!(styles.len(), 4);
+        assert!(styles.iter().all(|s| s.shares_declarations(&styles[0])));
+    }
+
     /// A list whose rows are regions: row 2 shows nothing until `LATE`.
     #[derive(Default)]
     struct RegionRows;
@@ -28101,6 +28152,96 @@ mod views {
         }
         c.commit();
         assert_eq!(order(&c, list), ["3@0", "1@1", "2@2", "4@3"]);
+    }
+
+    thread_local! {
+        /// The rows `ScrolledRows` made, by item.
+        static MADE_ROWS: std::cell::RefCell<Vec<u32>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// 200 rows 20 high in a scroll view 100 high.
+    #[component]
+    fn ScrolledRows() -> impl IntoElement {
+        let items = signal((0..200u32).collect::<Vec<_>>());
+        scroll().h(px(100.0)).child(view().child(each(
+            items,
+            |n| *n,
+            |item, _| {
+                let n = item.get_untracked();
+                MADE_ROWS.with(|m| m.borrow_mut().push(n));
+                view().h(px(20.0)).child(text(format!("row {n}")))
+            },
+        )))
+    }
+
+    /// 100 rows in a zoomable scroll view, which culls nothing.
+    #[component]
+    fn ZoomedRows() -> impl IntoElement {
+        let items = signal((0..100u32).collect::<Vec<_>>());
+        scroll()
+            .h(px(100.0))
+            .zoom_range(1.0, 3.0)
+            .child(view().child(each(
+                items,
+                |n| *n,
+                |item, _| {
+                    let n = item.get_untracked();
+                    MADE_ROWS.with(|m| m.borrow_mut().push(n));
+                    view().h(px(20.0)).child(text(format!("row {n}")))
+                },
+            )))
+    }
+
+    #[test]
+    fn each_in_a_scroll_view_that_culls_nothing_makes_every_row() {
+        MADE_ROWS.with(|m| m.borrow_mut().clear());
+        let mut c = core();
+        c.mount_root(&Root::new::<ZoomedRows>(|| ()));
+        c.commit();
+        let mut made = MADE_ROWS.with(|m| m.borrow().clone());
+        made.sort_unstable();
+        assert_eq!(made, (0..100).collect::<Vec<_>>());
+        assert!(!c.has_due_answers());
+    }
+
+    #[test]
+    fn each_in_a_scroll_view_makes_rows_as_they_come_near() {
+        MADE_ROWS.with(|m| m.borrow_mut().clear());
+        let mut c = core();
+        c.mount_root(&Root::new::<ScrolledRows>(|| ()));
+        let mut scroller = None;
+        for _ in 0..3 {
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Create { id, kind } = item
+                        && *kind == ViewKind::Scroll
+                    {
+                        scroller = Some(*id);
+                    }
+                }
+            }
+        }
+        let scroller = scroller.unwrap();
+        // The first rows fill the viewport and more: the others wait.
+        let made = MADE_ROWS.with(|m| m.borrow().clone());
+        assert_eq!(made, (0..32).collect::<Vec<_>>());
+        // The rows that wait are sized like those made: the content is as
+        // long as all the rows.
+        let content = c.measure(scroller).unwrap();
+        assert!(content.frame.size.height.0 > 0.0);
+        // Scrolled to row 100: the rows around it are made.
+        c.set_scroll_offset(scroller, point(Points::ZERO, Points(2000.0)), 0);
+        for _ in 0..4 {
+            c.commit();
+            if !c.has_due_answers() {
+                break;
+            }
+        }
+        let made = MADE_ROWS.with(|m| m.borrow().clone());
+        assert!(made.contains(&100) && made.contains(&104), "{made:?}");
+        assert!(made.len() < 200, "{}", made.len());
+        assert!(!c.has_due_answers());
     }
 
     thread_local! {
@@ -59806,11 +59947,14 @@ mod each_updates {
             let children = &c.nodes[column as usize].children;
             let mut expected = vec!["before".to_owned()];
             expected.extend((0..300).map(|i| format!("row {i} 0")));
-            assert_eq!(
-                shown(&c, c.nodes[column as usize].id),
-                expected,
-                "scrolled {scrolled}"
-            );
+            let got = shown(&c, c.nodes[column as usize].id);
+            // In a scroll view, the rows far from its viewport wait as
+            // placeholders (empty views), in their places.
+            if scrolled {
+                assert!((33..300).contains(&(got.len() - 1)), "{}", got.len());
+                expected.truncate(got.len());
+            }
+            assert_eq!(got, expected, "scrolled {scrolled}");
             assert!(c.nodes[children[301] as usize].text.is_empty());
         }
         SCROLLED.with(|s| s.set(false));
@@ -63043,7 +63187,7 @@ mod positional_regressions {
                         &n.view_style,
                         &n.text_style,
                         &n.class_props,
-                        &n.base_layout,
+                        &n.rare().base_layout,
                         n.direction,
                         n.rtl,
                         n.z_index,
@@ -63524,7 +63668,7 @@ fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
     let node = std::mem::size_of::<super::Node>();
     eprintln!("Node {node} B");
-    assert!(node <= 600, "Node grew to {node} bytes");
+    assert!(node <= 320, "Node grew to {node} bytes");
 }
 
 #[test]
@@ -64535,7 +64679,7 @@ mod resolved_style_cache {
                 &n.rare().paint,
                 &n.class_props,
                 &layout,
-                &n.base_layout,
+                &n.rare().base_layout,
                 &n.rare().sticky,
             ),
             (
