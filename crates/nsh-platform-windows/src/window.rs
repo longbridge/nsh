@@ -1941,7 +1941,6 @@ fn window_api(
             let attrs = shell.attrs();
             let scale = dpi(hwnd) as f32 / 96.0;
             let (l, t, r, b) = frame_extents(hwnd);
-            crate::chrome::nc_max_size(hwnd, info);
             let (min, max) = crate::shell::track_sizes(&attrs, scale, (l + r, t + b));
             match min {
                 Some((x, y)) => info.ptMinTrackSize = POINT { x, y },
@@ -1958,6 +1957,12 @@ fn window_api(
                 info.ptMaxTrackSize = POINT { x, y };
             }
             Some(Some(LRESULT(0)))
+        }
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: `lparam` is the system's proposed WINDOWPOS for this window.
+            let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+            crate::chrome::fit_maximized_frame(hwnd, pos);
+            None
         }
         WM_SIZING => {
             let attrs = shell.attrs();
@@ -1983,10 +1988,10 @@ fn window_api(
                 };
                 Some(LRESULT(1))
             });
-            if attrs.frameless()
+            if attrs.custom_caption()
                 && let Some(id) = data.window
             {
-                crate::app_window::prepare_resize(surface, id, *rect);
+                crate::app_window::prepare_resize(surface, id, *rect, attrs.frameless());
             }
             result
         }
