@@ -1575,8 +1575,8 @@ springs whose response is the motion's `duration` (`spring_of`). Distances from 
 In a terminal the stack is the status line's (`terminal_stack`, docs/dev/tui.md "Interaction"): its children stay
 mounted in the line's row (`status_line::row`, at the viewport's bottom), each hidden but the newest, so a newer
 toast replaces the one there; it claims the line (`Claim::Toast`, over a tooltip's hint) while it holds a child, takes
-no Cell where the app places it, hears Escape and back, and neither expands nor moves. A `Toast` there applies no
-state classes, so it shows and goes in one frame.
+no Cell where the app places it, hears Escape (not the back button), and neither expands nor moves. A `Toast` there
+applies no state classes, so it shows and goes in one frame.
 
 NSH's additions fit the same pieces: gpui-base expands the stack for hover and focus; NSH's views report no focus, and
 a finger down on the stack (observed `onTouch`) expands it as the pointer does, so a toast being read or swiped is
