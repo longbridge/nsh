@@ -5489,6 +5489,76 @@ function realSoon(player) {
   player.syncHistorySoon = Player.prototype.syncHistorySoon;
 }
 
+test("an address set a frame before a turn that opens a page stays the entry's under that page", async (t) => {
+  const { player, calls, app, entries, at } = historyPlayer(t);
+  realSoon(player);
+  // A turn gives the page shown another address and waits a frame...
+  player.setPageUrl("/new");
+  // ...which runs before the task that writes the entries: the next turn
+  // opens a modal with an address of its own.
+  await Promise.resolve();
+  app.depth = 1;
+  player.setPageUrl("/settings");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["replace", 0, 0, "https://a.test/new"],
+    ["push", 1, 1],
+    ["replace", 1, 1, "https://a.test/settings"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/settings"]);
+  assert.equal(at(), 1);
+  assert.equal(player.firstUrl, "https://a.test/new");
+});
+
+test("a turn that opens a page and sets no address leaves the earlier turn's on the entry under it", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  realSoon(player);
+  player.setPageUrl("/new");
+  await Promise.resolve();
+  app.depth = 1;
+  player.syncHistorySoon();
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["replace", 0, 0, "https://a.test/new"], ["push", 1, 1]]);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/new", "https://a.test/new"]);
+});
+
+test("an earlier turn's push stays an entry of its own under the page a later turn opens", async (t) => {
+  const { player, calls, app, entries } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?item=1", true);
+  await Promise.resolve();
+  app.depth = 2;
+  player.setPageUrl("?item=1&detail=2");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [
+    ["push", 1, 2, "https://a.test/inbox?item=1"],
+    ["push", 2, 3],
+    ["replace", 2, 3, "https://a.test/inbox?item=1&detail=2"],
+  ]);
+  assert.deepEqual(entries().map((e) => e.url), [
+    "https://a.test/inbox",
+    "https://a.test/inbox",
+    "https://a.test/inbox?item=1",
+    "https://a.test/inbox?item=1&detail=2",
+  ]);
+});
+
+test("turns that open no page before their entries are written are one: the last address wins, and a push over a replace", async (t) => {
+  const { player, calls, app } = historyPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  realSoon(player);
+  player.setPageUrl("?tab=live", true);
+  await Promise.resolve();
+  player.setPageUrl("?tab=mine");
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["push", 1, 2, "https://a.test/inbox?tab=mine"]]);
+});
+
 test("a push with no page open writes its entry in the task it came in, before the browser draws", (t) => {
   const { player, calls, user } = historyPlayer(t);
   realSoon(player);
