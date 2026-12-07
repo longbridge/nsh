@@ -3207,6 +3207,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.state.core.download_deadline(),
             self.state.resize_burst_ends,
             self.state.window_state.settles,
+            // A commit that ran out of rounds with work left (an answer
+            // whose continuation asked again, #4762) goes on in a turn now:
+            // nothing else may come to run it.
+            (self.state.rounds_left_over() || self.script.as_ref().is_some_and(Script::has_posted))
+                .then(|| self.clock.now()),
         ]
         .into_iter()
         .flatten()
@@ -4351,12 +4356,21 @@ impl<M: TextEngine> State<M> {
 
     /// Asks the platform for a frame when JS or a component's task waits
     /// for one.
+    /// Whether the last commit stopped at [`MAX_LIST_ROUNDS`] with events
+    /// (calls' answers among them) or posts still to run, which the next
+    /// round would have run. Posts are the script's; lists' binds left
+    /// over wait for a frame.
+    fn rounds_left_over(&self) -> bool {
+        !self.events.is_empty() || self.core.has_due_answers()
+    }
+
     fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
         if !self.frame_requested
             && (script.is_some_and(Script::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
-                || (script.is_some() && self.core.has_paced_list_binds()))
+                || (script.is_some()
+                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
         {
             self.frame_requested = true;
             sink.request_frame();
