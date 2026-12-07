@@ -2238,27 +2238,41 @@ impl NshView {
         Self::new_with(mtm, id, kind, false)
     }
 
-    /// A new, detached view of node `id` for the mounter. A plain view is
-    /// made with no backing layer: most in a dense page are boxes whose
-    /// layer is their parent's (cell leaves), and making the backing layer
-    /// is more than half of what a view costs to create (#2066). It gets
-    /// one when it goes into the view hierarchy, or when anything but a
-    /// frame, a bare style, events, props or accessibility comes for it
-    /// ([`NshView::ensure_backed`]).
+    /// A new, detached view of node `id` for the mounter. A plain view or
+    /// a text is made with no backing layer: most in a dense page are
+    /// boxes whose layer is their parent's (cell leaves) or texts shown by
+    /// their content layer in their parent's (leaves), and making the
+    /// backing layer is more than half of what a view costs to create
+    /// (#2066). It gets one when it goes into the view hierarchy, or when
+    /// anything but a frame, a bare style, its text, events, props or
+    /// accessibility comes for it ([`NshView::ensure_backed`]).
     pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
-        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+        Self::new_with(
+            mtm,
+            id,
+            kind,
+            matches!(kind, ViewKind::View | ViewKind::Text),
+        )
     }
 
     /// Gives it its backing layer if it was made without one, with what
-    /// its layer shows written again: its leaves' box, decoration,
-    /// opacity, transform and visibility.
+    /// its layer shows written again: its leaves' box, its content layer,
+    /// decoration, opacity, transform and visibility.
     pub(crate) fn ensure_backed(&self) {
         if self.ivars().backed.replace(true) {
             return;
         }
         setup(self.ns());
         if self.is_leaf_layer() {
-            // Its box shows it in its parent's layer.
+            // Its box or its content layer shows it in its parent's layer.
+        } else if let Some((content, _)) = &*self.ivars().content.borrow()
+            && content.superlayer().is_none()
+            && let Some(host) = self.ns().layer()
+        {
+            // A text's content layer made, or left by a leaf, while it had
+            // no layer: in its layer, where a view's is
+            // ([`NshView::unleaf_content_layer`]).
+            host.addSublayer(content);
         } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
             // Its leaves went in its box while it had no layer: they go in
             // its layer, where a view's leaves are (a container it gets
@@ -2789,10 +2803,17 @@ impl NshView {
             self.clip_content(&layer);
             return Some((layer, frame_changed));
         }
-        let host = self.ns().layer()?;
+        let host = self.ns().layer();
+        if host.is_none() && self.ivars().backed.get() {
+            return None;
+        }
         let layer = self.new_content_layer(bounds);
-        host.addSublayer(&layer);
-        self.clip_content(&layer);
+        // One with no layer yet keeps it out of any layer until it gets
+        // one ([`NshView::ensure_backed`]).
+        if let Some(host) = host {
+            host.addSublayer(&layer);
+            self.clip_content(&layer);
+        }
         Some((layer, true))
     }
 
@@ -2889,8 +2910,8 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
-        // One with no layer yet keeps its box until it gets one
-        // ([`NshView::ensure_backed`]).
+        // One with no layer yet keeps its box, or its content layer out of
+        // any layer, until it gets one ([`NshView::ensure_backed`]).
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves.
