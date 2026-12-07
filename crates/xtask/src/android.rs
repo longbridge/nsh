@@ -29,6 +29,20 @@ pub(crate) struct Sdk {
     pub(crate) build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -36,13 +50,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: set ANDROID_HOME")?;
         let ndk = match env::var_os("ANDROID_NDK_HOME") {

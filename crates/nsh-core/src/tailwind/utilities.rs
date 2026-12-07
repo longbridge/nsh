@@ -1569,6 +1569,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         // Corner shapes: the names of `corner-shape`'s keywords.
         "corner-squircle" => sets(K::BorderCurve, "continuous"),
         "corner-round" => sets(K::BorderCurve, "circular"),
+        // Liquid Glass behind the view (`glassEffect`), as SwiftUI's
+        // `.glassEffect()`: regular by default, `clear`, or none.
+        "glass" => sets(K::GlassEffect, "regular"),
+        "glass-clear" => sets(K::GlassEffect, "clear"),
+        "glass-none" => sets(K::GlassEffect, "none"),
         // Flexbox.
         "flex-row" => sets(K::FlexDirection, "row"),
         "flex-row-reverse" => sets(K::FlexDirection, "row-reverse"),

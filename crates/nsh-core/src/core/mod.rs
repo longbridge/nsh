@@ -815,14 +815,17 @@ struct Node {
     /// Where its layout root had the origin of the view around it (its
     /// containing block), unrounded, and the ratio frames were rounded to
     /// ([`Core::frame_ratio`]), when its frame and
-    /// its subtree's were last emitted: while nothing in the subtree is laid
+    /// its subtree's were last emitted, or laid out while it was culled
+    /// ([`Core::cull_frames_in`]): while nothing in the subtree is laid
     /// out anew, a move of that origin by whole device pixels leaves every
-    /// frame in it as it was ([`Core::emit_frames_in`]). `None` until
-    /// emitted, or once they must be emitted again.
+    /// frame in it as it was ([`Core::frames_stand`]). `None` until
+    /// emitted, or once they must be emitted again: when it is hidden, and
+    /// when its native view is made ([`Core::mount_state`]).
     emitted: Option<(Origin, taffy::Size<f32>)>,
     /// A view in its subtree is placed in a containing block above it (a
     /// fixed one, or an absolute one in a static parent), so a move of the
-    /// subtree can move it in its parent.
+    /// subtree can move it in its parent. As of its last frames, made or
+    /// culled.
     escapes: bool,
     /// A list cell without an item, until the list places it again: it
     /// still shows its last row, so it is hidden from sight, touches and
@@ -7419,6 +7422,13 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::ContextMenuTrigger(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.context_menu_trigger != value {
+                    props.context_menu_trigger = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::PinchValue(value) => {
                 if let Some(value) = value {
                     self.reach.drive(value);
@@ -7977,6 +7987,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.escape_only != escape_only
+                {
+                    state.escape_only = escape_only;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -8001,7 +8020,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::StaysOpen(_)
-                    | OverlayProp::Closing(_) => {
+                    | OverlayProp::Closing(_)
+                    | OverlayProp::EscapeOnly(_) => {
                         unreachable!()
                     }
                 });
@@ -12418,26 +12438,9 @@ impl<M: TextEngine> Core<M> {
                     .parent(layout)
                     .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let ratio = self.frame_ratio();
-        // Nothing in the subtree was laid out anew and its origin moved by
-        // whole device pixels (or not at all), its edges as they were: every
-        // frame in it, relative to its parent, rounds as it did. A scroll
-        // that moves a table's rows walks the rows' origin, not each cell.
-        if !self.layout.stale(layout)
-            && !node.escapes
-            && !node.is_overlay()
-            && !node.decoration
-            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
-            && node.emitted.is_some_and(|(at, r)| {
-                let moved = |a: f32, b: f32, ratio: f32| {
-                    let d = (a - b) * ratio;
-                    d == d.round()
-                };
-                r == ratio
-                    && at.back == origin.back
-                    && moved(origin.at.x, at.at.x, ratio.width)
-                    && moved(origin.at.y, at.at.y, ratio.height)
-            })
-        {
+        // A scroll that moves a table's rows walks the rows' origin, not
+        // each cell.
+        if self.frames_stand(key, layout, origin, ratio) {
             self.nodes[key as usize].emitted = Some((origin, ratio));
             return;
         }
@@ -12557,6 +12560,39 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
         node.emitted = Some((origin, ratio));
+    }
+
+    /// Whether the frames of `key`'s subtree, last emitted from where its
+    /// containing block was then ([`Node::emitted`]), stand now that it is
+    /// at `origin`: nothing in the subtree was laid out anew and its origin
+    /// moved by whole device pixels (or not at all), its edges as they
+    /// were, so every frame in it, relative to its parent, rounds as it
+    /// did. Not when a view in it is placed in a containing block above it,
+    /// when it is an overlay or a scroll view's bar (placed on their own),
+    /// or when its parent mirrors it (right to left).
+    fn frames_stand(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> bool {
+        let node = &self.nodes[key as usize];
+        !self.layout.stale(layout)
+            && !node.escapes
+            && !node.is_overlay()
+            && !node.decoration
+            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
+            && node.emitted.is_some_and(|(at, r)| {
+                let moved = |a: f32, b: f32, ratio: f32| {
+                    let d = (a - b) * ratio;
+                    d == d.round()
+                };
+                r == ratio
+                    && at.back == origin.back
+                    && moved(origin.at.x, at.at.x, ratio.width)
+                    && moved(origin.at.y, at.at.y, ratio.height)
+            })
     }
 
     /// In a terminal, mounts node `key` without the borders its layout

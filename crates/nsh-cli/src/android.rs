@@ -81,6 +81,20 @@ pub(crate) struct Sdk {
     build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -88,13 +102,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: install it and set ANDROID_HOME")?;
         let build_tools = newest(&root.join("build-tools"))
@@ -1979,6 +1987,21 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn default_sdk_root_follows_android_studio() {
+        let Some(root) = super::default_sdk_root() else {
+            return;
+        };
+        let expected = if cfg!(windows) {
+            "Android/Sdk"
+        } else if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        assert!(root.ends_with(expected), "{}", root.display());
+    }
     use super::{AdbDevice, Chosen, Wanted, choose_device, dev_start, parse_devices};
 
     fn devices(list: &[(&str, &str)]) -> Vec<AdbDevice> {

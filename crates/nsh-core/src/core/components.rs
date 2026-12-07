@@ -1049,6 +1049,10 @@ pub(super) struct Components {
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
     pub(super) scroll_work: std::cell::Cell<usize>,
+    /// Culled views whose frames were laid out again
+    /// ([`Core::framing_culled`]).
+    #[cfg(test)]
+    pub(super) cull_frame_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1305,6 +1309,8 @@ impl Default for Components {
             reorder_batch_plans: Default::default(),
             #[cfg(test)]
             scroll_work: Default::default(),
+            #[cfg(test)]
+            cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -2970,7 +2976,16 @@ impl<M: TextEngine> Core<M> {
             let failed = self.report_failures();
             let woke = self.wake_waiting();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            // Last, once the commit's views settled: a Rust renderer's key
+            // whose placeholder went is released unless placed again.
+            if !changed
+                && !rendered
+                && !failed
+                && !woke
+                && !called
+                && !self.run_after_render()
+                && !crate::element::renderer::release_unplaced()
+            {
                 break;
             }
         }
@@ -5631,6 +5646,18 @@ impl<M: TextEngine> Core<M> {
     #[cfg(not(test))]
     #[inline(always)]
     pub(super) fn scrolling(&self) {}
+
+    /// One more culled view whose frame was laid out again
+    /// ([`Components::cull_frame_work`]).
+    #[cfg(test)]
+    pub(super) fn framing_culled(&self) {
+        let work = &self.components.cull_frame_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn framing_culled(&self) {}
 
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
@@ -8542,7 +8569,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel();
+                    self.overlay_cancel(false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8614,8 +8641,8 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening takes it first.
-                if self.overlay_cancel() {
+                // The top overlay listening to it takes it first.
+                if self.overlay_cancel(true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -8643,7 +8670,7 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.cancel;
+                    self.components.back_gesture = !self.overlay_state.back;
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -8978,7 +9005,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.cancel,
+            enabled: rust || self.components.js_back || self.overlay_state.back,
         });
     }
 

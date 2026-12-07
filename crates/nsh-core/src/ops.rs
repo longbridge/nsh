@@ -2731,6 +2731,13 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Closing(false))]
     Closing(bool),
+    /// Internal (components): it hears Escape but not the back button or
+    /// VoiceOver's escape gesture (`nsh-base`'s toast stack, which the app
+    /// shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::EscapeOnly(false))]
+    EscapeOnly(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the
@@ -3971,6 +3978,11 @@ pub enum Prop {
     /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
     #[doc(hidden)]
     SheetScrollHandoff(bool),
+    /// Internal (components): the view is `nsh-base`'s `ContextMenu`
+    /// trigger. The web gives it the context menu of a link inside it,
+    /// which a plain view's `onContextMenu` leaves to the browser.
+    #[doc(hidden)]
+    ContextMenuTrigger(bool),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),
