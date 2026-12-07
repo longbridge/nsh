@@ -142,8 +142,9 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   is presented, and a stretched last frame would move everything by part of a pixel on each step of a resize. The last
   frame stays where it is, and DWM shows the window's redirection surface past it, which `WM_SIZE` fills with the
   window's background before it waits for the layout (`window::fill`; DWM never shows a window swap chain's own
-  background color). Growing a normal frameless app window by its edge prepares and presents a frame for the
-  proposed client size in `WM_SIZING`. `WM_SIZE` reuses it when the actual size and DPI match.
+  background color). Growing a normal app window with a custom caption prepares and presents a frame for the
+  proposed client size in `WM_SIZING`. For a hidden title bar, NSH subtracts the system frame from the proposed
+  outer size. `WM_SIZE` reuses the frame when the actual client size and DPI match.
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).
