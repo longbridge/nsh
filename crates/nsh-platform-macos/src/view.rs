@@ -2853,7 +2853,8 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
-        self.ensure_backed();
+        // One with no layer yet keeps its box until it gets one
+        // ([`NshView::ensure_backed`]).
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves.
