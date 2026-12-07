@@ -244,6 +244,12 @@ pub enum TextViewEvent {
     /// unless `links` is `"open"`: the app decides.
     #[args(event)]
     LinkPress(TextViewLinkPressEvent),
+    /// The pointer came over a link or left it: its URL, and where the
+    /// pointer is. Reported for every link of the document (not for
+    /// footnote numbers) where a pointer hovers; nothing opens or changes:
+    /// the app decides (a preview card of its own).
+    #[args(event)]
+    LinkHover(TextViewLinkHoverEvent),
     /// An image that is not in a link was pressed: the image (its `src`,
     /// `alt`, `title`, size), for the app to show it larger (a zoomable
     /// viewer of its own).
@@ -362,6 +368,20 @@ pub struct TextViewLinkPressEvent {
     pub modifiers: Modifiers,
 }
 
+/// The pointer entering or leaving a link of a [`TextView`] (`onLinkHover`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewLinkHoverEvent {
+    /// The link's URL (`#anchor` for a link to a heading of the document).
+    pub url: SharedString,
+    /// True when the pointer came over the link, false when it left.
+    pub hovered: bool,
+    /// Where the pointer is, in the root view the text view is in (an
+    /// `Overlay`'s `anchor`).
+    pub position: Point<Points>,
+    /// The modifier keys held.
+    pub modifiers: Modifiers,
+}
 /// A press on a task item's box of a [`TextView`] (`onTaskPress`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[non_exhaustive]
@@ -742,6 +762,24 @@ impl Cx {
     fn link_press(&self, url: SharedString) -> impl Fn(&PressEvent) + Clone + 'static {
         let (scope, links) = (self.scope, self.links);
         move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
+    }
+
+    /// What the pointer entering (`hovered`) or leaving the link to `url`
+    /// reports.
+    fn link_hover(
+        &self,
+        url: SharedString,
+        hovered: bool,
+    ) -> impl Fn(&MouseEvent) + Clone + 'static {
+        let scope = self.scope;
+        move |event: &MouseEvent| {
+            scope.emit(TextViewEvent::LinkHover(TextViewLinkHoverEvent {
+                url: url.clone(),
+                hovered,
+                position: event.page_position,
+                modifiers: event.modifiers,
+            }))
+        }
     }
 
     /// The context menu of a link to `url` (none outside links), when its
@@ -2273,6 +2311,8 @@ impl Cx {
                     .when_some(self.link_menu(Some(url.clone())), |t, menu| {
                         t.on_context_menu(menu)
                     })
+                    .on_mouse_enter(self.link_hover(url.clone(), true))
+                    .on_mouse_leave(self.link_hover(url.clone(), false))
                     .on_press(self.link_press(url));
                 self.part(el, Part::Link).into_element()
             }

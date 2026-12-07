@@ -12,7 +12,8 @@
 // theirs (`tableScrollbar`),
 // code blocks' actions (`codeBlockActions`, the built-in copy and one of
 // the app's: `onCodeBlockAction`), `selectable`, link presses
-// (`onLinkPress`, with the modifier keys held), images' presses
+// (`onLinkPress`, with the modifier keys held), the pointer over a link
+// (`onLinkHover`), images' presses
 // (`onImagePress`), task boxes' presses (`onTaskPress`), a context menu
 // with an item of the app's (`contextMenu`, `onContextMenuSelect`),
 // and the static functions
@@ -68,6 +69,7 @@ const extensions = [
 
 function App() {
   const link = signal("none");
+  const hover = signal("none");
   const action = signal("none");
   const image = signal("none");
   const task = signal("none");
@@ -110,6 +112,12 @@ function App() {
         contextMenu={[{ id: "openLink" }, { id: "copyLink" }, { id: "quote", label: "Quote" }]}
         onContextMenuSelect={({ id, url }) => link.set(`${id} ${url ?? "-"}`)}
       />
+      <TextView
+        testID="hover-doc"
+        markdown="Hover [over me](https://example.com/hover) text."
+        onLinkHover={({ url, hovered, position }) => hover.set(`${hovered ? "over" : "off"} ${url} ${Number.isFinite(position.x) && Number.isFinite(position.y)}`)}
+      />
+      <Text>{`Hover: ${hover()}`}</Text>
       <Text>{`Link: ${link()}`}</Text>
       <Text>{`Code action: ${action()}`}</Text>
       <Text>{`Image pressed: ${image()}`}</Text>

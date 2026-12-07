@@ -713,6 +713,10 @@ style text:"First item" color #0000ffff
 expect Link: none
 tap span:the guide
 expect Link: https://example.com/guide (Command: false)
+# `onLinkHover` is accepted on a text view; the harness cannot put a pointer
+# over a link's span (`event` reaches views, not spans), so
+# `crates/nsh-base/tests/base/text_view.rs` checks what it reports.
+expect Hover: none
 # An item of the app's in the context menu: the text outside links
 # listens for the secondary button too, not only its links.
 expect Menu link text.

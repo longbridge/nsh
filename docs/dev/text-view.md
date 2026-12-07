@@ -9,7 +9,7 @@ colored with the theme's tokens; the app restyles each part over it.
 
 | File | What |
 |---|---|
-| `view.rs` | The component: `TextViewProps`, `TextViewEvent` (`LinkPress`), `TextViewMath`, `CodeHighlighter` (context); the blocks made with primitives (`Cx`) |
+| `view.rs` | The component: `TextViewProps`, `TextViewEvent` (`LinkPress`, `LinkHover`), `TextViewMath`, `CodeHighlighter` (context); the blocks made with primitives (`Cx`) |
 | `document.rs` | The document model (`Document`, `Block`, `Inline`, `CodeBlock`, `Table`, `Image`, `CustomNode`, ...): serde data, JSON in JS, its TypeScript declarations (`TextViewDocument`, `TextViewBlock`, ...) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `TextViewClasses`, `TextViewStyles` (each a `PartStyle`, a `Style` declared `StyleProp<TextStyle>`, since most parts are texts) and `TextViewPart`; `TextViewParts` (context): typed `StyleRefinement` functions by part for Rust views |
 | `extension.rs` | `MarkdownOptions`, `MarkdownExtension` (declared syntax), `MarkdownPlugin` / `MarkdownPlugins` (Rust), `Parser` |
@@ -445,6 +445,7 @@ module, which has everything.
 | `MarkdownPlugin` | `MarkdownPlugin` (Rust) and `MarkdownExtension` (declared, from TS too) |
 | `image_source` / image loading | `renderImage`; the default loads the URL with the runtime's image loader |
 | Link clicks | `onLinkPress({ url })` |
+| Pointer over a link | `onLinkHover({ url, hovered, position, modifiers })`: the link span's `MouseEnter` / `MouseLeave` (the span's mask already has them for its hint), reported for every link, not for footnote numbers; no hover on touch screens |
 | Task box presses | `onTaskPress({ index, checked })` (boxes are always pressable, like links): the task's place in the document, counted by structure (`Block::tasks`) so a closed disclosure's tasks keep theirs |
 | Streaming fade / motion | The app's: the blocks are views it styles and animates (`nsh`'s `Animated`, layout animation) |
 

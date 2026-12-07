@@ -303,6 +303,8 @@ fn reply(text: Signal<SharedString>, done: Signal<bool>) -> impl IntoElement {
 
 链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
 
+`onLinkHover` 报告指针移到链接上和离开链接（`{ url, hovered, position }`），供应用在链接的 URL 提示旁显示自己的预览卡片。
+
 ```tsx tabs
 <TextView
   markdown={doc}
@@ -870,6 +872,7 @@ impl Abbreviations {
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | 链接被点击：`{ url, modifiers }`，其 URL（标题为 `#anchor`，脚注为 `#footnote-<label>`）和按住的修饰键。 |
+| `onLinkHover` | `.on_link_hover(\|event: &TextViewLinkHoverEvent\| ..)` | 指针移到链接上或离开链接：`{ url, hovered, position, modifiers }`，`position` 是指针在页面中的位置（可作 `Overlay` 的 `anchor`），离开时 `hovered` 为 `false`。脚注编号不报告，触屏没有悬停。它不会打开任何东西，可用来做应用自己的预览卡片。 |
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | 右键菜单中的一项被选中（内置项先完成自己的操作）：`{ id, url? }`，在链接上打开时带链接的 URL。 |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | 代码块的操作被按下（`copy` 会在复制后报告）。 |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | 设置了 `selectable` 的 `TextView` 的选区变化：`{ text, start, bounds, pageBounds, dragging }`，与复制得到的内容相同的选中文字、其起始位置、外框以及是否仍在拖拽中；不再有选中内容时为 `""`（[读取选中的文字](./text-selection.md#读取选中的文字)）。放在可选择视图里时改由外层视图报告。 |

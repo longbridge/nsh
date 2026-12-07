@@ -256,9 +256,9 @@ pub use crate::{
         TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewClasses,
         TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
         TextViewElement, TextViewEvent, TextViewImageContext, TextViewImageLink,
-        TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem, TextViewPart,
-        TextViewParts, TextViewProps, TextViewSelectionEvent, TextViewStyles,
-        TextViewTaskPressEvent, text_view,
+        TextViewLinkHoverEvent, TextViewLinkPressEvent, TextViewLinks, TextViewMath,
+        TextViewMenuItem, TextViewPart, TextViewParts, TextViewProps, TextViewSelectionEvent,
+        TextViewStyles, TextViewTaskPressEvent, text_view,
     },
     theme::{DEFAULT_THEME, Theme, ThemeError, theme, theme_overrides, tokens_of},
     time_field::{

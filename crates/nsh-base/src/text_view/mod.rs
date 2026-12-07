@@ -37,7 +37,8 @@ pub use self::{
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
         TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewImageContext,
-        TextViewImageLink, TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem,
-        TextViewProps, TextViewSelectionEvent, TextViewTaskPressEvent, text_view,
+        TextViewImageLink, TextViewLinkHoverEvent, TextViewLinkPressEvent, TextViewLinks,
+        TextViewMath, TextViewMenuItem, TextViewProps, TextViewSelectionEvent,
+        TextViewTaskPressEvent, text_view,
     },
 };

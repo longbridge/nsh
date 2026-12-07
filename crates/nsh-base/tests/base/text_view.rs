@@ -7,8 +7,9 @@
 use std::sync::{Arc, Mutex};
 
 use nsh_base::{
-    TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkPressEvent, TextViewMenuItem,
-    TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
+    TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkHoverEvent,
+    TextViewLinkPressEvent, TextViewMenuItem, TextViewPart, TextViewParts, TextViewStyles,
+    TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
     Color, MountItem, StyleKey,
@@ -412,6 +413,37 @@ fn resting_on_a_link_shows_its_title_over_its_url() {
     app.wait_for("text:#notes").unwrap();
     assert!(!app.shows("https://docs.example.com"));
     assert!(!app.shows("Read the guide"), "no stale title");
+}
+
+#[component]
+fn HoverReported() -> impl IntoElement {
+    let seen = signal(String::new());
+    view()
+        .child(
+            text_view()
+                .markdown("See [the guide](https://docs.example.com/guide) and [the notes](#notes).\n\n# Notes {#notes}")
+                .on_link_hover(move |e: &TextViewLinkHoverEvent| {
+                    seen.update(|s| {
+                        s.push_str(&format!("{}{} ", if e.hovered { "+" } else { "-" }, e.url));
+                    });
+                }),
+        )
+        .child(text(move || format!("seen:{}", seen.get())))
+}
+
+#[test]
+fn the_pointer_entering_and_leaving_a_link_is_reported_with_its_url() {
+    let mut app = desktop::<HoverReported>();
+    app.wait_for("the guide").unwrap();
+    app.hover("the guide").unwrap();
+    app.wait_for("text:seen:+https://docs.example.com/guide")
+        .unwrap();
+    // Moving to the next link leaves the first and enters the second.
+    app.hover("the notes").unwrap();
+    app.wait_for(
+        "text:seen:+https://docs.example.com/guide -https://docs.example.com/guide +#notes",
+    )
+    .unwrap();
 }
 
 #[test]

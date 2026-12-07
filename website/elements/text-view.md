@@ -359,6 +359,8 @@ presses the focused one: `onLinkPress` hears it as it hears a press. The event a
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
 
+`onLinkHover` reports the pointer coming over a link and leaving it (`{ url, hovered, position }`), for an app that shows a preview card of its own beside the link's URL hint.
+
 ```tsx tabs
 <TextView
   markdown={doc}
@@ -981,6 +983,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 | Event | Rust | Description |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | A link was pressed: `{ url, modifiers }`: its URL, `#anchor` for a heading, `#footnote-<label>` for a footnote, and the modifier keys held. |
+| `onLinkHover` | `.on_link_hover(\|event: &TextViewLinkHoverEvent\| ..)` | The pointer came over a link or left it: `{ url, hovered, position, modifiers }`: `position` is the pointer's in the page (an `Overlay`'s `anchor`), `hovered` is `false` on leaving. Footnote numbers do not report it, and touch screens have no hover. Nothing opens: use it for a preview card of your own. |
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds, dragging }`, the selected text as Copy takes it, its box, and whether a drag is still active, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
