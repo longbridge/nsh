@@ -2751,8 +2751,8 @@ pub enum OverlayProp {
     #[prop(reset = OverlayProp::StaysOpen(false))]
     StaysOpen(bool),
     /// Internal (components): it is on its way out (`nsh-base`'s popups
-    /// while their exit transitions run), so it takes no Escape or back:
-    /// they go to what is under it.
+    /// while their exit transitions run), so it takes no Escape, back or
+    /// presses outside: they go to what is under it.
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Closing(false))]
     Closing(bool),
