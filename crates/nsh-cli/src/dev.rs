@@ -40,7 +40,8 @@ pub(crate) struct DevSession {
     server: DevServer,
     /// Whether other machines may connect.
     devices: Arc<Devices>,
-    /// The modules of the last good development build: updates are
+    /// The modules of the last development build whose update went out
+    /// (also when its bytecode then failed to compile): updates are
     /// computed against it.
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
     /// Files read by the last good build (imports may be outside the app).
@@ -385,7 +386,8 @@ impl DevSession {
                         .replace(built.watch_files.iter().cloned().collect());
                     self.serve_assets(&built);
                     let capabilities = built.capabilities_json();
-                    let summary = self.summary(&built);
+                    let summary =
+                        self.summary(built.code.len(), built.bytecode.len(), built.elapsed);
                     self.server.publish(
                         built.bytecode,
                         built.code,
@@ -406,6 +408,7 @@ impl DevSession {
             }
             return;
         }
+        let start = Instant::now();
         match build::compile_hot(&self.entry) {
             Ok((built, hot)) => {
                 // The compiled `<WebView>` passes the tag `webview` to
@@ -414,7 +417,6 @@ impl DevSession {
                 self.watch_files
                     .replace(built.watch_files.iter().cloned().collect());
                 self.serve_assets(&built);
-                let summary = self.summary(&built);
                 // Other capabilities: the app starts again under them.
                 let patch = self
                     .hot
@@ -431,8 +433,11 @@ impl DevSession {
                     Some(nsh_bundler::HotPatch::Reload) | None => None,
                 };
                 let capabilities = built.capabilities_json();
-                self.server.publish(
-                    built.bytecode,
+                let code = built.code.len();
+                let mut bytecode = 0;
+                // Hosts running the last build need only the update: it goes
+                // out before the script compiles to bytecode.
+                let published = self.server.publish_hot(
                     built.code,
                     built.source_map,
                     nsh_dev::AppInfo {
@@ -444,9 +449,18 @@ impl DevSession {
                     },
                     patch,
                     built.ui_sets,
+                    |script| build::hot_bytecode(script).inspect(|b| bytecode = b.len()),
                 );
+                // Hosts may run its update even when its bytecode did not
+                // compile: the next update is computed from it.
                 *self.hot.borrow_mut() = Some(hot);
-                self.published(summary);
+                match published {
+                    Ok(()) => {
+                        let summary = self.summary(code, bytecode, start.elapsed());
+                        self.published(summary);
+                    }
+                    Err(err) => self.failed(err),
+                }
             }
             Err(err) => self.failed(err),
         }
@@ -463,12 +477,14 @@ impl DevSession {
         crate::rust_app::set_dev_bundle_web_view(bundle || kept());
     }
 
-    /// What the line of a good build says after its path.
-    fn summary(&self, built: &build::Built) -> String {
+    /// What the line of a good build says after its path: its sizes (`code`
+    /// bytes of JS, `bytecode` bytes of bytecode, 0 when it kept the last
+    /// build's) and `elapsed` the first time, then `elapsed` alone.
+    fn summary(&self, code: usize, bytecode: usize, elapsed: Duration) -> String {
         if self.builds.get() == 0 {
-            built.summary("")
+            build::summary(code, bytecode, 0, "", elapsed)
         } else {
-            ui::dim(format!("({})", ui::duration(built.elapsed)))
+            ui::dim(format!("({})", ui::duration(elapsed)))
         }
     }
 
