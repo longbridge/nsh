@@ -38,7 +38,9 @@
 // pointer and the viewport suggest), `dialogs` ("viewport": `Dialog`,
 // `Sheet` and `AlertDialog` cover the whole window, in the browser's top layer, rather
 // than the container, which they cover by default and in browsers without
-// popovers), `overlay` (false: no error box), `onError`, `onLog`, `host`
+// popovers), `embedded` (true: the page embeds the player in part of
+// itself, and swipes the app does not take scroll the page; by default
+// only in an iframe), `overlay` (false: no error box), `onError`, `onLog`, `host`
 // (the functions `nsh/host`'s `host.call(name, args)` reaches: an object
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
@@ -305,7 +307,8 @@ const KEYFRAMES = `
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
-/* In an iframe, swipes the app does not take scroll the embedding page. */
+/* Embedded (createPlayer's embedded, by default in an iframe), swipes the
+   app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
 /* Views with native pans: none, or the other axis's scrolling. */
 .nsh-pan { touch-action: none; }
@@ -1423,8 +1426,12 @@ class Player {
     if (!document[RUNTIME_SHEET]) {
       Object.defineProperty(document, RUNTIME_SHEET, { value: runtimeSheet("nsh-style", KEYFRAMES) });
     }
+    // The page embeds the player in part of itself: swipes the app does not
+    // take scroll the page (the root's `nsh-embedded`), and the page keeps
+    // its own overscroll (no `nsh-page`). By default only in an iframe.
+    const embedded = options.embedded ?? window.top !== window;
     this.root = document.createElement("div");
-    this.root.className = window.top === window ? "nsh-root" : "nsh-root nsh-embedded";
+    this.root.className = embedded ? "nsh-root nsh-embedded" : "nsh-root";
     // Its size is in the class: the core styles the root too (a
     // right-to-left layout), which replaces its inline style.
     container.append(this.root);
@@ -1489,7 +1496,7 @@ class Player {
     }
     // Host events sent before the app runs (`begin`).
     this.hostEvents = [];
-    if (window.top === window) document.documentElement.classList.add("nsh-page");
+    if (!embedded) document.documentElement.classList.add("nsh-page");
   }
 
   async load(url) {
