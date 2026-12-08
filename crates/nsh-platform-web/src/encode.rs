@@ -407,16 +407,19 @@ fn degrees(a: Radians) -> f32 {
 fn filters(list: &[Filter]) -> String {
     let mut out = String::new();
     for f in list {
+        if !out.is_empty() {
+            out.push(' ');
+        }
         let _ = match *f {
-            Filter::Blur(v) => write!(out, "blur({}px) ", v.0),
-            Filter::Brightness(v) => write!(out, "brightness({v}) "),
-            Filter::Contrast(v) => write!(out, "contrast({v}) "),
-            Filter::Grayscale(v) => write!(out, "grayscale({v}) "),
-            Filter::HueRotate(v) => write!(out, "hue-rotate({}deg) ", degrees(v)),
-            Filter::Invert(v) => write!(out, "invert({v}) "),
-            Filter::Opacity(v) => write!(out, "opacity({v}) "),
-            Filter::Saturate(v) => write!(out, "saturate({v}) "),
-            Filter::Sepia(v) => write!(out, "sepia({v}) "),
+            Filter::Blur(v) => write!(out, "blur({}px)", v.0),
+            Filter::Brightness(v) => write!(out, "brightness({v})"),
+            Filter::Contrast(v) => write!(out, "contrast({v})"),
+            Filter::Grayscale(v) => write!(out, "grayscale({v})"),
+            Filter::HueRotate(v) => write!(out, "hue-rotate({}deg)", degrees(v)),
+            Filter::Invert(v) => write!(out, "invert({v})"),
+            Filter::Opacity(v) => write!(out, "opacity({v})"),
+            Filter::Saturate(v) => write!(out, "saturate({v})"),
+            Filter::Sepia(v) => write!(out, "sepia({v})"),
             Filter::DropShadow {
                 offset_x,
                 offset_y,
@@ -424,7 +427,7 @@ fn filters(list: &[Filter]) -> String {
                 color,
             } => write!(
                 out,
-                "drop-shadow({}px {}px {}px {}) ",
+                "drop-shadow({}px {}px {}px {})",
                 offset_x.0,
                 offset_y.0,
                 blur.0,
