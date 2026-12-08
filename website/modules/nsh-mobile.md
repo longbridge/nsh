@@ -145,7 +145,7 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 | `title` | `TabBarItem::new(title)` | `string` | The tab's title, which screen readers say. |
 | `icon` | `.icon(name)`, `.icon(TabIcon::svg(markup))` | `string \| TabIcon` | The tab's icon. A string is the platform's name for it: an [SF Symbol](https://developer.apple.com/sf-symbols/) on iOS (`"house"`), a drawable of the app on Android (`android/res/drawable/home.xml` next to `nsh.json` is `"home"`, `"android:ic_menu_search"` the system's). `nsh package --target android` compiles `android/res/` into the APK, laid out as a Gradle module's `src/main/res/` (vector drawables, PNGs per density); the `nsh run` development host has only the system's. `platform.select` picks one per platform. `<Icon svg={markup} />` is an SVG document, the same on both platforms (see below); `<Icon symbol="house" />` is the same as `"house"`. |
 | `selectedIcon` | `.selected_icon(name)`, `.selected_icon(TabIcon::svg(markup))` | `string \| TabIcon` | The tab's icon while it is selected, written as `icon` is: a filled form of an outlined icon, for example. The bar swaps the two itself as the selection moves, so `items` stays the same. Left out (the default), `icon` shows in both states. A tab with only `selectedIcon` shows no icon until it is selected. |
-| `badge` | `.badge(text)` | `string` | The tab's badge: a text such as `"3"` or `"New"`, or `""` for a badge with no text; left out (the default), none. In the system's badge look; screen readers say it with the tab's title: its text, or for `""` the system's words for a badge with no text (VoiceOver's; on Android the system's "New notification", in the device's language). |
+| `badge` | `.badge(text)` | `string` | The tab's badge: a text such as `"3"` or `"New"`, or `""` for a badge with no text, a small dot by the icon; left out (the default), none. In the system's badge look; screen readers say it with the tab's title: its text, or for `""` the dot (VoiceOver reads it as a symbol; on Android the system's "New notification", in the device's language). |
 
 `Icon` describes a tab's icon: a platform symbol (`symbol`) or an SVG document (`svg`). The bar fits an SVG into its icon slot at the display scale (24 pt on iOS, 24 dp on Android) and tints it through its alpha for the tab's selection and appearance, as it does symbols. `Icon` takes no size or color: the bar decides both. It is only a tab's icon and renders nothing elsewhere.
 
@@ -204,8 +204,8 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
 
 - **iOS and Mac Catalyst**: `UITabBar`, with the system's appearance for the iOS version: the floating Liquid Glass
   bar and its selection on iOS 26. The theme's `primary` is the bar's `tintColor`, the selected
-  tab's color; the other tabs keep the system's. A badge is the item's `badgeValue`: a text in full, `""` the
-  system's badge with no text, as large as a one-digit one. The bar keeps the system's material; a background color
+  tab's color; the other tabs keep the system's. A badge is the item's `badgeValue`: a text in full, `""` a
+  small dot in the badge's red, where the system puts badges, as small as Android's. The bar keeps the system's material; a background color
   on the element is drawn behind it, as any element's, so a color meant for Android's bar goes under `android:`
   (`android:bg-…`).
 - **Android**: Material 3 Expressive's short navigation bar (64 dp, taller when a larger text size needs it), made

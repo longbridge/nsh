@@ -24,7 +24,7 @@ use rquickjs::qjs;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    dom,
+    dom, host,
     modules::{Export, Item, Ts},
     reactive::{self, arg},
 };
@@ -161,6 +161,9 @@ pub(crate) struct Touches {
     /// Listening views around each finger, innermost first.
     paths: RefCell<FxHashMap<u32, Vec<NodeId>>>,
     responder: Cell<Option<NodeId>>,
+    /// How many grants there were: tells a responder from one granted
+    /// after it (by a dispatch that a handler re-entered), even the same view.
+    grants: Cell<u32>,
     /// The responder keeps native scroll views from taking the touches.
     blocks: Cell<bool>,
     /// `PanResponder` gesture state ids.
@@ -181,6 +184,18 @@ fn number(v: f64) -> JsValue {
 fn set(cx: *mut JsContext, obj: JsValue, key: &CStr, v: JsValue) {
     // SAFETY: the object takes `v`.
     unsafe { qjs::JS_SetPropertyStr(cx, obj, key.as_ptr(), v) };
+}
+
+/// `set` that reports a failed set: `Err(JS_EXCEPTION)` with the exception
+/// pending. `v` is taken either way.
+fn try_set(cx: *mut JsContext, obj: JsValue, key: &CStr, v: JsValue) -> Result<(), JsValue> {
+    // SAFETY: `obj` is a live value of `cx` and `key` is NUL-terminated;
+    // QuickJS takes `v`, freeing it when the set fails.
+    if unsafe { qjs::JS_SetPropertyStr(cx, obj, key.as_ptr(), v) } < 0 {
+        Err(qjs::JS_EXCEPTION)
+    } else {
+        Ok(())
+    }
 }
 
 fn get(cx: *mut JsContext, obj: JsValue, key: &CStr) -> JsValue {
@@ -257,17 +272,24 @@ fn point(cx: *mut JsContext, p: &TouchPoint, timestamp: f64) -> JsValue {
     o
 }
 
-/// `Modifiers` as a press event's (`{ control, alt, shift, platform, altGraph }`).
-fn modifiers_object(cx: *mut JsContext, m: &Modifiers) -> JsValue {
-    // SAFETY: a new object.
+/// `Modifiers` as a press event's (`{ control, alt, shift, platform, altGraph }`,
+/// the fields of [`host::modifier_fields`]); `Err(JS_EXCEPTION)` with the
+/// exception pending when it could not be built.
+fn modifiers_object(cx: *mut JsContext, m: &Modifiers) -> Result<JsValue, JsValue> {
+    // SAFETY: a new object of `cx`, owned here.
     let o = unsafe { qjs::JS_NewObject(cx) };
-    let flag = |v: bool| if v { qjs::JS_TRUE } else { qjs::JS_FALSE };
-    set(cx, o, c"control", flag(m.ctrl));
-    set(cx, o, c"alt", flag(m.alt));
-    set(cx, o, c"shift", flag(m.shift));
-    set(cx, o, c"platform", flag(m.cmd));
-    set(cx, o, c"altGraph", flag(m.alt_graph));
-    o
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(o) } {
+        return Err(o);
+    }
+    for (key, value) in host::modifier_fields(m) {
+        let flag = if value { qjs::JS_TRUE } else { qjs::JS_FALSE };
+        if let Err(err) = try_set(cx, o, key, flag) {
+            free(cx, o);
+            return Err(err);
+        }
+    }
+    Ok(o)
 }
 
 fn array(cx: *mut JsContext, mut values: Vec<JsValue>) -> JsValue {
@@ -287,7 +309,8 @@ unsafe extern "C" fn stop_propagation(
 }
 
 /// The event handlers get: about `about`, with `touches` down and
-/// `changed`.
+/// `changed`; `Err(JS_EXCEPTION)` with the exception pending when its
+/// modifiers could not be set.
 fn event(
     cx: *mut JsContext,
     about: &TouchPoint,
@@ -295,7 +318,7 @@ fn event(
     changed: &[&TouchPoint],
     timestamp: f64,
     modifiers: &Modifiers,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     // SAFETY: a new object taking its fields.
     let e = unsafe { qjs::JS_NewObject(cx) };
     set(cx, e, c"identifier", number(about.id as f64));
@@ -306,7 +329,11 @@ fn event(
     set(cx, e, c"target", number(about.target as f64));
     set(cx, e, c"timestamp", number(timestamp));
     set_pointer(cx, e, about);
-    set(cx, e, c"modifiers", modifiers_object(cx, modifiers));
+    if let Err(err) = modifiers_object(cx, modifiers).and_then(|m| try_set(cx, e, c"modifiers", m))
+    {
+        free(cx, e);
+        return Err(err);
+    }
     let list = |ps: &[&TouchPoint]| array(cx, ps.iter().map(|p| point(cx, p, timestamp)).collect());
     set(cx, e, c"touches", list(touches));
     set(cx, e, c"changedTouches", list(changed));
@@ -319,7 +346,7 @@ fn event(
     );
     // SAFETY: a dup the object holds (a cycle the GC collects).
     set(cx, e, c"nativeEvent", unsafe { qjs::JS_DupValue(cx, e) });
-    e
+    Ok(e)
 }
 
 fn stopped(cx: *mut JsContext, e: JsValue) -> bool {
@@ -397,9 +424,25 @@ fn command(cx: *mut JsContext, id: NodeId, command: Command) -> Result<(), JsVal
     dom::push_op(cx, Op::Command { id, command })
 }
 
-fn grant(cx: *mut JsContext, id: NodeId, e: JsValue) -> Result<(), JsValue> {
+/// A responder and its grant ([`Touches::grants`]).
+type Grant = (NodeId, u32);
+
+fn current_grant(t: &Touches) -> Option<Grant> {
+    t.responder.get().map(|r| (r, t.grants.get()))
+}
+
+/// Makes `id` the responder; `granted` becomes its grant, before any handler
+/// runs (one may throw or re-enter).
+fn grant(
+    cx: *mut JsContext,
+    id: NodeId,
+    e: JsValue,
+    granted: &mut Option<Grant>,
+) -> Result<(), JsValue> {
     let t = touches(cx);
     t.responder.set(Some(id));
+    t.grants.set(t.grants.get().wrapping_add(1));
+    *granted = current_grant(t);
     let block = asks(cx, id, index("onResponderGrant"), &mut [e])?;
     if block {
         command(cx, id, Command::SetJsResponder { block: true })?;
@@ -417,6 +460,19 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
         command(cx, 1, Command::ClearJsResponder)?;
     }
     Ok(())
+}
+
+/// [`release`] after a handler threw: what it threw stays the pending
+/// exception (the release's own, past the op limit, is dropped for it).
+fn release_after_throw(cx: *mut JsContext) {
+    // SAFETY: takes the pending exception (owned), thrown again below.
+    let thrown = unsafe { qjs::JS_GetException(cx) };
+    if release(cx).is_err() {
+        // SAFETY: takes the release's own exception (owned) to free it.
+        free(cx, unsafe { qjs::JS_GetException(cx) });
+    }
+    // SAFETY: the context takes `thrown` back as the pending exception.
+    unsafe { qjs::JS_Throw(cx, thrown) };
 }
 
 /// The negotiation's `gestureState` (owned): the gesture since the first
@@ -450,7 +506,13 @@ fn gesture_state(cx: *mut JsContext) -> JsValue {
 /// `onStartShouldSetResponder` or `onMoveShouldSetResponder`), from the
 /// views around both the target and the current responder, the responder
 /// itself and views waiting for their pan excluded.
-fn negotiate(cx: *mut JsContext, kind: &str, path: &[NodeId], e: JsValue) -> Result<(), JsValue> {
+fn negotiate(
+    cx: *mut JsContext,
+    kind: &str,
+    path: &[NodeId],
+    e: JsValue,
+    granted: &mut Option<Grant>,
+) -> Result<(), JsValue> {
     let responder = touches(cx).responder.get();
     let mut from = 0;
     if let Some(r) = responder {
@@ -509,14 +571,19 @@ fn negotiate(cx: *mut JsContext, kind: &str, path: &[NodeId], e: JsValue) -> Res
     free(cx, gs);
     result?;
     match wanting {
-        Some(wanting) if Some(wanting) != responder => take_over(cx, wanting, e),
+        Some(wanting) if Some(wanting) != responder => take_over(cx, wanting, e, granted),
         _ => Ok(()),
     }
 }
 
 /// View `wanting` wants the touches: it becomes the responder unless the
-/// current one refuses to let go.
-fn take_over(cx: *mut JsContext, wanting: NodeId, e: JsValue) -> Result<(), JsValue> {
+/// current one refuses to let go (`granted`: as [`grant`]).
+fn take_over(
+    cx: *mut JsContext,
+    wanting: NodeId,
+    e: JsValue,
+    granted: &mut Option<Grant>,
+) -> Result<(), JsValue> {
     if let Some(r) = touches(cx).responder.get() {
         let request = index("onResponderTerminationRequest");
         if dom::touch_handler_exists(cx, r, request) {
@@ -530,7 +597,7 @@ fn take_over(cx: *mut JsContext, wanting: NodeId, e: JsValue) -> Result<(), JsVa
         }
         run(cx, r, index("onResponderTerminate"), e)?;
     }
-    grant(cx, wanting, e)
+    grant(cx, wanting, e, granted)
 }
 
 /// Delivers a touch event to the JS handlers along its path.
@@ -578,7 +645,17 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         touch.timestamp,
         &touch.modifiers,
     );
+    // The last finger lifted or the touches were cancelled: the gesture
+    // ends, and with it the responder (one finger of several lifting ends
+    // nothing).
+    let terminal = phase == TouchPhase::Cancel || (phase == TouchPhase::End && down.is_empty());
+    // This dispatch's responder: the one it found, or the one it granted.
+    let mut ours = current_grant(t);
     let result = (|| -> Result<(), JsValue> {
+        // An event that could not be built fails like a throwing handler:
+        // the lifted touches' paths and a terminal responder are still
+        // cleaned up below.
+        let e = e?;
         let raw = match phase {
             TouchPhase::Start => "onTouchStart",
             TouchPhase::Move => "onTouchMove",
@@ -593,11 +670,11 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
             && dom::listens_to_touches(cx, id)
             && touches(cx).responder.get() != Some(id)
         {
-            take_over(cx, id, e)?;
+            take_over(cx, id, e, &mut ours)?;
         }
         match phase {
-            TouchPhase::Start => negotiate(cx, "onStartShouldSetResponder", &path, e)?,
-            TouchPhase::Move => negotiate(cx, "onMoveShouldSetResponder", &path, e)?,
+            TouchPhase::Start => negotiate(cx, "onStartShouldSetResponder", &path, e, &mut ours)?,
+            TouchPhase::Move => negotiate(cx, "onMoveShouldSetResponder", &path, e, &mut ours)?,
             _ => {}
         }
         if let Some(r) = touches(cx).responder.get() {
@@ -619,12 +696,22 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         }
         Ok(())
     })();
-    free(cx, e);
+    if let Ok(e) = e {
+        free(cx, e);
+    }
     if lifted {
         let mut paths = touches(cx).paths.borrow_mut();
         for p in &changed {
             paths.remove(&p.id);
         }
+    }
+    // A handler threw before the gesture's responder was released
+    // (`onTouchEnd`, `onResponderEnd`, `onResponderTerminate`...): it is
+    // released all the same, or it would keep the next gestures' touches
+    // and native scroll views blocked. Not one granted since by a dispatch
+    // a handler re-entered: that gesture goes on.
+    if terminal && result.is_err() && ours.is_some() && current_grant(t) == ours {
+        release_after_throw(cx);
     }
     result
 }
@@ -1250,5 +1337,112 @@ mod tests {
             })
             .unwrap();
         assert_eq!(log, "grant 0110|release 0110");
+    }
+
+    /// A touch event with fingers `(id, changed)` on view 4.
+    fn fingers(phase: TouchPhase, fingers: &[(u32, bool)], t: f64) -> EventPayload {
+        let EventPayload::Touch(mut e) = touch(phase, 10.0, 10.0, t) else {
+            unreachable!()
+        };
+        let first = e.points.remove(0);
+        e.points = fingers
+            .iter()
+            .map(|&(id, changed)| TouchPoint {
+                id,
+                changed,
+                ..first.clone()
+            })
+            .collect();
+        EventPayload::Touch(e)
+    }
+
+    #[test]
+    fn a_responder_throwing_as_the_gesture_ends_is_released() {
+        let mut host = Host::new().unwrap();
+        let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            const log = [];
+            globalThis.log = log;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            spread(inner, {
+                onStartShouldSetResponder: () => true,
+                // Blocks native scroll views.
+                onResponderGrant: () => (log.push("grant"), true),
+                onResponderEnd: () => { throw new Error("end threw"); },
+                onResponderRelease: () => log.push("release"),
+                onResponderTerminate: () => { throw new Error("terminate threw"); },
+            });
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let clears = |host: &Host| {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.iter()
+                .filter(|o| {
+                    matches!(
+                        o,
+                        Op::Command {
+                            id: 1,
+                            command: nsh_core::Command::ClearJsResponder
+                        }
+                    )
+                })
+                .count()
+        };
+        let send = |e: EventPayload| host.dispatch_event(4, EventKind::Touch, &e);
+
+        // Two fingers: the first lifting ends nothing, though
+        // `onResponderEnd` throws.
+        send(fingers(TouchPhase::Start, &[(1, true), (2, true)], 0.0));
+        send(fingers(TouchPhase::End, &[(1, true), (2, false)], 16.0));
+        assert_eq!(clears(&host), 0, "the responder still has a finger");
+        // The last one lifting ends the gesture: the responder lets go.
+        send(fingers(TouchPhase::End, &[(2, true)], 32.0));
+        assert_eq!(clears(&host), 1, "the final lift releases the responder");
+
+        // So the next gesture gets a responder again, and a cancel whose
+        // `onResponderTerminate` throws releases it too.
+        send(touch(TouchPhase::Start, 10.0, 10.0, 48.0));
+        send(touch(TouchPhase::Cancel, 10.0, 10.0, 64.0));
+        assert_eq!(clears(&host), 1, "the cancel releases the responder");
+        send(touch(TouchPhase::Start, 10.0, 10.0, 80.0));
+        assert_eq!(clears(&host), 0);
+
+        // Each error reported is the handler's own.
+        let reported: Vec<_> = errors
+            .borrow()
+            .iter()
+            .map(|m| {
+                ["end threw", "terminate threw"]
+                    .into_iter()
+                    .find(|w| m.contains(*w))
+                    .unwrap_or("another error")
+            })
+            .collect();
+        assert_eq!(reported, ["end threw", "end threw", "terminate threw"]);
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let log = ops
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        // No release: its `onResponderEnd` threw first.
+        assert_eq!(log, "grant|grant|grant");
     }
 }

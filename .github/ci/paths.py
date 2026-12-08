@@ -102,7 +102,7 @@ WORKFLOWS = {
     # out.
     "ios.yml": {
         "packages": ["nsh-platform-ios", "nsh-ios-host", "nsh-ios-app", "nsh-extra"],
-        "files": [],
+        "files": ["examples/gallery/fonts/**"],
         "target_os": "ios",
     },
     "android.yml": {

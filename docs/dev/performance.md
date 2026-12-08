@@ -4,6 +4,89 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Linear native placement, in-place `Core::retag` and batched bulk unmount (`nsh-core` `core/mod.rs`, `core/cull.rs`,
+`core/pace.rs`, `core/layout_tree.rs`, 2026-12-08, Linux x86_64, Ryzen 9 7950X, release, against `d01542d43`). Three
+tree operations scaled quadratically on large containers (`Node` stays 304 B):
+
+- `native_before_at` / `make_culled`: `Node::ranked_children` was a sticky `bool` that never cleared, forcing every
+  rank-0 append to scan `0..N` siblings whenever a container ever held a `zIndex != 0`, `position: sticky`, or built-in
+  scrollbar child; `make_culled` also discarded the child's known index and rescanned `0..pos` and `pos+1..N` on every
+  culled view it materialized. Non-zero-rank siblings now live in `Rare::ranked_children` (lazily ordered on ties and
+  cleared when removed or reset), `Node::created_end` bounds rank-0 anchor scans, and `sync_culled_in` /
+  `uncull_subtree` / `pace` pass known sibling indices and a forward anchor cursor.
+- `Core::retag`: retagging a newly mounted component host from `View` to a non-root, non-inline tag (`Text`, `Image`,
+  `Input`, `Canvas`, `Scroll`, `List`, etc.) unlinked and reinserted the node, shifting `parent.children` and
+  `layout.children` left and right by O(N) only to land at the same index. It now updates the node and its layout
+  context in place, finding its sibling index in O(1) via `Retags`'s sequential hint and lazy per-parent index map.
+- `Core::unlink` / `LayoutTree::remove_child` / `LayoutTree::remove`: forward removals shifted `children` from index 0,
+  while reverse removals scanned from index 0 (`position()`), making clearing N children O(N²) either way. Tail
+  removals now pop in O(1), small containers search from both ends, and bulk detaches on containers with >32 children
+  defer vector compaction to one O(N) `retain` pass in both `Core` and `LayoutTree`.
+
+`cargo test --release -p nsh-core --lib core::tests::bench_tree_hot_paths -- --ignored --nocapture`
+(three alternating rounds of the saved baseline and optimized binaries, median range across rounds in µs):
+
+| Workload (2,000 / 10,000 children) | Before | After | Speedup |
+|---|---:|---:|---:|
+| `native_before` append with `zIndex` sibling | 7,974.1–8,382.5 / 180,052.5–183,742.3 µs | 1,803.6–2,043.6 / 8,270.3–8,852.7 µs | 4.5× / 21× |
+| `native_before` append after `zIndex` removed | 7,946.3–8,582.3 / 181,473.1–184,814.4 µs | 1,751.3–1,891.9 / 8,046.0–8,143.5 µs | 4.5× / 23× |
+| `make_culled` uncull all rows | 2,516.9–2,536.9 / 73,216.0–73,979.1 µs | 206.2–208.8 / 1,345.8–1,428.4 µs | 12× / 54× |
+| `retag` live siblings `View` → `Text` | 2,936.7–2,969.3 / 54,297.7–56,651.3 µs | 625.2–631.6 / 3,313.3–3,539.6 µs | 4.7× / 16× |
+| `retag` culled siblings `View` → `Text` | 2,703.9–2,725.6 / 52,899.7–53,838.0 µs | 358.9–362.3 / 1,805.1–2,046.9 µs | 7.5× / 29× |
+| `bulk_unmount` forward `Remove` + `Release` | 436.9–442.7 / 6,251.5–6,326.5 µs | 220.8–225.7 / 1,122.5–1,173.9 µs | 2.0× / 5.5× |
+| `bulk_unmount` reverse `Remove` + `Release` | 1,066.2–1,081.0 / 20,673.8–21,003.2 µs | 256.9–259.6 / 1,306.2–1,328.2 µs | 4.1× / 16× |
+| `bulk_unmount` shuffled `Remove` + `Release` | 828.6–835.9 / 13,916.4–14,393.8 µs | 305.8–312.1 / 1,762.0–1,894.9 µs | 2.7× / 8.0× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 510 µs). `native_before_matches_brute_force_across_rank_mutations`,
+`appending_beside_ranked_siblings_and_unculling_stay_linear`, `retag_in_place_preserves_order_and_avoids_shifts`, and
+`bulk_unmount_preserves_order_layout_spacing_and_slab_reuse` pin exact equivalence and linear scaling across mixed
+`zIndex`/sticky ranks, culled rows, in-place and inline retags, and bulk detach with slab-key reuse.
+
+Rust component host `js_children`, nested region placement, per-host region teardown and unkeyed component matching
+(`core/components.rs`, `core/views.rs`, 2026-12-08, Linux x86_64, AMD Ryzen 9 7950X, release, against `9c7f23111`).
+Four quadratic paths compounded when Rust components held or unmounted many children:
+
+- Inserting into a component host scanned `js_children` via `contains`, unconditionally ran `forget_js_child`'s
+  `retain` even for new children, searched for `before` from the front, and immediately cloned and published
+  `js_kids` on every op (`children_each` ran once per insert/remove). `JsChildren` now keeps a `VecDeque<NodeId>`
+  with a lazy `FxHashSet<NodeId>` past 16 children (O(1) membership, front/back insert/remove, and two-ended
+  `before` lookup, removing only when moved), `js_kids` updates coalesce via `Components::js_kids_dirty` to once
+  before each view drain / synchronous call / event, and `release_component` indexes large `content` slices.
+- Nested regions (`nested == true`, e.g. `each` inside a nested Rust component) bypassed the contiguous and
+  all-new fast paths and ran `nested_precedes` (a linear scan from index 0) per row in reverse order.
+  `Core::place_in_nested` now shares contiguous, all-new, and tail-append fast paths plus cursor-hinted
+  `nested_preceding` across `reconcile_region`, `join_nested`, and `place_fill_with`.
+- `release_regions` scanned the surface-wide `Components::regions` map for `s.host == host` on every component
+  unmount. Each `Instance` now tracks its own `regions: Vec<u32>` (compacted on live hosts in `forget_released`),
+  making unmount touch only that host's own regions.
+- `match_child` evaluated a constant-`false` predicate for `Part::Component(_)` without advancing `cursor`,
+  rescanning all of `old` for every component; it now returns `None` immediately, caches missed unkeyed `(Tag, Part)`
+  pairs per `match_children` pass, and indexes `Part::JsChild` via `OldKeys::find_js_child`.
+
+`cargo test --release -p nsh-core --lib bench_host_children_and_regions -- --ignored --nocapture --test-threads=1`
+(three alternating rounds of the two test binaries, min–max ms; every case keeps identical mount item counts):
+
+| Workload | Before | After | Mount items |
+|---|---:|---:|---:|
+| `js_insert_box_host` (1,000, end / trailing anchor) | 1.20–1.29 / 1.26–1.45 ms | 1.15–1.18 / 1.16–1.18 ms | 3,000 |
+| `js_insert_box_host` (4,000, end / trailing anchor) | 5.57–6.10 / 6.15–6.71 ms | 4.43–5.49 / 3.63–3.66 ms | 12,000 |
+| `js_remove_box_host` (1,000 / 4,000, forward) | 0.31–0.35 / 4.12–4.17 ms | 0.12–0.13 / 1.06–1.07 ms | 1,000 / 4,000 |
+| `js_insert_each_host` (`children_each`, 500 / 2,000) | 4.89–5.10 / 79.78–82.27 ms | 1.30–1.36 / 5.66–5.80 ms | 3,001 / 12,001 |
+| `nested_each_mount` (1,000 / 4,000) | 1.72–1.77 / 10.92–11.20 ms | 1.35–1.42 / 6.69–7.29 ms | 4,009 / 16,009 |
+| `nested_each_append_20x` (1,000 / 4,000) | 8.71–8.77 / 80.00–80.85 ms | 4.74–4.78 / 18.91–18.96 ms | 80 |
+| `nested_content_unmount` (1,000 / 4,000) | 0.26–0.27 / 1.89–2.06 ms | 0.24–0.25 / 1.56–1.61 ms | 1,001 / 4,001 |
+| `release_regions_unmount` (1,000 / 4,000, 2,000 bg regions) | 3.12–3.17 / 23.44–24.65 ms | 1.39–1.42 / 12.24–12.59 ms | 2,003 / 8,003 |
+| `unkeyed_component_swap` (1,000 / 4,000) | 4.84–5.03 / 35.83–36.18 ms | 4.40–4.52 / 27.55–28.56 ms | 9,000 / 36,000 |
+
+Headless debug `nsh test --trace` (three alternating rounds) on `<AvatarGroup limit={5}>` (`children_each`) filled
+with and cleared of 1,000 items: filling went from `653.3–669.4 ms` to `71.2–75.1 ms` (7,000 ops, 44 items, 3,610
+nodes both ways), and clearing went from `1,641.5–1,665.2 ms` to `7.2–8.5 ms` (4,000 ops, 19 items, 1,610 nodes both
+ways). The `examples/counter/App.tsx` control (eight presses of `+1`, three alternating debug runs) keeps identical
+counts (56 ops / 50 mount items / 15 nodes on open, 10–14 / 7–12 / 18–30 on each press; first commit `436–720` →
+`513–568 µs`). Regression probes in `core/host_children_tests.rs` pin coalesced flushes, linear nested-region
+placing/shifting, per-host region teardown, region list compaction, and zero-scan unkeyed component matching.
+
 Cross-platform selection `reading_order`, `unit_at` and `copy_offset` (`nsh-core` `selection.rs`, `text.rs`,
 `core/selection_ends.rs`, 2026-12-07, Linux x86_64, Ryzen 9 7950X, release, against `f0cfb158c`). Three hot paths
 scaled quadratically or allocated whole copied strings on selection gestures and `onSelectionChange`:

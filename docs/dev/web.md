@@ -680,15 +680,21 @@ A split bundle's chunks (`native-pipeline.md`) are ES modules the browser import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (through imports,
-cached), and runs are drawn at the positions computed here so the baseline lands where layout put it. Widths are
-measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas
-`measureText` measures some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical
-sizes). Figures (digits and the signs numbers are written with) are measured by their characters and pairs, so a
-live value does not lay the hidden run out on every update; the caches are cleared when the pixel ratio changes.
-The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and
-end rules) depend on nothing of the browser and are tested on the host
-(`tests/text`); `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
+Text (`src/text.rs`) is broken into lines in logical order here, with widths and font metrics from the browser
+(through imports, cached). The paragraph's Unicode bidi (UAX #9) levels are resolved once and each line's pieces
+then take their visual positions, so an override or isolate keeps its direction across a wrap. An odd-level DOM run
+has `direction: rtl` and `unicode-bidi: bidi-override`, making even strong LTR characters follow its resolved
+direction; its cluster boxes, hit offsets, carets and selection rectangles measure from the run's right edge. Runs
+and hit parts remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs' visual
+positions. Runs are drawn at those positions so the baseline lands where layout put it. Widths are measured on a
+hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas `measureText` measures
+some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical sizes). Figures (digits and
+the signs numbers are written with) are measured by their characters and pairs, so a live value does not lay the
+hidden run out on every update; the caches are cleared when the pixel ratio changes. The CSS of runs
+(`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and end rules) depend
+on nothing of the browser and are tested on the host (`tests/text`); the layout, per-line bidi order and hit
+positions have host tests with stubbed measurements in `tests/text_engine`, and `web/text-browser.test.mjs` checks
+measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
 
@@ -791,7 +797,9 @@ returning to it removes an earlier hint. The browser decides which autofill sugg
 `nsh.js` turns browser input into what the desktop backends report (`docs/dev/linux.md` is the reference), and phone
 browsers' touches into what phones report:
 
-- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` in an iframe, `nsh-embedded`,
+- **Embedded players**: `createPlayer`'s `embedded` (by default only in an iframe) decides whether the player is
+  embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
+- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
   pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
   the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch

@@ -1167,13 +1167,13 @@ impl Ed {
                 }
                 n if n >= 3 => {
                     let line = st.buffer.line_of(offset);
-                    let range = super::movement::lines_range(&st.buffer, line, line);
+                    let start = st.buffer.line_start(line);
                     let end = if line + 1 < st.buffer.line_count() {
                         st.buffer.line_start(line + 1)
                     } else {
                         st.buffer.len()
                     };
-                    Selection::new(range.start.min(st.buffer.line_start(line)), end)
+                    Selection::new(start, end)
                 }
                 _ => Selection::caret(offset),
             };

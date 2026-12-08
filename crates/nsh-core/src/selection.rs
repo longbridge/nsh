@@ -1768,6 +1768,9 @@ fn step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPo
 /// The character after `pos` (`forward`) or before it, and the position on
 /// its other side: a line break between two texts unless the second
 /// continues the first. `None` at the end or the start of the texts.
+/// [`word_step`]'s walk before it carried its byte index; the tests
+/// check the walk against it.
+#[cfg(test)]
 fn char_beside(
     texts: &impl SelectionTexts,
     pos: TextPosition,
@@ -1814,25 +1817,81 @@ fn char_beside(
 /// run of letters, digits and `_`, or one ideograph or kana.
 fn word_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
     let is_word = |c: char| CharKind::of(c) == CharKind::Word;
-    let mut at = pos;
-    while let Some((c, next)) = char_beside(texts, at, forward) {
+    // The walk carries its byte index along, so each step costs the
+    // character it passes, not a scan of the text from its start.
+    let mut at = Walk::new(texts, pos);
+    while let Some((c, next)) = at.beside(texts, forward) {
         if is_word(c) || is_spaceless_script(c) {
             break;
         }
         at = next;
     }
-    if let Some((c, next)) = char_beside(texts, at, forward)
+    if let Some((c, next)) = at.beside(texts, forward)
         && is_spaceless_script(c)
     {
-        return next;
+        return next.pos;
     }
-    while let Some((c, next)) = char_beside(texts, at, forward) {
+    while let Some((c, next)) = at.beside(texts, forward) {
         if !is_word(c) {
             break;
         }
         at = next;
     }
-    at
+    at.pos
+}
+
+/// A position with its text's UTF-8 index, for walking character by
+/// character: [`char_beside`] without finding the index again each step.
+#[derive(Clone, Copy)]
+struct Walk {
+    pos: TextPosition,
+    byte: usize,
+}
+
+impl Walk {
+    fn new(texts: &impl SelectionTexts, pos: TextPosition) -> Self {
+        let byte = byte_offset(texts.content(pos.text), pos.offset);
+        Walk { pos, byte }
+    }
+
+    /// As [`char_beside`].
+    fn beside(self, texts: &impl SelectionTexts, forward: bool) -> Option<(char, Walk)> {
+        let content = texts.content(self.pos.text);
+        let c = if forward {
+            content[self.byte..].chars().next()
+        } else {
+            content[..self.byte].chars().next_back()
+        };
+        if let Some(c) = c {
+            let width = c.len_utf16() as u32;
+            let (offset, byte) = if forward {
+                (self.pos.offset + width, self.byte + c.len_utf8())
+            } else {
+                (self.pos.offset - width, self.byte - c.len_utf8())
+            };
+            let pos = TextPosition::new(self.pos.text, offset);
+            return Some((c, Walk { pos, byte }));
+        }
+        let to = if forward {
+            (self.pos.text + 1 < texts.len()).then(|| Walk {
+                pos: TextPosition::new(self.pos.text + 1, 0),
+                byte: 0,
+            })?
+        } else {
+            let i = self.pos.text.checked_sub(1)?;
+            let content = texts.content(i);
+            Walk {
+                pos: TextPosition::new(i, utf16_len(content)),
+                byte: content.len(),
+            }
+        };
+        let joined = continues(texts, if forward { to.pos.text } else { self.pos.text });
+        if joined {
+            to.beside(texts, forward)
+        } else {
+            Some(('\n', to))
+        }
+    }
 }
 
 /// The caret at `pos` (a box of no width, line high, in the texts'
@@ -2223,6 +2282,145 @@ fn clamp_position(texts: &impl SelectionTexts, pos: TextPosition) -> TextPositio
 mod tests {
     use super::*;
     use crate::geometry::{bounds, point, px, size};
+
+    /// [`word_step`] as it was, finding each character from its text's
+    /// start: the reference the walk must agree with.
+    fn word_step_by_scan(
+        texts: &impl SelectionTexts,
+        pos: TextPosition,
+        forward: bool,
+    ) -> TextPosition {
+        let is_word = |c: char| CharKind::of(c) == CharKind::Word;
+        let mut at = pos;
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if is_word(c) || is_spaceless_script(c) {
+                break;
+            }
+            at = next;
+        }
+        if let Some((c, next)) = char_beside(texts, at, forward)
+            && is_spaceless_script(c)
+        {
+            return next;
+        }
+        while let Some((c, next)) = char_beside(texts, at, forward) {
+            if !is_word(c) {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// Mixed scripts, surrogate pairs, punctuation and line breaks over
+    /// texts that join and texts that do not.
+    fn word_texts() -> Fake {
+        let parts = [
+            "hello",
+            " ",
+            "wörld",
+            ", ",
+            "日本語",
+            "😀😀",
+            "foo_bar",
+            "\n",
+            "  ",
+            "a1",
+            "—",
+            "かな",
+            "x",
+            "\u{fffc}",
+            "end.",
+        ];
+        let mut seed = 7u32;
+        let mut texts = Vec::new();
+        for _ in 0..6 {
+            let mut text = String::new();
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            texts.push(text);
+        }
+        texts.push(String::new());
+        Fake(
+            texts
+                .into_iter()
+                .map(|t| {
+                    (
+                        t,
+                        bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Word movement walks with its byte index; it lands where finding
+    /// each character from the text's start did, from every caret stop.
+    #[test]
+    fn word_steps_agree_with_scanning_each_character() {
+        let texts = word_texts();
+        for i in 0..texts.len() {
+            let content = texts.content(i);
+            let stops: Vec<u32> = std::iter::once(0)
+                .chain(content.chars().scan(0u32, |at, c| {
+                    *at += c.len_utf16() as u32;
+                    Some(*at)
+                }))
+                .collect();
+            for &offset in &stops {
+                let pos = TextPosition::new(i, offset);
+                for forward in [true, false] {
+                    assert_eq!(
+                        word_step(&texts, pos, forward),
+                        word_step_by_scan(&texts, pos, forward),
+                        "text {i} offset {offset} forward {forward}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Times a word step across a 10k-character text, the walk against
+    /// the scan: `cargo test -p nsh-core --release word_step_timing --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn word_step_timing() {
+        let frame = bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0)));
+        for (name, word, gap) in [
+            ("ascii", "word", " "),
+            ("ascii punct", "w", " -- ,, .. ;; !! "),
+            ("cjk+latin", "naïve", "。 "),
+        ] {
+            let mut text = String::new();
+            while text.chars().count() < 10_000 {
+                text.push_str(word);
+                text.push_str(gap);
+            }
+            let texts = Fake(vec![(text.clone(), frame)]);
+            let len = utf16_len(&text);
+            let run = |f: &dyn Fn(TextPosition) -> TextPosition| {
+                let start = std::time::Instant::now();
+                let mut steps = 0u32;
+                let mut pos = TextPosition::new(0, 0);
+                while pos.offset < len {
+                    pos = f(pos);
+                    steps += 1;
+                }
+                (start.elapsed(), steps)
+            };
+            let (walk, steps) = run(&|p| word_step(&texts, p, true));
+            let (scan, scan_steps) = run(&|p| word_step_by_scan(&texts, p, true));
+            assert_eq!(steps, scan_steps);
+            println!(
+                "{name}: {steps} word steps over {len} units; per step walk {:?}, scan {:?}",
+                walk / steps,
+                scan / steps
+            );
+        }
+    }
 
     /// Texts set in a monospace font: each character is 8pt wide, lines
     /// break at '\n' and are 20pt high.

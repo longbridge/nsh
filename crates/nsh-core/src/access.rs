@@ -289,8 +289,9 @@ pub struct ProcessGrants {
     pub env: Vec<String>,
 }
 
-/// Filesystem roots an app may read or write. `${dataDir}` is resolved by
-/// the host to this app's own data directory, never to a JS supplied root.
+/// Filesystem roots an app may read or write. `${dataDir}` and `${cacheDir}`
+/// are resolved by the host to this app's own data and cache directories,
+/// never to a JS supplied root.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct FileGrants {
@@ -308,6 +309,9 @@ pub struct TrustedPaths {
     pub plugin_dir: Option<PathBuf>,
     /// The native user's home directory, when known.
     pub home_dir: Option<PathBuf>,
+    /// This app's cache directory ([`crate::cache_dir`]), when it keeps
+    /// one. `None` (the web, disk caching off) grants nothing.
+    pub cache_dir: Option<PathBuf>,
 }
 impl TrustedPaths {
     /// Expand one manifest root against host anchors. Relative roots are
@@ -318,6 +322,7 @@ impl TrustedPaths {
             ("${dataDir}", Some(data_dir)),
             ("${pluginDir}", self.plugin_dir.as_deref()),
             ("${homeDir}", self.home_dir.as_deref()),
+            ("${cacheDir}", self.cache_dir.as_deref()),
         ] {
             if let Some(tail) = root.strip_prefix(placeholder) {
                 let anchor = anchor
@@ -1915,7 +1920,7 @@ fn validate_path_pattern(path: &str) -> Result<(), String> {
     }) {
         return Err("use ${homeDir} for the native home directory".into());
     }
-    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}"]
+    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}", "${cacheDir}"]
         .into_iter()
         .find(|prefix| path.starts_with(prefix));
     let tail = placeholder.and_then(|prefix| path.strip_prefix(prefix));
@@ -2842,6 +2847,7 @@ mod tests {
         let paths = super::TrustedPaths {
             plugin_dir: Some(app.clone()),
             home_dir: None,
+            cache_dir: None,
         };
         let root = paths.resolve_root("${pluginDir}/a//b/", &app).unwrap();
         assert_eq!(root, app.join("a").join("b"));
@@ -3027,14 +3033,20 @@ mod tests {
         let anchors = TrustedPaths {
             plugin_dir: Some(root.clone()),
             home_dir: Some(root.join("native-home")),
+            cache_dir: Some(root.join("native-cache")),
         };
         let access = Access {
             declared: caps(
-                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content"]}}"#,
+                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content","${cacheDir}/thumbs"]}}"#,
             ),
             granted: None,
         };
-        for path in ["assets/file", "native-home/settings/file", "content/file"] {
+        for path in [
+            "assets/file",
+            "native-home/settings/file",
+            "content/file",
+            "native-cache/thumbs/file",
+        ] {
             assert!(
                 access
                     .authorize_file_with_paths(&root.join(path), &root, &anchors, false)
@@ -3054,6 +3066,12 @@ mod tests {
         assert!(
             TrustedPaths::default()
                 .resolve_root("${homeDir}/settings", &root)
+                .is_err()
+        );
+        // No cache directory (the web, disk caching off): nothing granted.
+        assert!(
+            TrustedPaths::default()
+                .resolve_root("${cacheDir}/thumbs", &root)
                 .is_err()
         );
         assert!(
