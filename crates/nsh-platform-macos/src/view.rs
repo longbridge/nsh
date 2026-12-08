@@ -88,8 +88,9 @@ pub(crate) struct ScrollState {
     /// Scrolls the core asked for (`ScrollBy`, `scrollTo`) that were
     /// applied: reported with each offset.
     pub(crate) applied: u32,
-    /// The sticky cells: (cell, start, end).
-    pub(crate) sticky: Vec<nsh_core::StickyCell>,
+    /// The sticky cells: (cell, start, end). Shared, so pinning them on
+    /// every scroll frame takes the list without copying it.
+    pub(crate) sticky: std::rc::Rc<[nsh_core::StickyCell]>,
     /// A horizontal list laid out right to left: children are placed
     /// mirrored (offsets stay left to right).
     pub(crate) mirrored: bool,
@@ -109,7 +110,7 @@ impl Default for ScrollState {
             indicator: false,
             behavior: Default::default(),
             applied: 0,
-            sticky: Vec::new(),
+            sticky: Default::default(),
             mirrored: false,
             live: Default::default(),
         }

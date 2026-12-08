@@ -36,6 +36,8 @@ NSH_NAVIGATION_UNMOUNT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nati
 NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A deleted view is forgotten by hover and gesture tracking (tests/native/deleted_tracking.rs, needs dev):
 NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
+# A batch's scroll items find sticky cells by node id and keep them pinned (tests/native/sticky_lookup.rs, needs dev):
+NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
