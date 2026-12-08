@@ -126,6 +126,7 @@ pub(crate) fn trim() {
             dxgi3.Trim();
         }
     }
+    crate::app::release_process_memory();
 }
 
 fn clear_device_caches() {

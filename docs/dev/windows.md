@@ -152,6 +152,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).
+- **Memory while unseen**: once no window of the thread can be seen (hidden, minimized), `gfx::trim` drops the
+  device caches and trims the device, and a standalone app (`run_app`) also compacts the process heaps and empties its
+  working set (`app::release_process_memory`): a minimized app holds about 1 MB of physical memory instead of its
+  whole working set, and what it touches again returns from the standby list. An embedded view leaves the process to
+  its host.
 - **Frames**: a ticker thread waits for each composition (`DwmFlush`) and posts `WM_NSH_TICK` (one at a time) while
   something animates: native animation values (`animation.rs` over `nsh_core::animation`), JS frame requests,
   transitions and keyframes (`transition.rs`; curves, interpolation and timing in `nsh_core::transition`), scroll
