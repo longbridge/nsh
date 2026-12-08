@@ -2210,6 +2210,19 @@ pub(crate) fn check_crates(crates: &[(String, AppCrate)]) -> anyhow::Result<()> 
 /// in `dir` (its `[lib] path`, or `src/lib.rs`), if it has one; the build
 /// fails on a crate without one ([`RustApp::app_sets`]).
 pub(crate) fn specifier_of(dir: &Path) -> Option<String> {
+    let code = lib_source(dir)?;
+    code.lines().find_map(|line| {
+        const ATTR: &str = "native_module";
+        let attr = line.trim().strip_prefix("#[")?;
+        let rest = attr[attr.find(ATTR)? + ATTR.len()..].trim_start();
+        let rest = rest.strip_prefix('(')?.trim_start().strip_prefix('"')?;
+        Some(rest[..rest.find('"')?].to_owned())
+    })
+}
+
+/// The source of the root of the crate in `dir`: its `[lib] path`, or
+/// `src/lib.rs`.
+fn lib_source(dir: &Path) -> Option<String> {
     let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     let lib = toml_tables(&manifest)
         .find_map(|(table, line)| {
@@ -2218,14 +2231,141 @@ pub(crate) fn specifier_of(dir: &Path) -> Option<String> {
                 .flatten()
         })
         .unwrap_or_else(|| "src/lib.rs".to_owned());
-    let code = fs::read_to_string(dir.join(lib)).ok()?;
-    code.lines().find_map(|line| {
-        const ATTR: &str = "native_module";
-        let attr = line.trim().strip_prefix("#[")?;
-        let rest = attr[attr.find(ATTR)? + ATTR.len()..].trim_start();
-        let rest = rest.strip_prefix('(')?.trim_start().strip_prefix('"')?;
-        Some(rest[..rest.find('"')?].to_owned())
+    fs::read_to_string(dir.join(lib)).ok()
+}
+
+/// Whether the crate in `dir` registers nothing: its root is `use` items of
+/// nsh-core and the standard library, lint attributes and at most one
+/// `#[native_module("…")]` entry with an empty body, and nothing else (no
+/// `mod`, no other item, no `use` of another crate, which links it). Such a crate only carries an nshm's `nsh.json` and
+/// TSX to crates.io, so the nshm is TSX-only ([`crate::nshm`]): linking it
+/// would build a host for nothing. Anything this does not recognize counts as
+/// registering something.
+pub(crate) fn registers_nothing(dir: &Path) -> bool {
+    lib_source(dir).is_some_and(|code| {
+        // A root that names `native_module` in a form [`specifier_of`] does
+        // not read (an attribute over several lines) is not taken for none.
+        is_empty_entry(&code) || !code.contains("native_module")
     })
+}
+
+fn is_empty_entry(code: &str) -> bool {
+    let code = without_comments(code);
+    let mut rest = code.trim_start();
+    let mut entry = false;
+    while !rest.is_empty() {
+        // `use …;`, `pub use …;`, `pub(crate) use …;`.
+        let item = rest
+            .strip_prefix("pub(crate)")
+            .or_else(|| rest.strip_prefix("pub"))
+            .unwrap_or(rest)
+            .trim_start();
+        if let Some(path) = item
+            .strip_prefix("use")
+            .filter(|p| p.starts_with(char::is_whitespace))
+        {
+            let Some(end) = path.find(';') else {
+                return false;
+            };
+            // Only nsh-core's and the standard library's names: a `use` of
+            // another crate links it, and it may register on its own.
+            let used: String = path[..end].split_whitespace().collect();
+            let used = used.strip_prefix("::").unwrap_or(&used);
+            let std = ["nsh_core::", "std::", "core::", "alloc::"];
+            if !std.iter().any(|p| used.starts_with(p)) || used.contains("as_") {
+                return false;
+            }
+            rest = path[end + 1..].trim_start();
+            continue;
+        }
+        let Some(attr) = rest.strip_prefix('#') else {
+            break;
+        };
+        let (inner, attr) = match attr.strip_prefix('!') {
+            Some(a) => (true, a),
+            None => (false, attr),
+        };
+        let Some(end) = closing_bracket(attr) else {
+            return false;
+        };
+        let body: String = attr[1..end].split_whitespace().collect();
+        let lint = ["allow(", "warn(", "deny(", "forbid(", "expect("];
+        if !inner && !entry && body.contains("native_module(") {
+            entry = true;
+        } else if !(inner && lint.iter().any(|l| body.starts_with(l))) {
+            return false;
+        }
+        rest = attr[end + 1..].trim_start();
+    }
+    if !entry {
+        return false;
+    }
+    // What is left is the entry: `[pub] fn name(args) {}`, and nothing after.
+    let rest: String = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rest = rest.strip_prefix("pub ").unwrap_or(&rest);
+    let Some(rest) = rest.strip_prefix("fn ") else {
+        return false;
+    };
+    let Some(open) = rest.find('(') else {
+        return false;
+    };
+    let name = rest[..open].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    let Some(close) = rest[open..].find(')') else {
+        return false;
+    };
+    let args = &rest[open + 1..open + close];
+    if args.contains(['{', '}', ';']) {
+        return false;
+    }
+    let body: String = rest[open + close + 1..].split_whitespace().collect();
+    body == "{}"
+}
+
+/// `code` without its `//` and `/* */` comments (string literals are not
+/// told apart: a `//` inside one makes the code look like something else,
+/// which only ever counts as registering something).
+fn without_comments(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(i) = rest.find('/') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if tail.starts_with("//") {
+            rest = tail.find('\n').map_or("", |n| &tail[n..]);
+        } else if let Some(block) = tail.strip_prefix("/*") {
+            out.push(' ');
+            rest = block.find("*/").map_or("", |n| &block[n + 2..]);
+        } else {
+            out.push('/');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The index of the `]` closing the attribute `attr` opens with `[`.
+fn closing_bracket(attr: &str) -> Option<usize> {
+    if !attr.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, c) in attr.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The nshm the app's `crates` depend on through Cargo, transitively,
@@ -7830,6 +7970,44 @@ mod tests {
             "{same}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_entry_that_registers_nothing_is_told_apart() {
+        // nsmetry 0.1.1's root, as published.
+        let nsmetry = "//! nsmetry's native part (`nsmetry/native`), deliberately empty.\n\
+             //!\n//! It registers nothing.\n\n\
+             use nsh_core::prelude::*;\n\n\
+             #[native_module(\"nsmetry/native\")]\n\
+             fn native(_registry: &mut Registry) {}\n";
+        for empty in [
+            nsmetry,
+            "#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#![allow(unused)]\nuse nsh_core::{prelude::*, Registry};\n/* entry */\n\
+             #[nsh_core::element::native_module( \"a\" )]\npub fn native(\n    _r: &mut Registry,\n) {\n    // nothing\n}\n",
+        ] {
+            assert!(super::is_empty_entry(empty), "{empty}");
+        }
+        for registers in [
+            "#[native_module(\"a\")]\nfn native(r: &mut Registry) { r.module::<A>(); }\n",
+            "#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\nmod gauge;\n",
+            "mod gauge;\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n#[native_components]\nfn c() {}\n",
+            "use side_effects as _;\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#![cfg(target_os = \"ios\")]\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#[cfg(target_os = \"ios\")]\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\nstatic X: u8 = 0;\n",
+            "use side_effects::{self as _};\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "use acme::Gauge;\n#[native_module(\"a\")]\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"a\"\nfn native(r: &mut Registry) {}\n",
+            "#[native_module(\"a//b\")]\nfn native(r: &mut Registry) {}\nmod x;\n",
+            "#[native_module(\"é\")]\nfn native(r: &mut Registry) { é(); }\n",
+            "fn native(r: &mut Registry) {}\n",
+            "pub fn backend() {}\n",
+            "",
+        ] {
+            assert!(!super::is_empty_entry(registers), "{registers}");
+        }
     }
 
     #[test]
