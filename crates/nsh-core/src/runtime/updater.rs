@@ -525,6 +525,11 @@ mod native {
 
     /// Waits for the transfer of a download its signal cancelled to end:
     /// until then it may still write or delete the files an install reads.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
     async fn wound_down(found: &Found) {
         let winding_down = found.3.borrow_mut().take();
         if let Some(winding_down) = winding_down {
