@@ -14,8 +14,7 @@ use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
     mount::MountItem,
-    ops::Command,
-    ops::{EventKind, EventPayload, NodeId, ResizeMode},
+    ops::{Command, EventKind, EventPayload, NodeId, ResizeMode},
     platform::{Appearance, ColorScheme, InputModality},
     props::PointerEvents,
     style::{Color, PaintStyle, Style, StylePatch, TextStyle, VerticalAlign, ViewStyle},
@@ -1552,8 +1551,10 @@ impl<M: TextEngine> Core<M> {
 
     /// Restyles the nodes inside `key` whose classes depend on `changed`.
     fn restyle_subtree(&mut self, key: Key, changed: u16) {
+        self.flush_detached_node(key);
         let mut stack: Vec<Key> = self.nodes[key as usize].children.clone();
         while let Some(k) = stack.pop() {
+            self.flush_detached_node(k);
             let node = &self.nodes[k as usize];
             stack.extend_from_slice(&node.children);
             let follows = changed & deps::GROUP != 0
@@ -2371,6 +2372,8 @@ impl<M: TextEngine> Core<M> {
             font.font_size.0.to_bits(),
             font.font_weight,
             font.italic,
+            font.font_variant,
+            font.font_feature_settings,
         );
         if let Some(&w) = self.zero_advances.get(&at) {
             return w;

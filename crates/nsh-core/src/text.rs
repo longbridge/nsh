@@ -12,8 +12,9 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, px, size},
     ops::{EventMask, NodeId},
     style::{
-        Color, DecorationStyle, EllipsizeMode, FontFamily, FontSmoothing, FontVariant, TextAlign,
-        TextDecoration, TextShadow, TextStyle, TextTransform, VerticalAlign,
+        Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
+        FontVariant, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform,
+        VerticalAlign,
     },
 };
 
@@ -53,6 +54,8 @@ pub struct ResolvedTextStyle {
     pub transform: TextTransform,
     /// OpenType features (`fontVariant`).
     pub font_variant: FontVariant,
+    /// Explicit OpenType features, overriding variant tags.
+    pub font_feature_settings: FontFeatureSettings,
     /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
     pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
@@ -201,6 +204,7 @@ impl Default for ResolvedTextStyle {
             line_height_multiple: 0.0,
             transform: TextTransform::None,
             font_variant: FontVariant(0),
+            font_feature_settings: FontFeatureSettings::default(),
             font_smoothing: None,
             background: None,
             hidden: false,
@@ -253,6 +257,9 @@ impl ResolvedTextStyle {
             underline_offset: style.underline_offset.or(self.underline_offset),
             transform: style.transform.unwrap_or(self.transform),
             font_variant: style.font_variant.unwrap_or(self.font_variant),
+            font_feature_settings: style
+                .font_feature_settings
+                .unwrap_or(self.font_feature_settings),
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
@@ -299,6 +306,7 @@ impl ResolvedTextStyle {
             && self.italic == other.italic
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
+            && self.font_feature_settings == other.font_feature_settings
     }
 }
 
@@ -788,6 +796,7 @@ impl AttributedText {
             && a.font_family == b.font_family
             && a.italic == b.italic
             && a.font_variant == b.font_variant
+            && a.font_feature_settings == b.font_feature_settings
     }
 
     /// The largest clamped font size across spans (`14 pt` when empty) and
@@ -1399,6 +1408,7 @@ impl AttributedText {
             strut.font_family,
             strut.italic,
             strut.font_variant,
+            strut.font_feature_settings,
         )
             .hash(&mut h);
         (
@@ -1411,7 +1421,13 @@ impl AttributedText {
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
         for s in &self.spans {
             (s.start, s.end, s.style.font_weight).hash(&mut h);
-            (s.style.font_family, s.style.italic, s.style.font_variant).hash(&mut h);
+            (
+                s.style.font_family,
+                s.style.italic,
+                s.style.font_variant,
+                s.style.font_feature_settings,
+            )
+                .hash(&mut h);
             s.style.font_size.0.to_bits().hash(&mut h);
             s.style.line_height.0.to_bits().hash(&mut h);
             s.style.letter_spacing.0.to_bits().hash(&mut h);
@@ -1529,6 +1545,13 @@ pub trait TextEngine {
     /// text style, including when a glyph comes from a fallback font.
     fn uniform_input_line_height(&self) -> bool {
         false
+    }
+
+    /// Whether the editable input's native text honors explicit OpenType
+    /// feature settings. If not, the core measures its value and field
+    /// sample without them, while still allowing them on the placeholder.
+    fn supports_input_font_features(&self) -> bool {
+        true
     }
 
     /// Whether each line takes all that fits and [`TextEngine::measure`]'s
@@ -1652,6 +1675,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn uniform_input_line_height(&self) -> bool {
         (**self).uniform_input_line_height()
+    }
+
+    fn supports_input_font_features(&self) -> bool {
+        (**self).supports_input_font_features()
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2584,6 +2611,30 @@ mod tests {
         assert_ne!(a.layout_hash(), c.layout_hash());
         assert!(!a.rendering_eq(&c));
         assert!(!a.same_but_colors(&c));
+    }
+
+    #[test]
+    fn font_features_are_part_of_text_measurement_identity() {
+        let style = ResolvedTextStyle {
+            font_feature_settings: FontFeatureSettings::new(&[(*b"tnum", 1), (*b"liga", 0)])
+                .unwrap(),
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("123", style);
+        a.paragraph_strut = Some(style);
+        let mut b = a.clone();
+        b.spans[0].style.font_feature_settings =
+            FontFeatureSettings::parse("'liga' off, 'tnum'").unwrap();
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        b.spans[0].style.font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
+        b = a.clone();
+        b.paragraph_strut.as_mut().unwrap().font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
     }
 
     #[test]

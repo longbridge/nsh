@@ -1059,8 +1059,8 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                 };
                 match event {
                     Ok(FetchEvent::Head(head)) => {
-                        if matches!(head.status, 301 | 302 | 303 | 307 | 308)
-                            && let Some(location) = updater_header(&head.headers, "location")
+                        if access::is_redirect(head.status)
+                            && let Some(location) = access::header(&head.headers, "location")
                         {
                             if hops == MAX_REDIRECTS {
                                 break Err("too many redirects".to_owned());
@@ -1080,10 +1080,10 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                             redirect_to = Some(next);
                             break Ok(());
                         }
-                        let content_length = updater_header(&head.headers, "content-length")
+                        let content_length = access::header(&head.headers, "content-length")
                             .and_then(|value| value.trim().parse::<u64>().ok());
                         if from > 0 && head.status == 206 {
-                            let valid = updater_header(&head.headers, "content-range")
+                            let valid = access::header(&head.headers, "content-range")
                                 .and_then(parse_content_range)
                                 .filter(|range| {
                                     range.start == from
@@ -1152,13 +1152,8 @@ const UPDATER_STALL_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(60)
 };
 
-/// First value of header `target` (ASCII case-insensitive).
-fn updater_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(target))
-        .map(|(_, value)| value.as_str())
-}
+#[cfg(test)]
+use access::header as updater_header;
 
 /// A parsed RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1445,8 +1440,22 @@ fn trusted_directory(path: Option<std::path::PathBuf>) -> Option<std::path::Path
 
 /// Native hosts choose these anchors before any application JavaScript runs
 /// (the VM's `fs/promises` and the core's media files read under them).
-fn bundle_system_paths(bundle: &Bundle) -> nsh_core::access::TrustedPaths {
-    system_paths(bundle.system_paths.clone(), !bundle.policy.harden)
+fn bundle_system_paths(config: &EngineConfig, bundle: &Bundle) -> nsh_core::access::TrustedPaths {
+    let mut paths = system_paths(bundle.system_paths.clone(), !bundle.policy.harden);
+    paths.cache_dir = app_cache_dir(config);
+    paths
+}
+
+/// The app's cache directory, as [`nsh_core::cache_dir`] reports it, for
+/// `${cacheDir}`; `None` on the web and with disk caching off.
+fn app_cache_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return config.cache.app_dir(config.app.app_id());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = config;
+        None
+    }
 }
 
 /// `paths` with the anchors checked and the home directory filled in; in
@@ -1549,7 +1558,7 @@ fn app_context(config: &EngineConfig) -> EngineContext {
     {
         let mut dirs = nsh_core::element::AppDirs::default();
         dirs.data_dir = data_dir(config);
-        dirs.cache_dir = config.cache.app_dir(config.app.app_id());
+        dirs.cache_dir = app_cache_dir(config);
         config.context.clone().with(dirs)
     }
     #[cfg(target_arch = "wasm32")]
@@ -3081,7 +3090,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         asset_base: config.assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
-                        paths: bundle_system_paths(bundle),
+                        paths: bundle_system_paths(&config, bundle),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
                         }),
@@ -3163,17 +3172,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // A resize that came while the app started is in the first frame:
         // reported as a turn reports it, or a platform waiting for the
         // layout at that size waits until something else wakes the engine.
-        if let Some(size) = state.resized.take() {
-            sink.resized(size);
-        }
-        for (id, size) in state.roots_resized.drain(..) {
-            sink.root_resized(id, size);
-        }
-        state.report_handled(&**sink);
-        state.net.pump(script, &mut state.core);
-        state.load_chunks(script, &**sink);
-        state.request_frame(script, &**sink);
-        driver.check_stopped();
+        driver.after_submit();
         for message in moves {
             if !driver.handle(message, rx) {
                 return None;
@@ -3537,6 +3536,22 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
+        self.after_submit();
+        self.sync_quit_listeners();
+    }
+
+    /// What follows a frame's submission, at the start as after each turn:
+    /// reports the sizes and handled events the commit left to the
+    /// platform, moves requests and chunk loads on, asks for the next
+    /// display frame and notices a stop.
+    fn after_submit(&mut self) {
+        let Driver {
+            state,
+            script,
+            sink,
+            ..
+        } = self;
+        let script = script.as_ref();
         if let Some(size) = state.resized.take() {
             sink.resized(size);
         }
@@ -3548,7 +3563,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
         self.check_stopped();
-        self.sync_quit_listeners();
     }
 
     /// Tells the [`Engine`] whether the app has quit listeners now.
@@ -5473,13 +5487,17 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
         App::Js(bundle) => nsh_core::access::MediaFiles::new(
             access,
             data_dir(config).as_deref(),
-            &bundle_system_paths(bundle),
+            &bundle_system_paths(config, bundle),
             nsh_core::access::native_files(config.environment.os),
         ),
         App::Rust(root) if root.capabilities_ref().is_some() => nsh_core::access::MediaFiles::new(
             access,
             data_dir(config).as_deref(),
-            &system_paths(nsh_core::access::TrustedPaths::default(), false),
+            &{
+                let mut paths = system_paths(nsh_core::access::TrustedPaths::default(), false);
+                paths.cache_dir = app_cache_dir(config);
+                paths
+            },
             nsh_core::access::native_files(config.environment.os),
         ),
         App::Rust(_) => nsh_core::access::MediaFiles::default(),

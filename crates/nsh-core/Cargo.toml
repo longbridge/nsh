@@ -50,7 +50,10 @@ svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
 # Animated GIF and WebP for the native backends that decode with the
 # `image` crate (`image::animation`: frames kept decoded, or streamed when
 # too large to keep).
-animation = ["dep:image", "image/gif", "image/webp"]
+animation = ["animation-gif", "image/webp"]
+# `animation` without WebP's decoder (image-webp): animated GIF only, for a
+# backend where WebP is a feature of its own (Windows' `webp`).
+animation-gif = ["dep:image", "image/gif"]
 # Remote images for the shared image loader (`image::loader`: downloads with
 # ureq). Without it, the loader reads files, assets and inline bytes only.
 loader = ["dep:ureq"]

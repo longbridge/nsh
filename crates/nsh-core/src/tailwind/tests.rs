@@ -52,6 +52,50 @@ fn styled_with(
     (style, props)
 }
 
+#[test]
+fn arbitrary_font_feature_settings() {
+    let s = styled("tabular-nums [font-feature-settings:'tnum'_0,'ss01'_2]");
+    assert_eq!(
+        styled("tabular-nums font-features-[\"tnum\"_0,'ss01'_2]")
+            .text
+            .font_feature_settings,
+        s.text.font_feature_settings
+    );
+    assert_eq!(
+        styled("font-features-['a\\_b1'_2]")
+            .text
+            .font_feature_settings,
+        crate::FontFeatureSettings::new(&[(*b"a_b1", 2)])
+    );
+    assert_eq!(
+        s.text
+            .font_feature_settings
+            .unwrap()
+            .effective(s.text.font_variant.unwrap())
+            .collect::<Vec<_>>(),
+        [(*b"ss01", 2), (*b"tnum", 0)]
+    );
+    assert_eq!(
+        styled("[font-feature-settings:normal]")
+            .text
+            .font_feature_settings,
+        Some(Default::default())
+    );
+    assert_eq!(
+        styled("font-features-['liga'_0] font-features-[normal]")
+            .text
+            .font_feature_settings,
+        Some(Default::default())
+    );
+    for invalid in [
+        "[font-feature-settings:liga]",
+        "font-features-[liga]",
+        "-font-features-['liga']",
+    ] {
+        assert!(!parse(&themed(), invalid).unknown().is_empty(), "{invalid}");
+    }
+}
+
 fn styled(classes: &str) -> Style {
     let (env, states) = cx(0);
     styled_with(classes, env, (390.0, 844.0), states).0

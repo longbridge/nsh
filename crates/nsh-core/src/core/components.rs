@@ -31,7 +31,7 @@ use crate::{
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
     geometry::Points,
-    list_diff::ListDiff,
+    list_diff::{ListDiff, longest_increasing},
     tailwind::ClassList,
 };
 
@@ -2551,12 +2551,18 @@ impl<M: TextEngine> Core<M> {
             Op::Insert { parent, .. } | Op::Remove { parent, .. }
                 if self.components.slot_hosts.contains_key(&parent) =>
             {
+                if let Ok(k) = self.key(parent) {
+                    self.flush_detached_node(k);
+                }
                 let empty = |core: &Self| {
                     core.key(parent)
                         .map_or(true, |k| core.nodes[k as usize].children.is_empty())
                 };
                 let before = empty(self);
                 self.apply_op(op)?;
+                if let Ok(k) = self.key(parent) {
+                    self.flush_detached_node(k);
+                }
                 if empty(self) != before {
                     let host = self.components.slot_hosts[&parent];
                     self.components.mark(host);
@@ -4703,6 +4709,9 @@ impl<M: TextEngine> Core<M> {
             }
             return out;
         }
+        if let Ok(k) = self.key(parent) {
+            self.flush_detached_node(k);
+        }
         let in_order = self.key(parent).is_ok_and(|k| {
             let have = &self.nodes[k as usize].children;
             have.len() == wanted().count()
@@ -4841,10 +4850,11 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let parent_key = self.key(parent).ok()?;
+        self.flush_detached_node(parent_key);
         let parent_node = &self.nodes[parent_key as usize];
         if !matches!(parent_node.kind, Kind::View | Kind::Scroll)
             || parent_node.list.is_some()
-            || parent_node.ranked_children
+            || parent_node.has_ranked_children()
             || parent_node
                 .class_props
                 .as_ref()
@@ -4992,27 +5002,16 @@ impl<M: TextEngine> Core<M> {
 
         // Longest strictly increasing subsequence of current positions in
         // desired order.
-        let mut tails: Vec<usize> = Vec::with_capacity(ranks.len());
-        let mut previous = vec![usize::MAX; ranks.len()];
-        for (i, &(_, rank)) in ranks.iter().enumerate() {
-            let at = tails.partition_point(|&j| ranks[j].1 < rank);
-            if at > 0 {
-                previous[i] = tails[at - 1];
-            }
-            if at == tails.len() {
-                tails.push(i);
-            } else {
-                tails[at] = i;
-            }
-        }
-        let mut keep = FxHashSet::with_capacity_and_hasher(tails.len(), Default::default());
-        let mut at = tails.last().copied().unwrap_or(usize::MAX);
-        while at != usize::MAX {
-            keep.insert(ids[ranks[at].0]);
-            at = previous[at];
-        }
+        let keep: FxHashSet<_> = longest_increasing(ranks.iter().map(|&(_, rank)| Some(rank)))
+            .map(|i| ids[ranks[i].0])
+            .collect();
 
-        self.nodes[parent_key as usize].children = final_children;
+        let p = &mut self.nodes[parent_key as usize];
+        p.created_end = final_children.len() as u32;
+        p.children = final_children;
+        if let Some(retags) = self.retags.as_deref_mut() {
+            retags.invalidate_parent(parent_key);
+        }
         self.layout.replace_children(parent_layout, &final_layout);
         self.needs_layout = true;
         for &id in ids {

@@ -393,6 +393,8 @@ style id:upright fontStyle normal
 style id:variant fontVariant small-caps, tabular-nums
 style id:variant-old fontVariant oldstyle-nums, proportional-nums
 style id:variant-lining fontVariant lining-nums
+style id:variant-lining fontFeatureSettings "liga" 0, "ss01" 2
+style id:features-class fontFeatureSettings "liga" 0, "ss01" 2
 style id:underline textDecorationLine underline
 style id:underline textDecorationColor #ff3b30ff
 style id:struck textDecorationLine line-through
@@ -465,6 +467,7 @@ covers [styles] fontFamily
 covers [styles] fontSize
 covers [styles] fontStyle
 covers [styles] fontVariant
+covers [styles] fontFeatureSettings
 covers [styles] letterSpacing
 covers [styles] lineHeight
 covers [styles] textAlign

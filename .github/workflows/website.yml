@@ -166,10 +166,10 @@ jobs:
       - name: Test the drawn scroll bar under reduced motion in a browser
         run: node --test --test-name-pattern "drawn scroll bar" crates/nsh-platform-web/web/scroll-browser.test.mjs
 
-      # Only the emoji test for now: summed tabular digits measure wider than
-      # Chrome on Linux draws them (the file's first test).
-      - name: Test emoji measurement against what Chrome draws
-        run: node --test --test-name-pattern emoji crates/nsh-platform-web/web/text-browser.test.mjs
+      # Keep the tabular-digit sum test excluded: summed tabular digits
+      # measure wider than Chrome on Linux draws them.
+      - name: Test emoji and explicit font-feature measurement against what Chrome draws
+        run: node --test --test-name-pattern "emoji|explicit font features" crates/nsh-platform-web/web/text-browser.test.mjs
 
       - name: Test the web crate on the host
         run: cargo test -p nsh-platform-web

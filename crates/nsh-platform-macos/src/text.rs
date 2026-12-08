@@ -47,7 +47,14 @@ mod raster;
 pub(crate) use raster::{Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
-type FontKey = (u32, u16, Option<FontFamily>, bool, u8);
+type FontKey = (
+    u32,
+    u16,
+    Option<FontFamily>,
+    bool,
+    u8,
+    nsh_core::FontFeatureSettings,
+);
 
 /// Caches fonts. Bounded: an app animating `fontSize` would otherwise grow
 /// it without limit.
@@ -66,6 +73,7 @@ impl FontCache {
             style.font_family,
             style.italic,
             style.font_variant.0,
+            style.font_feature_settings,
         );
         let mut fonts = self.fonts.borrow_mut();
         if let Some(font) = fonts.get(&key) {
@@ -114,7 +122,17 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
         (font, fallbacks)
     };
     let font = with_weights(font, &mut fallbacks, style.font_weight);
-    with_cascade(with_features(font, style.font_variant), &fallbacks)
+    // CoreText does not propagate the primary font's features to a custom
+    // cascade. Apply explicit settings to those fonts too.
+    let fallbacks = if style.font_feature_settings == Default::default() {
+        fallbacks
+    } else {
+        fallbacks
+            .into_iter()
+            .map(|font| with_features(font, style))
+            .collect()
+    };
+    with_cascade(with_features(font, style), &fallbacks)
 }
 
 /// The fonts of a `fontFamily` list ([`nsh_core::font_families`]): the
@@ -172,21 +190,24 @@ fn with_cascade(font: CFRetained<CTFont>, fallbacks: &[CFRetained<CTFont>]) -> C
     }
 }
 
-/// `font` with the OpenType features of `variant` (`fontVariant`).
-fn with_features(font: CFRetained<CTFont>, variant: nsh_core::FontVariant) -> CFRetained<CTFont> {
-    if variant.0 == 0 {
-        return font;
-    }
-    let one = CFNumber::new_i32(1);
-    let features: Vec<CFRetained<CFDictionary<CFString, CFType>>> = variant
-        .tags()
-        .map(|tag| {
-            let tag = CFString::from_str(tag);
+/// `font` with the effective OpenType feature settings.
+fn with_features(font: CFRetained<CTFont>, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
+    let features: Vec<CFRetained<CFDictionary<CFString, CFType>>> = style
+        .font_feature_settings
+        .effective(style.font_variant)
+        .map(|(tag, value)| {
+            let tag = CFString::from_str(
+                std::str::from_utf8(&tag).expect("validated ASCII OpenType tag"),
+            );
+            let value = CFNumber::new_i64(i64::from(value));
             // SAFETY: immutable CoreText constants.
             let keys = unsafe { [kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue] };
-            CFDictionary::from_slices(&keys, &[tag.as_ref(), one.as_ref()])
+            CFDictionary::from_slices(&keys, &[tag.as_ref(), value.as_ref()])
         })
         .collect();
+    if features.is_empty() {
+        return font;
+    }
     let features = CFArray::from_retained_objects(&features);
     // SAFETY: an immutable CoreText constant.
     let key = unsafe { kCTFontFeatureSettingsAttribute };
@@ -689,7 +710,12 @@ impl CoreTextEngine {
                 unsafe { kCTFontAttributeName },
                 self.fonts.get(style).as_ref(),
             );
-            if style.letter_spacing != Points::ZERO {
+            // A zero kern attribute disables CoreText's automatic kerning;
+            // omitting it preserves the font's default. Nonzero spacing
+            // retains the existing letterSpacing behavior.
+            if style.letter_spacing != Points::ZERO
+                || style.font_feature_settings.get(*b"kern") == Some(0)
+            {
                 let kern = CFNumber::new_cgfloat(style.letter_spacing.0 as CGFloat);
                 set(range, unsafe { kCTKernAttributeName }, kern.as_ref());
             }
@@ -3910,6 +3936,96 @@ mod tests {
     use super::CoreTextEngine;
 
     #[test]
+    fn explicit_features_change_ligature_measurement() {
+        let engine = CoreTextEngine::default();
+        // Pacifico's GSUB substitutes ff with a narrower ligature.
+        // Unlike a system font, this OFL fixture is identical on every host.
+        engine
+            .register_font(include_bytes!(
+                "../../../examples/gallery/fonts/Pacifico-Regular.ttf"
+            ))
+            .unwrap();
+        let width = |settings| {
+            let mut text = AttributedText::default();
+            text.push(
+                "office ffi office ffi",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Pacifico")),
+                    font_size: Points(48.0),
+                    font_feature_settings: nsh_core::FontFeatureSettings::parse(settings).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let default = width("normal");
+        let enabled = width("'liga' on");
+        let disabled = width("'liga' 0");
+        assert!(
+            disabled > enabled + 0.1,
+            "enabled {enabled}, disabled {disabled}"
+        );
+        assert_eq!(default, enabled);
+        assert_eq!(width("'liga' on"), enabled);
+        assert_eq!(width("'liga' 0"), disabled);
+        assert_eq!(width("normal"), default);
+    }
+
+    #[test]
+    fn full_width_feature_changes_measurement_and_resets() {
+        let engine = CoreTextEngine::default();
+        let width = |settings| {
+            let mut text = AttributedText::default();
+            text.push(
+                "Hello",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Hiragino Sans")),
+                    font_size: Points(48.0),
+                    font_feature_settings: nsh_core::FontFeatureSettings::parse(settings).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal");
+        let full = width("'fwid' 1");
+        assert!(full > normal + 0.1, "normal {normal}, full {full}");
+        assert_eq!(width("'fwid' 0"), normal);
+        assert_eq!(width("'fwid' 1"), full);
+        assert_eq!(width("normal"), normal);
+    }
+
+    #[test]
+    fn explicit_kerning_off_and_letter_spacing() {
+        let engine = CoreTextEngine::default();
+        let width = |settings, spacing| {
+            let mut text = AttributedText::default();
+            text.push(
+                "AV",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Times New Roman")),
+                    font_size: Points(48.0),
+                    font_feature_settings: nsh_core::FontFeatureSettings::parse(settings).unwrap(),
+                    letter_spacing: Points(spacing),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 0.0);
+        let off = width("'kern' 0", 0.0);
+        assert!(off > normal + 0.1, "normal {normal}, off {off}");
+        assert_eq!(width("'kern' 1", 0.0), normal);
+        for spacing in [-3.0, 3.0] {
+            let spaced = width("normal", spacing);
+            assert_eq!(width("'kern' 0", spacing), spaced);
+            assert_eq!(width("'kern' 1", spacing), spaced);
+        }
+        assert_eq!(width("'kern' 0", 0.0), off);
+        assert_eq!(width("normal", 0.0), normal);
+    }
+
+    #[test]
     fn measurement_preserves_a_leading_bom() {
         let engine = CoreTextEngine::default();
         for content in [
@@ -6155,8 +6271,9 @@ mod overflow_regressions {
 
 #[cfg(test)]
 mod cjk_locale_shaping {
-    use super::*;
     use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
+
+    use super::*;
 
     fn rasterize_line(tag: &str, sample: &str) -> Vec<u8> {
         let engine = CoreTextEngine::default();
