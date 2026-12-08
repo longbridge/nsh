@@ -1,5 +1,5 @@
 //! Tab and Shift+Tab go through inputs under a scaled view in the order of
-//! the views, as they do through inputs that are not: a stop (`top`), a
+//! the views: a stop (`top`), ordinary and glass-backed fields, then a
 //! scaled view holding a field (`line`), a text view (`area`) and a stop
 //! (`beside`), then a stop (`after`). The scale raises the inputs' pads
 //! out of the scaled view to its parent (`place_pad`), so in AppKit's view
@@ -10,10 +10,14 @@
 use std::time::{Duration, Instant};
 
 use nsh_base::input;
-use nsh_core::prelude::*;
+use nsh_core::{GlassEffect, prelude::*};
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+    objc2::{
+        MainThreadMarker, MainThreadOnly, Message, msg_send,
+        rc::Retained,
+        runtime::{AnyClass, NSObjectProtocol},
+    },
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
         NSEventType, NSTextField, NSTextView, NSView, NSWindow, NSWindowStyleMask,
@@ -34,17 +38,26 @@ fn Page() -> impl IntoElement {
             .on_press(|| {})
             .child(text(id))
     };
+    let field = |id: &'static str| {
+        input()
+            .test_id(id)
+            .default_value(id)
+            .w(px(200.0))
+            .h(px(28.0))
+    };
     view()
         .size_full()
         .p(px(12.0))
         .gap(px(6.0))
         .child(stop("top"))
+        .child(field("plain"))
+        .child(field("glass").glass_effect(GlassEffect::Regular))
         .child(
             view()
                 .gap(px(6.0))
                 .origin_top_left()
                 .scale(1.05)
-                .child(input().test_id("line").w(px(200.0)).h(px(28.0)).p(px(6.0)))
+                .child(field("line").p(px(6.0)))
                 .child(
                     input()
                         .test_id("area")
@@ -67,10 +80,12 @@ fn find(view: &NSView, matches: &dyn Fn(&NSView) -> bool) -> Option<Retained<NSV
         .find_map(|child| find(&child, matches))
 }
 
-/// The single-line input's field: the only one on the page.
-fn line(root: &NSView) -> Option<Retained<NSTextField>> {
+/// Find a field by its initial value even when its pad was raised out of its input.
+fn line(root: &NSView, name: &str) -> Option<Retained<NSTextField>> {
     find(root, &|v| {
-        v.downcast_ref::<NSTextField>().is_some() && !v.isHiddenOrHasHiddenAncestor()
+        v.downcast_ref::<NSTextField>()
+            .is_some_and(|f| f.stringValue().to_string() == name)
+            && !v.isHiddenOrHasHiddenAncestor()
     })?
     .downcast::<NSTextField>()
     .ok()
@@ -98,11 +113,13 @@ fn focused(window: &NSWindow, root: &NSView) -> Option<&'static str> {
             &*responder as *const _ as *const (),
         )
     };
-    if line(root)
-        .and_then(|f| f.currentEditor())
-        .is_some_and(|editor| is(&editor))
-    {
-        return Some("line");
+    for name in ["plain", "glass", "line"] {
+        if line(root, name)
+            .and_then(|f| f.currentEditor())
+            .is_some_and(|editor| is(&editor))
+        {
+            return Some(name);
+        }
     }
     if area(root).is_some_and(|t| is(&t)) {
         return Some("area");
@@ -193,9 +210,35 @@ pub(super) fn run() {
         })
     };
     until("the page mounts", || {
-        stop("after").is_some() && line(&root).is_some() && area(&root).is_some()
+        stop("after").is_some() && line(&root, "line").is_some() && area(&root).is_some()
     });
     pump(100);
+
+    for id in ["plain", "glass", "line"] {
+        let input = stop(id).expect("input");
+        let mut pad = Retained::into_super(Retained::into_super(line(&root, id).expect("field")));
+        while pad.class().name().to_bytes() != b"NshInputPad" {
+            // SAFETY: the field is mounted in its input pad.
+            pad = unsafe { pad.superview() }.expect("input pad");
+        }
+        // SAFETY: the mounted pad has a parent.
+        let parent = unsafe { pad.superview() }.expect("pad parent");
+        if id == "line" {
+            assert!(
+                !pad.isDescendantOf(&input),
+                "scaled field's pad must be raised"
+            );
+        } else if id == "glass"
+            && let Some(class) = AnyClass::get(c"NSGlassEffectView")
+        {
+            let effect = find(&input, &|v| v.isKindOfClass(class)).expect("glass effect");
+            // SAFETY: the available NSGlassEffectView hosts this input's clipped content.
+            let content: Retained<NSView> = unsafe { msg_send![&*effect, contentView] };
+            assert_eq!(parent, content);
+        } else {
+            assert_eq!(parent, input);
+        }
+    }
 
     let step = |backward: bool, to: &str| {
         tab(&window, backward);
@@ -214,10 +257,10 @@ pub(super) fn run() {
     until("the first stop takes the focus", || {
         focused(&window, &root) == Some("top")
     });
-    for to in ["line", "area", "beside", "after", "top"] {
+    for to in ["plain", "glass", "line", "area", "beside", "after", "top"] {
         step(false, to);
     }
-    for to in ["after", "beside", "area", "line", "top"] {
+    for to in ["after", "beside", "area", "line", "glass", "plain", "top"] {
         step(true, to);
     }
 
