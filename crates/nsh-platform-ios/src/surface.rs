@@ -162,6 +162,12 @@ pub(crate) struct RootViewIvars {
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// The hinge's status as its interaction last said (`UIHingeStatus`;
+    /// `None` before it said anything, or with no hinge in the hierarchy).
+    hinge_status: Cell<Option<isize>>,
+    /// A hinge was in the hierarchy once (`foldable()`): kept, as a window
+    /// moved off the fold or a scene without a hinge says nothing against it.
+    hinge_seen: Cell<bool>,
     /// The embedding app's locale and text size over the system's
     /// ([`Surface::set_host_environment`]).
     host: Cell<nsh_engine::HostEnvironment>,
@@ -417,6 +423,8 @@ impl RootView {
             keyboard: Cell::new((0.0, 250.0)),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            hinge_status: Cell::new(None),
+            hinge_seen: Cell::new(false),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
@@ -531,7 +539,6 @@ impl RootView {
             return;
         };
         let weak = Weak::from_retained(this);
-        let status = Cell::new(None::<isize>);
         let block = RcBlock::new(move |_: NonNull<AnyObject>, update: NonNull<AnyObject>| {
             let Some(view) = weak.load() else { return };
             // SAFETY: `UIHingeInteractionUpdate.hinge` (nullable) and
@@ -542,7 +549,10 @@ impl RootView {
             };
             // The angle changes as the user moves the display: only a new
             // status (closed, partly or fully open) can move the regions.
-            if status.replace(now) != now {
+            if now.is_some() {
+                view.ivars().hinge_seen.set(true);
+            }
+            if view.ivars().hinge_status.replace(now) != now {
                 view.publish_environment();
             }
         });
@@ -554,6 +564,54 @@ impl RootView {
         };
         // SAFETY: a `UIInteraction`, which the view keeps.
         let () = unsafe { msg_send![&**this, addInteraction: &*interaction] };
+    }
+
+    /// How far the display is open (`foldState()`), from the hinge's last
+    /// status: `UIHingeStatus` closed, partly open, fully open; unknown, or
+    /// no hinge at all, is no fold.
+    fn fold_state(&self) -> nsh_core::platform::FoldState {
+        use nsh_core::platform::FoldState;
+        match self.ivars().hinge_status.get() {
+            Some(1) => FoldState::Folded,
+            Some(2) => FoldState::HalfOpen,
+            Some(3) => FoldState::Open,
+            _ => FoldState::None,
+        }
+    }
+
+    /// The interface orientation of the window's scene (`orientation()`),
+    /// not the device's: the scene's effective geometry (iOS 26 on), else
+    /// its `interfaceOrientation`. `Unknown` while the view has no scene.
+    fn orientation(&self) -> nsh_core::platform::Orientation {
+        use nsh_core::platform::Orientation;
+        // SAFETY: `UIView.window`, `UIWindow.windowScene` (both nullable),
+        // `UIWindowScene.effectiveGeometry` (where it responds) and
+        // `interfaceOrientation` on it or on the scene: an `NSInteger` enum.
+        let value: isize = unsafe {
+            let window: Option<Retained<AnyObject>> = msg_send![self, window];
+            let Some(window) = window else {
+                return Orientation::Unknown;
+            };
+            let scene: Option<Retained<AnyObject>> = msg_send![&*window, windowScene];
+            let Some(scene) = scene else {
+                return Orientation::Unknown;
+            };
+            let responds: bool =
+                msg_send![&*scene, respondsToSelector: objc2::sel!(effectiveGeometry)];
+            if responds {
+                let geometry: Retained<AnyObject> = msg_send![&*scene, effectiveGeometry];
+                msg_send![&*geometry, interfaceOrientation]
+            } else {
+                msg_send![&*scene, interfaceOrientation]
+            }
+        };
+        // `UIInterfaceOrientation`: 1 portrait, 2 upside down, 3 landscape
+        // right, 4 landscape left; 0 unknown.
+        match value {
+            1 | 2 => Orientation::Portrait,
+            3 | 4 => Orientation::Landscape,
+            _ => Orientation::Unknown,
+        }
     }
 
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
@@ -583,6 +641,9 @@ impl RootView {
         let mut env = Environment {
             horizontal_size_class: size_class(horizontal),
             vertical_size_class: size_class(vertical),
+            fold_state: self.fold_state(),
+            orientation: self.orientation(),
+            foldable: self.ivars().hinge_seen.get(),
             window: Size::new(Points(size.width as f32), Points(size.height as f32)),
             safe_area: self.safe_area(),
             reserved_regions: self.reserved_regions(),
