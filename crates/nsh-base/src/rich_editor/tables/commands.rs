@@ -678,12 +678,41 @@ pub fn merge_or_split() -> BoxCommand {
 // --- Attributes and headers ------------------------------------------------------------
 
 /// Sets the attribute `name` of the selected cells to `value`
-/// (`setCellAttribute`); does not apply when the selection's cell has it
+/// (`setCellAttribute`); does not apply when every selected cell has it
 /// already.
 pub fn set_cell_attr(name: String, value: Value) -> BoxCommand {
     command(move |state, dispatch| {
         if !is_in_table(state) {
             return false;
+        }
+        let has_value = |node: &Node| {
+            node.attrs()
+                .get(&name)
+                .is_some_and(|v| attr_value_eq(v, &value))
+        };
+        let set = |tr: &mut Transaction, node: &Node, pos: usize| {
+            let mut attrs = node.attrs().clone();
+            attrs.insert(name.clone(), value.clone());
+            let _ = tr.set_node_markup(pos, None, Some(attrs), None);
+        };
+        if let Some(cells) = state.selection().as_custom::<CellSelection>() {
+            let mut any = false;
+            cells.for_each_cell(|node, _| {
+                if !has_value(node) {
+                    any = true;
+                }
+            });
+            if !any {
+                return false;
+            }
+            return with_tr(state, dispatch, |tr| {
+                cells.for_each_cell(|node, pos| {
+                    if !has_value(node) {
+                        set(tr, node, pos);
+                    }
+                });
+                true
+            });
         }
         let Some(cell) = selection_cell(state) else {
             return false;
@@ -691,31 +720,11 @@ pub fn set_cell_attr(name: String, value: Value) -> BoxCommand {
         let Some(node) = cell.node_after() else {
             return false;
         };
-        if node
-            .attrs()
-            .get(&name)
-            .is_some_and(|v| attr_value_eq(v, &value))
-        {
+        if has_value(&node) {
             return false;
         }
         with_tr(state, dispatch, |tr| {
-            let set = |tr: &mut Transaction, node: &Node, pos: usize| {
-                let mut attrs = node.attrs().clone();
-                attrs.insert(name.clone(), value.clone());
-                let _ = tr.set_node_markup(pos, None, Some(attrs), None);
-            };
-            match state.selection().as_custom::<CellSelection>() {
-                Some(cells) => cells.for_each_cell(|node, pos| {
-                    if !node
-                        .attrs()
-                        .get(&name)
-                        .is_some_and(|v| attr_value_eq(v, &value))
-                    {
-                        set(tr, node, pos);
-                    }
-                }),
-                None => set(tr, &node, cell.pos),
-            }
+            set(tr, &node, cell.pos);
             true
         })
     })
@@ -1702,6 +1711,39 @@ mod tests {
         // Already set: nothing to do.
         let pos = in_cell(state.doc(), "a");
         assert!(run_named(&at(state.doc().clone(), pos), "setCellAttribute", args).is_none());
+    }
+
+    #[test]
+    fn set_cell_attr_applies_to_remaining_cells_when_selection_cell_already_matches() {
+        let args = json!({ "name": "colwidth", "value": [50] });
+        // Cover whichever cell `selection_cell` picks (minimum or maximum pos).
+        for seeded_cell in ["a", "d"] {
+            let d = abcd();
+            let pos = in_cell(&d, seeded_cell);
+            let seeded = run_named(&at(d, pos), "setCellAttribute", args.clone()).unwrap();
+
+            for (anchor, head) in [("a", "d"), ("d", "a")] {
+                let sel = cells(seeded.doc().clone(), anchor, head);
+                let cmd = set_cell_attr("colwidth".into(), json!([50]));
+                assert!(
+                    cmd(&sel, None),
+                    "can() must be true when some cells differ (seeded={seeded_cell}, {anchor}->{head})"
+                );
+
+                let updated = run_named(&sel, "setCellAttribute", args.clone()).unwrap();
+                let table = first_table(updated.doc());
+                for row in 0..2 {
+                    for col in 0..2 {
+                        assert_eq!(table.child(row).child(col).attrs()["colwidth"], json!([50]));
+                    }
+                }
+
+                // Once every selected cell already has the value, nothing applies.
+                let all_set = cells(updated.doc().clone(), anchor, head);
+                assert!(!cmd(&all_set, None));
+                assert!(run_named(&all_set, "setCellAttribute", args.clone()).is_none());
+            }
+        }
     }
 
     #[test]
