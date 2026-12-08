@@ -1899,7 +1899,7 @@ pub(crate) struct ContainerIvars {
     glass_content: bool,
     /// `(surface_key, root_id)` remembered while any mouse button press is in
     /// flight on a `glass_content` container, so matching drags and releases
-    /// still reach the root if `glassInteractive` turns off or the glass view
+    /// still reach the root if interactive `glassEffect` turns off or the glass view
     /// (or its popover) detaches mid-press.
     press_root: Cell<Option<(u64, NodeId)>>,
     /// Bitmask of mouse buttons currently held (`1 << 0` left, `1 << 1` right,
@@ -2089,7 +2089,7 @@ impl Container {
     /// Forwards a mouse event directly to the owning root's `pointer` handler
     /// (reusing the exact same path as root `ViewObj` and `PopupHost`) while
     /// pinning the owning root across all held mouse buttons in case
-    /// `glassInteractive` turns off or the glass view (or its popover)
+    /// interactive `glassEffect` turns off or the glass view (or its popover)
     /// detaches mid-press.
     fn route_pointer(&self, event: &NSEvent, inherited: impl FnOnce()) {
         if !self.ivars().glass_content {

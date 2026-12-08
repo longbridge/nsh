@@ -4,7 +4,7 @@
 //! view in process (the scripts' screenshots), where glass hid it and a
 //! blur veiled it.
 //!
-//! Also checks `glassInteractive` on macOS 27+: content hosting for
+//! Also checks interactive `glassEffect` on macOS 27+: content hosting for
 //! `overflow: visible`, real AppKit hit testing and single-callback presses on
 //! children and empty padding, drag-out cancellation, Tab/Shift+Tab and Space
 //! activation, runtime toggles and material switches, multi-button mid-press
@@ -62,12 +62,12 @@ fn pill(id: &'static str, glass: bool, label: &'static str) -> AnyElement {
                 1 => style.overflow_hidden(),
                 2 => style.overflow_hidden().glass_effect(GlassEffect::None),
                 3 => style.overflow_hidden(),
-                4 => style.glass_interactive(true),
-                5 => style.overflow_hidden().glass_interactive(true),
-                6 => style
-                    .glass_effect(GlassEffect::None)
-                    .glass_interactive(true),
-                7 => style.glass_interactive(true),
+                4 => style.glass_effect(GlassEffect::Regular.interactive()),
+                5 => style
+                    .overflow_hidden()
+                    .glass_effect(GlassEffect::Regular.interactive()),
+                6 => style.glass_effect(GlassEffect::None.interactive()),
+                7 => style.glass_effect(GlassEffect::Regular.interactive()),
                 _ => style,
             })
             .macos_backdrop(move || matches!(mode.get(), 3 | 7).then(Default::default))
@@ -138,8 +138,7 @@ fn Pills() -> impl IntoElement {
                         .rounded(px(18.0))
                         .items_center()
                         .justify_center()
-                        .glass_effect(GlassEffect::Regular)
-                        .glass_interactive(true)
+                        .glass_effect(GlassEffect::Regular.interactive())
                         .backdrop_blur(20.0)
                         .on_press_down(move || {
                             if CLOSE_POP_ON_DOWN.load(Ordering::Relaxed) {
@@ -602,7 +601,7 @@ pub(super) fn run() {
             assert_eq!(GLASS_PRESSES.load(Ordering::Relaxed), 3);
 
             // Multi-button mid-press detach: hold Left on interactive glass,
-            // turn off glassInteractive (detaching `content`), press+release
+            // turn off interactive glass (detaching `content`), press+release
             // Right on `content`, then release Left -> left press still ends
             // cleanly and does not stick.
             let ups_before = GLASS_PRESS_UPS.load(Ordering::Relaxed);
@@ -640,7 +639,7 @@ pub(super) fn run() {
             wait_sibling(0, true);
 
             // Already-clipped glass (overflow: hidden) reuses NSGlassEffectView
-            // and contentView in place while toggling glassInteractive.
+            // and contentView in place while toggling interactive glass.
             let (_, clipped_glass, clipped_content) = wait_hosted(1, false);
             for (mode, want_interactive) in [(5u8, true), (1u8, false)] {
                 let (host, glass, content) = wait_hosted(mode, want_interactive);

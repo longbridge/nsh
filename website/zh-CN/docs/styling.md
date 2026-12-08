@@ -272,7 +272,6 @@ view()
 | `backdropFilter` | 作用于视图背后内容的滤镜：`"blur(10px)"`（毛玻璃） | `.backdrop_blur(px(10.0))`、`.backdrop_saturate(n)` 等 |
 | `glassEffect` | `"regular"` 或 `"clear"`，在 iOS 26、macOS 26 及更高版本绘制 Apple 的 Liquid Glass；`"none"`（默认值）使用 `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
 | `glassTintColor` | 在 iOS 26 和 macOS 26 上，玻璃材质染上的颜色；`null`（默认值）恢复系统默认 | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
-| `glassInteractive` | `true` 让 Liquid Glass 在 macOS 27 及更高版本上响应按压（膨胀与指针高光），并按玻璃形状裁剪内容；`false`（默认值）保持静态玻璃 | `.glass_interactive(true)` |
 | `mixBlendMode` | 视图与其背后内容的混合方式：`"multiply"`、`"screen"`、`"overlay"` 等 | `.mix_blend_mode(BlendMode::Multiply)` |
 
 ```tsx tabs
@@ -331,6 +330,25 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 仍然会透出窗口在它背后的内容。类名 `glass`、`glass-clear` 和 `glass-none` 设置 `glassEffect`（`"regular"`、
 `"clear"`、`"none"`）。面板背景保持透明或轻微半透明：不透明的填充画在玻璃之上，会把玻璃遮住。
 
+在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 macOS 27 及更高版本上响应按压：按住时向外扩展，高光随指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
+
+```tsx tabs
+<View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
+  <Text>分享</Text>
+</View>
+```
+
+```rust tabs
+view()
+    .h(px(36.0))
+    .px(px(18.0))
+    .rounded(px(18.0))
+    .backdrop_blur(px(20.0))
+    .glass_effect(GlassEffect::Regular.interactive())
+    .on_press(on_action)
+    .child(text("分享"))
+```
+
 ```tsx
 <Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
   <Text>已与 3 人共享</Text>
@@ -351,36 +369,6 @@ tint.set(Some(AdaptiveColor::rgb(0x5080ff, 0x5080ff)));
 
 ```tsx
 <View style={{ height: 80, borderRadius: 16, backdropFilter: "blur(12px)", glassEffect: "regular", glassTintColor: "rgba(255, 210, 120, 0.35)" }} />
-```
-
-在 macOS 27 及更高版本的 `glassEffect` 控件上设置 `glassInteractive: true`，按住时玻璃会向外扩展，高光随指针移动。玻璃会按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。已有的裁剪边界和各角独立的圆角遮罩会限制可见的外扩范围。默认值为 `false`，保留视图原有的溢出行为。Rust 的 `.glass_interactive(...)` 接受 `bool` 或响应式 `Signal<bool>`。
-
-```tsx tabs
-<View
-  onPress={onAction}
-  style={{
-    height: 36,
-    paddingHorizontal: 18,
-    borderRadius: 18,
-    backdropFilter: "blur(20px)",
-    glassEffect: "regular",
-    glassInteractive: true,
-  }}
->
-  <Text>分享</Text>
-</View>
-```
-
-```rust tabs
-view()
-    .h(px(36.0))
-    .px(px(18.0))
-    .rounded(px(18.0))
-    .backdrop_blur(px(20.0))
-    .glass_effect(GlassEffect::Regular)
-    .glass_interactive(true)
-    .on_press(on_action)
-    .child(text("分享"))
 ```
 
 在 macOS 上，`macos={{ backdrop: { material, blending, state } }}` 选择独立的 `NSVisualEffectView` 材质，不需要模糊滤镜。`material` 可取 `"titlebar"`、`"selection"`、`"menu"`、`"popover"`（默认）、`"sidebar"`、`"headerView"`、`"sheet"`、`"windowBackground"`、`"hudWindow"`、`"fullScreenUI"`、`"toolTip"`、`"contentBackground"`、`"underWindowBackground"` 或 `"underPageBackground"`；`blending` 为 `"withinWindow"`（默认）或 `"behindWindow"`；`state` 为 `"followsWindowActiveState"`、`"active"`（默认）或 `"inactive"`。显式背景优先于 `glassEffect` 和 `backdropFilter`；不设置时，macOS 26 及更高版本使用玻璃，其他版本使用模糊。Rust 使用 `.macos_backdrop(backdrop)`，该结构体标注了 `#[non_exhaustive]`：从 `MacOsBackdrop::default()` 开始，再设置 `material`、`blending` 和 `state`；`None`（默认）保留回退行为。`"behindWindow"` 只有在透明窗口中才能显示窗口背后的内容。窗口属性可以请求透明；自定义 Rust 宿主也可以用 `AppOptions { transparent: true, .. }` 提供初始默认值，显式主窗口属性及后续窗口更新优先。标准宿主默认不透明，视图的混合方式本身不会改变窗口透明度。嵌入的 `AppView` 由宿主窗口决定。
@@ -566,7 +554,6 @@ view()
 | `borderCurve` | | `"continuous"`：与边平滑衔接的圆角，与系统自身的圆角一致（Apple 的连续圆角） |
 | `glassEffect` | | 在 iOS 26 和 macOS 26 上于视图背后绘制 Apple 的 Liquid Glass，其他平台使用 `backdropFilter` |
 | `glassTintColor` | | 该玻璃在 iOS 26 和 macOS 26 上的染色；`null` 恢复原生默认值 |
-| `glassInteractive` | | 在 macOS 27 及更高版本上启用互动 Liquid Glass（按压膨胀与高光，并按玻璃形状裁剪内容）；默认 `false` |
 | `writingDirection` | | 文字的基础方向：`"auto"`（默认，按内容判断，与平台自带的文字控件一致）、`"ltr"` 或 `"rtl"`；布局方向由 `direction` 设置 |
 | `textAlignVertical` | | 文字比 `<Text>` 的框矮时的位置：`"top"`（默认）、`"center"` 或 `"bottom"` |
 | `textAlign: "auto"` | | 文字的自然一侧，由其方向决定（默认） |

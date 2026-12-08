@@ -10555,12 +10555,12 @@ fn glass_interactive_updates_and_resets_without_losing_glass() {
     );
     c.commit();
     let style = |interactive: Option<bool>| {
-        let mut props = vec![
+        let mut props = [
             ("backdropFilter", StyleValue::Str("blur(12px)")),
             ("glassEffect", StyleValue::Str("regular")),
         ];
-        if let Some(interactive) = interactive {
-            props.push(("glassInteractive", StyleValue::Bool(interactive)));
+        if interactive == Some(true) {
+            props[1] = ("glassEffect", StyleValue::Str("regular interactive"));
         }
         style_op(2, &props)
     };
@@ -10587,7 +10587,7 @@ fn glass_interactive_updates_and_resets_without_losing_glass() {
             .unwrap()
             .glass_interactive
     );
-    // Removing the key resets it to false; the glass and blur effects stay.
+    // Back to the plain material: no longer interactive; glass and blur stay.
     c.apply(style(None)).unwrap();
     let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
     assert!(!mounted.glass_interactive);
@@ -29494,39 +29494,6 @@ mod views {
                     [crate::Filter::Blur(px(12.0))]
                 );
             }
-        }
-    }
-
-    #[component]
-    fn ReactiveGlassInteractive() -> impl IntoElement {
-        let interactive = signal(false);
-        view()
-            .size_10()
-            .glass_effect(crate::GlassEffect::Regular)
-            .backdrop_blur(px(12.0))
-            .glass_interactive(true)
-            .glass_interactive(interactive)
-            .on_press(move |_: &()| interactive.set(!interactive.get()))
-    }
-
-    #[test]
-    fn reactive_glass_interactive_toggles_without_losing_glass() {
-        let mut c = core();
-        c.mount_root(&Root::new::<ReactiveGlassInteractive>(|| ()));
-        let mut batch = c.commit().unwrap();
-        let host = root_host(&batch);
-        for (step, expected) in [false, true, false].into_iter().enumerate() {
-            if step != 0 {
-                assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
-                batch = c.commit().unwrap();
-            }
-            let style = view_style_of(&batch, host).unwrap();
-            assert_eq!(style.glass_interactive, expected, "step={step}");
-            assert_eq!(style.glass_effect, crate::GlassEffect::Regular);
-            assert_eq!(
-                style.effects.as_ref().unwrap().backdrop_filters,
-                [crate::Filter::Blur(px(12.0))]
-            );
         }
     }
 

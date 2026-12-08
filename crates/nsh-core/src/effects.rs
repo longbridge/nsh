@@ -1109,6 +1109,60 @@ impl GlassEffect {
             _ => return None,
         })
     }
+
+    /// This glass, reacting to presses (`"regular interactive"`): the native
+    /// material swells and highlights under the pointer on macOS 27 and
+    /// later, as SwiftUI's `Glass.interactive()`. Interactive glass clips its
+    /// content to the glass shape regardless of `overflow`. No effect on
+    /// earlier systems and other platforms, nor on [`GlassEffect::None`].
+    pub fn interactive(self) -> Glass {
+        Glass {
+            effect: self,
+            interactive: true,
+        }
+    }
+}
+
+/// A [`GlassEffect`] and whether it reacts to presses: the value of the
+/// `glassEffect` style (`"regular"`, `"clear interactive"`, ...). A plain
+/// [`GlassEffect`] converts into a non-interactive one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Glass {
+    /// The material.
+    pub effect: GlassEffect,
+    /// Whether the material reacts to presses ([`GlassEffect::interactive`]).
+    pub interactive: bool,
+}
+
+impl From<GlassEffect> for Glass {
+    fn from(effect: GlassEffect) -> Glass {
+        Glass {
+            effect,
+            interactive: false,
+        }
+    }
+}
+
+impl Glass {
+    /// Parses a `glassEffect` value: a material name, optionally followed by
+    /// `interactive` (`"regular interactive"`). `"none interactive"` is
+    /// rejected, as there is no glass to react.
+    pub fn parse(s: &str) -> Option<Glass> {
+        let mut words = s.split_ascii_whitespace();
+        let effect = GlassEffect::parse(words.next()?)?;
+        let interactive = match words.next() {
+            None => false,
+            Some("interactive") if effect != GlassEffect::None => true,
+            Some(_) => return None,
+        };
+        if words.next().is_some() {
+            return None;
+        }
+        Some(Glass {
+            effect,
+            interactive,
+        })
+    }
 }
 
 /// `mixBlendMode`: how the view composites with what is behind it.

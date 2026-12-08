@@ -410,7 +410,7 @@ Not supported, or different:
 - **`brightness()`** above 1 is not drawn. **`mixBlendMode`** and **backdrops** are drawn by Core Animation:
   `mixBlendMode` as the view layer's compositing filter, `macos={{ backdrop: { material, blending, state } }}` as an
   `NSVisualEffectView` below the view (any AppKit material and state, whether or not a `backdropFilter` is set), and
-  `glassTintColor` as `glassEffect`'s tint on macOS 26, and `glassInteractive` as interactive Liquid Glass
+  `glassTintColor` as `glassEffect`'s tint on macOS 26, and `glassEffect: "regular interactive"` as interactive Liquid Glass
   (`NSGlassEffectView.effectIsInteractive`, clipping content to the glass shape) on macOS 27 and later; before macOS 26 the blur stands in for glass. These are
   compositor effects: the test agent's composited screenshots show them, but its in-process fallback cannot.
   A `behindWindow` material shows the desktop only through a see-through window, requested by window attributes

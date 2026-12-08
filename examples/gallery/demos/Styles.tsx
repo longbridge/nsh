@@ -115,7 +115,7 @@ function Corners() {
 
 /**
  * Liquid Glass (`glassEffect`) side by side: default static glass vs interactive
- * glass (`glassInteractive`, macOS 27+) in matching pill and round controls,
+ * glass (`glassEffect: "regular interactive"`, macOS 27+) in matching pill and round controls,
  * showing pressed, dragged-off and released states in the same card.
  */
 function LiquidGlass() {
@@ -130,8 +130,7 @@ function LiquidGlass() {
     alignItems: "center",
     justifyContent: "center",
     backdropFilter: "blur(20px)",
-    glassEffect: "regular",
-    glassInteractive: isInteractive,
+    glassEffect: isInteractive ? "regular interactive" : "regular",
     backgroundColor: isDark() ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.18)",
   });
 
@@ -183,7 +182,7 @@ function LiquidGlass() {
     <Card
       icon="spark"
       title="Liquid Glass"
-      subtitle="glassEffect · glassInteractive"
+      subtitle="glassEffect · interactive"
       right={<LabeledToggle label="Interactive" value={interactive()} onChange={(v) => interactive.set(v)} />}
     >
       <View
@@ -212,7 +211,7 @@ function LiquidGlass() {
       </View>
       <Caption
         label={state()}
-        note={<Text style={{ fontFamily: mono }}>{interactive() ? "glassInteractive: true" : "glassInteractive: false"}</Text>}
+        note={<Text style={{ fontFamily: mono }}>{interactive() ? 'glassEffect: "regular interactive"' : 'glassEffect: "regular"'}</Text>}
       />
     </Card>
   );

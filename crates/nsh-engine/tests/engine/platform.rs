@@ -1089,9 +1089,8 @@ mount(
       macos={{ backdrop: { material: "sidebar", blending: "behindWindow", state: "inactive" } }}
       style={{
         backdropFilter: "blur(20px)",
-        glassEffect: "regular",
+        glassEffect: "regular interactive",
         glassTintColor: "#ff0000",
-        glassInteractive: true,
       }}
     >
       <View macos={{ backdrop: { material: "popover" } }} />

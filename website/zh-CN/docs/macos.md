@@ -327,7 +327,7 @@ Return 不会提交。`onKeyPress` 报告的内容与 React Native 一致：输�
 - **`brightness()`** 大于 1 不绘制。**`mixBlendMode`** 和**背景材质**由 Core Animation 绘制：
   `mixBlendMode` 是视图图层的合成滤镜，`macos={{ backdrop: { material, blending, state } }}` 是视图下方的
   `NSVisualEffectView`（任意 AppKit 材质和状态，无论是否设置了 `backdropFilter`），`glassTintColor` 是 macOS 26 上
-  `glassEffect` 的着色，`glassInteractive` 在 macOS 27 及更高版本上启用互动 Liquid Glass（`NSGlassEffectView.effectIsInteractive`，并按玻璃形状裁剪内容）；macOS 26 之前由模糊代替玻璃。测试代理的合成器截图可以显示这些效果，进程内截图回退则不能。
+  `glassEffect` 的着色，`glassEffect: "regular interactive"` 在 macOS 27 及更高版本上启用互动 Liquid Glass（`NSGlassEffectView.effectIsInteractive`，并按玻璃形状裁剪内容）；macOS 26 之前由模糊代替玻璃。测试代理的合成器截图可以显示这些效果，进程内截图回退则不能。
   窗口属性或自定义宿主的 `AppOptions::transparent` 可以请求透明窗口；视图的 `behindWindow` 材质只有在窗口透明时才能显示桌面，本身不会改变窗口透明度。
 - **输入框**：内容类型与自动填充、键盘类型、自动大写；输入辅助视图从不显示（没有软键盘），`keyboardShouldPersistTaps` 被忽略。
 - **`WebView` 的 `scrollable={false}`** 让鼠标滚轮和触控板不再滚动页面，而是像 iOS 上一样滚动它外面的应用滚动视图。

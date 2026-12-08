@@ -3201,10 +3201,14 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere.
-    fn glass_effect(mut self, glass: crate::GlassEffect) -> Self {
-        self.style()
-            .value(StyleKey::GlassEffect, PropertyValue::GlassEffect(glass));
+    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
+    /// on macOS 27 and later (`"regular interactive"`).
+    fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
+        self.style().value(
+            StyleKey::GlassEffect,
+            PropertyValue::GlassEffect(glass.into()),
+        );
         self
     }
 
@@ -3217,19 +3221,6 @@ pub trait Styled: Sized {
             .bind_value(color, |s, color: Option<AdaptiveColor>| match color {
                 Some(color) => s.color(&[StyleKey::GlassTintColor], color),
                 None => s.value(StyleKey::GlassTintColor, PropertyValue::Color(None)),
-            });
-        self
-    }
-
-    /// Lets the native Liquid Glass (`glassEffect`) react to presses on
-    /// macOS 27 and later (`glassInteractive`). Interactive glass clips its
-    /// content to the glass shape regardless of `overflow`. Defaults to
-    /// `false`. Has no effect without `glassEffect` or on earlier systems and
-    /// other platforms.
-    fn glass_interactive(mut self, interactive: impl IntoReactive<bool>) -> Self {
-        self.style()
-            .bind_value(interactive, |s, interactive: bool| {
-                s.value(StyleKey::GlassInteractive, PropertyValue::Bool(interactive));
             });
         self
     }

@@ -740,15 +740,15 @@ password required right after sleep) to run tests that way.
   that AppKit material, blending and state (AppKit's own roles: titlebar … underPageBackground; defaults popover,
   withinWindow, active), whether or not a `backdropFilter` blur is set. Without it, `glassEffect` puts an
   `NSGlassEffectView` there on macOS 26 and later (looked up at run time, `setStyle:` regular / clear,
-  `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter, and `glassInteractive` as its `effectIsInteractive` via `setEffectIsInteractive:` on macOS 27 and later); before,
+  `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter, and `glassEffect`'s `interactive` as its `effectIsInteractive` via `setEffectIsInteractive:` on macOS 27 and later); before,
   the `backdropFilter: blur()` blur stands in (an `NSVisualEffectView` with the popover material and withinWindow
   blending, whose radius AppKit picks, or a radius-exact `PlainBlur` under a mask), and glass alone draws
-  nothing. When `ViewState::clips()` is true, or when supported interactive glass (`glassInteractive` on macOS 27+) is active, AppKit's glass `contentView` holds NSH's painting and subviews, including any
+  nothing. When `ViewState::clips()` is true, or when supported interactive glass (`"regular interactive"` on macOS 27+) is active, AppKit's glass `contentView` holds NSH's painting and subviews, including any
   scrolling or clipping container, and clips them to the glass shape regardless of `overflow`. Interactive glass with
   uniform corners can swell beyond its resting frame. The host still clips oversized glass during layout animations
   and keeps its shape mask for asymmetric corners.
   For static clipped glass, the host's hit test passes through empty glass and accepts mounted descendants; for active interactive glass, `root_hit` (and `PopupHost::hit`) returns the glass `contentView` container for primary mouse hits (both children and padding, leaving scrolls and gestures on the root) so AppKit drives the native press swell and pointer highlight while the container forwards pointer events once to the enclosing root or popup host. Non-interactive overflow-visible glass keeps its content
-  above the effect as siblings so descendants can paint beyond its rounded shape; disabling `glassInteractive` or switching materials restores the original hierarchy. A material
+  above the effect as siblings so descendants can paint beyond its rounded shape; dropping `interactive` or switching materials restores the original hierarchy. A material
   blending `behindWindow` shows what is behind the window only where the window is nonopaque:
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;

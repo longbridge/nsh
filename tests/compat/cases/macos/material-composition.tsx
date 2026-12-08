@@ -7,7 +7,7 @@ export default function MaterialComposition() {
     state: "followsWindowActiveState",
   });
   const tint = signal<string | undefined>("#ff000080");
-  const interactive = signal<boolean | undefined>(false);
+  const interactive = signal(false);
   const wide = signal(false);
   return (
     <View style={{ paddingTop: 64 }}>
@@ -19,9 +19,8 @@ export default function MaterialComposition() {
           width: wide() ? 160 : 120,
           height: 32,
           backdropFilter: "blur(10px)",
-          glassEffect: "regular",
+          glassEffect: interactive() ? "regular interactive" : "regular",
           glassTintColor: tint(),
-          glassInteractive: interactive(),
           mixBlendMode: "color",
         }}
       />
@@ -34,7 +33,6 @@ export default function MaterialComposition() {
       <View testID="tint-clear" onPress={() => tint.set(undefined)}><Text>Clear tint</Text></View>
       <View testID="interactive-on" onPress={() => interactive.set(true)}><Text>Interactive on</Text></View>
       <View testID="interactive-off" onPress={() => interactive.set(false)}><Text>Interactive off</Text></View>
-      <View testID="interactive-clear" onPress={() => interactive.set(undefined)}><Text>Interactive clear</Text></View>
     </View>
   );
 }
