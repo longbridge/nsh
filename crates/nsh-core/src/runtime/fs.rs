@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::access::{in_root, resolved};
+use crate::access::{fs_roots, in_root, resolved};
 use crate::{
     access::{inside, lexical},
     element::{
@@ -646,9 +646,9 @@ fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
             let real = folder.join(&name);
             let hosted = access.granted.as_ref().is_none_or(|host| {
                 let roots_of = sys.locals.get::<Roots>();
-                host.fs.read.iter().any(|r| {
+                fs_roots(&host.fs.read).any(|r| {
                     roots_of
-                        .get(sys, r)
+                        .get(sys, &r)
                         .is_some_and(|root| in_root(&real, &root).is_some())
                 })
             });
@@ -673,11 +673,13 @@ fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
         let requested = requested_path(sys, path, &data)?;
         let host: Option<Vec<(PathBuf, PathBuf)>> = access.granted.as_ref().map(|host| {
             let grants = if write { &host.fs.write } else { &host.fs.read };
-            grants.iter().filter_map(|r| roots_of.get(sys, r)).collect()
+            fs_roots(grants)
+                .filter_map(|r| roots_of.get(sys, &r))
+                .collect()
         });
         let mut within = Vec::new();
-        for raw in roots {
-            let Some(root) = roots_of.get(sys, raw) else {
+        for raw in fs_roots(roots) {
+            let Some(root) = roots_of.get(sys, &raw) else {
                 continue;
             };
             let candidate = if requested.is_absolute() {

@@ -345,6 +345,52 @@ impl TrustedPaths {
     }
 }
 
+/// `roots` as the platform reads them: on Windows, whose paths start at a
+/// drive, `"/"` is every local drive (`C:\`, `D:\`, ...; not network
+/// ones), so one manifest grants the whole file system everywhere (#4851).
+/// Each other root is itself.
+pub(crate) fn fs_roots(roots: &[String]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    roots.iter().flat_map(|root| {
+        let drives = if cfg!(windows) && root == "/" {
+            local_drives()
+        } else {
+            Vec::new()
+        };
+        let own = drives
+            .is_empty()
+            .then_some(std::borrow::Cow::Borrowed(root.as_str()));
+        own.into_iter()
+            .chain(drives.into_iter().map(std::borrow::Cow::Owned))
+    })
+}
+
+/// The roots of this machine's local drives (`C:\`, ...): fixed,
+/// removable and optical ones, never a mapped network share.
+#[cfg(windows)]
+fn local_drives() -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM; never DRIVE_REMOTE (4),
+    // DRIVE_RAMDISK is 6.
+    const LOCAL: [u32; 4] = [2, 3, 5, 6];
+    // SAFETY: no arguments; a bit mask of the drive letters in use.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated root path.
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            LOCAL.contains(&kind)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn local_drives() -> Vec<String> {
+    Vec::new()
+}
+
 /// `path` without `.` and `..`, resolved by its text.
 pub(crate) fn lexical(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -458,12 +504,9 @@ impl MediaFiles {
             }
             let data = data_dir.map(Path::to_path_buf).unwrap_or_default();
             let roots = |grants: &Capabilities| {
-                grants
-                    .fs
-                    .read
-                    .iter()
+                fs_roots(&grants.fs.read)
                     .filter_map(|root| {
-                        let expanded = lexical(&paths.resolve_root(root, &data).ok()?);
+                        let expanded = lexical(&paths.resolve_root(&root, &data).ok()?);
                         let canonical = resolved(&expanded).ok()?;
                         Some((expanded, canonical))
                     })
@@ -2326,9 +2369,9 @@ impl Access {
         let resolved = resolved_path(&requested).map_err(FileRefusal::Invalid)?;
         let allowed = self.each(|c| {
             let roots = if write { &c.fs.write } else { &c.fs.read };
-            roots.iter().any(|root| {
+            fs_roots(roots).any(|root| {
                 paths
-                    .resolve_root(root, data_dir)
+                    .resolve_root(&root, data_dir)
                     .and_then(|r| resolved_path(&r))
                     .is_ok_and(|root| resolved.starts_with(root))
             })
@@ -2794,6 +2837,32 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slash_is_every_local_drive_on_windows() {
+        use super::{TrustedPaths, inside};
+        use std::path::Path;
+        let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
+        let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
+        if cfg!(windows) {
+            assert!(got.iter().any(|r| r == "C:\\"), "{got:?}");
+            assert!(!got.iter().any(|r| r == "/"), "{got:?}");
+            let paths = TrustedPaths::default();
+            let read = |file: &str| {
+                got.iter().any(|root| {
+                    paths
+                        .resolve_root(root, Path::new("C:\\data"))
+                        .is_ok_and(|r| inside(Path::new(file), &r).is_some())
+                })
+            };
+            assert!(read("C:\\Windows\\win.ini"));
+            assert!(read("c:\\users\\a\\f.txt"));
+            assert!(!read("\\\\srv\\share\\f"));
+        } else {
+            assert_eq!(got, roots);
+        }
+        assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
