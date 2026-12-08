@@ -339,13 +339,22 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
         .style_when(has_notes, |s| s.h_full())
         .bg(move || theme().background)
         .child(
-            title_bar().h(px(32.0)).items_center().child(
-                text("Software Update")
-                    .flex_1()
-                    .text_center()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().muted_foreground),
+            // The title is centered on the whole window, as a system bar's
+            // is: laid out in the bar's row it would center in what the
+            // traffic lights' inset leaves, off to the right.
+            title_bar().h(px(32.0)).relative().child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text("Software Update")
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    ),
             ),
         )
         .child(
@@ -359,10 +368,13 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                     view()
                         .gap(px(2.0))
                         .child(
+                            // Secondary, as the line under it: the bar
+                            // already says what the window is, and a bold
+                            // headline in full contrast outshouts the notes.
                             text(title)
-                                .text_base()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().foreground),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().muted_foreground),
                         )
                         .child(
                             text(subtitle)
@@ -370,10 +382,11 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                                 .text_color(move || theme().muted_foreground),
                         ),
                 )
-                .child(match notes {
-                    // The notes take what the rest leaves, under no label of
-                    // their own: the box says what it is.
-                    Some(notes) => scroll()
+                // The notes take what the rest leaves, under no label of
+                // their own: the box says what it is. Without notes nothing
+                // stands in their place, not even an empty row in the gaps.
+                .children(notes.map(|notes| {
+                    scroll()
                         .flex_1()
                         .min_h(px(0.0))
                         .border_1()
@@ -391,9 +404,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                                 .text_sm()
                                 .text_color(move || theme().card_foreground),
                         )
-                        .into_element(),
-                    None => view().into_element(),
-                })
+                }))
                 // A choice for the next updates: asked with this one, not
                 // while it downloads or installs.
                 .child(when(move || can_install && stage.get() == Stage::Ask, {
