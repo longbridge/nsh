@@ -304,7 +304,7 @@ impl Editor {
     /// text view while editing, the field's own value otherwise.
     fn apply_spacing(
         &self,
-        spacing: Points,
+        spacing: Option<Points>,
         color: &NSColor,
         locale: Option<nsh_core::platform::Locale>,
     ) {
@@ -430,7 +430,7 @@ pub(crate) struct InputState {
     /// A value from JS (text, count) that came during a composition,
     /// applied when it ends.
     pending_value: RefCell<Option<(String, u32)>>,
-    /// A locale update arrived during an IME composition and is deferred until
+    /// A locale or kern update arrived during an IME composition and is deferred until
     /// the composition ends so storage/typing attributes are not rewritten over
     /// marked text.
     pending_locale: Cell<bool>,
@@ -604,7 +604,7 @@ impl Ctx {
             if input.pending_locale.replace(false) {
                 let config = input.config.borrow();
                 let locale = config.locale;
-                let spacing = config.style.letter_spacing;
+                let spacing = input_kern(&config.style);
                 drop(config);
                 let color = input.text_color();
                 input.editor.borrow().apply_spacing(spacing, &color, locale);
@@ -813,7 +813,7 @@ impl Ctx {
             // its letter spacing has to be put back for the idle field.
             if let Editor::Line { field, .. } = &*input.editor.borrow() {
                 let config = input.config.borrow();
-                let spacing = config.style.letter_spacing;
+                let spacing = input_kern(&config.style);
                 let locale = config.locale;
                 let hint = input.pending_placeholder.replace(false).then(|| {
                     placeholder(
@@ -3116,7 +3116,7 @@ impl InputState {
         editor.set_text(text);
         // A new string loses the attributes its editor drew with.
         let config = self.config.borrow();
-        let spacing = config.style.letter_spacing;
+        let spacing = input_kern(&config.style);
         let locale = config.locale;
         drop(config);
         let color = self.text_color();
@@ -3228,7 +3228,7 @@ impl InputState {
         // SAFETY: the field editor's own text storage (an assign property),
         // used only during this call.
         let storage = unsafe { view.textStorage() };
-        apply_kern(&view, storage.as_deref(), config.style.letter_spacing);
+        apply_kern(&view, storage.as_deref(), input_kern(&config.style));
         apply_text_locale(&view, storage.as_deref(), config.locale);
         Some(view)
     }
@@ -3765,14 +3765,14 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
                     // SAFETY: the field editor's own text storage (an assign
                     // property), used only during this call.
                     let storage = unsafe { view.textStorage() };
-                    apply_kern(view, storage.as_deref(), config.style.letter_spacing);
+                    apply_kern(view, storage.as_deref(), input_kern(&config.style));
                     let applied = apply_text_locale(view, storage.as_deref(), config.locale);
                     input.pending_locale.set(!applied);
                 }
             } else {
                 input.pending_locale.set(false);
             }
-            apply_field_text(field, &color, config.style.letter_spacing, config.locale);
+            apply_field_text(field, &color, input_kern(&config.style), config.locale);
         }
         Editor::Area {
             scroller,
@@ -3814,7 +3814,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
                 correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
             );
             apply_paragraph(text, storage, &style);
-            apply_kern(text, Some(storage), config.style.letter_spacing);
+            apply_kern(text, Some(storage), input_kern(&config.style));
             let applied = apply_text_locale(text, Some(storage), config.locale);
             input.pending_locale.set(!applied);
             // The space above the first line and below the last.
@@ -3829,7 +3829,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
                 &NSString::from_str(&config.placeholder),
                 &font,
                 &placeholder_color,
-                config.style.letter_spacing,
+                input_kern(&config.style),
                 config.locale,
             );
             label.setAttributedStringValue(&hint);
@@ -4026,17 +4026,27 @@ fn paragraph(
     style
 }
 
-/// The kern attribute of `spacing`, or `None` for the font's own kerning. A
-/// zero kern would turn kerning off, so a reset removes the attribute.
-fn kern(spacing: Points) -> Option<Retained<NSNumber>> {
-    (spacing.0 != 0.0).then(|| NSNumber::new_f64(spacing.0 as f64))
+/// Like the CoreText paragraph engine, keep explicit letter spacing, and
+/// distinguish disabling automatic kerning from removing the attribute.
+fn input_kern(style: &nsh_core::ResolvedTextStyle) -> Option<Points> {
+    (style.letter_spacing != Points::ZERO || style.font_feature_settings.get(*b"kern") == Some(0))
+        .then_some(style.letter_spacing)
+}
+
+fn kern(spacing: Option<Points>) -> Option<Retained<NSNumber>> {
+    spacing.map(|spacing| NSNumber::new_f64(spacing.0 as f64))
 }
 
 /// Applies the input's letter spacing to a text view's typing attributes and,
 /// when given, its existing text (`apply_storage_kern`). Like the paragraph
 /// style, `setFont:` alone does not kern what is typed into a field editor or
 /// text view.
-fn apply_kern(text: &NSTextView, storage: Option<&NSTextStorage>, spacing: Points) {
+fn apply_kern(text: &NSTextView, storage: Option<&NSTextStorage>, spacing: Option<Points>) {
+    // The locale update shares this deferral and reapplies both attributes
+    // when composition ends. Never rewrite marked text.
+    if text.hasMarkedText() && text.markedRange().length > 0 {
+        return;
+    }
     let value = kern(spacing);
     // SAFETY: `NSKernAttributeName` is an immutable AppKit attribute key.
     let current = text
@@ -4064,7 +4074,7 @@ fn apply_kern(text: &NSTextView, storage: Option<&NSTextStorage>, spacing: Point
     }
 }
 
-fn apply_storage_kern(storage: &NSTextStorage, range: NSRange, spacing: Points) {
+fn apply_storage_kern(storage: &NSTextStorage, range: NSRange, spacing: Option<Points>) {
     if range.length == 0 {
         return;
     }
@@ -4089,7 +4099,7 @@ fn apply_storage_kern(storage: &NSTextStorage, range: NSRange, spacing: Points) 
                 }
             }
             None => {
-                if current.is_some() {
+                if effective != range || current.is_some() {
                     storage.removeAttribute_range(NSKernAttributeName, range);
                 }
             }
@@ -4221,11 +4231,11 @@ fn apply_storage_locale(
 }
 
 /// AppKit text attributes of `font` and `color`, with the tracking of
-/// `spacing` when it is not zero and `NSLanguage` when `locale` is set.
+/// `spacing` when it is set and `NSLanguage` when `locale` is set.
 fn text_attributes(
     font: &NSFont,
     color: &NSColor,
-    spacing: Points,
+    spacing: Option<Points>,
     locale: Option<nsh_core::platform::Locale>,
 ) -> Retained<NSMutableDictionary<NSAttributedStringKey, AnyObject>> {
     let attributes = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
@@ -4251,7 +4261,7 @@ fn attributed_text(
     string: &NSString,
     font: &NSFont,
     color: &NSColor,
-    spacing: Points,
+    spacing: Option<Points>,
     locale: Option<nsh_core::platform::Locale>,
 ) -> Retained<NSAttributedString> {
     let attributes = text_attributes(font, color, spacing, locale);
@@ -4274,7 +4284,7 @@ fn attributed_text(
 fn apply_field_text(
     field: &NSTextField,
     color: &NSColor,
-    spacing: Points,
+    spacing: Option<Points>,
     locale: Option<nsh_core::platform::Locale>,
 ) {
     if field.currentEditor().is_some() {
@@ -4333,7 +4343,7 @@ fn placeholder(
     // wrapping would push an overflowing word onto a hidden second line,
     // so the placeholder would change on every focus change.
     paragraph.setLineBreakMode(NSLineBreakMode::ByClipping);
-    let attributes = text_attributes(font, &color, config.style.letter_spacing, config.locale);
+    let attributes = text_attributes(font, &color, input_kern(&config.style), config.locale);
     // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit
     // attribute key taking an `NSParagraphStyle`.
     unsafe { attributes.insert(NSParagraphStyleAttributeName, &paragraph) };
@@ -5080,7 +5090,7 @@ pub(crate) fn animated(view: &NshView) {
                 Some(editor) => editor.setTextColor(Some(&color)),
                 None => {
                     let config = input.config.borrow();
-                    let spacing = config.style.letter_spacing;
+                    let spacing = input_kern(&config.style);
                     let locale = config.locale;
                     drop(config);
                     apply_field_text(field, &color, spacing, locale);
@@ -5452,10 +5462,17 @@ mod tests {
                 value.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
             })
         };
-        for (spacing, expected) in [(Points(2.5), Some(2.5)), (Points::ZERO, None)] {
+        let off = nsh_core::FontFeatureSettings::new(&[(*b"kern", 0)]).unwrap();
+        for (features, spacing, expected) in [
+            (Default::default(), Points(2.5), Some(2.5)),
+            (off, Points::ZERO, Some(0.0)),
+            (off, Points(2.5), Some(2.5)),
+            (Default::default(), Points::ZERO, None),
+        ] {
             let mut config = InputConfig::default();
             config.placeholder.push_str("Placeholder");
             config.style.letter_spacing = spacing;
+            config.style.font_feature_settings = features;
             let text = placeholder(&config, &font, NSTextAlignment::Left);
             assert_eq!(kern_at(&text, 0), expected, "{spacing:?}");
             assert_eq!(kern_at(&text, 10), expected, "{spacing:?}");
@@ -5484,11 +5501,14 @@ mod tests {
             })
         };
         assert_eq!(kern_at(0), None);
-        apply_storage_kern(&storage, all, Points(2.5));
+        apply_storage_kern(&storage, all, Some(Points(2.5)));
         assert_eq!(kern_at(0), Some(2.5));
         assert_eq!(kern_at(2), Some(2.5));
-        // A reset removes the attribute rather than drawing zero kerning.
-        apply_storage_kern(&storage, all, Points::ZERO);
+        // Explicit zero disables kerning; a reset removes the attribute.
+        apply_storage_kern(&storage, all, Some(Points::ZERO));
+        assert_eq!(kern_at(0), Some(0.0));
+        assert_eq!(kern_at(2), Some(0.0));
+        apply_storage_kern(&storage, all, None);
         assert_eq!(kern_at(0), None);
         assert_eq!(kern_at(2), None);
     }
@@ -5498,7 +5518,7 @@ mod tests {
         let storage = NSTextStorage::new();
         storage.replaceCharactersInRange_withString(NSRange::new(0, 0), &NSString::from_str("abc"));
         let all = NSRange::new(0, storage.length());
-        apply_storage_kern(&storage, all, Points(2.5));
+        apply_storage_kern(&storage, all, Some(Points(2.5)));
         // SAFETY: a foreground color on the middle character of "abc".
         unsafe {
             storage.addAttribute_value_range(
@@ -5508,7 +5528,7 @@ mod tests {
             );
         }
         storage.beginEditing();
-        apply_storage_kern(&storage, all, Points(2.5));
+        apply_storage_kern(&storage, all, Some(Points(2.5)));
         let edits = storage.editedMask();
         storage.endEditing();
         assert!(

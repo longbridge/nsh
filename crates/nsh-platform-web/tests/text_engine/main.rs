@@ -25,8 +25,18 @@ mod ffi {
         // Fonts differ in width, so a style's change shows.
         text.chars().count() as f32 * (8.0 + (font.len() % 3) as f32)
     }
-    pub(crate) fn measure_numeric_text(font: &str, _numeric: &str, text: &str) -> f32 {
+    pub(crate) fn measure_numeric_text(
+        font: &str,
+        _numeric: &str,
+        _features: &str,
+        text: &str,
+    ) -> f32 {
         measure_text(font, text)
+            + if _features == "normal" {
+                0.0
+            } else {
+                text.chars().count() as f32 * 3.0
+            }
     }
     pub(crate) fn font_metrics(font: &str) -> (f32, f32) {
         // A face the browser has no metrics for yet answers zeros.
@@ -48,6 +58,7 @@ mod ffi {
         REGISTERED.with(|r| r.borrow_mut().push((family.to_owned(), weight, max_weight)));
     }
     pub(crate) fn text_cluster_boxes(
+        _: &str,
         _: &str,
         _: &str,
         _: f32,

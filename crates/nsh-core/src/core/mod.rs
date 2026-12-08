@@ -72,6 +72,15 @@ use crate::{
 /// id -> key indirection on hot paths.
 type Key = u32;
 
+type ZeroAdvanceKey = (
+    Option<crate::style::FontFamily>,
+    u32,
+    u16,
+    bool,
+    crate::style::FontVariant,
+    crate::style::FontFeatureSettings,
+);
+
 /// A font file registered while the WOFF decoder loads
 /// ([`Core::register_font`]).
 struct WaitingFont {
@@ -1956,8 +1965,8 @@ pub struct Core<M: TextEngine> {
     /// as the commit starts ([`Core::sync_fixed`]).
     fixed_changed: Vec<(Key, NodeId)>,
     /// The advance of each font's `0` (CSS's `ch`), by family, size,
-    /// weight and italic.
-    zero_advances: rustc_hash::FxHashMap<(Option<crate::style::FontFamily>, u32, u16, bool), f32>,
+    /// weight, italic and OpenType features.
+    zero_advances: rustc_hash::FxHashMap<ZeroAdvanceKey, f32>,
     /// Font files registered while the WOFF decoder loads
     /// ([`crate::text::woff`]), in order, each with the answer of the
     /// `register_font` that waits for it: registered once it is there.
@@ -5363,8 +5372,9 @@ impl<M: TextEngine> Core<M> {
             } else {
                 shown
             },
+            placeholder,
         );
-        let field = self.input_text(key, FIELD_SAMPLE);
+        let field = self.input_text(key, FIELD_SAMPLE, false);
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq(&text);
         let same_field = cx.field.as_ref().is_some_and(|f| f.text.layout_eq(&field));
@@ -5392,7 +5402,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// `content` in the text style of input `key`, as it is measured.
-    fn input_text(&self, key: Key, content: &str) -> AttributedText {
+    fn input_text(&self, key: Key, content: &str, placeholder: bool) -> AttributedText {
         let node = &self.nodes[key as usize];
         let multiline = node.input.as_ref().is_some_and(|i| i.config.multiline);
         let mut text = AttributedText {
@@ -5400,10 +5410,13 @@ impl<M: TextEngine> Core<M> {
             locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
-        let style = scaled(
+        let mut style = scaled(
             self.inherited_text_style(key).inherit(&node.text_style),
             node.rare().paragraph.font_multiplier(self.font_scale),
         );
+        if !placeholder && !self.text_engine.supports_input_font_features() {
+            style.font_feature_settings = Default::default();
+        }
         text.paragraph_strut = Some(style);
         if multiline {
             text.push(&broken_runs(content), style);
@@ -10459,7 +10472,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             // Measured once per placeholder and style.
             let hash = cx.layout_hash;
-            let mut empty = TextContext::new(Arc::new(self.input_text(key, "")));
+            let mut empty = TextContext::new(Arc::new(self.input_text(key, "", false)));
             let size = measure_text(&self.text_engine, &mut self.measure_cache, &mut empty, max);
             let input = self.nodes[key as usize]
                 .input

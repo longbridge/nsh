@@ -112,7 +112,7 @@ function heldModifier(e) {
 const CARET_STYLE = [
   "direction", "boxSizing", "width", "height", "borderTopWidth", "borderRightWidth", "borderBottomWidth",
   "borderLeftWidth", "borderStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontStyle",
-  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "textAlign",
+  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings", "textAlign",
   "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
 ];
 /** `accessibilityRole`s whose ARIA role has another name; others are the same. */
@@ -1177,8 +1177,8 @@ function measureContext() {
  * measures it at. The run's layout is forced for each string; the engine
  * caches the widths and measures figures by their characters.
  */
-function measureWidth(cx, font, text, numeric = "normal") {
-  const width = measureDrawnText(font, numeric, text);
+function measureWidth(cx, font, text, numeric = "normal", features = "normal") {
+  const width = measureDrawnText(font, numeric, text, features);
   if (width != null) return width;
   cx.font = font;
   return cx.measureText(text).width;
@@ -1193,7 +1193,7 @@ let measureSpan = null;
  * CSS (font-variant-numeric: Chrome 52, Firefox 34, Safari 9.1), or null
  * without a document to measure in.
  */
-function measureDrawnText(font, numeric, text) {
+function measureDrawnText(font, numeric, text, features = "normal") {
   if (typeof document === "undefined" || !document.body) return null;
   if (!measureSpan?.isConnected) {
     const box = document.createElement("div");
@@ -1202,15 +1202,16 @@ function measureDrawnText(font, numeric, text) {
       + "visibility:hidden;pointer-events:none;contain:strict";
     measureSpan = document.createElement("span");
     measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
-      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;"
-      + "font-feature-settings:normal";
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
     box.append(measureSpan);
     document.body.append(box);
   }
-  // `font` resets the variant: set it first, as the run's CSS does.
+  // `font` resets the variant and feature settings: set it first, as the
+  // run's CSS does. Plain text needs no extra feature declaration.
   measureSpan.style.letterSpacing = "normal";
   measureSpan.style.font = font;
   measureSpan.style.fontVariantNumeric = numeric;
+  if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
   measureSpan.textContent = text;
   return measureSpan.getBoundingClientRect().width;
 }
@@ -1218,8 +1219,8 @@ function measureDrawnText(font, numeric, text) {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges) {
-  measureDrawnText(font, numeric || "normal", text);
+function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal") {
+  measureDrawnText(font, numeric || "normal", text, features);
   measureSpan.style.direction = "ltr";
   measureSpan.style.letterSpacing = `${spacing}px`;
   const origin = measureSpan.getBoundingClientRect().left;
@@ -1545,12 +1546,12 @@ class Player {
           }
           return measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl));
         },
-        measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
-          measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
-        text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
+        measure_numeric_text: (fp, fl, np, nl, ep, el, tp, tl) =>
+          measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl), this.str(ep, el)),
+        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges);
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el));
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });

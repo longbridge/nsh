@@ -1,4 +1,8 @@
-use std::{rc::Rc, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use ordered_float::OrderedFloat;
 use taffy::{
@@ -995,6 +999,219 @@ impl std::fmt::Display for ObjectPosition {
     }
 }
 
+/// CSS OpenType feature settings, interned so text styles stay cheap to copy
+/// and hash. The empty list (`normal`) resets inherited settings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FontFeatureSettings(u32);
+
+type Feature = ([u8; 4], u32);
+
+struct InternedFeatures {
+    entries: &'static [Feature],
+    css: &'static str,
+}
+
+#[derive(Default)]
+struct FeatureTable {
+    ids: HashMap<&'static [Feature], FontFeatureSettings>,
+    values: Vec<InternedFeatures>,
+}
+
+static FEATURES: LazyLock<Mutex<FeatureTable>> =
+    LazyLock::new(|| Mutex::new(FeatureTable::default()));
+
+impl FontFeatureSettings {
+    const MAX_INPUT_BYTES: usize = 1024;
+    // Each canonical entry takes at least 10 bytes including the separator,
+    // except the last one, which needs no separator.
+    const MAX_DISTINCT_TAGS: usize = (Self::MAX_INPUT_BYTES + 2) / 10;
+
+    /// Interns a list of OpenType feature tags and values. Tags are four ASCII
+    /// letters, digits or underscores, and values are at most `i32::MAX`, as
+    /// required by the portable native syntax. Repeated tags use the last value;
+    /// an empty list is `normal`. The canonical CSS representation must fit in
+    /// 1024 bytes, so every constructed value can also be parsed from CSS.
+    pub fn new(features: &[([u8; 4], u32)]) -> Option<Self> {
+        let mut canonical = BTreeMap::new();
+        for &(tag, value) in features {
+            if !tag.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || value > i32::MAX as u32
+            {
+                return None;
+            }
+            if canonical.len() == Self::MAX_DISTINCT_TAGS && !canonical.contains_key(&tag) {
+                return None;
+            }
+            canonical.insert(tag, value);
+        }
+        Self::intern(canonical.into_iter().collect())
+    }
+
+    fn intern(entries: Vec<Feature>) -> Option<Self> {
+        if entries.is_empty() {
+            return Some(Self::default());
+        }
+        let mut table = FEATURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = table.ids.get(entries.as_slice()) {
+            return Some(id);
+        }
+        let id = Self(u32::try_from(table.values.len()).ok()?.checked_add(1)?);
+        use std::fmt::Write;
+        let mut css = String::new();
+        for (tag, value) in &entries {
+            if !css.is_empty() {
+                css.push_str(", ");
+            }
+            let tag = std::str::from_utf8(tag).expect("validated ASCII tag");
+            write!(css, "\"{tag}\" {value}").ok()?;
+            if css.len() > Self::MAX_INPUT_BYTES {
+                return None;
+            }
+        }
+        // Like font families, the canonical values live for the process's
+        // lifetime: an ID may still be held by a copied style in any surface.
+        // Permanent immutable entries and CSS let readers use them outside the lock.
+        let entries: &'static [Feature] = Box::leak(entries.into_boxed_slice());
+        table.values.push(InternedFeatures {
+            entries,
+            css: Box::leak(css.into_boxed_str()),
+        });
+        table.ids.insert(entries, id);
+        Some(id)
+    }
+
+    /// Parses portable CSS feature settings: quoted four-byte ASCII tags
+    /// (letters, digits and underscores), optionally followed by an integer in
+    /// `0..=i32::MAX`, `on` or `off`. Older native HarfBuzz parsers cannot encode
+    /// the other printable ASCII characters allowed in CSS tags. As with other
+    /// NSH style values, CSS comments are unsupported. Both the input and
+    /// canonical CSS representation must fit in 1024 bytes.
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > Self::MAX_INPUT_BYTES {
+            return None;
+        }
+        let whitespace = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+        if input
+            .trim_matches(whitespace)
+            .eq_ignore_ascii_case("normal")
+        {
+            return Some(Self::default());
+        }
+        let mut rest = input.trim_matches(whitespace);
+        let mut features = Vec::new();
+        loop {
+            let quote = *rest.as_bytes().first()?;
+            if !matches!(quote, b'\'' | b'"') {
+                return None;
+            }
+            let mut bytes = rest.bytes().skip(1).peekable();
+            let mut tag = [0; 4];
+            let mut len = 0;
+            loop {
+                let mut b = bytes.next()?;
+                if b == quote {
+                    break;
+                }
+                if b == b'\\' {
+                    b = bytes.next()?;
+                    // Escaped CSS newlines contribute no character to the tag.
+                    if matches!(b, b'\n' | b'\r' | 12) {
+                        if b == b'\r' && bytes.peek() == Some(&b'\n') {
+                            bytes.next();
+                        }
+                        continue;
+                    }
+                    if b.is_ascii_hexdigit() {
+                        let mut code = (b as char).to_digit(16)?;
+                        for _ in 1..6 {
+                            if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
+                                break;
+                            }
+                            code = code * 16 + (bytes.next()? as char).to_digit(16)?;
+                        }
+                        if bytes
+                            .peek()
+                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
+                            && bytes.next() == Some(b'\r')
+                            && bytes.peek() == Some(&b'\n')
+                        {
+                            bytes.next();
+                        }
+                        b = u8::try_from(code).ok()?;
+                    }
+                }
+                if !b.is_ascii_alphanumeric() && b != b'_' {
+                    return None;
+                }
+                *tag.get_mut(len)? = b;
+                len += 1;
+            }
+            if len != tag.len() {
+                return None;
+            }
+            rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
+            let end = rest.find(',').unwrap_or(rest.len());
+            let value = match rest[..end].trim_matches(whitespace) {
+                "" => 1,
+                n if n.eq_ignore_ascii_case("on") => 1,
+                n if n.eq_ignore_ascii_case("off") => 0,
+                n => u32::try_from(n.parse::<i32>().ok()?).ok()?,
+            };
+            features.push((tag, value));
+            if end == rest.len() {
+                break;
+            }
+            rest = rest[end + 1..].trim_start_matches(whitespace);
+        }
+        Self::new(&features)
+    }
+
+    fn entries(self) -> &'static [Feature] {
+        if self.0 == 0 {
+            return &[];
+        }
+        FEATURES.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].entries
+    }
+
+    /// The explicit value for a tag, if set (without applying `fontVariant`).
+    pub fn get(self, tag: [u8; 4]) -> Option<u32> {
+        let entries = self.entries();
+        entries
+            .binary_search_by_key(&tag, |&(t, _)| t)
+            .ok()
+            .map(|i| entries[i].1)
+    }
+
+    /// Effective OpenType tags and values, with explicit settings overriding variants.
+    pub fn effective(self, variant: FontVariant) -> impl Iterator<Item = ([u8; 4], u32)> {
+        let entries = self.entries();
+        variant
+            .tags()
+            .filter_map(move |tag| {
+                let tag = tag.as_bytes().try_into().expect("four-byte variant tag");
+                entries
+                    .binary_search_by_key(&tag, |&(t, _)| t)
+                    .is_err()
+                    .then_some((tag, 1))
+            })
+            .chain(entries.iter().copied())
+    }
+
+    /// Canonical CSS representation, including explicit zero values.
+    pub fn css(self) -> &'static str {
+        if self.0 == 0 {
+            return "normal";
+        }
+        FEATURES.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].css
+    }
+}
+
+impl std::fmt::Debug for FontFeatureSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontFeatureSettings({:?})", self.css())
+    }
+}
+
 /// `fontVariant`: OpenType features, as bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FontVariant(pub u8);
@@ -1205,6 +1422,8 @@ pub struct TextStyle {
     pub shadow_radius: Option<Points>,
     /// `fontVariant`.
     pub font_variant: Option<FontVariant>,
+    /// Explicit OpenType feature settings; None inherits.
+    pub font_feature_settings: Option<FontFeatureSettings>,
     /// `fontSmoothing`.
     pub font_smoothing: Option<FontSmoothing>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
@@ -1250,6 +1469,7 @@ impl TextStyle {
         shadow_offset: None,
         shadow_radius: None,
         font_variant: None,
+        font_feature_settings: None,
         font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
@@ -1986,6 +2206,7 @@ style_keys! {
     TextDecorationColor = "textDecorationColor": Text "ColorValue",
     WritingDirection = "writingDirection": Text "\"auto\" | \"ltr\" | \"rtl\"" "Base direction of the text; `auto` takes it from the content.",
     TextAlignVertical = "textAlignVertical": Text "\"auto\" | \"top\" | \"center\" | \"bottom\"" "Where text shorter than its box sits (`<Text>` with a height).",
+    FontFeatureSettings = "fontFeatureSettings": Text "string" "CSS OpenType feature settings, or normal to reset.",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
@@ -2137,6 +2358,8 @@ pub enum PropertyValue {
     TextDecoration(Option<TextDecoration>),
     /// `fontVariant`.
     FontVariant(Option<FontVariant>),
+    /// Explicit OpenType feature settings.
+    FontFeatureSettings(Option<FontFeatureSettings>),
     /// `textShadow`: the widest layer and whether it names its color.
     TextShadow(Option<(TextShadow, bool)>),
     /// `textTransform`.
@@ -2274,6 +2497,7 @@ impl std::hash::Hash for PropertyValue {
             V::LetterSpacing(p, n) | V::FontSize(p, n) | V::TextIndent(p, n) => (p, n).hash(state),
             V::TextDecoration(d) => d.hash(state),
             V::FontVariant(v) => v.hash(state),
+            V::FontFeatureSettings(v) => v.hash(state),
             V::TextShadow(s) => s
                 .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
                 .hash(state),
@@ -3490,6 +3714,10 @@ impl StyleKey {
                 Some("rtl") => Some(true),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::FontFeatureSettings => PropertyValue::FontFeatureSettings(match keyword(value)? {
+                None => None,
+                Some(s) => Some(FontFeatureSettings::parse(s).ok_or(StyleError::InvalidValue)?),
+            }),
             K::FontVariant => PropertyValue::FontVariant(match keyword(value)? {
                 None => None,
                 Some(s) => Some(FontVariant::parse(s).ok_or(StyleError::InvalidValue)?),
@@ -4228,6 +4456,9 @@ impl Style {
             (K::UserSelect, V::OptBool(v)) => self.pending.user_select = *v,
             (K::PointerEvents, V::PointerEvents(v)) => self.pending.pointer_events = *v,
             (K::FontVariant, V::FontVariant(v)) => self.text.font_variant = *v,
+            (K::FontFeatureSettings, V::FontFeatureSettings(v)) => {
+                self.text.font_feature_settings = *v
+            }
             (K::TextShadow, V::TextShadow(v)) => {
                 self.pending.current_text_shadow = v.is_some_and(|(_, colored)| !colored);
                 let widest = v.map(|(s, _)| s);
@@ -4895,6 +5126,132 @@ mod tests {
             (point(px(-50.0), px(-25.0)), Points::ZERO)
         );
         assert!(TransformOrigin::parse("sideways").is_none());
+    }
+
+    #[test]
+    fn explicit_font_features_override_variants() {
+        let settings =
+            FontFeatureSettings::parse("'tnum' on, \"liga\" off, 'ss01' 3, 'tnum' 0").unwrap();
+        let variant = FontVariant::parse("small-caps tabular-nums").unwrap();
+        assert_eq!(
+            FontFeatureSettings::new(&[(*b"ss01", 3), (*b"tnum", 1), (*b"liga", 0), (*b"tnum", 0)]),
+            Some(settings)
+        );
+        assert_eq!(settings.get(*b"tnum"), Some(0));
+        assert_eq!(settings.get(*b"smcp"), None);
+        assert_eq!(
+            settings.effective(variant).collect::<Vec<_>>(),
+            [(*b"smcp", 1), (*b"liga", 0), (*b"ss01", 3), (*b"tnum", 0)]
+        );
+        assert_eq!(FontFeatureSettings::parse(settings.css()), Some(settings));
+        assert_eq!(
+            FontFeatureSettings::parse("normal")
+                .unwrap()
+                .effective(variant)
+                .count(),
+            2
+        );
+        for invalid in [
+            "",
+            "liga",
+            "'abc'",
+            "'abcde'",
+            "'éabc'",
+            "'liga' -1",
+            "'liga' 4294967296",
+            "'liga',",
+            "normal, 'liga'",
+            "'liga' 1 2",
+        ] {
+            assert!(FontFeatureSettings::parse(invalid).is_none(), "{invalid}");
+        }
+        let base = crate::ResolvedTextStyle::default();
+        let changed = base.inherit(&TextStyle {
+            font_feature_settings: Some(settings),
+            ..Default::default()
+        });
+        assert_eq!(
+            changed.inherit(&TextStyle::default()).font_feature_settings,
+            settings
+        );
+        assert_eq!(
+            changed
+                .inherit(&TextStyle {
+                    font_feature_settings: Some(Default::default()),
+                    ..Default::default()
+                })
+                .font_feature_settings,
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn feature_syntax_and_capacity() {
+        let parse = FontFeatureSettings::parse;
+        assert_eq!(parse(r#"'\6c iga' OFF"#), parse("'liga' 0"));
+        assert_eq!(parse("'liga' ON"), parse("'liga'"));
+        assert_eq!(parse(" NoRmAl "), FontFeatureSettings::new(&[]));
+        assert_eq!(
+            parse("'a_b1' +2"),
+            FontFeatureSettings::new(&[(*b"a_b1", 2)])
+        );
+        assert_ne!(parse("'liga'"), parse("'LIGA'"));
+        let escaped = parse(r#"'\73 s01' 2147483647"#).unwrap();
+        assert_eq!(parse(escaped.css()), Some(escaped));
+        assert_eq!(parse(" \t\r\n\x0c'liga'\t off"), parse("'liga' 0"));
+        assert_eq!(parse("'li\\\r\nga\\\n' off"), parse("'liga' 0"));
+        for invalid in [
+            r#""a\"\\b" 2"#,
+            "'a b1'",
+            "'a,b1'",
+            "'liga' 2147483648",
+            "\u{a0}normal",
+            "'liga'\u{a0}0",
+            "'liga' 0,\u{b}'ss01'",
+            "'li\nga'",
+            "'liga' /* CSS comment */ off",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid:?}");
+        }
+        assert!(FontFeatureSettings::new(&[(*b"a b1", 1)]).is_none());
+        assert!(FontFeatureSettings::new(&[(*b"liga", i32::MAX as u32 + 1)]).is_none());
+        assert!(std::ptr::eq(
+            FontFeatureSettings::default().css(),
+            FontFeatureSettings::default().css()
+        ));
+        let eight = (0..8)
+            .map(|i| format!("'ss{i:02}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse(&eight).is_some());
+        assert!(parse(&format!("{eight}, 'ss00' 0")).is_some());
+        let nine = parse(&format!("{eight}, 'ss08'")).unwrap();
+        assert_eq!(nine.effective(FontVariant::default()).count(), 9);
+        let equivalent = parse(nine.css()).unwrap();
+        assert_eq!(nine, equivalent);
+        assert!(std::ptr::eq(nine.css(), equivalent.css()));
+        let mut many = (0..102)
+            .map(|i| (format!("{i:04}").as_bytes().try_into().unwrap(), 1))
+            .collect::<Vec<_>>();
+        many[0].1 = 1_000_000;
+        let boundary = FontFeatureSettings::new(&many).unwrap();
+        assert_eq!(boundary.css().len(), 1024);
+        assert_eq!(parse(boundary.css()), Some(boundary));
+        many[0].1 = 10_000_000;
+        assert!(FontFeatureSettings::new(&many).is_none());
+        many.push((*b"0000", 1_000_000));
+        assert_eq!(FontFeatureSettings::new(&many), Some(boundary));
+        many[0].1 = 1;
+        many[102] = (*b"0102", 1);
+        assert!(FontFeatureSettings::new(&many).is_none());
+        let compact = (0..103)
+            .map(|i| format!("'{i:04}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(compact.len() < 1024);
+        assert!(parse(&compact).is_none());
+        assert!(parse(&format!("{}normal", " ".repeat(1024))).is_none());
+        assert_eq!(std::mem::size_of::<FontFeatureSettings>(), 4);
     }
 
     #[test]
