@@ -21,9 +21,9 @@ use super::{
     map::{Axis, Rect, TableMap, colspan, rowspan, width_json},
     table_node_types, table_role,
     util::{
-        FoundTable, add_col_span, cell_around, cell_wrapping, column_is_header, is_in_table,
-        move_cell_forward, remove_col_span, row_is_header, selection_cell, table_or_selected,
-        widths_json,
+        FoundTable, add_col_span, cell_around, cell_wrapping, column_is_header, in_same_table,
+        is_in_table, move_cell_forward, points_at_cell, remove_col_span, row_is_header,
+        selection_cell, table_of, table_or_selected, widths_json,
     },
 };
 use crate::rich_editor::{
@@ -52,18 +52,21 @@ pub struct TableRect {
 
 /// The rectangle the selection covers in its table, none outside tables.
 pub fn selected_rect(state: &EditorState) -> Option<TableRect> {
+    if let Some(cells) = state.selection().as_custom::<CellSelection>() {
+        let (map, table_start, rect) = cells.rect();
+        return Some(TableRect {
+            rect,
+            table_start,
+            map,
+            table: cells.table(),
+        });
+    }
     let cell = selection_cell(state)?;
     let depth = cell.depth.checked_sub(1)?;
     let table = cell.node(depth).clone();
     let table_start = cell.start(depth);
-    let map = TableMap::get(&table);
-    let rect = match state.selection().as_custom::<CellSelection>() {
-        Some(cells) => map.rect_between(
-            cells.anchor_cell().pos - table_start,
-            cells.head_cell().pos - table_start,
-        ),
-        None => map.try_find_cell(cell.pos - table_start)?,
-    };
+    let map = state.table_map(&table);
+    let rect = map.try_find_cell(cell.pos - table_start)?;
     Some(TableRect {
         rect,
         table_start,
@@ -1057,11 +1060,28 @@ pub fn insert_table(rows: usize, cols: usize, with_header_row: bool) -> BoxComma
 /// (positions before cells; `setCellSelection({ anchorCell, headCell })`).
 pub fn set_cell_selection(anchor: usize, head: Option<usize>) -> BoxCommand {
     command(move |state, dispatch| {
-        let Some(selection) = CellSelection::create(state.doc(), anchor, head) else {
+        let doc = state.doc();
+        let Ok(anchor) = doc.resolve(anchor) else {
+            return false;
+        };
+        let head = match head {
+            Some(head) => match doc.resolve(head) {
+                Ok(h) => h,
+                Err(_) => return false,
+            },
+            None => anchor.clone(),
+        };
+        if !points_at_cell(&anchor) || !points_at_cell(&head) || !in_same_table(&anchor, &head) {
+            return false;
+        }
+        let (table, table_start) = table_of(&anchor);
+        let Some(selection) =
+            CellSelection::new_in(anchor, head, &table, table_start, state.table_map(&table))
+        else {
             return false;
         };
         with_tr(state, dispatch, |tr| {
-            tr.set_selection(selection);
+            tr.set_selection(selection.into());
             true
         })
     })
@@ -1155,7 +1175,7 @@ pub fn move_table_row(table: Option<usize>, from: usize, to: usize, select: bool
         let Some(found) = table_or_selected(state, table) else {
             return false;
         };
-        let map = TableMap::get(&found.node);
+        let map = state.table_map(&found.node);
         if !map.problems.is_empty() {
             return false;
         }
@@ -1193,7 +1213,7 @@ pub fn move_table_column(table: Option<usize>, from: usize, to: usize, select: b
         let Some(found) = table_or_selected(state, table) else {
             return false;
         };
-        let map = TableMap::get(&found.node);
+        let map = state.table_map(&found.node);
         if !map.problems.is_empty() {
             return false;
         }
@@ -1274,8 +1294,12 @@ fn replace_table(
                 return true;
             };
             let selection = match axis {
-                Axis::Vertical => CellSelection::row_selection(first, last),
-                Axis::Horizontal => CellSelection::col_selection(first, last),
+                Axis::Vertical => {
+                    CellSelection::row_selection_in(first, last, &new_table, found.start, map)
+                }
+                Axis::Horizontal => {
+                    CellSelection::col_selection_in(first, last, &new_table, found.start, map)
+                }
             };
             if let Some(selection) = selection {
                 tr.set_selection(selection.into());
@@ -1295,7 +1319,7 @@ pub fn set_column_width(table: Option<usize>, col: usize, width: Option<Points>)
         let Some(found) = table_or_selected(state, table) else {
             return false;
         };
-        let map = TableMap::get(&found.node);
+        let map = state.table_map(&found.node);
         if col >= map.width {
             return false;
         }

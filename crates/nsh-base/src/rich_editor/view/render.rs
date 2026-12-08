@@ -943,6 +943,14 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         true => wrapper.relative().child(marker(rv.clone(), item, false)),
         false => wrapper,
     };
+    // A table's data (map, widths, cell rects and placements) is memoized
+    // per table block id for its cells, grid tracks and controls to share.
+    if table_role(first.node.ty()) == Some(TableRole::Table) {
+        match &kind {
+            Kind::View(v) if !v.editable_content_slot() => {}
+            _ => rv.track_table(id, item),
+        }
+    }
     // Tables are grids of their cells (`table.rs`).
     let wrapper = match (table_role(first.node.ty()), &kind) {
         (_, Kind::View(_)) => wrapper,
