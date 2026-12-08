@@ -734,6 +734,18 @@ pub fn verify_package(
     let package = trust
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
+    unpack_verified_package(package, assets_root)
+}
+
+/// Writes the assets of `package`, already verified, under `assets_root`
+/// (`<root>/<app id>/<package hash>/`, once per package): the second half
+/// of [`verify_package`], for callers that check the verified header first
+/// (`updates::open`) and so verify once.
+#[cfg(feature = "js-core")]
+pub(crate) fn unpack_verified_package(
+    package: nsh_package::VerifiedPackage,
+    assets_root: &std::path::Path,
+) -> Result<LoadedPackage, String> {
     let bundle = Bundle::from_package(&package)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
     let done = dir.join(".complete");
