@@ -1648,6 +1648,19 @@ class Player {
           if (url.length <= cap) this.bytes(p, cap).set(url);
           return url.length;
         },
+        // WHATWG URL parsing for `nsh-core` (`url-host`), using the browser's
+        // `URL` so a blank app leaves `url`, `idna` and ICU's tables out.
+        parse_url: (ip, il, bp, bl, p, cap) => {
+          let href;
+          try {
+            href = (bl ? new URL(this.str(ip, il), this.str(bp, bl)) : new URL(this.str(ip, il))).href;
+          } catch {
+            return 0;
+          }
+          const bytes = encoder.encode(href);
+          if (bytes.length <= cap) this.bytes(p, cap).set(bytes);
+          return bytes.length;
+        },
         fetch_start: (id, mp, ml, up, ul, hp, hl, bp, bl, kind, follow, cp, cl) =>
           this.fetchStart(id, this.str(mp, ml), this.str(up, ul), JSON.parse(this.str(hp, hl)),
             kind === 1 ? this.bytes(bp, bl).slice() : null, kind === 2, follow !== 0, this.str(cp, cl)),

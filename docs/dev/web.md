@@ -46,7 +46,9 @@ packed by `values.js` and read by `values.rs` `unpack`), and an object's keys in
 Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal.
 
 Browser fetch, streams, WebCrypto, URL, timers and promises use browser implementations, including their
-CORS, secure-context and permission rules; the browser knows no `asset:` scheme, so `fetch` of the app's files
+CORS, secure-context and permission rules; `nsh-core` also parses URLs through the browser's `URL`
+(`url-host`, `nsh.parse_url`), leaving `url`, `idna` and ICU's normalization tables behind `nsh_std_url` for apps that
+import `url`'s IDNA helpers. The browser knows no `asset:` scheme, so `fetch` of the app's files
 (`asset:/`) goes through the engine's network in every session, which reads them as on the other platforms
 (`web/browser/fetch.js`, `src/browser/fetch.rs`). Synchronous hash/compression APIs retain Rust implementations;
 Buffer and POSIX path use pinned vendored implementations with licenses in `third_party/`. Mobile-only APIs

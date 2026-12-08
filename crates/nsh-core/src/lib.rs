@@ -103,6 +103,9 @@ pub mod text_edit;
 pub mod time;
 mod transform;
 pub mod transition;
+/// The URL parser's slot, which a web runtime fills from the browser.
+#[doc(hidden)]
+pub mod url_host;
 pub mod url_scheme;
 pub mod web_resource;
 pub mod websocket;

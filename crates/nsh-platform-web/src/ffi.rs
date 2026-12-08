@@ -75,6 +75,15 @@ unsafe extern "C" {
     fn js_read_asset(uri: *const u8, uri_len: usize) -> u32;
     #[link_name = "asset_url"]
     fn js_asset_url(uri: *const u8, uri_len: usize, buf: *mut u8, cap: usize) -> usize;
+    #[link_name = "parse_url"]
+    fn js_parse_url(
+        input: *const u8,
+        input_len: usize,
+        base: *const u8,
+        base_len: usize,
+        buf: *mut u8,
+        cap: usize,
+    ) -> usize;
     #[link_name = "fetch_start"]
     fn js_fetch_start(
         id: u32,
@@ -314,6 +323,47 @@ pub(crate) fn asset_url(uri: &str) -> String {
         if len <= buf.len() {
             buf.truncate(len);
             return String::from_utf8(buf).unwrap_or_default();
+        }
+        // It did not fit: JS wrote nothing and said how long it is.
+        buf.resize(len, 0);
+    }
+}
+
+/// Parses `input` (resolved against `base` when `Some`) with the browser's
+/// `URL` parser, returning its serialized `href`, or `None` when invalid.
+pub(crate) fn parse_url(input: &str, base: Option<&str>) -> Option<String> {
+    let (base_ptr, base_len) = match base {
+        Some("") => return None,
+        Some(base) => (base.as_ptr(), base.len()),
+        None => (std::ptr::null(), 0),
+    };
+    let mut buf = vec![
+        0u8;
+        input
+            .len()
+            .saturating_add(base_len)
+            .saturating_add(32)
+            .max(256)
+    ];
+    loop {
+        // SAFETY: `input` and `base` (when `base_len > 0`) are valid slices
+        // for the call; JS writes at most `buf.len()` bytes into `buf`.
+        let len = unsafe {
+            js_parse_url(
+                input.as_ptr(),
+                input.len(),
+                base_ptr,
+                base_len,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        if len == 0 {
+            return None;
+        }
+        if len <= buf.len() {
+            buf.truncate(len);
+            return String::from_utf8(buf).ok();
         }
         // It did not fit: JS wrote nothing and said how long it is.
         buf.resize(len, 0);
