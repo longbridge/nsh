@@ -135,6 +135,7 @@ first, then the section for the change (`grep -n '^## ' references/coding-guides
 | Performance rules                             | Before adding a cache; `nsh test --trace`                     |
 | Common failure modes                          | Before finishing                                              |
 | Rules for coding agents                       | Always when an agent writes code                              |
+| When NSH itself is wrong                      | An error, bug or slowness traces to NSH; fix it upstream      |
 | Implementation checklist                      | Before finishing; run every item against the work             |
 
 ### Non-negotiables
