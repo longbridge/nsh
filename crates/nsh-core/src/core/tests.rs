@@ -75877,3 +75877,322 @@ fn bench_boundary_relayout_in_scroll_and_flex() {
         );
     }
 }
+
+#[test]
+fn virtual_list_key_at_tracks_large_list_without_hashing_all_rows() {
+    use std::cell::Cell;
+
+    use rustc_hash::FxHashMap;
+
+    use crate::prelude::*;
+
+    thread_local! {
+        static KEY_AT_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct LargeKeyAt;
+
+    impl Component for LargeKeyAt {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            let rows = signal((0..10_000u32).collect::<Vec<_>>());
+            let append = move |_: &()| {
+                rows.update(|r| r.extend(10_000..10_010));
+            };
+            let prepend = move |_: &()| {
+                rows.update(|r| {
+                    for k in (1..=5).rev() {
+                        r.insert(0, 20_000 + k);
+                    }
+                });
+            };
+            let move_local = move |_: &()| {
+                rows.update(|r| {
+                    let row = r.remove(10);
+                    r.insert(2, row);
+                });
+            };
+            let reverse_all = move |_: &()| {
+                rows.update(|r| r.reverse());
+            };
+            view()
+                .flex_1()
+                .child(view().h(px(10.0)).on_press(append))
+                .child(view().h(px(10.0)).on_press(prepend))
+                .child(view().h(px(10.0)).on_press(move_local))
+                .child(view().h(px(10.0)).on_press(reverse_all))
+                .child(
+                    list(
+                        move || rows.with(Vec::len),
+                        move |at| {
+                            text(move || rows.with(|r| format!("row-{}", r[at.index()])))
+                                .h(px(40.0))
+                        },
+                    )
+                    .key_at(move |i| {
+                        KEY_AT_CALLS.with(|c| c.set(c.get() + 1));
+                        rows.with(|r| r[i])
+                    })
+                    .estimated_item_size(px(40.0))
+                    .flex_1(),
+                )
+        }
+    }
+
+    KEY_AT_CALLS.with(|c| c.set(0));
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<LargeKeyAt>(|| ()));
+    let batch = c.commit().unwrap();
+    // Initial mount hashes only the live cells + 1 reactive probe, never all 10,000 rows.
+    let initial_calls = KEY_AT_CALLS.with(Cell::get);
+    assert!(
+        initial_calls < 200,
+        "initial mount hashed {initial_calls} rows (expected < 200)",
+    );
+    let buttons: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buttons.len(), 4);
+
+    let mut texts: FxHashMap<NodeId, String> = FxHashMap::default();
+    let record = |batch: &MountBatch, texts: &mut FxHashMap<NodeId, String>| {
+        for item in &batch.items {
+            match item {
+                MountItem::Text { id, text, .. } => {
+                    texts.insert(*id, text.text.clone());
+                }
+                MountItem::Delete { id } => {
+                    texts.remove(id);
+                }
+                _ => {}
+            }
+        }
+    };
+    record(&batch, &mut texts);
+    assert!(texts.values().any(|t| t == "row-0"));
+    let row0_node = texts
+        .iter()
+        .find_map(|(&id, t)| (t == "row-0").then_some(id))
+        .unwrap();
+
+    let press = |c: &mut Core<FakeEngine>, idx: usize, texts: &mut FxHashMap<NodeId, String>| {
+        KEY_AT_CALLS.with(|c| c.set(0));
+        assert!(c.component_event(buttons[idx], EventKind::Press, &EventPayload::None));
+        while let Some(batch) = c.commit() {
+            record(&batch, texts);
+        }
+        KEY_AT_CALLS.with(Cell::get)
+    };
+
+    // 1. Append: fast path 1 (only live cells checked).
+    let append_calls = press(&mut c, 0, &mut texts);
+    assert!(append_calls < 200, "append hashed {append_calls} rows");
+    assert_eq!(texts.get(&row0_node).map(String::as_str), Some("row-0"));
+
+    // 2. Prepend 5 rows: fast path 2 (uniform shift), existing row-0 keeps its node.
+    let prepend_calls = press(&mut c, 1, &mut texts);
+    assert!(prepend_calls < 300, "prepend hashed {prepend_calls} rows");
+    assert!(texts.values().any(|t| t == "row-20001"));
+    assert_eq!(texts.get(&row0_node).map(String::as_str), Some("row-0"));
+
+    // 3. Local move (10 -> 2): windowed match keeps moved row's node.
+    let moved_label = "row-5";
+    let moved_node = texts
+        .iter()
+        .find_map(|(&id, t)| (t == moved_label).then_some(id))
+        .unwrap();
+    let move_calls = press(&mut c, 2, &mut texts);
+    assert!(move_calls < 1_000, "local move hashed {move_calls} rows");
+    assert_eq!(
+        texts.get(&moved_node).map(String::as_str),
+        Some(moved_label)
+    );
+
+    // 4. Full reverse of 10,015 rows: probes only the local window around live cells.
+    let reverse_calls = press(&mut c, 3, &mut texts);
+    assert!(
+        reverse_calls < 1_000,
+        "full reverse hashed {reverse_calls} rows (expected < 1000)"
+    );
+    assert!(
+        texts.values().any(|t| t == "row-10009"),
+        "reversed top row must show: {:?}",
+        texts.values().take(10).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn startup_mount_turn_settles_nested_list_overscan_in_one_frame() {
+    let build = |startup: bool| {
+        let mut c = core();
+        c.set_viewport(Size::new(px(400.0), px(400.0)));
+        if startup {
+            c.begin_startup_mount_turn();
+        } else {
+            c.begin_mount_turn();
+        }
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &[("height", StyleValue::Number(400.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(px(50.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(100),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        let mut binds = Vec::new();
+        c.take_list_binds(&mut binds);
+        c.take_paced_list_binds(usize::MAX, &mut binds);
+        let mut ops = Vec::new();
+        for (slot, index) in binds.iter().flat_map(|b| b.binds.iter().copied()) {
+            let cell = 1000 + slot * 100;
+            ops.extend([
+                Op::Create {
+                    id: cell,
+                    tag: Tag::Cell,
+                },
+                Op::SetProp {
+                    id: cell,
+                    prop: Prop::Slot(CellSlot::Item(slot)),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: cell,
+                    before: None,
+                },
+                style_op(cell, &[("height", StyleValue::Number(50.0))]),
+            ]);
+            // 3 nested levels per cell (5 child views per cell):
+            // 17 overscan cells * 5 = 85 off-screen views (< STARTUP_PACE_VIEWS, > PACE_VIEWS).
+            let row = cell + 1;
+            let col = cell + 2;
+            ops.extend(child_view(row, cell, 50.0, &[]));
+            ops.extend(child_view(col, row, 50.0, &[]));
+            for leaf in 3..=5 {
+                ops.extend(child_view(cell + leaf, col, 10.0, &[]));
+            }
+            ops.push(Op::SetProp {
+                id: cell,
+                prop: Prop::CellIndex(index),
+            });
+        }
+        apply(&mut c, ops);
+        c.commit();
+        c
+    };
+
+    // Startup turn settles all 85 off-screen nested views in Frame 1.
+    let c_startup = build(true);
+    assert!(
+        !c_startup.has_paced_mounts(),
+        "startup turn should settle typical list overscan without extra frames"
+    );
+
+    // Steady-state turn still paces at PACE_VIEWS per frame and drains cleanly.
+    let mut c_steady = build(false);
+    assert!(c_steady.has_paced_mounts());
+    let mut frames = 0;
+    while c_steady.has_paced_mounts() {
+        c_steady.begin_mount_turn();
+        let batch = c_steady.commit().unwrap();
+        assert!(created_in(&batch).len() <= super::pace::PACE_VIEWS);
+        frames += 1;
+        assert!(frames < 10);
+    }
+    assert!(frames >= 2);
+}
+
+/// `cargo test -p nsh-core --release bench_virtual_list_key_at_vs_keys_1m -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_virtual_list_key_at_vs_keys_1m() {
+    use std::time::Instant;
+
+    use crate::prelude::*;
+
+    const N: u32 = 1_000_000;
+
+    fn make_bench_view(indexed: bool) -> impl IntoElement {
+        let rows = signal((0..N).collect::<Vec<_>>());
+        let reverse = move |_: &()| rows.update(|r| r.reverse());
+        let l = list(
+            move || rows.with(Vec::len),
+            move |at| text(move || rows.with(|r| format!("r{}", r[at.index()]))).h(px(40.0)),
+        )
+        .estimated_item_size(px(40.0))
+        .flex_1();
+        let l = if indexed {
+            l.key_at(move |i| rows.with(|r| r[i]))
+        } else {
+            l.keys(move || rows.get())
+        };
+        view()
+            .flex_1()
+            .child(view().h(px(10.0)).on_press(reverse))
+            .child(l)
+    }
+
+    struct BenchKeys;
+    impl Component for BenchKeys {
+        type Props = ();
+        type Event = NoEvent;
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            make_bench_view(false)
+        }
+    }
+
+    struct BenchKeyAt;
+    impl Component for BenchKeyAt {
+        type Props = ();
+        type Event = NoEvent;
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            make_bench_view(true)
+        }
+    }
+
+    for (label, root) in [
+        ("keys", crate::element::Root::new::<BenchKeys>(|| ())),
+        ("key_at", crate::element::Root::new::<BenchKeyAt>(|| ())),
+    ] {
+        let mut c = core();
+        let t0 = Instant::now();
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let mount_elapsed = t0.elapsed();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let t1 = Instant::now();
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        while c.commit().is_some() {}
+        let sort_elapsed = t1.elapsed();
+        eprintln!("1M virtual_list ({label}): mount={mount_elapsed:?}, reverse={sort_elapsed:?}");
+    }
+}
