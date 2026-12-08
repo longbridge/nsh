@@ -492,7 +492,7 @@ function ClipPath() {
               <View style={{ height: 6, width: 84, borderRadius: 3, backgroundColor: alpha(colors.accent, 0.35) }} />
               <View style={{ height: 6, width: 60, borderRadius: 3, backgroundColor: alpha(colors.accent, 0.2) }} />
             </View>
-            <View style={{ position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
+            <View testID="clip-toggle" style={{ position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
               <Text style={{ fontSize: 14, fontWeight: "700", color: colors.onAccent }}>{open() ? "×" : "+"}</Text>
             </View>
           </View>
