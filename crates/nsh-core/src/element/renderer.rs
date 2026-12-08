@@ -105,8 +105,10 @@ impl<T: 'static> Release for RustFn<T> {
 
 thread_local! {
     /// Keys whose last placement went: released after the commit unless
-    /// placed again by then ([`release_unplaced`]).
-    static UNPLACED: RefCell<Vec<(std::rc::Weak<dyn Release>, SharedString)>> =
+    /// placed again by then ([`release_unplaced`]). Held strongly: the
+    /// renderer often goes with its last placement (a list's prop), and
+    /// what it made must still be released then.
+    static UNPLACED: RefCell<Vec<(Rc<dyn Release>, SharedString)>> =
         const { RefCell::new(Vec::new()) };
 }
 
@@ -118,9 +120,7 @@ pub(crate) fn release_unplaced() -> bool {
     let unplaced = UNPLACED.with(|u| std::mem::take(&mut *u.borrow_mut()));
     let any = !unplaced.is_empty();
     for (renderer, key) in unplaced {
-        if let Some(r) = renderer.upgrade() {
-            r.release(&key);
-        }
+        renderer.release(&key);
     }
     any
 }
@@ -315,16 +315,17 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                 }
             }
         };
-        let weak = Rc::downgrade(r);
+        // Strong, as in `UNPLACED`: the placement may go after the
+        // renderer's other holders (the props of the list placing it).
+        let r = r.clone();
         super::cleanup(move || {
-            let Some(r) = weak.upgrade() else { return };
             let mut made = r.made.borrow_mut();
             let Some(m) = made.get_mut(&key) else { return };
             m.uses = m.uses.saturating_sub(1);
             if m.uses == 0 {
                 drop(made);
                 let r: Rc<dyn Release> = r;
-                UNPLACED.with(|u| u.borrow_mut().push((Rc::downgrade(&r), key)));
+                UNPLACED.with(|u| u.borrow_mut().push((r, key)));
             }
         });
         AnyElement(content.get().0)
