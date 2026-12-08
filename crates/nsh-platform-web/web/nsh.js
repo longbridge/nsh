@@ -1961,11 +1961,18 @@ class Player {
   /**
    * Answers a test step (`nsh_dev::protocol::TestStep`) as an
    * `nsh_dev::protocol::StepOutcome`: the module's model answers what it
-   * knows of the app, the page's views where they are.
+   * knows of the app, the page's views where they are. As any call into
+   * the engine (`call`): a wait's clock step runs it, and what the batch
+   * it applies asks of the engine (a screen's size, a focus it reports)
+   * waits for that to return.
    */
   testStep(step) {
     if (!this.takesTests) return { outcome: "failed", message: "this runtime takes no test steps" };
-    const len = this.withStrings([JSON.stringify(step)], (p, l) => this.wasm.nsh_test_answer(p, l));
+    let len;
+    this.call((w) => {
+      len = this.withStrings([JSON.stringify(step)], (p, l) => w.nsh_test_answer(p, l));
+    });
+    if (len === undefined) return { outcome: "failed", message: "the engine trapped: it takes no more calls" };
     const answer = JSON.parse(this.str(this.wasm.nsh_test_answer_ptr(), len));
     if (step.query?.query === "animating" && "done" in answer) {
       // The native graph's, or the page's own (a screen sliding in, a
@@ -2654,12 +2661,13 @@ class Player {
   }
 
   /**
-   * Calls into the engine (`f(exports)` returns its next pump delay). The
-   * engine is not reentrant: a call made while it runs (from a batch being
-   * applied) waits until it returns. After a trap (a panic) it takes no
-   * calls: the trap left it in the middle of one, its state still borrowed,
-   * so each later call would only panic again (`reportPanic` keeps the
-   * first panic's report on screen whichever entry a later one comes from).
+   * Calls into the engine (`f(exports)` returns its next pump delay, or
+   * nothing to keep it). The engine is not reentrant: a call made while it
+   * runs (from a batch being applied) waits until it returns. After a trap
+   * (a panic) it takes no calls: the trap left it in the middle of one, its
+   * state still borrowed, so each later call would only panic again
+   * (`reportPanic` keeps the first panic's report on screen whichever entry
+   * a later one comes from).
    */
   call(f) {
     if (this.trapped) return;
@@ -2668,14 +2676,16 @@ class Player {
       return;
     }
     this.depth = 1;
+    let delay;
     try {
-      this.schedule(f(this.wasm));
+      delay = f(this.wasm);
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) this.trap();
       throw err;
     } finally {
       this.depth = 0;
     }
+    if (delay !== undefined) this.schedule(delay);
     const deferred = this.deferred;
     if (deferred?.length) {
       this.deferred = [];

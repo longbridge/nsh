@@ -252,9 +252,11 @@ jobs:
       - name: Type-check the generated declarations
         run: ./target/debug/nsh check examples/counter -- --skipLibCheck false
       # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
-      # focus a press gives, the keymap's shortcuts) in Chrome on pull
-      # requests that touch the web backend, the components or the test
-      # runner; the full set below runs on main.
+      # focus a press gives, the keymap's shortcuts; and
+      # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
+      # step runs the engine on the page) in Chrome on pull requests that
+      # touch the web backend, the components or the test runner; the full
+      # set below runs on main.
       - name: Check whether the web smoke set applies
         if: github.event_name == 'pull_request'
         id: web-smoke
@@ -267,7 +269,9 @@ jobs:
           fi
       - name: Run the smoke set in Chrome
         if: github.event_name != 'pull_request' || steps.web-smoke.outputs.run == 'true'
-        run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
+        run: |
+          ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
       # The same tests in the runner's Chrome, headless, with the browser's
       # trusted input (`nsh test --target web`): those a real platform runs
       # (real time). The slowest part of the job: main's scheduled runs only.

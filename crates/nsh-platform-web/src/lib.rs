@@ -1249,7 +1249,10 @@ pub extern "C" fn nsh_test_start() {
 /// `ptr`) from the app's model: the answer's length in bytes, its JSON at
 /// [`nsh_test_answer_ptr`]: `{"done": value}`, `{"failed": message}`, or
 /// `{"page": true}` when the page's views answer it (where a view is, the
-/// viewport, an input's text, a dialog's buttons).
+/// viewport, an input's text, a dialog's buttons). A clock step runs the
+/// engine first (a wait's, on a manual clock), so the page calls this
+/// under its guard against re-entering the engine (`call` in `nsh.js`):
+/// the batch it applies asks the engine for more (a screen's size, a focus).
 ///
 /// # Safety
 ///

@@ -251,7 +251,11 @@ build to the same file) and takes `nsh.js` from the crate.
   server's hello says `test`, the page calls `player.testStart()` (`nsh_test_start`): from the next bundle on, every
   batch and error of the app also goes to an `nsh_testing::agent::Model` in the module (feature `dev`, `Sink`). Its
   hello says `tests` (`player.takesTests`), so the server sends it steps; each `step` is answered at once with
-  `player.testStep`: `nsh_test_answer` answers what the model knows (selectors, texts, dialogs, activity) and whether an
+  `player.testStep`, as a call into the engine: under its guard against re-entering it (`Player.call` in
+  `nsh.js`), since a wait's clock step runs the engine (`nsh_test_answer` pumps it) and what the batch that
+  applies asks the engine for more (a screen's size, a focus it reports) waits for it to return. A step that
+  throws is answered as failed, never left for the test to time out. `nsh_test_answer` answers what the model
+  knows (selectors, texts, dialogs, activity) and whether an
   animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
   scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
   a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
