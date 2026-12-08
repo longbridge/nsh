@@ -1180,6 +1180,15 @@ pub(crate) fn event_root(surface: &Surface) -> NshView {
 pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
     let ty = event.r#type();
     pen_sample(event, ty);
+    if matches!(
+        ty,
+        NSEventType::MouseMoved
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDragged
+    ) {
+        crate::pointer_latency::moved(event);
+    }
     let root = event_root(surface);
     let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
         root.ns()

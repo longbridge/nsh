@@ -52,6 +52,7 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod pointer_latency;
 mod popup;
 mod presenting;
 mod screen_color;

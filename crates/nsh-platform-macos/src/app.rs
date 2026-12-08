@@ -925,6 +925,7 @@ define_class!(
         // The app starts once the links it was launched with came.
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
+            crate::pointer_latency::configure();
             start_pending();
         }
 

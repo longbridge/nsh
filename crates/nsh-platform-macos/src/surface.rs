@@ -1488,11 +1488,14 @@ impl Surface {
         let clock = objc2_quartz_core::CACurrentMediaTime();
         self.last_tick.set(clock);
         let Some(monitor) = self.perf.borrow().clone() else {
-            return quiet(|| self.tick(now, drawn));
+            quiet(|| self.tick(now, drawn));
+            crate::pointer_latency::committed(now + period);
+            return;
         };
         let start = Instant::now();
         let dirty = self.wants_frames();
         quiet(|| self.tick(now, drawn));
+        crate::pointer_latency::committed(now + period);
         let ticked = Instant::now();
         let cost = ticked.duration_since(start);
         monitor.record_work(cost, dirty);
@@ -1567,6 +1570,7 @@ impl Surface {
             applied |= self.handle(message, monitor.as_deref());
         }
         if applied {
+            crate::pointer_latency::applied();
             self.write_animations();
         }
         applied
