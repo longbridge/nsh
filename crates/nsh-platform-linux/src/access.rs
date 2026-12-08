@@ -374,10 +374,11 @@ pub(crate) fn created(surface: &Surface, view: &NshView) {
 
 /// The view's props changed.
 pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
+    // Read before borrowing the state mutably: `id()` borrows it too.
+    let id = view.id();
     let test_id = {
         let mut s = view.state_mut();
         let s = &mut *s;
-        let id = view.id();
         let mut rel = surface.relations.borrow_mut();
         let controls = &s.props.accessibility.controls;
         if s.access.controls != *controls {
