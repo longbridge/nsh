@@ -496,6 +496,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 |---|---|---|---|---|
 | `open` | `.open(..)` | `boolean` | 无 | 是否打开，由应用控制。 |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | 没有 `open` 时，初始是否打开。 |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | 菜单的呈现方式：`"auto"` 跟随设备与宽度类别，`"popover"` 始终以弹出层锚定显示，`"sheet"` 始终以底部 sheet 加背景层呈现。 |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 以弹出层呈现时：它位于触发元素的哪一侧。 |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | 以弹出层呈现时：它如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 以弹出层呈现时：触发元素与弹出层之间的间距。 |
@@ -504,12 +505,16 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `popupStartingClass`、`popupStartingStyle` | `popup_starting_class`、`popup_starting_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以弹出层呈现时：弹出层第一帧的外观，叠加在它们自己的外观之上。 |
 | `popupEndingClass`、`popupEndingStyle` | `popup_ending_class`、`popup_ending_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以弹出层呈现时：弹出层关闭后的外观，过渡播放期间保留。 |
 | `backdropClass`、`backdropStyle` | `backdrop_class`、`backdrop_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：它后面的背景层。 |
+| `grabber` | `.grabber(..)` | `boolean` | `false` | 以 sheet 呈现时：在可滚动条目上方显示固定的抓手（grabber）。弹出层呈现时忽略。 |
+| `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：抓手的样式类与内联样式。 |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | 无 | 以 sheet 呈现时：抓手内部的装饰元素，与触控和无障碍区域分离。 |
+| `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 以 sheet 呈现时：读屏软件播报的抓手名称。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开它的元素。菜单打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 条目，每次打开时创建。 |
 
 ### ContextMenu
 
-`open`、`popupClass` / `popupStyle`、起始与结束外观、`backdropClass` / `backdropStyle`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
+`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|

@@ -1634,9 +1634,24 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
         .into_element()
 }
 
+/// How a [`Menu`] or [`ContextMenu`] presents itself (TS: `"auto" | "popover" | "sheet"`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum MenuPresentation {
+    /// Follows the device and size class: a popup on desktops and tablets in
+    /// a regular width, a bottom sheet on phones and tablets in a compact
+    /// width (the default).
+    #[default]
+    Auto,
+    /// Always a popup anchored at the trigger or pointer.
+    Popover,
+    /// Always a sheet at the bottom of the screen over a backdrop.
+    Sheet,
+}
+
 /// The parts and placement both kinds of menus take.
 #[derive(Clone, Copy)]
 struct Surface {
+    presentation: Prop<MenuPresentation>,
     placement: Prop<Placement>,
     align: Prop<Align>,
     offset: Prop<Points>,
@@ -1649,6 +1664,11 @@ struct Surface {
     popup_ending_style: Prop<Style>,
     backdrop_class: Prop<Option<SharedString>>,
     backdrop_style: Prop<Style>,
+    grabber: Prop<bool>,
+    grabber_class: Prop<Option<SharedString>>,
+    grabber_style: Prop<Style>,
+    grabber_content: Prop<Option<Slot>>,
+    grabber_accessibility_label: Prop<Option<SharedString>>,
 }
 
 impl Surface {
@@ -1662,6 +1682,17 @@ impl Surface {
             ending_class: self.popup_ending_class,
             ending_style: self.popup_ending_style,
         }
+    }
+
+    /// The sheet's pinned grabber, shown above the scrolling items.
+    fn grabber_view(self) -> impl IntoElement {
+        view()
+            .flex_shrink(0.0)
+            .app_class(self.grabber_class)
+            .inline_style(self.grabber_style)
+            .accessible(move || self.grabber_accessibility_label.with(Option::is_some))
+            .optional_label(self.grabber_accessibility_label)
+            .child(self.grabber_content.place(|content| content))
     }
 }
 
@@ -1705,9 +1736,19 @@ fn as_sheet() -> bool {
     !(pad && horizontal_size_class() == SizeClass::Regular)
 }
 
-/// The menu's popup or sheet, as [`as_sheet`] has it: made again the other
-/// way when that changes (a tablet's window resized across its size class),
-/// an open menu staying open in its new presentation.
+/// Whether a menu is presented as a bottom sheet for `presentation`.
+fn presents_as_sheet(presentation: MenuPresentation) -> bool {
+    match presentation {
+        MenuPresentation::Auto => as_sheet(),
+        MenuPresentation::Popover => false,
+        MenuPresentation::Sheet => true,
+    }
+}
+
+/// The menu's popup or sheet, as [`presents_as_sheet`] has it: made again
+/// the other way when that changes (a tablet's window resized across its
+/// size class, or `presentation` updated), an open menu staying open in its
+/// new presentation.
 fn presented(
     open: OpenState,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
@@ -1731,9 +1772,12 @@ fn presented(
             )
         }
     };
-    when(as_sheet, make(None))
-        .otherwise(make(Some(at)))
-        .into_element()
+    when(
+        move || presents_as_sheet(parts.presentation.get()),
+        make(None),
+    )
+    .otherwise(make(Some(at)))
+    .into_element()
 }
 
 /// Whether a menu's sheet let go after a swipe down `distance` points
@@ -2058,6 +2102,10 @@ fn surface(
                         }
                     })
                     .on_cancel(cancel.clone())
+                    .child(when(
+                        move || parts.grabber.get(),
+                        move || parts.grabber_view(),
+                    ))
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
             };
@@ -2135,6 +2183,12 @@ pub struct MenuProps {
     /// Open at first, while `open` is not set.
     #[prop(default)]
     pub default_open: Prop<bool>,
+    /// How the menu presents itself: `"auto"` (default, a popup on desktops
+    /// and tablets in a regular width, a bottom sheet on phones and tablets
+    /// in a compact width), `"popover"` (always anchored), or `"sheet"`
+    /// (always a bottom sheet over a backdrop).
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
     /// As a popup: the side of the trigger it goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -2178,6 +2232,23 @@ pub struct MenuProps {
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// As a sheet: shows a grabber at the top of the panel, above the
+    /// scrolling items so it stays pinned while long menus scroll. Looks
+    /// like nothing by default: style it with `grabberClass` /
+    /// `grabberStyle` or pass decoration in `grabberContent`. Ignored in
+    /// popup presentation.
+    #[prop(default)]
+    pub grabber: Prop<bool>,
+    /// As a sheet: the classes of the grabber.
+    pub grabber_class: Prop<Option<SharedString>>,
+    /// As a sheet: the inline style of the grabber, over its classes.
+    #[prop(default)]
+    pub grabber_style: Prop<Style>,
+    /// As a sheet: decoration inside the grabber, separate from its touch
+    /// and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
+    /// As a sheet: what screen readers call the grabber.
+    pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What opens it when pressed.
     pub trigger: Prop<Option<Slot>>,
     /// The items (`MenuItem`, `MenuSeparator`, `Submenu`, anything else),
@@ -2301,6 +2372,7 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     });
     let anchor = element_ref();
     let parts = Surface {
+        presentation: props.presentation,
         placement: props.placement,
         align: props.align,
         offset: props.offset,
@@ -2313,6 +2385,11 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        grabber: props.grabber,
+        grabber_class: props.grabber_class,
+        grabber_style: props.grabber_style,
+        grabber_content: props.grabber_content,
+        grabber_accessibility_label: props.grabber_accessibility_label,
     };
     let toggle = change.clone();
     // In a toolbar, the trigger is one of its items.
@@ -2422,6 +2499,13 @@ pub struct ContextMenuProps {
     /// No menu: the secondary button and held fingers do nothing.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// How the drawn menu presents itself: `"auto"` (default, a popup on
+    /// desktops and tablets in a regular width, a bottom sheet on phones
+    /// and tablets in a compact width), `"popover"` (always anchored), or
+    /// `"sheet"` (always a bottom sheet over a backdrop). Ignored when iOS
+    /// or Android shows the system menu (`items`).
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
     /// As a popup: the gap between the pointer and the popup.
     #[prop(default)]
     pub offset: Prop<Points>,
@@ -2450,6 +2534,20 @@ pub struct ContextMenuProps {
     /// The inline style of the backdrop, over its classes.
     #[prop(default)]
     pub backdrop_style: Prop<Style>,
+    /// As a sheet: shows a grabber at the top of the panel, above the
+    /// scrolling items. Ignored in popup presentation and system menus.
+    #[prop(default)]
+    pub grabber: Prop<bool>,
+    /// As a sheet: the classes of the grabber.
+    pub grabber_class: Prop<Option<SharedString>>,
+    /// As a sheet: the inline style of the grabber, over its classes.
+    #[prop(default)]
+    pub grabber_style: Prop<Style>,
+    /// As a sheet: decoration inside the grabber, separate from its touch
+    /// and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
+    /// As a sheet: what screen readers call the grabber.
+    pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
     /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
@@ -2568,6 +2666,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         }
     });
     let parts = Surface {
+        presentation: props.presentation,
         placement: Prop::from(Placement::Bottom),
         align: Prop::from(Align::Start),
         offset: props.offset,
@@ -2580,6 +2679,11 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         popup_ending_style: props.popup_ending_style,
         backdrop_class: props.backdrop_class,
         backdrop_style: props.backdrop_style,
+        grabber: props.grabber,
+        grabber_class: props.grabber_class,
+        grabber_style: props.grabber_style,
+        grabber_content: props.grabber_content,
+        grabber_accessibility_label: props.grabber_accessibility_label,
     };
     let hold = stored(None::<(Spawned<()>, Point<Points>)>);
     let opener = change.clone();

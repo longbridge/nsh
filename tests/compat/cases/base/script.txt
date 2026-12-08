@@ -5865,3 +5865,33 @@ covers [props] TimeField.segmentClass
 covers [props] TimeField.segmentStyle
 covers [props] TimeField.separatorClass
 covers [props] TimeField.separatorStyle
+# base-menu-presentation
+tap id:case-base-menu-presentation
+expect Mode: sheet
+tap text:PresTrigger
+expect PresItem
+expect MenuGrabberMark
+expect Positioned: none
+frame id:menu-grabber-pill 0 0 36 5
+style label:Menu grabber backgroundColor #123456ff
+style label:Menu grabber opacity 0.75
+tap text:PresItem
+absent PresItem
+tap id:toggle-mode
+expect Mode: popover
+tap text:PresTrigger
+expect PresItem
+expect Positioned: bottom
+absent MenuGrabberMark
+covers [props] Menu.presentation
+covers [props] Menu.grabber
+covers [props] Menu.grabberClass
+covers [props] Menu.grabberStyle
+covers [props] Menu.grabberContent
+covers [props] Menu.grabberAccessibilityLabel
+covers [props] ContextMenu.presentation
+covers [props] ContextMenu.grabber
+covers [props] ContextMenu.grabberClass
+covers [props] ContextMenu.grabberStyle
+covers [props] ContextMenu.grabberContent
+covers [props] ContextMenu.grabberAccessibilityLabel
