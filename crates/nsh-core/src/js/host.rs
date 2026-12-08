@@ -1245,6 +1245,9 @@ const GROUPS: &[(u32, &str, &str)] = &[
 /// of `nsh` (`WebView`, `Video`, ...) extend, and the options the refs'
 /// methods take (`RevealOptions`).
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let mut specs = Vec::new();

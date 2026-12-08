@@ -364,6 +364,9 @@ pub(crate) fn line_dash<L: HostList<Item: HostInput>>(
 /// declares the canvas's classes; `nsh-js` records natively from the same
 /// specs).
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let (mut path, mut context, mut properties) = (Vec::new(), Vec::new(), Vec::new());
