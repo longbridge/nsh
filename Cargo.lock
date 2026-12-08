@@ -3882,6 +3882,8 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-icon",
  "nsh-platform-apple",
  "nsh-platform-macos",
  "serde_json",

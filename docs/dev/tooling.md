@@ -816,9 +816,11 @@ finite transition rather than its first frames. Screenshots come back as base64 
 on graphical targets, versioned UTF-8 Cell JSON on `tui`. The test's side saves them, as the host may run on another machine. `app.window(id)`'s steps (`TestStep::WindowState`, `PressWindowClose`, `WindowScreenshot`) name a window of the app by its id; the agent finds its root node in the model (`Scene::window_root`) and asks the platform (`Native::window_state`, `press_window_close`, `window_screenshot`), and `Native::target_window` names the window each step on a view acts in. Their defaults name the first app window (or no window), so a platform starts with the app's declared windows and adds `Window.open`'s. `open`'s manual clock reaches the host in the
 test's setup (`TestEnvironment::clock`, its start in Unix milliseconds): `Model::set_up_engine` starts the engine on
 `Clock::manual(start).with_frames()`, and the host hands the started engine back (`Model::engine_started`). The
-test's `clock` steps are `TestStep::Clock` (`ClockChange::RunFor`, `FastForward`, `SetSystemTime`; the web's
-`SceneQuery::Clock`, after which the page pumps its engine), which `Model::move_clock` takes as the headless driver
-does, through `EngineControl::advance_clock`; `wait` moves the clock by its time too (`driver.rs`'s `Remote`), and
+test's `clock` steps are `TestStep::Clock` (`ClockChange::RunFor`, `FastForward`, `SetSystemTime`, `Pause`, `Resume`;
+the web's `SceneQuery::Clock`, after which the page pumps its engine), which `Model::move_clock` takes as the headless
+driver does, through `EngineControl::advance_clock` (`Pause` and `Resume` through `EngineControl::hold_clock`: held, the
+display's frames no longer move the clock, and a frame the app asks for waits for the test's next move of it); `wait`
+moves the clock by its time too (`driver.rs`'s `Remote`), not while held, and
 the agent's waits move it as the headless driver's do: `TestStep::WaitFor` a frame (16 ms) at a time between its
 looks (`Agent::next_frame`: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a batch), by its timeout at most,
 failing once as much real time passed too, and `waitUntil` takes `TestStep::NextFrame` between calls of its
@@ -828,7 +830,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). `open`'s locale, reduced motion and safe area, when it gives them (a
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows the
+surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
+the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
 set otherwise), reach the
 host in the test's setup (`TestEnvironment`, `DevServer::set_test_environment`) and its engine pins them
@@ -1242,9 +1246,15 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
   `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
   every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
-  only the `nsh-extra` modules of the features the app turns on. A host of another nsh version, a fork of either
-  nshm, any other Rust nshm, other targets and `nsh package` take the builds below. A CLI run from a checkout builds
-  its own host (with `nshm`) unless `NSH_RUNTIME` points at a prebuilt one.
+  only the `nsh-extra` modules of the features the app turns on. `nsh package --target macos` on Apple silicon takes
+  the same path when the prebuilt release runner has them as parts: `nsh-macos-app`'s `nshm` feature reaches each
+  `nsh-extra` module through a gate (`nsh_part_extra_<module>`) and `nsh-icon` through `nsh_part_icon`, the link kit
+  relinks the runner with only the modules the app turns on (and `<Icon>` when it has `nsh-icon` or an icon set), and
+  the kit's `nshm.json` (`nsh-extra`'s `[package.metadata.nsh]`, written by `cargo xtask dist`) gives the
+  `Info.plist` keys and entitlements of those features, merged as Cargo's metadata would be. A host or runner of
+  another nsh version, a fork of either nshm, any other Rust nshm, the other targets and `--arch x86_64|universal` take
+  the builds below. A CLI run from a checkout builds its own host (with `nshm`) unless `NSH_RUNTIME` points at a
+  prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,

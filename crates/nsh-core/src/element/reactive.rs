@@ -1120,6 +1120,36 @@ pub fn use_context<T: Clone + 'static>() -> Option<T> {
     None
 }
 
+/// Provides on the current owner, again, what `memo`'s run provided itself:
+/// the context frames it sees above those of `root`, the root it was made
+/// in. The elements a memo made are expanded under the owner that places
+/// them, so what they make then (a [`super::dynamic`], a component) sees
+/// what the run provided as if it had run under that owner.
+pub(crate) fn provide_context_of<T>(memo: &Memo<T>, root: Owner) {
+    if !memo.handle.live() {
+        return;
+    }
+    let frames = {
+        let graph = graph();
+        let base = graph.context_of(root.graph_id());
+        let mut frame = graph.context_of(memo.handle.id);
+        let mut frames = Vec::new();
+        while let Some(f) = frame {
+            if base.as_ref().is_some_and(|base| Rc::ptr_eq(base, &f)) {
+                break;
+            }
+            frames.push(f.data.clone());
+            frame = f.parent.clone();
+        }
+        frames
+    };
+    // Outermost first, as the run provided them.
+    for data in frames.into_iter().rev() {
+        let replaced = graph().provide(data);
+        drop(replaced);
+    }
+}
+
 /// An owner: what was made under it is disposed with it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Owner(Option<Handle>);

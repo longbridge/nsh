@@ -1716,6 +1716,9 @@ enum Message {
     /// Moves a manual clock forward by this much, then calls back; unless
     /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
     Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
+    /// A test holds the manual clock from now on, or lets it move again,
+    /// then calls back ([`EngineControl::hold_clock`]).
+    HoldClock(bool, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
     /// engine is idle, when the next timer is due and whether it is
     /// reading a bundled file ([`EngineControl::flush_until_due`]).
@@ -2083,6 +2086,18 @@ impl EngineControl {
             .tx
             .send(Message::Advance(by, advance.clone(), Box::new(done)));
         advance
+    }
+
+    /// A test holds the engine's manual clock from now on (`clock.pause()`
+    /// on a real platform), or lets it move again. Held, the display's
+    /// frames stop moving the clock ([`Clock::with_frames`]) and a frame the
+    /// app asks for waits for the test's next move of it
+    /// ([`EngineControl::advance_clock`]), which runs the frames on its way,
+    /// as a headless run's paused clock does. Then `done` runs, on the
+    /// engine's thread, once it took the hold. Nothing on the system's clock.
+    #[doc(hidden)]
+    pub fn hold_clock(&self, held: bool, done: impl FnOnce() + Send + 'static) {
+        let _ = self.tx.send(Message::HoldClock(held, Box::new(done)));
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -2731,6 +2746,10 @@ struct Driver<M: TextEngine + 'static> {
     /// When the last display frame ran, on a clock that moves with the
     /// display's frames: the next one comes a frame after it.
     last_frame: Option<Instant>,
+    /// A test holds the clock ([`EngineControl::hold_clock`]), and whether
+    /// the display's frames moved it before: held, they do not, and one the
+    /// app asks for waits for the test's next move of it.
+    clock_held: Option<bool>,
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
     _host: host_channel::HostAttachment,
@@ -3034,6 +3053,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock: config.clock.clone(),
             context: config.context.clone(),
             last_frame: None,
+            clock_held: None,
             _host: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             trial: trial.clone(),
@@ -3111,7 +3131,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) = message {
+            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
                 moves.push(message);
             } else if !handle(script, state, message) {
                 return None;
@@ -3263,9 +3283,30 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !advance.take() {
                     return true;
                 }
-                let running = self.advance(by, rx, self.clock.moves_with_frames());
+                let running = self.advance(by, rx, self.frames_on_the_way());
                 done();
                 running
+            }
+            Message::HoldClock(held, done) => {
+                // (Nothing holds the system's clock.)
+                if held && self.clock.is_manual() {
+                    // What it goes back to: the first of a run of holds notes it.
+                    self.clock_held
+                        .get_or_insert(self.clock.moves_with_frames());
+                    self.clock.move_with_frames(false);
+                } else if let Some(frames) = self.clock_held.take() {
+                    self.clock.move_with_frames(frames);
+                    // A frame the app asked for while the clock was held
+                    // waited for the test's move ([`Driver::handle`]): the
+                    // platform gave the frame it was asked for meanwhile, and
+                    // asks no more until asked again, so it is, for the frame
+                    // still waiting.
+                    if self.state.frame_requested {
+                        self.sink.request_frame();
+                    }
+                }
+                done();
+                true
             }
             Message::Flush(done) => {
                 let running = self.flush(rx);
@@ -3287,8 +3328,19 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let by = self.next_frame() - self.clock.now();
                 self.advance(by, rx, true)
             }
+            // A test holds the clock: a frame the app asks for waits for the
+            // test's next move of it, which runs it there, as on a headless
+            // run's paused clock.
+            Message::Frame if self.clock_held.is_some() => true,
             message => handle(self.script.as_ref(), &mut self.state, message),
         }
+    }
+
+    /// Whether a move of the clock runs the display's frames on the way
+    /// ([`Driver::advance`]): on a clock that moves with them, or one a test
+    /// holds, whose frames wait for the test's moves.
+    fn frames_on_the_way(&self) -> bool {
+        self.clock.moves_with_frames() || self.clock_held.is_some()
     }
 
     /// Moves a manual clock forward by `by` ([`EngineControl::advance_clock`]):
@@ -3355,14 +3407,19 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// again while that queues more, [`MAX_FLUSH_ROUNDS`] times at most.
     /// False on shutdown.
     fn flush(&mut self, rx: &Receiver<Message>) -> bool {
-        let frames = self.clock.moves_with_frames();
         for _ in 0..MAX_FLUSH_ROUNDS {
             while let Ok(message) = rx.try_recv() {
                 if !self.handle(message, rx) {
                     return false;
                 }
             }
-            // A manual clock stays where it is: what is due now runs.
+            // A manual clock stays where it is: what is due now runs. Whether
+            // its frames move it is read here, once a round, after the
+            // messages above: a hold one of them took holds from now on. A
+            // held clock does not move with the frames — `hold_clock` turned
+            // that off — so none runs meanwhile, and none waits in here: the
+            // frames the app asks for wait for the test's moves.
+            let frames = self.clock.moves_with_frames();
             if !self.advance(std::time::Duration::ZERO, rx, frames) {
                 return false;
             }
@@ -5266,7 +5323,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
-        Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),
+        Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+            unreachable!("the driver moves the clock")
+        }
         Message::Shutdown => return false,
     }
     true
@@ -5288,26 +5347,34 @@ impl PacedBinds {
     }
 }
 
-/// Appends a commit's items to the frame's. A scroll view's content size
-/// that the frame already sets is updated to the later size (unless the
-/// view scrolls in between): a row relaid over two commits must not send
-/// the platform a transient size, which clamps the offset before the
-/// content grows back (a list jumping when a row expands).
+/// Appends a commit's items to the frame's. Every content size the frame
+/// sets for a scroll view takes the view's latest one, back to the view's
+/// last scroll (a scroll keeps the size it scrolled against): a row relaid
+/// over several commits must not send the platform a transient size, which
+/// clamps the offset before the content grows back (a list jumping when a
+/// row expands). Items keep their order; only sizes change.
 fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::MountItem>) {
     use nsh_core::MountItem;
     let start = frame.len();
     frame.extend(items);
-    for k in start..frame.len() {
-        let MountItem::ScrollContent { id, size } = frame[k] else {
-            continue;
-        };
-        let earlier = frame[..k].iter().rposition(|m| {
-            matches!(m, MountItem::ScrollContent { id: e, .. } | MountItem::ScrollBy { id: e, .. } if *e == id)
-        });
-        if let Some(j) = earlier
-            && let MountItem::ScrollContent { size: s, .. } = &mut frame[j]
-        {
-            *s = size;
+    // Every earlier extension left each view's sizes between its scrolls
+    // equal, so only a new size can change any.
+    if !frame[start..]
+        .iter()
+        .any(|m| matches!(m, MountItem::ScrollContent { .. }))
+    {
+        return;
+    }
+    // One pass from the end: each view's latest size since the scroll
+    // reached last, if any.
+    let mut latest = FxHashMap::default();
+    for item in frame.iter_mut().rev() {
+        match item {
+            MountItem::ScrollContent { id, size } => *size = *latest.entry(*id).or_insert(*size),
+            MountItem::ScrollBy { id, .. } => {
+                latest.remove(id);
+            }
+            _ => {}
         }
     }
 }
@@ -5423,8 +5490,9 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 mod tests {
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
-        use super::{Environment, Os};
         use nsh_core::tailwind::Platform;
+
+        use super::{Environment, Os};
         // iOS covers Mac Catalyst (it runs as `Os::Ios`).
         for (os, expected) in [
             (Os::Ios, Platform::Ios),
@@ -5664,6 +5732,70 @@ mod tests {
         ];
         super::extend_frame(&mut frame, vec![content(Points(544.0))]);
         assert_eq!(heights(&frame), [313.0, 544.0]);
+    }
+
+    #[test]
+    fn a_frame_sends_each_scroll_views_latest_content_size_between_scrolls() {
+        let content = |id, height| MountItem::ScrollContent {
+            id,
+            size: Size::new(Points(390.0), Points(height)),
+        };
+        let scroll = |id| MountItem::ScrollBy {
+            id,
+            dx: Points(0.0),
+            dy: Points(10.0),
+        };
+        // Each item as (scroll?, view, height), in order.
+        let items = |frame: &[MountItem]| -> Vec<(bool, nsh_core::NodeId, f32)> {
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::ScrollContent { id, size } => Some((false, *id, size.height.0)),
+                    MountItem::ScrollBy { id, .. } => Some((true, *id, 0.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A row of view 2 shrinks and grows back over three commits, with
+        // view 3 relaid in between: no transient size of either is sent.
+        let mut frame = vec![content(2, 900.0), content(3, 100.0)];
+        super::extend_frame(&mut frame, vec![content(2, 300.0), content(3, 200.0)]);
+        super::extend_frame(&mut frame, vec![content(2, 900.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+            ]
+        );
+        // View 2 scrolls: its sizes before keep what it scrolled against,
+        // while view 3's sizes still all take its latest.
+        super::extend_frame(
+            &mut frame,
+            vec![scroll(2), content(2, 500.0), content(3, 250.0)],
+        );
+        super::extend_frame(&mut frame, vec![content(2, 700.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (true, 2, 0.0),
+                (false, 2, 700.0),
+                (false, 3, 250.0),
+                (false, 2, 700.0),
+            ]
+        );
+        // A commit without content sizes changes none.
+        super::extend_frame(&mut frame, vec![scroll(3)]);
+        assert_eq!(items(&frame).len(), 10);
+        assert_eq!(items(&frame)[1], (false, 3, 250.0));
     }
 
     #[test]

@@ -358,9 +358,16 @@ impl<M: TextEngine> Core<M> {
     /// Makes region `region` of `host`'s view in `parent` a binding under
     /// the current owner; returns its id (its nodes come with its first
     /// patch).
-    pub(super) fn bind_region(&mut self, host: NodeId, parent: NodeId, region: Region) -> u32 {
+    pub(super) fn bind_region(
+        &mut self,
+        host: NodeId,
+        parent: NodeId,
+        region: Region,
+        inst: &mut Instance,
+    ) -> u32 {
         let id = self.components.next_region;
         self.components.next_region += 1;
+        inst.regions.push(id);
         self.components.regions.insert(
             id,
             RegionState {
@@ -501,6 +508,7 @@ impl<M: TextEngine> Core<M> {
         self.forget_released_hosts();
         let mut any = false;
         loop {
+            any |= self.flush_js_children();
             // The insets components read, as their screens have them now.
             for host in self.components.runtime.inset_hosts() {
                 let insets = self.insets_of(host);
@@ -786,7 +794,7 @@ impl<M: TextEngine> Core<M> {
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
             match e.part {
-                Part::Children => nodes.extend_from_slice(&inst.js_children),
+                Part::Children => inst.js_children.extend_into(&mut nodes),
                 Part::Filled(name) => {
                     if let Some(fill) = self.fill_of(&inst, name) {
                         nodes.extend(self.fill_nodes(fill));
@@ -823,15 +831,21 @@ impl<M: TextEngine> Core<M> {
         // (Resolved with the host's instance back: a region after this one
         // may hold its JS children.)
         let mut before = self.anchor_node(state.anchor);
-        let parent_key = self.key(parent).ok().filter(|_| !nested);
+        if nested {
+            self.place_in_nested(parent, &nodes, before);
+            return;
+        }
+        let parent_key = self.key(parent).ok();
         // Where `before` is among the parent's children (their end for
         // `None`), when known.
         let mut next = parent_key.and_then(|key| {
             let children = &self.nodes[key as usize].children;
             match before {
-                Some(id) => children
-                    .iter()
-                    .position(|&child| self.nodes[child as usize].id == id),
+                Some(id) => self
+                    .key(id)
+                    .ok()
+                    .and_then(|anchor| super::position_from_ends(children, &anchor))
+                    .map(|(at, _)| at),
                 None => Some(children.len()),
             }
         });
@@ -851,12 +865,10 @@ impl<M: TextEngine> Core<M> {
         // goes right before the anchor, in order. Placed from the last, each
         // would go before the one placed last and move every node placed
         // so far: n rows moved n²/2 children.
-        if !nested
-            && nodes.iter().all(|&id| {
-                self.key(id)
-                    .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
-            })
-        {
+        if nodes.iter().all(|&id| {
+            self.key(id)
+                .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
+        }) {
             for &child in &nodes {
                 let _ = self.apply_op(Op::Insert {
                     parent,
@@ -869,7 +881,7 @@ impl<M: TextEngine> Core<M> {
         // A small append at the end of a long region leaves every retained
         // row where it is. Insert only the new tail instead of scanning it
         // into a reorder plan and copying the parent's long child vectors.
-        if !nested && let Some(retained) = self.small_tail_append(parent, &nodes, before) {
+        if let Some(retained) = self.small_tail_append(parent, &nodes, before) {
             // Insert the small tail right-to-left exactly as the row-by-row
             // path does: modal presentation and focus observe that order.
             let mut tail_before = before;
@@ -883,7 +895,7 @@ impl<M: TextEngine> Core<M> {
             }
             return;
         }
-        if !nested && let Some(keep) = self.begin_reorder_batch(parent, &nodes, before) {
+        if let Some(keep) = self.begin_reorder_batch(parent, &nodes, before) {
             for &child in nodes.iter().rev() {
                 if !keep.contains(&child) {
                     let _ = self.insert_in_reorder_batch(parent, child, before);
@@ -897,38 +909,32 @@ impl<M: TextEngine> Core<M> {
         // adjacency-preserving path directly: it needs no positions map,
         // LIS chain or rebuilt vectors.
         for &child in nodes.iter().rev() {
-            if nested {
-                if !self.nested_precedes(parent, child, before) {
-                    self.join_nested_at(parent, child, before);
-                }
-            } else {
-                // Looked for right before the node after it.
-                let after = next;
-                next = self.preceding(
+            // Looked for right before the node after it.
+            let after = next;
+            next = self.preceding(
+                parent,
+                child,
+                before,
+                after.and_then(|at| at.checked_sub(1)),
+            );
+            if next.is_none() {
+                let _ = self.apply_op(Op::Insert {
                     parent,
                     child,
                     before,
-                    after.and_then(|at| at.checked_sub(1)),
-                );
-                if next.is_none() {
-                    let _ = self.apply_op(Op::Insert {
-                        parent,
-                        child,
-                        before,
-                    });
-                    // In the place `before` had, or right before it when
-                    // the child moved from before it: the node before it
-                    // is looked for next to it, so a node kept after new
-                    // ones is found without a search of the children.
-                    next = after.and_then(|at| {
-                        let children = &self.nodes[parent_key? as usize].children;
-                        std::iter::once(at).chain(at.checked_sub(1)).find(|&at| {
-                            children
-                                .get(at)
-                                .is_some_and(|&c| self.nodes[c as usize].id == child)
-                        })
-                    });
-                }
+                });
+                // In the place `before` had, or right before it when
+                // the child moved from before it: the node before it
+                // is looked for next to it, so a node kept after new
+                // ones is found without a search of the children.
+                next = after.and_then(|at| {
+                    let children = &self.nodes[parent_key? as usize].children;
+                    std::iter::once(at).chain(at.checked_sub(1)).find(|&at| {
+                        children
+                            .get(at)
+                            .is_some_and(|&c| self.nodes[c as usize].id == child)
+                    })
+                });
             }
             before = Some(child);
         }
@@ -979,19 +985,18 @@ impl<M: TextEngine> Core<M> {
         inst.event_handlers.retain(|(id, _)| live(id));
         inst.responders.retain(|(id, _)| live(id));
         inst.bound.retain(|id, _| live(id));
+        inst.regions
+            .retain(|id| self.components.regions.contains_key(id));
     }
 
-    /// Releases the regions of `host`'s view (the host goes).
-    pub(super) fn release_regions(&mut self, host: NodeId) {
-        let regions: Vec<u32> = self
-            .components
-            .regions
-            .iter()
-            .filter(|(_, s)| s.host == host)
-            .map(|(&id, _)| id)
-            .collect();
+    /// Releases the regions owned by a host's view (the host goes).
+    pub(super) fn release_regions(&mut self, regions: Vec<u32>) {
         // Their nodes go too (a region inside another is released with it).
         for region in regions {
+            #[cfg(test)]
+            self.components
+                .region_release_work
+                .set(self.components.region_release_work.get() + 1);
             self.release_region(region);
         }
     }

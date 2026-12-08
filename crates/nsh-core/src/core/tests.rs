@@ -62448,6 +62448,89 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
     c.layout.assert_aligned_invariants();
 }
 
+/// A long keyed region reordered in one batch (`LayoutTree::replace_children`)
+/// syncs baseline alignment for the rows joining it: a detached row holding
+/// text stands on the row's baseline like the rows it joins.
+mod baseline_reorder_batch {
+    use super::*;
+    use crate::{
+        element::{Component, Root, Scope},
+        prelude::*,
+    };
+
+    thread_local! {
+        static ITEMS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+    }
+
+    /// Key 100 holds 30pt text; the others hold 10pt text.
+    const BIG: u32 = 100;
+
+    #[derive(Default)]
+    struct BaselineRows;
+
+    impl Component for BaselineRows {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+            let items = signal((0..33u32).collect::<Vec<_>>());
+            ITEMS.with(|saved| saved.set(Some(items)));
+            let rows = each(
+                items,
+                |key| *key,
+                move |item, _| {
+                    let size = if item.get_untracked() == BIG {
+                        30.0
+                    } else {
+                        10.0
+                    };
+                    vec![view().child(text("x").text_size(px(size))).into_element()]
+                },
+            );
+            view()
+                .app_class(Some("flex-row items-baseline".into()))
+                .child(rows)
+        }
+    }
+
+    fn row_tops(c: &Core<BaselineEngine>, host: NodeId) -> Vec<f32> {
+        let key = c.key(host).unwrap();
+        c.nodes[key as usize]
+            .children
+            .iter()
+            .map(|&row| c.nodes[row as usize].frame.origin.y.0)
+            .collect()
+    }
+
+    #[test]
+    fn a_batched_reorder_aligns_a_joining_row_by_its_first_baseline() {
+        let mut c = Core::new(BaselineEngine, size_pt(1000.0, 480.0));
+        c.mount_root(&Root::new::<BaselineRows>(|| ()));
+        let batch = c.commit().unwrap();
+        let host = super::views::root_host(&batch);
+        // Every row holds 10pt text: same baseline, all at the top.
+        assert_eq!(row_tops(&c, host), vec![0.0; 33]);
+        c.layout.assert_aligned_invariants();
+
+        // Reverse the 33 rows and put a detached 30pt row first: 34 rows,
+        // past the batch threshold, so one `replace_children` places them.
+        let keys: Vec<u32> = [BIG].into_iter().chain((0..33u32).rev()).collect();
+        {
+            let _entered = c.components.runtime.enter();
+            ITEMS.with(Cell::get).unwrap().set(keys);
+        }
+        c.commit().unwrap();
+        assert_eq!(c.components.reorder_batch_plans.get(), 1);
+        c.layout.assert_aligned_invariants();
+        // 30pt text: height 37.5, baseline 28.5; 10pt text: baseline 9.5.
+        // The 10pt rows start at 28.5 - 9.5 = 19. (Aligned by its bottom
+        // edge instead, the joining row would put them at 37.5 - 9.5 = 28.)
+        let tops = row_tops(&c, host);
+        assert_eq!(tops[0], 0.0);
+        assert_eq!(&tops[1..], &[19.0; 33]);
+    }
+}
+
 #[test]
 fn resizing_a_nested_text_in_a_baseline_row_relays_out_only_that_row() {
     let run_with_rows = |count: usize| -> (u64, u64) {
@@ -64795,6 +64878,9 @@ mod reconciliation_cleanup;
 
 #[path = "component_host_tests.rs"]
 mod component_host;
+
+#[path = "host_children_tests.rs"]
+mod host_children;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
@@ -67978,6 +68064,56 @@ fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
         laid("self-start w-40 h-10 text-base whitespace-nowrap").0,
         0
     );
+}
+
+/// A box as tall as its lines keeps them all when rounding its edges to
+/// device pixels takes most of a pixel off it: four lines of 16.725pt
+/// (66.9pt) at y 0.55 are in a box from 1 to 67, 66pt high.
+#[test]
+fn a_box_as_tall_as_its_lines_keeps_them_when_rounded_shorter() {
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            class_op(3, "self-start mt-[0.55px] text-base leading-[16.725px]"),
+            Op::CreateText {
+                id: 4,
+                text: "One\nTwo\nThree\nFour".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let (max_lines, height) = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::Text {
+                id: 3,
+                text,
+                content,
+                ..
+            } => Some((text.max_lines, content.size.height.0)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(height < 66.9 - 0.5, "the rounded box is {height} high");
+    assert_eq!(max_lines, 0, "the lines were cut to the rounded box");
 }
 
 /// A view taking its parent's corners (`Prop::ParentCorners`) has the

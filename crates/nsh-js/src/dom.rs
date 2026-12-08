@@ -1914,10 +1914,12 @@ fn platform_props(
     }
     // SAFETY: property reads of live values; every value got is freed.
     unsafe {
-        let keys = |obj: JsValue| -> Vec<String> {
+        // `Err` (an exception pending) when listing threw (a Proxy's
+        // `ownKeys`) or a name could not be made.
+        let keys = |obj: JsValue| -> Result<Vec<String>, JsValue> {
             let mut out = Vec::new();
             if !qjs::JS_IsObject(obj) {
-                return out;
+                return Ok(out);
             }
             let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
             let mut len: u32 = 0;
@@ -1927,20 +1929,23 @@ fn platform_props(
                 &mut len,
                 obj,
                 (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
-            ) != 0
+            ) < 0
             {
-                return out;
+                return Err(qjs::JS_EXCEPTION);
             }
+            let mut made = Ok(());
             for i in 0..len as usize {
                 let atom = (*tab.add(i)).atom;
                 let s = qjs::JS_AtomToCStringLen(cx, std::ptr::null_mut(), atom);
-                if !s.is_null() {
-                    out.push(CStr::from_ptr(s).to_string_lossy().into_owned());
-                    qjs::JS_FreeCString(cx, s);
+                if s.is_null() {
+                    made = Err(qjs::JS_EXCEPTION);
+                    break;
                 }
+                out.push(CStr::from_ptr(s).to_string_lossy().into_owned());
+                qjs::JS_FreeCString(cx, s);
             }
             qjs::JS_FreePropertyEnum(cx, tab, len);
-            out
+            made.map(|()| out)
         };
         let get = |obj: JsValue, key: &str| -> JsValue {
             if !qjs::JS_IsObject(obj) {
@@ -1956,17 +1961,28 @@ fn platform_props(
                 set_prop(cx, node, key, value, old)
             }
         };
-        let next_keys = keys(value);
-        for key in keys(prev) {
+        let next_keys = keys(value)?;
+        for key in keys(prev)? {
             if !next_keys.contains(&key) {
                 let old = get(prev, &key);
+                if qjs::JS_IsException(old) {
+                    return Err(old);
+                }
                 let r = set(&key, UNDEFINED, old);
                 qjs::JS_FreeValue(cx, old);
                 r?;
             }
         }
         for key in next_keys {
-            let (v, old) = (get(value, &key), get(prev, &key));
+            let v = get(value, &key);
+            if qjs::JS_IsException(v) {
+                return Err(v);
+            }
+            let old = get(prev, &key);
+            if qjs::JS_IsException(old) {
+                qjs::JS_FreeValue(cx, v);
+                return Err(old);
+            }
             let r = set(&key, v, old);
             qjs::JS_FreeValue(cx, v);
             qjs::JS_FreeValue(cx, old);
@@ -2108,18 +2124,24 @@ unsafe extern "C" fn spread_run(
         };
         let prev = arg(argc, argv, 0);
         let next = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(next) || !qjs::JS_IsObject(props) {
+            return next;
+        }
         let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
         let mut len: u32 = 0;
-        if !qjs::JS_IsObject(props)
-            || qjs::JS_GetOwnPropertyNames(
-                cx,
-                &mut tab,
-                &mut len,
-                props,
-                (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
-            ) != 0
+        // A Proxy's `ownKeys` (or the descriptor reads the enumerable filter
+        // makes) can throw: the run fails with it rather than leaving it
+        // pending behind a value.
+        if qjs::JS_GetOwnPropertyNames(
+            cx,
+            &mut tab,
+            &mut len,
+            props,
+            (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as c_int,
+        ) < 0
         {
-            return next;
+            qjs::JS_FreeValue(cx, next);
+            return qjs::JS_EXCEPTION;
         }
         let mut failed = None;
         for i in 0..len as usize {
@@ -2147,15 +2169,26 @@ unsafe extern "C" fn spread_run(
             } else {
                 UNDEFINED
             };
+            if qjs::JS_IsException(old) {
+                qjs::JS_FreeValue(cx, v);
+                failed = Some(old);
+                break;
+            }
             let r = if qjs::JS_IsStrictEqual(cx, old, v) && !followed(cx, &name_str, v) {
                 Ok(())
             } else {
                 set_prop(cx, node, &name_str, v, old)
             };
             qjs::JS_FreeValue(cx, old);
-            qjs::JS_SetProperty(cx, next, atom, v);
             if let Err(e) = r {
+                qjs::JS_FreeValue(cx, v);
                 failed = Some(e);
+                break;
+            }
+            // Takes `v`; a setter inherited from `Object.prototype` can
+            // throw.
+            if qjs::JS_SetProperty(cx, next, atom, v) < 0 {
+                failed = Some(qjs::JS_EXCEPTION);
                 break;
             }
         }
@@ -3223,22 +3256,32 @@ unsafe extern "C" fn merge(
                 qjs::JS_FreeValue(cx, target);
                 return qjs::JS_EXCEPTION;
             }
-            for j in 0..len as usize {
-                copy_property(cx, target, source, (*tab.add(j)).atom);
-            }
+            let copied = (0..len as usize)
+                .try_for_each(|j| copy_property(cx, target, source, (*tab.add(j)).atom));
             qjs::JS_FreePropertyEnum(cx, tab, len);
+            if copied.is_err() {
+                qjs::JS_FreeValue(cx, target);
+                return qjs::JS_EXCEPTION;
+            }
         }
         target
     }
 }
 
 /// Defines `source`'s own property `atom` on `target` as it is: a getter
-/// stays a getter (props keep following what they read).
+/// stays a getter (props keep following what they read). A property gone
+/// since it was listed is skipped; `Err` (an exception pending) when
+/// reading or defining it threw (a Proxy's `getOwnPropertyDescriptor`).
 ///
 /// # Safety
 ///
 /// Live objects and atom.
-unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, atom: qjs::JSAtom) {
+unsafe fn copy_property(
+    cx: *mut JsContext,
+    target: JsValue,
+    source: JsValue,
+    atom: qjs::JSAtom,
+) -> Result<(), ()> {
     // SAFETY: per the contract; descriptor values are freed after use.
     unsafe {
         let mut desc = qjs::JSPropertyDescriptor {
@@ -3247,8 +3290,11 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
             getter: UNDEFINED,
             setter: UNDEFINED,
         };
-        if qjs::JS_GetOwnProperty(cx, &mut desc, source, atom) <= 0 {
-            return;
+        // Below zero the descriptor was not filled in: nothing to free.
+        match qjs::JS_GetOwnProperty(cx, &mut desc, source, atom) {
+            r if r < 0 => return Err(()),
+            0 => return Ok(()),
+            _ => {}
         }
         let flags = if desc.flags & qjs::JS_PROP_GETSET as c_int != 0 {
             qjs::JS_PROP_HAS_GET | qjs::JS_PROP_HAS_SET
@@ -3258,7 +3304,7 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
             | qjs::JS_PROP_ENUMERABLE
             | qjs::JS_PROP_HAS_CONFIGURABLE
             | qjs::JS_PROP_CONFIGURABLE;
-        qjs::JS_DefineProperty(
+        let defined = qjs::JS_DefineProperty(
             cx,
             target,
             atom,
@@ -3270,6 +3316,7 @@ unsafe fn copy_property(cx: *mut JsContext, target: JsValue, source: JsValue, at
         qjs::JS_FreeValue(cx, desc.value);
         qjs::JS_FreeValue(cx, desc.getter);
         qjs::JS_FreeValue(cx, desc.setter);
+        if defined < 0 { Err(()) } else { Ok(()) }
     }
 }
 
@@ -3283,8 +3330,13 @@ pub(crate) unsafe extern "C" fn split(
 ) -> JsValue {
     let (source, keys) = (arg(argc, argv, 0), arg(argc, argv, 1));
     // SAFETY: reads and definitions on live objects; what is made is
-    // returned or freed.
+    // returned or freed, the atoms of `names` on every path.
     unsafe {
+        let free_names = |names: Vec<qjs::JSAtom>| {
+            for atom in names {
+                qjs::JS_FreeAtom(cx, atom);
+            }
+        };
         let mut names = Vec::new();
         if qjs::JS_IsArray(keys) {
             // Read natively: a sparse array is as long as it says.
@@ -3292,9 +3344,18 @@ pub(crate) unsafe extern "C" fn split(
                 return qjs::JS_EXCEPTION;
             };
             for i in 0..n {
+                // A getter on the array or a key's `toString` can throw.
                 let k = qjs::JS_GetPropertyUint32(cx, keys, i);
+                if qjs::JS_IsException(k) {
+                    free_names(names);
+                    return k;
+                }
                 let atom = qjs::JS_ValueToAtom(cx, k);
                 qjs::JS_FreeValue(cx, k);
+                if atom == qjs::JS_ATOM_NULL {
+                    free_names(names);
+                    return qjs::JS_EXCEPTION;
+                }
                 names.push(atom);
             }
         }
@@ -3303,26 +3364,36 @@ pub(crate) unsafe extern "C" fn split(
         names.sort_unstable();
         let picked = qjs::JS_NewObject(cx);
         let rest = qjs::JS_NewObject(cx);
-        if qjs::JS_IsObject(source) {
+        let mut copied = Ok(());
+        if qjs::JS_IsException(picked) || qjs::JS_IsException(rest) {
+            copied = Err(());
+        } else if qjs::JS_IsObject(source) {
             let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
             let mut len: u32 = 0;
             let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK | qjs::JS_GPN_ENUM_ONLY)
                 as c_int;
-            if qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, source, flags) == 0 {
-                for j in 0..len as usize {
+            // A Proxy's `ownKeys` (or the descriptor reads the enumerable
+            // filter makes) can throw: nothing is listed then.
+            if qjs::JS_GetOwnPropertyNames(cx, &mut tab, &mut len, source, flags) < 0 {
+                copied = Err(());
+            } else {
+                copied = (0..len as usize).try_for_each(|j| {
                     let atom = (*tab.add(j)).atom;
                     let target = if names.binary_search(&atom).is_ok() {
                         picked
                     } else {
                         rest
                     };
-                    copy_property(cx, target, source, atom);
-                }
+                    copy_property(cx, target, source, atom)
+                });
                 qjs::JS_FreePropertyEnum(cx, tab, len);
             }
         }
-        for atom in names {
-            qjs::JS_FreeAtom(cx, atom);
+        free_names(names);
+        if copied.is_err() {
+            qjs::JS_FreeValue(cx, picked);
+            qjs::JS_FreeValue(cx, rest);
+            return qjs::JS_EXCEPTION;
         }
         let mut items = [picked, rest];
         qjs::JS_NewArrayFrom(cx, 2, items.as_mut_ptr())
@@ -5118,6 +5189,9 @@ unsafe extern "C" fn read_prop(
             return UNDEFINED;
         }
         let key = qjs::JS_ValueToAtom(cx, *data.add(1));
+        if key == qjs::JS_ATOM_NULL {
+            return qjs::JS_EXCEPTION;
+        }
         let v = qjs::JS_GetProperty(cx, *data, key);
         qjs::JS_FreeAtom(cx, key);
         v
@@ -6792,6 +6866,112 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// `split` throws what a Proxy trap, an item getter or a key's
+    /// `toString` threw (nothing left pending behind a value), and still
+    /// keeps getters lazy and enumerable symbols.
+    #[test]
+    fn split_throws_what_reading_its_arguments_threw() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { split } from "nsh";
+            const log = [];
+            const thrower = (message) => () => { throw new Error(message); };
+            const fail = (what, f) => {
+                try { f(); log.push(`${what} returned`); }
+                catch (e) { log.push(`${what}: ${e.message}`); }
+            };
+            fail("ownKeys", () => split(new Proxy({ a: 1 }, { ownKeys: thrower("ownKeys") }), ["a"]));
+            fail("listed", () => split(
+                new Proxy({ a: 1 }, { getOwnPropertyDescriptor: thrower("listed") }),
+                ["a"],
+            ));
+            // Listed fine, thrown when copied.
+            let calls = 0;
+            fail("copied", () => split(new Proxy({ a: 1, b: 2 }, {
+                getOwnPropertyDescriptor(target, key) {
+                    if (++calls > 2) throw new Error("copied");
+                    return Reflect.getOwnPropertyDescriptor(target, key);
+                },
+            }), ["a"]));
+            fail("key", () => split({ a: 1 }, ["a", { toString: thrower("key") }]));
+            const keys = ["a"];
+            Object.defineProperty(keys, 1, { get: thrower("item"), enumerable: true });
+            fail("item", () => split({ a: 1 }, keys));
+            let reads = 0;
+            const sym = Symbol("s");
+            const props = { get a() { reads++; return 1; }, b: 2, [sym]: 3 };
+            Object.defineProperty(props, "hidden", { value: 4, enumerable: false });
+            const [picked, rest] = split(props, ["a", sym]);
+            log.push(
+                reads,
+                typeof Object.getOwnPropertyDescriptor(picked, "a").get,
+                picked[sym],
+                Object.keys(rest).join(),
+                "hidden" in rest,
+                picked.a,
+                reads,
+            );
+            report(log);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#"["ownKeys: ownKeys","listed: listed","copied: copied","key: key","item: item",0,"function",3,"b",false,1,1]"#
+            ]
+        );
+    }
+
+    /// A spread run fails with what listing the props (a Proxy trap) or
+    /// keeping their values (a setter on `Object.prototype`) threw, and the
+    /// next spread runs as usual.
+    #[test]
+    fn spread_throws_what_listing_or_keeping_its_props_threw() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { element, spread } from "nsh:rt";
+            const log = [];
+            const thrower = (message) => () => { throw new Error(message); };
+            const fail = (what, f) => {
+                try { f(); log.push(`${what} returned`); }
+                catch (e) { log.push(`${what}: ${e.message}`); }
+            };
+            fail("ownKeys", () => spread(
+                element("view"),
+                new Proxy({ testID: "a" }, { ownKeys: thrower("ownKeys") }),
+            ));
+            fail("listed", () => spread(
+                element("view"),
+                new Proxy({ testID: "a" }, { getOwnPropertyDescriptor: thrower("listed") }),
+            ));
+            Object.defineProperty(Object.prototype, "testID", {
+                set: thrower("setter"),
+                configurable: true,
+            });
+            fail("setter", () => spread(element("view"), { testID: "a" }));
+            delete Object.prototype.testID;
+            fail("plain", () => spread(element("view"), { testID: "a" }));
+            report(log);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [r#"["ownKeys: ownKeys","listed: listed","setter: setter","plain returned"]"#]
+        );
     }
 
     #[test]
