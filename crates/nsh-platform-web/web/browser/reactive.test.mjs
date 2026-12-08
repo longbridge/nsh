@@ -327,6 +327,51 @@ test("keyed rows reuse zero keys and recover after a key callback throws", { ski
   } finally { close(); }
 });
 
+test("a row's branch expression stays while other rows come and go", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  const ids = api.signal([0]);
+  let made = 0, dispose;
+  api.root(stop => {
+    dispose = stop;
+    const view = dom.rt.element("view");
+    // A row whose root is an `<If>` with an expression child
+    // (`{<X />}`): its branch gives a function that makes the nodes.
+    const row = () => dom.rt.cond(() => true, () => () => { made++; return dom.rt.element("view"); });
+    dom.rt.insert(view, dom.rt.each(ids, row));
+  });
+  assert.equal(made, 1);
+  ids.set([0, 1]);
+  assert.equal(made, 2);
+  ids.set([0]);
+  assert.equal(made, 2);
+  dispose();
+  close();
+});
+
+test("a list's parent reads the memos its rows own as they are", { skip: !path }, async () => {
+  const { api, values, invoke, close } = await fixture();
+  let memos = 0;
+  const counted = { ...api, computed: (fn, options) => { memos++; return api.computed(fn, options); } };
+  // Live while the fixture is: its nodes' finalizers must not call a
+  // disposed app.
+  const dom = createDom(invoke, values, counted, () => !values.closed, () => {});
+  const ids = api.signal(Array.from({ length: 50 }, (_, i) => i));
+  const other = api.signal(false);
+  let dispose;
+  api.root(stop => {
+    dispose = stop;
+    const view = dom.rt.element("view");
+    const row = () => dom.rt.cond(() => true, () => dom.rt.element("view"));
+    dom.rt.insert(view, [dom.rt.each(ids, row), () => (other() ? dom.rt.element("view") : null)]);
+  });
+  const before = memos;
+  ids.set([...ids(), 50]);
+  // The new row's (its `<If>`'s and the one it owns), none for the 50 kept.
+  assert.ok(memos - before < 10, `${memos - before} memos for a row added`);
+  dispose();
+  close();
+});
+
 test("discarded signal cycles are collected without disposing the app", { skip: !path || !global.gc }, async () => {
   const { api, values, close } = await fixture();
   const baseline = values.retained;

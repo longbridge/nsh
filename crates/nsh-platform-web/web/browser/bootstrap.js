@@ -3707,12 +3707,23 @@
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
 		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+		const owned = /* @__PURE__ */ new WeakSet();
 		const memoize = (value, depth = 0) => {
-			if (typeof value === "function") return itemMemo(value);
+			if (typeof value === "function") return owned.has(value) ? value : itemMemo(value);
 			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
 			return value;
 		};
 		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
+		const own = (value, depth = 0) => {
+			if (typeof value === "function") {
+				if (owned.has(value)) return value;
+				const memo = itemMemo(value);
+				owned.add(memo);
+				return memo;
+			}
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => own(item, depth + 1));
+			return value;
+		};
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -3766,7 +3777,7 @@
 							item,
 							index,
 							dispose,
-							output: render(item, index)
+							output: own(render(item, index))
 						};
 					} catch (error) {
 						dispose();
