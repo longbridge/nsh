@@ -33,6 +33,7 @@ mod publish_windows;
 mod run;
 mod runner_link;
 mod runtime;
+mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -1182,9 +1183,22 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    let app = match command.entry_mut() {
-        Some(entry) => rust_app::of(entry, unify, target)?,
-        None => None,
+    // A TSX app whose Rust nshm the development host serves runs on it
+    // as is, with no Rust to build (`runtime_nshm`).
+    let on_host = matches!(command, Command::Run { .. } | Command::Dev { .. })
+        && target == Some(nsh_core::platform::Os::MacOs)
+        && runtime_nshm::available();
+    let served = match command.entry_mut() {
+        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
+        _ => None,
+    };
+    let app = match (served, command.entry_mut()) {
+        (Some(sets), _) => {
+            set_app_sets(sets, Vec::new());
+            None
+        }
+        (None, Some(entry)) => rust_app::of(entry, unify, target)?,
+        (None, None) => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.

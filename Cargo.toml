@@ -48,6 +48,11 @@ nsh-i18n = { version = "0.8.0", path = "crates/nsh-i18n" }
 nsh-updater = { version = "0.8.0", path = "crates/nsh-updater" }
 # Without `highlight`: the platforms turn it on, the CLI and the bundler leave it off.
 nsh-base = { version = "0.8.0", path = "crates/nsh-base", default-features = false }
+# The official nshm the prebuilt development host serves (`nsh-macos-host`'s
+# `nshm` feature, `nsh-cli` `runtime_nshm.rs`): `nsh-icon` is released on its own
+# (huacnlee/nsh-icon); its `nsh-core` is this one (`[patch.crates-io]`).
+nsh-extra = { version = "0.8.0", path = "crates/nsh-extra" }
+nsh-icon = "0.2.4"
 nsh-macros = { version = "0.8.0", path = "crates/nsh-macros" }
 # Without `zlib` and `crypto`: what enables the VM picks them (`nsh-engine`'s `js`, the web runtime).
 nsh-js = { version = "0.8.0", path = "crates/nsh-js", default-features = false }
@@ -268,7 +273,9 @@ rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = fa
 # vendored by quickjs-jit-stdlib, on NSH's exact QuickJS VM. Privileged I/O stays behind NSH grants.
 # `crypto` and `zlib` are `nsh-js`'s features of those names.
 quickjs-jit-stdlib = { version = "=0.14.2", default-features = false, features = ["buffer", "path"] }
-getrandom-stdlib = { package = "getrandom", version = "0.4", default-features = false }
+# 0.4.4: earlier 0.4 releases do not compile the custom backend (the web runtime's) beside the
+# `wasm_js` feature an app's crate may enable (#4711, rust-random/getrandom#876).
+getrandom-stdlib = { package = "getrandom", version = "0.4.4", default-features = false }
 cap-std = "4.0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
@@ -646,6 +653,11 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSWindow",
   "NSWorkspace",
 ] }
+
+# `nsh-icon` (crates.io) builds against this workspace's `nsh-core`, not a
+# released one: one `Registry` type for the host that links both.
+[patch.crates-io]
+nsh-core = { path = "crates/nsh-core" }
 
 [profile.release]
 opt-level = 3

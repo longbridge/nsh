@@ -1238,6 +1238,13 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
+- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
+  nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
+  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
+  every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
+  only the `nsh-extra` modules of the features the app turns on. A host of another nsh version, a fork of either
+  nshm, any other Rust nshm, other targets and `nsh package` take the builds below. A CLI run from a checkout builds
+  its own host (with `nshm`) unless `NSH_RUNTIME` points at a prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
@@ -1340,7 +1347,7 @@ The Intel job (`macos-15-intel`, Xcode 16.4: Xcode 26 does not run on Intel Macs
 and Catalyst runtimes for x86_64 (`x86_64-apple-ios`, `x86_64-apple-ios-macabi`) and checks they have the iOS 18
 SDK or newer; it has no device runner and no embedding SDK.
 
-`.github/workflows/release.yml` runs `cargo xtask dist` on macOS (Apple silicon, with the iOS and Mac Catalyst
+The `nsh.yml` workflow in [native-shell/publisher](https://github.com/native-shell/publisher) runs `cargo xtask dist` on macOS (Apple silicon, with the iOS and Mac Catalyst
 runtimes and the iOS SDK, and Intel), Linux and Windows (x86_64 and arm64), each with the desktop runtime and the GPUI
 and terminal development hosts of its machine. The components the same on every machine,
 `android` and `web`, come from x86_64 Linux's build alone: every other build sets `NSH_DIST_NO_ANDROID` and
@@ -1361,7 +1368,7 @@ the run) and publish the draft release the run creates once every platform has b
 without a tag builds the archives only (the run's artifacts): a dry run before tagging, and how to check a change to
 the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`).
 
-Every night (18:00 UTC) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
+At 18:30 UTC (except Wednesday release day in Singapore) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
 prerelease never marked latest, so `releases/latest` and the package managers keep the stable release. A night
 whose `main` the nightly already has builds nothing (the `plan` job compares the commits). There is one `nightly`
 tag: each build deletes the previous nightly release and its tag and creates them again at the new commit (moving
@@ -1373,7 +1380,7 @@ it; the CLI keeps the workspace version, and `-V` shows the commit and `nightly`
 requests and the merge queue never run it: its three builds are CI's longest and held the runners the queue waited for. The binaries are not signed: macOS quarantines downloads from a browser (`xattr -dr
 com.apple.quarantine nsh`), and the Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later).
 
-The same tag runs `.github/workflows/release-crate.yml`, which publishes the library crates to crates.io (secret
+The same tag dispatches `nsh-crates.yml` in the publisher repository, which publishes the library crates to crates.io (secret
 `CARGO_REGISTRY_TOKEN`): the main workspace's crates that do not inherit `publish = false` (they set `homepage`,
 `readme` and `repository` instead), then `nsh-platform-gpui` from `crates/gpui`. The hosts, the runners,
 `nsh-platform-web` and xtask are never published. A new version also sets the `version` of the `nsh-*` entries of
@@ -1432,22 +1439,10 @@ tests, in a job of their own, because they spend minutes building what they run;
 stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
-The release (`release.yml`: `Plan`, the x86_64 Linux and Windows builds, `Release`, `Nightly`) and the crates'
-publication (`release-crate.yml`) run on the self-hosted runners first, so a release does not wait behind the
-organization's other jobs for GitHub's. Only the `public` runners serve this public repository, and they are x86_64
-Linux and Windows machines: the macOS and ARM builds stay on GitHub's runners. GitHub's runners take over:
-
-- for the whole run when it asks for them (the dispatch input *github-runners*, or the repository variable
-  `RELEASE_RUNNERS=github`): the way to release while the self-hosted runners are down, since `Plan`, which picks the
-  runners, cannot fall back on its own;
-- for a system whose self-hosted runners are all offline, when the secret `RUNNERS_TOKEN` (a token with the
-  organization permission "Self-hosted runners: Read") lets `Plan` see them (`.github/actions/runners`);
-- for a job that fails on a self-hosted runner: `dist-github` builds the archives still missing, `Release (GitHub)`
-  and `Nightly (GitHub)` run their job again, `publish-github` publishes the crates not on crates.io yet. A Linux build
-  checks that the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
-
-`Release` and `Nightly` start once every platform built, either way, and check that no archive is missing. The
-Homebrew formula's update and the website's deployment run on GitHub's runners.
+Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.
+Tag pushes dispatch both workflows using the source secret `NATIVE_SHELL_DISPATCH_TOKEN`.
+Publishing a stable draft dispatches a nightly refresh. Manual runs start directly
+in publisher. See its README for credentials and rerun commands.
 
 ### Benchmarks
 
