@@ -836,6 +836,9 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let parent_key = self.key(parent).ok();
+        if let Some(key) = parent_key {
+            self.flush_detached_node(key);
+        }
         // Where `before` is among the parent's children (their end for
         // `None`), when known.
         let mut next = parent_key.and_then(|key| {

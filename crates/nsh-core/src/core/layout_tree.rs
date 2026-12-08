@@ -120,6 +120,9 @@ struct LayoutNode<C> {
     /// Whether an ancestor's baseline alignment can read its first baseline,
     /// maintained incrementally ([`LayoutTree::sync_aligned`]).
     aligned: Aligned,
+    /// Detached children wait in [`Self::children`] until compacted in one
+    /// pass ([`LayoutTree::flush_detached`]).
+    detached_children: bool,
     /// A leaf's answers to the inputs the layout asked of it since its
     /// cache was last cleared, each once: what the layouts above it were
     /// computed from. `None` once there were more than [`MEASURED`] to keep.
@@ -167,6 +170,7 @@ impl<C> LayoutNode<C> {
             unstyled: false,
             boxed: false,
             aligned: Aligned::Edges,
+            detached_children: false,
             measured: Some(Vec::new()),
         }
     }
@@ -394,10 +398,14 @@ impl<C> LayoutTree<C> {
     /// Frees `node`, detaching it from its parent; its children are left
     /// without one.
     pub(crate) fn remove(&mut self, node: NodeId) {
-        if let Some(parent) = self.nodes[key(node)].parent.get() {
+        if let Some(parent) = self.nodes[key(node)].parent.get()
+            && !self.nodes[key(parent)].detached_children
+        {
             // Once, as in `remove_child`: a child is in its parent once.
             let children = &mut self.nodes[key(parent)].children;
-            if let Some(at) = children.iter().position(|&c| c == node) {
+            if children.last() == Some(&node) {
+                children.pop();
+            } else if let Some((at, _)) = super::position_from_ends(children, &node) {
                 children.remove(at);
             }
             if self.baseline_nodes > 0 && self.through(parent) {
@@ -408,13 +416,20 @@ impl<C> LayoutTree<C> {
         if self.nodes[key(node)].queued {
             self.dirty_boundaries.retain(|&b| b != node);
         }
+        let link = Link::to(node);
         let removed = self.nodes.remove(key(node));
         if has_baseline(&removed.style) {
             self.baseline_nodes -= 1;
         }
         for child in removed.children {
-            self.nodes[key(child)].parent = Link::NONE;
-            if self.nodes[key(child)].aligned == Aligned::Baseline
+            let Some(child_node) = self.nodes.get_mut(key(child)) else {
+                continue;
+            };
+            if child_node.parent != link {
+                continue;
+            }
+            child_node.parent = Link::NONE;
+            if child_node.aligned == Aligned::Baseline
                 || (self.baseline_nodes > 0 && self.through(child))
             {
                 self.sync_aligned(child);
@@ -542,6 +557,9 @@ impl<C> LayoutTree<C> {
     }
 
     fn sync_children_aligned(&mut self, parent: NodeId) {
+        if self.nodes[key(parent)].detached_children {
+            self.flush_detached(parent);
+        }
         let len = self.nodes[key(parent)].children.len();
         for i in 0..len {
             let child = self.nodes[key(parent)].children[i];
@@ -698,22 +716,26 @@ impl<C> LayoutTree<C> {
 
     /// How many children `node` has.
     pub(crate) fn children_len(&self, node: NodeId) -> usize {
+        debug_assert!(!self.nodes[key(node)].detached_children);
         self.nodes[key(node)].children.len()
     }
 
     /// `node`'s children, in order.
     pub(crate) fn children(&self, node: NodeId) -> &[NodeId] {
+        debug_assert!(!self.nodes[key(node)].detached_children);
         &self.nodes[key(node)].children
     }
 
     /// Appends `child` (detached) to `parent`'s children.
     pub(crate) fn add_child(&mut self, parent: NodeId, child: NodeId) {
+        self.flush_detached(parent);
         let index = self.nodes[key(parent)].children.len();
         self.insert_child_at_index(parent, index, child);
     }
 
     /// Inserts `child` (detached) into `parent` at `index`.
     pub(crate) fn insert_child_at_index(&mut self, parent: NodeId, index: usize, child: NodeId) {
+        self.flush_detached(parent);
         let was_through = self.baseline_nodes > 0 && self.through(parent);
         self.nodes[key(child)].parent = Link::to(parent);
         self.nodes[key(parent)].children.insert(index, child);
@@ -737,6 +759,7 @@ impl<C> LayoutTree<C> {
             self.nodes[key(child)].parent = Link::to(parent);
         }
         let node = &mut self.nodes[key(parent)];
+        node.detached_children = false;
         node.children.clear();
         node.children.extend_from_slice(children);
         // The children joining it were detached, aligned by their edges; and
@@ -751,11 +774,16 @@ impl<C> LayoutTree<C> {
 
     /// Detaches `child` from `parent`.
     pub(crate) fn remove_child(&mut self, parent: NodeId, child: NodeId) {
-        // Once: a child is in its parent once. (`retain` would look at
-        // and move every child after it one by one, for each child moved
-        // in a long list.)
+        if self.nodes[key(parent)].detached_children {
+            self.detach_child_deferred(parent, child);
+            return;
+        }
+        // Once: a child is in its parent once. Check the tail first (reverse
+        // removals pop in O(1)) and otherwise search from both ends.
         let children = &mut self.nodes[key(parent)].children;
-        if let Some(at) = children.iter().position(|&c| c == child) {
+        if children.last() == Some(&child) {
+            children.pop();
+        } else if let Some((at, _)) = super::position_from_ends(children, &child) {
             children.remove(at);
         }
         self.nodes[key(child)].parent = Link::NONE;
@@ -764,6 +792,39 @@ impl<C> LayoutTree<C> {
         {
             self.sync_aligned(child);
         }
+        if self.baseline_nodes > 0 && self.through(parent) {
+            self.sync_children_aligned(parent);
+        }
+        self.mark_dirty(parent);
+    }
+
+    /// Detaches `child` from `parent` without shifting `parent`'s children
+    /// vector yet: [`Self::flush_detached`] compacts all detached children in
+    /// one linear pass before anything reads `parent`'s children.
+    pub(crate) fn detach_child_deferred(&mut self, parent: NodeId, child: NodeId) {
+        self.nodes[key(child)].parent = Link::NONE;
+        if self.nodes[key(child)].aligned == Aligned::Baseline
+            || (self.baseline_nodes > 0 && self.through(child))
+        {
+            self.sync_aligned(child);
+        }
+        let parent_node = &mut self.nodes[key(parent)];
+        if !parent_node.detached_children {
+            parent_node.detached_children = true;
+            self.mark_dirty(parent);
+        }
+    }
+
+    /// Compacts `parent`'s children vector after deferred detaches.
+    pub(crate) fn flush_detached(&mut self, parent: NodeId) {
+        if !self.nodes[key(parent)].detached_children {
+            return;
+        }
+        self.nodes[key(parent)].detached_children = false;
+        let link = Link::to(parent);
+        let mut children = std::mem::take(&mut self.nodes[key(parent)].children);
+        children.retain(|&c| self.nodes.get(key(c)).is_some_and(|n| n.parent == link));
+        self.nodes[key(parent)].children = children;
         if self.baseline_nodes > 0 && self.through(parent) {
             self.sync_children_aligned(parent);
         }
@@ -839,7 +900,7 @@ impl<C> LayoutTree<C> {
     /// contributions are its size. And its parent laid it out before. What
     /// it gives back that the size does not fix (overflow, margins) is
     /// compared after ([`LayoutTree::relayout_boundaries`]).
-    fn is_boundary(&self, node: NodeId) -> bool {
+    pub(crate) fn is_boundary(&self, node: NodeId) -> bool {
         // A terminal's sizes follow content, explicit or not.
         if self.grid.is_some() {
             return false;

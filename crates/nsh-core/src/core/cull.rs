@@ -420,15 +420,28 @@ impl<M: TextEngine> Core<M> {
             // In a long column, the children within reach of `far` and the
             // made ones only; noted again as the walk makes and gives up.
             let (start, end) = self.column_range(parent, py, ey, far);
+            if self.columns_epoch == self.cull_epoch
+                && let Some(Column::Stacked { made, .. }) = self.columns.get(&parent)
+            {
+                let p = &mut self.nodes[parent as usize];
+                p.created_end = p.created_end.min(made.1 as u32);
+            }
+            let full_walk = start == 0 && end >= self.nodes[parent as usize].children.len();
+            let mut last_created_rank0 = 0u32;
+            let mut next_anchor: Option<Option<usize>> = None;
             let mut i = start;
             while let Some(&child) = self.nodes[parent as usize].children.get(i) {
                 if i >= end {
                     break;
                 }
+                let pos = i;
                 i += 1;
                 self.scrolling();
                 let c = &self.nodes[child as usize];
                 if c.layout.is_none() || c.is_layout_root() {
+                    if full_walk && c.created && c.stack_rank() == (0, false) {
+                        last_created_rank0 = pos as u32 + 1;
+                    }
                     continue;
                 }
                 let f = c.frame;
@@ -453,6 +466,9 @@ impl<M: TextEngine> Core<M> {
                         continue;
                     }
                     let c = &self.nodes[child as usize];
+                    if full_walk && c.stack_rank() == (0, false) {
+                        last_created_rank0 = pos as u32 + 1;
+                    }
                     if c.kind.is_container() && c.kind != Kind::Scroll && c.list.is_none() {
                         stack.push((child, cx, cy, rx, ry));
                     }
@@ -490,11 +506,18 @@ impl<M: TextEngine> Core<M> {
                 {
                     continue;
                 }
-                self.make_culled(parent, child);
+                self.make_culled_at(parent, child, pos, Some(&mut next_anchor));
                 made = true;
-                if self.nodes[child as usize].kind.is_container() {
+                let c = &self.nodes[child as usize];
+                if full_walk && c.created && c.stack_rank() == (0, false) {
+                    last_created_rank0 = pos as u32 + 1;
+                }
+                if c.kind.is_container() {
                     stack.push((child, cx, cy, rx, ry));
                 }
+            }
+            if full_walk {
+                self.nodes[parent as usize].created_end = last_created_rank0;
             }
             self.note_column_made(parent, start, i);
         }
@@ -616,8 +639,36 @@ impl<M: TextEngine> Core<M> {
     /// Makes culled `child`'s native view in made `parent`'s, at its place
     /// among its siblings, with the frame the core has for it.
     pub(super) fn make_culled(&mut self, parent: Key, child: Key) {
+        self.flush_detached_node(parent);
+        let Some((pos, looked)) =
+            super::position_from_ends(&self.nodes[parent as usize].children, &child)
+        else {
+            self.ensure_created(child);
+            self.mount.push(MountItem::Insert {
+                parent: self.nodes[parent as usize].id,
+                child: self.nodes[child as usize].id,
+                before: None,
+            });
+            self.cull_made = true;
+            return;
+        };
+        self.placing(looked);
+        self.make_culled_at(parent, child, pos, None);
+    }
+
+    /// [`Self::make_culled`] when `child`'s index `pos` in `parent`'s children
+    /// is already known, avoiding a sibling search and optionally reusing a
+    /// forward anchor cursor across a walk.
+    pub(super) fn make_culled_at(
+        &mut self,
+        parent: Key,
+        child: Key,
+        pos: usize,
+        next_anchor: Option<&mut Option<Option<usize>>>,
+    ) {
         self.ensure_created(child);
-        let before = self.native_before(parent, child);
+        self.note_created_child(parent, child, pos);
+        let before = self.native_before_at_hint(parent, child, pos, next_anchor);
         self.mount.push(MountItem::Insert {
             parent: self.nodes[parent as usize].id,
             child: self.nodes[child as usize].id,
@@ -664,8 +715,10 @@ impl<M: TextEngine> Core<M> {
         }
         let mut stack = vec![root];
         while let Some(parent) = stack.pop() {
+            let mut next_anchor: Option<Option<usize>> = None;
             let mut i = 0;
             while let Some(&child) = self.nodes[parent as usize].children.get(i) {
+                let pos = i;
                 i += 1;
                 let c = &self.nodes[child as usize];
                 if c.layout.is_none() || c.is_layout_root() || c.is_overlay() {
@@ -681,7 +734,7 @@ impl<M: TextEngine> Core<M> {
                     if c.placeholder {
                         self.ask_row(child);
                     } else {
-                        self.make_culled(parent, child);
+                        self.make_culled_at(parent, child, pos, Some(&mut next_anchor));
                     }
                 }
             }
