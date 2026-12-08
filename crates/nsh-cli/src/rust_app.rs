@@ -781,7 +781,7 @@ impl AppCrate {
     }
 
     /// Whether it is one of nsh's own nshm ([`Link::Nsh`]).
-    fn is_nsh(&self) -> bool {
+    pub(crate) fn is_nsh(&self) -> bool {
         matches!(self.link, Link::Nsh(_))
     }
 
@@ -802,6 +802,11 @@ impl AppCrate {
     /// Its directory.
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The Cargo features the app turns on.
+    pub(crate) fn features(&self) -> &[String] {
+        &self.features
     }
 
     /// `cargo <subcommand>` for this crate, run in its directory: its own
