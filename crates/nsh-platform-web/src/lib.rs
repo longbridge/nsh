@@ -842,6 +842,9 @@ fn init() {
         nsh_core::runtime_data::set_loader(ffi::load_data);
         // The WOFF decoder, when a font needs it and the gate has not run.
         nsh_core::woff::set_requester(request_woff);
+        // URL parsing through the browser's `URL`, so a blank app leaves
+        // `url`, `idna` and ICU's normalization tables out.
+        nsh_core::url_host::set_parser(ffi::parse_url);
         // The parts of `nsh/base` a Rust app makes components of by name.
         #[cfg(feature = "rust-parts")]
         nsh_core::set_part_requester(request_part);

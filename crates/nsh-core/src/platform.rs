@@ -1902,7 +1902,7 @@ pub fn web_link(uri: &str) -> Option<String> {
     if uri.len() > crate::open_url::MAX_URL_LEN {
         return None;
     }
-    let url = url::Url::parse(uri).ok()?;
+    let url = crate::url_host::ParsedUrl::parse(uri).ok()?;
     let web = matches!(url.scheme(), "http" | "https");
     let link = String::from(url);
     (web && link.len() <= crate::open_url::MAX_URL_LEN).then_some(link)
@@ -1916,7 +1916,7 @@ pub fn split_dropped_urls(uris: Vec<String>) -> Result<(Vec<String>, Vec<String>
     let mut files = Vec::new();
     let mut links = Vec::new();
     for uri in uris {
-        if url::Url::parse(&uri).is_ok_and(|url| url.scheme() == "file") {
+        if crate::url_host::ParsedUrl::parse(&uri).is_ok_and(|url| url.scheme() == "file") {
             files.push(uri);
         } else if let Some(link) = web_link(&uri) {
             links.push(link);

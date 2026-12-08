@@ -9480,7 +9480,7 @@ impl<M: TextEngine> Core<M> {
                 // resolves against.
                 if let Some(base) = entries.iter().find_map(|(k, v)| match v {
                     crate::PayloadValue::Str(s) if *k == crate::url_scheme::BASE => {
-                        url::Url::parse(s).ok()
+                        crate::url_host::ParsedUrl::parse(s).ok()
                     }
                     _ => None,
                 }) {
