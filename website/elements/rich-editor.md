@@ -324,6 +324,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 
 ## The session
 
+`createRichEditor(options)` returns a `RichEditorSession`, the object a `RichEditor` shows (`editor={…}`):
+
 | Member | What it is |
 | --- | --- |
 | `state`, `doc`, `selection` | The state, the document and the selection as JSON, made when read |

@@ -231,6 +231,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 
 ## 会话
 
+`createRichEditor(options)` 返回一个 `RichEditorSession`，即 `RichEditor` 显示的对象（`editor={…}`）：
+
 | 成员 | 含义 |
 | --- | --- |
 | `state`、`doc`、`selection` | 以 JSON 表示的状态、文档和选区，读取时生成 |

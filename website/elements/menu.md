@@ -188,6 +188,25 @@ menu's trigger opens that menu in its place, and the arrow keys move between the
 </Toolbar>
 ```
 
+### The application menu: MenuBar
+
+`MenuBar` draws the application menu (`Menu.setApplicationMenu`) as such a bar, for a title bar the app draws itself on
+Windows and Linux. It shows the same items, with the standard menus the platform's own bar adds (an Edit menu, Exit or
+Quit), and follows the menu when the app sets it again; a chosen item runs the app's `onSelect` or its role, as in the
+platform's bar. On macOS, whose menu bar is the system's, and off the desktops it draws nothing, so one app keeps one
+menu everywhere. It has no look of its own: style its parts with the `…Class` props.
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="px-2 h-7 rounded-md aria-expanded:bg-muted"
+  popupClass="min-w-48 p-1 rounded-lg border border-border bg-popover"
+  itemClass="px-2 h-7 rounded-md hover:bg-muted focus:bg-muted disabled:opacity-50"
+  shortcutClass="text-muted-foreground"
+/>
+```
+
 ## Context menus
 
 ```tsx
@@ -659,6 +678,17 @@ iOS only.
 | style methods | | none | The list's look; give it a height (`.h(..)`). |
 
 `MenuSeparator` is a view you style (`class`, `style`), shown with the items of its level.
+
+### MenuBar
+
+| Prop | Rust | Type | Default | Description |
+|---|---|---|---|---|
+| `titleClass` | `.title_class(..)` | `string` | none | Each menu's title in the bar; `aria-expanded:` classes apply while its menu is open. |
+| `popupClass` | `.popup_class(..)` | `string` | none | The menus' popups, their submenus' too. |
+| `itemClass` | `.item_class(..)` | `string` | none | Each row, an item or a submenu's trigger, with its `hover:`, `focus:`, `checked:` and `disabled:` classes. |
+| `shortcutClass` | `.shortcut_class(..)` | `string` | none | A row's trailing text: its shortcut, or a submenu's `›`. |
+| `checkClass` | `.check_class(..)` | `string` | none | The check mark before a checked item's label. |
+| `separatorClass` | `.separator_class(..)` | `string` | none | The lines between groups of items. |
 
 ## Events
 
