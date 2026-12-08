@@ -113,6 +113,10 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+/// The image header reader's slot (`imagesize`), which a web runtime fills
+/// from a gate of its own.
+#[doc(hidden)]
+pub use image::header as image_header;
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;

@@ -283,6 +283,10 @@ component (the website's, the development host's) serves every app.
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
 the first time a font needs it; every other runtime, native or wasm32, links it.
 
+Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
+pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
+links `imagesize`.
+
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
 modules are the same bytes, and names, for every app on one runtime. The gates the entry needs (`GatePlan::main`)

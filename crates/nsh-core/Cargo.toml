@@ -93,6 +93,12 @@ web-page-layout = []
 # module. Only the web runtime turns it on; without it every target, wasm32
 # included, links `url`.
 url-host = []
+# Image header inspection from a gate (`image::header`): the runtime starts
+# without `imagesize` and gets it from `image_header::set_reader`, so a web
+# runtime can leave `imagesize` out of apps that neither render images nor
+# read picked or dropped files. Only the web runtime turns it on; without it
+# every target, wasm32 included, links `imagesize`.
+imagesize-gate = []
 # App self-updates (`nsh/updater`, on nsh-updater). Without it a check finds
 # nothing and downloads, installs and package restarts reject.
 updater = ["dep:nsh-updater"]
