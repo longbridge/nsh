@@ -4730,7 +4730,10 @@ impl<M: TextEngine> State<M> {
                 }
                 None => false,
             };
-            let more_paced = script.is_some() && paced.left() && self.core.has_paced_list_binds();
+            // Only a display frame binds overscan (the loop above), so a
+            // turn between frames does not go round for it.
+            let more_paced =
+                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             // What waited for the app's answer to the events just taken runs
             // in the next round, once JS has handled them, and shows in this
             // batch.
@@ -6665,5 +6668,167 @@ mod autorelease_pool_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "js", not(target_arch = "wasm32")))]
+mod paced_bind_frame_tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use nsh_core::{ApproxTextEngine, MountItem};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Seen {
+        batches: Mutex<Vec<MountBatch>>,
+        frame: AtomicBool,
+    }
+
+    /// Keeps the batches and whether a display frame was asked for; the
+    /// test sends the frame, as a display would at its next refresh.
+    struct FrameSink(Arc<Seen>);
+
+    impl MountSink for FrameSink {
+        fn submit(&self, batch: MountBatch) {
+            self.0.batches.lock().unwrap().push(batch);
+        }
+
+        fn request_frame(&self) {
+            self.0.frame.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Applies the batches sent so far: what each text view shows, and
+    /// the pressable view.
+    fn receive(seen: &Seen, texts: &mut FxHashMap<NodeId, String>, pressable: &mut Option<NodeId>) {
+        for batch in seen.batches.lock().unwrap().drain(..) {
+            for item in &batch.items {
+                match item {
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(*id, text.text.clone());
+                    }
+                    MountItem::Delete { id } => {
+                        texts.remove(id);
+                    }
+                    MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                        *pressable = Some(*id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The display frame the engine asked for, if it did.
+    fn frame(engine: &mut LocalEngine<ApproxTextEngine>, seen: &Seen) -> bool {
+        if !seen.frame.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        engine.control().frame();
+        engine.pump();
+        true
+    }
+
+    /// Rows pushed while the app is idle, in a turn between two display
+    /// frames (an event's), leave the list's overscan waiting:
+    /// `State::commit` binds it, and goes round for it, only on a display
+    /// frame. That turn asks for the frame (`State::request_frame`), and the
+    /// frames that follow bind it all, so overscan rows never wait for
+    /// unrelated input.
+    #[test]
+    fn rows_pushed_between_frames_ask_for_the_frames_that_bind_their_overscan() {
+        let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal<number[]>([]);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={() => rows.set(Array.from({ length: 100 }, (_, i) => i))} style={{ height: 0 }} />
+      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-engine-paced-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, app).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(320.0), Points(500.0));
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        // The platform sends display frames from here on: later turns
+        // without one are turns between frames.
+        engine.control().frame();
+        engine.pump();
+        for _ in 0..500 {
+            if !frame(&mut engine, &seen) {
+                break;
+            }
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        assert!(engine.driver.state.frames_seen);
+        assert!(!seen.frame.load(Ordering::SeqCst), "the empty list settled");
+        assert!(!engine.driver.state.core.has_paced_list_binds());
+
+        // A turn between frames pushes the rows.
+        engine.control().dispatch_event(
+            pressable.expect("the pressable view"),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        engine.pump();
+        receive(&seen, &mut texts, &mut pressable);
+        assert!(
+            engine.driver.state.core.has_paced_list_binds(),
+            "the overscan waits for a display frame: {texts:?}"
+        );
+        assert!(
+            seen.frame.load(Ordering::SeqCst) && engine.driver.state.frame_requested,
+            "a turn between frames that leaves overscan waiting asks for a display frame"
+        );
+
+        // The display frames it asked for bind what waits, each asking for
+        // the next while some still waits.
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(
+                frames < 100,
+                "the overscan still waits after {frames} frames"
+            );
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        assert!(frames > 0);
+        assert!(!engine.driver.state.core.has_paced_list_binds());
+        let missing: Vec<u32> = (0..20)
+            .filter(|i| !texts.values().any(|t| *t == format!("row {i}")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "rows never bound: {missing:?} ({texts:?})"
+        );
     }
 }

@@ -1705,6 +1705,9 @@ pub struct Core<M: TextEngine> {
     /// with where it is in the scroll view's content and how far the
     /// transforms around it may move it (`cull.rs`).
     cull_scratch: Vec<(Key, f32, f32, f32, f32)>,
+    /// The walk of `Core::reclaimable`, kept for its buffer: it runs for
+    /// every made view far away on each scroll (`cull.rs`).
+    reclaim_scratch: Vec<Key>,
     /// The walk of `queue_overlays_in`, kept for its buffer.
     overlay_scratch: Vec<Key>,
     /// Raised by whatever may move a scroll view's content or change which
@@ -2227,6 +2230,7 @@ impl<M: TextEngine> Core<M> {
             cull_made: false,
             cells_framed: false,
             cull_scratch: Vec::new(),
+            reclaim_scratch: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
             cull_walking: false,
@@ -3095,18 +3099,21 @@ impl<M: TextEngine> Core<M> {
 
     /// Hands out up to `cells` of the overscan cells waiting to bind, one
     /// per list in turn (a nested list is not starved by its parent), each
-    /// list's nearest its leading edge first. What a list assigns now is
-    /// what waits: cells it left or whose items went are never handed out.
+    /// list's nearest its leading edge first. The lists served last wait
+    /// behind the others for the next call, so a budget smaller than the
+    /// busy lists still reaches each in turn. What a list assigns now is
+    /// what waits: cells it left or whose items went are never handed out,
+    /// and lists gone or with nothing waiting are dropped.
     pub fn take_paced_list_binds(&mut self, cells: usize, out: &mut Vec<ListBind>) {
         let mut left = cells;
         let mut lists = std::mem::take(&mut self.paced_lists);
         let mut one = std::mem::take(&mut self.paced_scratch);
         let start = out.len();
+        // The lists the last pass served and kept: the front of `lists`.
+        let mut served = 0;
         while left > 0 && !lists.is_empty() {
+            served = 0;
             lists.retain(|&id| {
-                if left == 0 {
-                    return true;
-                }
                 let Some(list) = self
                     .key(id)
                     .ok()
@@ -3114,6 +3121,9 @@ impl<M: TextEngine> Core<M> {
                 else {
                     return false;
                 };
+                if left == 0 {
+                    return list.has_paced();
+                }
                 one.clear();
                 left -= list.take_paced(1, &mut one);
                 if let Some((slot, index)) = one.pop() {
@@ -3125,9 +3135,13 @@ impl<M: TextEngine> Core<M> {
                         }),
                     }
                 }
-                list.has_paced()
+                let keep = list.has_paced();
+                served += usize::from(keep);
+                keep
             });
         }
+        // Those not reached this time go first next time.
+        lists.rotate_left(served);
         self.paced_lists = lists;
         self.paced_scratch = one;
     }

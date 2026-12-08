@@ -192,7 +192,9 @@ impl<C> LayoutNode<C> {
     /// Clears its cached layouts, and so what they were computed from.
     fn clear_cache(&mut self) {
         self.cache.clear();
-        self.measured = Some(Vec::new());
+        // `None` (tracking given up) tracks again; a kept buffer keeps its
+        // capacity.
+        self.measured.get_or_insert_with(Vec::new).clear();
     }
 }
 
