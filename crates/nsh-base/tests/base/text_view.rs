@@ -320,6 +320,66 @@ fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
     assert!(!app.shows("Narrow"));
 }
 
+/// A Rust block streaming in, 20 lines a press, with an action.
+#[component]
+fn GrowingCode() -> impl IntoElement {
+    use nsh_base::text_view::{MarkdownOptions, TextViewCodeAction, TextViewCodeActionEvent};
+    let lines = signal(300usize);
+    let exported = signal(String::new());
+    view()
+        .flex_col()
+        .child(text("More").on_press(move || lines.update(|n| *n += 20)))
+        .child(text(move || format!("Exported {}", exported.get())))
+        .child(
+            text_view()
+                .options(MarkdownOptions {
+                    streaming: true,
+                    ..Default::default()
+                })
+                .code_block_actions(vec![TextViewCodeAction::new("export").with_label("Export")])
+                .on_code_block_action(move |e: &TextViewCodeActionEvent| {
+                    let last = e
+                        .code
+                        .code
+                        .lines()
+                        .next_back()
+                        .unwrap_or_default()
+                        .to_owned();
+                    exported.set(format!("{} lines, {last}", e.code.code.lines().count()));
+                })
+                .markdown(move || {
+                    let mut markdown = String::from("```rust\n");
+                    for n in 0..lines.get() {
+                        markdown.push_str(&format!("let value_{n} = {n};\n"));
+                    }
+                    Some(SharedString::from(markdown))
+                }),
+        )
+}
+
+/// A streamed code block shows every line as it grows (its settled lines'
+/// spans kept, the last ones made again), and its actions get the block as
+/// it is when pressed, not as it was when they were made.
+#[test]
+fn a_streamed_code_block_hands_its_actions_its_latest_code() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingCode>(),
+    ))
+    .unwrap();
+    app.wait_for("text:/value_299 = 299;/").unwrap();
+    for lines in [320, 340] {
+        app.press("More").unwrap();
+        let last = lines - 1;
+        app.wait_for(&format!("text:/value_{last} = {last};/"))
+            .unwrap();
+        app.press("label:Export >> nth=0").unwrap();
+        app.wait_for(&format!(
+            "Exported {lines} lines, let value_{last} = {last};"
+        ))
+        .unwrap();
+    }
+}
+
 /// A paragraph with two links, and a stop after it; what the links
 /// reported and where the focus came, on screen.
 #[component]
