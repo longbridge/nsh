@@ -16,12 +16,12 @@ use nsh_core::{
 };
 
 use super::{
-    Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Image, ImageLength, Inline,
-    ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
+    Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    selection::{Reported, Source, TextSelectionOptions, selected},
+    selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
     link_hint::{HintAt, link_hint},
@@ -288,8 +288,11 @@ impl TextViewApi {
     pub fn selected_text(&self, options: Option<TextSelectionOptions>) -> String {
         let format = options.unwrap_or_default().format;
         let reported = self.reported.borrow();
-        if reported.text.is_empty() {
-            return String::new();
+        // A plain selection is the text the platform reported: it needs
+        // neither the source nor a copy of the document, whose cost grows
+        // with the document rather than the selection.
+        if reported.text.is_empty() || format == TextSelectionFormat::Plain {
+            return reported.text.clone();
         }
         let source = if let Some(md) = self.props.markdown.get_untracked() {
             Source::Markdown(md.to_string())
@@ -429,14 +432,21 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // The rows' items carry what a row needs of the blocks around it, so a
     // row hears of a change by its own item alone: an update of a long
     // document runs nothing per row but that item's comparison.
+    // A row's block is compared by pointer (`Row`'s `PartialEq`). A block
+    // read again equal to the one at its place (a whole read: an HTML or
+    // app document given again, a Markdown text read from its start) takes
+    // that one's allocation here, so its row is left as it is.
+    let kept = std::cell::RefCell::new(Vec::<SharedBlock>::new());
     let rows = computed(move || {
         document.with(|d| {
+            let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
             let count = d.blocks.len();
             // The last block before this one that shows (`shown_before`).
             let mut shown = None;
             let mut tasks = 0;
-            d.blocks
+            let rows = d
+                .blocks
                 .iter()
                 .enumerate()
                 .map(|(index, block)| {
@@ -446,18 +456,45 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     }
                     let tasks_before = tasks;
                     tasks += block.tasks();
+                    let block = match kept.get(index) {
+                        Some(old) if old == block => old.clone(),
+                        _ => block.clone(),
+                    };
                     Row {
                         index,
                         tasks_before,
-                        block: block.clone(),
+                        block,
                         before,
                         last: index + 1 == count,
                     }
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            kept.clear();
+            kept.extend(rows.iter().map(|r| r.block.clone()));
+            rows
         })
     });
-    let footnotes = computed(move || document.with(|d| d.footnotes.clone()));
+    // The tasks of the blocks, which the footnotes' tasks are counted after:
+    // a number, so a streamed token that adds no task changes nothing here.
+    let tasks = computed(move || {
+        rows.with(|rows| {
+            rows.last()
+                .map_or(0, |row| row.tasks_before + row.block.tasks())
+        })
+    });
+    // The footnotes, shared: a document read again with the same footnotes
+    // (every token of a stream) keeps the earlier ones, so their part is
+    // not made again.
+    let kept_notes = std::cell::RefCell::new(Footnotes::default());
+    let footnotes = computed(move || {
+        document.with(|d| {
+            let mut kept = kept_notes.borrow_mut();
+            if *kept.0 != *d.footnotes {
+                *kept = Footnotes(d.footnotes.as_slice().into());
+            }
+            kept.clone()
+        })
+    });
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
     let math_loaded = signal(false);
@@ -549,13 +586,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             },
         ))
         .child(dynamic(move || {
-            let notes = footnotes.get();
+            let notes = footnotes.get().0;
             if notes.is_empty() {
                 return None;
             }
             let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
-            cx.task
-                .set(document.with(|d| d.blocks.iter().map(|b| b.tasks()).sum()));
+            cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
@@ -3024,7 +3060,7 @@ impl GridRowCache {
 }
 
 /// A block of the top level, as its row gets it.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Row {
     /// Where it is among the blocks.
     index: usize,
@@ -3035,6 +3071,32 @@ struct Row {
     before: Before,
     /// Whether it is the last block, which the caret follows.
     last: bool,
+}
+
+/// Rows compare their blocks by pointer: a block is never changed once
+/// shared, so another allocation is another block (`TextView`'s `rows`
+/// hands a block read again the allocation of the equal one it replaces).
+/// The streamed block, new with every token, is not compared in depth
+/// again.
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && self.tasks_before == other.tasks_before
+            && SharedBlock::ptr_eq(&self.block, &other.block)
+            && self.before == other.before
+            && self.last == other.last
+    }
+}
+
+/// The footnotes of a `TextView`'s document, compared by pointer: the
+/// view keeps the earlier allocation while they read the same.
+#[derive(Clone, Default)]
+struct Footnotes(Rc<[Footnote]>);
+
+impl PartialEq for Footnotes {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Inlines whose rendered copy is exactly their document text.
