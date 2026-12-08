@@ -5017,6 +5017,344 @@ test("UrlScheme.setUrl gives its address to the entry of the page pushed with it
   }
 });
 
+/** A player in a browser with the Navigation API as browsers have it:
+ * pushes and replaces are same-document navigations too, the current
+ * entry's index moves with a push, and the `navigate` of a traversal the
+ * player asks for comes as it starts, before it lands (`land`). `before`:
+ * the page's own state-less entries before the app's first (the host
+ * page's). `leave()` starts a navigation to another document, `press()`
+ * is the user's, `traverse(i)` the user's back or forward to entry `i`.
+ * `entries: false`: the API's entries are unavailable (an opaque origin),
+ * with no current entry and no `navigate` events. */
+function leavingPlayer(t, { before = 0, entries = true } = {}) {
+  const calls = [];
+  const saved = { history: globalThis.history, location: globalThis.location, document: globalThis.document, window: globalThis.window, navigation: globalThis.navigation };
+  t.after(() => Object.assign(globalThis, saved));
+  globalThis.location = { href: "https://a.test/app/", origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/app/" };
+  globalThis.window = new EventTarget();
+  const states = Array(before + 1).fill(null);
+  let at = before;
+  const navigation = (globalThis.navigation = new EventTarget());
+  Object.defineProperty(navigation, "currentEntry", { get: () => (entries ? { index: at } : null) });
+  const navigate = (destination, more = {}) => {
+    const e = Object.assign(new Event("navigate", { cancelable: true }), { destination, navigationType: "push", downloadRequest: null }, more);
+    if (entries) navigation.dispatchEvent(e);
+    return e;
+  };
+  const started = [];
+  globalThis.history = {
+    get state() {
+      return states[at];
+    },
+    pushState(state) {
+      navigate({ sameDocument: true });
+      calls.push(["push", state.nsh]);
+      states.length = ++at;
+      states.push(state);
+    },
+    replaceState(state) {
+      navigate({ sameDocument: true }, { navigationType: "replace" });
+      states[at] = state;
+    },
+    go(n) {
+      calls.push(["go", n]);
+      started.push(n);
+    },
+  };
+  const app = { depth: 0 };
+  const player = Object.create(Player.prototype);
+  Object.assign(player, {
+    history: true, pageUrl: null, backDepth: () => app.depth, syncHistorySoon() {}, tellAddress() {},
+    back: () => app.depth > 0 && (app.depth--, true),
+    showError: (m) => calls.push(["error", m]),
+  });
+  player.installHistory();
+  // The browser lands on entry `index`: its popstate reaches the player.
+  const land = (index) => {
+    for (const n of started.splice(0)) navigate({ sameDocument: true, index: at + n }, { navigationType: "traverse" });
+    at = index;
+    player.popState({ state: states[index] });
+  };
+  const traverse = (index) => {
+    navigate({ sameDocument: true, index }, { navigationType: "traverse" });
+    land(index);
+  };
+  const leave = () => navigate({ sameDocument: false, url: "https://b.test/" });
+  const press = () => window.dispatchEvent(new Event("pointerdown"));
+  return { player, calls, app, navigation, navigate, land, traverse, leave, press };
+}
+
+test("a page leaving for another document takes no step through the history until it stays", (t) => {
+  const { player, calls, app, navigation, navigate, land, traverse, leave, press } = leavingPlayer(t);
+  // The app sends the page elsewhere and, in the same turn, closes the
+  // dialog over it: the step back over the dialog's entry waits, since it
+  // would cancel the navigation.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(player.ignoredPops, 1);
+  // A page leaving stays so; shown again from the back / forward cache,
+  // the step is taken, and its popstate is the one ignored.
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  // An address written while the page leaves (a replace, a same-document
+  // navigation) keeps the later step waiting.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  history.replaceState(history.state, "");
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  // A navigation that ends without leaving (a 204, a download) tells
+  // nothing: the step goes when the user next acts on the page.
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  // The key that closes the dialog (Escape) comes before the step it
+  // causes and before a navigation started for it, so it ends no wait of
+  // that navigation; nor does a key repeat.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  window.dispatchEvent(new Event("keydown"));
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  window.dispatchEvent(Object.assign(new Event("keydown"), { repeat: true }));
+  assert.deepEqual(calls.splice(0), []);
+  // A dialog opened while the step waits gets its entry once the step's
+  // traversal lands, not after the entry the step leaves.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  player.syncHistorySoon = () => player.syncHistory();
+  land(0);
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  player.syncHistorySoon = () => {};
+  // A navigation the page cancels, or a download, leaves nothing; nor does
+  // a later cancelled navigation hide an earlier one still going.
+  leave().preventDefault();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  navigate({ sameDocument: false, url: "https://a.test/report.csv" }, { downloadRequest: "report.csv" });
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  // A link to a scheme another app takes (`tel:`, `mailto:`) leaves the
+  // page where it is.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  navigate({ sameDocument: false, url: "tel:+15550100" });
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  leave().preventDefault();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  // The user's back while the step waits cancels the navigation and
+  // lands where the step would have gone: its popstate is the step's.
+  traverse(0);
+  assert.equal(player.ignoredPops, 0);
+  press();
+  assert.deepEqual(calls.splice(0), []);
+  // Two levels closed while the page leaves, and the user's back goes one
+  // entry: the rest of the step goes after it lands.
+  app.depth = 2;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  traverse(1);
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  assert.equal(player.historyIndex, 0);
+  // A dialog opened afterwards takes the entry after the first, and back
+  // closes it.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  assert.equal(navigation.currentEntry.index, 1);
+  // A step of the player's asked for before the page started leaving
+  // lands meanwhile: the navigation goes on, and a later step waits.
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  leave();
+  land(0);
+  app.depth = 1;
+  player.syncHistory();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  // A dialog closes, the page starts leaving before that step landed,
+  // and a second one closes: the press that takes the waiting step goes
+  // from where the first lands, not from the entry the page is on.
+  app.depth = 2;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2]]);
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(1);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  // A new run going back to the first entry waits the same way.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  player.resetHistory();
+  assert.deepEqual(calls.splice(0), []);
+  window.dispatchEvent(new Event("keydown"));
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  // The user goes forward while a step waits: the navigation is
+  // cancelled, the step's popstate comes no more, and the entry is the
+  // user's own.
+  app.depth = 2;
+  player.syncHistory();
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2], ["go", -1]]);
+  land(1);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  traverse(2);
+  press();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(player.ignoredPops, 0);
+  assert.equal(player.historyIndex, 2);
+});
+
+test("the user's next press ends a navigation that stayed, with no step waiting, so a later step goes at once", (t) => {
+  const { player, calls, app, leave, press } = leavingPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  // A link to a file served as an attachment: a navigation that stays,
+  // with no event when it ends.
+  leave();
+  press();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+});
+
+test("a step waiting while the page leaves goes from where the player's own step on its way lands", (t) => {
+  const { player, calls, app, land, leave, press } = leavingPlayer(t);
+  app.depth = 2;
+  player.syncHistory();
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2], ["go", -1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  // The first step lands while the page leaves; the navigation then ends
+  // without leaving, and the user presses.
+  land(1);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+});
+
+test("steps asked for while the page leaves go as one", (t) => {
+  const { player, calls, app, land, leave, press } = leavingPlayer(t);
+  app.depth = 2;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  app.depth = 1;
+  player.syncHistory();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(player.ignoredPops, 1);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -2]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+});
+
+test("with the Navigation API's entries unavailable the player's steps go at once and none is kept", (t) => {
+  const { player, calls, app, land } = leavingPlayer(t, { entries: false });
+  for (let i = 0; i < 3; i++) {
+    app.depth = 1;
+    player.syncHistory();
+    app.depth = 0;
+    player.syncHistory();
+    land(0);
+  }
+  assert.equal(calls.filter(([kind]) => kind === "go").length, 3);
+  assert.equal(player.ownSteps.length, 0);
+});
+
+test("a step waiting while the page leaves goes from the browser's entry after a back onto the host page's own", (t) => {
+  const { player, calls, app, land, traverse, leave, press } = leavingPlayer(t, { before: 1 });
+  app.depth = 1;
+  player.syncHistory();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["go", -1]]);
+  land(1);
+  // Back past the app's first entry, onto the host page's: the app's
+  // entries now start at the browser's first.
+  traverse(0);
+  assert.equal(player.historyIndex, 0);
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+});
+
 test("the main window's title titles the page once the turn's entries exist, under a head's title", async () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location, document: globalThis.document };
