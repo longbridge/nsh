@@ -238,6 +238,13 @@ such as a menu a long press opened. When `lifecycle()` leaves `"active"`, the vi
 app opens a menu or an alert while a key is held, treat the keys held as released, and end what a held key started,
 such as a long-press timer.
 
+Mobile systems can also cancel one key that is still down. iOS calls `pressesCancelled` when the system takes a press
+it had delivered (a gesture or an alert takes over), and Android marks a key up `FLAG_CANCELED` when the system
+claims a long press, most often Back. NSH treats both like a lost focus: it clears the held state and sends no
+`onKeyUp`, on every platform. Desktop platforms and the web cancel no single key; only losing the window's focus ends
+held keys there. To follow a cancelled back gesture on Android 14 and later, listen to
+[`BackHandler`](../modules/nsh-mobile.md#backhandler)'s `"progress"` event: its `"cancel"` phase is the cancellation.
+
 The same typed props apply to host elements such as `Scroll`, `List` and `Overlay`. A listener or capture rule on
 one of these ancestors follows the focused descendant's logical ancestry, including children rendered in overlays.
 That forwarding only engages for an overlay whose logical ancestry has such a listener or rule: ordinary overlays
