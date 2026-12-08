@@ -99,7 +99,9 @@
   the same way (`Interactive::project_group_active(group)`, `Prop::ProjectedActive`): the control is a group of an
   NSH name (`Switch`'s `nsh-switch`), so the platform reports its press, and the part's `active:` classes and active
   style apply while that group is pressed, besides the part's own press (`classes::styled_states`); a press change of
-  the group restyles those parts in its `restyle_subtree` walk (`group_press_changed`). They change as for any other
+  the group restyles those parts with its other readers (`restyle_group_readers`, `group_press_changed`). A group's
+  change restyles only the nodes inside it that read the group name and state bits that changed, and walks only the
+  subtrees that hold such readers. The parts change as for any other
   state: a transform animates with `transition-*`, a width at once, so a thumb that stretches smoothly scales
   (`origin-left active:scale-x-125` with `transition-transform`). `focus-within:` (and
   `focusWithinStyle`, `.focus_within(..)`) is the core's: the platforms report `FOCUSED` for whatever view the

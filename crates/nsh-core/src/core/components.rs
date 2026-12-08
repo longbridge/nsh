@@ -1336,6 +1336,10 @@ pub(super) struct Components {
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
     pub(super) position_work: std::cell::Cell<usize>,
+    /// Nodes a group's change looked at, and the readers it restyled
+    /// (`Core::restyle_group_readers`).
+    #[cfg(test)]
+    pub(super) group_work: std::cell::Cell<(usize, usize)>,
     /// Watched nodes looked at to tell which start and stop listening to
     /// touches or the pointer for the overlays (`Core::rewatch`).
     #[cfg(test)]
@@ -1604,6 +1608,8 @@ impl Default for Components {
             cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
+            #[cfg(test)]
+            group_work: Default::default(),
             #[cfg(test)]
             watch_work: Default::default(),
             #[cfg(test)]
