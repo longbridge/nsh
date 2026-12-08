@@ -13,7 +13,7 @@ use nsh_core::{
     runtime::{UpdatePrompt, set_update_presenter},
 };
 
-use crate::{button, checkbox, progress, text_view, theme::theme, title_bar};
+use crate::{TextViewClasses, button, checkbox, progress, text_view, theme::theme, title_bar};
 
 /// Installs the window as the engine's update prompt.
 pub(crate) fn install() {
@@ -53,12 +53,14 @@ fn present(prompt: &UpdatePrompt) -> bool {
     if !has_notes {
         attributes.size_to_content = Some(SizeToContent::Height);
     }
-    let height = if has_notes { 400.0 } else { 200.0 };
+    // With notes, most of the window is theirs: they are what one reads
+    // before deciding.
+    let height = if has_notes { 540.0 } else { 200.0 };
     open_window(
         window()
             .id("nsh-updater")
             .title("Software Update")
-            .default_size(size(px(520.0), px(height)))
+            .default_size(size(px(560.0), px(height)))
             .attributes(attributes)
             .content(move || prompt_view(prompt.clone())),
     )
@@ -121,6 +123,17 @@ fn action(label: &'static str, primary: bool, on_press: impl Fn() + 'static) -> 
         )
 }
 
+/// The notes' headings in the prompt's scale: a document's 27 pt title
+/// would take a third of the box.
+fn notes_classes() -> TextViewClasses {
+    TextViewClasses {
+        heading1: Some("text-base font-semibold".into()),
+        heading2: Some("text-sm font-semibold".into()),
+        heading3: Some("text-sm font-semibold".into()),
+        ..Default::default()
+    }
+}
+
 fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let window = current_window();
     // The footer's branches go as the stage changes, and a task spawned
@@ -133,7 +146,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
         let window = window.clone();
         move || window.close()
     };
-    let title = format!("A new version of {} is available!", prompt.app_name);
+    let title = format!("A new version of {} is available", prompt.app_name);
     let versions = format!(
         "{} {} is now available\u{2014}you have {}.",
         prompt.app_name, prompt.version, prompt.current_version
@@ -198,39 +211,50 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                 let value = total
                     .filter(|t| *t > 0)
                     .map(|t| received as f32 / t as f32 * 100.0);
+                // Two rows, what and how far, then the bar beside Cancel:
+                // the notes keep the room.
                 view()
-                    .gap_2()
-                    .child(
-                        text("Downloading update\u{2026}")
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        progress()
-                            .value(value.unwrap_or(0.0))
-                            .indeterminate(value.is_none())
-                            .track_style(|s| s.h(px(6.0)).rounded_full().overflow_hidden())
-                            // Unknown size (before the first response): an empty track, not
-                            // Progress's full-width indicator.
-                            .indicator_style(move |s| match value {
-                                Some(_) => s.h_full().rounded_full(),
-                                None => s.h_full().rounded_full().w(px(0.0)),
-                            })
-                            .track_class("bg-muted")
-                            .indicator_class("bg-primary"),
-                    )
+                    .gap_1()
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .child(
-                                text(progress_label(received, total))
+                                text("Downloading update\u{2026}")
                                     .flex_1()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(progress_label(received, total))
                                     // Digits of one width: the label does not jitter as bytes arrive.
                                     .tabular_nums()
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                progress()
+                                    .flex_1()
+                                    .value(value.unwrap_or(0.0))
+                                    .indeterminate(value.is_none())
+                                    .track_style(|s| s.h(px(4.0)).rounded_full().overflow_hidden())
+                                    // Unknown size (before the first response): an empty track, not
+                                    // Progress's full-width indicator.
+                                    .indicator_style(move |s| match value {
+                                        Some(_) => s.h_full().rounded_full(),
+                                        None => s.h_full().rounded_full().w(px(0.0)),
+                                    })
+                                    // The border's tone: `muted` is the background's in a light
+                                    // theme and near black in a dark one.
+                                    .track_class("bg-border")
+                                    .indicator_class("bg-primary"),
                             )
                             .child(action("Cancel", false, close.clone())),
                     )
@@ -307,6 +331,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     };
 
     let has_notes = notes.is_some();
+    let can_install = prompt.can_install;
     view()
         .w_full()
         // Sized to its content without notes: a full-height root would ask the
@@ -314,7 +339,7 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
         .style_when(has_notes, |s| s.h_full())
         .bg(move || theme().background)
         .child(
-            title_bar().h(px(36.0)).items_center().child(
+            title_bar().h(px(32.0)).items_center().child(
                 text("Software Update")
                     .flex_1()
                     .text_center()
@@ -327,12 +352,12 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
             view()
                 .style_when(has_notes, |s| s.flex_1().min_h(px(0.0)))
                 .px(px(20.0))
-                .pt(px(4.0))
-                .pb(px(20.0))
-                .gap_4()
+                .pt(px(2.0))
+                .pb(px(16.0))
+                .gap_3()
                 .child(
                     view()
-                        .gap_1()
+                        .gap(px(2.0))
                         .child(
                             text(title)
                                 .text_base()
@@ -346,37 +371,32 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                         ),
                 )
                 .child(match notes {
-                    Some(notes) => view()
+                    // The notes take what the rest leaves, under no label of
+                    // their own: the box says what it is.
+                    Some(notes) => scroll()
                         .flex_1()
                         .min_h(px(0.0))
-                        .gap_1()
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .rounded(move || Length::from(theme().radius))
+                        .bg(move || theme().card)
                         .child(
-                            text("Release Notes:")
+                            text_view()
+                                .markdown(move || Some(SharedString::from(notes.clone())))
+                                .classes(notes_classes())
+                                .selectable(true)
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .gap_2()
                                 .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            scroll()
-                                .flex_1()
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .rounded(move || Length::from(theme().radius))
-                                .bg(move || theme().card)
-                                .child(
-                                    text_view()
-                                        .markdown(move || Some(SharedString::from(notes.clone())))
-                                        .selectable(true)
-                                        .p(px(12.0))
-                                        .gap_2()
-                                        .text_sm()
-                                        .text_color(move || theme().card_foreground),
-                                ),
+                                .text_color(move || theme().card_foreground),
                         )
                         .into_element(),
                     None => view().into_element(),
                 })
-                .child(when(prompt.can_install, {
+                // A choice for the next updates: asked with this one, not
+                // while it downloads or installs.
+                .child(when(move || can_install && stage.get() == Stage::Ask, {
                     let prompt = prompt.clone();
                     move || {
                         let prompt = prompt.clone();
