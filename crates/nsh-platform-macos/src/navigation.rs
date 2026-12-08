@@ -158,8 +158,9 @@ impl Fill {
 fn new_backdrop(view: &NshView) -> Retained<Container> {
     let c = Container::new(view.mtm(), NSRect::ZERO);
     c.setWantsLayer(true);
-    view.ns()
-        .addSubview_positioned_relativeTo(&c, NSWindowOrderingMode::Below, None);
+    view.with_body(|body| {
+        body.addSubview_positioned_relativeTo(&c, NSWindowOrderingMode::Below, None)
+    });
     c
 }
 

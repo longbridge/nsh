@@ -1985,7 +1985,7 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
         // hosted views are usually above the children, but not always (a
         // modal is above the image of one leaving, which the root hosts).
         let container = view.container_view();
-        let subviews: Vec<_> = view.ns().subviews().iter().collect();
+        let subviews: Vec<_> = view.with_body(|v| v.subviews()).iter().collect();
         for sub in subviews.into_iter().rev() {
             if container.as_deref() == Some(&*sub) {
                 if let Some(hit) = pick_children(view, p) {
