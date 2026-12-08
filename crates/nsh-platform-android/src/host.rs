@@ -1436,6 +1436,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     // `wm density` or a display change: `NshView` resized the viewport in
     // dp, and every value it converted to pixels is sent again.
     let remount = host.density.set(environment.pixel_ratio);
+    if remount {
+        host.ui.lock().expect("ui").invalidate_sent();
+    }
     if let Some(control) = host.control() {
         control.set_environment(environment);
         if remount {
