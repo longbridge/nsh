@@ -5002,13 +5002,24 @@ fn a_dialog_in_a_hidden_view_is_taken_off_until_it_shows() {
     assert!(removed(&hidden, 4), "{:?}", hidden.items);
     assert!(!removed(&hidden, 5), "what it holds stays in it");
 
-    // Nothing changed for it: no second removal.
+    // Nothing changed for it: no second removal. `SetStyle` replaces the
+    // whole style, so the view stays hidden only if `display: none` is kept.
     apply(
         &mut c,
-        vec![style_op(3, &[("opacity", StyleValue::Number(0.5))])],
+        vec![style_op(
+            3,
+            &[
+                ("display", StyleValue::Str("none")),
+                ("opacity", StyleValue::Number(0.5)),
+            ],
+        )],
     );
     let again = c.commit().unwrap();
-    assert!(!removed(&again, 4) && inserts(&again).is_empty());
+    assert!(
+        !removed(&again, 4) && inserts(&again).is_empty(),
+        "{:?}",
+        again.items
+    );
 
     apply(
         &mut c,
@@ -5030,8 +5041,10 @@ fn a_dialog_in_a_hidden_view_is_taken_off_until_it_shows() {
             child: 4,
         }],
     );
-    let gone = c.commit().unwrap();
-    assert!(!removed(&gone, 4), "{:?}", gone.items);
+    // Nothing else changed, so there may be no batch at all.
+    if let Some(gone) = c.commit() {
+        assert!(!removed(&gone, 4), "{:?}", gone.items);
+    }
 }
 
 /// A dialog inserted into a view that is `display: none` is presented
@@ -62317,13 +62330,15 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
 
     // 3. Toggle alignSelf on wrapper 5 (flex-end -> cleared back to baseline):
     //    Row 2 is now 39 tall (text 8 is 20 tall starting at y = 19), so 12.5-tall
-    //    wrapper 5 sits at 39 - 12.5 = 26.5 (rounded bottom-aligned: 26).
+    //    wrapper 5 sits at 39 - 12.5 = 26.5. Measured text heights stay exact
+    //    (only the width is ceiled), so the top edge snaps like a View's: 26.5
+    //    rounds to 27, the same rule that puts 17.5 at 18 above.
     c.apply(style_op(5, &[("alignSelf", StyleValue::Str("flex-end"))]))
         .unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     assert_eq!(frames[&2].size.height.0, 39.0);
-    assert_eq!(frames[&5].origin.y.0, 26.0);
+    assert_eq!(frames[&5].origin.y.0, 27.0);
     c.apply(style_op(5, &[])).unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
@@ -62417,8 +62432,9 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     // Boxed holder is aligned by row 30's items-center instead of child 32's baseline:
-    // (37.5 - 12.5) / 2 = 12.5 -> 13.
-    assert_eq!(frames[&31].origin.y.0, 13.0);
+    // (37.5 - 12.5) / 2 = 12.5. Row 30 starts at 37.5 (row 2 is 37.5 tall, row 20
+    // is empty), so the holder's top is at 50 and row 30's at 38 once snapped: 12.
+    assert_eq!(frames[&31].origin.y.0, 12.0);
     c.layout.assert_aligned_invariants();
 
     c.apply(Op::SetProp {
@@ -66172,6 +66188,53 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     assert!(root_hears_back(&c), "back again once it hears it");
     assert!(c.overlay_cancel(true));
     assert_eq!(cancelled(&mut c), [6]);
+}
+
+#[test]
+fn js_turning_its_back_listener_off_leaves_back_to_a_shown_overlay() {
+    // JS listens to back and stops while a popover hearing back shows: the
+    // root keeps listening, and back still closes the popover.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    let js_back = |enabled| Op::Listen {
+        id: ROOT_ID,
+        event: EventKind::BackPress,
+        enabled,
+    };
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            Op::Listen {
+                id: 4,
+                event: EventKind::Cancel,
+                enabled: true,
+            },
+        ],
+    );
+    c.commit();
+    let root_hears_back = |c: &Core<FakeEngine>| {
+        let root = c.key(ROOT_ID).unwrap();
+        c.nodes[root as usize].events.contains(EventKind::BackPress)
+    };
+    assert!(root_hears_back(&c), "the popover hears back");
+
+    apply(&mut c, vec![js_back(true)]);
+    c.commit();
+    apply(&mut c, vec![js_back(false)]);
+    c.commit();
+    assert!(root_hears_back(&c), "the popover still hears back");
+    js_events(&mut c);
+    assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(4, EventKind::Cancel, EventPayload::None)),
+        "{events:?}"
+    );
 }
 
 #[test]

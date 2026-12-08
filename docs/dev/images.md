@@ -2,7 +2,8 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling → `LruCache`, same coalescing). During development `asset:/path` goes through the dev
+  `BitmapFactory` power-of-two sampling → `LruCache`, same coalescing; `Caches.java` empties it, the prefetched bytes, baked
+  shadows, menu icons and the shared budget on `onTrimMemory` and `onLowMemory`, views keeping what they show). During development `asset:/path` goes through the dev
   server's `/assets/`; `nsh build` copies assets to `out/assets/`, `nsh package` puts them in the app. Cache keys include the decode
   size and the blur radius. `blurRadius` is a stack blur on the decoding thread (`blur.rs`, `Blur.java`: the same algorithm, in
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over

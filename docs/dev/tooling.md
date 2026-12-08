@@ -1238,11 +1238,26 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
+- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
+  nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
+  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
+  every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
+  only the `nsh-extra` modules of the features the app turns on. A host of another nsh version, a fork of either
+  nshm, any other Rust nshm, other targets and `nsh package` take the builds below. A CLI run from a checkout builds
+  its own host (with `nshm`) unless `NSH_RUNTIME` points at a prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
   line tables, not incremental), and `nsh run --release` uses that development host too: one build of an nshm. A build no app used for 30 days is removed when a new one starts; the app's
-  own old `.nsh/rust` is removed.
+  own old `.nsh/rust` is removed. All of them build in one target directory (`~/.nsh/target`, `RustApp::target_dir`),
+  so a new fingerprint reuses the third-party units it shares with an earlier one; what a new nsh rebuilds is
+  `nsh-core`'s dependents and the nshm. Each build keeps `inputs.json` (`SharedInputs`), and a new one says which
+  input changed since the closest earlier build of the same nshm (nsh, an nshm's version or features, the Apple
+  minimums). `nsh add`, `nsh update` and `nsh upgrade` (a released or nightly nsh, not on CI, not with
+  `NSH_PREBUILD=0`) start `nsh prebuild` in the background for the app in the current directory (log:
+  `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
+  `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
+  options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
 - Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
   app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for

@@ -20,8 +20,10 @@ NSH today (see `images.md`):
 - Gaps: the budget counts only the cache, not images on screen; GPUI variants
   and Windows' GPU copies are uncounted; Linux/Windows/GPUI decode at full
   size (a 4000×3000 thumbnail costs 48 MB); desktop loads are never cancelled
-  and their queue is unbounded; no memory-pressure handling except iOS; the
-  `svg()` drawing cache is keyed by the whole text and cleared all at once;
+  and their queue is unbounded; memory pressure is handled only on iOS
+  (`NSCache`) and Android (`onTrimMemory`), the desktops trimming only while
+  hidden (below); the `svg()` drawing cache is keyed by the whole text and
+  cleared all at once;
   `asset!("x.svg")` has no natural size.
 
 GPUI (Zed) and gpui-kit have **no** disk cache, no HTTP cache semantics, no
@@ -160,6 +162,12 @@ its image.
   trigger when available, else nothing.
 - When the app goes to the background (mobile) or all its windows are hidden
   (desktop): trim unleased entries.
+
+Done so far: Linux trims the budget when the app is in the background, Windows
+its GPU copies while its windows are hidden; Android lets go of its own image,
+shadow and icon caches and of the shared budget on `onTrimMemory` (in the
+background, and under pressure while it shows) and `onLowMemory`, until its
+loader moves onto the budget.
 
 ## The app's control
 

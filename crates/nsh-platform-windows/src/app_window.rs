@@ -823,6 +823,7 @@ fn release_surface(window: &AppWindow) {
     if let Some(web) = window.web.borrow().upgrade() {
         web.release_surfaces();
     }
+    crate::render::clear_subtree_motion_caches(&window.view);
     window.prepared_size.set(None);
     window.damage.whole();
     window.invalid.set(false);

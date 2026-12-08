@@ -205,6 +205,8 @@ public class NshView extends FrameLayout {
         TextLayouts.cacheDir = context.getCacheDir();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
+        // What is kept only to draw faster goes under memory pressure and in the background.
+        Caches.watch(context);
         mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -1099,6 +1101,8 @@ public class NshView extends FrameLayout {
         int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
         if (next == lifecycle) return;
         lifecycle = next;
+        // Out of the background: the next stay there trims the caches again.
+        if (next != 2) Caches.shown();
         publishEnvironment(getRootWindowInsets());
     }
 

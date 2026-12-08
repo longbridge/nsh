@@ -1046,6 +1046,7 @@ impl Surface {
         if let Some(c) = self.composition() {
             c.release_surfaces();
         }
+        crate::render::clear_surface_motion_caches(self.key());
         self.damage.whole();
         self.invalid.set(false);
         self.repaint.set(false);
@@ -1414,6 +1415,9 @@ impl Surface {
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
         if !finished.is_empty() {
+            if !self.anim.borrow().animating() {
+                crate::render::drop_anim_motion_caches(self.key());
+            }
             self.control(|c| c.animations_finished(finished));
         }
     }
@@ -1512,6 +1516,25 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn has_frame_deadline_for_test(&self) -> bool {
         self.deadline(self.clock()).is_some()
+    }
+
+    /// Steps all registered frame clients at a deterministic timestamp `now`
+    /// (seconds), for unit tests verifying transitions without sleeping.
+    #[cfg(test)]
+    pub(crate) fn step_frame_clients_at(self: &Rc<Self>, now: f64) {
+        self.now.set(now);
+        let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.retain_mut(|(f, deadline)| {
+            *deadline = match f(self, now) {
+                Next::Done => return false,
+                Next::Frame => None,
+                Next::At(at) => Some(at),
+            };
+            true
+        });
+        let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.append(&mut added);
+        *self.frame_clients.borrow_mut() = clients;
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1668,6 +1691,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::render::clear_surface_motion_caches(key);
         crate::canvas::cancel_offscreen(key);
         crate::text::clear_selected_for(key);
         crate::selectable_view::clear_for(key);
