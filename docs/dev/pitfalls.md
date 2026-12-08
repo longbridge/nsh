@@ -1223,6 +1223,16 @@ Things that were found the hard way. Read the section of the area you change bef
   `wheel` events that were not cancelable, and the page scrolled under it although the root's listener prevented
   them (headless Chrome 156: `cancelable: false`, `scrollY` 300 after a 300 px wheel). The layer has a blocking
   listener of its own (`raise`).
+- **A pseudo-element the pointer is on gets boundary events of its own while an ancestor listens to them in the
+  capture phase**: Chromium sends `pointerenter` and `pointerleave` to a hit-testable `::before` as to a child of its
+  element, retargeted to the element, and skips it when no ancestor listens to them in the capture phase. A view with
+  `hitSlop` (`.nsh-slop`) heard `pointerleave`, its `relatedTarget` one of its own children, as the mouse went from
+  its slop or padding onto the child, `pointerenter` coming back, and two of each coming in and going out (Chrome 156
+  and 158: a site whose link prefetching listens on its app's container; a logger that listens in the capture phase
+  on `document` does the same). Its hover style and tooltip went while the mouse rested on its icon or text, and
+  `onMouseEnter` came twice. `installMouse` takes no enter or leave whose `relatedTarget` is in the view, and
+  `installHover` no such leave (`withinView`). `installMouse` drops the second enter of one input by its `timeStamp`,
+  not by `_hoverIn`, which stays set on a view removed from under the mouse: it hears no `pointerleave` (Chrome 158).
 - **A clip with `corner-shape` corners breaks the backdrop filters inside it**: under a view with `overflow: clip`
   (or `hidden`), a radius and `corner-shape: superellipse(…)`, a descendant's `backdrop-filter` showed nothing, or
   blurred its whole box with its `mask-image` ignored (Chrome 156, headed and headless alike; the gallery's
