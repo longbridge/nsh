@@ -164,6 +164,11 @@ pass between them.
 
 - **Rendering never waits for the GPU.** Frames are read back asynchronously; a slow GPU drops frames instead of
   stalling the main thread.
+- **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
+  (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
+  submitting thread), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
+  again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
+  compares only the words it writes: an animated frame's writes allocate nothing as a rule.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
   8 MB and more where the default (`Performance`) takes 128 MB, which a few views' targets and read-back buffers never
   fill. Metal and OpenGL do not read the hints. It asks for room for 65,536 live bindings, not wgpu's million, which
