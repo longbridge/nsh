@@ -352,7 +352,9 @@ test("a list's parent reads the memos its rows own as they are", { skip: !path }
   const { api, values, invoke, close } = await fixture();
   let memos = 0;
   const counted = { ...api, computed: (fn, options) => { memos++; return api.computed(fn, options); } };
-  const dom = createDom(invoke, values, counted, () => true, () => {});
+  // Live while the fixture is: its nodes' finalizers must not call a
+  // disposed app.
+  const dom = createDom(invoke, values, counted, () => !values.closed, () => {});
   const ids = api.signal(Array.from({ length: 50 }, (_, i) => i));
   const other = api.signal(false);
   let dispose;
