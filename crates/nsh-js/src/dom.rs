@@ -2701,7 +2701,10 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Not the outputs of an `<Each>`'s rows: the rows own memos of the
+    // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
+        && each_handle(cx, unsafe { *data }).is_null()
         && let Some(memos) = memoize_run(cx, r)
     {
         // SAFETY: the copy holds what it needs of `r`.
@@ -2898,7 +2901,10 @@ fn show_each(
         mark_each_shared(cx, p);
         unsafe { qjs::JS_FreeValue(cx, rows_obj) };
         let arr = new_array(cx, outputs);
-        let r = insert_items(cx, parent, marker, arr, shown);
+        // The rows own memos of the functions they render
+        // (`own_row_output`): the effect reads them, with no memos of its
+        // own (`insert_items`).
+        let r = insert_effect(cx, insert_items_run, [parent, marker, arr, shown]);
         unsafe { qjs::JS_FreeValue(cx, arr) };
         return r;
     }
@@ -3986,6 +3992,42 @@ fn update_reused_row(cx: *mut JsContext, row: &mut Row, item: JsValue, i: usize)
     }
 }
 
+/// What a row keeps as its output (owned; takes `output`), made under the
+/// row's root: a function that makes nodes (an `<If>` whose branch is an
+/// expression, a component's `children` shown by one) gets an
+/// [`item_memo`], and so does each function of an array, at any depth.
+/// Whoever calls such a function owns the nodes it makes: called by the
+/// parent's effect, or by memos the parent made anew on each structural
+/// run, it would make them again whenever a row came or went or a sibling
+/// of the list changed. The parent reads these memos as they are
+/// ([`item_run`], [`show_each`]). Nodes, and `<Each>` handles, whose rows
+/// own their outputs, stay as they are.
+fn own_row_output(cx: *mut JsContext, output: JsValue, depth: u32) -> JsValue {
+    // SAFETY: inline checks of a live value.
+    if unsafe { qjs::JS_IsFunction(cx, output) } {
+        if node_ptr(cx, output).is_null() && each_handle(cx, output).is_null() {
+            return item_memo(cx, output);
+        }
+        return output;
+    }
+    if !is_dynamic(cx, output, depth) {
+        return output;
+    }
+    let Some(items) = array_items(cx, output) else {
+        // Too long: left as it is, and rendering it reports the error.
+        // SAFETY: frees the pending exception.
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        return output;
+    };
+    // SAFETY: the copy holds what it needs of `output`.
+    unsafe { qjs::JS_FreeValue(cx, output) };
+    let items = items
+        .into_iter()
+        .map(|v| own_row_output(cx, v, depth + 1))
+        .collect();
+    new_array(cx, items)
+}
+
 /// Creates a new row (placeholder when lazy past [`EAGER_ROWS`], otherwise
 /// rendered eagerly); takes ownership of `key_value`.
 #[allow(clippy::too_many_arguments)]
@@ -4021,7 +4063,8 @@ fn create_each_row(
         let (owner, output) = reactive::with_root(cx, || {
             let mut args = [item_signal, index_signal];
             // SAFETY: call of the live render function.
-            unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) }
+            let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
+            own_row_output(cx, output, 0)
         });
         let row = Row {
             key,
@@ -4535,7 +4578,8 @@ fn render_pending(cx: *mut JsContext, each: JsValue, id: NodeId) -> Result<bool,
         reactive::with_root_under(cx, owner, || {
             let mut args = [item_signal, index_signal];
             // SAFETY: a call of the live render function.
-            unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) }
+            let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
+            own_row_output(cx, output, 0)
         })
     });
     unsafe { qjs::JS_FreeValue(cx, render) };
@@ -7285,6 +7329,106 @@ mod tests {
         host.deliver(nsh_core::element::JsEvent::Rows(vec![ph[1]]));
         replay_tree(&host, &mut children, &mut texts);
         assert_eq!(row_texts(view, &children, &texts), ["caught:lazy-boom"]);
+    }
+
+    /// A row whose `<If>` branch is an expression (the branch gives a
+    /// function that makes the nodes) makes them once, whether the row was
+    /// made with the list or later in place of its placeholder: rows that
+    /// come after leave them (`own_row_output`).
+    #[test]
+    fn a_rows_branch_expression_is_made_once() {
+        use std::collections::HashMap;
+
+        let host = Host::new().unwrap();
+        host.set_lazy_rows(true);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ mount, signal }} from "nsh";
+            import {{ cond, element, insert, each }} from "nsh:rt";
+            const items = signal(Array.from({{ length: 34 }}, (_, i) => i));
+            const made = [];
+            globalThis.add = () => items.set([...items(), items().length]);
+            globalThis.check = () => report(Array.from(items(), (n) => made[n] ?? 0).join(""));
+            mount(() => {{
+                const v = element("view");
+                insert(v, each(() => items(), (item) => {{
+                    const n = item();
+                    return cond(() => true, () => () => {{
+                        made[n] = (made[n] ?? 0) + 1;
+                        return element("view");
+                    }});
+                }}));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        let mut children = HashMap::new();
+        let mut texts = HashMap::new();
+        let ph = replay_tree(&host, &mut children, &mut texts);
+        assert_eq!(ph.len(), 2); // rows 32 and 33
+        host.deliver(nsh_core::element::JsEvent::Rows(vec![ph[1]]));
+        replay_tree(&host, &mut children, &mut texts);
+        host.eval_script("add.js", "add(); add();").unwrap();
+        replay_tree(&host, &mut children, &mut texts);
+        host.eval_script("check.js", "check()").unwrap();
+        // Rows 32, 34 and 35 are placeholders still.
+        assert_eq!(reported(&host), [format!("\"{}0100\"", "1".repeat(32))]);
+    }
+
+    /// The parent of an `<Each>` whose rows render functions reads the memos
+    /// the rows own (`own_row_output`) as they are, whether the list is in
+    /// a run of children (`item_run`), alone in its parent (`show_each`) or
+    /// read straight by the parent's effect (`resolve_each`, rows that came
+    /// after mount): the same reactive nodes, none made per row by the
+    /// parent.
+    #[test]
+    fn a_lists_parent_reads_the_memos_its_rows_own_as_they_are() {
+        let slots_in_use = |alone: bool, later: bool| {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ mount, signal }} from "nsh";
+                import {{ cond, each, element, insert, text }} from "nsh:rt";
+                const rows = Array.from({{ length: 100 }}, (_, i) => i);
+                const items = signal({initial});
+                const other = signal(false);
+                globalThis.change = () => {{
+                    items.set(rows);
+                    items.set([...items(), items().length]);
+                    other.set(!other());
+                }};
+                mount(() => {{
+                    const v = element("view");
+                    const list = each(() => items(), () => cond(() => true, () => element("view")));
+                    {insert};
+                    return v;
+                }});
+                "#,
+                initial = if later { "[]" } else { "rows" },
+                insert = if alone {
+                    "insert(v, list)"
+                } else {
+                    r#"insert(v, [list, () => (other() ? text("other") : null)])"#
+                },
+            ))
+            .unwrap();
+            host.eval_script("change.js", "change()").unwrap();
+            host.collect_garbage();
+            // SAFETY: the host's state; no JS runs meanwhile.
+            host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+        };
+        let read_by_the_effect = slots_in_use(false, true);
+        let in_a_run = slots_in_use(false, false);
+        let alone = slots_in_use(true, false);
+        assert!(
+            in_a_run.abs_diff(read_by_the_effect) < 10,
+            "{in_a_run} vs {read_by_the_effect}"
+        );
+        assert!(
+            alone.abs_diff(read_by_the_effect) < 10,
+            "{alone} vs {read_by_the_effect}"
+        );
     }
 
     /// Tests `<Each>` prefix/suffix fast paths (same-key update without
