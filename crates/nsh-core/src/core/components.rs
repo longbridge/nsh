@@ -831,6 +831,21 @@ impl Expanded {
             children: Vec::new(),
         }
     }
+
+    /// Whether this expanded element is a bare view node with no children,
+    /// text, or ref (as every `RowPlaceholder` is).
+    pub(super) fn is_plain_placeholder(&self) -> bool {
+        self.part == Part::Node
+            && self.tag == Tag::View
+            && self.children.is_empty()
+            && self.text.is_none()
+            && self
+                .attrs
+                .rare
+                .as_ref()
+                .and_then(|r| r.element_ref.as_ref())
+                .is_none()
+    }
 }
 
 #[cfg(test)]
@@ -3339,7 +3354,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Node `id` goes: what the views' renders and the app's classes knew
     /// of it goes too.
-    fn forget_node_extras(&mut self, id: NodeId) {
+    pub(super) fn forget_node_extras(&mut self, id: NodeId) {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
         }
@@ -5583,7 +5598,7 @@ impl<M: TextEngine> Core<M> {
     /// content of the nested component hosted by `nested`: it leaves the
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
-    fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
+    pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
         if self.components.slot_names.remove(&child).is_some() {
             self.unslot(child);
             return;
