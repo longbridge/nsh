@@ -5244,7 +5244,7 @@ mod tests {
 
         // Initial write flushes all 1,001 newly bound views.
         let mut init_writes = 0usize;
-        a.write(Some, |_, _, _| init_writes += 1);
+        a.write_dirty(Some, |_, _, _| init_writes += 1);
         assert_eq!(init_writes, idle_chains as usize + 1);
 
         a.apply(&MountItem::Animation(AnimationOp::Start {
@@ -5265,7 +5265,7 @@ mod tests {
         let mut checksum = 0.0f32;
         for f in 0..frames {
             a.tick(f as f64 / 60.0);
-            a.write(Some, |_id, values, _| {
+            a.write_dirty(Some, |_id, values, _| {
                 total_writes += 1;
                 checksum += values.opacity.unwrap_or(0.0);
             });

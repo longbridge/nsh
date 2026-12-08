@@ -63,7 +63,7 @@ impl UiAnimation {
         );
     }
 
-    /// Writes every bound property's current value into its view.
+    /// Writes every dirty bound property's current value into its view.
     pub(crate) fn write(&mut self, mounter: &Mounter) {
         enum AnimChange {
             None,
@@ -74,7 +74,7 @@ impl UiAnimation {
 
         self.just_translated.clear();
         let just_translated = &mut self.just_translated;
-        self.inner.write(
+        self.inner.write_dirty(
             |id| mounter.views.get(id),
             |view, values, canvas| {
                 let view = &view;

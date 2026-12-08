@@ -50,13 +50,14 @@ pub struct Animator {
     /// Node id -> view ids that bind this node (reverse index of `bindings`).
     node_views: FxHashMap<NodeId, Vec<u32>>,
     /// Views whose non-component bindings need evaluation on the next
-    /// [`Animator::write`].
+    /// [`Animator::write_dirty`].
     dirty_views: FxHashSet<u32>,
     /// Views whose `ComponentSlot` bindings need evaluation on the next
     /// [`Animator::write_components`].
     dirty_component_views: FxHashSet<u32>,
-    /// Views whose bindings became empty since the last [`Animator::write`]:
-    /// written once with [`AnimValues::default`] so backends drop stale values.
+    /// Views whose bindings became empty since the last [`Animator::write`] or
+    /// [`Animator::write_dirty`]: written once with [`AnimValues::default`] so
+    /// backends drop stale values.
     cleared: Vec<u32>,
     gestures: FxHashMap<u32, Gestures>,
     /// Scroll view id -> (value node, horizontal).
@@ -408,12 +409,41 @@ impl Animator {
         }
     }
 
+    /// Evaluates every bound property: for each view `find` knows, `set`
+    /// gets its values and the values of its canvas slots. Views whose
+    /// bindings became empty since the last write receive
+    /// [`AnimValues::default`] once so backends drop stale values.
+    ///
+    /// Prefer [`Animator::write_dirty`] on frame loops that retain previous
+    /// view values and only need updates for views whose bindings changed.
+    pub fn write<V>(
+        &mut self,
+        mut find: impl FnMut(u32) -> Option<V>,
+        mut set: impl FnMut(V, AnimValues, &[(u16, AnimationValue)]),
+    ) {
+        self.sync_dirty();
+        for id in self.cleared.drain(..) {
+            if let Some(view) = find(id) {
+                set(view, AnimValues::default(), &[]);
+            }
+        }
+        let canvas = &mut self.canvas_args;
+        for (&id, bindings) in &self.bindings {
+            let Some(view) = find(id) else {
+                continue;
+            };
+            self.dirty_views.remove(&id);
+            let values = eval_bindings(&self.graph, bindings, canvas);
+            set(view, values, canvas);
+        }
+    }
+
     /// Evaluates every bound property whose value or binding changed since the
     /// last write: for each affected view `find` knows, `set` gets its values
     /// and the values of its canvas slots. Views whose bindings became empty
     /// since the last write receive [`AnimValues::default`] once so backends
     /// drop stale values.
-    pub fn write<V>(
+    pub fn write_dirty<V>(
         &mut self,
         mut find: impl FnMut(u32) -> Option<V>,
         mut set: impl FnMut(V, AnimValues, &[(u16, AnimationValue)]),
@@ -437,27 +467,7 @@ impl Animator {
                 self.dirty_views.insert(id);
                 continue;
             };
-            let mut values = AnimValues::default();
-            canvas.clear();
-            for &(prop, node) in bindings {
-                let value = self.graph.eval(node);
-                match prop {
-                    AnimationProp::Opacity => values.opacity = Some(value.number()),
-                    AnimationProp::BackgroundColor => values.background = Some(color(value)),
-                    AnimationProp::BorderColor => values.border_color = Some(color(value)),
-                    AnimationProp::Color => values.color = Some(color(value)),
-                    AnimationProp::Transform(i) => {
-                        if let Some(t) = values.transform.get_mut(i as usize) {
-                            *t = Some(value.number());
-                        }
-                    }
-                    AnimationProp::CanvasArg(k) => canvas.push((k, value)),
-                    // The scroll view's (`sticky_views`), never bound.
-                    AnimationProp::StickyTop | AnimationProp::StickyLeft => {}
-                    // The component's (`write_components`).
-                    AnimationProp::ComponentSlot(_) => {}
-                }
-            }
+            let values = eval_bindings(&self.graph, bindings, canvas);
             set(view, values, canvas);
         }
         self.scratch_views.clear();
@@ -510,6 +520,35 @@ impl Animator {
         }
         self.scratch_views.clear();
     }
+}
+
+fn eval_bindings(
+    graph: &Graph,
+    bindings: &[(AnimationProp, NodeId)],
+    canvas: &mut Vec<(u16, AnimationValue)>,
+) -> AnimValues {
+    let mut values = AnimValues::default();
+    canvas.clear();
+    for &(prop, node) in bindings {
+        let value = graph.eval(node);
+        match prop {
+            AnimationProp::Opacity => values.opacity = Some(value.number()),
+            AnimationProp::BackgroundColor => values.background = Some(color(value)),
+            AnimationProp::BorderColor => values.border_color = Some(color(value)),
+            AnimationProp::Color => values.color = Some(color(value)),
+            AnimationProp::Transform(i) => {
+                if let Some(t) = values.transform.get_mut(i as usize) {
+                    *t = Some(value.number());
+                }
+            }
+            AnimationProp::CanvasArg(k) => canvas.push((k, value)),
+            // The scroll view's (`sticky_views`), never bound.
+            AnimationProp::StickyTop | AnimationProp::StickyLeft => {}
+            // The component's (`write_components`).
+            AnimationProp::ComponentSlot(_) => {}
+        }
+    }
+    values
 }
 
 /// A bound color: animated colors are `0xRRGGBBAA` values.
@@ -779,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn write_emits_only_dirty_views_and_respects_restyle_and_late_mount() {
+    fn write_dirty_emits_only_dirty_views_and_respects_restyle_and_late_mount() {
         let mut a = Animator::default();
         for i in 1..=20u32 {
             a.apply(&MountItem::Animation(AnimationOp::CreateValue {
@@ -794,7 +833,7 @@ mod tests {
 
         // Simulate view 105 not mounted yet on the first write.
         let mut written = Vec::new();
-        a.write(
+        a.write_dirty(
             |id| (id != 105).then_some(id),
             |id, values, _| written.push((id, values)),
         );
@@ -802,14 +841,14 @@ mod tests {
 
         // Once view 105 is mounted, only view 105 is written (idle 19 are skipped).
         written.clear();
-        a.write(Some, |id, values, _| written.push((id, values)));
+        a.write_dirty(Some, |id, values, _| written.push((id, values)));
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].0, 105);
         assert_eq!(written[0].1.opacity, Some(0.25));
 
         // No changes: zero views written.
         written.clear();
-        a.write(Some, |id, values, _| written.push((id, values)));
+        a.write_dirty(Some, |id, values, _| written.push((id, values)));
         assert!(written.is_empty());
 
         // Mutating only node 3 writes only view 103.
@@ -818,7 +857,7 @@ mod tests {
             value: 0.9,
         }));
         written.clear();
-        a.write(Some, |id, values, _| written.push((id, values)));
+        a.write_dirty(Some, |id, values, _| written.push((id, values)));
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].0, 103);
         assert_eq!(written[0].1.opacity, Some(0.9));
@@ -829,7 +868,7 @@ mod tests {
             style: Box::new(crate::ViewStyle::default()),
         });
         written.clear();
-        a.write(Some, |id, values, _| written.push((id, values)));
+        a.write_dirty(Some, |id, values, _| written.push((id, values)));
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].0, 110);
 
@@ -841,8 +880,96 @@ mod tests {
             value: 0.1,
         }));
         written.clear();
-        a.write(Some, |id, values, _| written.push((id, values)));
+        a.write_dirty(Some, |id, values, _| written.push((id, values)));
         assert!(written.is_empty());
+    }
+
+    #[test]
+    fn write_emits_all_bound_views_on_repeated_calls_while_write_dirty_skips_idle() {
+        let mut a = Animator::default();
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.25,
+        }));
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.75,
+        }));
+        a.apply(&MountItem::AnimationBindings {
+            id: 10,
+            bindings: vec![(AnimationProp::Opacity, 1)],
+        });
+        a.apply(&MountItem::AnimationBindings {
+            id: 20,
+            bindings: vec![(AnimationProp::Opacity, 2)],
+        });
+
+        let collect = |a: &mut Animator, dirty_only: bool| {
+            let mut out = Vec::new();
+            if dirty_only {
+                a.write_dirty(Some, |id, values, _| out.push((id, values.opacity)));
+            } else {
+                a.write(Some, |id, values, _| out.push((id, values.opacity)));
+            }
+            out.sort_by_key(|&(id, _)| id);
+            out
+        };
+
+        // Repeated full `write` calls without ticks or mutations still emit every bound view.
+        let expected = vec![(10, Some(0.25)), (20, Some(0.75))];
+        assert_eq!(collect(&mut a, false), expected);
+        assert_eq!(collect(&mut a, false), expected);
+
+        // After `write` emitted every view, `write_dirty` skips idle views.
+        assert!(collect(&mut a, true).is_empty());
+
+        // On a fresh animator, `write_dirty` emits both once, 0 on idle second call,
+        // and only the changed view when 1 input changes.
+        let mut b = Animator::default();
+        b.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.25,
+        }));
+        b.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.75,
+        }));
+        b.apply(&MountItem::AnimationBindings {
+            id: 10,
+            bindings: vec![(AnimationProp::Opacity, 1)],
+        });
+        b.apply(&MountItem::AnimationBindings {
+            id: 20,
+            bindings: vec![(AnimationProp::Opacity, 2)],
+        });
+        assert_eq!(collect(&mut b, true), expected);
+        assert!(collect(&mut b, true).is_empty());
+
+        b.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 1,
+            value: 0.5,
+        }));
+        assert_eq!(collect(&mut b, true), vec![(10, Some(0.5))]);
+        assert!(collect(&mut b, true).is_empty());
+
+        // Full `write` still emits all bound views, including idle view 20.
+        assert_eq!(
+            collect(&mut b, false),
+            vec![(10, Some(0.5)), (20, Some(0.75))]
+        );
+
+        // An unmounted view skipped by `write` stays dirty for a subsequent `write_dirty`.
+        b.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 2,
+            value: 0.9,
+        }));
+        let mut partial = Vec::new();
+        b.write(
+            |id| (id != 20).then_some(id),
+            |id, values, _| partial.push((id, values.opacity)),
+        );
+        assert_eq!(partial, vec![(10, Some(0.5))]);
+        assert_eq!(collect(&mut b, true), vec![(20, Some(0.9))]);
     }
 
     #[test]
@@ -864,9 +991,9 @@ mod tests {
             ],
         });
 
-        // Calling `write` first must not drop pending `write_components`.
+        // Calling `write_dirty` first must not drop pending `write_components`.
         let mut view_writes = 0;
-        a.write(Some, |_, _, _| view_writes += 1);
+        a.write_dirty(Some, |_, _, _| view_writes += 1);
         assert_eq!(view_writes, 1);
         assert_eq!(
             component_writes(&mut a),
@@ -877,7 +1004,7 @@ mod tests {
             )]
         );
 
-        // Calling `write_components` first must not drop pending `write`.
+        // Calling `write_components` first must not drop pending `write_dirty`.
         a.apply(&MountItem::Animation(AnimationOp::Set {
             node: 1,
             value: 0.8,
@@ -891,7 +1018,7 @@ mod tests {
             )]
         );
         view_writes = 0;
-        a.write(Some, |_, values, _| {
+        a.write_dirty(Some, |_, values, _| {
             assert_eq!(values.opacity, Some(0.8));
             view_writes += 1;
         });
