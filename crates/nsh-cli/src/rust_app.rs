@@ -1725,7 +1725,17 @@ pub(crate) fn of(
         }
         shared_workspace(&crates, unify, &minimums)?
     } else {
-        dir.join(".nsh/rust")
+        // `check` and `build` describe the app without the features
+        // `test`/`run`/`dev` unify (and the reverse): `unify_features`
+        // writes a different hack for each, so keying one directory by the
+        // mode keeps the two from rewriting each other's hack — and Cargo
+        // from rebuilding its crates every switch. One-time cost: each
+        // mode's first build in the other's directory compiles fresh.
+        dir.join(if unify {
+            ".nsh/rust".to_owned()
+        } else {
+            ".nsh/rust-describe".to_owned()
+        })
     };
     let retargeted = retargeted(&crates, &nsh)?;
     let root = if is_root(&entry) {
