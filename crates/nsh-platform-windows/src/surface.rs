@@ -626,10 +626,11 @@ impl Surface {
                     return held;
                 }
                 if let Some(released) = model.take_release() {
-                    // The hold ended where the engine's clock got to: what
-                    // it moved through it counts, the real time does not.
-                    let by = released.moved.as_secs_f64() - released.held.as_secs_f64();
-                    self.held_by.set(self.held_by.get() + by);
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    // (All that ended since this clock was last read with no
+                    // hold on: one that began before that does not lose it.)
+                    self.held_by.set(self.held_by.get() + released.by());
                 }
             }
             real + self.held_by.get()
@@ -640,11 +641,16 @@ impl Surface {
     /// (`model`): where this one stood when the hold began, on
     /// [`Surface::held_by`]'s clock, plus what the engine's clock did since,
     /// which is only what the test moved it (`clock.runFor`), so a frame it
-    /// runs comes out at that time. `None` when no test holds it.
+    /// runs comes out at that time. Where this one stood includes what the
+    /// holds before it left, which no frame has taken yet: a hold can begin
+    /// before one reads this clock without a hold on. `None` when no test
+    /// holds it.
     #[cfg(feature = "dev")]
     fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
         let held = model.hold()?;
-        let then = held.at.saturating_duration_since(self.epoch).as_secs_f64() + self.held_by.get();
+        let then = held.at.saturating_duration_since(self.epoch).as_secs_f64()
+            + self.held_by.get()
+            + model.release_by();
         let now = model.clock()?.now();
         Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
     }
