@@ -425,19 +425,44 @@ impl Dom {
         let mut ops = self.shared.ops.borrow_mut();
         if ops.len() >= self.shared.limits.max_op_values {
             drop(ops);
-            let reason = format!(
-                "the app made more than {} changes at once and was stopped",
-                self.shared.limits.max_op_values
-            );
-            self.shared.stop(reason.clone());
-            // SAFETY: throws on a live context.
-            return Err(unsafe {
-                let message = std::ffi::CString::new(reason).unwrap_or_default();
-                qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr())
-            });
+            return Err(self.stop(
+                cx,
+                format!(
+                    "the app made more than {} changes at once and was stopped",
+                    self.shared.limits.max_op_values
+                ),
+            ));
         }
         ops.push(op);
         Ok(())
+    }
+
+    /// The id for a new JS node; `Err` (with a thrown error, the VM
+    /// stopped) once the even `u32` ids are used up. Ids are never reused,
+    /// so only an app that keeps recreating its views reaches this.
+    fn next_id(&self, cx: *mut JsContext) -> Result<NodeId, JsValue> {
+        let id = self.next_id.get();
+        // 0 is never handed out: the counter is parked there once it runs out.
+        if id == 0 {
+            return Err(self.stop(
+                cx,
+                "the app created more than 2147483647 views and was stopped: NSH node ids \
+                 ran out. A list or insert is probably recreating its views on every frame"
+                    .to_string(),
+            ));
+        }
+        self.next_id.set(id.checked_add(2).unwrap_or(0));
+        Ok(id)
+    }
+
+    /// Stops the VM for `reason` and throws it as a `RangeError`.
+    fn stop(&self, cx: *mut JsContext, reason: String) -> JsValue {
+        self.shared.stop(reason.clone());
+        // SAFETY: throws on a live context.
+        unsafe {
+            let message = std::ffi::CString::new(reason).unwrap_or_default();
+            qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr())
+        }
     }
 
     /// The live node `id`, or null. Only that node: JS's ids are even and
@@ -969,7 +994,7 @@ pub(crate) fn push_op(cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
 
 /// A new host element (owned).
 pub(crate) fn create_element(cx: *mut JsContext, tag: Tag) -> Result<JsValue, JsValue> {
-    let id = next_id(cx);
+    let id = next_id(cx)?;
     dom(cx).push(cx, Op::Create { id, tag })?;
     Ok(new_node(cx, id, false, Some(tag)))
 }
@@ -1105,11 +1130,14 @@ pub(crate) fn insert_node(
 /// at most (a dialog removed before it was presented never gets one).
 const MAX_DISMISSED: usize = 16;
 
-fn next_id(cx: *mut JsContext) -> NodeId {
-    let d = dom(cx);
-    let id = d.next_id.get();
-    d.next_id.set(id + 2);
-    id
+fn next_id(cx: *mut JsContext) -> Result<NodeId, JsValue> {
+    dom(cx).next_id(cx)
+}
+
+/// Sets the next JS node id (tests: reaching the end of the ids).
+#[cfg(test)]
+pub(crate) fn set_next_id(cx: *mut JsContext, id: NodeId) {
+    dom(cx).next_id.set(id);
 }
 
 unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
@@ -1444,7 +1472,7 @@ fn scroll_content(cx: *mut JsContext, node: JsValue) -> Result<JsValue, JsValue>
     if existing != DETACHED {
         return Ok(content_of(cx, node, UNDEFINED));
     }
-    let id = next_id(cx);
+    let id = next_id(cx)?;
     dom(cx).push(cx, Op::Create { id, tag: Tag::View })?;
     let content = new_node(cx, id, false, Some(Tag::View));
     // The children so far move in, in order (dups held while they move).
@@ -1615,7 +1643,10 @@ unsafe extern "C" fn element(
             .warn(format!("unknown element <{name}>, rendering it as <view>"));
         Tag::View
     });
-    let id = next_id(cx);
+    let id = match next_id(cx) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
     if let Err(e) = dom(cx).push(cx, Op::Create { id, tag }) {
         return e;
     }
@@ -1624,7 +1655,7 @@ unsafe extern "C" fn element(
 
 /// A new text node showing `text`.
 fn text_node(cx: *mut JsContext, text: String) -> Result<JsValue, JsValue> {
-    let id = next_id(cx);
+    let id = next_id(cx)?;
     dom(cx).push(cx, Op::CreateText { id, text })?;
     Ok(new_node(cx, id, true, None))
 }
