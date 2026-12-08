@@ -76,6 +76,36 @@ pub(crate) fn push_stops(
     push(offset, last, last);
 }
 
+/// Appends the stops of spaces that are not drawn but take room, one UTF-16
+/// unit each, from offset `start`: each moves the caret its width on. They
+/// start at the stop already at `start` (the drawn text's measured end), or
+/// at `x` where there is none (a line of only spaces).
+pub(crate) fn push_space_stops(stops: &mut Vec<Stop>, x: f32, start: u32, widths: &[f32]) {
+    let mut x = match stops.last() {
+        Some(last) if last.offset == start => last.x,
+        _ => x,
+    };
+    let mut offset = start;
+    for &width in widths {
+        let stop = Stop {
+            offset,
+            x,
+            trailing: x + width,
+        };
+        match stops.last_mut() {
+            Some(last) if last.offset == offset => *last = stop,
+            _ => stops.push(stop),
+        }
+        offset = offset.saturating_add(1);
+        x += width;
+    }
+    stops.push(Stop {
+        offset,
+        x,
+        trailing: x,
+    });
+}
+
 /// The x of the caret at `offset` on a line with `stops`: its stop, or the
 /// one before it where it stands inside a cluster or in the spaces a
 /// wrap dropped from the line's end. `line_x` for a line with none.
@@ -201,8 +231,9 @@ pub(crate) fn caret_rect<'a>(
 
 /// Appends the visual stretches of `range`, split at bidi gaps, line high:
 /// from the range's start on the line to its end, or to the end of the
-/// line's drawn text where the range goes on past the line. A box with
-/// nothing in it (the range covers only spaces a wrap dropped) is left out.
+/// line's drawn text (with the spaces that end a paragraph) where the range
+/// goes on past the line. A box with nothing in it (the range covers only
+/// spaces a wrap dropped) is left out.
 pub(crate) fn range_rects<'a>(
     lines: &[TextLine],
     stops: impl Fn(usize) -> &'a [Stop],
