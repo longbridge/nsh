@@ -167,8 +167,7 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, te
 /// Visual cluster bounds measured in the full DOM run, in logical order.
 pub(crate) fn text_cluster_boxes(
     font: &str,
-    numeric: &str,
-    features: &str,
+    (numeric, features): (&str, &str),
     spacing: f32,
     text: &str,
     rtl: bool,
