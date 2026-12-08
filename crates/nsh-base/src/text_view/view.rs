@@ -527,6 +527,30 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let table_shape = row
                     .with_untracked(|r| matches!(&*r.block, Block::Table(_)))
                     .then(|| computed(move || row.with(|r| regular_table_shape(&r.block))));
+                // A code block of a streaming view whose tokens the built-in
+                // highlighter has at once: its frame is made once, and only
+                // the lines still being written are made again
+                // (`Cx::streaming_code`). Read out of the row's render, which
+                // hears of its shape alone.
+                let app_highlighter = use_context::<CodeHighlighter>().is_some();
+                let streamed_code = row
+                    .with_untracked(|r| matches!(&*r.block, Block::CodeBlock(_)))
+                    .then(|| {
+                        computed(move || {
+                            let built_in = !is_terminal()
+                                && !app_highlighter
+                                && props.options.with(|o| o.streaming)
+                                && props.render_code_block.with(Option::is_none);
+                            if built_in {
+                                row.with(StreamedCode::of)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let code_shape = streamed_code.map(|code| {
+                    computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
+                });
                 view().__pass_position(true).child(dynamic(move || {
                     let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
                     if !is_terminal()
@@ -536,6 +560,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
                     {
                         return cx.streaming_grid(row, width, align);
+                    }
+                    if let Some(code) = streamed_code
+                        && let Some(shape) = code_shape.and_then(|shape| shape.get())
+                    {
+                        return cx.streaming_code(row, code, shape);
                     }
                     let row = row.get();
                     cx.task.set(row.tasks_before);
@@ -1533,6 +1562,74 @@ impl Cx {
         if is_terminal() {
             return self.terminal_code_block(code, tail);
         }
+        // The block's own annotated content, else the app's highlighter, else
+        // the built-in one (which may color the code a moment after it
+        // shows), else plain.
+        let body = match annotated(code) {
+            Some(content) => self.span(content, key),
+            None => match &self.highlighter {
+                Some(h) => text("").children(h.spans(code)),
+                None => match super::highlight::built_in(code) {
+                    Some(spans) => text("").children(spans),
+                    None => text(code.code.clone()),
+                },
+            },
+        };
+        let block = code.clone();
+        self.code_frame(body, code.wrap, key, tail, move || block.clone())
+    }
+
+    /// A top-level code block of a streaming view whose tokens the built-in
+    /// highlighter has at once: its frame is made once, and its code is one
+    /// text of runs of spans each made again on its own
+    /// (`highlight::CodeParts`), so a token streamed in makes again only the
+    /// spans of the last few lines. Its actions are handed the block as it
+    /// is when pressed.
+    fn streaming_code(
+        &self,
+        row: ReadSignal<Row>,
+        code: Memo<Option<StreamedCode>>,
+        shape: CodeShape,
+    ) -> AnyElement {
+        let cache = std::cell::RefCell::new(super::highlight::CodeParts::default());
+        let parts = computed(move || {
+            let tokens = code.with(|c| c.as_ref().map(|c| c.tokens.clone()));
+            row.with(|r| {
+                let mut cache = cache.borrow_mut();
+                match (&*r.block, tokens) {
+                    (Block::CodeBlock(block), Some(tokens)) => cache.update(&block.code, &tokens),
+                    // On its way back to the general path, which makes the
+                    // block again: nothing to make here meanwhile.
+                    _ => cache.current(),
+                }
+            })
+        });
+        let body = text("").children((0..super::highlight::CodeParts::COUNT).map(|i| {
+            let part = computed(move || parts.with(|p| p.get(i).cloned()));
+            dynamic(move || part.with(|p| p.as_ref().map(|p| p.spans()).unwrap_or_default()))
+        }));
+        let key = row.with_untracked(|r| r.index.to_string());
+        let block = move || {
+            row.with_untracked(|r| match &*r.block {
+                Block::CodeBlock(block) => block.clone(),
+                _ => CodeBlock::default(),
+            })
+        };
+        self.code_frame(body, shape.wrap, &key, shape.last, block)
+    }
+
+    /// A code block's frame around its code `body`: the app's actions
+    /// floating over its top right corner, handed the block `code` gives
+    /// when pressed, the code's padding, and a horizontal scroll view unless
+    /// it wraps.
+    fn code_frame(
+        &self,
+        body: Text,
+        wrap: bool,
+        key: &str,
+        tail: bool,
+        code: impl Fn() -> CodeBlock + Clone + 'static,
+    ) -> AnyElement {
         // The app's actions float over the top right corner, so the code
         // keeps its first line (no row is kept for them). Where a pointer
         // hovers (desktops, desktop browsers) they show while it is over the
@@ -1557,22 +1654,11 @@ impl Cx {
                 self.code_block_actions
                     .iter()
                     .enumerate()
-                    .map(|(i, action)| self.code_action(action, code, &format!("{key}.{i}"))),
+                    .map(|(i, action)| {
+                        self.code_action(action, code.clone(), &format!("{key}.{i}"))
+                    }),
             )
         });
-        // The block's own annotated content, else the app's highlighter, else
-        // the built-in one (which may color the code a moment after it
-        // shows), else plain.
-        let body = match annotated(code) {
-            Some(content) => self.span(content, key),
-            None => match &self.highlighter {
-                Some(h) => text("").children(h.spans(code)),
-                None => match super::highlight::built_in(code) {
-                    Some(spans) => text("").children(spans),
-                    None => text(code.code.clone()),
-                },
-            },
-        };
         // The padding is the code's, inside the scroll view: the code
         // scrolls to the edges, and the scroll bar sits in the bottom
         // padding rather than over the last line.
@@ -1593,7 +1679,7 @@ impl Cx {
             .text_size(px(CODE_SIZE))
             .line_height(px(CODE_SIZE * CODE_LINE));
         let body = self.part(body, Part::CodeBlockCode);
-        let content = if code.wrap {
+        let content = if wrap {
             body.w_full().min_w_0().into_element()
         } else {
             self.part(
@@ -1781,7 +1867,12 @@ impl Cx {
 
     /// A code block's action: a ghost button (its background shows while
     /// hovered or pressed) around the action's icon.
-    fn code_action(&self, action: &TextViewCodeAction, code: &CodeBlock, key: &str) -> AnyElement {
+    fn code_action(
+        &self,
+        action: &TextViewCodeAction,
+        code: impl Fn() -> CodeBlock + 'static,
+        key: &str,
+    ) -> AnyElement {
         let scope = self.scope;
         let copy = action.id.as_ref() == "copy";
         let label = action.label.clone().unwrap_or_else(|| action.id.clone());
@@ -1799,10 +1890,7 @@ impl Cx {
                 .text_color(move || theme().muted_foreground)
                 .into_element()
         };
-        let event = TextViewCodeActionEvent {
-            id: action.id.clone(),
-            code: code.clone(),
-        };
+        let id = action.id.clone();
         let hovered = theme().foreground.opacity(0.08);
         let pressed = theme().foreground.opacity(0.14);
         view()
@@ -1817,6 +1905,12 @@ impl Cx {
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {
+                // The block as it is now: a streamed one grows after its
+                // actions are made.
+                let event = TextViewCodeActionEvent {
+                    id: id.clone(),
+                    code: code(),
+                };
                 if copy {
                     drop(set_clipboard_text(event.code.code.clone()));
                     let _ = done.spring(
@@ -1831,7 +1925,7 @@ impl Cx {
                         let _ = done.timing(0.0, 180.0, Easing::EaseOut);
                     });
                 }
-                scope.emit(TextViewEvent::CodeBlockAction(event.clone()));
+                scope.emit(TextViewEvent::CodeBlockAction(event));
             })
             .child(icon)
             .into_element()
@@ -3290,6 +3384,54 @@ fn ink_on(bg: Hsla) -> Hsla {
         rgb(0x1f1e1c).into()
     } else {
         rgb(0xf4f3f0).into()
+    }
+}
+
+/// What a streamed code block's frame is made of (`Cx::streaming_code`):
+/// the frame is made again when it changes, the code's spans when the code
+/// does.
+#[derive(Clone, PartialEq)]
+struct CodeShape {
+    /// Its parts' tokens are of it: a block in another language is made
+    /// again.
+    language: Option<String>,
+    wrap: bool,
+    /// Whether it is the last block, which the caret follows.
+    last: bool,
+}
+
+/// A top-level code block whose tokens the built-in highlighter has at
+/// once, with them. Compared by the tokens' pointer: the cache hands out the
+/// same ones for the same code and new ones for code that changed.
+#[derive(Clone)]
+struct StreamedCode {
+    shape: CodeShape,
+    tokens: super::highlight::SharedTokens,
+}
+
+impl PartialEq for StreamedCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape && std::sync::Arc::ptr_eq(&self.tokens, &other.tokens)
+    }
+}
+
+impl StreamedCode {
+    fn of(row: &Row) -> Option<Self> {
+        let Block::CodeBlock(code) = &*row.block else {
+            return None;
+        };
+        // The app's annotated content shows in place of the tokens.
+        if !code.content.is_empty() {
+            return None;
+        }
+        Some(Self {
+            tokens: super::highlight::highlighted_now(code)?,
+            shape: CodeShape {
+                language: code.language.clone(),
+                wrap: code.wrap,
+                last: row.last,
+            },
+        })
     }
 }
 
