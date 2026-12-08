@@ -715,6 +715,14 @@ rings of box shadows are missing from it, and so are outer box shadows under an 
 `shadowPath` casters, `visual.rs`). The composited picture also differs from the fallback in two ways a test may
 see: the window's rounded bottom corners are clear, and a sheet dims the window under it, as on screen.
 
+`brightness()` below 1 on an opaque background is a black sublayer veil, which in-process rendering draws, so the
+screenshot fallback, shader input pictures and page-transition pictures show the dimming. Otherwise it is the Core
+Image color matrix: above 1, and below 1 where the view's background is transparent or partly transparent, where a
+veil would darken empty areas that CSS keeps clear. Core Animation runs layer filters in Core Image's linear working
+space, so the matrix sits between `CILinearToSRGBToneCurve` and `CISRGBToneCurveToLinear` and scales sRGB-encoded
+values, as CSS does (on a window, 50% grey at 2 drew 176 without them and 255 with them). Those pictures ignore the filter, so a view drawn with it is
+shown without the change in them; only the window server's composited screenshot shows it.
+
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
 the agent does goes through the window server's input or screen capture. Input is posted to the
 app's own event queue or handed to its window, keys go to the window whether or not it is key (`synth::key_event`),
@@ -733,7 +741,7 @@ password required right after sleep) to run tests that way.
 
 ## Not implemented, or different
 
-- **`brightness()` above 1** is not drawn. **Blend modes** are the layer's `compositingFilter`
+- **Blend modes** are the layer's `compositingFilter`
   (`multiplyBlendMode` … `plusD` / `plusL`), set on the view's own layer — its content, fill and clipped-child layers
   are its sublayers — and cleared for `normal`; a change never moves it between layers (`visual.rs`).
 - **Backdrops.** `macos={{ backdrop: { material, blending, state } }}` puts an `NSVisualEffectView` below the view with

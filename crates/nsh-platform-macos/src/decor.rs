@@ -89,6 +89,9 @@ impl Kind {
 struct Shape {
     kind: Kind,
     size: (f32, f32),
+    /// The view's own background covers the whole box: a brightness veil
+    /// below 1 would hide nothing (see [`crate::visual::opaque_background`]).
+    opaque: bool,
     radii: CornerRadii,
     clips: bool,
     widths: Edges<Points>,
@@ -630,12 +633,32 @@ impl Decor {
             .and_then(|l| l.frame_target())
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
-            Some(visual) => {
-                visual.apply(view, layer, s, local, radii, kind, covered, corner, heading)
-            }
+            Some(visual) => visual.apply(
+                view,
+                layer,
+                s,
+                local,
+                radii,
+                kind,
+                covered,
+                shape.opaque,
+                corner,
+                heading,
+            ),
             None => {
                 let mut visual = crate::visual::Visual::default();
-                visual.apply(view, layer, s, local, radii, kind, covered, corner, heading);
+                visual.apply(
+                    view,
+                    layer,
+                    s,
+                    local,
+                    radii,
+                    kind,
+                    covered,
+                    shape.opaque,
+                    corner,
+                    heading,
+                );
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
                 }
@@ -967,6 +990,7 @@ fn shape_of(s: &ViewState, kind: Kind) -> Shape {
     Shape {
         kind,
         size: (w, h),
+        opaque: crate::visual::opaque_background(s.background(), style, kind == Kind::Text),
         radii: style.radii().fit(size(px(w), px(h))),
         clips: s.clips(),
         widths: borders.widths,
