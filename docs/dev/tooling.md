@@ -1242,9 +1242,15 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
   `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
   every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
-  only the `nsh-extra` modules of the features the app turns on. A host of another nsh version, a fork of either
-  nshm, any other Rust nshm, other targets and `nsh package` take the builds below. A CLI run from a checkout builds
-  its own host (with `nshm`) unless `NSH_RUNTIME` points at a prebuilt one.
+  only the `nsh-extra` modules of the features the app turns on. `nsh package --target macos` on Apple silicon takes
+  the same path when the prebuilt release runner has them as parts: `nsh-macos-app`'s `nshm` feature reaches each
+  `nsh-extra` module through a gate (`nsh_part_extra_<module>`) and `nsh-icon` through `nsh_part_icon`, the link kit
+  relinks the runner with only the modules the app turns on (and `<Icon>` when it has `nsh-icon` or an icon set), and
+  the kit's `nshm.json` (`nsh-extra`'s `[package.metadata.nsh]`, written by `cargo xtask dist`) gives the
+  `Info.plist` keys and entitlements of those features, merged as Cargo's metadata would be. A host or runner of
+  another nsh version, a fork of either nshm, any other Rust nshm, the other targets and `--arch x86_64|universal` take
+  the builds below. A CLI run from a checkout builds its own host (with `nshm`) unless `NSH_RUNTIME` points at a
+  prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,

@@ -12,16 +12,22 @@
 //! features still decide what it may import: the description leaves out
 //! the modules of `nsh-extra` whose feature the app did not turn on.
 //!
-//! Only `nsh run` and `nsh dev` for macOS take this path; packaging, the
+//! `nsh run` and `nsh dev` for macOS take this path, and so does `nsh
+//! package --target macos` on Apple silicon when the prebuilt release
+//! runner has them as parts ([`runner_serves`]): its link kit relinks it
+//! with the modules of `nsh-extra` the app turns on and `nsh-icon` when the
+//! app has it ([`runner_gates`]), and the kit's `nshm.json` holds what
+//! `nsh-extra` declares for the package, the sections of the app's
+//! features merged as Cargo's metadata would be ([`package_meta`]). The
 //! other targets and an app with a crate of its own build as before.
 //! `nsh-icon` is released on its own: an app locked to another major
 //! version than [`NSH_ICON`] builds it.
 
 use std::{
     io::Read as _,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -53,6 +59,18 @@ const ICON_SETS: &[&str] = &[
     "nsh-icon-remix",
     "nsh-icon-tabler",
 ];
+
+/// The file of a release runner's link kit with what the official nshm it
+/// links declare (`[package.metadata.nsh]` by package, `cargo xtask dist`).
+const KIT_NSHM: &str = "nshm.json";
+
+/// The gate of `nsh-icon`'s part in the release runner
+/// (`crates/nsh-macos-app/build.rs`).
+const ICON_GATE: &str = "nsh_part_icon";
+
+/// The served nshm of the app [`app_nshm`] took last: each package and
+/// the features the app turns on.
+static SERVED: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
 /// Each export of `nsh-extra` and the feature that makes it.
 const EXTRA_EXPORTS: &[(&str, &str)] = &[
@@ -99,7 +117,14 @@ pub(crate) fn app_nshm(
     // A host that cannot say what it serves, or another nsh's, is one the
     // app's nshm are built for instead.
     match described() {
-        Ok(d) if d.nsh == crate::rust_app::VERSION => Ok(Some(sets_of(d, &crates)?)),
+        Ok(d) if d.nsh == crate::rust_app::VERSION => {
+            let sets = sets_of(d, &crates)?;
+            *SERVED.lock().unwrap_or_else(|e| e.into_inner()) = crates
+                .iter()
+                .map(|c| (c.package().to_owned(), c.features().to_vec()))
+                .collect();
+            Ok(Some(sets))
+        }
         Ok(d) => {
             crate::ui::warn(format!(
                 "the development host is nsh {} and this nsh is {}: building the app's nshm",
@@ -229,6 +254,93 @@ pub(crate) fn available() -> bool {
         && (std::env::var_os("NSH_RUNTIME").is_some() || crate::runtime::cli_checkout().is_none())
 }
 
+/// The prebuilt release runner's link kit when it has the official nshm as
+/// parts (the `nshm` feature of `nsh-macos-app`, built by `cargo xtask
+/// dist` on Apple silicon): `nsh package --target macos` then packages an
+/// app whose Rust nshm are all served with no Cargo.
+pub(crate) fn runner_serves() -> Option<PathBuf> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || !available() {
+        return None;
+    }
+    let runner = crate::runtime::file(crate::runtime::Platform::MacOs, true).ok()?;
+    let kit = crate::runner_link::kit_for(&runner)?;
+    let args = std::fs::read_to_string(kit.join("link.rsp")).ok()?;
+    (kit.join(KIT_NSHM).is_file() && args.contains(&format!("_{ICON_GATE}"))).then_some(kit)
+}
+
+/// Whether [`app_nshm`] served this command's app its Rust nshm.
+pub(crate) fn served() -> bool {
+    !SERVED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// The gates of the release runner's parts the served nshm of the app need
+/// ([`SERVED`]): `nsh_part_extra_<module>` for each module of `nsh-extra`
+/// the app turns on, [`ICON_GATE`] for `nsh-icon` or one of its icon sets.
+pub(crate) fn runner_gates() -> Vec<String> {
+    gates_of(&SERVED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn gates_of(served: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut gates = Vec::new();
+    for (package, features) in served {
+        match package.as_str() {
+            "nsh-extra" => gates.extend(features.iter().map(|f| format!("nsh_part_extra_{f}"))),
+            name if name == "nsh-icon" || ICON_SETS.contains(&name) => {
+                gates.push(ICON_GATE.to_owned());
+            }
+            _ => {}
+        }
+    }
+    gates.sort();
+    gates.dedup();
+    gates
+}
+
+/// What the served nshm of the app declare for its package, from `kit`'s
+/// [`KIT_NSHM`]: `None` when [`app_nshm`] served the app nothing.
+pub(crate) fn package_meta(kit: &Path) -> anyhow::Result<Option<crate::module_meta::ModuleMeta>> {
+    let served = SERVED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if served.is_empty() {
+        return Ok(None);
+    }
+    let path = kit.join(KIT_NSHM);
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let declared: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
+    let (meta, warnings) =
+        crate::module_meta::ModuleMeta::from_metadata(&metadata_of(&declared, &served, kit))?;
+    for warning in warnings {
+        crate::ui::warn(warning);
+    }
+    Ok(Some(meta))
+}
+
+/// `cargo metadata`'s output as [`crate::module_meta::ModuleMeta::from_metadata`]
+/// reads it, for the `served` packages that `declared` has metadata of, each
+/// resolved with the features the app turns on.
+fn metadata_of(
+    declared: &serde_json::Value,
+    served: &[(String, Vec<String>)],
+    kit: &Path,
+) -> serde_json::Value {
+    let mut packages = Vec::new();
+    let mut nodes = Vec::new();
+    for (package, features) in served {
+        let Some(nsh) = declared.get(package) else {
+            continue;
+        };
+        packages.push(serde_json::json!({
+            "id": package,
+            "name": package,
+            "metadata": { "nsh": nsh },
+            "manifest_path": kit.join(package).join("Cargo.toml"),
+        }));
+        nodes.push(serde_json::json!({ "id": package, "features": features }));
+    }
+    serde_json::json!({ "packages": packages, "resolve": { "nodes": nodes } })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +420,72 @@ mod tests {
                 "nsh-extra has no feature {feature}"
             );
         }
+    }
+
+    #[test]
+    fn the_runner_keeps_the_parts_of_the_served_nshm() {
+        let served = vec![
+            (
+                "nsh-extra".to_owned(),
+                vec!["speech".to_owned(), "share".to_owned()],
+            ),
+            ("nsh-icon".to_owned(), Vec::new()),
+            ("nsh-icon-lucide".to_owned(), Vec::new()),
+        ];
+        assert_eq!(
+            gates_of(&served),
+            [
+                "nsh_part_extra_share",
+                "nsh_part_extra_speech",
+                "nsh_part_icon"
+            ]
+        );
+        let only_lucide = vec![("nsh-icon-lucide".to_owned(), Vec::new())];
+        assert_eq!(gates_of(&only_lucide), ["nsh_part_icon"]);
+        assert!(gates_of(&[("nsh-extra".to_owned(), Vec::new())]).is_empty());
+    }
+
+    #[test]
+    fn the_package_takes_the_sections_of_the_features_on() {
+        use crate::{module_meta::Platform, package::AppConfig};
+        let declared = serde_json::json!({
+            "nsh-extra": {
+                "features": {
+                    "speech": { "macos": {
+                        "infoPlist": { "NSSpeechRecognitionUsageDescription": "speech" },
+                        "entitlements": { "com.apple.security.device.audio-input": true },
+                    } },
+                    "location": { "macos": {
+                        "infoPlist": { "NSLocationUsageDescription": "location" },
+                    } },
+                },
+            },
+        });
+        let meta = |features: &[&str]| {
+            let served = vec![(
+                "nsh-extra".to_owned(),
+                features.iter().map(|f| (*f).to_owned()).collect(),
+            )];
+            let json = metadata_of(&declared, &served, Path::new("/kit"));
+            let (meta, _) = crate::module_meta::ModuleMeta::from_metadata(&json).unwrap();
+            let mut config = AppConfig::default();
+            meta.apply(&mut config, Platform::Macos).unwrap();
+            config.macos
+        };
+        let speech = meta(&["speech"]);
+        assert!(
+            speech
+                .info_plist
+                .contains_key("NSSpeechRecognitionUsageDescription")
+        );
+        assert!(!speech.info_plist.contains_key("NSLocationUsageDescription"));
+        assert!(
+            speech
+                .entitlements
+                .contains_key("com.apple.security.device.audio-input")
+        );
+        let none = meta(&[]);
+        assert!(none.info_plist.is_empty());
+        assert!(none.entitlements.is_empty());
     }
 }

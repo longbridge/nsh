@@ -1664,6 +1664,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Android => {}
         }
     }
+    // An app whose nshm the prebuilt runner has as parts
+    // (`runtime_nshm`): what they declare comes with the runner's kit.
+    else if options.target == PackageTarget::Macos
+        && crate::rust_app::current().is_none()
+        && let Some(kit) = crate::runtime_nshm::runner_serves()
+        && let Some(meta) = crate::runtime_nshm::package_meta(&kit)?
+    {
+        meta.apply(&mut options.config, crate::module_meta::Platform::Macos)?;
+        options.config.macos.check()?;
+    }
     // After the merge: a crate may declare the sandbox or the category.
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
@@ -1741,7 +1751,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        // An app whose nshm the prebuilt runner has as parts relinks it
+        // (`runtime_nshm`): a runner trimmed by Cargo would have none.
+        && (has_crates
+            || (!crate::runtime_nshm::served() && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -2969,8 +2982,11 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates =
+    let mut gates =
         crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    // The official nshm the app has, when the runner has them as parts
+    // (`runtime_nshm`); none otherwise.
+    gates.extend(crate::runtime_nshm::runner_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
