@@ -1586,16 +1586,26 @@ pub(crate) fn bind(
     if unsafe { qjs::JS_IsException(r) } {
         failed = true;
     }
-    // After the batch: the cells' new content is in the queue already.
+    // After the batch: the cells' new content is in the queue already. The
+    // index goes as its op, not through the generic prop decoder: it is a
+    // plain number, sent for every bound cell on every scroll.
     for &(slot, index) in binds {
-        let node = lists(cx)
+        let id = lists(cx)
             .map
             .borrow()
             .get(&list)
             .and_then(|d| d.cells.get(slot as usize))
-            .and_then(|c| c.as_ref().map(|c| c.node));
-        if let Some(node) = node
-            && set(cx, node, "cellIndex", qjs::JS_NewFloat64(index as f64)).is_err()
+            .and_then(|c| c.as_ref())
+            .and_then(|c| dom::node_id(cx, c.node));
+        if let Some(id) = id
+            && dom::push_op(
+                cx,
+                Op::SetProp {
+                    id,
+                    prop: Prop::CellIndex(index),
+                },
+            )
+            .is_err()
         {
             failed = true;
         }
@@ -4439,6 +4449,226 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Each bound cell's index reaches the core after everything else the
+    /// bind queued (the cell's new content), for new and recycled cells,
+    /// and again when a cell is bound to the row it already shows.
+    #[test]
+    fn bind_sends_each_cells_index_after_its_content() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(
+            r#"
+            import { List, mount } from "nsh";
+            import { element, insert } from "nsh:rt";
+            mount(() => List({
+                each: ["a", "b", "c", "d"],
+                children: item => {
+                    const label = element("text");
+                    insert(label, () => item());
+                    return label;
+                },
+            }));
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let is_index = |op: &Op| {
+            matches!(
+                op,
+                Op::SetProp {
+                    prop: Prop::CellIndex(_),
+                    ..
+                }
+            )
+        };
+        let indices = |ops: &[Op]| -> Vec<(nsh_core::NodeId, u32)> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::SetProp {
+                        id,
+                        prop: Prop::CellIndex(index),
+                    } => Some((*id, *index)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Everything from the first index on is an index (`take_ops`
+        // appends releases after the queue).
+        let last = |ops: &[Op]| {
+            let first = ops.iter().position(is_index).unwrap();
+            ops[first..]
+                .iter()
+                .all(|op| is_index(op) || matches!(op, Op::Release { .. } | Op::Animation(_)))
+        };
+
+        ops.clear();
+        host.bind_list(list, &[(0, 0), (1, 2)]);
+        host.take_ops(&mut ops);
+        let cells: Vec<nsh_core::NodeId> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::Cell,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cells.len(), 2, "{ops:?}");
+        assert_eq!(indices(&ops), [(cells[0], 0), (cells[1], 2)], "{ops:?}");
+        assert!(last(&ops), "{ops:?}");
+
+        // Recycled: slot 0 now shows row 3; its text changes first.
+        ops.clear();
+        host.bind_list(list, &[(0, 3)]);
+        host.take_ops(&mut ops);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::SetText { text, .. } if text == "d")),
+            "{ops:?}"
+        );
+        assert_eq!(indices(&ops), [(cells[0], 3)], "{ops:?}");
+        assert!(last(&ops), "{ops:?}");
+
+        // The same row again: nothing changes, the index is confirmed.
+        ops.clear();
+        host.bind_list(list, &[(0, 3)]);
+        host.take_ops(&mut ops);
+        assert_eq!(indices(&ops), [(cells[0], 3)], "{ops:?}");
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::SetText { .. })),
+            "{ops:?}"
+        );
+    }
+
+    /// Release microbenchmark for the index `list::bind` sends each bound
+    /// cell: the generic prop path it took before against the op it pushes
+    /// now, then whole rebinds (`cargo test --release -p nsh-js --lib
+    /// bench_list_cell_index -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_list_cell_index() {
+        use std::time::{Duration, Instant};
+
+        use rquickjs::qjs;
+
+        const ROWS: u32 = 10_000;
+        const CELLS: u32 = 32;
+        const ROUNDS: u32 = 2_000;
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(&format!(
+            r#"
+            import {{ List, mount }} from "nsh";
+            import {{ element, insert }} from "nsh:rt";
+            mount(() => List({{
+                each: Array.from({{ length: {ROWS} }}, (_, i) => i),
+                children: item => {{
+                    const label = element("text");
+                    insert(label, () => String(item()));
+                    return label;
+                }},
+            }}));
+            "#
+        ))
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let binds: Vec<(u32, u32)> = (0..CELLS).map(|slot| (slot, slot)).collect();
+        ops.clear();
+        host.bind_list(list, &binds);
+        host.take_ops(&mut ops);
+        let cells: Vec<nsh_core::NodeId> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::Cell,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cells.len(), CELLS as usize);
+
+        // 1. The index alone, both ways, on the same cells.
+        let (mut old, mut new) = (Duration::MAX, Duration::MAX);
+        host.with_raw(|cx| {
+            let nodes: Vec<qjs::JSValue> = cells
+                .iter()
+                .map(|&id| crate::dom::node_value(cx, id))
+                .collect();
+            for _ in 0..5 {
+                let t = Instant::now();
+                for round in 0..ROUNDS {
+                    for &node in &nodes {
+                        let value = qjs::JS_NewFloat64(f64::from(round));
+                        assert!(super::set(cx, node, "cellIndex", value).is_ok());
+                    }
+                    ops.clear();
+                    host.take_ops(&mut ops);
+                }
+                old = old.min(t.elapsed());
+                let t = Instant::now();
+                for round in 0..ROUNDS {
+                    for &id in &cells {
+                        let op = Op::SetProp {
+                            id,
+                            prop: Prop::CellIndex(round),
+                        };
+                        assert!(crate::dom::push_op(cx, op).is_ok());
+                    }
+                    ops.clear();
+                    host.take_ops(&mut ops);
+                }
+                new = new.min(t.elapsed());
+            }
+            for node in nodes {
+                // SAFETY: the references `node_value` gave this test.
+                unsafe { qjs::JS_FreeValue(cx, node) };
+            }
+        });
+        let per_cell = |d: Duration| d.as_nanos() as f64 / f64::from(ROUNDS * CELLS);
+        println!(
+            "cellIndex x{}: set_prop {:.1}ns/cell, direct op {:.1}ns/cell",
+            ROUNDS * CELLS,
+            per_cell(old),
+            per_cell(new)
+        );
+
+        // 2. Whole rebinds: every cell to the next window of rows.
+        let t = Instant::now();
+        for round in 0..ROUNDS {
+            let start = (round * CELLS) % (ROWS - CELLS);
+            let binds: Vec<(u32, u32)> = (0..CELLS).map(|slot| (slot, start + slot)).collect();
+            host.bind_list(list, &binds);
+            ops.clear();
+            host.take_ops(&mut ops);
+        }
+        println!(
+            "bind_list of {CELLS} cells: {:.2}us/bind",
+            t.elapsed().as_secs_f64() * 1e6 / f64::from(ROUNDS)
+        );
     }
 
     #[test]
