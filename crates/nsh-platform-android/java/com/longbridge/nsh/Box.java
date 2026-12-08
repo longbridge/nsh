@@ -94,7 +94,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * outer box's to take.
      */
     private boolean contentWrapper;
-    private final Path clipPath = new Path();
+    private Path clipPath;
+
+    private Path clipPath() {
+        if (clipPath == null) clipPath = new Path();
+        return clipPath;
+    }
     /** Whether a shader draws its box (`SHADER`; libnsh renders it). */
     private boolean shader;
     /**
@@ -135,9 +140,26 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private android.view.TextureView shaderTexture;
     /** The `Surface` of {@link #shaderTexture}'s texture, handed to libnsh. */
     private android.view.Surface shaderSurface;
-    private final Path shaderPath = new Path();
-    private final Rect shaderBounds = new Rect();
-    private final android.graphics.Paint shaderPaint = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+    private Path shaderPath;
+    private Rect shaderBounds;
+    private android.graphics.Paint shaderPaint;
+
+    private Path shaderPath() {
+        if (shaderPath == null) shaderPath = new Path();
+        return shaderPath;
+    }
+
+    private Rect shaderBounds() {
+        if (shaderBounds == null) shaderBounds = new Rect();
+        return shaderBounds;
+    }
+
+    private android.graphics.Paint shaderPaint() {
+        if (shaderPaint == null) {
+            shaderPaint = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+        }
+        return shaderPaint;
+    }
 
     Box(Context context, Mounter mounter, int id) {
         super(context);
@@ -369,10 +391,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
         if (child != shaderTexture) return super.drawChild(canvas, child, drawingTime);
-        shaderBounds.set(0, 0, getWidth(), getHeight());
+        Rect bounds = shaderBounds();
+        bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
-        if (decor.rounded()) canvas.clipPath(decor.shape(shaderBounds, 0, shaderPath));
-        else canvas.clipRect(shaderBounds);
+        if (decor.rounded()) canvas.clipPath(decor.shape(bounds, 0, shaderPath()));
+        else canvas.clipRect(bounds);
         boolean more = super.drawChild(canvas, child, drawingTime);
         canvas.restore();
         return more;
@@ -695,12 +718,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (shaderRole != FILL || shaderBitmap == null || getWidth() <= 0 || getHeight() <= 0) return;
-        shaderBounds.set(0, 0, getWidth(), getHeight());
+        Rect bounds = shaderBounds();
+        bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
-        if (decor.rounded()) canvas.clipPath(decor.shape(shaderBounds, 0, shaderPath));
-        else canvas.clipRect(shaderBounds);
-        shaderBounds.inset(-shaderOverflow, -shaderOverflow);
-        canvas.drawBitmap(shaderBitmap, null, shaderBounds, shaderPaint);
+        if (decor.rounded()) canvas.clipPath(decor.shape(bounds, 0, shaderPath()));
+        else canvas.clipRect(bounds);
+        bounds.inset(-shaderOverflow, -shaderOverflow);
+        canvas.drawBitmap(shaderBitmap, null, bounds, shaderPaint());
         canvas.restore();
     }
 
@@ -714,8 +738,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (bitmap == null) return false;
         int m = screen() ? 0 : shaderOverflow;
         View v = shown();
-        shaderBounds.set(-m, -m, v.getWidth() + m, v.getHeight() + m);
-        canvas.drawBitmap(bitmap, null, shaderBounds, shaderPaint);
+        Rect bounds = shaderBounds();
+        bounds.set(-m, -m, v.getWidth() + m, v.getHeight() + m);
+        canvas.drawBitmap(bitmap, null, bounds, shaderPaint());
         return true;
     }
 
@@ -789,7 +814,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // the border at the corners: like CSS, a uniform border clips inside it.
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
         if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
-            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath);
+            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath());
             // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
@@ -993,7 +1018,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * per quarter of it (each only near its corner), for
      * {@link #drawInCorners}.
      */
-    private final Path[] outside = {new Path(), new Path(), new Path(), new Path()};
+    private Path[] outside;
     /**
      * For {@link #drawInCorners} (px): the shape's box (left, top, right,
      * bottom), then where its corners' squares end along each side (the
@@ -1001,23 +1026,29 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * edge, the bottom ones' top edge), on whole pixels so the bands and the
      * squares meet on pixel edges (`clipRect` does not antialias).
      */
-    private final float[] edges = new float[8];
+    private float[] edges;
     /** What {@link #outside} is for: width, height, inset and the four radii. */
-    private final float[] outsideFor = new float[7];
+    private float[] outsideFor;
     private android.graphics.Paint eraser;
 
     /** Updates {@link #outside} for `shape`; false where the paths could not be made. */
     private boolean outside(Path shape, float inset) {
         float w = getWidth(), h = getHeight();
         float[] key = {w, h, inset, decor.radii[0], decor.radii[1], decor.radii[2], decor.radii[3]};
-        if (eraser != null && java.util.Arrays.equals(key, outsideFor)) return true;
+        if (eraser != null && outside != null && java.util.Arrays.equals(key, outsideFor)) return true;
+        if (outside == null) {
+            outside = new Path[4];
+            edges = new float[8];
+            outsideFor = new float[7];
+        }
         float left = inset, top = inset, right = w - inset, bottom = h - inset;
         float cx = (left + right) / 2, cy = (top + bottom) / 2;
         float[][] quarters = {{left, top, cx, cy}, {cx, top, right, cy}, {cx, cy, right, bottom}, {left, cy, cx, bottom}};
         android.graphics.RectF[] at = new android.graphics.RectF[4];
         for (int q = 0; q < 4; q++) {
             Path p = outside[q];
-            p.reset();
+            if (p == null) outside[q] = p = new Path();
+            else p.reset();
             p.addRect(quarters[q][0], quarters[q][1], quarters[q][2], quarters[q][3], Path.Direction.CW);
             if (!p.op(shape, Path.Op.DIFFERENCE)) {
                 eraser = null;
