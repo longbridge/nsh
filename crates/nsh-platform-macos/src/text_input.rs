@@ -1421,7 +1421,7 @@ macro_rules! define_field {
                 #[unsafe(method_id(accessibilityLinkedUIElements))]
                 fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
                     match self.combobox().and_then(|f| f.controls) {
-                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                        Some(linked) => Some(linked),
                         // SAFETY: NSTextField's own answer.
                         None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
                     }
@@ -2511,7 +2511,7 @@ macro_rules! define_field_cell {
                 #[unsafe(method_id(accessibilityLinkedUIElements))]
                 fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
                     match cell_combobox(self).and_then(|f| f.controls) {
-                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                        Some(linked) => Some(linked),
                         // SAFETY: NSTextFieldCell's own answer.
                         None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
                     }

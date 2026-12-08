@@ -164,8 +164,8 @@ pub use self::{
         Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, declarations,
     },
     element_ref::{
-        ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FollowTarget,
-        ScrollEdgeTarget,
+        ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
+        FollowTarget, ScrollEdgeTarget,
     },
     engine_context::{EngineContext, EngineContextGuard, engine_context},
     env::Environment,

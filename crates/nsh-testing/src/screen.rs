@@ -347,8 +347,8 @@ struct View {
     orientation: Option<nsh_core::geometry::Axis>,
     /// The view its `accessibilityActiveDescendant` names.
     active_descendant: Option<NodeId>,
-    /// The view its `accessibilityControls` names.
-    controls: Option<NodeId>,
+    /// The live views its `accessibilityControls` names, in declaration order.
+    controls: Vec<NodeId>,
     /// The view its `accessibilityDescribedBy` names.
     described_by: Option<NodeId>,
     /// How long a press must last to be a long one (`delayLongPress`), in
@@ -808,7 +808,7 @@ impl Screen {
                 view.description = props.accessibility.description.clone();
                 view.orientation = props.accessibility.orientation;
                 view.active_descendant = props.accessibility.active_descendant;
-                view.controls = props.accessibility.controls;
+                view.controls.clone_from(&props.accessibility.controls);
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
@@ -2560,12 +2560,24 @@ impl Screen {
         Ok(self.nodes.get(&id).and_then(|v| v.active_descendant))
     }
 
-    /// The view whose content the view `selector` names controls (its
-    /// `accessibilityControls`: a combo box's listbox), by its id
-    /// ([`Screen::id`]); an error when none or several match.
+    /// The first view whose content the view `selector` names controls (its
+    /// `accessibilityControls`), by its id; see
+    /// [`Screen::accessibility_control_targets`] for all controlled views.
     pub fn accessibility_controls(&self, selector: &str) -> Result<Option<NodeId>, String> {
+        Ok(self
+            .accessibility_control_targets(selector)?
+            .first()
+            .copied())
+    }
+
+    /// The live views whose contents the view `selector` names controls (its
+    /// `accessibilityControls`), in declaration order by their ids.
+    pub fn accessibility_control_targets(&self, selector: &str) -> Result<&[NodeId], String> {
         let id = self.id(selector)?;
-        Ok(self.nodes.get(&id).and_then(|v| v.controls))
+        Ok(self
+            .nodes
+            .get(&id)
+            .map_or(&[][..], |v| v.controls.as_slice()))
     }
 
     /// The view whose text describes the view `selector` names (its
@@ -4590,6 +4602,30 @@ mod tests {
         screen.apply(&batch(vec![linked(Vec::new())]));
         assert_eq!(pick(&screen, "Privacy"), Pick::None);
         assert_eq!(screen.span(102), None);
+    }
+
+    #[test]
+    fn accessibility_control_targets_reports_every_target_in_order() {
+        let mut screen = Screen::default();
+        let mut props = nsh_core::ViewProps {
+            test_id: Some("projects".into()),
+            ..Default::default()
+        };
+        props.accessibility.controls = vec![4, 6];
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            frame(2, 0.0, 0.0, 100.0, 30.0),
+            insert(1, 2),
+            MountItem::ViewProps {
+                id: 2,
+                props: Box::new(props),
+            },
+        ]));
+        assert_eq!(screen.accessibility_controls("id:projects"), Ok(Some(4)));
+        assert_eq!(
+            screen.accessibility_control_targets("id:projects"),
+            Ok(&[4, 6][..])
+        );
     }
 
     #[test]
