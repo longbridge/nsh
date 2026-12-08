@@ -703,12 +703,17 @@ window's tree (or a keyed-archive copy of it) it rendered and left the window's 
 
 Where the window server gives no picture of a window on screen (the function is missing, or the picture is all black
 or clear), the screenshot falls back to drawing the window's content in process (`drawn`: `cacheDisplayInRect:`),
-with a warning in the test's output, since that picture differs from the screen (below). `cacheDisplayInRect:`
+with a warning in the test's output, since that picture differs from the screen (below). The window's sheets and
+visible child windows (popups: overlays, menus, tooltips, select lists, dialogs) are drawn the same way and put over
+it back to front at their place in the window, as the composited picture has them (cut at the window's content).
+Only their content views are drawn: a dialog's title bar is missing, and an open or save panel (drawn out of process
+by a view service) shows empty.
+`cacheDisplayInRect:`
 draws sublayers in their order and ignores `zPosition`, so the fallback first orders every layer's sublayers by
 `zPosition` (as Core Animation composites them; the window does not change): without that, a decoration added before a layer it sits above (a border's stroke before
 a finish's gradient) looked covered. That rendering is not Core Animation's own: it ignores `maskedCorners`, cuts
 masks at their layer's bounds, ignores `shadowPath` and Core Image filters, flattens 3D transforms (perspective,
-`rotateX`, `rotateY`), and does not show backdrop blur, sheets or `AVPlayerLayer` content (`WKWebView` pages show:
+`rotateX`, `rotateY`), and does not show backdrop blur or `AVPlayerLayer` content (`WKWebView` pages show:
 WebKit draws them for `cacheDisplayInRect:`, as of macOS 27). `decor.rs` avoids the first three (shape layers for
 differing corners, masked holders for box shadows), so the fallback matches the window closely, except that spread
 rings of box shadows are missing from it, and so are outer box shadows under an opaque background (unmasked
