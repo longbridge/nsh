@@ -820,12 +820,6 @@ impl Plugin for NshPlugin {
             ModuleType::Ts => SourceType::ts(),
             _ => SourceType::mjs(),
         };
-        if jsx_module {
-            let rel = self.rel(path);
-            for u in crate::classes::check(args.code, source_type, &self.tailwind.theme) {
-                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
-            }
-        }
         let prologue = if entry { self.prologue() } else { None };
         let mut points = Vec::new();
         let specifier = covered
@@ -850,10 +844,18 @@ impl Plugin for NshPlugin {
             instrumentation,
             Some(&self.rel(path)),
             &self.modules,
+            // A JSX module's classes, checked on its one parse.
+            jsx_module.then_some(&self.tailwind.theme),
         )
         .map_err(|detail| self.fail(path, &detail))?;
         if let (Some((coverage, path)), Some(specifier)) = (covered, specifier) {
             coverage.add(specifier, &path, &points);
+        }
+        if !compiled.unknown_classes.is_empty() {
+            let rel = self.rel(path);
+            for u in &compiled.unknown_classes {
+                log::warn!(target: "nsh::build", "{rel}:{}:{}: unknown class `{}`", u.line, u.column, u.class);
+            }
         }
         if !compiled.destructured.is_empty() {
             let rel = self.rel(path);
