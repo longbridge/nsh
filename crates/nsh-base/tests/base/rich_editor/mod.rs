@@ -356,6 +356,13 @@ fn sink_caret_then_later_text(app: &mut Headless, at: u32, text: &str) {
 
 /// What AppKit reports as an input method types `text` with its caret at
 /// UTF-16 offset `at`: the caret first, then the text, in one turn.
+///
+/// Each node gets the caret and the text back to back. The engine reads
+/// events as they are sent, so a whole batch of carets sent before any
+/// text can let the sink take the caret alone, wait out its timer for the
+/// text and follow it against the old text, which AppKit never does.
+/// Back to back, only a stall of the test thread longer than that timer
+/// between two sends can still split them.
 fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
@@ -366,8 +373,6 @@ fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
                 ("end", PayloadValue::Number(f64::from(at))),
             ]),
         );
-    }
-    for id in 1..4096 {
         app.engine().control().dispatch_event(
             id,
             EventKind::ChangeText,
