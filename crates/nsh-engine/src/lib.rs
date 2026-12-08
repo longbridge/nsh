@@ -1808,6 +1808,13 @@ const MAX_LEFTOVER_TURNS: u32 = 16;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+/// Overscan bind budget on the initial mount before the platform begins
+/// delivering display frames: settles a typical list's initial overscan on
+/// Frame 1 instead of requesting 5-7 extra post-first-present frames, while
+/// staying bounded for heavy rows.
+const STARTUP_PACED_BIND_OPS: usize = 2000;
+/// See [`STARTUP_PACED_BIND_OPS`].
+const STARTUP_PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(12);
 
 /// A move of a manual clock sent to the engine
 /// ([`EngineControl::advance_clock_withdrawable`]), which its sender can
@@ -4730,14 +4737,20 @@ impl<M: TextEngine> State<M> {
         let mut commits = 0;
         let mut op_count = 0;
         let mut js = std::time::Duration::ZERO;
-        // The overscan bound this turn ([`PACED_BIND_OPS`]).
-        let mut paced = PacedBinds::default();
+        let startup = !self.frames_seen;
+        // The overscan bound this turn ([`PACED_BIND_OPS`], raised on the
+        // initial mount before display frames begin).
+        let mut paced = PacedBinds::for_turn(startup);
         // The views made this turn share one budget (`nsh_core`'s `pace.rs`),
         // and what waits from earlier turns comes once a display frame: the
         // turns between two frames (timers, the main thread's messages)
         // commit only what they change.
-        let frame = std::mem::take(&mut self.frame_turn) || !self.frames_seen;
-        self.core.begin_mount_turn();
+        let frame = std::mem::take(&mut self.frame_turn) || startup;
+        if startup {
+            self.core.begin_startup_mount_turn();
+        } else {
+            self.core.begin_mount_turn();
+        }
         if !frame {
             self.core.hold_paced_mounts();
         }
@@ -5481,18 +5494,37 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
 }
 
 /// What a turn spent binding overscan cells.
-#[derive(Default)]
 struct PacedBinds {
     cells: usize,
     ops: usize,
     time: std::time::Duration,
+    max_ops: usize,
+    max_time: std::time::Duration,
 }
 
 impl PacedBinds {
+    fn for_turn(startup: bool) -> Self {
+        Self {
+            cells: 0,
+            ops: 0,
+            time: std::time::Duration::ZERO,
+            max_ops: if startup {
+                STARTUP_PACED_BIND_OPS
+            } else {
+                PACED_BIND_OPS
+            },
+            max_time: if startup {
+                STARTUP_PACED_BIND_TIME
+            } else {
+                PACED_BIND_TIME
+            },
+        }
+    }
+
     /// Whether the turn may bind another: at least one, then within the
     /// budget.
     fn left(&self) -> bool {
-        self.cells == 0 || (self.ops < PACED_BIND_OPS && self.time < PACED_BIND_TIME)
+        self.cells == 0 || (self.ops < self.max_ops && self.time < self.max_time)
     }
 }
 
@@ -6976,6 +7008,132 @@ mount(App);
             missing.is_empty(),
             "rows never bound: {missing:?} ({texts:?})"
         );
+    }
+
+    /// Initial mount of a JS `<List>` settles its viewport and overscan on
+    /// Frame 1 (before any display frame has been delivered) without trailing
+    /// 5-7 extra post-first-present frames.
+    #[test]
+    fn initial_mount_js_list_settles_overscan_without_extra_frames() {
+        let app = r#"
+import { List, mount, Text, View } from "nsh";
+const rows = Array.from({ length: 1000 }, (_, i) => i);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <List each={rows} estimatedItemSize={40} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: 40, flexDirection: "row" }}>
+            <Text>{`row ${row()}`}</Text>
+            <Text>{`detail ${row()}`}</Text>
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-engine-startup-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, app).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+
+        assert!(
+            !seen.frame.load(Ordering::SeqCst),
+            "initial list mount should settle without requesting extra display frames"
+        );
+        assert!(!engine.driver.state.core.has_paced_list_binds());
+        assert!(!engine.driver.state.core.has_paced_mounts());
+        for i in 0..30 {
+            assert!(
+                texts.values().any(|t| *t == format!("row {i}")),
+                "row {i} should be bound on Frame 1"
+            );
+        }
+    }
+
+    /// Initial mount of a Rust virtual `list(...).key_at(...)` with nested
+    /// row views settles its overscan on Frame 1 without requesting extra
+    /// post-first-present frames.
+    #[test]
+    fn initial_mount_rust_list_settles_overscan_without_extra_frames() {
+        use nsh_core::prelude::*;
+
+        struct RustBenchList;
+
+        impl Component for RustBenchList {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let rows = signal((0..10_000u32).collect::<Vec<_>>());
+                list(
+                    move || rows.with(Vec::len),
+                    move |at| {
+                        view().h(px(40.0)).flex_row().child(
+                            view()
+                                .flex_1()
+                                .child(text(move || {
+                                    rows.with(|r| format!("row {}", r[at.index()]))
+                                }))
+                                .child(text(move || {
+                                    rows.with(|r| format!("sub {}", r[at.index()]))
+                                })),
+                        )
+                    },
+                )
+                .key_at(move |i| rows.with(|r| r[i]))
+                .estimated_item_size(px(40.0))
+                .flex_1()
+            }
+        }
+
+        let mut config = EngineConfig::new(App::Rust(
+            nsh_core::element::Root::new::<RustBenchList>(|| ()),
+        ));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+
+        assert!(
+            !seen.frame.load(Ordering::SeqCst),
+            "initial Rust list mount should settle without requesting extra display frames"
+        );
+        assert!(!engine.driver.state.core.has_paced_mounts());
+        for i in 0..30 {
+            assert!(
+                texts.values().any(|t| *t == format!("row {i}")),
+                "row {i} should be bound on Frame 1"
+            );
+        }
     }
 
     #[test]
