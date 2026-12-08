@@ -72,13 +72,16 @@ Things that were found the hard way. Read the section of the area you change bef
   above keep theirs, so a view moved in there kept its former layout. `LayoutTree::mark_dirty` clears every cache up to the root, and the
   tree keeps no hoisted children (only Taffy's rounding pass reads them). The frame walk also gives everything under a `display: none`
   view an empty frame and its texts an empty content box (`emit_frames_in`, `flush_text`): a hidden subtree is never read.
-- **Relayout boundaries are flex items whose size nothing inside can change** (`LayoutTree::is_boundary`): fixed points both ways, a
-  flex basis of `auto`, `flexShrink: 0`, no baseline alignment. A change inside stops dirtying there and the item is laid out again with
-  what its parent gave it last (`relayout_boundaries`, before the main pass); only when what it gives back differs (overflow, say) is
-  its parent dirtied. Each condition is needed: a percentage basis resolves against a parent of no definite size as `auto` (its
-  content), and shrinking is floored at the content's automatic minimum, so either let the content change the size (the layout
-  consistency harness found the first). Growing is fine: it takes the free space the parent and siblings leave. A restyled node always
-  dirties its parent (`set_style`), a boundary included. Boundaries' frames are emitted after the passes (`commit_round`).
+- **Relayout boundaries are containers whose size nothing inside can change** (`LayoutTree::is_boundary`): out-of-flow boxes with
+  definite size or opposite insets on both axes, or in-flow (`position: relative`) flex items with no `aspectRatio` and no baseline
+  alignment whose main and cross sizes do not read descendants (fixed points, percentages of a definite ancestor, definite
+  `flex-basis` / `flex-1` inside a definite ancestor, stretched cross size in a single-line definite flex container, with a
+  non-content main minimum: explicit length/percentage, scroll/hidden overflow, or unused `auto` with `flexShrink: 0` and no
+  `maxSize`). A change inside stops dirtying there and the boundary is laid out again with what its parent gave it last
+  (`relayout_boundaries`, before the main pass); when its parent-visible output stands (`boundary_output_stands`: matching size,
+  baselines, margins, and any propagated `Overflow::Visible` overflow), its own `scrollable_overflow_rect` is updated in place (so
+  scroll views update their content size without dirtying ancestors) and only otherwise is its parent dirtied. A restyled node
+  always dirties its parent (`set_style`), a boundary included. Boundaries' frames are emitted after the passes (`commit_round`).
 - **A changed text dirties nothing when it measures as before** (`LayoutTree::measures_as_before`, from `rebuild_text`): every
   layout above a leaf was computed from the leaf's answers to the inputs it was asked (Taffy calls it under measuring passes and for
   its final size), so the leaf keeps those answers since its cache was last cleared (`LayoutNode::measured`, at most eight: more come

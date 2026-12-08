@@ -74554,3 +74554,1326 @@ fn bench_cull_overlay_positional_relations() {
         );
     }
 }
+
+/// Verifies that every relayout boundary expansion (`ScrollView`, `flex-1` /
+/// definite flex-basis, `w-full`/`h-full` percentages, stretched cross sizes,
+/// `flexShrink: 1` with non-content minimum, out-of-flow definite boxes, and
+/// nested boundaries) produces bit-for-bit identical unrounded layouts, frames,
+/// and scroll content sizes to a fresh full-tree layout while keeping
+/// `layout.computed` O(depth) — and never falsely contains baseline-aligned,
+/// `aspectRatio`, `min-size: auto` shrinking, auto-sized `ScrollView`,
+/// `flex-wrap`, `position: static`, or auto-parent `flex-1` containers.
+#[test]
+fn boundary_relayout_matches_full_relayout_across_containers() {
+    use StyleValue::{Number, Str};
+
+    fn make_core(w: f32, h: f32) -> Core<crate::ApproxTextEngine> {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(w, h));
+        c.set_tokens(crate::element::tokens::sample());
+        c
+    }
+
+    type LayoutBits = (
+        u32,
+        u32,
+        u32,
+        u32,
+        [u32; 4],
+        (bool, bool),
+        [u32; 12],
+        [u32; 2],
+    );
+
+    fn layout_bits(l: &taffy::Layout, is_scroll: bool) -> LayoutBits {
+        let o = l.scrollable_overflow_rect;
+        let rev = o.is_reversed();
+        // `answers_alike` intentionally leaves a non-scroll box's in-box
+        // `scrollable_overflow_rect` unrefreshed when overflow stays inside the
+        // box (a non-scroll box only contributes overflow that leaves its box).
+        let (left, right, top, bottom) = if is_scroll {
+            (o.left(), o.right(), o.top(), o.bottom())
+        } else {
+            (
+                o.left().min(0.0),
+                o.right().max(l.size.width),
+                o.top().min(0.0),
+                o.bottom().max(l.size.height),
+            )
+        };
+        (
+            l.location.x.to_bits(),
+            l.location.y.to_bits(),
+            l.size.width.to_bits(),
+            l.size.height.to_bits(),
+            [
+                left.to_bits(),
+                right.to_bits(),
+                top.to_bits(),
+                bottom.to_bits(),
+            ],
+            (rev.x, rev.y),
+            [
+                l.padding.left.to_bits(),
+                l.padding.right.to_bits(),
+                l.padding.top.to_bits(),
+                l.padding.bottom.to_bits(),
+                l.border.left.to_bits(),
+                l.border.right.to_bits(),
+                l.border.top.to_bits(),
+                l.border.bottom.to_bits(),
+                l.margin.left.to_bits(),
+                l.margin.right.to_bits(),
+                l.margin.top.to_bits(),
+                l.margin.bottom.to_bits(),
+            ],
+            [
+                l.scrollbar_size.width.to_bits(),
+                l.scrollbar_size.height.to_bits(),
+            ],
+        )
+    }
+
+    fn frame_bits(f: Bounds<Points>) -> [u32; 4] {
+        [
+            f.origin.x.0.to_bits(),
+            f.origin.y.0.to_bits(),
+            f.size.width.0.to_bits(),
+            f.size.height.0.to_bits(),
+        ]
+    }
+
+    fn assert_bit_identical(
+        inc: &Core<crate::ApproxTextEngine>,
+        fresh: &Core<crate::ApproxTextEngine>,
+        ids: &[NodeId],
+        label: &str,
+    ) {
+        for &id in ids {
+            let k_inc = inc
+                .key(id)
+                .unwrap_or_else(|_| panic!("{label}: missing inc id {id}"));
+            let k_fresh = fresh
+                .key(id)
+                .unwrap_or_else(|_| panic!("{label}: missing fresh id {id}"));
+            let n_inc = &inc.nodes[k_inc as usize];
+            let n_fresh = &fresh.nodes[k_fresh as usize];
+            assert_eq!(
+                frame_bits(n_inc.frame),
+                frame_bits(n_fresh.frame),
+                "{label}: frame mismatch on node {id}: inc={:?} fresh={:?}",
+                n_inc.frame,
+                n_fresh.frame
+            );
+            if let (Some(l_inc), Some(l_fresh)) = (n_inc.layout, n_fresh.layout) {
+                let u_inc = inc.layout.unrounded_layout(l_inc);
+                let u_fresh = fresh.layout.unrounded_layout(l_fresh);
+                let is_scroll = n_inc.kind == Kind::Scroll;
+                assert_eq!(
+                    layout_bits(u_inc, is_scroll),
+                    layout_bits(u_fresh, is_scroll),
+                    "{label}: unrounded layout mismatch on node {id}:\n  inc={u_inc:?}\n  fresh={u_fresh:?}"
+                );
+            }
+            let s_inc = n_inc.scroll.as_ref().and_then(|s| s.content);
+            let s_fresh = n_fresh.scroll.as_ref().and_then(|s| s.content);
+            assert_eq!(
+                s_inc.map(|s| (s.width.0.to_bits(), s.height.0.to_bits())),
+                s_fresh.map(|s| (s.width.0.to_bits(), s.height.0.to_bits())),
+                "{label}: scroll content_size mismatch on node {id}: inc={s_inc:?} fresh={s_fresh:?}"
+            );
+        }
+    }
+
+    fn is_boundary_id(c: &Core<crate::ApproxTextEngine>, id: NodeId) -> bool {
+        let k = c.key(id).unwrap();
+        let l = c.nodes[k as usize].layout.unwrap();
+        c.layout.is_boundary(l)
+    }
+
+    fn mk_text(
+        id: NodeId,
+        raw: NodeId,
+        parent: NodeId,
+        content: &str,
+        props: &[(&str, StyleValue<'_>)],
+    ) -> Vec<Op> {
+        let mut ops = vec![
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: raw,
+                text: content.into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ];
+        if !props.is_empty() {
+            ops.insert(1, style_op(id, props));
+        }
+        ops
+    }
+
+    fn add_filler_siblings(
+        ops: &mut Vec<Op>,
+        ids: &mut Vec<NodeId>,
+        parent: NodeId,
+        base: NodeId,
+        count: u32,
+    ) {
+        for i in 0..count {
+            let id = base + i;
+            ids.push(id);
+            ops.extend(styled_view(id, parent, &[("height", Number(12.0))]));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 1: Definite-px ScrollView surrounded by 200 siblings; child grows
+    // vertically so ScrollView's content_size grows from 40 -> 800.
+    // -------------------------------------------------------------------------
+    {
+        let build = |child_h: f32, text: &str| {
+            let mut ops = Vec::new();
+            let mut ids = vec![ROOT_ID, 2, 3, 4, 5, 6];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("flexDirection", Str("row")),
+                    ("width", Number(800.0)),
+                    ("height", Number(600.0)),
+                ],
+            ));
+            ops.extend(styled_view(
+                3,
+                2,
+                &[("width", Number(200.0)), ("height", Number(600.0))],
+            ));
+            add_filler_siblings(&mut ops, &mut ids, 3, 1000, 200);
+            ops.push(Op::Create {
+                id: 4,
+                tag: Tag::Scroll,
+            });
+            ops.push(style_op(
+                4,
+                &[("width", Number(300.0)), ("height", Number(200.0))],
+            ));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            });
+            ops.extend(styled_view(5, 4, &[("height", Number(child_h))]));
+            ops.extend(mk_text(6, 7, 5, text, &[]));
+            (ops, ids)
+        };
+        let (ops, ids) = build(40.0, "short");
+        let mut inc = make_core(800.0, 600.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            is_boundary_id(&inc, 4),
+            "definite-px ScrollView must be a boundary"
+        );
+
+        inc.layout.computed = 0;
+        apply(
+            &mut inc,
+            vec![
+                style_op(5, &[("height", Number(800.0))]),
+                Op::SetText {
+                    id: 7,
+                    text: "much longer scrolled content line".into(),
+                },
+            ],
+        );
+        let batch = inc.commit().unwrap();
+        assert!(
+            inc.layout.computed <= 10,
+            "definite-px ScrollView relayout should be O(depth), got {}",
+            inc.layout.computed
+        );
+        assert_eq!(scroll_content_size(&batch, 4), Some(size_pt(300.0, 800.0)));
+
+        let (fresh_ops, _) = build(800.0, "much longer scrolled content line");
+        let mut fresh = make_core(800.0, 600.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case1_definite_scrollview");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: Dashboard split layout (Sidebar with 200 items + flex-1 MainCol
+    // -> fixed TopBar + flex-1 min-h-0 ScrollView -> wrapping text).
+    // -------------------------------------------------------------------------
+    {
+        let build = |body_text: &str| {
+            let mut ops = Vec::new();
+            let mut ids = vec![ROOT_ID, 2, 3, 4, 5, 6, 7, 8];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[("flexDirection", Str("row")), ("flex", Number(1.0))],
+            ));
+            ops.extend(styled_view(3, 2, &[("width", Number(220.0))]));
+            add_filler_siblings(&mut ops, &mut ids, 3, 2000, 200);
+            ops.extend(styled_view(
+                4,
+                2,
+                &[("flex", Number(1.0)), ("minWidth", Number(0.0))],
+            ));
+            ops.extend(styled_view(5, 4, &[("height", Number(56.0))]));
+            ops.push(Op::Create {
+                id: 6,
+                tag: Tag::Scroll,
+            });
+            ops.push(style_op(
+                6,
+                &[("flex", Number(1.0)), ("minHeight", Number(0.0))],
+            ));
+            ops.push(Op::Insert {
+                parent: 4,
+                child: 6,
+                before: None,
+            });
+            ops.extend(styled_view(7, 6, &[("padding", Number(12.0))]));
+            ops.extend(mk_text(8, 9, 7, body_text, &[]));
+            (ops, ids)
+        };
+        let (ops, ids) = build("One line");
+        let mut inc = make_core(800.0, 600.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            is_boundary_id(&inc, 3),
+            "stretched fixed-width sidebar must be a boundary"
+        );
+        assert!(
+            is_boundary_id(&inc, 4),
+            "flex-1 main column must be a boundary"
+        );
+        assert!(
+            is_boundary_id(&inc, 5),
+            "fixed-height topbar must be a boundary"
+        );
+        assert!(
+            is_boundary_id(&inc, 6),
+            "flex-1 ScrollView must be a boundary"
+        );
+
+        let long_text = "word ".repeat(300);
+        inc.layout.computed = 0;
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: 9,
+                text: long_text.clone(),
+            }],
+        );
+        let batch = inc.commit().unwrap();
+        assert!(
+            inc.layout.computed <= 12,
+            "flex-1 ScrollView content growth should stay inside ScrollView, got {} layouts",
+            inc.layout.computed
+        );
+        assert!(
+            scroll_content_size(&batch, 6).is_some_and(|s| s.height.0 > 100.0),
+            "flex-1 ScrollView must emit updated ScrollContent"
+        );
+
+        let (fresh_ops, _) = build(&long_text);
+        let mut fresh = make_core(800.0, 600.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case2_flex1_scrollview_grow");
+
+        // Shrink back and verify bit-identical again.
+        inc.layout.computed = 0;
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: 9,
+                text: "Back to short".into(),
+            }],
+        );
+        inc.commit();
+        assert!(inc.layout.computed <= 12);
+        let (fresh_ops2, _) = build("Back to short");
+        let mut fresh2 = make_core(800.0, 600.0);
+        apply(&mut fresh2, fresh_ops2);
+        fresh2.commit();
+        assert_bit_identical(&inc, &fresh2, &ids, "case2_flex1_scrollview_shrink");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: w-full h-full ScrollView with 200 fixed-height rows; mutating
+    // text inside row #100 stays O(1) inside row #100 alone.
+    // -------------------------------------------------------------------------
+    {
+        let build = |row100_text: &str| {
+            let mut ops = Vec::new();
+            let mut ids = vec![ROOT_ID, 2];
+            ops.push(Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            });
+            ops.push(style_op(
+                2,
+                &[("width", Str("100%")), ("height", Str("100%"))],
+            ));
+            ops.push(Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            });
+            for i in 0..200u32 {
+                let row = 10 + i * 4;
+                let col = row + 1;
+                let txt = row + 2;
+                let raw = row + 3;
+                ids.extend([row, col, txt]);
+                ops.extend(styled_view(
+                    row,
+                    2,
+                    &[("flexDirection", Str("row")), ("height", Number(44.0))],
+                ));
+                ops.extend(styled_view(
+                    col,
+                    row,
+                    &[("flex", Number(1.0)), ("minWidth", Number(0.0))],
+                ));
+                let label = if i == 100 { row100_text } else { "Row label" };
+                ops.extend(mk_text(txt, raw, col, label, &[]));
+            }
+            (ops, ids)
+        };
+        let (ops, ids) = build("Row 100");
+        let mut inc = make_core(800.0, 600.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        let row100 = 10 + 100 * 4;
+        let col100 = row100 + 1;
+        let raw100 = row100 + 3;
+        assert!(
+            is_boundary_id(&inc, 2),
+            "w-full h-full ScrollView must be a boundary"
+        );
+        assert!(
+            is_boundary_id(&inc, row100),
+            "fixed-height row in ScrollView must be a boundary"
+        );
+        assert!(
+            is_boundary_id(&inc, col100),
+            "flex-1 col in fixed-height row must be a boundary"
+        );
+
+        inc.layout.computed = 0;
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: raw100,
+                text: "Updated row 100 text content".into(),
+            }],
+        );
+        inc.commit();
+        assert!(
+            inc.layout.computed <= 8,
+            "single row edit in 200-row w-full h-full ScrollView should be O(depth), got {}",
+            inc.layout.computed
+        );
+
+        let (fresh_ops, _) = build("Updated row 100 text content");
+        let mut fresh = make_core(800.0, 600.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case3_wfull_hfull_scroll_row");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4: Fixed-size cards with flexShrink: 1.0 + overflow: hidden /
+    // min-w-0 min-h-0 (including inside an auto-sized parent!).
+    // -------------------------------------------------------------------------
+    {
+        let build = |inner_h: f32, txt: &str| {
+            let mut ops = Vec::new();
+            let mut ids = vec![ROOT_ID, 2, 3, 4, 5];
+            // Auto-sized row container (neither width nor height is definite).
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("flexDirection", Str("row")),
+                    ("alignSelf", Str("flex-start")),
+                ],
+            ));
+            add_filler_siblings(&mut ops, &mut ids, 2, 3000, 100);
+            ops.extend(styled_view(
+                3,
+                2,
+                &[
+                    ("width", Number(140.0)),
+                    ("height", Number(60.0)),
+                    ("flexShrink", Number(1.0)),
+                    ("minWidth", Number(0.0)),
+                    ("minHeight", Number(0.0)),
+                    ("overflow", Str("hidden")),
+                ],
+            ));
+            ops.extend(styled_view(4, 3, &[("height", Number(inner_h))]));
+            ops.extend(mk_text(5, 6, 4, txt, &[]));
+            (ops, ids)
+        };
+        let (ops, ids) = build(20.0, "KPI 1");
+        let mut inc = make_core(800.0, 600.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            is_boundary_id(&inc, 3),
+            "fixed card with flexShrink:1 + min-0 + overflow:hidden must be a boundary"
+        );
+
+        inc.layout.computed = 0;
+        apply(
+            &mut inc,
+            vec![
+                style_op(4, &[("height", Number(300.0))]),
+                Op::SetText {
+                    id: 6,
+                    text: "KPI 999999999 overflowing clipped box".into(),
+                },
+            ],
+        );
+        inc.commit();
+        assert!(
+            inc.layout.computed <= 16,
+            "overflowing inside overflow:hidden fixed card should stay contained, got {}",
+            inc.layout.computed
+        );
+
+        let (fresh_ops, _) = build(300.0, "KPI 999999999 overflowing clipped box");
+        let mut fresh = make_core(800.0, 600.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case4_shrink1_clipped_card");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 5: Nested boundaries + overflow escalation from visible inner box
+    // into outer ScrollView boundary (sidebar's 200 items stay untouched).
+    // -------------------------------------------------------------------------
+    {
+        let build = |child_h: f32| {
+            let mut ops = Vec::new();
+            let mut ids = vec![ROOT_ID, 2, 3, 4, 5, 6];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[("flexDirection", Str("row")), ("flex", Number(1.0))],
+            ));
+            ops.extend(styled_view(3, 2, &[("width", Number(200.0))]));
+            add_filler_siblings(&mut ops, &mut ids, 3, 4000, 200);
+            ops.push(Op::Create {
+                id: 4,
+                tag: Tag::Scroll,
+            });
+            ops.push(style_op(4, &[("flex", Number(1.0))]));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            });
+            ops.extend(styled_view(
+                5,
+                4,
+                &[("width", Number(120.0)), ("height", Number(50.0))],
+            ));
+            ops.extend(styled_view(6, 5, &[("height", Number(child_h))]));
+            (ops, ids)
+        };
+        let (ops, ids) = build(10.0);
+        let mut inc = make_core(800.0, 600.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(is_boundary_id(&inc, 4));
+        assert!(is_boundary_id(&inc, 5));
+
+        // Step A: stays inside inner box 5 (10 -> 35 <= 50).
+        inc.layout.computed = 0;
+        apply(&mut inc, vec![style_op(6, &[("height", Number(35.0))])]);
+        inc.commit();
+        assert!(
+            inc.layout.computed <= 6,
+            "within inner boundary, got {}",
+            inc.layout.computed
+        );
+        let (fresh_a, _) = build(35.0);
+        let mut fa = make_core(800.0, 600.0);
+        apply(&mut fa, fresh_a);
+        fa.commit();
+        assert_bit_identical(&inc, &fa, &ids, "case5_nested_within");
+
+        // Step B: overflows inner box 5 (35 -> 600 > 50) -> escalates to ScrollView 4,
+        // still never touching sidebar 3's 200 items!
+        inc.layout.computed = 0;
+        apply(&mut inc, vec![style_op(6, &[("height", Number(600.0))])]);
+        let batch = inc.commit().unwrap();
+        assert!(
+            inc.layout.computed <= 12,
+            "escalation to outer ScrollView should not touch sidebar, got {}",
+            inc.layout.computed
+        );
+        assert_eq!(scroll_content_size(&batch, 4), Some(size_pt(600.0, 600.0)));
+        let (fresh_b, _) = build(600.0);
+        let mut fb = make_core(800.0, 600.0);
+        apply(&mut fb, fresh_b);
+        fb.commit();
+        assert_bit_identical(&inc, &fb, &ids, "case5_nested_escalate");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 6: Negative soundness tests — MUST NOT falsely contain and MUST match
+    // fresh full-tree layout bit-for-bit!
+    // -------------------------------------------------------------------------
+
+    // 6a. alignItems: baseline
+    {
+        let build = |fs: f32| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 4, 6];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("flexDirection", Str("row")),
+                    ("alignItems", Str("baseline")),
+                ],
+            ));
+            ops.extend(styled_view(
+                3,
+                2,
+                &[("width", Number(100.0)), ("height", Number(60.0))],
+            ));
+            ops.extend(mk_text(4, 5, 3, "Base", &[("fontSize", Number(fs))]));
+            ops.extend(mk_text(6, 7, 2, "Peer", &[("fontSize", Number(14.0))]));
+            (ops, ids)
+        };
+        let (ops, ids) = build(10.0);
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 3),
+            "baseline-aligned box must NOT be a boundary"
+        );
+        apply(&mut inc, vec![style_op(4, &[("fontSize", Number(28.0))])]);
+        inc.commit();
+        let (fresh_ops, _) = build(28.0);
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6a_baseline");
+    }
+
+    // 6b. aspectRatio
+    {
+        let build = |txt: &str| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 5];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("width", Number(100.0)),
+                    ("aspectRatio", Number(2.0)),
+                    ("minHeight", Str("auto")),
+                ],
+            ));
+            ops.extend(mk_text(3, 4, 2, txt, &[]));
+            ops.extend(styled_view(5, ROOT_ID, &[("height", Number(20.0))]));
+            (ops, ids)
+        };
+        let (ops, ids) = build("hi");
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 2),
+            "aspectRatio container must NOT be a boundary"
+        );
+        let long = "wrapping text ".repeat(20);
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: 4,
+                text: long.clone(),
+            }],
+        );
+        inc.commit();
+        let (fresh_ops, _) = build(&long);
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6b_aspect_ratio");
+    }
+
+    // 6c. overflow: visible + minWidth: auto + flexShrink: 1.0 (CSS Flexbox §4.5)
+    {
+        let build = |txt: &str| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 4, 6];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("flexDirection", Str("row")),
+                    ("width", Number(140.0)),
+                    ("height", Number(60.0)),
+                ],
+            ));
+            ops.extend(styled_view(
+                3,
+                2,
+                &[
+                    ("width", Number(100.0)),
+                    ("height", Number(50.0)),
+                    ("flexShrink", Number(1.0)),
+                    ("minWidth", Str("auto")),
+                ],
+            ));
+            ops.extend(mk_text(4, 5, 3, txt, &[]));
+            ops.extend(styled_view(
+                6,
+                2,
+                &[
+                    ("width", Number(100.0)),
+                    ("height", Number(50.0)),
+                    ("flexShrink", Number(1.0)),
+                ],
+            ));
+            (ops, ids)
+        };
+        let (ops, ids) = build("a");
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 3),
+            "overflow:visible + minWidth:auto + flexShrink:1 must NOT be a boundary"
+        );
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: 5,
+                text: "UnbreakableLongToken".into(),
+            }],
+        );
+        inc.commit();
+        let (fresh_ops, _) = build("UnbreakableLongToken");
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6c_min_auto_shrink");
+    }
+
+    // 6d. Auto-sized ScrollView (height: auto) must NOT be a boundary
+    {
+        let build = |h: f32| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 4];
+            ops.push(Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            });
+            ops.push(Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            });
+            ops.extend(styled_view(3, 2, &[("height", Number(h))]));
+            ops.extend(styled_view(4, ROOT_ID, &[("height", Number(30.0))]));
+            (ops, ids)
+        };
+        let (ops, ids) = build(40.0);
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 2),
+            "auto-height ScrollView must NOT be a boundary"
+        );
+        apply(&mut inc, vec![style_op(3, &[("height", Number(180.0))])]);
+        inc.commit();
+        let (fresh_ops, _) = build(180.0);
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6d_auto_scrollview");
+    }
+
+    // 6e. flexWrap: wrap with stretched auto-cross-size child
+    {
+        let build = |h: f32| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 4, 5];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("flexDirection", Str("row")),
+                    ("flexWrap", Str("wrap")),
+                    ("width", Number(200.0)),
+                    ("height", Number(200.0)),
+                ],
+            ));
+            ops.extend(styled_view(3, 2, &[("width", Number(150.0))]));
+            ops.extend(styled_view(4, 3, &[("height", Number(h))]));
+            ops.extend(styled_view(
+                5,
+                2,
+                &[("width", Number(150.0)), ("height", Number(20.0))],
+            ));
+            (ops, ids)
+        };
+        let (ops, ids) = build(30.0);
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 3),
+            "wrapped auto-cross child must NOT be a boundary"
+        );
+        apply(&mut inc, vec![style_op(4, &[("height", Number(90.0))])]);
+        inc.commit();
+        let (fresh_ops, _) = build(90.0);
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6e_flex_wrap");
+    }
+
+    // 6f. position: static container with position: absolute descendant
+    {
+        let build = |txt: &str| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 4, 5];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[("width", Number(300.0)), ("height", Number(200.0))],
+            ));
+            ops.extend(styled_view(
+                3,
+                2,
+                &[
+                    ("position", Str("static")),
+                    ("width", Number(100.0)),
+                    ("height", Number(100.0)),
+                ],
+            ));
+            ops.extend(styled_view(
+                4,
+                3,
+                &[("position", Str("absolute")), ("right", Number(0.0))],
+            ));
+            ops.extend(mk_text(5, 6, 4, txt, &[]));
+            (ops, ids)
+        };
+        let (ops, ids) = build("hi");
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 3),
+            "position:static must NOT be a boundary"
+        );
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: 6,
+                text: "much wider absolute label".into(),
+            }],
+        );
+        inc.commit();
+        let (fresh_ops, _) = build("much wider absolute label");
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6f_static_absolute");
+    }
+
+    // 6g. flex-1 inside an auto-sized flex-row parent (shrink-to-fit reads child)
+    {
+        let build = |txt: &str| {
+            let mut ops = Vec::new();
+            let ids = vec![ROOT_ID, 2, 3, 4, 6];
+            ops.extend(styled_view(
+                2,
+                ROOT_ID,
+                &[
+                    ("flexDirection", Str("row")),
+                    ("alignSelf", Str("flex-start")),
+                ],
+            ));
+            ops.extend(styled_view(
+                3,
+                2,
+                &[("flex", Number(1.0)), ("height", Number(40.0))],
+            ));
+            ops.extend(mk_text(4, 5, 3, txt, &[]));
+            ops.extend(styled_view(
+                6,
+                2,
+                &[("width", Number(40.0)), ("height", Number(40.0))],
+            ));
+            (ops, ids)
+        };
+        let (ops, ids) = build("x");
+        let mut inc = make_core(400.0, 300.0);
+        apply(&mut inc, ops);
+        inc.commit();
+        assert!(
+            !is_boundary_id(&inc, 3),
+            "flex-1 inside auto-width parent must NOT be a boundary"
+        );
+        apply(
+            &mut inc,
+            vec![Op::SetText {
+                id: 5,
+                text: "expanded content widens parent".into(),
+            }],
+        );
+        inc.commit();
+        let (fresh_ops, _) = build("expanded content widens parent");
+        let mut fresh = make_core(400.0, 300.0);
+        apply(&mut fresh, fresh_ops);
+        fresh.commit();
+        assert_bit_identical(&inc, &fresh, &ids, "case6g_flex1_in_auto_parent");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 7: Seeded randomized container matrix (40 trees × 3 mutations)
+    // -------------------------------------------------------------------------
+    let mut seed: u64 = 0x51a7_b0ad_1337_c0de;
+    let mut next_u64 = || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    for trial in 0..40u32 {
+        let dir_row = next_u64() % 2 == 0;
+        let wrap = next_u64() % 4 == 0;
+        let baseline = next_u64() % 6 == 0;
+        let parent_auto = next_u64() % 4 == 0;
+        let child_kind = (next_u64() % 7) as u8;
+        let child_scroll = next_u64() % 3 == 0;
+        let child_clip = next_u64() % 3 == 0;
+        let min_auto = next_u64() % 4 == 0;
+
+        let build_trial = |leaf_text: &str, leaf_h: f32, extra: bool| {
+            let mut ops = Vec::new();
+            let mut ids = vec![ROOT_ID, 2, 3, 4, 5, 8];
+            let mut p_props: Vec<(&str, StyleValue<'_>)> =
+                vec![("flexDirection", Str(if dir_row { "row" } else { "column" }))];
+            if wrap {
+                p_props.push(("flexWrap", Str("wrap")));
+            }
+            if baseline {
+                p_props.push(("alignItems", Str("baseline")));
+            }
+            if !parent_auto {
+                p_props.push(("width", Number(360.0)));
+                p_props.push(("height", Number(240.0)));
+            } else {
+                p_props.push(("alignSelf", Str("flex-start")));
+            }
+            ops.extend(styled_view(2, ROOT_ID, &p_props));
+
+            let mut c_props: Vec<(&str, StyleValue<'_>)> = Vec::new();
+            match child_kind {
+                0 => {
+                    c_props.push(("width", Number(140.0)));
+                    c_props.push(("height", Number(80.0)));
+                }
+                1 => {
+                    c_props.push(("width", Number(140.0)));
+                    c_props.push(("height", Number(80.0)));
+                    c_props.push(("flexShrink", Number(1.0)));
+                }
+                2 => {
+                    c_props.push(("flex", Number(1.0)));
+                }
+                3 => {
+                    c_props.push(("width", Str("50%")));
+                    c_props.push(("height", Str("100%")));
+                }
+                4 => {
+                    c_props.push(("position", Str("absolute")));
+                    c_props.push(("left", Number(10.0)));
+                    c_props.push(("right", Number(10.0)));
+                    c_props.push(("top", Number(10.0)));
+                    c_props.push(("bottom", Number(10.0)));
+                }
+                5 => {
+                    c_props.push(("width", Number(120.0)));
+                    c_props.push(("aspectRatio", Number(1.5)));
+                }
+                _ => {
+                    c_props.push(("flexBasis", Str("40%")));
+                    c_props.push(("flexGrow", Number(1.0)));
+                    c_props.push(("flexShrink", Number(1.0)));
+                }
+            }
+            if min_auto {
+                c_props.push(("minWidth", Str("auto")));
+                c_props.push(("minHeight", Str("auto")));
+            }
+            if child_clip {
+                c_props.push(("overflow", Str("hidden")));
+            }
+            ops.push(Op::Create {
+                id: 3,
+                tag: if child_scroll { Tag::Scroll } else { Tag::View },
+            });
+            ops.push(style_op(3, &c_props));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            });
+
+            ops.extend(styled_view(4, 3, &[("height", Number(leaf_h))]));
+            ops.extend(mk_text(5, 6, 4, leaf_text, &[]));
+            if extra {
+                ids.push(7);
+                ops.extend(styled_view(
+                    7,
+                    3,
+                    &[("height", Number(150.0)), ("width", Number(220.0))],
+                ));
+            }
+            ops.extend(styled_view(
+                8,
+                2,
+                &[("width", Number(100.0)), ("height", Number(60.0))],
+            ));
+            (ops, ids)
+        };
+
+        let (ops, _) = build_trial("init", 24.0, false);
+        let mut inc = make_core(500.0, 400.0);
+        apply(&mut inc, ops);
+        inc.commit();
+
+        // Mutation 1: grow text + height
+        let long_s = "alpha beta gamma ".repeat(8);
+        apply(
+            &mut inc,
+            vec![
+                Op::SetText {
+                    id: 6,
+                    text: long_s.clone(),
+                },
+                style_op(4, &[("height", Number(160.0))]),
+            ],
+        );
+        inc.commit();
+        let (f1, ids1) = build_trial(&long_s, 160.0, false);
+        let mut fresh1 = make_core(500.0, 400.0);
+        apply(&mut fresh1, f1);
+        fresh1.commit();
+        assert_bit_identical(&inc, &fresh1, &ids1, &format!("trial_{trial}_mut1"));
+
+        // Mutation 2: insert overflowing sibling inside container 3
+        apply(
+            &mut inc,
+            styled_view(7, 3, &[("height", Number(150.0)), ("width", Number(220.0))]),
+        );
+        inc.commit();
+        let (f2, ids2) = build_trial(&long_s, 160.0, true);
+        let mut fresh2 = make_core(500.0, 400.0);
+        apply(&mut fresh2, f2);
+        fresh2.commit();
+        assert_bit_identical(&inc, &fresh2, &ids2, &format!("trial_{trial}_mut2"));
+
+        // Mutation 3: shrink text + height back
+        apply(
+            &mut inc,
+            vec![
+                Op::SetText {
+                    id: 6,
+                    text: "ok".into(),
+                },
+                style_op(4, &[("height", Number(18.0))]),
+            ],
+        );
+        inc.commit();
+        let (f3, ids3) = build_trial("ok", 18.0, true);
+        let mut fresh3 = make_core(500.0, 400.0);
+        apply(&mut fresh3, f3);
+        fresh3.commit();
+        assert_bit_identical(&inc, &fresh3, &ids3, &format!("trial_{trial}_mut3"));
+    }
+}
+
+/// `cargo test --release -p nsh-core bench_boundary_relayout_in_scroll_and_flex -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_boundary_relayout_in_scroll_and_flex() {
+    use StyleValue::{Number, Str};
+
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(1280.0, 800.0));
+    c.set_tokens(crate::element::tokens::sample());
+
+    // Dashboard shell: Sidebar (240px, 50 nav items) + flex-1 MainCol
+    // (fixed TopBar with 4 KPI cards + flex-1 ScrollView with 3,000 rows).
+    let mut ops = Vec::with_capacity(30_000);
+    ops.extend(styled_view(
+        2,
+        ROOT_ID,
+        &[("flexDirection", Str("row")), ("flex", Number(1.0))],
+    ));
+    ops.extend(styled_view(3, 2, &[("width", Number(240.0))]));
+    let mut next_id: NodeId = 10;
+    let mut sidebar_raw = 0;
+    for i in 0..50u32 {
+        let item = next_id;
+        let txt = next_id + 1;
+        let raw = next_id + 2;
+        next_id += 3;
+        if i == 25 {
+            sidebar_raw = raw;
+        }
+        ops.extend(styled_view(
+            item,
+            3,
+            &[
+                ("height", Number(36.0)),
+                ("paddingHorizontal", Number(12.0)),
+            ],
+        ));
+        ops.extend([
+            Op::Create {
+                id: txt,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: raw,
+                text: format!("Nav Item #{i}"),
+            },
+            Op::Insert {
+                parent: txt,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: item,
+                child: txt,
+                before: None,
+            },
+        ]);
+    }
+
+    ops.extend(styled_view(
+        4,
+        2,
+        &[("flex", Number(1.0)), ("minWidth", Number(0.0))],
+    ));
+    ops.extend(styled_view(
+        5,
+        4,
+        &[
+            ("flexDirection", Str("row")),
+            ("height", Number(56.0)),
+            ("gap", Number(8.0)),
+            ("padding", Number(8.0)),
+        ],
+    ));
+    let mut kpi_raw = 0;
+    for i in 0..4u32 {
+        let card = next_id;
+        let txt = next_id + 1;
+        let raw = next_id + 2;
+        next_id += 3;
+        if i == 1 {
+            kpi_raw = raw;
+        }
+        ops.extend(styled_view(
+            card,
+            5,
+            &[
+                ("width", Number(160.0)),
+                ("height", Number(40.0)),
+                ("flexShrink", Number(1.0)),
+                ("overflow", Str("hidden")),
+            ],
+        ));
+        ops.extend([
+            Op::Create {
+                id: txt,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: raw,
+                text: format!("KPI #{i}: 100"),
+            },
+            Op::Insert {
+                parent: txt,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: card,
+                child: txt,
+                before: None,
+            },
+        ]);
+    }
+
+    ops.push(Op::Create {
+        id: 6,
+        tag: Tag::Scroll,
+    });
+    ops.push(style_op(
+        6,
+        &[("flex", Number(1.0)), ("minHeight", Number(0.0))],
+    ));
+    ops.push(Op::Insert {
+        parent: 4,
+        child: 6,
+        before: None,
+    });
+
+    let mut row_badge_raw = 0;
+    let mut row_title_raw = 0;
+    for i in 0..3_000u32 {
+        let row = next_id;
+        let avatar = next_id + 1;
+        let col = next_id + 2;
+        let title = next_id + 3;
+        let title_raw = next_id + 4;
+        let badge = next_id + 5;
+        let badge_txt = next_id + 6;
+        let badge_raw = next_id + 7;
+        next_id += 8;
+        if i == 1_500 {
+            row_title_raw = title_raw;
+            row_badge_raw = badge_raw;
+        }
+        ops.extend(styled_view(
+            row,
+            6,
+            &[
+                ("flexDirection", Str("row")),
+                ("height", Number(44.0)),
+                ("alignItems", Str("center")),
+                ("gap", Number(8.0)),
+                ("paddingHorizontal", Number(12.0)),
+            ],
+        ));
+        ops.extend(styled_view(
+            avatar,
+            row,
+            &[("width", Number(32.0)), ("height", Number(32.0))],
+        ));
+        ops.extend(styled_view(
+            col,
+            row,
+            &[("flex", Number(1.0)), ("minWidth", Number(0.0))],
+        ));
+        ops.extend([
+            Op::Create {
+                id: title,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: title_raw,
+                text: format!("Row #{i} title"),
+            },
+            Op::Insert {
+                parent: title,
+                child: title_raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: col,
+                child: title,
+                before: None,
+            },
+        ]);
+        ops.extend(styled_view(
+            badge,
+            row,
+            &[
+                ("width", Number(72.0)),
+                ("height", Number(24.0)),
+                ("flexShrink", Number(1.0)),
+                ("overflow", Str("hidden")),
+            ],
+        ));
+        ops.extend([
+            Op::Create {
+                id: badge_txt,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: badge_raw,
+                text: "ACTIVE".into(),
+            },
+            Op::Insert {
+                parent: badge_txt,
+                child: badge_raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: badge,
+                child: badge_txt,
+                before: None,
+            },
+        ]);
+    }
+
+    apply(&mut c, ops);
+    c.commit();
+
+    let commits = 1_000u32;
+    for (name, target_raw) in [
+        ("scroll_row_badge", row_badge_raw),
+        ("scroll_row_flex1_title", row_title_raw),
+        ("topbar_kpi_card", kpi_raw),
+        ("sidebar_nav_item", sidebar_raw),
+    ] {
+        c.layout.computed = 0;
+        let start = std::time::Instant::now();
+        for i in 0..commits {
+            // Alternate text lengths so `measures_as_before` does not short-circuit
+            // and the layout boundary path is exercised on every single commit.
+            let text = if i % 2 == 0 {
+                format!("V{i}")
+            } else {
+                format!("LongerValue_{i}_updated")
+            };
+            c.apply(Op::SetText {
+                id: target_raw,
+                text,
+            })
+            .unwrap();
+            c.commit();
+        }
+        let elapsed = start.elapsed();
+        let total_ms = elapsed.as_secs_f64() * 1e3;
+        let us_per = elapsed.as_secs_f64() * 1e6 / commits as f64;
+        let layouts_per = c.layout.computed as f64 / commits as f64;
+        eprintln!(
+            "bench_boundary_relayout/{name}: {total_ms:.2} ms total, {us_per:.2} us/commit, {layouts_per:.2} layouts/commit ({} total)",
+            c.layout.computed
+        );
+    }
+}
