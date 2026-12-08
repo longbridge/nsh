@@ -8502,6 +8502,76 @@ fn controls_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() {
 }
 
 #[test]
+fn controls_exclude_held_modals_under_display_none() {
+    let check = |batch: &MountBatch, id: NodeId, want: &[NodeId]| {
+        let got = batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ViewProps { id: v, props } if *v == id => {
+                Some(props.accessibility.controls.as_slice())
+            }
+            _ => None,
+        });
+        assert_eq!(got, Some(want));
+    };
+
+    // Initially hidden modal is held without Insert and excluded from controls.
+    let mut c = core();
+    let (ctrl, section, modal, panel) = (2, 4, 6, 8);
+    views(&mut c, &[(ctrl, ROOT_ID, ""), (section, ROOT_ID, "")]);
+    apply(
+        &mut c,
+        vec![
+            style_op(section, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: modal,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: section,
+                child: modal,
+                before: None,
+            },
+        ],
+    );
+    views(&mut c, &[(panel, modal, "")]);
+    apply(&mut c, vec![controls_op(ctrl, &[modal, panel])]);
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { child, .. } if *child == modal))
+    );
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewProps { id, .. } if *id == ctrl)),
+        "initially held modal must not emit ViewProps with controls on controller"
+    );
+    assert!(
+        c.nodes[c.key(ctrl).unwrap() as usize]
+            .props
+            .as_ref()
+            .is_none_or(|p| p.accessibility.controls.is_empty())
+    );
+
+    // Showing the section inserts the modal and exposes both targets; hiding it
+    // removes the modal natively and clears controls again.
+    for (disp, want) in [
+        ("flex", &[modal, panel][..]),
+        ("none", &[][..]),
+        ("flex", &[modal, panel][..]),
+    ] {
+        apply(
+            &mut c,
+            vec![style_op(section, &[("display", StyleValue::Str(disp))])],
+        );
+        check(&c.commit().unwrap(), ctrl, want);
+    }
+    assert!(c.commit().is_none());
+}
+
+#[test]
 fn controls_exclude_inline_text_spans_but_keep_inline_attachment_views() {
     let mut c = core();
     let (ctrl, para, span, raw, badge) = (2, 4, 6, 8, 10);

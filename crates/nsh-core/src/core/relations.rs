@@ -195,8 +195,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether `key` hangs from the root without passing through a parked
     /// (`spare` or `left_behind`) virtualized list cell, an uncreated
-    /// scroll-culled layout ancestor, or an unmounted overlay /
-    /// `position: fixed` host.
+    /// scroll-culled layout ancestor, an unmounted overlay / `position: fixed`
+    /// host, or a `display: none`-held modal root.
     fn in_live_tree(&self, mut key: Key) -> bool {
         while key != super::NO_KEY {
             let node = &self.nodes[key as usize];
@@ -204,6 +204,7 @@ impl<M: TextEngine> Core<M> {
                 || node.left_behind
                 || (node.layout.is_some() && !node.created)
                 || (node.is_overlay() && self.overlay(key).is_none_or(|s| s.host.is_none()))
+                || node.root.as_ref().is_some_and(|r| r.held)
             {
                 return false;
             }

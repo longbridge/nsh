@@ -3870,6 +3870,71 @@ mount(App);"#;
     assert_eq!(after_move_controls.as_slice(), &[] as &[u32]);
 }
 
+#[test]
+fn hidden_dialog_target_is_excluded_from_accessibility_controls() {
+    let src = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+import { Dialog } from "nsh/base";
+
+function App() {
+  const shown = signal(true);
+  const dialogBody = signal<ViewRef>();
+  return (
+    <View style={{ flex: 1 }}>
+      <View
+        role="button"
+        testID="ctrl"
+        accessibilityControls={dialogBody() ? [dialogBody()!] : []}
+        onPress={() => shown.set(!shown())}
+      >
+        <Text>{shown() ? "Shown" : "Hidden"}</Text>
+      </View>
+      <View style={{ display: shown() ? "flex" : "none" }}>
+        <Dialog open={true}>
+          <View testID="dialog-body" ref={dialogBody}>
+            <Text>Dialog content</Text>
+          </View>
+        </Dialog>
+      </View>
+    </View>
+  );
+}
+mount(App);"#;
+    let latest_controls = |batches: &[MountBatch], name: &str| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some((*id, props.accessibility.controls.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ViewProps for {name}"))
+    };
+    let (engine, rx) = start(src);
+    let mut batches = vec![
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first frame"),
+    ];
+    batches.extend(until(&rx, |b| shows(b, "Shown")));
+    let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
+    let (body_id, _) = latest_controls(&batches, "dialog-body");
+    assert_eq!(initial_controls, vec![body_id]);
+
+    engine
+        .control()
+        .dispatch_event(ctrl_id, EventKind::Press, EventPayload::None);
+    batches.extend(until(&rx, |b| shows(b, "Hidden")));
+    assert_eq!(latest_controls(&batches, "ctrl").1, Vec::<u32>::new());
+
+    engine
+        .control()
+        .dispatch_event(ctrl_id, EventKind::Press, EventPayload::None);
+    batches.extend(until(&rx, |b| shows(b, "Shown")));
+    assert_eq!(latest_controls(&batches, "ctrl").1, vec![body_id]);
+}
+
 const BASE_FOCUSABLE_HOST: &str = r#"import { mount, Text, View } from "nsh";
 import { Button, Switch } from "nsh/base";
 

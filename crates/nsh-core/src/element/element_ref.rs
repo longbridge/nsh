@@ -196,14 +196,21 @@ impl From<Vec<ElementRef>> for ElementTargets {
     }
 }
 
+impl From<&Vec<ElementRef>> for ElementTargets {
+    fn from(elements: &Vec<ElementRef>) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
 impl<const N: usize> From<[ElementRef; N]> for ElementTargets {
     fn from(elements: [ElementRef; N]) -> Self {
-        Self(
-            elements
-                .iter()
-                .filter_map(ElementRef::element_target)
-                .collect(),
-        )
+        Self::from(elements.as_slice())
+    }
+}
+
+impl<const N: usize> From<&[ElementRef; N]> for ElementTargets {
+    fn from(elements: &[ElementRef; N]) -> Self {
+        Self::from(elements.as_slice())
     }
 }
 
@@ -235,7 +242,19 @@ crate::static_reactive!(
     Vec<ElementRef>,
 );
 
+impl super::reactive::IntoReactive<ElementTargets> for &Vec<ElementRef> {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
 impl<const N: usize> super::reactive::IntoReactive<ElementTargets> for [ElementRef; N] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets> for &[ElementRef; N] {
     fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
         super::reactive::Reactive::Static(ElementTargets::from(self))
     }
@@ -273,6 +292,38 @@ macro_rules! reactive_element_targets {
 }
 
 reactive_element_targets!(ElementRef, Option<ElementRef>, Vec<ElementRef>);
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Reactive<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        self.map(ElementTargets::from)
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Signal<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Memo<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::ReadSignal<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
 
 impl ElementTarget {
     /// Node `node` (JS's ref).

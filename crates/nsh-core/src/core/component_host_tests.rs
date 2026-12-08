@@ -549,7 +549,14 @@ fn ControlsFormsHost() -> impl IntoElement {
     let (first, second) = (element_ref(), element_ref());
     let single_sig = crate::element::signal(Some(first));
     let list_sig = crate::element::signal(vec![second, first]);
+    let arr_sig = crate::element::signal([first, second]);
+    let arr_read = arr_sig.read_only();
+    let arr_memo = crate::element::computed(move || arr_sig.get());
+    let arr_reactive = crate::element::Reactive::Static([second, first]);
+    let list_vec = vec![second, first];
     let slice = [first, second];
+    let empty_ref: &[crate::element::ElementRef; 0] = &[];
+    let array_ref: &[crate::element::ElementRef; 2] = &slice;
     view()
         .child(view().label("first").element_ref(&first))
         .child(view().label("second").element_ref(&second))
@@ -557,16 +564,19 @@ fn ControlsFormsHost() -> impl IntoElement {
         .child(view().label("some").accessibility_controls(Some(second)))
         .child(view().label("none").accessibility_controls(None))
         .child(view().label("empty").accessibility_controls([]))
+        .child(view().label("empty-ref").accessibility_controls(empty_ref))
         .child(
             view()
                 .label("vec")
                 .accessibility_controls(vec![first, second]),
         )
+        .child(view().label("vec-ref").accessibility_controls(&list_vec))
         .child(
             view()
                 .label("array")
                 .accessibility_controls([second, first]),
         )
+        .child(view().label("array-ref").accessibility_controls(array_ref))
         .child(view().label("slice").accessibility_controls(&slice[..]))
         .child(
             view()
@@ -584,6 +594,14 @@ fn ControlsFormsHost() -> impl IntoElement {
                 .accessibility_controls(single_sig),
         )
         .child(view().label("vec-signal").accessibility_controls(list_sig))
+        .child(view().label("arr-signal").accessibility_controls(arr_sig))
+        .child(view().label("arr-read").accessibility_controls(arr_read))
+        .child(view().label("arr-memo").accessibility_controls(arr_memo))
+        .child(
+            view()
+                .label("arr-reactive")
+                .accessibility_controls(arr_reactive),
+        )
 }
 
 #[test]
@@ -593,60 +611,30 @@ fn accessibility_controls_accepts_single_optional_list_and_reactive_inputs() {
     c.commit().unwrap();
     let first = labeled(&c, "first");
     let second = labeled(&c, "second");
-    assert_eq!(
-        props_of(&c, labeled(&c, "single")).accessibility.controls,
-        [first]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "some")).accessibility.controls,
-        [second]
-    );
-    assert!(
-        props_of(&c, labeled(&c, "none"))
-            .accessibility
-            .controls
-            .is_empty()
-    );
-    assert!(
-        props_of(&c, labeled(&c, "empty"))
-            .accessibility
-            .controls
-            .is_empty()
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "vec")).accessibility.controls,
-        [first, second]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "array")).accessibility.controls,
-        [second, first]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "slice")).accessibility.controls,
-        [first, second]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "opt-closure"))
-            .accessibility
-            .controls,
-        [first]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "vec-closure"))
-            .accessibility
-            .controls,
-        [first, second]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "opt-signal"))
-            .accessibility
-            .controls,
-        [first]
-    );
-    assert_eq!(
-        props_of(&c, labeled(&c, "vec-signal"))
-            .accessibility
-            .controls,
-        [second, first]
-    );
+    for (name, expected) in [
+        ("single", vec![first]),
+        ("some", vec![second]),
+        ("none", vec![]),
+        ("empty", vec![]),
+        ("empty-ref", vec![]),
+        ("vec", vec![first, second]),
+        ("vec-ref", vec![second, first]),
+        ("array", vec![second, first]),
+        ("array-ref", vec![first, second]),
+        ("slice", vec![first, second]),
+        ("opt-closure", vec![first]),
+        ("vec-closure", vec![first, second]),
+        ("opt-signal", vec![first]),
+        ("vec-signal", vec![second, first]),
+        ("arr-signal", vec![first, second]),
+        ("arr-read", vec![first, second]),
+        ("arr-memo", vec![first, second]),
+        ("arr-reactive", vec![second, first]),
+    ] {
+        assert_eq!(
+            props_of(&c, labeled(&c, name)).accessibility.controls,
+            expected,
+            "{name}"
+        );
+    }
 }
