@@ -5116,6 +5116,20 @@ fn press_outside<M: TextEngine>(
     }
 }
 
+/// Marks a live resize burst when resize messages arrive within
+/// [`RESIZE_BURST_GAP`], skipping offscreen wrapping-text measurement until
+/// the burst ends. A manual clock wakes nothing to end one, and tests want
+/// their layout whole.
+fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
+    if nsh_core::time::manual() {
+        return;
+    }
+    if state.resize_burst_ends.is_some_and(|ends| now < ends) {
+        state.core.set_resizing(true);
+    }
+    state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
+}
+
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
     match message {
@@ -5275,15 +5289,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::Resize(size) => {
-            // The next within a burst's gap: a window being dragged. A manual
-            // clock wakes nothing to end one, and a test wants its layout whole.
-            if !nsh_core::time::manual() {
-                let now = nsh_core::time::now();
-                if state.resize_burst_ends.is_some_and(|ends| now < ends) {
-                    state.core.set_resizing(true);
-                }
-                state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
-            }
+            note_resize_burst(state, nsh_core::time::now());
             state.core.set_viewport(size);
             state.resized = Some(size);
         }
@@ -5314,6 +5320,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::RootSize(id, size, insets) => {
+            note_resize_burst(state, nsh_core::time::now());
             state.core.set_root_size(id, size, insets);
             match state.roots_resized.iter_mut().find(|(i, _)| *i == id) {
                 Some((_, latest)) => *latest = size,
@@ -7052,6 +7059,128 @@ mount(App);
             init_calls.load(Ordering::SeqCst),
             0,
             "tokio runtime must not be created when no async task runs"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn root_size_activates_and_clears_resize_burst_mode() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, ROOT_ID, TextEngine, TextLayout,
+            prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink, RESIZE_BURST_GAP};
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            offscreen_measures: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = (String, <ApproxTextEngine as TextEngine>::Prepared);
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                (text.text.clone(), self.inner.prepare(text))
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                if prepared.0.starts_with("offscreen ") {
+                    self.offscreen_measures.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.measure(&prepared.1, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(&prepared.1, size)
+            }
+        }
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        #[component]
+        fn TallPage() -> impl IntoElement {
+            view().w_full().child(view().h(px(2000.0))).child(text(
+                "offscreen wrapping paragraph that should stay held during live resize bursts",
+            ))
+        }
+
+        let offscreen_measures = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<TallPage>()));
+        config.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                offscreen_measures: offscreen_measures.clone(),
+            },
+            NoopSink,
+        )
+        .expect("engine starts");
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+        assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "initial layout measures the offscreen paragraph"
+        );
+        offscreen_measures.store(0, Ordering::SeqCst);
+
+        // First RootSize arms the burst window; a second within RESIZE_BURST_GAP
+        // enables `Core::set_resizing(true)`.
+        engine.control().set_root_size(
+            ROOT_ID,
+            Size::new(Points(360.0), Points(200.0)),
+            EdgeInsets::default(),
+        );
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+
+        engine.control().set_root_size(
+            ROOT_ID,
+            Size::new(Points(320.0), Points(200.0)),
+            EdgeInsets::default(),
+        );
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+
+        // Width changes while resizing stay held for offscreen wrapping text.
+        engine
+            .driver
+            .state
+            .core
+            .set_viewport(Size::new(Points(120.0), Points(200.0)));
+        let _ = engine.driver.state.core.commit();
+        assert_eq!(
+            offscreen_measures.load(Ordering::SeqCst),
+            0,
+            "offscreen wrapping text must not re-measure while RootSize burst is active"
+        );
+
+        // Once RESIZE_BURST_GAP passes, turn() clears resize mode and catches up.
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(
+            engine.driver.state.resize_burst_ends.is_none(),
+            "resize burst ends after RESIZE_BURST_GAP"
+        );
+        assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "offscreen wrapping text catches up once the burst clears"
         );
     }
 }
