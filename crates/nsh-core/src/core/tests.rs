@@ -4946,6 +4946,215 @@ fn scrolling_on_hides_no_cells() {
     assert!(hidden.is_empty(), "{hidden:?}");
 }
 
+/// A dialog in a view that goes `display: none` is taken off: the
+/// platforms present a modal over the whole window whatever is around it,
+/// so it would stay there, empty, over everything (#4815). Shown again, it
+/// is presented again with what it holds.
+#[test]
+fn a_dialog_in_a_hidden_view_is_taken_off_until_it_shows() {
+    let removed = |batch: &MountBatch, view: NodeId| {
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == view))
+    };
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let opened = c.commit().unwrap();
+    assert!(inserts(&opened).contains(&(3, 4, None)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("none"))])],
+    );
+    let hidden = c.commit().unwrap();
+    assert!(removed(&hidden, 4), "{:?}", hidden.items);
+    assert!(!removed(&hidden, 5), "what it holds stays in it");
+
+    // Nothing changed for it: no second removal. `SetStyle` replaces the
+    // whole style, so the view stays hidden only if `display: none` is kept.
+    apply(
+        &mut c,
+        vec![style_op(
+            3,
+            &[
+                ("display", StyleValue::Str("none")),
+                ("opacity", StyleValue::Number(0.5)),
+            ],
+        )],
+    );
+    let again = c.commit().unwrap();
+    assert!(
+        !removed(&again, 4) && inserts(&again).is_empty(),
+        "{:?}",
+        again.items
+    );
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(inserts(&shown), [(3, 4, None)]);
+
+    // Hidden again and then removed by the app: its view is off already.
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("none"))])],
+    );
+    assert!(removed(&c.commit().unwrap(), 4));
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 4,
+        }],
+    );
+    // Nothing else changed, so there may be no batch at all.
+    if let Some(gone) = c.commit() {
+        assert!(!removed(&gone, 4), "{:?}", gone.items);
+    }
+}
+
+/// A dialog inserted into a view that is `display: none` is presented
+/// only once that view shows.
+#[test]
+fn a_dialog_opened_in_a_hidden_view_waits_to_show() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            // Built first, then put in the tree, as a renderer mounts.
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !inserts(&batch).iter().any(|&(_, child, _)| child == 4),
+        "{:?}",
+        batch.items
+    );
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(inserts(&shown), [(3, 4, None)]);
+}
+
+/// A shown dialog moved into a hidden view leaves its place, and is
+/// presented in the new one once that shows.
+#[test]
+fn a_dialog_moved_into_a_hidden_view_is_taken_off() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("display", StyleValue::Str("none"))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    assert!(inserts(&c.commit().unwrap()).contains(&(3, 4, None)));
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 6,
+            child: 4,
+            before: None,
+        }],
+    );
+    let moved = c.commit().unwrap();
+    assert!(
+        moved
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == 4)),
+        "{:?}",
+        moved.items
+    );
+    assert!(!inserts(&moved).iter().any(|&(_, child, _)| child == 4));
+    apply(
+        &mut c,
+        vec![style_op(6, &[("display", StyleValue::Str("flex"))])],
+    );
+    assert_eq!(inserts(&c.commit().unwrap()), [(6, 4, None)]);
+}
+
 #[test]
 fn a_list_under_display_none_keeps_its_window_and_cells() {
     let mut c = core();
@@ -5010,6 +5219,69 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
         (0..25).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
     );
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
+}
+
+#[test]
+fn display_none_hides_and_restores_view_style() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            style_op(10, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+        ],
+    );
+    let initial = c.commit().unwrap();
+    assert_eq!(hidden_in(&initial, 10).0, Some(true));
+    assert_eq!(hidden_in(&initial, 11).0, None);
+
+    // Showing the container restores `style.hidden = false`.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("display", StyleValue::Str("flex"))])],
+    );
+    let shown = c.commit().unwrap();
+    assert_eq!(hidden_in(&shown, 10).0, Some(false));
+
+    // Hiding again emits `style.hidden = true` on the container only.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("display", StyleValue::Str("none"))])],
+    );
+    let hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&hidden, 10).0, Some(true));
+    assert_eq!(hidden_in(&hidden, 11).0, None);
+
+    // Explicit `visibility: hidden` keeps the node hidden when `display` returns.
+    apply(
+        &mut c,
+        vec![style_op(
+            10,
+            &[
+                ("display", StyleValue::Str("flex")),
+                ("visibility", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let still_hidden = c.commit().unwrap();
+    assert_eq!(hidden_in(&still_hidden, 10).0, Some(true));
 }
 
 #[test]
@@ -47820,6 +48092,71 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
     assert_eq!(asked_rows(&mut c), Vec::<NodeId>::new());
 }
 
+/// Placeholders in a row whose rendered siblings share what they leave
+/// (`flexGrow`) settle on a size: sized 7 they leave the siblings 8, sized
+/// 8 they leave them 7, and they must not swap between the two at every
+/// layout, holding back the scroll view's content for good.
+#[test]
+fn placeholders_sized_by_siblings_that_share_their_room_settle() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    // In the viewport.
+    ops.extend(child_view(10, 2, 50.0, &[]));
+    ops.extend(child_view(12, 2, 500.0, &[]));
+    // Far below it: a row 30 wide of two rendered views and two
+    // placeholders, the rendered ones growing into what is left.
+    ops.extend(child_view(
+        20,
+        2,
+        16.0,
+        &[
+            ("width", StyleValue::Number(30.0)),
+            ("flexDirection", StyleValue::Str("row")),
+        ],
+    ));
+    for id in [22, 24] {
+        ops.extend(child_view(
+            id,
+            20,
+            16.0,
+            &[("flexGrow", StyleValue::Number(1.0))],
+        ));
+    }
+    for id in [26, 28] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            Op::Placeholder { id },
+            Op::Insert {
+                parent: 20,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert!(created_in(&batch).contains(&10));
+    // Settled: another layout sizes them no more.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(10.0)), 0);
+    c.commit();
+    let width = |c: &mut Core<FakeEngine>, id| c.measure(id).unwrap().frame.size.width.0;
+    let settled = (width(&mut c, 26), width(&mut c, 22));
+    c.set_scroll_offset(2, point(Points::ZERO, Points(20.0)), 0);
+    c.commit();
+    assert_eq!((width(&mut c, 26), width(&mut c, 22)), settled);
+}
+
 #[test]
 fn a_row_replacing_its_placeholder_keeps_the_scroll_view_where_it_is() {
     let mut c = core();
@@ -61993,13 +62330,15 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
 
     // 3. Toggle alignSelf on wrapper 5 (flex-end -> cleared back to baseline):
     //    Row 2 is now 39 tall (text 8 is 20 tall starting at y = 19), so 12.5-tall
-    //    wrapper 5 sits at 39 - 12.5 = 26.5 (rounded bottom-aligned: 26).
+    //    wrapper 5 sits at 39 - 12.5 = 26.5. Measured text heights stay exact
+    //    (only the width is ceiled), so the top edge snaps like a View's: 26.5
+    //    rounds to 27, the same rule that puts 17.5 at 18 above.
     c.apply(style_op(5, &[("alignSelf", StyleValue::Str("flex-end"))]))
         .unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     assert_eq!(frames[&2].size.height.0, 39.0);
-    assert_eq!(frames[&5].origin.y.0, 26.0);
+    assert_eq!(frames[&5].origin.y.0, 27.0);
     c.apply(style_op(5, &[])).unwrap();
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
@@ -62093,8 +62432,9 @@ fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
     let batch = c.commit().unwrap();
     record(&mut frames, &batch);
     // Boxed holder is aligned by row 30's items-center instead of child 32's baseline:
-    // (37.5 - 12.5) / 2 = 12.5 -> 13.
-    assert_eq!(frames[&31].origin.y.0, 13.0);
+    // (37.5 - 12.5) / 2 = 12.5. Row 30 starts at 37.5 (row 2 is 37.5 tall, row 20
+    // is empty), so the holder's top is at 50 and row 30's at 38 once snapped: 12.
+    assert_eq!(frames[&31].origin.y.0, 12.0);
     c.layout.assert_aligned_invariants();
 
     c.apply(Op::SetProp {
