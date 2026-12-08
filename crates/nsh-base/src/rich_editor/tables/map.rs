@@ -79,6 +79,10 @@ pub enum TableProblem {
     },
     /// The table has no rows or no columns.
     ZeroSized,
+    /// The table's grid would hold more than [`TableMap::MAX_SLOTS`]
+    /// slots; its map is left empty (no rows, no columns) and nothing is
+    /// repaired.
+    TooLarge,
 }
 
 /// A table's grid (prosemirror-tables' `TableMap`): `width` × `height`
@@ -105,6 +109,11 @@ const CACHE_SIZE: usize = 16;
 static CACHE: Mutex<Vec<(Node, Arc<TableMap>)>> = Mutex::new(Vec::new());
 
 impl TableMap {
+    /// The most slots a map holds (`width` × `height`). A grid past it
+    /// comes from spans no editor writes (a document read from untrusted
+    /// JSON), and allocating it could exhaust memory.
+    pub const MAX_SLOTS: usize = 1 << 20;
+
     /// The map of `table` (a node whose type's `tableRole` is `table`),
     /// cached for the tables used last.
     pub fn get(table: &Node) -> Arc<TableMap> {
@@ -125,7 +134,18 @@ impl TableMap {
     pub fn compute(table: &Node) -> TableMap {
         let width = find_width(table);
         let height = table.child_count();
-        let mut map = vec![0usize; width * height];
+        let Some(slots) = width
+            .checked_mul(height)
+            .filter(|slots| *slots <= Self::MAX_SLOTS)
+        else {
+            return TableMap {
+                width: 0,
+                height: 0,
+                map: Vec::new(),
+                problems: vec![TableProblem::TooLarge],
+            };
+        };
+        let mut map = vec![0usize; slots];
         // Which slots are filled: a cell at relative position 0 is
         // impossible (the first row starts there), but the map keeps 0
         // for an empty slot as prosemirror-tables does.
@@ -423,21 +443,21 @@ fn find_width(table: &Node) -> usize {
     let mut has_rowspan = false;
     for row in 0..table.child_count() {
         let row_node = table.child(row);
-        let mut row_width = 0;
+        let mut row_width: usize = 0;
         if has_rowspan {
             for j in 0..row {
                 let prev = table.child(j);
                 for i in 0..prev.child_count() {
                     let cell = prev.child(i);
                     if j + rowspan(cell) > row {
-                        row_width += colspan(cell);
+                        row_width = row_width.saturating_add(colspan(cell));
                     }
                 }
             }
         }
         for i in 0..row_node.child_count() {
             let cell = row_node.child(i);
-            row_width += colspan(cell);
+            row_width = row_width.saturating_add(colspan(cell));
             if rowspan(cell) > 1 {
                 has_rowspan = true;
             }
@@ -447,22 +467,30 @@ fn find_width(table: &Node) -> usize {
     width.unwrap_or(0)
 }
 
-/// A cell's `colspan` (1 when missing or invalid).
+// HTML's bounds for `colspan` and `rowspan`: a larger value counts as
+// the bound, as browsers read it. Documents can come from untrusted JSON,
+// where a span like 1e300 would otherwise size the grid.
+const MAX_COLSPAN: usize = 1000;
+const MAX_ROWSPAN: usize = 65534;
+
+/// A cell's `colspan` (1 when missing or invalid, at most 1000 as in
+/// HTML).
 pub fn colspan(cell: &Node) -> usize {
-    span_attr(cell, "colspan")
+    span_attr(cell, "colspan", MAX_COLSPAN)
 }
 
-/// A cell's `rowspan` (1 when missing or invalid).
+/// A cell's `rowspan` (1 when missing or invalid, at most 65534 as in
+/// HTML).
 pub fn rowspan(cell: &Node) -> usize {
-    span_attr(cell, "rowspan")
+    span_attr(cell, "rowspan", MAX_ROWSPAN)
 }
 
-fn span_attr(cell: &Node, name: &str) -> usize {
+fn span_attr(cell: &Node, name: &str, max: usize) -> usize {
     cell.attrs()
         .get(name)
         .and_then(Value::as_f64)
         .filter(|n| *n >= 1.0)
-        .map_or(1, |n| n as usize)
+        .map_or(1, |n| n.min(max as f64) as usize)
 }
 
 /// A cell's `colwidth`: a width per column it spans (0 for none), or
@@ -511,4 +539,63 @@ pub fn column_widths(table: &Node) -> Vec<Option<Points>> {
 /// Whether `node` is a table (its type's `tableRole` is `table`).
 pub fn is_table(node: &Node) -> bool {
     table_role(node.ty()) == Some(TableRole::Table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::test_util::*, *};
+    use crate::rich_editor::{
+        model::{Attrs, Fragment},
+        state::{EditorState, EditorStateConfig},
+    };
+
+    fn cell(colspan: Value, rowspan: Value) -> Node {
+        let mut attrs = Attrs::new();
+        attrs.insert("colspan".into(), colspan);
+        attrs.insert("rowspan".into(), rowspan);
+        schema()
+            .node(
+                "tableCell",
+                Some(attrs),
+                Fragment::from(vec![p("")]),
+                vec![],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn extreme_spans_are_clamped_to_html_bounds() {
+        let huge = cell(Value::from(1e300), Value::from(1e300));
+        assert_eq!((colspan(&huge), rowspan(&huge)), (1000, 65534));
+        let past = cell(Value::from(u64::MAX), Value::from(70000));
+        assert_eq!((colspan(&past), rowspan(&past)), (1000, 65534));
+        let low = cell(Value::from(-5), Value::from(0.5));
+        assert_eq!((colspan(&low), rowspan(&low)), (1, 1));
+
+        let map = TableMap::compute(&table(vec![tr(vec![huge])]));
+        assert_eq!((map.width, map.height, map.map.len()), (1000, 1, 1000));
+        assert_eq!(
+            map.problems,
+            vec![TableProblem::OverlongRowspan { pos: 1, n: 65533 }]
+        );
+    }
+
+    #[test]
+    fn a_grid_past_the_slot_cap_maps_empty() {
+        // 1100 cells of 1000 columns each: 1.1 million slots.
+        let wide = table(vec![tr((0..1100)
+            .map(|_| cell(Value::from(1e300), Value::from(1)))
+            .collect())]);
+        let map = TableMap::compute(&wide);
+        assert_eq!((map.width, map.height), (0, 0));
+        assert!(map.map.is_empty());
+        assert_eq!(map.problems, vec![TableProblem::TooLarge]);
+        assert!(map.cells().is_empty());
+        assert!(column_widths(&wide).is_empty());
+
+        // Nothing to repair: the table is kept.
+        let config = EditorStateConfig::new(schema()).doc(doc(vec![wide]));
+        let state = EditorState::create(config).unwrap();
+        assert!(super::super::fix_tables(&state, None).is_none());
+    }
 }
