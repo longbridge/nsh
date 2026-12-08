@@ -3107,6 +3107,7 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
         let label = view(&bar, 4, ViewKind::View, rect(10.0, 5.0, 80.0, 30.0));
         let other = view(&bar, 6, ViewKind::View, rect(100.0, 5.0, 80.0, 30.0));
 
@@ -3132,6 +3133,7 @@ mod tests {
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         let overlay = view(&bar, 8, ViewKind::View, rect(0.0, 0.0, 200.0, 40.0));
         overlay.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &overlay);
         assert!(!delivers_click(
             &label,
             crate::input::drag_view(&surface, 20.0, 15.0)
@@ -3142,12 +3144,14 @@ mod tests {
         // Turning `windowDrag` off before release suppresses the click.
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         bar.state_mut().props.window_drag = Some(false);
+        crate::input::props_changed(&surface, &bar);
         assert!(!delivers_click(
             &label,
             crate::input::drag_view(&surface, 20.0, 15.0)
         ));
         assert!(press_released(&surface, hwnd, (20.0, 15.0)));
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
 
         // Moving past the drag rectangle hands the press to the window move.
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
@@ -3182,6 +3186,7 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
         let hwnd = HWND::default();
 
         // Without an `onContextMenu` listener, fall through to `DefWindowProc`
