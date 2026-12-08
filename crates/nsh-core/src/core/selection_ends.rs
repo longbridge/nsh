@@ -97,6 +97,10 @@ impl SelectionTexts for CellTexts {
         self.listed[i].text.copied_text(range)
     }
 
+    fn attributed(&self, i: usize) -> Option<&AttributedText> {
+        Some(&self.listed[i].text)
+    }
+
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.listed[i].frame
     }

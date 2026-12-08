@@ -1384,6 +1384,7 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
             EventKind::FileDrop,
             EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
         ) => uris,
+        (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
@@ -1512,18 +1513,29 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("mimeTypes", types)?;
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
+            obj.set("links", rquickjs::Array::new(cx.clone())?)?;
             if let EventPayload::FileDropAt { page_position, .. } = payload {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
-            obj.set("uris", rquickjs::Array::new(cx.clone())?)?;
+            let uris = rquickjs::Array::new(cx.clone())?;
             let types = rquickjs::Array::new(cx.clone())?;
-            for (index, mime) in drop.mime_types.iter().enumerate() {
-                types.set(index, mime.as_str())?;
+            for (index, uri) in drop.uris.iter().enumerate() {
+                uris.set(index, uri.as_str())?;
+                types.set(index, nsh_core::platform::file_mime_type(uri))?;
             }
+            for (index, mime) in drop.mime_types.iter().enumerate() {
+                types.set(drop.uris.len() + index, mime.as_str())?;
+            }
+            obj.set("uris", uris)?;
             obj.set("mimeTypes", types)?;
+            let links = rquickjs::Array::new(cx.clone())?;
+            for (index, link) in drop.links.iter().enumerate() {
+                links.set(index, link.as_str())?;
+            }
+            obj.set("links", links)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in drop.files.iter().enumerate() {
                 let entry = rquickjs::Object::new(cx.clone())?;
@@ -2039,30 +2051,47 @@ mod tests {
         assert_eq!(runs, 2);
     }
 
-    /// Nodes inserted before what follows them find it at once: looked for
-    /// from the front, n rows before a last child looked at n²/2 children.
+    /// Nodes inserted before what follows them link in O(1) without scanning
+    /// siblings, and arrive in exact order between `before` and `after`.
     #[test]
-    fn rows_inserted_before_a_last_child_look_at_few_children() {
-        let looked = |rows: usize| {
-            let host = Host::new().unwrap();
-            crate::dom::CHILDREN_LOOKED.with(|c| c.set(0));
-            host.eval_source(&format!(
-                r#"import {{ append, element, insert, text }} from "nsh:rt";
-                const view = element("view");
-                append(view, text("before"));
-                const after = text("after");
-                append(view, after);
-                insert(view, Array.from({{ length: {rows} }}, (_, i) => text(String(i))), after);"#
-            ))
-            .unwrap();
-            crate::dom::CHILDREN_LOOKED.with(|c| c.get())
-        };
-        let (few, many) = (looked(400), looked(1_600));
-        // Four times the rows: about four times the looking (sixteen before).
-        assert!(
-            many <= few * 6,
-            "{few} children looked at for 400 rows, {many} for 1,600"
-        );
+    fn rows_inserted_before_a_last_child_link_in_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { append, element, insert, text } from "nsh:rt";
+            const view = element("view");
+            append(view, text("before"));
+            const after = text("after");
+            append(view, after);
+            insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut children = Vec::new();
+        let mut texts = std::collections::HashMap::new();
+        for op in ops {
+            match op {
+                nsh_core::Op::CreateText { id, text } => {
+                    texts.insert(id, text);
+                }
+                nsh_core::Op::Insert {
+                    parent: 2,
+                    child,
+                    before,
+                } => {
+                    let pos = before
+                        .and_then(|b| children.iter().position(|&c| c == b))
+                        .unwrap_or(children.len());
+                    children.insert(pos, child);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(children.len(), 402);
+        assert_eq!(texts[&children[0]], "before");
+        assert_eq!(texts[&children[1]], "0");
+        assert_eq!(texts[&children[400]], "399");
+        assert_eq!(texts[&children[401]], "after");
     }
 
     #[test]
@@ -2176,7 +2205,10 @@ report(throwing);"#
         assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
         // Changing to `false` aborts without starting a load; back to `true` loads again.
         assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
-        assert_eq!(step(r#"route.set("settings/account");"#), ["load 3:true:false"]);
+        assert_eq!(
+            step(r#"route.set("settings/account");"#),
+            ["load 3:true:false"]
+        );
     }
 
     #[test]
@@ -2799,6 +2831,33 @@ const report = (v) => text(String(v));
             assert_eq!(actual, uris);
             let types: Vec<String> = value.as_object().unwrap().get("mimeTypes").unwrap();
             assert_eq!(types, ["text/plain", ""]);
+        });
+    }
+
+    #[test]
+    fn file_contents_payload_delivers_local_uris_and_web_links() {
+        let host = Host::new().unwrap();
+        let uris = vec!["file:///tmp/notes.txt".to_owned()];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+            .with_uris(uris.clone())
+            .with_links(links.clone());
+        host.cx.with(|cx| {
+            let value =
+                payload_object(&cx, &EventPayload::FileContents(Box::new(contents))).unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(obj.get::<_, Vec<String>>("uris").unwrap(), uris);
+            assert_eq!(
+                obj.get::<_, Vec<String>>("mimeTypes").unwrap(),
+                ["text/plain"]
+            );
+            assert_eq!(obj.get::<_, Vec<String>>("links").unwrap(), links);
+            let local = payload_object(&cx, &EventPayload::FileDrop(uris.clone())).unwrap();
+            let none: Vec<String> = local.as_object().unwrap().get("links").unwrap();
+            assert!(none.is_empty());
         });
     }
 

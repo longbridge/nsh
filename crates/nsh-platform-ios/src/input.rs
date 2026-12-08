@@ -34,7 +34,7 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets,
+    UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets, UIKeyCommand,
     UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
     UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
     UITextInlinePredictionType, UITextSmartDashesType, UITextSmartQuotesType,
@@ -370,18 +370,49 @@ impl Area {
         }
     }
 
-    /// Adds the line break commands to `inherited` while return submits.
-    fn with_line_breaks(
+    /// Adds the Tab commands ([`tab_commands`]) and, while return submits,
+    /// the line break commands to `inherited`.
+    fn with_key_commands(
         &self,
         inherited: Option<Retained<NSArray<AnyObject>>>,
     ) -> Option<Retained<NSArray<AnyObject>>> {
-        if self.ivars().submit.get() == SubmitBehavior::Newline {
-            return inherited;
-        }
         let mut commands = inherited.map(|a| a.to_vec()).unwrap_or_default();
-        commands.extend(line_break_commands());
-        Some(NSArray::from_retained_slice(&commands))
+        // An input method composing may take Tab itself.
+        if marked_text(self.as_ref()).is_none() {
+            commands.extend(tab_commands());
+        }
+        if self.ivars().submit.get() != SubmitBehavior::Newline {
+            commands.extend(line_break_commands());
+        }
+        (!commands.is_empty()).then(|| NSArray::from_retained_slice(&commands))
     }
+}
+
+/// `UIKeyCommand`s for Tab and Shift+Tab that call `nshTabKeyCommand:`
+/// ([`crate::keyboard::area_tab_command`]): the focus moves on, instead of
+/// `UITextView` typing a tab character. Option+Tab still types one.
+fn tab_commands() -> Vec<Retained<AnyObject>> {
+    // No modifier, UIKeyModifierShift.
+    const MODIFIERS: [isize; 2] = [0, 1 << 17];
+    let class = AnyClass::get(c"UIKeyCommand").expect("UIKeyCommand");
+    let input = NSString::from_str("\t");
+    MODIFIERS
+        .iter()
+        .map(|&modifiers| {
+            // SAFETY: UIKeyCommand's documented factory and its iOS 15
+            // `wantsPriorityOverSystemBehavior` (the deployment target).
+            unsafe {
+                let command: Retained<AnyObject> = msg_send![
+                    class,
+                    keyCommandWithInput: &*input,
+                    modifierFlags: modifiers,
+                    action: sel!(nshTabKeyCommand:)
+                ];
+                let _: () = msg_send![&command, setWantsPriorityOverSystemBehavior: true];
+                command
+            }
+        })
+        .collect()
 }
 
 /// `UIKeyCommand`s for Shift+Return and Option+Return that call
@@ -620,15 +651,20 @@ define_class!(
             }
         }
 
-        /// Shift+Return and Option+Return on a hardware keyboard insert a
-        /// line break in a text area whose return submits, as in chat
-        /// apps on desktops.
+        /// On a hardware keyboard, Tab and Shift+Tab move the focus, and
+        /// Shift+Return and Option+Return insert a line break in a text area
+        /// whose return submits, as in chat apps on desktops.
         #[unsafe(method_id(keyCommands))]
         fn key_commands(&self) -> Option<Retained<NSArray<AnyObject>>> {
             // SAFETY: calling the superclass implementation.
             let inherited: Option<Retained<NSArray<AnyObject>>> =
                 unsafe { msg_send![super(self), keyCommands] };
-            self.with_line_breaks(inherited)
+            self.with_key_commands(inherited)
+        }
+
+        #[unsafe(method(nshTabKeyCommand:))]
+        fn tab_key_command(&self, command: &UIKeyCommand) {
+            crate::keyboard::area_tab_command(self.as_ref(), command);
         }
 
         #[unsafe(method(nshInsertLineBreak:))]

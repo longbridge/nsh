@@ -9,6 +9,8 @@ mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod desktop_menu;
+mod details;
 mod edit_cost;
 mod extensions;
 mod layout_hits;
@@ -98,6 +100,12 @@ fn schema() -> Schema {
     tag.atom = true;
     spec.nodes.push(("tag".into(), tag));
     spec.nodes.push(mention_node("mention", "@"));
+    let details = nsh_base::rich_editor::extensions::ExtensionManager::resolve(vec![
+        nsh_base::rich_editor::extensions::kit::details_kit(),
+    ])
+    .expect("the details extension resolves");
+    spec.nodes
+        .extend(nsh_base::rich_editor::extensions::ExtensionManager::schema_spec(&details).nodes);
     Schema::new(spec).unwrap()
 }
 
@@ -189,6 +197,21 @@ fn start_on(doc: Value, os: Os, apple_keyboard: bool) -> Headless {
     start_with(doc, os, apple_keyboard, Idiom::Desktop)
 }
 
+/// [`start`] with the editor read-only: it shows the document and folds a
+/// `details`, and takes no edit.
+fn start_read_only(doc: Value) -> Headless {
+    start_session(
+        move || {
+            let session = session(doc.clone());
+            session.set_editable(false);
+            session
+        },
+        Os::Linux,
+        false,
+        Idiom::Desktop,
+    )
+}
+
 /// [`start_on`] in `idiom` (a phone: touch selection).
 fn start_with(doc: Value, os: Os, apple_keyboard: bool, idiom: Idiom) -> Headless {
     start_session(move || session(doc.clone()), os, apple_keyboard, idiom)
@@ -203,6 +226,10 @@ fn start_session(
 ) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
+        // Time moves only as the test waits: the sink's caret waits for its
+        // text for a while (`SINK_TEXT_WAIT`), and on the real clock a busy
+        // machine can let that pass before the text's event arrives.
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         // Made in the engine, so its keymaps are the platform's the engine
         // says, not the machine's.
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
@@ -329,6 +356,13 @@ fn sink_caret_then_later_text(app: &mut Headless, at: u32, text: &str) {
 
 /// What AppKit reports as an input method types `text` with its caret at
 /// UTF-16 offset `at`: the caret first, then the text, in one turn.
+///
+/// Each node gets the caret and the text back to back. The engine reads
+/// events as they are sent, so a whole batch of carets sent before any
+/// text can let the sink take the caret alone, wait out its timer for the
+/// text and follow it against the old text, which AppKit never does.
+/// Back to back, only a stall of the test thread longer than that timer
+/// between two sends can still split them.
 fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
@@ -339,8 +373,6 @@ fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
                 ("end", PayloadValue::Number(f64::from(at))),
             ]),
         );
-    }
-    for id in 1..4096 {
         app.engine().control().dispatch_event(
             id,
             EventKind::ChangeText,

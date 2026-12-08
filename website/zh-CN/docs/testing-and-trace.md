@@ -229,7 +229,8 @@ await app.press("Sign out");
 expect(saved).toEqual([["token", null]]);
 ```
 
-参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。
+参数和回答以 JSON 值传递。替换只在 headless 运行：使用 `--target` 时，`modules` 会以 `ERR_NSH_TEST_UNSUPPORTED` reject。使用 `--target` 时测试文件本身在 `nsh` 里运行，不在宿主里，所以它可以导入
+应用的原生模块，但不能调用：这些导出是占位，一用就抛错。要用这个模块，请通过 `open` 启动的应用。
 
 键对应一个导出或它自身的成员，例如类的静态方法：实例沿用类的方法，`#[class]` 导出的值替身会整个替换这个类。对不上任何导出或成员的键会被跳过，并在日志中给出警告。
 
@@ -418,7 +419,7 @@ fn autosaves() {
 | `await app.keyboard.down(keys)` / `up(keys)` | 按住修饰键（`"mod"`、`"shift"`、`"alt"`、`"ctrl"`、`"meta"`，用 `+` 连接）直到 `up`：期间的按压、拖动和悬停都带着这些键，如同 Mod 加点击或 Shift 加拖动。目前在 headless 和 Linux 上可用。 |
 | `await app.dragAndHold(selector, by, options?)` / `app.drop()` | 像 `drag` 一样拖动，但手指一直按着，直到 `drop()` 在当前位置抬起，抬起时手指已停稳，和按住不动的手指一样（没拖过一半的返回手势会退回）：其间的步骤可以查看拖动中的画面（拖动预览、放置线），这些步骤经过的时间（如 `wait`）也算在手指上，抬起时触摸事件的 `timestamp` 会计入这段时间。目前在 headless、Linux 和 iOS 上可用。 |
 | `await app.touch(pointers)` | 同时驱动多根手指，形式参照 W3C WebDriver Actions 的触摸指针。每个 `TouchPointer` 是 `{ id, actions }`；每个 tick 执行每根手指的第 n 个动作，然后经过一个显示帧（或该 tick 中最长的 `pause`）。动作可以是 `{ type: "down", target, position? }`（落在 `target` 指定的视图上，`position` 从其左上角算起，默认在中心）、`{ type: "move", position }`（移到手指落下时所在视图中的 `position`）、`{ type: "up" }`、`{ type: "cancel" }` 或 `{ type: "pause", duration? }`。监听触摸的视图会收到这些触摸（`onTouch*`、`onResponder*`、`PanResponder`），`pointerType` 为 `"touch"`，每根手指的 `id` 就是它的 `identifier`；手指在多个步骤之间保持按下，直到抬起或被取消；步骤之间经过的时间（如 `wait`）也计入它们触摸事件的 `timestamp`。原生按压、平移和滚动视图不接收这些触摸。目前仅在 headless 下可用。 |
-| `await app.dropFiles(selector, uris)` | 把本地文件（`file:` URL，如同从文件管理器拖来）放到视图中央：它或外层最近一个监听的视图收到 `onFileDrop`。桌面平台，目前在 headless、Linux 和 macOS 上可用。 |
+| `await app.dropFiles(selector, uris)` | 把本地文件（`file:` URL，如同从文件管理器拖来）或网页链接（`http:` 或 `https:` URL，如同从浏览器拖来）放到视图中央。该视图或外层最近一个监听的视图会收到 `onFileDrop`，`file:` URL 进入 `uris`，网页链接进入 `links`。传入其他 URL 会让该步骤 reject。桌面平台，目前在 headless、Linux 和 macOS 上可用。 |
 | `await app.drag(selector, { x, y }, options?)` | 手指落在视图中央，停留 100 ms，再移动 `x`、`y` 点（每帧 10 点）后抬起，由平台的输入系统处理：pan 跟随手指（`pan={{ x, y }}`、`onPanStart`，以及带松手速度的 `onPanEnd`），监听触摸的视图会收到触摸事件（`onTouchStart`、`PanResponder`），滚动视图随手指滚动，拉过顶部足够远时触发刷新（`onRefresh`），手指移开后其下的按压会被取消。手指在移动中抬起，和快速轻扫一样。在 iOS 上从屏幕边缘开始的拖动按从边缘划入处理，和从边缘轻扫一样：会触发屏幕边缘 pan（`panActivation={{ edge }}`）和系统的返回手势。在桌面和 web 上由鼠标完成，无头测试里也一样：触摸事件的 `pointerType` 是 `"mouse"`，滚动视图不随它滚动，和这些平台上一样。从可选择视图（`View selectable`、设置了 `selectable` 的 `TextView`）里开始的拖动会跨视图里的文字选择，该视图收到 `onSelectionChange`（复制会得到的文字、它的起始位置和外框）；从别处开始的拖动会清除选区。 |
 | `await app.wait(ms)` | 让应用运行 `ms` 毫秒：定时器、动画、请求。在手动时钟上，把时钟推进 `ms`（`app.clock.runFor`）。 |
 | `await app.waitFor(selector, options?)` | 有视图匹配时 resolve；传 `{ state: "gone" }` 时，等到没有视图匹配才 resolve；`timeout` 毫秒（5000）后 reject。在手动时钟上，等待时每次把时钟推进一个显示帧，最多推进 `timeout`。 |
@@ -735,7 +736,7 @@ echo 'await app.press("Add")' | nsh test App.tsx --trace --target ios   # 在 iO
 
 ```text
 ✓ bundled App.tsx (3255 B in 6.2 ms)
-perf commit: 56 ops, 271µs (list js 5µs), 49 mount items, 21 nodes
+perf commit: 56 ops, 271µs (list js 5µs), 50 mount items, 15 nodes
 perf first frame: eval 187µs, total 820µs
 ── open(App.tsx): 49 items
    LayoutDirection { rtl: false }
@@ -750,7 +751,7 @@ perf first frame: eval 187µs, total 820µs
    Text { id: 14, text: "0", content: 36x77 @ 0,0 }
 perf event Press on view 26
 perf event js: 413µs
-perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 24 nodes
+perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 18 nodes
 ── press(+1): 7 items
    Create { id: 42, kind: Text }
    Insert { parent: 32, child: 42, before: None }

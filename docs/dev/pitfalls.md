@@ -91,6 +91,12 @@ Things that were found the hard way. Read the section of the area you change bef
   size, minimum or maximum height; the width unless one is in those widths or in its padding, border or margins. The node is still
   laid out with the whole parent size. A style property or a Taffy version that resolves something else against the parent's size
   must be added there, or its layout stays at the size it was first cached at (`layouts_follow_the_parent_sizes_their_percentages_read`).
+- **The frame walk passes over a subtree whose frames stand** (`Core::frames_stand`, for made views in `emit_frames_in` and culled
+  ones in `cull_frames_in`): nothing in it was laid out anew (`LayoutTree::stale`) and its origin moved by whole device pixels, so
+  every frame in it rounds as it did. Whatever else a frame is taken from must stop that there: a containing block above the
+  subtree (`Node::escapes`, which culled views keep too; without it a culled view placed absolutely further up kept its frame as the
+  made view around it moved), an overlay's or a scroll bar's own placement, a right-to-left parent's mirroring. A subtree hidden, or
+  made, forgets where it was emitted (`Node::emitted`) and is walked again (`culled_frames_kept_are_those_a_new_layout_gives`).
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
@@ -575,12 +581,14 @@ Things that were found the hard way. Read the section of the area you change bef
   hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
   its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
   square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
-- **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
-  and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
-  `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
-  gallery's index on a Pixel 10 Pro). `StackBox` keeps drawing the screen a pop reveals at alpha 0 while it is
-  `INVISIBLE` (which still keeps it out of touches, accessibility and focus), and `Decor.setVisible` does not
-  invalidate (#519).
+- **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
+  drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
+  calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
+  hardware layers (`slideLayer`) during push/pop transitions. Settled non-top screens are set to `GONE` instead of
+  being drawn at alpha 0 in `StackBox.dispatchDraw`: forcing `drawChild` on a large covered screen (e.g. a
+  multi-hundred-card home list underneath a pushed detail screen) makes HWUI walk and sync the covered screen on
+  every frame the top screen scrolls or animates, trading steady-state smoothness on the active screen for a
+  one-time record cost on pop.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of

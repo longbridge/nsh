@@ -1416,7 +1416,8 @@ hint overlay itself, in the
 element (`Core::adopt_hint_tooltips` once its view made it one; Rust: `IntoTooltip for TooltipElement`), so the
 element is what the pointer rests on and what it is placed against. The core follows the pointer and the focus the
 keyboard moves to it (`focus-visible:`'s rule: a press that focuses it asks nothing) and asks (`on_hint_show` /
-`on_hint_hide`, with a `HintReason`: `onOpenChange`'s `reason` `"hover"` or `"focus"`); the
+`on_hint_hide`, with a `HintReason`: `onOpenChange`'s `reason` `"hover"` or `"focus"`; shown at once within the
+grace period, `Instant`, it skips its starting look: `PopupPresence::with_at_once`); the
 tooltip's open state (`OpenState`, controlled or not, `disabled` ignoring the requests) decides, as `hint_open`. The
 tooltip itself is the bubble (the app's `class` / `style`), its children what it says; it never takes the pointer
 (`pointer_events(None)`). An element's `tooltip` prop (`Interactive::tooltip`, `Prop::Tooltip`) takes any other
@@ -1575,8 +1576,8 @@ springs whose response is the motion's `duration` (`spring_of`). Distances from 
 In a terminal the stack is the status line's (`terminal_stack`, docs/dev/tui.md "Interaction"): its children stay
 mounted in the line's row (`status_line::row`, at the viewport's bottom), each hidden but the newest, so a newer
 toast replaces the one there; it claims the line (`Claim::Toast`, over a tooltip's hint) while it holds a child, takes
-no Cell where the app places it, hears Escape and back, and neither expands nor moves. A `Toast` there applies no
-state classes, so it shows and goes in one frame.
+no Cell where the app places it, hears Escape (not the back button), and neither expands nor moves. A `Toast` there
+applies no state classes, so it shows and goes in one frame.
 
 NSH's additions fit the same pieces: gpui-base expands the stack for hover and focus; NSH's views report no focus, and
 a finger down on the stack (observed `onTouch`) expands it as the pointer does, so a toast being read or swiped is

@@ -461,7 +461,6 @@ fn format_number(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
         &value,
         &format,
         &locale.numbers,
-        locale.tag.as_str(),
     ))
 }
 
@@ -1521,7 +1520,7 @@ native!(
         };
         let locale = resolve(cx, args.get(0))?;
         let format = number_format(cx, args.get(1))?;
-        let parts = number::format(&value, &format, &locale.numbers, locale.tag.as_str());
+        let parts = number::format(&value, &format, &locale.numbers);
         js::string(cx, &join(&parts))
     }
 );

@@ -137,7 +137,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   process and file APIs) check the intersection of the declaration and the optional host grant in Rust. Process commands match exactly: a grant for `codex` grants that
   command, while `/usr/bin/codex` requires its own entry. The runtime launches the executable directly with an
   argument array, in the app data directory or a `cwd` within an `fs.write` root, with a cleared environment
-  refilled from the host's `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`
+  refilled from the host's `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`, `APPDATA`, `LOCALAPPDATA`, `PATHEXT`, `ComSpec`, `ProgramFiles`
   and the names `process.env` grants (`nsh_core::runtime::process`). A child leads its own process group; its exit is noticed
   without reaping it (`waitid(WNOWAIT)` on Linux, a kqueue `NOTE_EXIT` on Apple platforms), so the group is only
   signalled while the leader's pid is still taken. VM teardown sends every child SIGKILL before joining any

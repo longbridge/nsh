@@ -156,7 +156,7 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 
 ### 粘贴和拖入的文件
 
-文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件交给外层监听的视图。
+文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
 
 从其他应用或其他视图拖到编辑器上的文字插在松手的位置：光标移到那里，文字像粘贴一样插入（拖动带 HTML 时一并使用，经过 `transformPasted` 和 `handlePaste`），算一步撤销。目前 iOS 会派发文字拖放；桌面平台和 Android 上文字拖动仍由平台处理。
 
@@ -164,7 +164,7 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 <RichEditor
   editor={editor}
   onPasteFiles={({ paste }) => attach(paste.files)}
-  onFileDrop={({ uris, mimeTypes }) => attachFiles(uris, mimeTypes)}
+  onFileDrop={({ uris, mimeTypes, links }) => attachFiles(uris, mimeTypes, links)}
 />
 ```
 
@@ -482,6 +482,32 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // 移动时 dragTo(point)
 - `createRichEditor` 自己的 `plugins` 排在扩展和键位之后；键要先处理的插件（建议菜单的回车）写成 `priority` 较高的扩展。
 - `pageNodeRect(pos)` 和 `posAtPageCoords(point)` 用页面点作答，与 `Overlay` 的 `anchor` 和指针事件的坐标相同，所以手柄可以作为跟随块的浮层放在编辑器的边距里。
 - `dragBlock(pos, point)`、`dragTo(point)` 和 `endDrag()` 随指针移动一个块：落点线跟着指针，放下是一步撤销。点一下还要打开菜单的手柄，在指针移动之后才认领指针（`onMoveShouldSetResponder`），点按仍走 `onPress`；`Button` 自己处理按压，不会把拖动交给响应器。
+
+## 折叠
+
+`Details` 提供一个可折叠的块：一行标题，内容收起时不画（`<details><summary>`，像 Notion 的折叠块）。它不在 `StarterKit` 里，要自己加：
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "更多" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "里" }] }],
+    },
+  ],
+}));
+```
+
+三个节点，和 Tiptap 的 Details 一样：`details` 里先是 `detailsSummary`（标题行，行内内容就地编辑，标记和撤销都和普通文本一样），再是 `detailsContent`（它收起的块，一个 `<div>`）。
+
+`open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
 
 ## 表格
 

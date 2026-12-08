@@ -186,6 +186,9 @@ struct RootState {
     /// `autoFocus={false}` (modals): opening it focuses no control in it
     /// ([`Core::focus_opened_modals`]).
     keeps_focus: bool,
+    /// A modal whose native view is taken off its parent while it or a
+    /// view around it is `display: none` ([`Core::sync_hidden_modals`]).
+    held: bool,
     /// `transitionShader` (screens and modals), as the platform gets it.
     nav_shader: Option<crate::NavShader>,
     /// Where a header item goes (header items).
@@ -815,14 +818,17 @@ struct Node {
     /// Where its layout root had the origin of the view around it (its
     /// containing block), unrounded, and the ratio frames were rounded to
     /// ([`Core::frame_ratio`]), when its frame and
-    /// its subtree's were last emitted: while nothing in the subtree is laid
+    /// its subtree's were last emitted, or laid out while it was culled
+    /// ([`Core::cull_frames_in`]): while nothing in the subtree is laid
     /// out anew, a move of that origin by whole device pixels leaves every
-    /// frame in it as it was ([`Core::emit_frames_in`]). `None` until
-    /// emitted, or once they must be emitted again.
+    /// frame in it as it was ([`Core::frames_stand`]). `None` until
+    /// emitted, or once they must be emitted again: when it is hidden, and
+    /// when its native view is made ([`Core::mount_state`]).
     emitted: Option<(Origin, taffy::Size<f32>)>,
     /// A view in its subtree is placed in a containing block above it (a
     /// fixed one, or an absolute one in a static parent), so a move of the
-    /// subtree can move it in its parent.
+    /// subtree can move it in its parent. As of its last frames, made or
+    /// culled.
     escapes: bool,
     /// A list cell without an item, until the list places it again: it
     /// still shows its last row, so it is hidden from sight, touches and
@@ -1670,8 +1676,9 @@ pub struct Core<M: TextEngine> {
     /// Lists' rows under this turn's layout animation (`list_motion.rs`).
     list_motion: list_motion::ListMotion,
     /// The placeholders of `<Each>` rows ([`Op::Placeholder`]), with their
-    /// ids (a key may be another node's by now).
-    placeholders: Vec<(Key, NodeId)>,
+    /// ids (a key may be another node's by now) and the size each had
+    /// before it was last sized (`Core::size_placeholders`).
+    placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
@@ -1683,6 +1690,9 @@ pub struct Core<M: TextEngine> {
     /// Placeholders were sized again in this round: laid out again
     /// before culling looks at them.
     placeholders_resized: bool,
+    /// The `@container` views, with the content width their descendants'
+    /// `@md:` classes were last resolved at (`Core::sync_containers`).
+    containers: Vec<classes::Container>,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The views whose lists' sticky cells changed in this commit.
@@ -1983,6 +1993,9 @@ pub struct Core<M: TextEngine> {
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
     position_parents: Vec<Key>,
+    /// Views whose `onContextMenu` yields to one around them
+    /// ([`Prop::ContextMenuFallback`]).
+    context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
     needs_layout: bool,
     /// Parsed classes and the theme.
     tailwind: Tailwind,
@@ -2171,6 +2184,7 @@ impl<M: TextEngine> Core<M> {
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
             placeholders_resized: false,
+            containers: Vec::new(),
             outer_asked: Vec::new(),
             sticky_views: Vec::new(),
             sticky_nodes: Vec::new(),
@@ -2271,6 +2285,7 @@ impl<M: TextEngine> Core<M> {
             inheriting: Vec::new(),
             queue: Vec::new(),
             position_parents: Vec::new(),
+            context_menu_fallbacks: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: rustc_hash::FxHashMap::default(),
@@ -4150,6 +4165,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.pace_commit();
         self.sync_quit_requests();
+        for c in &mut self.containers {
+            c.seen.clear();
+        }
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4166,6 +4184,8 @@ impl<M: TextEngine> Core<M> {
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
+                // Views queried by `@md:` classes that changed size.
+                && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
                 // Rust rows culling asked for are made in this batch.
                 && self.rust_asked.is_empty()
@@ -4300,6 +4320,10 @@ impl<M: TextEngine> Core<M> {
         self.sync_colors();
         self.sync_ch();
         self.sync_fixed();
+        // Before `sync_overlays`, which clears the flag both read.
+        if self.overlay_state.hosts_dirty {
+            self.sync_hidden_modals();
+        }
         self.sync_overlays();
         if std::mem::take(&mut self.key_ancestry_dirty) {
             self.sync_key_parents();
@@ -5830,7 +5854,7 @@ impl<M: TextEngine> Core<M> {
         // take the new ones.
         self.mark_parent_corners(key);
         let mut flags = 0;
-        if view_changed {
+        if view_changed || (!self.nodes[key as usize].is_overlay() && hid_before != hid_after) {
             flags |= dirty::VIEW;
             // A drawing filling with the view's background paints the new
             // one.
@@ -6978,6 +7002,15 @@ impl<M: TextEngine> Core<M> {
                 self.set_pass_position(key, pass);
                 return Ok(());
             }
+            Prop::ContextMenuFallback(fallback) => {
+                let id = self.nodes[key as usize].id;
+                if fallback {
+                    self.context_menu_fallbacks.insert(id);
+                } else {
+                    self.context_menu_fallbacks.remove(&id);
+                }
+                return Ok(());
+            }
             Prop::FollowTransition(transition) => {
                 self.set_follow_transition(key, transition);
                 return Ok(());
@@ -7416,6 +7449,13 @@ impl<M: TextEngine> Core<M> {
                 let props = node.props.get_or_insert_default();
                 if props.sheet_scroll_handoff != value {
                     props.sheet_scroll_handoff = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::ContextMenuTrigger(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.context_menu_trigger != value {
+                    props.context_menu_trigger = value;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
@@ -7977,6 +8017,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::EscapeOnly(escape_only)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.escape_only != escape_only
+                {
+                    state.escape_only = escape_only;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -8001,7 +8050,8 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_)
                     | OverlayProp::StaysOpen(_)
-                    | OverlayProp::Closing(_) => {
+                    | OverlayProp::Closing(_)
+                    | OverlayProp::EscapeOnly(_) => {
                         unreachable!()
                     }
                 });
@@ -8523,7 +8573,18 @@ impl<M: TextEngine> Core<M> {
         // is moved by the insert below, so only emit a remove when the new
         // parent has no native view.
         let parent_created = self.nodes[parent as usize].created;
-        if self.nodes[child as usize].parent != NO_KEY {
+        // A modal moving into a hidden view leaves its native place below
+        // (`hold_hidden_modal`): whether it has one to leave.
+        let old_parent = self.nodes[child as usize].parent;
+        let was_attached = old_parent != NO_KEY
+            && self.nodes[child as usize].kind == Kind::Modal
+            && self.nodes[child as usize].created
+            && self.nodes[old_parent as usize].created
+            && !self.nodes[child as usize]
+                .root
+                .as_ref()
+                .is_some_and(|r| r.held);
+        if old_parent != NO_KEY {
             self.unlink_with_mode::<IN_REORDER_BATCH>(child, !parent_created);
         }
 
@@ -8596,6 +8657,9 @@ impl<M: TextEngine> Core<M> {
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
         self.groups_changed(child, parent);
+        if !self.containers.is_empty() {
+            self.container_moved(child);
+        }
         let child_node = &self.nodes[child as usize];
         if child_node
             .classes
@@ -8675,6 +8739,14 @@ impl<M: TextEngine> Core<M> {
                 }
             {
                 self.ensure_created(child);
+                if self.hold_hidden_modal(child) {
+                    if was_attached {
+                        self.mount.push(MountItem::Remove {
+                            id: self.nodes[child as usize].id,
+                        });
+                    }
+                    return Ok(());
+                }
                 let before = match self.nodes[parent as usize].list.as_ref() {
                     // Below the sticky cells of a list in its parent's
                     // viewport, which stay on top.
@@ -8689,6 +8761,9 @@ impl<M: TextEngine> Core<M> {
                     child: self.nodes[child as usize].id,
                     before,
                 });
+                if let Some(root) = self.nodes[child as usize].root.as_mut() {
+                    root.held = false;
+                }
             }
         }
         Ok(())
@@ -8799,8 +8874,14 @@ impl<M: TextEngine> Core<M> {
                 self.layout.remove_child(parent_layout, layout);
             }
             self.needs_layout = true;
+            // A held modal's native view is off already.
+            let held = self.nodes[key as usize]
+                .root
+                .as_mut()
+                .is_some_and(|r| std::mem::take(&mut r.held));
             if emit_remove
                 && created
+                && !held
                 && self.nodes[parent as usize].created
                 && !self.nodes[key as usize].is_overlay()
             {
@@ -9046,6 +9127,81 @@ impl<M: TextEngine> Core<M> {
             key = node.parent;
         }
         false
+    }
+
+    /// Takes the native view of each dialog that is `display: none`, or is
+    /// in a view that is, off its parent, and puts it back once it shows
+    /// again (#4815). A modal is a layout root of its own that the
+    /// platforms present over the whole window as it is inserted (a
+    /// presented controller, a full-screen layer), so `display: none`
+    /// around it hides nothing of it: it would stay presented, empty once
+    /// its overlays leave, and take every touch and the screen reader's
+    /// focus. Taken off it is closed as far as the platform knows, the
+    /// state in it kept, as an overlay in a hidden view is
+    /// ([`Self::sync_overlays`]). Runs when what decides that changed
+    /// (`overlay_state.hosts_dirty`); the walk is over the live roots.
+    fn sync_hidden_modals(&mut self) {
+        for i in 0..self.roots.len() {
+            let key = self.roots[i];
+            let node = &self.nodes[key as usize];
+            let parent = node.parent;
+            if node.kind != Kind::Modal
+                || !node.created
+                || parent == NO_KEY
+                || !self.nodes[parent as usize].created
+                // A window of the app's own is no dialog in a view.
+                || self.window_ids.values().any(|(root, _)| *root == node.id)
+            {
+                continue;
+            }
+            let id = node.id;
+            let held = node.root.as_ref().is_some_and(|r| r.held);
+            let shown = self.displayed_in_tree(key);
+            if held == !shown {
+                continue;
+            }
+            if shown {
+                let pos = self.nodes[parent as usize]
+                    .children
+                    .iter()
+                    .position(|&c| c == key)
+                    .expect("child of parent");
+                let before = self.native_before_at(parent, key, pos);
+                self.mount.push(MountItem::Insert {
+                    parent: self.nodes[parent as usize].id,
+                    child: id,
+                    before,
+                });
+                // Shown again, it takes the keyboard focus as it did
+                // opening.
+                self.modals_opened.push((key, id));
+            } else {
+                self.mount.push(MountItem::Remove { id });
+                self.restoring_modal_focus = true;
+            }
+            if let Some(root) = self.nodes[key as usize].root.as_mut() {
+                root.held = !shown;
+            }
+            self.note_restructured(parent);
+        }
+    }
+
+    /// Whether `key`, made and about to be inserted natively, is a dialog
+    /// that is `display: none` or in a view that is: it waits, held, to be
+    /// presented until it shows (`sync_hidden_modals`), instead of being
+    /// presented and taken off again in one batch.
+    fn hold_hidden_modal(&mut self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        if node.kind != Kind::Modal
+            || self.window_ids.values().any(|(root, _)| *root == node.id)
+            || self.displayed_in_tree(key)
+        {
+            return false;
+        }
+        if let Some(root) = self.nodes[key as usize].root.as_mut() {
+            root.held = true;
+        }
+        true
     }
 
     /// How many views are above `key` and `key` itself (1 for a view with
@@ -9387,7 +9543,10 @@ impl<M: TextEngine> Core<M> {
         let z = self.nodes[child as usize].stack_rank();
         let in_parent = !self.nodes[child as usize].kind.is_root();
         let anchors = |n: &Node| {
-            n.created && n.layout.is_some() && !n.is_overlay() && !(in_parent && n.kind.is_root())
+            n.created
+                && n.layout.is_some()
+                && !n.is_overlay()
+                && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
         };
         if !self.nodes[parent as usize].ranked_children && z == (0, false) {
             let next = children[pos + 1..].iter().find_map(|&c| {
@@ -9725,6 +9884,9 @@ impl<M: TextEngine> Core<M> {
             let c = &self.nodes[child as usize];
             if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
                 self.ensure_created(child);
+                if self.hold_hidden_modal(child) {
+                    continue;
+                }
                 let child_id = self.nodes[child as usize].id;
                 self.mount.push(MountItem::Insert {
                     parent: id,
@@ -9746,6 +9908,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(layout) = node.layout {
             self.layout.mark_stale(layout);
         }
+        let displays_none = !self.nodes[key as usize].is_overlay()
+            && self.nodes[key as usize]
+                .layout
+                .is_some_and(|l| self.layout.style(l).display == taffy::Display::None);
         let node = &mut self.nodes[key as usize];
         // A list in its parent's viewport is a plain view clipping its
         // cells (`Node::mounted_view_style`), with no scroll view's config.
@@ -9759,6 +9925,7 @@ impl<M: TextEngine> Core<M> {
             || parent_list
             || node.spare
             || node.hidden_in_text
+            || displays_none
         {
             flags |= dirty::VIEW;
         }
@@ -12418,26 +12585,9 @@ impl<M: TextEngine> Core<M> {
                     .parent(layout)
                     .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let ratio = self.frame_ratio();
-        // Nothing in the subtree was laid out anew and its origin moved by
-        // whole device pixels (or not at all), its edges as they were: every
-        // frame in it, relative to its parent, rounds as it did. A scroll
-        // that moves a table's rows walks the rows' origin, not each cell.
-        if !self.layout.stale(layout)
-            && !node.escapes
-            && !node.is_overlay()
-            && !node.decoration
-            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
-            && node.emitted.is_some_and(|(at, r)| {
-                let moved = |a: f32, b: f32, ratio: f32| {
-                    let d = (a - b) * ratio;
-                    d == d.round()
-                };
-                r == ratio
-                    && at.back == origin.back
-                    && moved(origin.at.x, at.at.x, ratio.width)
-                    && moved(origin.at.y, at.at.y, ratio.height)
-            })
-        {
+        // A scroll that moves a table's rows walks the rows' origin, not
+        // each cell.
+        if self.frames_stand(key, layout, origin, ratio) {
             self.nodes[key as usize].emitted = Some((origin, ratio));
             return;
         }
@@ -12557,6 +12707,39 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
         node.emitted = Some((origin, ratio));
+    }
+
+    /// Whether the frames of `key`'s subtree, last emitted from where its
+    /// containing block was then ([`Node::emitted`]), stand now that it is
+    /// at `origin`: nothing in the subtree was laid out anew and its origin
+    /// moved by whole device pixels (or not at all), its edges as they
+    /// were, so every frame in it, relative to its parent, rounds as it
+    /// did. Not when a view in it is placed in a containing block above it,
+    /// when it is an overlay or a scroll view's bar (placed on their own),
+    /// or when its parent mirrors it (right to left).
+    fn frames_stand(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+    ) -> bool {
+        let node = &self.nodes[key as usize];
+        !self.layout.stale(layout)
+            && !node.escapes
+            && !node.is_overlay()
+            && !node.decoration
+            && !self.nodes.get(node.parent as usize).is_some_and(|p| p.rtl)
+            && node.emitted.is_some_and(|(at, r)| {
+                let moved = |a: f32, b: f32, ratio: f32| {
+                    let d = (a - b) * ratio;
+                    d == d.round()
+                };
+                r == ratio
+                    && at.back == origin.back
+                    && moved(origin.at.x, at.at.x, ratio.width)
+                    && moved(origin.at.y, at.at.y, ratio.height)
+            })
     }
 
     /// In a terminal, mounts node `key` without the borders its layout
@@ -14033,8 +14216,8 @@ fn estimate_text(
         lines = lines.min(text.max_lines);
     }
     let height = match line {
-        // As the engine rounds a measurement (`measure_text`): a line of
-        // the height it set measures that height.
+        // As `measure_text` keeps a measured height: a line of the height
+        // it set measures that height.
         Some(line) => line * lines as f32,
         None => Points((lines as f32 * approx).ceil()),
     };
@@ -14075,9 +14258,7 @@ fn line_height<M: TextEngine>(
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
     let size = Size::new(Points::ZERO, height);
-    let line = cache
-        .on_cells(size)
-        .map_or_else(|| ceil_to_pixel(height, cache.pixel_ratio()), |s| s.height);
+    let line = cache.on_cells(size).map_or(height, |s| s.height);
     cache.learn_line(span.style, text.paragraph_strut, line);
     Some(line)
 }
@@ -14500,14 +14681,18 @@ fn measure_text<M: TextEngine>(
             let prepared = cx
                 .prepared
                 .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
-            // Round up so rendering never truncates the last glyph, to a
-            // device pixel: to a whole point the box grows past the text by
-            // up to a point, all of it below the last line.
+            // Round the width up to a device pixel so the text is never
+            // laid out narrower than it measured (and wraps).
             let ratio = cache.pixel_ratio();
             let on_pixels = |size: Size<Points>| {
-                cache
-                    .on_cells(size)
-                    .unwrap_or_else(|| size.map(|v| ceil_to_pixel(v, ratio)))
+                cache.on_cells(size).unwrap_or_else(|| {
+                    // Only the width: a wider text box keeps the last
+                    // glyph on its line. The height stays exact, so a
+                    // fractional line height stacks as a View of that
+                    // height does, snapped once by layout rounding
+                    // instead of a pixel up per label (#4717).
+                    Size::new(ceil_to_pixel(size.width, ratio), size.height)
+                })
             };
             // Growing: measured a little wider, the next widths are known
             // too, unless a line takes another word by then.

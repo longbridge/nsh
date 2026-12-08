@@ -1274,6 +1274,47 @@ mount(() => (
 void detached;
 "#;
 
+const MEASURE_IN_SEQUENCE: &str = r#"import { mount, signal, View, Text, type ViewRef } from "nsh";
+
+const shown = signal("waiting");
+const boxes: ViewRef[] = [];
+setTimeout(async () => {
+  let answered = 0;
+  for (let i = 0; i < 40; i++) {
+    if (await boxes[0].measure()) answered++;
+  }
+  const all = await Promise.all(boxes.map((b) => b.measure()));
+  shown.set(`sequence ${answered} all ${all.filter((m) => m).length}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Text>{shown()}</Text>
+    {[0, 1, 2, 3, 4].map((i) => (
+      <View ref={(n: ViewRef) => (boxes[i] = n)} style={{ width: 30, height: 16 }} />
+    ))}
+  </View>
+));
+"#;
+
+/// `ref.measure()` awaited one after another in an otherwise idle app
+/// answers every call: an answer that queues the next call past a turn's
+/// rounds runs in a turn of its own, without waiting for another event
+/// (#4762). Awaiting them all at once still answers in one go.
+#[test]
+fn measure_awaited_in_sequence_answers_every_call() {
+    let (_engine, rx) = start(MEASURE_IN_SEQUENCE);
+    let batches = until(&rx, |batch| {
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("sequence ")),
+        )
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, "sequence 40 all 5")),
+        "the calls were not all answered"
+    );
+}
+
 /// `ref.measure()` answers after layout, with the frame in the parent and
 /// the position in the root view, following the scroll view's offset.
 #[test]
@@ -3520,6 +3561,46 @@ fn a_base_button_has_behavior_and_no_look() {
         selected.accessibility.state.selected,
         "selected follows the app"
     );
+}
+
+const BASE_PLATFORM_HOST_PROPS: &str = r#"import { mount, Text } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <Button testID="save" android={{ ripple: { borderless: true } }}>
+    <Text>Save</Text>
+  </Button>
+));
+"#;
+
+/// A component's host takes the platform-only props of a view: a `Button`
+/// ripples on Android and is left as it was elsewhere.
+#[test]
+fn a_component_host_takes_the_platform_props_of_a_view() {
+    let ripple = |os| {
+        let (_engine, rx) = start_in(
+            BASE_PLATFORM_HOST_PROPS,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some("save") => {
+                    Some(props.ripple)
+                }
+                _ => None,
+            })
+            .expect("the button's view")
+    };
+    assert!(ripple(nsh_engine::Os::Android).is_some_and(|r| r.borderless));
+    assert!(ripple(nsh_engine::Os::Ios).is_none());
 }
 
 const BASE_ACCESSIBILITY_HOST_PROPS: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
@@ -7400,9 +7481,9 @@ function App() {
   return (
     <TabBar
       items={[
-        { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
-        { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
+        { title: "Records", icon: "list.bullet", selectedIcon: "list.bullet.circle.fill" },
+        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, selectedIcon: <Icon symbol="chart.bar.fill" svg="<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>" />, badge: "3" },
+        { title: "Search", icon: <Icon symbol="magnifyingglass" />, selectedIcon: <Icon svg="<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>" /> },
         { title: "Brain", badge: "" },
       ]}
       selectedIndex={selected()}
@@ -7420,7 +7501,8 @@ fn is_tab_bar(item: &MountItem) -> bool {
 }
 
 /// `nsh/mobile`'s `TabBar` is the system's component on iOS and Android,
-/// given the tabs as the app wrote them, including SVG icons and badges.
+/// given the tabs as the app wrote them, including SVG icons, selected
+/// icons and badges; a tab without a selected icon sends none.
 #[test]
 fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
     use nsh_core::platform::Os;
@@ -7450,14 +7532,78 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
         assert_eq!(
             value("items"),
             Some(serde_json::json!([
-                { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
-                { "title": "Search", "icon": "magnifyingglass" },
+                { "title": "Records", "icon": "list.bullet", "selectedIcon": "list.bullet.circle.fill" },
+                {
+                    "title": "Stats",
+                    "icon": "chart.bar",
+                    "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>",
+                    "selectedIcon": "chart.bar.fill",
+                    "selectedSvg": "<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>",
+                    "badge": "3",
+                },
+                {
+                    "title": "Search",
+                    "icon": "magnifyingglass",
+                    "selectedSvg": "<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>",
+                },
                 { "title": "Brain", "badge": "" },
             ])),
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+    }
+}
+
+/// Choosing a tab sends the bar only its new `selectedIndex`: the tabs,
+/// whose selected icons the bar swaps in itself, are not sent again, so the
+/// platforms keep their items.
+#[test]
+fn choosing_a_tab_sends_only_the_selection() {
+    use nsh_core::platform::Os;
+
+    let props_named = |batches: &[MountBatch], key: &str| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ComponentProps { props, .. } => Some(props),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(name, _)| &**name == key)
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>()
+    };
+    for os in [Os::Ios, Os::Android] {
+        let (engine, rx) = start_in(
+            TAB_BAR,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        engine.control().dispatch_event(
+            bar,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: "change".into(),
+                data: serde_json::json!(1),
+            },
+        );
+        let updates = until(&rx, |batch| {
+            props_named(std::slice::from_ref(batch), "selectedIndex")
+                == [Some(serde_json::json!(1))]
+        });
+        assert!(props_named(&updates, "items").is_empty(), "{os:?}");
     }
 }
 

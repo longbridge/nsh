@@ -674,7 +674,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   pause), as on Linux, not from the last two events.
 - **Images** with `fadeDuration` fade in linearly, and only when they had to load (not from the cache).
 - **Reduced motion** (`prefers-reduced-motion`): no layout animations, style transitions or keyframes (root class
-  `nsh-reduce`), pages fade.
+  `nsh-reduce`), and the drawn scroll bar shows and hides without its fade; pages fade.
 
 A split bundle's chunks (`native-pipeline.md`) are ES modules the browser imports itself: the app realm's import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
@@ -972,7 +972,18 @@ browsers' touches into what phones report:
   as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
   the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
-  to the first entry. Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
+  to the first entry. Those steps (`stepHistory`) wait while the page is leaving for another document, since a
+  traversal asked for after that navigation started cancels it (a host page sends the page elsewhere as the app closes
+  a dialog): from the navigation's `navigate` event (Navigation API; not a download, a link to a scheme another app
+  takes such as `mailto:` or `tel:`, nor one the page cancels) the entry they go to is kept (`owedTo`) and their
+  `popstate` stays counted. They are taken when the page shows again from the back / forward cache, or when the user
+  presses or types on it: a navigation that ends without leaving (a 204, a downloaded response) has no event, so the
+  next press or key ends the wait whether or not a step waits. Entries for pages that come meanwhile are pushed once
+  the step lands. A traversal of the user's meanwhile cancels the navigation: its `popstate` is the steps' when it
+  lands on their entry, the rest goes after it when it lands above (`settleStep`); the player's own steps still on
+  their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
+  press. Without the Navigation API the steps go at once.
+  Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
@@ -1059,6 +1070,16 @@ browsers' touches into what phones report:
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
+- **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
+  include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
+  `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
+  page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
+  Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
+  yields no acceptable link (comment-only, `javascript:`, `ftp:`), no `onFileDrop` fires and an entered destination
+  hears `onFileDragLeave`. `browser/events.rs` carries `links` on every file drag/drop event and prepends `uris`'
+  name-derived MIME types before `files`' types on `FileContents`, matching `nsh-js`.
 - **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
   CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
   and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show
@@ -1246,9 +1267,11 @@ browser's margins, fonts, colors, underlines and list markers off those tags, so
 link gets `href` and is not draggable; a plain click on it stays the app's (`Link`'s press; the root's `click`
 listener prevents the browser's navigation), a click with a modifier key or the middle button opens `href` as the
 browser does and starts no press (`pointerDown`: the link does not open it again, nor hear `onOpen` or `onPress`),
-and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view
-in it listens for `onContextMenu` (`contextMenu`, where the runtime otherwise prevents the browser's menu). The other
-backends store `web_element` and draw nothing differently.
+and a context menu on it is the browser's (open in a new tab, copy the link) unless the link or a view in it listens
+for `onContextMenu`, or it is inside an enabled `ContextMenu`'s trigger, which takes it as the other backends do (the
+trigger carries `ViewProps::context_menu_trigger`, `contextMenuTrigger`, which `nsh-base` sets on the web only); a
+plain view's or a page's `onContextMenu` around the link leaves it to the browser (`contextMenu`). Shift+F10 and the
+Menu key on a focused link follow the same rule. The other backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
@@ -1262,7 +1285,8 @@ first element the stop (`linkStops`); a span drawing one is read as a link. The 
 (`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
 again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
-middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
+middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
+the text is inside a `ContextMenu`'s trigger, as for a `Link`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the

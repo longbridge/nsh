@@ -115,7 +115,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   (it clips or is masked, or has no children), else only its children, each culled the same way, so a long list in a box that does
   not clip draws only its rows in sight. Transforms are CSS-like 4x4 matrices
   (`geom.rs`); affine ones are Direct2D's 3x2 world transform, projective ones (perspective) draw the subtree into an
-  offscreen bitmap mapped with `DrawBitmap`'s perspective transform. Units are points: the device context's DPI is
+  offscreen bitmap mapped with `DrawBitmap`'s perspective transform. While a dense subtree undergoes a pure 2D
+  translation (`render/motion_cache.rs`, "Motion-scoped subtree cache", below), its interior is cached in a transient `ID2D1Bitmap1` (`D2D1_ALPHA_MODE_IGNORE`
+  over an opaque ground so ClearType and fractional HiDPI alignment stay exact) and blitted with `DrawBitmap` until the
+  motion settles, a 2-miss child-animation guard bypasses it, or the window hides/trims, keeping idle VRAM at zero.
+  Units are points: the device context's DPI is
   the window's (the process is per-monitor DPI aware, v2).
 - **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and
   posts one `WM_NSH_WAKE` to the window, and the main thread applies every queued batch in order (`surface.rs`,
@@ -142,8 +146,9 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   is presented, and a stretched last frame would move everything by part of a pixel on each step of a resize. The last
   frame stays where it is, and DWM shows the window's redirection surface past it, which `WM_SIZE` fills with the
   window's background before it waits for the layout (`window::fill`; DWM never shows a window swap chain's own
-  background color). Growing a normal frameless app window by its edge prepares and presents a frame for the
-  proposed client size in `WM_SIZING`. `WM_SIZE` reuses it when the actual size and DPI match.
+  background color). Growing a normal app window with a custom caption prepares and presents a frame for the
+  proposed client size in `WM_SIZING`. For a hidden title bar, NSH subtracts the system frame from the proposed
+  outer size. `WM_SIZE` reuses the frame when the actual client size and DPI match.
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).
@@ -230,14 +235,17 @@ when the pixel scale changes.
 
 - **The window's shortcuts** (`Surface::shortcuts`, wherever the focus is): the standalone app's F11 (`app.rs`: full
   screen on the window's monitor, `window::toggle_full_screen`; an embedded `AppView` has none) and the dev host's
-  Ctrl+R and F5 (`dev.rs`). Alt+F4 is `DefWindowProc`'s.
+  Ctrl+R and F5 (`dev.rs`). F11 acts on the window the key went to and no other (`app_window::full_screen_target`); in
+  one that cannot go full screen (`full_screen_eligible`: a dialog, panel or popup the app did not make resizable and
+  maximizable, a window a modal one disabled) it goes on down this list. Alt+F4 is `DefWindowProc`'s.
 - **Dialogs** (`system.rs`): Tab and the arrows between their buttons, Return / Space, Escape.
 - **The app's shortcuts** (`nsh`'s `keymap`, `keymap.rs`; see "App shortcuts" below), then **the focused custom
   view's raw keys** (`keyboard.rs`; see "Hardware keys on custom views" below): its `KeyDown` is dispatched whatever
   its capture rules say, and a `capture_keys` rule of the view or its enabled ancestors consumes the key before
   everything after this. A consumed key was taken out of `TranslateMessage` before the loop translated it, so it
   made no characters.
-- **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted).
+- **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted; the full screen item's, F11 by
+  default, only in a window that can go full screen, as above).
 - **The focused field** (`text_input.rs`): arrows (Ctrl: by word; Alt+Left / Right are left for navigation), Home /
   End (Ctrl: the text's edges), Up / Down and Page Up / Down in a multiline field, Backspace / Delete (Ctrl: a word),
   Ctrl+A / C / X / V / Z / Y, Ctrl+Shift+Z, Ctrl+Insert / Shift+Insert / Shift+Delete. Return does what
@@ -458,6 +466,75 @@ change a pixel, and ask for the cached damage of the slots that changed when the
 `DamageScan` scans otherwise); views without content of their own push no clip, and views out of sight are not drawn,
 under any clipping ancestor.
 
+### Motion-scoped subtree cache
+
+While a qualifying subtree undergoes a pure 2D translation — a style `transform` transition touching only `TranslateX` /
+`TranslateY` with non-transform style fields equal, a same-size layout frame move, a vertical-shift (`Bounce`)
+keyframe (`nsh_core::transition::Live::pure_translation`, doc-hidden internal plumbing), or an imperative `Animator`
+pure-2D translation (`anim_translating > 0`) under a pure-translation `world` matrix — `render/motion_cache.rs`
+(`try_draw_cached`) rasterizes its interior once into a transient `ID2D1Bitmap1` and blits it with a single
+whole-pixel `DrawBitmap` call on subsequent frames of that motion. A view enters the cache only when drawn directly to
+a window (`cx.window.is_some()`, `!cx.offscreen`, `!cx.capturing_motion_cache`), with no enclosing layer, flatten, or
+clip path (`!flatten_self && !layered && !has_clip_path`), a complexity floor checked on capture miss
+(`MIN_DESCENDANTS = 16` visible descendants, or `MIN_CANVAS_DESCENDANTS = 4` when a `<Canvas>` is present), and
+physical dimensions in `64..=8192` px (`MIN_SIDE_PX..=MAX_SIDE_PX`) within `MAX_SINGLE_LAYER_BYTES` (48 MiB).
+`scan_subtree` excludes subtrees holding unclipped native items (`state.has_unclipped_natives()`, such as child
+`HWND`s), DirectComposition visuals (`item.composed()`), an input with an active IME composition
+(`text_input::is_composing`), `windows_backdrop`, non-`Normal` `blend_mode`, visible `backdrop_filters`,
+backdrop-reading shaders (`Surface.backdrop_readers`), or non-affine descendant transforms; on an opaque target
+outside translucent layers, caching is also declined when no uniform opaque ground can be resolved and the subtree
+contains text or inputs, so DirectWrite never degrades ClearType to grayscale in a premultiplied bitmap.
+
+Each `Node` (`view.rs`) splits its monotonic stamp into `changes` and `content_changes`, paired with `cached_painted`
+(the view's last blitted window rectangle while cached). Pure 2D translation ticks call
+`NshView::moved_translation_only`, which stamps `changes` on `self` and strict ancestors but `content_changes` only on
+strict ancestors, letting `self` validate a cache hit in O(1) against `(surface_key, id)`, `view.ptr_id()`,
+`content_changes`, `cx.whole_change`, scale, theme, `gfx::generation()`, and (for Tier-3 ancestor/window grounds)
+re-validated ground and earlier-sibling overlap along the swept motion bounds. Every dynamic change inside the
+subtree — descendant restyle or layout, `unparent` and cross-root `insert_before`, focused windowless input caret
+blinks (`text_input::blink::tick` → `toggle_caret_phase` → `view.changed()`), IME composition start/edit, child
+transitions or keyframes such as `Spin` (`transition::tick` / `animation::write`), async `<Image>` / placeholder /
+`<Canvas>` decode, fade, or GIF/WebP frame (`image::loaded`, `fade_tick`, `step`, `canvas` `load_bitmap`), and inner
+`<Scroll>` offsets, indicators, or sticky cells (`scroll::Host::{moved, relayout, redraw}`, `pin_sticky`) — stamps
+`content_changes` up to the root and unions any ancestor's `cached_painted` into the damage rect so partial frames
+never leave stale pixels even if the sliding parent stays stationary. Two mid-motion content misses
+(`THRASH_LIMIT = 2`) free the bitmap immediately and mark the entry bypassed for the rest of that motion so a
+continuously animating child does not thrash offscreen captures.
+
+To preserve ClearType and 1 px hairlines across 100–200% fractional DPI, `resolve_opaque_ground` picks a uniform
+opaque background via three tiers — `SelfView` opaque `background_color`, a full-bleed solid opaque direct `Child`, or
+the nearest uniform opaque `Ancestor` / `Window` clear color with no overlapping earlier siblings along the swept
+motion bounds (capped at `MAX_SIBLING_SCAN_NODES = 64` nodes per check) — so the bitmap uses `D2D1_ALPHA_MODE_IGNORE`.
+`phase_locked_geometry` anchors capture coordinates to the resting target's physical pixel grid
+(`world_translation + target_delta`), and hits blit under an identity transform with `DrawBitmap` and
+`D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR` (never `DrawImage`, which inserts `CLSID_D2D1DpiCompensation` at non-96
+DPI), keeping outer shadows before the blit, rounded/edge-AA clips around it, and borders after it. Blits outside
+`cx.damage` are culled while still replaying translated hosted item rects into `cx.drawn`, updating `painted` /
+`cached_painted`, and calling `text_input::follow_focused_in` so a focused RichEdit field's client origin and IME
+candidate placement track the live translated position.
+
+Cached bitmaps live in a thread-local table (`MOTION_CACHES`) bounded to `MAX_MOTION_CACHE_BYTES` (64 MiB) with LRU
+eviction (`make_room`); an entry that cannot fit falls back to direct drawing. Idle VRAM stays at zero: entries are
+freed on transition or `Animator` settle (`transition::tick` / `frame_changed` / `style_changed` / `deleted`,
+`animation::write`, `Surface::write_animations`), detach or ancestor unparent (`clear_subtree_motion_caches`),
+off-screen or hidden cull in `render.rs`, window hide/minimize (`Surface::release_surface`,
+`app_window::release_surface`), `Surface::drop`, `gfx::trim`, and device loss (`gfx::clear_device_caches`).
+
+Always-on DirectComposition visuals per view were not used: they hold persistent backing surfaces while idle,
+complicate rounded clips, outer shadows, and sibling z-ordering, and still require explicit ClearType surface
+handling. Premultiplied-alpha bitmaps with grayscale text fallback were rejected because DirectWrite visibly shifts
+ClearType stem weight at slide start and settle, and `DrawImage` / linear filtering was rejected for DPI-compensation
+blur on hairlines. The `render.rs` fixtures (`translating_subtree_caches_and_skips_descendant_draws`,
+`translating_translucent_text_subtree_does_not_degrade_cleartype`,
+`translating_subtree_preserves_cleartype_at_fractional_hidpi_and_ancestor_bg`,
+`mid_slide_child_restyle_and_unparent_never_leave_stale_pixels`, `mid_slide_focused_input_caret_blink_invalidates_motion_cache`,
+`mid_slide_child_spinner_keyframes_invalidates_and_trips_thrash_guard`,
+`mid_slide_async_image_decode_invalidates_motion_cache`, `mid_slide_inner_scroll_invalidates_motion_cache`,
+`continuous_child_animation_trips_thrash_guard_and_frees_vram`, and
+`motion_cache_frees_vram_on_settle_minimize_detach_and_trim`) compare partial cached frames against whole and uncached
+direct frames pixel for pixel; `examples/bench/push-sidebar` benchmarks dual push sidebars sliding a 2,016-cell
+(8,064-text-run) grid under `--fps --release`.
+
 ### Frame pacing
 
 Every swap chain (a window's, a transparent window's composed one, a `Window.open` window's) has a frame latency
@@ -555,6 +632,10 @@ window maximizes they still are its normal frame's, so a maximized window's are
 its rectangle within the work area. A normal rectangle (`rcNormalPosition`, the
 placement's bounds) takes the margins measured the last time the window was in
 the normal mode (`window::normal_margins`), else the system frame's.
+For a frameless window, NSH fits the maximized outer rectangle to the target
+work area and the invisible resize border in `WM_WINDOWPOSCHANGING`, after
+Windows has resolved the target monitor. `WM_NCCALCSIZE` removes that border
+from the client area.
 `WindowRef.setBounds`, `center`, `setPlacement` and an opening `defaultPosition`
 place that visible frame: the window's rectangle is it grown by the margins.
 `WindowRef.setBounds` merges supplied fields with those bounds and uses
@@ -599,6 +680,12 @@ bottom visual of the tree, below web views and their layers, and frames clear
 to transparent instead of the window background. Web views reuse that
 composition, and only such a window shows `windows={{ backdrop }}` (Architecture). Example: `cargo run -p nsh-platform-windows --example transparent`.
 
+`run_app` also makes the main window composed (with its frame) wherever the system
+draws backdrops (Windows 11 22H2, build 22621, and later), and in a development host:
+a `<Window id="main" backdrop>` arrives after the window is made, and only a window
+being made can drop its redirection bitmap. Until a backdrop comes it draws its opaque
+background (`Surface::transparent`).
+
 ## Local file drops
 
 Views listening to `onFileDrop` register an OLE `IDropTarget` for their surface
@@ -607,15 +694,30 @@ features (`OleInitialize`); the standalone runner already does so. Registration
 ends when the last destination disappears or the surface stops.
 
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
-for `onFileDragEnter`. Moves between destinations reuse it. Enter and
-over callbacks convert screen pixels to client points and use retained view hit
-testing, stopping at a modal root. Eligible targets advertise Copy. Drop reads
-the local file list in native order and converts absolute paths to escaped file
-URLs, then releases the storage medium with `ReleaseStgMedium`; the drop
-event carries the drop point converted as the over callbacks do (client
-points, `pagePosition`, `EventPayload::FileDropAt`). Leave, drop,
-disablement and deletion clear the active destination. Applications decide what
-to do with the URLs; receiving a drop does not itself open or transfer a file.
+for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
+to render at entry and reporting no URL while `CF_HDROP` is offered. Moves
+between destinations reuse the retained offer. When `CF_HDROP` is not offered
+at entry, or yields no local file at drop, `DragEnter` and `Drop` read
+`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) and fall
+back to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
+bounded to `MAX_URL_LEN` characters plus NUL and filtered through
+`nsh_core::platform::web_link` (only absolute `http:`/`https:` URLs with a
+host; plain-text formats are ignored and an unreadable or rejected URL does not
+accept the drag). The URL format carries no per-item association with
+`CF_HDROP`, so a drag with local files delivers only the files (covering a
+browser dragging an image as a temporary file plus its URL); NSH does not read
+`FILEDESCRIPTOR`/`FILECONTENTS` on Windows, so an image a browser offers only
+as file contents plus its URL arrives as its link. Enter and over callbacks
+convert screen pixels to client points and use retained view hit testing,
+stopping at a modal root. Eligible targets advertise Copy for either files or a
+web link. Drop reads the local file list in native order and converts absolute
+paths to escaped file URLs, or reads the web link, releasing the storage medium
+with `ReleaseStgMedium`; local-only drags keep `EventPayload::FileDrop` /
+`EventPayload::FileDropAt`, while drags with links send
+`EventPayload::FileContents` with `links` (and `pagePosition` on drop). Leave,
+drop, disablement and deletion clear the active destination. Applications
+decide what to do with the URLs; receiving a drop does not itself open or
+transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories

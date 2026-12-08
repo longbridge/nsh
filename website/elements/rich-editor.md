@@ -227,10 +227,10 @@ editor inserts nothing for them and keeps its selection, where the app inserts w
 images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
 their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. Set `pasteMaxSize` in bytes to limit which
 files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
-On the desktops, files dragged from another application onto
-the editor call its `onFileDrop` with `{ uris, mimeTypes }`, as a [view's file drops](./view.md#desktop-file-drops)
+On the desktops, files or web links dragged from another application onto
+the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
-`onFileDrop` the editor leaves dropped files to the view around it that listens.
+`onFileDrop` the editor leaves dropped files and links to the view around it that listens.
 
 Text dragged onto the editor from another app or another view goes in where it is let go: the caret moves there and
 the text goes in as a paste of it would (with its HTML when the drag has some, through `transformPasted` and
@@ -240,7 +240,7 @@ the text goes in as a paste of it would (with its HTML when the drag has some, t
 <RichEditor
   editor={editor}
   onPasteFiles={({ paste }) => attach(paste.files)}
-  onFileDrop={({ uris, mimeTypes }) => attachFiles(uris, mimeTypes)}
+  onFileDrop={({ uris, mimeTypes, links }) => attachFiles(uris, mimeTypes, links)}
 />
 ```
 
@@ -683,6 +683,41 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // then dragTo(point) whil
 - The plugins of `createRichEditor`'s own `plugins` come after the extensions' and the keymap; a plugin whose keys must come first (a suggestion's Enter) is an extension with a high `priority`.
 - `pageNodeRect(pos)` and `posAtPageCoords(point)` answer in page points, the coordinates of `Overlay`'s `anchor` and of pointer events, so a handle sits in the editor's margin as an overlay that follows the block.
 - `dragBlock(pos, point)`, `dragTo(point)` and `endDrag()` move a block with the pointer: the drop line follows it and the drop is one undo step. A handle that also opens a menu on a tap claims the pointer only once it has moved (`onMoveShouldSetResponder`), so the tap keeps its `onPress`; a `Button` takes its own presses and passes the drag no responder.
+
+## Details
+
+`Details` brings a block that folds away: a summary line, and content that is not drawn while it
+is closed (`<details><summary>`, like Notion's toggles). It is not part of `StarterKit`; add it
+yourself:
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { open: true },
+  content: [
+    { type: "detailsSummary", content: [{ type: "text", text: "More" }] },
+    {
+      type: "detailsContent",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "Inside" }] }],
+    },
+  ],
+}));
+```
+
+Three nodes, as Tiptap's Details has them: `details` holds `detailsSummary` (the line, inline
+content edited in place, marks and undo like any text) and `detailsContent` (the blocks it hides,
+a `<div>`).
+
+`open` (default `true`) is the state a block is first drawn in: it reads the document's
+(`<details open>`) and the view keeps the fold from there. A press on the marker, the triangle
+before the summary, opens or closes it. The fold is the view's, not an edit: it is not an undo
+step, does not mark the document changed, and a read-only editor folds too. What a closed block
+does not draw it does not take the caret into — a caret inside one goes to the end of its summary
+line, and a key that would step into it stops at the summary.
 
 ## Tables
 

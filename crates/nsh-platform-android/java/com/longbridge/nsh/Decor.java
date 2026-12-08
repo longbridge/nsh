@@ -168,6 +168,7 @@ final class Decor extends Drawable {
     private final Path inner = new Path();
     private final Path side = new Path();
     private final RectF rect = new RectF();
+    private final RectF borderInner = new RectF();
     private final float[] corners = new float[8];
 
     /** True if an outer box shadow draws outside the box. */
@@ -191,12 +192,15 @@ final class Decor extends Drawable {
 
     /**
      * Whether this decoration draws at most one non-overlapping primitive (only a
-     * solid fill, or only a uniform border, with no gradients, shadows, outline,
+     * solid fill, a single gradient, or only a uniform border, with no shadows, outline,
      * mask, or backdrop): alpha can apply directly without an offscreen layer.
      */
     boolean hasSingleDecoration() {
-        if (gradients.length > 0 || backdrop != null || masks.length > 0 || boxShadows.length > 0 || outlineWidth > 0) {
+        if (backdrop != null || masks.length > 0 || boxShadows.length > 0 || outlineWidth > 0) {
             return false;
+        }
+        if (gradients.length > 0) {
+            return gradients.length == 1 && Color.alpha(fill) == 0 && !hasBorder();
         }
         if (Color.alpha(fill) > 0 && hasBorder()) return false;
         return !hasBorder() || uniformBorder();
@@ -598,6 +602,11 @@ final class Decor extends Drawable {
                     return value.getByteCount();
                 }
             };
+
+    /** Drops the shadow bitmaps ({@link Caches}): the next draw of each box bakes its own again. */
+    static void clearCaches() {
+        SHADOWS.evictAll();
+    }
 
     /**
      * The outer or inset shadows of `b`, drawn in software into a bitmap of
@@ -1114,7 +1123,18 @@ final class Decor extends Drawable {
         }
         // Sides differ: fill the ring between the outer and inner edges, each
         // color within its sides' parts of the box.
-        ring(b);
+        float width = borderWidths[0];
+        boolean circularRing = Build.VERSION.SDK_INT >= 29 && borderStyle == 0 && uniformRadius()
+                && width > 0 && borderWidths[1] == width && borderWidths[2] == width && borderWidths[3] == width
+                && b.width() > 2 * width && b.height() > 2 * width;
+        float radius = 0;
+        if (circularRing) {
+            radius = fit(b)[0];
+            rect.set(b);
+            borderInner.set(b.left + width, b.top + width, b.right - width, b.bottom - width);
+        } else {
+            ring(b);
+        }
         paint.setStyle(Paint.Style.FILL);
         int done = 0;
         for (int i = 0; i < 4; i++) {
@@ -1135,14 +1155,18 @@ final class Decor extends Drawable {
                 if (borderWidths[j] > 0) whole = false;
             }
             paint.setColor(borderColors[i]);
-            if (whole) {
-                canvas.drawPath(path, paint);
-                continue;
+            if (!whole) {
+                canvas.save();
+                canvas.clipPath(side);
             }
-            canvas.save();
-            canvas.clipPath(side);
-            canvas.drawPath(path, paint);
-            canvas.restore();
+            if (circularRing) {
+                // Keep the same diagonal joins; only the outer-minus-inner shape changes.
+                float innerRadius = Math.max(0, radius - width);
+                canvas.drawDoubleRoundRect(rect, radius, radius, borderInner, innerRadius, innerRadius, paint);
+            } else {
+                canvas.drawPath(path, paint);
+            }
+            if (!whole) canvas.restore();
         }
     }
 

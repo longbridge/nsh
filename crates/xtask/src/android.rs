@@ -29,6 +29,20 @@ pub(crate) struct Sdk {
     pub(crate) build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -36,13 +50,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: set ANDROID_HOME")?;
         let ndk = match env::var_os("ANDROID_NDK_HOME") {
@@ -75,6 +83,22 @@ impl Sdk {
         };
         self.ndk.join("toolchains/llvm/prebuilt").join(host)
     }
+}
+
+/// The directory of the NDK's own libclang (for bindgen's `LIBCLANG_PATH`),
+/// when the NDK carries one: in `bin` on Windows, in `lib` elsewhere.
+fn ndk_libclang_dir(toolchain: &Path) -> Option<PathBuf> {
+    let library = if cfg!(windows) {
+        "libclang.dll"
+    } else if cfg!(target_os = "macos") {
+        "libclang.dylib"
+    } else {
+        "libclang.so"
+    };
+    ["bin", "lib"]
+        .into_iter()
+        .map(|dir| toolchain.join(dir))
+        .find(|dir| dir.join(library).exists())
 }
 
 /// The highest version-named subdirectory of `dir`.
@@ -278,16 +302,10 @@ fn ndk_cargo(sdk: &Sdk, triple: &str, subcommand: &str) -> Command {
         );
     // The C dependencies' bindgen runs against the NDK's own libclang,
     // rather than against whichever libclang the machine answers with
-    // first — but newer NDKs ship no libclang at all (r27 dropped it),
-    // and setting LIBCLANG_PATH cuts clang-sys's own discovery off. Only
-    // point it here when this NDK actually carries the library.
-    let ndk_libclang = bin.join(if cfg!(windows) {
-        "libclang.dll"
-    } else {
-        "libclang.so"
-    });
-    if ndk_libclang.exists() {
-        cmd.env("LIBCLANG_PATH", &bin);
+    // first. Setting LIBCLANG_PATH cuts clang-sys's own discovery off, so
+    // only point it here when this NDK actually carries the library.
+    if let Some(dir) = ndk_libclang_dir(&toolchain) {
+        cmd.env("LIBCLANG_PATH", dir);
     }
     // bindgen splits this variable like a shell: quoted, with forward slashes,
     // so that the backslashes and spaces of a Windows path survive.

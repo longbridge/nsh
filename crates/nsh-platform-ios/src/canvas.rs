@@ -609,19 +609,44 @@ impl<'a> Replay<'a> {
 
     /// Alpha, blend mode and shadow of the current state, for one draw.
     fn compositing(&self) {
+        self.compositing_with(None);
+    }
+
+    /// [`Self::compositing`], the shadow drawn at once from the cached
+    /// image of `fill`'s (a path in the view's space and its rule) when it
+    /// can be ([`nsh_platform_apple::canvas_shadow`]): a solid fill, drawn
+    /// over (or added to) what is there.
+    fn compositing_with(&self, fill: Option<(&CGPath, FillRule)>) {
         let c = self.cx();
         let s = &self.state;
         CGContext::set_alpha(c, s.alpha);
         CGContext::set_blend_mode(c, blend(s.composite));
         let (color, blur, x, y) = s.shadow;
         if self.shadowed() {
-            let color = crate::text::cg_color(color);
+            let cg = crate::text::cg_color(color);
             // Shadow offsets and blurs are in the context's base space, which
-            // no transform reaches: taken there from the canvas's space.
+            // no transform reaches: taken there from the view's space.
             let m = self.base;
             let offset = CGSize::new(m.a * x + m.c * y, m.b * x + m.d * y);
             let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
-            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&color));
+            if let (Some((path, rule)), Some(cx), Some(shape)) = (fill, c, self.color(&s.fill))
+                && blur > 0.0
+                && matches!(s.composite, Composite::SourceOver | Composite::Lighter)
+                && nsh_platform_apple::canvas_shadow::fill_shadow(
+                    cx,
+                    path,
+                    m,
+                    rule == FillRule::EvenOdd,
+                    color.0,
+                    &cg,
+                    (shape.0 & 0xff) as u8,
+                    blur * scale,
+                    offset,
+                )
+            {
+                return;
+            }
+            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&cg));
         }
     }
 
@@ -630,7 +655,10 @@ impl<'a> Replay<'a> {
         let c = self.cx();
         let s = &self.state;
         CGContext::save_g_state(c);
-        self.compositing();
+        match mode {
+            Mode::Fill(rule) => self.compositing_with(Some((path, rule))),
+            Mode::Stroke => self.compositing(),
+        }
         let paint = match mode {
             Mode::Fill(_) => &s.fill,
             Mode::Stroke => &s.stroke,

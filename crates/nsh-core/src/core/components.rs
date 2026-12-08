@@ -1049,6 +1049,10 @@ pub(super) struct Components {
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
     pub(super) scroll_work: std::cell::Cell<usize>,
+    /// Culled views whose frames were laid out again
+    /// ([`Core::framing_culled`]).
+    #[cfg(test)]
+    pub(super) cull_frame_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1305,6 +1309,8 @@ impl Default for Components {
             reorder_batch_plans: Default::default(),
             #[cfg(test)]
             scroll_work: Default::default(),
+            #[cfg(test)]
+            cull_frame_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -2470,8 +2476,8 @@ impl<M: TextEngine> Core<M> {
                 self.update_user_class(id);
                 Ok(None)
             }
-            // The root listens to the back button while JS or a component
-            // does.
+            // The root listens to the back button while JS, a component or
+            // an overlay does.
             Op::Listen {
                 id: crate::ROOT_ID,
                 event: EventKind::BackPress,
@@ -2482,7 +2488,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::BackPress,
-                    enabled: enabled || rust,
+                    enabled: enabled || rust || self.overlay_state.back,
                 }))
             }
             // The root listens to the back gesture's steps while JS or a
@@ -2970,7 +2976,16 @@ impl<M: TextEngine> Core<M> {
             let failed = self.report_failures();
             let woke = self.wake_waiting();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            // Last, once the commit's views settled: a Rust renderer's key
+            // whose placeholder went is released unless placed again.
+            if !changed
+                && !rendered
+                && !failed
+                && !woke
+                && !called
+                && !self.run_after_render()
+                && !crate::element::renderer::release_unplaced()
+            {
                 break;
             }
         }
@@ -2999,6 +3014,9 @@ impl<M: TextEngine> Core<M> {
     fn forget_node_extras(&mut self, id: NodeId) {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
+        }
+        if !self.context_menu_fallbacks.is_empty() {
+            self.context_menu_fallbacks.remove(&id);
         }
         if !self.components.app_classes.is_empty() {
             self.components.app_classes.remove(&id);
@@ -5632,6 +5650,18 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     pub(super) fn scrolling(&self) {}
 
+    /// One more culled view whose frame was laid out again
+    /// ([`Components::cull_frame_work`]).
+    #[cfg(test)]
+    pub(super) fn framing_culled(&self) {
+        let work = &self.components.cull_frame_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn framing_culled(&self) {}
+
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
     #[cfg(test)]
@@ -6681,6 +6711,62 @@ impl<M: TextEngine> Core<M> {
         handled
     }
 
+    /// The view around `id` a context menu on it goes to instead, and the
+    /// event in that view, when `id`'s `onContextMenu` is a fallback
+    /// ([`crate::ops::Prop::ContextMenuFallback`]) and a view around it
+    /// listens: the nearest that is not a fallback itself.
+    fn context_menu_outer(
+        &self,
+        id: NodeId,
+        event: &crate::ContextMenuEvent,
+    ) -> Option<(NodeId, crate::ContextMenuEvent)> {
+        if !self.context_menu_fallbacks.contains(&id) {
+            return None;
+        }
+        let mut key = self.nodes[self.key(id).ok()? as usize].parent;
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.mounted_events().contains(EventKind::ContextMenu)
+                && !self.context_menu_fallbacks.contains(&node.id)
+            {
+                let mut event = *event;
+                // Not laid out: where it is in the root view.
+                let origin = self
+                    .window_frame_unclipped(key)
+                    .map_or(crate::geometry::point(Points(0.0), Points(0.0)), |f| {
+                        f.origin
+                    });
+                event.position = crate::geometry::point(
+                    Points(event.page_position.x.0 - origin.x.0),
+                    Points(event.page_position.y.0 - origin.y.0),
+                );
+                return Some((node.id, event));
+            }
+            key = node.parent;
+        }
+        None
+    }
+
+    /// The node an event on `id` goes to, and its payload: a context menu
+    /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
+    /// goes to the app's listener around it, a JS handler as a Rust one
+    /// (the engine hands JS the events no component took, on the node it
+    /// names). Any other event stays.
+    pub fn event_target(
+        &self,
+        id: NodeId,
+        kind: EventKind,
+        payload: EventPayload,
+    ) -> (NodeId, EventPayload) {
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = &payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return (outer, EventPayload::ContextMenu(event));
+        }
+        (id, payload)
+    }
+
     /// Whether node `id` has a listener for `event` (a JS handler or a Rust
     /// component's), as the platform sees it mounted. The engine skips
     /// nodes without one when it fans a key notification out.
@@ -6876,6 +6962,13 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn dispatch_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
+        // A built-in menu yields to the app's around it.
+        if kind == EventKind::ContextMenu
+            && let EventPayload::ContextMenu(event) = payload
+            && let Some((outer, event)) = self.context_menu_outer(id, event)
+        {
+            return self.dispatch_event(outer, kind, &EventPayload::ContextMenu(event));
+        }
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);
@@ -8542,7 +8635,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel();
+                    self.overlay_cancel(false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8614,8 +8707,8 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening takes it first.
-                if self.overlay_cancel() {
+                // The top overlay listening to it takes it first.
+                if self.overlay_cancel(true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -8643,7 +8736,7 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.cancel;
+                    self.components.back_gesture = !self.overlay_state.back;
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -8965,8 +9058,9 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The root listens to the back button while JS or a component does:
-    /// follows the components' listeners coming and going.
+    /// The root listens to the back button while JS, a component or an
+    /// overlay does: follows the components' listeners and the overlays
+    /// coming and going.
     pub(super) fn sync_back(&mut self) {
         let rust = {
             let mut back = self.components.executor.back.borrow_mut();
@@ -8978,7 +9072,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.cancel,
+            enabled: rust || self.components.js_back || self.overlay_state.back,
         });
     }
 

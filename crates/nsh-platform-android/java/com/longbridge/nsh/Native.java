@@ -122,6 +122,9 @@ final class Native {
      */
     static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
 
+    /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
+    static native void trimCaches();
+
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.
@@ -353,10 +356,10 @@ final class Native {
      * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
-     * 4 Shift, 8 Meta.
+     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s).
      */
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
-            int modifiers);
+            int modifiers, int pointer);
 
     /**
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
@@ -411,6 +414,12 @@ final class Native {
 
     /** Shader view {@code id} is {@code width} × {@code height} px; whether frames should come. */
     static native boolean shaderSize(long handle, int id, int width, int height);
+
+    /**
+     * Shader view `id`'s frames go to `surface` (a `TextureView`'s), with no
+     * read-back, or are read back again (null). Whether libnsh presents to it.
+     */
+    static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
 
     /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,

@@ -1746,6 +1746,14 @@ pub struct HotUpdate {
 /// leftovers continue next frame.
 const MAX_LIST_ROUNDS: usize = 8;
 
+/// Turns in a row that may go on at once after a commit ran out of
+/// [`MAX_LIST_ROUNDS`] with work left ([`State::leftover_turns`]). A chain of
+/// answers that asks again settles within them; work that never settles (a
+/// layout listener whose change moves its own view back and forth) goes on
+/// once a display frame after that, instead of turn after turn at the same
+/// time.
+const MAX_LEFTOVER_TURNS: u32 = 16;
+
 /// The overscan a turn binds: cells until their ops reach this many (about
 /// as many mount items, which the main thread applies in one go) or their
 /// JS takes [`PACED_BIND_TIME`], at least one. A fast scroll asks for a
@@ -2548,6 +2556,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             }
         });
         self.driver.state.core.set_task_notify(notify.clone());
+        self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
         self.wake = Some(wake);
     }
@@ -2958,6 +2967,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             published_content_height: None,
             js_tokens,
             frame_requested: false,
+            leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
@@ -2994,6 +3004,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             net: Net {
                 network: config.network.clone(),
                 tx,
+                notify: NetNotify::default(),
                 queue: NetworkQueue::default(),
                 inflight: FxHashMap::default(),
                 tasks: Vec::new(),
@@ -3207,6 +3218,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.state.core.download_deadline(),
             self.state.resize_burst_ends,
             self.state.window_state.settles,
+            // A commit that ran out of rounds with work left (an answer
+            // whose continuation asked again, #4762) goes on in a turn now:
+            // nothing else may come to run it. Past a few such turns in a
+            // row it waits for a frame (`request_frame`), or the clock
+            // would never move on.
+            (self.state.work_left_over(self.script.as_ref())
+                && self.state.leftover_turns <= MAX_LEFTOVER_TURNS)
+                .then(|| self.clock.now()),
         ]
         .into_iter()
         .flatten()
@@ -3685,6 +3704,9 @@ struct State<M: TextEngine> {
     app_locale: Option<nsh_core::platform::Locale>,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
+    /// Commits in a row that ended with work left over
+    /// ([`State::work_left_over`]); 0 once one ends with none.
+    leftover_turns: u32,
     /// This turn handled a display frame: it makes a slice of the paced
     /// remainder (views and overscan binds waiting), other turns leave it.
     frame_turn: bool,
@@ -3767,6 +3789,11 @@ enum Requester {
 struct Net {
     network: Option<Arc<dyn Network>>,
     tx: Sender<Message>,
+    /// Wakes an in-process host ([`LocalEngine::set_wake`]) when a
+    /// response's event arrives outside a pump: a test's stubbed route
+    /// answers from the host's own callbacks, and nothing else may pump
+    /// before the app's next input.
+    notify: NetNotify,
     queue: NetworkQueue,
     inflight: FxHashMap<Requester, Inflight>,
     /// The tasks' requests taken from the core, and those they gave up
@@ -3784,6 +3811,27 @@ struct Net {
     /// tasks').
     #[cfg(not(target_arch = "wasm32"))]
     runtime: tokio::runtime::Handle,
+}
+
+/// The host's wake-up for what the network reports from outside a pump
+/// (`None`: a host that blocks on the engine's queue needs none).
+#[derive(Clone, Default)]
+struct NetNotify(Arc<std::sync::Mutex<Option<Wake>>>);
+
+/// A host's wake-up ([`LocalEngine::set_wake`]).
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+impl NetNotify {
+    fn set(&self, notify: Wake) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+
+    fn wake(&self) {
+        let notify = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
 }
 
 /// The task of a request for a bundled file while it is read: the read
@@ -3943,8 +3991,10 @@ impl Net {
             return;
         };
         let tx = self.tx.clone();
+        let notify = self.notify.clone();
         let events: FetchEvents = Box::new(move |event| {
             let _ = tx.send(Message::Fetch(id, hop, event));
+            notify.wake();
         });
         let task = network.fetch(request, events);
         self.inflight.insert(
@@ -4008,10 +4058,12 @@ impl Net {
         {
             let assets = assets.clone();
             let tx = self.tx.clone();
+            let notify = self.notify.clone();
             // The read reports itself; nothing awaits its handle.
             drop(self.runtime.spawn_blocking(move || {
                 let bytes = assets.read(&file);
                 let _ = tx.send(Message::AssetRead(who, hop, request, bytes));
+                notify.wake();
             }));
         }
         #[cfg(target_arch = "wasm32")]
@@ -4349,14 +4401,27 @@ impl<M: TextEngine> State<M> {
         }
     }
 
+    /// Whether the last commit stopped at [`MAX_LIST_ROUNDS`] with events
+    /// (calls' answers among them) or posts still to run, which the next
+    /// round would have run. Posts are the script's; lists' binds left
+    /// over wait for a frame.
+    fn work_left_over(&self, script: Option<&Script>) -> bool {
+        !self.events.is_empty()
+            || self.core.has_due_answers()
+            || script.is_some_and(Script::has_posted)
+    }
+
     /// Asks the platform for a frame when JS or a component's task waits
-    /// for one.
+    /// for one, or work a commit left over waits for one
+    /// ([`MAX_LEFTOVER_TURNS`]).
     fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
         if !self.frame_requested
             && (script.is_some_and(Script::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
-                || (script.is_some() && self.core.has_paced_list_binds()))
+                || self.work_left_over(script)
+                || (script.is_some()
+                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -4612,6 +4677,11 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.leftover_turns = if self.work_left_over(script) {
+            self.leftover_turns.saturating_add(1)
+        } else {
+            0
+        };
         if commits > 1
             && let Some(batch) = &mut merged
         {
@@ -4939,6 +5009,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     return true;
                 }
             }
+            // A built-in menu yields to the app's around it, to a JS
+            // listener as to a Rust one.
+            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.

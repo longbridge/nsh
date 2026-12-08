@@ -1497,11 +1497,12 @@ pub unsafe extern "C" fn nsh_paste(
     })
 }
 
-/// A file drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
+/// A file or web-link drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
 /// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
-/// read, lastModified }] }`, and the read files' bytes, in order, each in
-/// memory of its own taken over ([`owned_files`]).
-/// The Web hands over contents, never paths: `uris` stays empty.
+/// read, lastModified }], links?, entered? }`, and the read files' bytes, in
+/// order, each in memory of its own taken over ([`owned_files`]).
+/// The Web hands over contents and web links, never local paths: `uris` stays
+/// empty.
 ///
 /// # Safety
 ///
@@ -1522,76 +1523,10 @@ pub unsafe extern "C" fn nsh_file_drop(
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let (files, mime_types, page_position) = file_contents(&value, read);
-    let (kind, page_position) = match kind {
-        0 => (EventKind::FileDragEnter, None),
-        _ => (EventKind::FileDrop, Some(page_position)),
+    let Some((kind, payload)) = event::file_drop(kind == 0, &value, read) else {
+        return pump();
     };
-    let contents = nsh_core::FileContents::new(files, mime_types, page_position);
-    send(|app| {
-        app.control
-            .dispatch_event(id, kind, EventPayload::FileContents(Box::new(contents)))
-    })
-}
-
-/// The files, types and drop point of [`nsh_file_drop`]'s JSON, the files
-/// read holding `read` in order.
-fn file_contents(
-    value: &serde_json::Value,
-    read: Vec<Vec<u8>>,
-) -> (
-    Vec<nsh_core::picker::PickedFile>,
-    Vec<String>,
-    nsh_core::geometry::Point<Points>,
-) {
-    let text = |v: &serde_json::Value, k: &str| {
-        v.get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_f64()).unwrap_or(0.0);
-    let mut files = Vec::new();
-    let mut read = read.into_iter();
-    for file in value
-        .get("files")
-        .and_then(|f| f.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let size = num(file, "size").max(0.0) as u64;
-        let is_read = file.get("read").and_then(|r| r.as_bool()).unwrap_or(false);
-        let mut picked = if is_read {
-            let Some(data) = read.next() else {
-                break;
-            };
-            nsh_core::picker::PickedFile::new(
-                text(file, "name"),
-                text(file, "type"),
-                nsh_core::ImageData::new(data),
-            )
-        } else {
-            nsh_core::picker::PickedFile::too_large(text(file, "name"), text(file, "type"), size)
-        };
-        let modified = num(file, "lastModified");
-        if modified.is_finite() && modified > 0.0 {
-            picked.last_modified =
-                Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified as u64));
-        }
-        files.push(picked);
-    }
-    let mime_types = value
-        .get("mimeTypes")
-        .and_then(|m| m.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.as_str().map(str::to_owned))
-        .collect();
-    let at = nsh_core::geometry::point(
-        Points(num(value, "x") as f32),
-        Points(num(value, "y") as f32),
-    );
-    (files, mime_types, at)
+    send(|app| app.control.dispatch_event(id, kind, payload))
 }
 
 thread_local! {

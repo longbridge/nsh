@@ -182,6 +182,9 @@ pub(super) struct OverlayState {
     /// Internal (`OverlayProp::Closing`): on its way out, it takes no
     /// Escape or back.
     pub(super) closing: bool,
+    /// Internal (`OverlayProp::EscapeOnly`): its `onCancel` hears Escape,
+    /// not the back button.
+    pub(super) escape_only: bool,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -234,9 +237,11 @@ pub(super) struct Overlays {
     /// The root views overlays watching presses are shown in.
     pub(super) hosts: Vec<(Key, NodeId)>,
     /// A shown overlay listens to `onCancel` and no dialog is shown above
-    /// its root view ([`Core::under_dialog`]): Escape is bound and the back
-    /// button listened to.
+    /// its root view ([`Core::under_dialog`]): Escape is bound.
     pub(super) cancel: bool,
+    /// One of those hears the back button too (it is not
+    /// `OverlayProp::EscapeOnly`): the root listens to it.
+    pub(super) back: bool,
     /// The keyboard focus is inside the top overlay listening to
     /// `onCancel`, on a view whose `captureKeys` (or an enabled
     /// ancestor's within that overlay) takes Escape: the key is the
@@ -301,6 +306,7 @@ impl<M: TextEngine> Core<M> {
                 trigger: None,
                 stays_open: false,
                 closing: false,
+                escape_only: false,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -897,6 +903,7 @@ impl<M: TextEngine> Core<M> {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
         let mut hosts: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
+        let mut back = false;
         let dialogs = self.shown_dialogs();
         let watching = self.overlay_state.near.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
@@ -910,9 +917,11 @@ impl<M: TextEngine> Core<M> {
             };
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
-            cancel |= node.events.contains(EventKind::Cancel)
+            let cancels = node.events.contains(EventKind::Cancel)
                 && !state.closing
                 && !self.under_dialog(&dialogs, host);
+            cancel |= cancels;
+            back |= cancels && !state.escape_only;
             if !watching {
                 continue;
             }
@@ -978,8 +987,12 @@ impl<M: TextEngine> Core<M> {
         self.overlay_state.hinting = hinting;
         if cancel != self.overlay_state.cancel {
             self.overlay_state.cancel = cancel;
-            // The root's table and back listener are made again.
+            // The root's table is made again.
             self.components.executor.keys.borrow_mut().changed = true;
+        }
+        if back != self.overlay_state.back {
+            self.overlay_state.back = back;
+            // The root's back listener is made again.
             self.components.executor.back.borrow_mut().changed = true;
         }
     }
@@ -1217,7 +1230,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         if skips {
-            self.hint_for_pointer(key);
+            self.hint_for_pointer(key, HintReason::Instant);
             return;
         }
         let delay = state.config.hint.unwrap_or(HINT_DELAY);
@@ -1263,19 +1276,20 @@ impl<M: TextEngine> Core<M> {
         if state.waiting.take().is_none() || state.config.hint.is_none() {
             return;
         }
-        self.hint_for_pointer(key);
+        self.hint_for_pointer(key, HintReason::Pointer);
     }
 
-    /// The pointer shows hint `key` (in the commit): it asks to show unless
-    /// the focus showed it already.
-    fn hint_for_pointer(&mut self, key: Key) {
+    /// The pointer shows hint `key` (in the commit), after its delay
+    /// ([`HintReason::Pointer`]) or at once ([`HintReason::Instant`]): it
+    /// asks to show unless the focus showed it already.
+    fn hint_for_pointer(&mut self, key: Key, reason: HintReason) {
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
         let was = state.hint_shown();
         state.hinted = true;
         if !was {
-            self.hint_changed(key, true, HintReason::Pointer);
+            self.hint_changed(key, true, reason);
         }
     }
 
@@ -1661,7 +1675,7 @@ impl<M: TextEngine> Core<M> {
         {
             return false;
         }
-        let Some(top) = self.top_cancel_overlay() else {
+        let Some(top) = self.top_cancel_overlay(false) else {
             return false;
         };
         let Ok(escape) = Keystroke::parse_with("escape", false) else {
@@ -1694,13 +1708,15 @@ impl<M: TextEngine> Core<M> {
 
     /// The top shown overlay listening to `onCancel`, not on its way out
     /// (`OverlayProp::Closing`), that no dialog is shown above
-    /// ([`Self::under_dialog`]).
-    fn top_cancel_overlay(&self) -> Option<Key> {
+    /// ([`Self::under_dialog`]); for `back`, not one that hears only
+    /// Escape (`OverlayProp::EscapeOnly`).
+    fn top_cancel_overlay(&self, back: bool) -> Option<Key> {
         let dialogs = self.shown_dialogs();
         self.overlays.iter().rev().copied().find(|&k| {
             self.nodes[k as usize].events.contains(EventKind::Cancel)
                 && self.overlay(k).is_some_and(|s| {
                     !s.closing
+                        && !(back && s.escape_only)
                         && s.host
                             .is_some_and(|host| !self.under_dialog(&dialogs, host))
                 })
@@ -1737,10 +1753,10 @@ impl<M: TextEngine> Core<M> {
             .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
     }
 
-    /// Escape or back: `onCancel` of the top overlay listening to it;
-    /// whether one took it.
-    pub(super) fn overlay_cancel(&mut self) -> bool {
-        let Some(key) = self.top_cancel_overlay() else {
+    /// Escape, or the back button when `back`: `onCancel` of the top
+    /// overlay listening to it; whether one took it.
+    pub(super) fn overlay_cancel(&mut self, back: bool) -> bool {
+        let Some(key) = self.top_cancel_overlay(back) else {
             return false;
         };
         let id = self.nodes[key as usize].id;

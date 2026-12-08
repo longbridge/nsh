@@ -101,8 +101,10 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     }
     if cfg!(target_os = "macos") {
         let package = "nsh-macos-host";
+        // With the official nshm a TSX app runs without building Rust
+        // (`nsh-cli` `runtime_nshm.rs`).
         cargo(
-            &["build", "--release", "-p", package],
+            &["build", "--release", "-p", package, "--features", "nshm"],
             "the development host for macOS",
         )?;
         copy_executable(

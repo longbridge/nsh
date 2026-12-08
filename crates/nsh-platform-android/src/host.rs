@@ -1167,6 +1167,19 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
         .unwrap_or_else(|_| JByteArray::default())
 }
 
+/// `Native.trimCaches()`: the app is in the background or the system runs
+/// short of memory (`Caches.java`). Drops the process's decoded images and
+/// drawings no element shows, as the desktop backends do in the background.
+/// Called on the UI thread: the budget's caches are only locked for as long
+/// as an entry is looked up or added, never across an engine's turn.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_trimCaches<'local>(
+    _: JNIEnv<'local>,
+    _: JClass<'local>,
+) {
+    nsh_core::image::budget().clear();
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     mut env: JNIEnv<'_>,
@@ -1526,6 +1539,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
     }
 }
 
+/// The pointer behind a hover (`Native.mouse`'s `pointer`, a touch's kind): a
+/// finger, a pen or a mouse.
+fn pointer_type(kind: jint) -> nsh_core::PointerType {
+    match kind {
+        1 => nsh_core::PointerType::Pen,
+        2 => nsh_core::PointerType::Mouse,
+        _ => nsh_core::PointerType::Touch,
+    }
+}
+
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
 /// `onMouseMove` or `onMouseLeave`.
 #[unsafe(no_mangle)]
@@ -1541,6 +1564,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     page_x: jfloat,
     page_y: jfloat,
     modifiers: jint,
+    pointer: jint,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1565,7 +1589,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
         point(px(page_x), px(page_y)),
         modifiers,
         None,
-    );
+    )
+    .with_pointer(pointer_type(pointer), 0.0, 0.0, 0.0);
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, EventPayload::Mouse(event));
     }
@@ -1689,11 +1714,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 page: point(px(c[0]), px(c[1])),
                 location: point(px(c[2]), px(c[3])),
                 changed: flags[i] != 0,
-                pointer_type: match c[7] as u8 {
-                    1 => nsh_core::PointerType::Pen,
-                    2 => nsh_core::PointerType::Mouse,
-                    _ => nsh_core::PointerType::Touch,
-                },
+                pointer_type: pointer_type(c[7] as jint),
                 // The lifted finger reports its last pressure: 0 as the DOM.
                 pressure: if flags[i] != 0 && phase >= 2 {
                     0.0
@@ -2375,6 +2396,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderSize(
     ui.shaders
         .resized(id as u32, width, height, host.density.get());
     ui.shaders.wants_frame().into()
+}
+
+/// Shader view `id`'s frames go to `surface` (its `TextureView`'s
+/// `Surface`) with no read-back, or are read back again (null). Whether they
+/// are presented to it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_shaderWindow(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    surface: JObject<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let window = if surface.is_null() {
+        None
+    } else {
+        match crate::shader::NativeWindow::from_surface(&env, &surface) {
+            Some(w) => Some(w),
+            None => return false.into(),
+        }
+    };
+    let mut ui = host.ui.lock().expect("ui");
+    ui.shaders.set_window(id as u32, window).into()
 }
 
 /// Keeps the virtual list rows holding nodes `ids` rendered wherever they

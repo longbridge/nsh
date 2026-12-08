@@ -377,10 +377,10 @@ covers [styles] textShadow
 tap id:case-paint-text
 expect Plain
 frame id:plain 0 64 39 17
-frame id:big 0 81 53 39
+frame id:big 0 81 53 38
 style id:big fontSize 32
-frame id:tall 0 120 22 30
-frame id:tall-two 0 150 40 40
+frame id:tall 0 119 22 30
+frame id:tall-two 0 149 40 40
 style id:tall fontSize 10
 style id:tall lineHeight 30
 style id:tall-two lineHeight 20
@@ -456,9 +456,10 @@ style span:inner color #007affff
 # A hidden span keeps its characters and their place: as wide as shown.
 expect Seen unseen words
 # The mixed spans above use the largest font (20) and line height (24): three lines.
-frame id:spans 0 947 390 72
-frame id:hidden-span 0 1019 131 17
-frame id:shown-span 0 1036 131 17
+frame id:spans 0 940 390 72
+frame id:hidden-span 0 1012 131 17
+frame id:shown-span 0 1029 131 17
+expect Lighter default
 style span:inner fontSize 16
 covers [styles] fontFamily
 covers [styles] fontSize
@@ -483,7 +484,7 @@ expect Indented
 frame id:indent 0 64 73.6 16.8
 frame id:indent-em 0 80.8 108 24
 # A box 100 wide leaves the first line 80 for its 107.8 of text: two lines.
-frame id:indent-wrap 0 104.8 100 33.6
+frame id:indent-wrap 0 105 100 33
 covers [styles] textIndent
 # state-styles
 tap id:case-state-styles

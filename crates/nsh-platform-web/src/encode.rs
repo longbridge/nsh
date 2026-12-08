@@ -12,10 +12,10 @@
 use std::{cell::RefCell, fmt::Write as _};
 
 use nsh_core::{
-    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, Gradient, GradientKind,
-    GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition, MountItem,
-    NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior, Transform,
-    TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
+    GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
+    MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
+    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     element::PropEnum,
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
 };
@@ -757,6 +757,14 @@ fn text_css(
     if style.font_variant.0 & nsh_core::FontVariant::SMALL_CAPS != 0 {
         css.push_str("font-variant-caps:small-caps;");
     }
+    // An explicit reset also overrides smoothing inherited from the host page.
+    css.push_str(match style.font_smoothing {
+        Some(FontSmoothing::Auto) => "-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;",
+        Some(FontSmoothing::Antialiased) => {
+            "-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;"
+        }
+        _ => "",
+    });
     if let Some(s) = shadow
         && !s.color.is_transparent()
     {
@@ -893,6 +901,11 @@ fn props_json(p: &ViewProps) -> String {
     }
     if let Some(h) = &p.href {
         let _ = write!(s, ",\"href\":{}", json_str(h));
+    }
+    // A `ContextMenu`'s trigger: it takes the context menu of a link
+    // inside it (`contextMenu`).
+    if p.context_menu_trigger {
+        s.push_str(",\"contextMenuTrigger\":true");
     }
     // Unset leaves it to the presses (`ViewProps::focus_stop`).
     if let Some(focusable) = p.focusable {
@@ -2053,6 +2066,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_runs_font_smoothing_is_css_webkit_font_smoothing() {
+        let css = |font_smoothing| {
+            text_css(
+                &nsh_core::ResolvedTextStyle {
+                    font_smoothing,
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+        };
+        assert!(
+            css(Some(FontSmoothing::Antialiased))
+                .contains("-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;")
+        );
+        assert!(
+            css(Some(FontSmoothing::Auto))
+                .contains("-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;")
+        );
+        assert!(!css(None).contains("font-smoothing"));
+        assert_eq!(
+            text_css(&nsh_core::ResolvedTextStyle::default(), None, false),
+            css(None),
+        );
+    }
+
+    #[test]
     fn a_clip_path_is_css_clip_path_and_transitions_by_name() {
         let mut style = nsh_core::Style::default();
         style
@@ -2091,6 +2131,14 @@ mod tests {
         assert!(!props_json(&props).contains("tabAfter"));
         props.tab_after = Some(6);
         assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_context_menus_trigger_mark_reaches_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("contextMenuTrigger"));
+        props.context_menu_trigger = true;
+        assert!(props_json(&props).contains(r#","contextMenuTrigger":true"#));
     }
 
     #[test]

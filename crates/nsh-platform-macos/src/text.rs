@@ -10,8 +10,8 @@ use std::{
 };
 
 use nsh_core::{
-    Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, Point, Points,
-    ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
+    Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, FontSmoothing,
+    Point, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
 };
 use nsh_platform_apple::core_text::{
     background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
@@ -3160,21 +3160,38 @@ pub(crate) fn selection_text(surface: &crate::surface::Surface) -> Option<String
     })
 }
 
-/// A secondary click on selectable text or in a selectable view: Copy
-/// (with a selection), Select All and, for selected text, Look Up, titled
-/// in AppKit's own words ([`appkit_title`]). The root view is a Services
-/// requestor for the selection (`validRequestorForSendType:returnType:`),
-/// available to AppKit Services. The items of the selectable view `area`'s
-/// `selectionMenu` follow, after a separator. Context-menu plugins are enabled by
-/// default; their presentation depends on AppKit. Translate is not
-/// offered: `NSTextView`'s comes from a private framework, and the public
+/// Tells AppKit the Services may ask for the selection as plain text
+/// (`validRequestorForSendType:returnType:` on the root view). AppKit
+/// matches the services against these types when it builds the Services
+/// menu and a context menu's service items, so they are registered at
+/// launch ([`crate::run_app`]), as `NSTextView` does in `+initialize`,
+/// not first as a context menu opens.
+pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
+    use objc2_foundation::NSArray;
+    // SAFETY: an immutable AppKit constant.
+    let kind = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+}
+
+/// A secondary click on selectable text or in a selectable view: the
+/// items `NSTextView` shows for read-only text, in its order and AppKit's
+/// own words ([`appkit_title`], [`text_view_titles`]): Look Up for
+/// selected text; Cut, Copy, Paste (Cut and Paste disabled: nothing here is
+/// editable) and Select All; Share… for selected text; and Speech (Start
+/// and Stop Speaking). The root view is a Services requestor for the
+/// selection (`validRequestorForSendType:returnType:`), and the app menu
+/// holds the Services menu ([`crate::chrome`]), so AppKit can add the
+/// selection's services (Search With Google, the Services submenu) as it
+/// shows the menu. The items of the selectable view `area`'s
+/// `selectionMenu` follow, after a separator. Translate is not offered:
+/// `NSTextView`'s comes from a private framework, and the public
 /// translation UI is SwiftUI's only (`translationPresentation`). Returns
 /// once the menu closed.
 pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
-    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSPasteboardTypeString};
-    use objc2_foundation::{NSArray, NSString};
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -3183,49 +3200,83 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let Some(event) = app.currentEvent() else {
         return;
     };
-    // SAFETY: an immutable AppKit constant.
-    let kind = unsafe { NSPasteboardTypeString };
-    // What the Services in the menu may ask the root view for.
-    app.registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[kind]), &NSArray::new());
+    // An app NSH is embedded in did not start with `run_app`: its types
+    // are registered here, from the first context menu on.
+    register_services(&app);
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    for (role, action, enabled) in [
-        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
-        (MenuRole::SelectAll, sel!(selectAll:), true),
-    ] {
-        let title = appkit_title(role.label(), role.label());
-        // SAFETY: a new item with a valid selector.
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(&title),
-                Some(action),
-                &NSString::new(),
-            )
-        };
-        // SAFETY: the root view answers both actions and outlives the menu.
-        unsafe { item.setTarget(Some(root.ns())) };
-        item.setEnabled(enabled);
-        menu.addItem(&item);
-    }
-    // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
-    // Force Click / Ctrl+Cmd+D.
-    if let Some(text) = selection_text(surface).filter(|t| !t.trim().is_empty()) {
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let add = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel, enabled: bool| {
         // SAFETY: a new item with a selector the root view implements.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(&look_up_title(&text, appkit_title)),
-                Some(sel!(nshLookUp:)),
+                &NSString::from_str(title),
+                Some(action),
                 &NSString::new(),
             )
         };
         // SAFETY: the root view answers the action and outlives the menu.
         unsafe { item.setTarget(Some(root.ns())) };
+        item.setEnabled(enabled);
         menu.addItem(&item);
+    };
+    let text = selection_text(surface).filter(|t| !t.trim().is_empty());
+    // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
+    // Force Click / Ctrl+Cmd+D.
+    if let Some(text) = &text {
+        add(
+            &menu,
+            &look_up_title(text, appkit_title),
+            sel!(nshLookUp:),
+            true,
+        );
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
+    for (role, action, enabled) in [
+        (MenuRole::Cut, sel!(cut:), false),
+        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
+        (MenuRole::Paste, sel!(paste:), false),
+        (MenuRole::SelectAll, sel!(selectAll:), true),
+    ] {
+        add(
+            &menu,
+            &appkit_title(role.label(), role.label()),
+            action,
+            enabled,
+        );
+    }
+    let titles = text_view_titles();
+    if text.is_some() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add(&menu, &titles.share, sel!(nshShare:), true);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let speech = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&titles.speech));
+    speech.setAutoenablesItems(false);
+    add(
+        &speech,
+        &titles.start_speaking,
+        sel!(startSpeaking:),
+        text.is_some(),
+    );
+    add(
+        &speech,
+        &titles.stop_speaking,
+        sel!(stopSpeaking:),
+        is_speaking(),
+    );
+    // SAFETY: an item without an action, holding the submenu.
+    let holder = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(&titles.speech),
+            None,
+            &NSString::new(),
+        )
+    };
+    holder.setSubmenu(Some(&speech));
+    menu.addItem(&holder);
     // The app's items (`selectionMenu`), built as its menus are: chosen,
     // each reports its id as the root's `Menu` event.
     let items = area.map(|a| a.state().props.selection_menu.clone());
@@ -3241,6 +3292,141 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
     drop(loads);
+}
+
+/// The titles of the selection menu's items `MenuCommands` lacks, in the
+/// language AppKit shows the app's menus in.
+struct TextViewTitles {
+    share: String,
+    speech: String,
+    start_speaking: String,
+    stop_speaking: String,
+}
+
+/// [`TextViewTitles`] as `NSTextView`'s own menu titles them: Speech and
+/// its items from `+[NSTextView defaultMenu]` (found by their actions),
+/// Share… from AppKit's `Share` and an ellipsis; English where AppKit has
+/// none.
+fn text_view_titles() -> TextViewTitles {
+    use objc2::{ClassType, msg_send, rc::Retained, sel};
+    use objc2_app_kit::{NSMenu, NSTextView};
+    let mut titles = TextViewTitles {
+        share: format!("{}\u{2026}", appkit_title("Share", "Share")),
+        speech: "Speech".to_owned(),
+        start_speaking: "Start Speaking".to_owned(),
+        stop_speaking: "Stop Speaking".to_owned(),
+    };
+    if objc2::MainThreadMarker::new().is_none() {
+        return titles;
+    }
+    // SAFETY: `+[NSView defaultMenu]` as NSTextView overrides it, on the
+    // main thread; it returns an autoreleased NSMenu or nil.
+    let menu: Option<Retained<NSMenu>> = unsafe { msg_send![NSTextView::class(), defaultMenu] };
+    let Some(menu) = menu else {
+        return titles;
+    };
+    for item in menu.itemArray().iter() {
+        let Some(sub) = item.submenu() else {
+            continue;
+        };
+        let actions: Vec<_> = sub
+            .itemArray()
+            .iter()
+            .map(|i| (i.action(), i.title()))
+            .collect();
+        if !actions
+            .iter()
+            .any(|(a, _)| *a == Some(sel!(startSpeaking:)))
+        {
+            continue;
+        }
+        titles.speech = item.title().to_string();
+        for (action, title) in actions {
+            if action == Some(sel!(startSpeaking:)) {
+                titles.start_speaking = title.to_string();
+            } else if action == Some(sel!(stopSpeaking:)) {
+                titles.stop_speaking = title.to_string();
+            }
+        }
+    }
+    titles
+}
+
+thread_local! {
+    /// The synthesizer reading a selection aloud (Speech > Start Speaking),
+    /// kept while it speaks.
+    static SPEAKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The share picker on screen, kept while it shows.
+    static SHARE_PICKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reads `text` aloud with the system voice (`NSSpeechSynthesizer`, which
+/// `NSTextView`'s Start Speaking uses), stopping what it was reading.
+pub(crate) fn start_speaking(text: &str) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    stop_speaking();
+    let string = objc2_foundation::NSString::from_str(text);
+    // SAFETY: AppKit's NSSpeechSynthesizer, made with the default voice
+    // (nil) on the main thread; `startSpeakingString:` takes an NSString.
+    let speaker: Option<Retained<AnyObject>> = unsafe {
+        let new: *mut AnyObject = msg_send![objc2::class!(NSSpeechSynthesizer), alloc];
+        let new: *mut AnyObject = msg_send![new, initWithVoice: std::ptr::null::<AnyObject>()];
+        Retained::from_raw(new)
+    };
+    let Some(speaker) = speaker else {
+        return;
+    };
+    // SAFETY: as above.
+    let _: bool = unsafe { msg_send![&*speaker, startSpeakingString: &*string] };
+    SPEAKER.with_borrow_mut(|s| *s = Some(speaker));
+}
+
+/// Stops reading aloud (Speech > Stop Speaking).
+pub(crate) fn stop_speaking() {
+    use objc2::msg_send;
+    if let Some(speaker) = SPEAKER.with_borrow_mut(Option::take) {
+        // SAFETY: an NSSpeechSynthesizer kept by [`start_speaking`].
+        let _: () = unsafe { msg_send![&*speaker, stopSpeaking] };
+    }
+}
+
+/// Whether a selection is being read aloud (enables Stop Speaking).
+fn is_speaking() -> bool {
+    use objc2::msg_send;
+    SPEAKER.with_borrow(|s| {
+        s.as_ref().is_some_and(|speaker| {
+            // SAFETY: an NSSpeechSynthesizer kept by [`start_speaking`].
+            unsafe { msg_send![&**speaker, isSpeaking] }
+        })
+    })
+}
+
+/// Shows the system share picker (`NSSharingServicePicker`) for `text` at
+/// `at` in `view` (Share… in a selection's context menu).
+pub(crate) fn share(view: &objc2_app_kit::NSView, text: &str, at: objc2_foundation::NSPoint) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::{NSArray, NSRect, NSSize, NSString};
+    let string = NSString::from_str(text);
+    let items = NSArray::from_slice(&[&*string]);
+    // SAFETY: AppKit's NSSharingServicePicker with an array of one NSString,
+    // shown on the main thread next to a rect in `view`'s coordinates
+    // (NSRectEdgeMinY = 1).
+    let picker: Option<Retained<AnyObject>> = unsafe {
+        let new: *mut AnyObject = msg_send![objc2::class!(NSSharingServicePicker), alloc];
+        let new: *mut AnyObject = msg_send![new, initWithItems: &*items];
+        Retained::from_raw(new)
+    };
+    let Some(picker) = picker else {
+        return;
+    };
+    let rect = NSRect::new(at, NSSize::new(1.0, 1.0));
+    // SAFETY: as above.
+    let _: () = unsafe {
+        msg_send![&*picker, showRelativeToRect: rect, ofView: view, preferredEdge: 1usize]
+    };
+    SHARE_PICKER.with_borrow_mut(|p| *p = Some(picker));
 }
 
 /// The characters of a selection a Look Up title quotes, as many as
@@ -3277,7 +3463,7 @@ fn look_up_title(text: &str, localize: impl Fn(&str, &str) -> String) -> String 
 /// `key`, in the language AppKit shows the app's menus in (the app's
 /// localizations against the user's languages, as for `NSTextView`'s menu),
 /// or `english` where AppKit has none. Only the public `NSBundle` lookup.
-fn appkit_title(key: &str, english: &str) -> String {
+pub(crate) fn appkit_title(key: &str, english: &str) -> String {
     use objc2_foundation::{NSBundle, NSString};
     let english = NSString::from_str(english);
     let Some(appkit) = NSBundle::bundleWithIdentifier(&NSString::from_str("com.apple.AppKit"))
@@ -3575,7 +3761,20 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
                 // the line's origin.
                 CGContext::set_text_matrix(c, run.text_matrix());
                 CGContext::set_text_position(c, line.origin.x, line.origin.y);
+                // `antialiased` (`fontSmoothing`, as Safari draws
+                // `-webkit-font-smoothing`): the glyphs without the font
+                // smoothing that darkens their stems, which the context
+                // allows (`raster::paint_into`). Only the glyphs: decoration
+                // lines keep the context's smoothing, as in Safari.
+                let antialiased = style.font_smoothing == Some(FontSmoothing::Antialiased);
+                if antialiased {
+                    CGContext::save_g_state(c);
+                    CGContext::set_should_smooth_fonts(c, false);
+                }
                 run.draw(cx, range);
+                if antialiased {
+                    CGContext::restore_g_state(c);
+                }
             });
         }
     }
@@ -4145,6 +4344,106 @@ mod tests {
             lined.origin.y.0 + lined.size.height.0 >= plain.origin.y.0 + plain.size.height.0 + 12.0,
             "{lined:?} {plain:?}"
         );
+    }
+
+    /// `fontSmoothing`, as Safari draws `-webkit-font-smoothing`:
+    /// `antialiased` leaves out the font smoothing that darkens the stems,
+    /// unset draws as `auto`, and a span sets it for its glyphs alone.
+    #[test]
+    fn font_smoothing_antialiased_lightens_the_glyphs() {
+        use nsh_core::FontSmoothing;
+        use objc2_core_foundation::{CGAffineTransform, CGFloat};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let default_style = ResolvedTextStyle {
+            font_size: Points(24.0),
+            ..ResolvedTextStyle::default()
+        };
+        let style = |font_smoothing| ResolvedTextStyle {
+            font_smoothing: Some(font_smoothing),
+            ..default_style
+        };
+        // The summed coverage of what `text` draws, and how many pixels it
+        // covers only partly.
+        let draw = |text: &AttributedText| -> (u64, usize) {
+            let engine = CoreTextEngine::default();
+            let prepared = engine.prepare(text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout
+                .downcast::<super::CoreTextLayout>()
+                .expect("CoreText");
+            let (w, h) = (
+                size.width.0.ceil() as usize + 4,
+                size.height.0.ceil() as usize + 4,
+            );
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the
+            // pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            // As the rasters draw texts (`raster::paint_into`).
+            CGContext::set_allows_font_smoothing(Some(&cx), true);
+            CGContext::set_should_smooth_fonts(Some(&cx), true);
+            CGContext::set_text_matrix(
+                Some(&cx),
+                CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: 0.0,
+                    ty: 0.0,
+                },
+            );
+            CGContext::translate_ctm(Some(&cx), 2.0, 2.0 as CGFloat);
+            let mut stretches = super::Stretches::new(text);
+            for line in &layout.lines {
+                super::draw_glyphs(&cx, line, &mut stretches);
+            }
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            let alphas = (0..h).flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]));
+            alphas.fold((0, 0), |(sum, partial), a| {
+                (sum + u64::from(a), partial + usize::from(a > 0 && a < 255))
+            })
+        };
+        let text = |style| {
+            let mut text = AttributedText::default();
+            text.push("Hamburgefonstiv", style);
+            text
+        };
+        let (smoothed, smoothed_partial) = draw(&text(style(FontSmoothing::Auto)));
+        let (antialiased, partial) = draw(&text(style(FontSmoothing::Antialiased)));
+        assert_eq!(draw(&text(default_style)), (smoothed, smoothed_partial));
+        assert!(antialiased < smoothed, "{antialiased} < {smoothed}");
+        assert!(partial > 0);
+        // A span's own: the smoothed half draws as it does alone.
+        let mut mixed = AttributedText::default();
+        mixed.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
+        mixed.push("Hamburgefonstiv", style(FontSmoothing::Auto));
+        let mut both = AttributedText::default();
+        both.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
+        both.push("Hamburgefonstiv", style(FontSmoothing::Antialiased));
+        assert!(draw(&mixed).0 > draw(&both).0);
     }
 
     /// A layout typeset for one text draws another that differs only in

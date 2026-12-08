@@ -385,119 +385,36 @@ fn group(parts: &mut Vec<Part>, int: &str, numbers: &Numbers, grouping: Grouping
     push(parts, "integer", &int[start..]);
 }
 
-/// The language (`zh`) and the region (`TW`) of a tag, which a
-/// currency's symbol is chosen by.
-fn language_and_region(tag: &str) -> (&str, &str) {
-    (
-        tag.split('-').next().unwrap_or("en"),
-        tag.split('-')
-            .skip(1)
-            .find(|p| p.len() == 2 || p.len() == 3)
-            .unwrap_or(""),
-    )
-}
-
-/// A currency's symbol for a locale's region.
-fn currency_symbol(code: &str, display: CurrencyDisplay, lang: &str, region: &str) -> String {
-    let narrow = match code {
-        "USD" | "CAD" | "AUD" | "NZD" | "HKD" | "SGD" | "TWD" | "MXN" | "ARS" | "CLP" | "COP" => {
-            "$"
-        }
-        "EUR" => "€",
-        "GBP" => "£",
-        "JPY" | "CNY" => "¥",
-        "KRW" => "₩",
-        "INR" => "₹",
-        "RUB" => "₽",
-        "BRL" => "R$",
-        "TRY" => "₺",
-        "VND" => "₫",
-        "ILS" => "₪",
-        "PHP" => "₱",
-        "THB" => "฿",
-        "UAH" => "₴",
-        "NGN" => "₦",
-        "SEK" | "NOK" | "DKK" => "kr",
-        "PLN" => "zł",
-        "IDR" => "Rp",
-        "MYR" => "RM",
-        "ZAR" => "R",
-        "CHF" => "CHF",
-        _ => "",
-    };
-    match display {
-        CurrencyDisplay::Code | CurrencyDisplay::Name => return code.to_owned(),
-        CurrencyDisplay::NarrowSymbol if !narrow.is_empty() => return narrow.to_owned(),
-        _ => {}
-    }
-    // The currency of the locale's region gets its plain symbol (`USD` in
-    // `en-US`, `JPY` in `ja`); a tag without a region has what its
-    // language states below.
-    let home = matches!(
-        (code, region),
-        ("USD", "US")
-            | ("CAD", "CA")
-            | ("AUD", "AU")
-            | ("NZD", "NZ")
-            | ("HKD", "HK")
-            | ("SGD", "SG")
-            | ("TWD", "TW")
-            | ("MXN", "MX")
-    ) || matches!(
-        (code, lang),
-        ("JPY", "ja")
-            | ("CNY", "zh")
-            | ("KRW", "ko")
-            | ("RUB", "ru")
-            | ("TRY", "tr")
-            | ("SEK", "sv")
-            | ("PLN", "pl")
-            | ("IDR", "id")
-            | ("VND", "vi")
-            | ("THB", "th")
-    );
-    if home {
-        return match (code, lang) {
-            ("JPY", "ja") => "￥".to_owned(),
-            ("TWD", _) if lang == "zh" => "$".to_owned(),
-            _ => narrow.to_owned(),
-        };
-    }
-    match code {
-        "USD" if lang == "en" || lang == "es" || lang == "ja" || lang == "ko" => {
-            if lang == "en" && region != "US" && !region.is_empty() {
-                "US$".to_owned()
-            } else {
-                "$".to_owned()
-            }
-        }
-        "USD"
-            if lang == "de"
-                || lang == "fr"
-                || lang == "it"
-                || lang == "nl"
-                || lang == "fa"
-                || lang == "hi"
-                || lang == "ru"
-                || lang == "tr" =>
-        {
-            "$".to_owned()
-        }
-        // The rial and the afghani, as Persian writes them.
-        "IRR" if lang == "fa" => "ریال".to_owned(),
-        "AFN" if lang == "fa" => "؋".to_owned(),
-        "USD" => "US$".to_owned(),
-        "CAD" => "CA$".to_owned(),
-        "AUD" => "A$".to_owned(),
-        "NZD" => "NZ$".to_owned(),
-        "HKD" => "HK$".to_owned(),
-        "TWD" => "NT$".to_owned(),
-        "MXN" => "MX$".to_owned(),
-        "CNY" => "CN¥".to_owned(),
-        "JPY" => "¥".to_owned(),
-        "EUR" | "GBP" | "INR" | "KRW" | "BRL" | "ILS" | "VND" | "PHP" => narrow.to_owned(),
+/// A currency's symbol in a locale: its language's or region's from
+/// CLDR ([`Numbers::currencies`]), the code where it has none.
+fn currency_symbol(code: &str, display: CurrencyDisplay, numbers: &Numbers) -> String {
+    match (display, numbers.currencies.get(code)) {
+        (CurrencyDisplay::Symbol, Some((symbol, _))) => symbol.clone(),
+        (CurrencyDisplay::NarrowSymbol, Some((_, narrow))) => narrow.clone(),
         _ => code.to_owned(),
     }
+}
+
+/// Whether CLDR's currency spacing puts a no-break space between `c`, the
+/// symbol's character next to the number, and a digit where the pattern
+/// has none (`currencySpacing`'s `[[:^S:]&[:^Z:]]`): after letters
+/// (`Rp\u{a0}1.235`, `USD\u{a0}1.00`) and a dot (`Fr.\u{a0}1.00`), not
+/// after a currency sign (`US$1.00`, `€1.00`).
+fn spaced_from_digits(c: char) -> bool {
+    let sign = matches!(
+        c,
+        '$' | '\u{a2}'..='\u{a5}'
+            | '\u{58f}'
+            | '\u{60b}'
+            | '\u{9f2}'..='\u{9f3}'
+            | '\u{e3f}'
+            | '\u{17db}'
+            | '\u{20a0}'..='\u{20c0}'
+            | '\u{fdfc}'
+            | '\u{ffe0}'..='\u{ffe1}'
+            | '\u{ffe5}'..='\u{ffe6}'
+    );
+    !sign && !c.is_whitespace()
 }
 
 /// A unit's short, narrow and long forms (singular, plural).
@@ -546,8 +463,7 @@ pub(crate) fn known_unit(unit: &str) -> bool {
 }
 
 /// The parts of `value`, their digits the language's.
-pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) -> Vec<Part> {
-    let (lang, region) = language_and_region(tag);
+pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> {
     let mut parts = Vec::new();
     let (negative, number) = match value {
         Value::Nan => (false, None),
@@ -596,18 +512,23 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
             }
         }
         Style::Currency { code, display } => {
-            if let Some(separator) = &numbers.currency_group {
-                for part in body.iter_mut().filter(|p| p.kind == "group") {
-                    part.value.clone_from(separator);
+            for (kind, separator) in [
+                ("group", &numbers.currency_group),
+                ("decimal", &numbers.currency_decimal),
+            ] {
+                if let Some(separator) = separator {
+                    for part in body.iter_mut().filter(|p| p.kind == kind) {
+                        part.value.clone_from(separator);
+                    }
                 }
             }
-            let symbol = currency_symbol(code, *display, lang, region);
-            let letters = symbol.chars().last().is_some_and(char::is_alphabetic);
+            let symbol = currency_symbol(code, *display, numbers);
+            let spaced = symbol.chars().last().is_some_and(spaced_from_digits);
             sign(&mut parts);
             if numbers.currency_before && *display != CurrencyDisplay::Name {
                 push(&mut parts, "literal", numbers.currency_mark.as_str());
                 push(&mut parts, "currency", symbol);
-                let space = if numbers.currency_space.is_empty() && letters {
+                let space = if numbers.currency_space.is_empty() && spaced {
                     "\u{a0}"
                 } else {
                     numbers.currency_space.as_str()
@@ -775,7 +696,7 @@ mod tests {
 
     fn fmt(tag: &str, x: f64, f: &Format) -> String {
         let locale = resolve(&[tag.to_owned()], "en-US");
-        format(&Value::from_f64(x), f, &locale.numbers, locale.tag.as_str())
+        format(&Value::from_f64(x), f, &locale.numbers)
             .into_iter()
             .map(|p| p.value)
             .collect()
@@ -887,7 +808,7 @@ mod tests {
     fn persian_parts_carry_their_digits() {
         let fa = resolve(&["fa-IR".to_owned()], "en-US");
         let parts = |x: f64, f: &Format| -> Vec<(String, String)> {
-            format(&Value::from_f64(x), f, &fa.numbers, "fa-IR")
+            format(&Value::from_f64(x), f, &fa.numbers)
                 .into_iter()
                 .map(|p| (p.kind.to_owned(), p.value))
                 .collect()
@@ -1076,7 +997,7 @@ mod tests {
     fn a_signs_mark_is_a_part_of_its_own() {
         let parts = |tag: &str, x: f64, f: &Format| -> Vec<(&'static str, String)> {
             let locale = resolve(&[tag.to_owned()], "en-US");
-            format(&Value::from_f64(x), f, &locale.numbers, tag)
+            format(&Value::from_f64(x), f, &locale.numbers)
                 .into_iter()
                 .map(|p| (p.kind, p.value))
                 .collect()
@@ -1138,7 +1059,7 @@ mod tests {
         });
         let parts = |tag: &str| -> Vec<(&str, String)> {
             let locale = resolve(&[tag.to_owned()], "en-US");
-            format(&Value::from_f64(1234.5), &money, &locale.numbers, tag)
+            format(&Value::from_f64(1234.5), &money, &locale.numbers)
                 .into_iter()
                 .map(|p| (p.kind, p.value))
                 .collect()
@@ -1302,33 +1223,91 @@ mod tests {
         );
     }
 
-    /// A region's currency takes its plain symbol there (`USD` in `en-US`);
-    /// a tag without a region writes what its language states, as Node 26
-    /// (ICU 78.3) does: `US$` in Chinese, `$` in Hindi.
+    /// A currency's symbol is its locale's from CLDR 49, by language and
+    /// region (`nsh-i18n`'s `currencies.py`), and the space beside it
+    /// comes from the currency pattern: Indonesian's `¤#,##0.00` spaces
+    /// `Rp` from the digits but not `US$` or `€`. Every expected string
+    /// is what Node 26 (ICU 78.3) writes (#4645).
     #[test]
-    fn a_currency_symbol_is_the_regions_or_the_languages() {
-        let symbol = |tag: &str| {
-            let (lang, region) = language_and_region(tag);
-            currency_symbol("USD", CurrencyDisplay::Symbol, lang, region)
-        };
-        for (tag, expected) in [
-            ("en", "$"),
-            ("en-US", "$"),
-            ("en-GB", "US$"),
-            ("zh", "US$"),
-            ("zh-Hant", "US$"),
-            ("zh-TW", "US$"),
-            ("vi", "US$"),
-            ("sv", "US$"),
-            ("hi", "$"),
-            ("hi-IN", "$"),
-            ("ru", "$"),
-            ("ru-RU", "$"),
-            ("tr", "$"),
-            ("tr-TR", "$"),
+    fn currency_symbols_follow_cldr_49() {
+        use CurrencyDisplay::{NarrowSymbol, Symbol};
+        for (tag, code, display, expected) in [
+            ("es", "USD", Symbol, "1234,50\u{a0}US$"),
+            ("es-ES", "USD", Symbol, "1234,50\u{a0}US$"),
+            ("es-MX", "USD", Symbol, "USD\u{a0}1,234.50"),
+            ("es-419", "USD", Symbol, "USD\u{a0}1,234.50"),
+            ("fr", "USD", Symbol, "1\u{202f}234,50\u{a0}$US"),
+            ("fr-FR", "USD", Symbol, "1\u{202f}234,50\u{a0}$US"),
+            ("fr-CH", "USD", Symbol, "1'234.50\u{a0}$US"),
+            ("it", "USD", Symbol, "1234,50\u{a0}USD"),
+            ("it-IT", "USD", Symbol, "1234,50\u{a0}USD"),
+            ("it-CH", "USD", Symbol, "USD\u{a0}1234.50"),
+            ("pl", "USD", Symbol, "1234,50\u{a0}USD"),
+            ("ko", "USD", Symbol, "US$1,234.50"),
+            ("ko-KR", "USD", Symbol, "US$1,234.50"),
+            ("nl", "USD", Symbol, "US$\u{a0}1.234,50"),
+            ("nl-NL", "USD", Symbol, "US$\u{a0}1.234,50"),
+            ("en-IN", "USD", Symbol, "$1,234.50"),
+            ("en-AU", "USD", Symbol, "USD\u{a0}1,234.50"),
+            ("en-MX", "USD", Symbol, "$1,234.50"),
+            ("id", "USD", Symbol, "US$1.234,50"),
+            ("id", "EUR", Symbol, "€1.234,50"),
+            ("id", "IDR", Symbol, "Rp\u{a0}1.235"),
+            ("en-GB", "JPY", Symbol, "JP¥1,235"),
+            ("en-CA", "JPY", Symbol, "JP¥1,235"),
+            ("en-AU", "JPY", Symbol, "JPY\u{a0}1,235"),
+            ("de", "JPY", Symbol, "1.235\u{a0}¥"),
+            ("fr", "JPY", Symbol, "1\u{202f}235\u{a0}JPY"),
+            ("es", "JPY", Symbol, "1235\u{a0}JPY"),
+            ("it", "JPY", Symbol, "1235\u{a0}JPY"),
+            ("ko", "JPY", Symbol, "JP¥1,235"),
+            ("zh", "JPY", Symbol, "JP¥1,235"),
+            ("zh-TW", "JPY", Symbol, "¥1,235"),
+            ("hi", "JPY", Symbol, "JP¥1,235"),
+            ("ru", "JPY", Symbol, "1\u{a0}235\u{a0}¥"),
+            ("vi", "JPY", Symbol, "1.235\u{a0}¥"),
+            ("th", "JPY", Symbol, "¥1,235"),
+            ("pt", "JPY", Symbol, "JP¥\u{a0}1.235"),
+            ("en", "PHP", Symbol, "₱1,234.50"),
+            ("en-PH", "PHP", Symbol, "₱1,234.50"),
+            ("de", "PHP", Symbol, "1.234,50\u{a0}PHP"),
+            ("fr", "PHP", Symbol, "1\u{202f}234,50\u{a0}PHP"),
+            ("es-MX", "PHP", Symbol, "PHP\u{a0}1,234.50"),
+            ("ja", "PHP", Symbol, "PHP\u{a0}1,234.50"),
+            ("zh", "PHP", Symbol, "PHP\u{a0}1,234.50"),
+            ("zh-HK", "PHP", Symbol, "PHP\u{a0}1,234.50"),
+            ("ko", "PHP", Symbol, "PHP\u{a0}1,234.50"),
+            ("nl", "PHP", Symbol, "PHP\u{a0}1.234,50"),
+            ("pl", "PHP", Symbol, "1234,50\u{a0}PHP"),
+            ("pt", "PHP", Symbol, "PHP\u{a0}1.234,50"),
+            ("ru", "PHP", Symbol, "1\u{a0}234,50\u{a0}PHP"),
+            ("sv", "PHP", Symbol, "1\u{a0}234,50\u{a0}PHP"),
+            ("tr", "PHP", Symbol, "PHP\u{a0}1.234,50"),
+            ("vi", "PHP", Symbol, "1.234,50\u{a0}PHP"),
+            ("zh-TW", "KRW", Symbol, "￦1,235"),
+            ("zh-HK", "TWD", Symbol, "NT$1,234.50"),
+            ("en-SG", "SGD", Symbol, "$1,234.50"),
+            ("zh-SG", "SGD", Symbol, "$1,234.50"),
+            ("zh-SG", "CNY", Symbol, "CN¥1,234.50"),
+            ("fr-CH", "CHF", Symbol, "1'234.50\u{a0}CHF"),
+            ("es-CO", "COP", Symbol, "$\u{a0}1.235"),
+            ("es-CO", "USD", Symbol, "US$\u{a0}1.234,50"),
+            ("en", "USD", NarrowSymbol, "$1,234.50"),
+            ("fr", "CAD", NarrowSymbol, "1\u{202f}234,50\u{a0}$"),
+            ("ja", "JPY", NarrowSymbol, "￥1,235"),
+            ("zh-TW", "CNY", NarrowSymbol, "¥1,234.50"),
         ] {
-            assert_eq!(symbol(tag), expected, "{tag}");
+            assert_eq!(
+                fmt(tag, 1234.5, &money(code, display)),
+                expected,
+                "{tag} {code}"
+            );
         }
+        // A currency without a symbol in the data is written as its code.
+        assert_eq!(
+            fmt("en", 1234.5, &money("XPF", CurrencyDisplay::Symbol)),
+            "XPF\u{a0}1,235"
+        );
     }
 
     #[test]
@@ -1417,6 +1396,10 @@ mod tests {
             ("it-IT", 12345.5, &d, "12.345,5"),
             ("de-CH", 1234.5, &d, "1'234.5"),
             ("fr-CH", 1234.5, &d, "1'234,5"),
+            // `fr_CA.xml`'s `group` is a no-break space, not French's U+202F.
+            ("fr-CA", 1234567.5, &d, "1\u{a0}234\u{a0}567,5"),
+            ("fr-CA", 0.5, &percent, "50\u{a0}%"),
+            ("fr-CA", 1234.5, &euro, "1\u{a0}234,50\u{a0}€"),
             ("it-CH", 1234.5, &d, "1234.5"),
             ("it-CH", 12345.5, &d, "12'345.5"),
             ("de-CH", 1234.5, &franc, "CHF\u{a0}1'234.50"),
@@ -1434,7 +1417,7 @@ mod tests {
         let d = Format::DEFAULT;
         let locale = resolve(&[], "en-US");
         let text = |v: Value| -> String {
-            format(&v, &d, &locale.numbers, "en-US")
+            format(&v, &d, &locale.numbers)
                 .into_iter()
                 .map(|p| p.value)
                 .collect()

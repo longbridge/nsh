@@ -33,6 +33,8 @@
 //! pushed again). Without a composition, `realize` is one test of an
 //! `Option`: the frame is the one swap chain, as before.
 
+mod motion_cache;
+
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{
@@ -67,6 +69,12 @@ use windows::{
 };
 use windows_numerics::Matrix3x2;
 
+pub(crate) use self::motion_cache::{
+    clear_motion_caches, clear_subtree_motion_caches, clear_surface_motion_caches,
+    drop_anim_motion_caches, drop_motion_cache, drop_view_motion_cache,
+};
+#[cfg(test)]
+pub(crate) use self::motion_cache::{motion_cache_bypassed_for_test, motion_cache_bytes_for_test};
 use crate::{
     compose::{Composition, Placement},
     geom::Mat4,
@@ -211,6 +219,15 @@ pub(crate) struct DrawCx<'a> {
     /// nested clip layers must also keep alpha intact instead of setting
     /// `IGNORE_ALPHA`.
     translucent_layers: usize,
+    /// Key of the surface being drawn (for motion-cache entries and IME sync).
+    pub(crate) surface_key: u64,
+    /// Snapshot of `surface.whole_change()` for this pass.
+    pub(crate) whole_change: u64,
+    /// Opaque window background clear color when `opaque_target` and solid.
+    pub(crate) window_background: Option<Color>,
+    /// True while capturing a motion-cached subtree offscreen so nested
+    /// subtrees do not allocate redundant nested motion caches.
+    pub(crate) capturing_motion_cache: bool,
 }
 
 /// A composed item reached by a pass.
@@ -289,6 +306,10 @@ impl<'a> DrawCx<'a> {
             filter_readers: Vec::new(),
             opaque_target: false,
             translucent_layers: 0,
+            surface_key: 0,
+            whole_change: 0,
+            window_background: None,
+            capturing_motion_cache: false,
         })
     }
 
@@ -312,6 +333,10 @@ impl<'a> DrawCx<'a> {
         cx.clip_base = Some(self.clip_bounds());
         cx.group_area = self.group_area;
         cx.records = self.records;
+        cx.surface_key = self.surface_key;
+        cx.whole_change = self.whole_change;
+        cx.window_background = self.window_background;
+        cx.capturing_motion_cache = self.capturing_motion_cache;
         Ok(cx)
     }
 
@@ -1135,6 +1160,9 @@ fn draw_view_inner(
         }
         if opacity >= 1.0 && !crate::decor::layered(&state) {
             drop(state);
+            if view.has_motion_cache() {
+                motion_cache::drop_motion_cache(cx.surface_key, view);
+            }
             draw_children(cx, view, world);
             return;
         }
@@ -1204,7 +1232,15 @@ fn draw_view_inner(
         let outer = std::mem::replace(&mut cx.group_area, area);
         crate::decor::draw_layered(cx, view, world);
         cx.group_area = outer;
-    } else {
+    } else if !motion_cache::try_draw_cached(
+        cx,
+        view,
+        world,
+        own,
+        flatten_self,
+        layered,
+        clip_path.is_some(),
+    ) {
         draw_content(cx, view, world, paint_own);
     }
     cx.alpha = alpha;
@@ -1336,6 +1372,11 @@ pub(crate) fn overlap(a: &RECT, b: &RECT) -> bool {
 /// unclipped (they may draw outside their rectangle), a 3D transform
 /// below it.
 pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
+    if view.has_motion_cache()
+        && let Some(area) = motion_cache::cached_drawn_area(view)
+    {
+        return Some(area);
+    }
     let state = view.state();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // A point more for the antialiased edges.
@@ -1391,6 +1432,19 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
 /// border and outline. `paint_own` false ([`own_paint_needed`]) skips
 /// everything but the backdrop read and the children.
 pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, paint_own: bool) {
+    draw_content_inner(cx, view, world, paint_own, false);
+}
+
+/// Shared implementation of [`draw_content`]. When `external_frame` is true
+/// (an opaque motion-cache capture pass), outer `boxShadow`s, borders, and
+/// outlines are omitted here and painted on the outer window context instead.
+pub(super) fn draw_content_inner(
+    cx: &mut DrawCx<'_>,
+    view: &NshView,
+    world: Mat4,
+    paint_own: bool,
+    external_frame: bool,
+) {
     #[cfg(test)]
     tests::DRAWN.with(|d| d.set(d.get() + 1));
     // Before anything of the view draws, and before its children: the
@@ -1407,7 +1461,11 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
             }
         }
         crate::decor::draw_backdrop(cx, view, &state);
-        crate::decor::draw_background(cx, &state);
+        if external_frame {
+            crate::decor::draw_background_interior(cx, &state);
+        } else {
+            crate::decor::draw_background(cx, &state);
+        }
         crate::shader::draw(cx, &state);
     }
     let clip = state.clips();
@@ -1488,7 +1546,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
     if clip {
         cx.pop();
     }
-    if paint_own {
+    if paint_own && !external_frame {
         crate::decor::draw_border(cx, &state);
     }
 }
@@ -1693,6 +1751,17 @@ fn bitmap(
                 colorContext: std::mem::ManuallyDrop::new(None),
             },
         )
+    }
+}
+
+/// The whole of a bitmap of `size` pixels.
+#[cfg(feature = "dev")]
+pub(crate) fn whole_rect((width, height): (u32, u32)) -> D2D_RECT_U {
+    D2D_RECT_U {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
     }
 }
 
@@ -2528,7 +2597,7 @@ pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> Popup
 
 /// Draws `view` and its subtree into `target`, cleared to transparent, with
 /// its frame's top left at `inset` (points).
-fn draw_popup(
+pub(crate) fn draw_popup(
     surface: &Rc<Surface>,
     gfx: &Gfx,
     target: &ID2D1Bitmap1,
@@ -2581,10 +2650,11 @@ pub(crate) fn draw_into(
         None => (None, surface.pixel_size()),
     };
     let dc = &gfx.dc;
-    let background = color_f(match window {
+    let background_color = match window {
         Some(root) => crate::app_window::background(surface, root.id()),
         None => crate::system::window_background(surface),
-    });
+    };
+    let background = color_f(background_color);
     // The window drawn into, for its caption buttons.
     let hwnd = match window {
         Some(root) => crate::app_window::hwnd_of(surface, root.id()).unwrap_or_default(),
@@ -2601,6 +2671,10 @@ pub(crate) fn draw_into(
     cx.offscreen = offscreen;
     cx.owner = hwnd;
     cx.opaque_target = opaque_target;
+    cx.surface_key = surface.key();
+    cx.whole_change = surface.whole_change();
+    cx.window_background =
+        (opaque_target && (background_color.0 & 0xff) == 0xff).then_some(background_color);
     // Views record where the window's frame painted them (a window of the
     // app's own draws its root alone, whose views are its own).
     cx.records = !offscreen;
@@ -5033,5 +5107,1190 @@ mod tests {
             gfx.dc.SetTarget(None);
             assert!(res.is_ok(), "gfx.dc must not remain in BeginDraw: {res:?}");
         }
+    }
+
+    fn opaque_target_at(gfx: &Gfx, size: (u32, u32), scale: f32) -> ID2D1Bitmap1 {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = D2D_SIZE_U {
+            width: size.0,
+            height: size.1,
+        };
+        // SAFETY: COM call on the live context.
+        unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.unwrap()
+    }
+
+    fn start_translate_x_transition(
+        surface: &Rc<Surface>,
+        v: &NshView,
+        from_x: f32,
+        to_x: f32,
+        duration_ms: f32,
+    ) {
+        use nsh_core::{Transform, Transition, TransitionProps};
+        let mut t = Transition::default();
+        t.properties = TransitionProps(TransitionProps::TRANSFORM);
+        t.duration = duration_ms;
+        t.delay = 0.0;
+        t.easing = [0.0, 0.0, 1.0, 1.0];
+        t.spring = None;
+        let transition = Some(t);
+        let old = {
+            let mut s = v.state_mut();
+            s.style.transition = transition;
+            s.style.transform = Transform::IDENTITY;
+            let _ = s.style.transform.push(TransformKind::TranslateX, from_x);
+            (*s.style).clone()
+        };
+        {
+            let mut s = v.state_mut();
+            s.style.transform = Transform::IDENTITY;
+            let _ = s.style.transform.push(TransformKind::TranslateX, to_x);
+        }
+        crate::transition::style_changed(surface, v, &old);
+        v.moved_translation_only();
+    }
+
+    fn make_text_fixture(
+        label: &str,
+        font_size: f32,
+    ) -> (
+        std::sync::Arc<nsh_core::AttributedText>,
+        nsh_core::TextLayout,
+        Size<Points>,
+    ) {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let style = ResolvedTextStyle {
+            font_size: Points(font_size),
+            color: Color::BLACK,
+            ..Default::default()
+        };
+        let text = std::sync::Arc::new(AttributedText {
+            text: label.into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: label.encode_utf16().count() as u32,
+                style,
+            }],
+            ..Default::default()
+        });
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, measured);
+        (text, layout, measured)
+    }
+
+    fn cleartype_enabled_on_host() -> bool {
+        crate::text::rendering_params(Default::default())
+            // SAFETY: COM call on live rendering params.
+            .is_some_and(|p| unsafe {
+                use windows::Win32::Graphics::DirectWrite::{
+                    DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_ALIASED,
+                };
+                p.GetClearTypeLevel() > 0.0
+                    && p.GetPixelGeometry() != DWRITE_PIXEL_GEOMETRY_FLAT
+                    && p.GetRenderingMode() != DWRITE_RENDERING_MODE_ALIASED
+            })
+    }
+
+    #[test]
+    fn translating_subtree_caches_and_skips_descendant_draws() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (420, 240);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let container = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 300.0, 200.0),
+        );
+        {
+            let mut s = container.state_mut();
+            s.style.background_color = Color::rgba(255, 255, 255, 255);
+            s.style.overflow_hidden = true;
+        }
+        let (label_text, label_layout, measured) = make_text_fixture("Cell", 12.0);
+        for i in 0..200u32 {
+            let col = i % 10;
+            let row = i / 10;
+            let x = (col * 28 + 4) as f32;
+            let y = (row * 9 + 4) as f32;
+            let id = 10 + i * 2;
+            if i % 4 == 0 {
+                let tv = view(
+                    Some(&container),
+                    id,
+                    ViewKind::Text,
+                    rect(x, y, measured.width.0.min(26.0), measured.height.0.min(8.0)),
+                );
+                crate::text::set(
+                    &tv,
+                    &label_text,
+                    &label_layout,
+                    Bounds::new(Point::default(), measured),
+                );
+            } else {
+                let cell = view(Some(&container), id, ViewKind::View, rect(x, y, 24.0, 7.0));
+                cell.state_mut().style.background_color =
+                    Color::rgba((50 + (i * 11) % 180) as u8, 120, 200, 255);
+            }
+        }
+
+        // Initial whole frame at rest.
+        let back = target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+
+        // Start a 200 ms linear translateX: 0 -> 80 transition.
+        start_translate_x_transition(&surface, &container, 0.0, 80.0, 200.0);
+
+        // Frame 1 (t = 0 ms): captures all 200 children + container + root (202 draws).
+        surface.step_frame_clients_at(1.000);
+        let areas = changed_areas(&surface, size);
+        DRAWN.with(|d| d.set(0));
+        draw_into(&surface, &gfx, &back, 1.0, false, None, Some(&areas), None).unwrap();
+        assert_eq!(DRAWN.with(std::cell::Cell::get), 202);
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frames 2..=9 (t = 20..180 ms): cache hit skips all 200 descendants (root only = 1).
+        for step in 1..=9 {
+            let now = 1.0 + f64::from(step) * 0.020;
+            surface.step_frame_clients_at(now);
+            let areas = changed_areas(&surface, size);
+            DRAWN.with(|d| d.set(0));
+            draw_into(&surface, &gfx, &back, 1.0, false, None, Some(&areas), None).unwrap();
+            assert_eq!(
+                DRAWN.with(std::cell::Cell::get),
+                1,
+                "frame {} should draw root only and blit cached subtree",
+                step + 1
+            );
+            // Verify partial frame matches a fresh whole render byte-for-byte.
+            let fresh = target(&gfx, size);
+            draw_into(&surface, &gfx, &fresh, 1.0, false, None, None, None).unwrap();
+            assert_same_pixels(&gfx, &back, &fresh, size, "mid-slide partial vs whole");
+        }
+
+        // Frame 10 (t = 200 ms): settles, drops cache, draws uncached with byte-for-byte parity.
+        surface.step_frame_clients_at(1.200);
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        let areas = changed_areas(&surface, size);
+        fill_with_damage_and_compare_whole(&surface, &gfx, &back, size, &areas);
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn translating_subtree_preserves_cleartype_at_fractional_hidpi_and_ancestor_bg() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let cleartype_enabled = cleartype_enabled_on_host();
+        let (text, layout, measured) = make_text_fixture("ClearType HiDPI phase check", 14.0);
+        let white = Color::rgba(255, 255, 255, 255);
+
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            for tier_self_bg in [true, false] {
+                clear_motion_caches();
+                let dip_w = 340.0f32;
+                let dip_h = 160.0f32;
+                let size = (
+                    (dip_w * scale).round() as u32,
+                    (dip_h * scale).round() as u32,
+                );
+                let surface = Surface::new(Default::default());
+                surface.resized(size, scale);
+                surface.root.state_mut().style.background_color = white;
+
+                // Placed at y = 35.0 pt (52.5 px half-pixel phase at 1.5x).
+                let pane = view(
+                    Some(&surface.root),
+                    2,
+                    ViewKind::View,
+                    rect(0.0, 35.0, 220.0, 90.0),
+                );
+                {
+                    let mut s = pane.state_mut();
+                    s.style.background_color = if tier_self_bg {
+                        white
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    s.style.overflow_hidden = true;
+                }
+                let tv = view(
+                    Some(&pane),
+                    4,
+                    ViewKind::Text,
+                    rect(12.0, 16.0, measured.width.0, measured.height.0),
+                );
+                crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+                // Add 16 lightweight sibling boxes so the subtree meets the complexity gate.
+                for i in 0..16u32 {
+                    let b = view(
+                        Some(&pane),
+                        10 + i * 2,
+                        ViewKind::View,
+                        rect(
+                            12.0 + (i % 8) as f32 * 22.0,
+                            56.0 + (i / 8) as f32 * 12.0,
+                            16.0,
+                            8.0,
+                        ),
+                    );
+                    b.state_mut().style.background_color = Color::rgba(230, 235, 245, 255);
+                }
+
+                // Target delta = 80 pt (whole pixels at 1.0, 1.25, 1.5, 2.0).
+                start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+                surface.step_frame_clients_at(1.000);
+
+                // Frame 1 capture into opaque target.
+                let cached_bmp = opaque_target_at(&gfx, size, scale);
+                draw_into(&surface, &gfx, &cached_bmp, scale, false, None, None, None).unwrap();
+                assert!(
+                    motion_cache_bytes_for_test() > 0,
+                    "scale {scale} tier_self_bg {tier_self_bg} must cache"
+                );
+
+                // Frame 2 mid-slide at t = 100 ms (translateX = 40.0 pt = whole pixels at all 4 scales).
+                surface.step_frame_clients_at(1.100);
+                DRAWN.with(|d| d.set(0));
+                draw_into(&surface, &gfx, &cached_bmp, scale, false, None, None, None).unwrap();
+                assert_eq!(
+                    DRAWN.with(std::cell::Cell::get),
+                    1,
+                    "scale {scale} tier_self_bg {tier_self_bg} must hit cache"
+                );
+
+                // Compare cached mid-slide render against uncached (`offscreen = true`) render.
+                let uncached_bmp = opaque_target_at(&gfx, size, scale);
+                draw_into(&surface, &gfx, &uncached_bmp, scale, true, None, None, None).unwrap();
+
+                let got = read_opaque(&gfx, &cached_bmp, size);
+                let want = read_opaque(&gfx, &uncached_bmp, size);
+
+                // Check interior text region for exact pixel parity and ClearType RGB fringes.
+                let x0 = ((40.0 + 12.0) * scale).floor() as u32;
+                let x1 = ((40.0 + 12.0 + measured.width.0) * scale)
+                    .ceil()
+                    .min(size.0 as f32) as u32;
+                let y0 = ((35.0 + 16.0) * scale).floor() as u32;
+                let y1 = ((35.0 + 16.0 + measured.height.0) * scale)
+                    .ceil()
+                    .min(size.1 as f32) as u32;
+                let mut diffs = 0usize;
+                let mut ink = 0usize;
+                let mut fringe = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * size.0 + x) * 4) as usize;
+                        if got[idx..idx + 3] != want[idx..idx + 3] {
+                            diffs += 1;
+                        }
+                        let b = &got[idx..idx + 3];
+                        if b[0] < 245 || b[1] < 245 || b[2] < 245 {
+                            ink += 1;
+                            if (i32::from(b[0]) - i32::from(b[1])).abs() > 4
+                                || (i32::from(b[1]) - i32::from(b[2])).abs() > 4
+                            {
+                                fringe += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    diffs, 0,
+                    "scale {scale} tier_self_bg {tier_self_bg}: cached text differed from uncached"
+                );
+                assert!(ink > 0, "expected rendered text ink at scale {scale}");
+                if cleartype_enabled {
+                    assert!(
+                        fringe > 0,
+                        "scale {scale} tier_self_bg {tier_self_bg}: expected ClearType RGB fringe"
+                    );
+                }
+                clear_motion_caches();
+            }
+        }
+    }
+
+    #[test]
+    fn translating_translucent_text_subtree_does_not_degrade_cleartype() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (320, 140);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        // Two-color split backdrop (earlier siblings behind the sliding transparent pane).
+        let left_bg = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 160.0, 140.0),
+        );
+        left_bg.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let right_bg = view(
+            Some(&surface.root),
+            4,
+            ViewKind::View,
+            rect(160.0, 0.0, 160.0, 140.0),
+        );
+        right_bg.state_mut().style.background_color = Color::rgba(240, 244, 250, 255);
+
+        let pane = view(
+            Some(&surface.root),
+            6,
+            ViewKind::View,
+            rect(20.0, 16.0, 220.0, 100.0),
+        );
+        pane.state_mut().style.background_color = Color::TRANSPARENT;
+
+        let (text, layout, measured) = make_text_fixture("Split backdrop ClearType", 14.0);
+        let tv = view(
+            Some(&pane),
+            8,
+            ViewKind::Text,
+            rect(10.0, 12.0, measured.width.0, measured.height.0),
+        );
+        crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+        for i in 0..16u32 {
+            let b = view(
+                Some(&pane),
+                12 + i * 2,
+                ViewKind::View,
+                rect(
+                    10.0 + (i % 8) as f32 * 20.0,
+                    50.0 + (i / 8) as f32 * 14.0,
+                    12.0,
+                    8.0,
+                ),
+            );
+            b.state_mut().style.background_color = Color::rgba(180, 190, 210, 255);
+        }
+
+        start_translate_x_transition(&surface, &pane, 0.0, 60.0, 200.0);
+        surface.step_frame_clients_at(1.000);
+        surface.step_frame_clients_at(1.100);
+
+        let cached_attempt = opaque_target(&gfx, size);
+        draw_into(
+            &surface,
+            &gfx,
+            &cached_attempt,
+            1.0,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Must decline premultiplied caching to avoid ClearType -> grayscale degradation.
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+
+        let direct = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &direct, 1.0, true, None, None, None).unwrap();
+        let got = read_opaque(&gfx, &cached_attempt, size);
+        let want = read_opaque(&gfx, &direct, size);
+        assert_eq!(got, want);
+
+        if cleartype_enabled_on_host() {
+            let mut fringe = 0usize;
+            for y in 24..56 {
+                for x in 55..230 {
+                    let i = ((y * size.0 + x) * 4) as usize;
+                    let p = &got[i..i + 3];
+                    if (i32::from(p[0]) - i32::from(p[1])).abs() > 4
+                        || (i32::from(p[1]) - i32::from(p[2])).abs() > 4
+                    {
+                        fringe += 1;
+                    }
+                }
+            }
+            assert!(
+                fringe > 0,
+                "translucent text subtree must keep ClearType RGB subpixel rendering"
+            );
+        }
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn mid_slide_child_restyle_and_unparent_never_leave_stale_pixels() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (380, 220);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+
+        // Hidden earlier sibling behind `pane`: revealed mid-slide to verify
+        // Tier-3 ancestor ground re-validation never paints stale ground over it.
+        let backdrop_sib = view(
+            Some(&surface.root),
+            1,
+            ViewKind::View,
+            rect(30.0, 30.0, 120.0, 80.0),
+        );
+        {
+            let mut s = backdrop_sib.state_mut();
+            s.style.background_color = Color::rgba(245, 190, 40, 255);
+            s.style.hidden = true;
+        }
+
+        // Unclipped wrapper (Tier-3 root ground) with 100 children including an overflowing child.
+        let pane = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 240.0, 160.0),
+        );
+        pane.state_mut().style.background_color = Color::TRANSPARENT;
+
+        let mut children = Vec::new();
+        for i in 0..100u32 {
+            let col = i % 10;
+            let row = i / 10;
+            let c = view(
+                Some(&pane),
+                10 + i * 2,
+                ViewKind::View,
+                rect((col * 22 + 4) as f32, (row * 14 + 4) as f32, 18.0, 10.0),
+            );
+            c.state_mut().style.background_color = Color::rgba(60, 130, 210, 255);
+            children.push(c);
+        }
+        // An overflowing child extending past `pane`'s bottom edge.
+        let overflowing = view(
+            Some(&pane),
+            500,
+            ViewKind::View,
+            rect(20.0, 162.0, 80.0, 24.0),
+        );
+        overflowing.state_mut().style.background_color = Color::rgba(220, 40, 40, 255);
+
+        let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
+            draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
+            let whole = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &whole, 1.0, false, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &whole, size),
+                "{label}: partial vs whole"
+            );
+            let direct = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &direct, 1.0, true, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &direct, size),
+                "{label}: cached partial vs uncached direct"
+            );
+        };
+
+        let back = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+
+        // Frame 1 (t = 0 ms): capture under Tier-3 opaque root ground.
+        surface.step_frame_clients_at(1.000);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "frame 1 capture");
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frame 2 (t = 25 ms): cache hit.
+        surface.step_frame_clients_at(1.025);
+        let areas = changed_areas(&surface, size);
+        DRAWN.with(|d| d.set(0));
+        compare_opaque(&back, &areas, "frame 2 hit");
+
+        // Frame 3 (t = 50 ms): mutate child c1 background color mid-slide.
+        surface.step_frame_clients_at(1.050);
+        children[0].state_mut().style.background_color = Color::rgba(20, 200, 60, 255);
+        children[0].changed();
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "frame 3 child restyle");
+
+        // Frame 4 (t = 75 ms): hit refreshed cache.
+        surface.step_frame_clients_at(1.075);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "frame 4 refreshed hit");
+
+        // Frame 5 (held stationary!): unparent the overflowing child WITHOUT advancing `pane`.
+        overflowing.unparent();
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "frame 5 overflowing child unparent");
+
+        // Frame 6 (t = 100 ms): reveal earlier sibling behind transparent `pane`
+        // mid-slide; Tier-3 re-validation must invalidate the opaque white cache
+        // so the revealed yellow sibling is never obscured by stale ground.
+        surface.step_frame_clients_at(1.100);
+        backdrop_sib.state_mut().style.hidden = false;
+        backdrop_sib.changed();
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "frame 6 earlier sibling revealed");
+
+        // Frames 7..=8: continue sliding through settle.
+        for t in [1.150, 1.200] {
+            surface.step_frame_clients_at(t);
+            let areas = changed_areas(&surface, size);
+            compare_opaque(&back, &areas, "post-reveal slide");
+        }
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn continuous_child_animation_trips_thrash_guard_and_frees_vram() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (360, 200);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let pane = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 240.0, 160.0),
+        );
+        pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        pane.state_mut().style.overflow_hidden = true;
+
+        let canvas = view(
+            Some(&pane),
+            4,
+            ViewKind::Canvas,
+            rect(8.0, 8.0, 120.0, 60.0),
+        );
+        crate::canvas::create(&canvas);
+        for i in 0..8u32 {
+            let c = view(
+                Some(&pane),
+                10 + i * 2,
+                ViewKind::View,
+                rect(8.0 + i as f32 * 24.0, 80.0, 18.0, 18.0),
+            );
+            c.state_mut().style.background_color = Color::rgba(80, 120, 200, 255);
+        }
+
+        let back = target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+
+        // Frame 1: initial capture allocates VRAM.
+        surface.step_frame_clients_at(1.000);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert!(motion_cache_bytes_for_test() > 0);
+        assert!(!motion_cache_bypassed_for_test(surface.key(), pane.id()));
+
+        // Frame 2: first mid-slide canvas invalidation (miss 1) re-captures.
+        surface.step_frame_clients_at(1.020);
+        canvas.changed_rect(rect(0.0, 0.0, 40.0, 20.0));
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert!(motion_cache_bytes_for_test() > 0);
+        assert!(!motion_cache_bypassed_for_test(surface.key(), pane.id()));
+
+        // Frame 3: second mid-slide canvas invalidation (miss 2) trips thrash guard and frees VRAM.
+        surface.step_frame_clients_at(1.040);
+        canvas.changed_rect(rect(10.0, 0.0, 40.0, 20.0));
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        assert!(motion_cache_bypassed_for_test(surface.key(), pane.id()));
+
+        // Frame 4: stays bypassed with 0 VRAM for the rest of the motion run.
+        surface.step_frame_clients_at(1.060);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        assert!(motion_cache_bypassed_for_test(surface.key(), pane.id()));
+
+        // Settle clears the bypass entry cleanly.
+        surface.step_frame_clients_at(1.200);
+        assert!(!motion_cache_bypassed_for_test(surface.key(), pane.id()));
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn motion_cache_frees_vram_on_settle_minimize_detach_and_trim() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (360, 200);
+        let setup_sliding = || {
+            clear_motion_caches();
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            let pane = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(0.0, 0.0, 220.0, 150.0),
+            );
+            pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+            pane.state_mut().style.overflow_hidden = true;
+            for i in 0..20u32 {
+                let c = view(
+                    Some(&pane),
+                    10 + i * 2,
+                    ViewKind::View,
+                    rect((i % 5) as f32 * 30.0, (i / 5) as f32 * 30.0, 20.0, 20.0),
+                );
+                c.state_mut().style.background_color = Color::rgba(100, 140, 220, 255);
+            }
+            let back = target(&gfx, size);
+            start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+            surface.step_frame_clients_at(1.000);
+            draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            surface.step_frame_clients_at(1.040);
+            draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            assert!(motion_cache_bytes_for_test() > 0);
+            (surface, pane)
+        };
+
+        // (a) Transition completion (`step.finished == true`).
+        {
+            let (surface, _pane) = setup_sliding();
+            surface.step_frame_clients_at(1.200);
+            assert_eq!(motion_cache_bytes_for_test(), 0);
+        }
+
+        // (b) `surface.release_surface()` (window minimize / hide).
+        {
+            let (surface, _pane) = setup_sliding();
+            surface.release_surface();
+            assert_eq!(motion_cache_bytes_for_test(), 0);
+        }
+
+        // (c) `view.unparent()` (view detach).
+        {
+            let (_surface, pane) = setup_sliding();
+            pane.unparent();
+            assert_eq!(motion_cache_bytes_for_test(), 0);
+        }
+
+        // (d) `gfx::trim()`.
+        {
+            let (_surface, _pane) = setup_sliding();
+            gfx::trim();
+            assert_eq!(motion_cache_bytes_for_test(), 0);
+        }
+
+        // (e) Ancestor `host.unparent()` while `pane` remains parented to `host`.
+        {
+            clear_motion_caches();
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            let host = view(
+                Some(&surface.root),
+                1,
+                ViewKind::View,
+                rect(0.0, 0.0, 300.0, 180.0),
+            );
+            let pane = view(Some(&host), 2, ViewKind::View, rect(0.0, 0.0, 220.0, 150.0));
+            pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+            pane.state_mut().style.overflow_hidden = true;
+            for i in 0..20u32 {
+                let c = view(
+                    Some(&pane),
+                    10 + i * 2,
+                    ViewKind::View,
+                    rect((i % 5) as f32 * 30.0, (i / 5) as f32 * 30.0, 20.0, 20.0),
+                );
+                c.state_mut().style.background_color = Color::rgba(100, 140, 220, 255);
+            }
+            let back = target(&gfx, size);
+            start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+            surface.step_frame_clients_at(1.000);
+            draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            surface.step_frame_clients_at(1.040);
+            draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            assert!(motion_cache_bytes_for_test() > 0);
+            host.unparent();
+            assert_eq!(motion_cache_bytes_for_test(), 0);
+        }
+    }
+
+    #[test]
+    fn mid_slide_focused_input_caret_blink_invalidates_motion_cache() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (380, 220);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+
+        let pane = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 240.0, 160.0),
+        );
+        pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        pane.state_mut().style.overflow_hidden = true;
+        for i in 0..20u32 {
+            let c = view(
+                Some(&pane),
+                10 + i * 2,
+                ViewKind::View,
+                rect(
+                    (i % 5) as f32 * 40.0 + 4.0,
+                    56.0 + (i / 5) as f32 * 22.0,
+                    30.0,
+                    14.0,
+                ),
+            );
+            c.state_mut().style.background_color = Color::rgba(80, 140, 220, 255);
+        }
+
+        // Focused windowless RichEdit input inside the sliding pane.
+        let field = view(
+            Some(&pane),
+            500,
+            ViewKind::Input,
+            rect(10.0, 10.0, 180.0, 30.0),
+        );
+        crate::text_input::create(&surface, &field);
+        let mut cfg = nsh_core::InputConfig::default();
+        cfg.style.color = Color::rgba(20, 20, 20, 255);
+        cfg.caret_color = Some(Color::rgba(220, 20, 20, 255));
+        cfg.editable = true;
+        cfg.caret_hidden = false;
+        crate::text_input::config(&surface, &field, &cfg);
+        crate::text_input::value(&field, "Hello", 1);
+        crate::text_input::focus(&field);
+        crate::text_input::window_focus(&surface, true);
+
+        let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
+            draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
+            let whole = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &whole, 1.0, false, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &whole, size),
+                "{label}: partial vs whole"
+            );
+            let direct = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &direct, 1.0, true, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &direct, size),
+                "{label}: cached partial vs uncached direct"
+            );
+        };
+
+        // Initial draw so RichEdit lays out text and places its caret.
+        let back = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+
+        // Frame 1 (t = 0 ms): capture with caret ON.
+        surface.step_frame_clients_at(1.000);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "caret frame 1 capture");
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frame 2 (t = 25 ms): cache hit with caret ON.
+        surface.step_frame_clients_at(1.025);
+        let areas = changed_areas(&surface, size);
+        DRAWN.with(|d| d.set(0));
+        compare_opaque(&back, &areas, "caret frame 2 hit");
+        let before_blink = read_opaque(&gfx, &back, size);
+
+        // Frame 3 (stationary mid-slide): blink caret OFF via production path.
+        crate::text_input::blink_caret_for_test(&field);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "caret frame 3 blink off");
+        let after_blink_off = read_opaque(&gfx, &back, size);
+        assert_ne!(
+            before_blink, after_blink_off,
+            "caret blink off must visibly update pixels (not freeze caret)"
+        );
+
+        // Frame 4 (t = 75 ms): hit refreshed cache with caret OFF.
+        surface.step_frame_clients_at(1.075);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "caret frame 4 hit caret off");
+
+        // Frame 5 (stationary): second mid-slide blink (caret ON) trips THRASH_LIMIT
+        // and frees VRAM while staying pixel-exact.
+        crate::text_input::blink_caret_for_test(&field);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "caret frame 5 blink on thrash");
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+
+        // Settle and tear down focus cleanly.
+        surface.step_frame_clients_at(1.200);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "caret settle");
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        crate::text_input::removed(&surface, &pane);
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn mid_slide_child_spinner_keyframes_invalidates_and_trips_thrash_guard() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (380, 220);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+
+        let pane = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 240.0, 160.0),
+        );
+        pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        pane.state_mut().style.overflow_hidden = true;
+        for i in 0..20u32 {
+            let c = view(
+                Some(&pane),
+                10 + i * 2,
+                ViewKind::View,
+                rect(
+                    (i % 5) as f32 * 40.0 + 4.0,
+                    64.0 + (i / 5) as f32 * 22.0,
+                    30.0,
+                    14.0,
+                ),
+            );
+            c.state_mut().style.background_color = Color::rgba(70, 130, 210, 255);
+        }
+
+        // Child view running an infinite `Spin` keyframe animation inside `pane`.
+        let spinner = view(
+            Some(&pane),
+            500,
+            ViewKind::View,
+            rect(20.0, 18.0, 44.0, 12.0),
+        );
+        {
+            let old = spinner.state().style.clone();
+            {
+                let mut s = spinner.state_mut();
+                s.style.background_color = Color::rgba(220, 40, 40, 255);
+                s.style.animation = Some(nsh_core::KeyframeAnimation {
+                    keyframes: nsh_core::Keyframes::Spin,
+                    duration: 400.0,
+                    delay: 0.0,
+                    easing: [0.0, 0.0, 1.0, 1.0],
+                    iterations: None,
+                    frame_rate: None,
+                });
+            }
+            crate::transition::style_changed(&surface, &spinner, &old);
+        }
+
+        let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
+            draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
+            let whole = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &whole, 1.0, false, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &whole, size),
+                "{label}: partial vs whole"
+            );
+            let direct = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &direct, 1.0, true, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &direct, size),
+                "{label}: cached partial vs uncached direct"
+            );
+        };
+
+        let back = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+
+        // Frame 1 (t = 0 ms): initial capture.
+        surface.step_frame_clients_at(1.000);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "spinner frame 1 capture");
+        assert!(motion_cache_bytes_for_test() > 0);
+        let frame1_pixels = read_opaque(&gfx, &back, size);
+
+        // Frame 2 (t = 50 ms): spinner rotates (miss #1 -> refresh).
+        surface.step_frame_clients_at(1.050);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "spinner frame 2 miss 1");
+        assert_ne!(
+            frame1_pixels,
+            read_opaque(&gfx, &back, size),
+            "spinner must keep rotating mid-slide"
+        );
+
+        // Frame 3 (t = 100 ms): spinner rotates again (miss #2 -> THRASH_LIMIT frees VRAM).
+        surface.step_frame_clients_at(1.100);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "spinner frame 3 thrash bypass");
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+
+        // Frames 4..=5 (through settle): direct rendering stays pixel-exact and VRAM stays 0.
+        for t in [1.150, 1.200] {
+            surface.step_frame_clients_at(t);
+            let areas = changed_areas(&surface, size);
+            compare_opaque(&back, &areas, "spinner post-thrash");
+            assert_eq!(motion_cache_bytes_for_test(), 0);
+        }
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn mid_slide_async_image_decode_invalidates_motion_cache() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (380, 220);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+
+        let pane = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 240.0, 160.0),
+        );
+        pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        pane.state_mut().style.overflow_hidden = true;
+        for i in 0..20u32 {
+            let c = view(
+                Some(&pane),
+                10 + i * 2,
+                ViewKind::View,
+                rect(
+                    (i % 5) as f32 * 40.0 + 4.0,
+                    68.0 + (i / 5) as f32 * 22.0,
+                    30.0,
+                    14.0,
+                ),
+            );
+            c.state_mut().style.background_color = Color::rgba(70, 130, 210, 255);
+        }
+
+        // Image view starts unloaded (no decoded picture yet).
+        let img = view(
+            Some(&pane),
+            500,
+            ViewKind::Image,
+            rect(16.0, 12.0, 48.0, 48.0),
+        );
+        crate::image::create(&img);
+
+        let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
+            draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
+            let whole = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &whole, 1.0, false, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &whole, size),
+                "{label}: partial vs whole"
+            );
+            let direct = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &direct, 1.0, true, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &direct, size),
+                "{label}: cached partial vs uncached direct"
+            );
+        };
+
+        let back = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+
+        // Frame 1 (t = 0 ms): capture while image is still blank/loading.
+        surface.step_frame_clients_at(1.000);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "image frame 1 capture");
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frame 2 (t = 25 ms): cache hit while image is still loading.
+        surface.step_frame_clients_at(1.025);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "image frame 2 hit");
+        let before_decode = read_opaque(&gfx, &back, size);
+
+        // Frame 3 (stationary mid-slide): async image decode completes via `image::loaded`.
+        crate::image::finish_load_for_test(&surface, &img, 48, 48.0, [40, 190, 30, 255]);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "image frame 3 async decode arrival");
+        let after_decode = read_opaque(&gfx, &back, size);
+        assert_ne!(
+            before_decode, after_decode,
+            "async image decode completion must appear immediately (not stay blank)"
+        );
+
+        // Frame 4 (t = 75 ms): hit refreshed cache with decoded image baked in.
+        surface.step_frame_clients_at(1.075);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "image frame 4 refreshed hit");
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frame 5 (t = 200 ms): settle frees VRAM.
+        surface.step_frame_clients_at(1.200);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "image frame 5 settle");
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        clear_motion_caches();
+    }
+
+    #[test]
+    fn mid_slide_inner_scroll_invalidates_motion_cache() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_motion_caches();
+        let size = (380, 220);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+
+        let pane = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 240.0, 160.0),
+        );
+        pane.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        pane.state_mut().style.overflow_hidden = true;
+        for i in 0..20u32 {
+            let c = view(
+                Some(&pane),
+                10 + i * 2,
+                ViewKind::View,
+                rect(
+                    (i % 5) as f32 * 40.0 + 4.0,
+                    92.0 + (i / 5) as f32 * 16.0,
+                    30.0,
+                    12.0,
+                ),
+            );
+            c.state_mut().style.background_color = Color::rgba(70, 130, 210, 255);
+        }
+
+        // Scrollable child inside `pane` with two distinct vertical bands.
+        let scroller = view(
+            Some(&pane),
+            500,
+            ViewKind::Scroll,
+            rect(12.0, 8.0, 180.0, 76.0),
+        );
+        scroller.state_mut().style.background_color = Color::rgba(245, 245, 245, 255);
+        crate::scroll::config(&surface, &scroller, false, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &scroller,
+            nsh_core::Size::new(Points(180.0), Points(260.0)),
+        );
+        let top_band = view(
+            Some(&scroller),
+            502,
+            ViewKind::View,
+            rect(8.0, 4.0, 140.0, 60.0),
+        );
+        top_band.state_mut().style.background_color = Color::rgba(40, 110, 220, 255);
+        let bottom_band = view(
+            Some(&scroller),
+            504,
+            ViewKind::View,
+            rect(8.0, 84.0, 140.0, 60.0),
+        );
+        bottom_band.state_mut().style.background_color = Color::rgba(220, 45, 65, 255);
+
+        let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
+            draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
+            let whole = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &whole, 1.0, false, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &whole, size),
+                "{label}: partial vs whole"
+            );
+            let direct = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &direct, 1.0, true, None, None, None).unwrap();
+            assert_eq!(
+                read_opaque(&gfx, back, size),
+                read_opaque(&gfx, &direct, size),
+                "{label}: cached partial vs uncached direct"
+            );
+        };
+
+        let back = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let _ = surface.take_damage();
+
+        start_translate_x_transition(&surface, &pane, 0.0, 80.0, 200.0);
+
+        // Frame 1 (t = 0 ms): capture with scroll offset y = 0 (blue top band visible).
+        surface.step_frame_clients_at(1.000);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "scroll frame 1 capture");
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frame 2 (t = 25 ms): cache hit at scroll offset y = 0.
+        surface.step_frame_clients_at(1.025);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "scroll frame 2 hit");
+        let before_scroll = read_opaque(&gfx, &back, size);
+
+        // Frame 3 (stationary mid-slide): scroll inner `<Scroll>` down by 80 pt.
+        crate::scroll::scroll_by(&surface, &scroller, 0.0, 80.0);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "scroll frame 3 inner scroll_by");
+        let after_scroll = read_opaque(&gfx, &back, size);
+        assert_ne!(
+            before_scroll, after_scroll,
+            "inner scroll mid-slide must immediately paint newly scrolled content"
+        );
+
+        // Frame 4 (t = 75 ms): hit refreshed cache at scroll offset y = 80.
+        surface.step_frame_clients_at(1.075);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "scroll frame 4 refreshed hit");
+        assert!(motion_cache_bytes_for_test() > 0);
+
+        // Frame 5 (t = 200 ms): settle frees VRAM.
+        surface.step_frame_clients_at(1.200);
+        let areas = changed_areas(&surface, size);
+        compare_opaque(&back, &areas, "scroll frame 5 settle");
+        assert_eq!(motion_cache_bytes_for_test(), 0);
+        clear_motion_caches();
     }
 }
