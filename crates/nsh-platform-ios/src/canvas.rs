@@ -149,8 +149,8 @@ impl CanvasView {
     /// Sets the drawing's animated value slots (`(slot, value)`, every
     /// bound slot on each frame) and draws again what changed: only the
     /// operations reading a slot whose value changed, where they were and
-    /// where they are now ([`DamageScan`]).
-    pub(crate) fn set_values(&self, values: impl Iterator<Item = (u16, AnimationValue)>) {
+    /// where they are now ([`DamageScan`]). Returns true when any slot changed.
+    pub(crate) fn set_values(&self, values: impl Iterator<Item = (u16, AnimationValue)>) -> bool {
         let ivars = self.ivars();
         let mut new = ivars.pending.borrow_mut();
         let mut changed = ivars.changed.borrow_mut();
@@ -164,7 +164,7 @@ impl CanvasView {
             }
         }
         if changed.is_empty() {
-            return;
+            return false;
         }
         let drawing = ivars.drawing.borrow();
         let ops = drawing.as_ref().map_or(&[][..], |d| &d.ops[..]);
@@ -190,6 +190,7 @@ impl CanvasView {
             )),
             Damage::All => self.setNeedsDisplay(),
         }
+        true
     }
 }
 

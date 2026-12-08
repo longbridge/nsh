@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{AnimatedPropValue, AnimationProp, AnimationValue, Finished, Graph, NodeId};
 use crate::{
@@ -40,13 +40,21 @@ struct Gestures {
 /// The graph of one surface, with what binds it to views, gestures and
 /// scroll views.
 #[non_exhaustive]
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Animator {
     graph: Graph,
     /// Animations that finished, for the backend to report to JS.
     pub finished: Vec<Finished>,
     /// View id -> bound properties.
     bindings: FxHashMap<u32, Vec<(AnimationProp, NodeId)>>,
+    /// Node id -> view ids that bind this node (reverse index of `bindings`).
+    node_views: FxHashMap<NodeId, Vec<u32>>,
+    /// Views whose non-component bindings need evaluation on the next
+    /// [`Animator::write`].
+    dirty_views: FxHashSet<u32>,
+    /// Views whose `ComponentSlot` bindings need evaluation on the next
+    /// [`Animator::write_components`].
+    dirty_component_views: FxHashSet<u32>,
     /// Views whose bindings became empty since the last [`Animator::write`]:
     /// written once with [`AnimValues::default`] so backends drop stale values.
     cleared: Vec<u32>,
@@ -65,9 +73,76 @@ pub struct Animator {
     component_slots: FxHashMap<u32, Vec<Arc<str>>>,
     /// (view, slot) -> the value last written to the component.
     component_values: FxHashMap<(u32, u16), AnimatedPropValue>,
+    /// Reusable scratch buffers for draining dirty nodes and iterating dirty
+    /// views without allocating on hot paths.
+    scratch_nodes: Vec<NodeId>,
+    scratch_views: Vec<u32>,
+}
+
+impl Default for Animator {
+    fn default() -> Self {
+        Self {
+            graph: Graph::new_tracked(),
+            finished: Vec::new(),
+            bindings: FxHashMap::default(),
+            node_views: FxHashMap::default(),
+            dirty_views: FxHashSet::default(),
+            dirty_component_views: FxHashSet::default(),
+            cleared: Vec::new(),
+            gestures: FxHashMap::default(),
+            scrolls: FxHashMap::default(),
+            pulls: FxHashMap::default(),
+            sticky: Vec::new(),
+            canvas_args: Vec::new(),
+            component_slots: FxHashMap::default(),
+            component_values: FxHashMap::default(),
+            scratch_nodes: Vec::new(),
+            scratch_views: Vec::new(),
+        }
+    }
 }
 
 impl Animator {
+    fn unlink_view_nodes(&mut self, id: u32, old: &[(AnimationProp, NodeId)]) {
+        for &(_, node) in old {
+            if let Some(views) = self.node_views.get_mut(&node) {
+                if let Some(pos) = views.iter().position(|&v| v == id) {
+                    views.swap_remove(pos);
+                }
+                if views.is_empty() {
+                    self.node_views.remove(&node);
+                }
+            }
+        }
+    }
+
+    fn link_view_nodes(&mut self, id: u32, bindings: &[(AnimationProp, NodeId)]) {
+        for &(_, node) in bindings {
+            let views = self.node_views.entry(node).or_default();
+            if !views.contains(&id) {
+                views.push(id);
+            }
+        }
+    }
+
+    /// Drains invalidated graph nodes into the dirty view sets.
+    fn sync_dirty(&mut self) {
+        self.scratch_nodes.clear();
+        self.graph.drain_dirty(&mut self.scratch_nodes);
+        for i in 0..self.scratch_nodes.len() {
+            let node = self.scratch_nodes[i];
+            if let Some(views) = self.node_views.get(&node) {
+                for &view in views {
+                    self.dirty_views.insert(view);
+                    if self.component_slots.contains_key(&view) {
+                        self.dirty_component_views.insert(view);
+                    }
+                }
+            }
+        }
+        self.scratch_nodes.clear();
+    }
+
     /// Looks at one item of a batch: animation ops and bindings, gesture
     /// and scroll values, and deletions (which drop the view's entries).
     pub fn apply(&mut self, item: &MountItem) {
@@ -75,6 +150,9 @@ impl Animator {
             MountItem::Animation(op) => self.graph.apply(op.clone(), &mut self.finished),
             MountItem::ComponentPropSlots { id, names } => {
                 self.component_slots.insert(*id, names.clone());
+                if self.bindings.contains_key(id) {
+                    self.dirty_component_views.insert(*id);
+                }
             }
             MountItem::AnimationBindings { id, bindings } => {
                 // An unbound slot is written again once bound again.
@@ -84,13 +162,43 @@ impl Animator {
                             .iter()
                             .any(|(p, _)| *p == AnimationProp::ComponentSlot(slot))
                 });
+                let old = self.bindings.remove(id);
+                if let Some(ref prev) = old {
+                    self.unlink_view_nodes(*id, prev);
+                }
                 if bindings.is_empty() {
-                    if self.bindings.remove(id).is_some() && !self.cleared.contains(id) {
+                    self.dirty_views.remove(id);
+                    self.dirty_component_views.remove(id);
+                    if old.is_some() && !self.cleared.contains(id) {
                         self.cleared.push(*id);
                     }
                 } else {
                     self.cleared.retain(|v| v != id);
+                    self.link_view_nodes(*id, bindings);
+                    let has_component = bindings
+                        .iter()
+                        .any(|(p, _)| matches!(p, AnimationProp::ComponentSlot(_)));
                     self.bindings.insert(*id, bindings.clone());
+                    self.dirty_views.insert(*id);
+                    if has_component {
+                        self.dirty_component_views.insert(*id);
+                    }
+                }
+            }
+            MountItem::Create { id, .. }
+            | MountItem::ViewStyle { id, .. }
+            | MountItem::Canvas { id, .. }
+            | MountItem::Shader { id, .. } => {
+                if self.bindings.contains_key(id) {
+                    self.dirty_views.insert(*id);
+                }
+            }
+            MountItem::GpuView { id, .. } => {
+                if self.bindings.contains_key(id) {
+                    self.dirty_views.insert(*id);
+                    if self.component_slots.contains_key(id) {
+                        self.dirty_component_views.insert(*id);
+                    }
                 }
             }
             MountItem::Gestures { id, values } => {
@@ -138,7 +246,11 @@ impl Animator {
             MountItem::Delete { id } => {
                 self.component_slots.remove(id);
                 self.component_values.retain(|&(view, _), _| view != *id);
-                self.bindings.remove(id);
+                if let Some(old) = self.bindings.remove(id) {
+                    self.unlink_view_nodes(*id, &old);
+                }
+                self.dirty_views.remove(id);
+                self.dirty_component_views.remove(id);
                 self.cleared.retain(|v| v != id);
                 self.gestures.remove(id);
                 self.scrolls.remove(id);
@@ -296,23 +408,33 @@ impl Animator {
         }
     }
 
-    /// Evaluates every bound property: for each view `find` knows, `set`
-    /// gets its values and the values of its canvas slots. Views whose
-    /// bindings became empty since the last write receive
-    /// [`AnimValues::default`] once so backends drop stale values.
+    /// Evaluates every bound property whose value or binding changed since the
+    /// last write: for each affected view `find` knows, `set` gets its values
+    /// and the values of its canvas slots. Views whose bindings became empty
+    /// since the last write receive [`AnimValues::default`] once so backends
+    /// drop stale values.
     pub fn write<V>(
         &mut self,
         mut find: impl FnMut(u32) -> Option<V>,
         mut set: impl FnMut(V, AnimValues, &[(u16, AnimationValue)]),
     ) {
+        self.sync_dirty();
         for id in self.cleared.drain(..) {
             if let Some(view) = find(id) {
                 set(view, AnimValues::default(), &[]);
             }
         }
+        self.scratch_views.clear();
+        self.scratch_views.extend(self.dirty_views.drain());
         let canvas = &mut self.canvas_args;
-        for (&id, bindings) in &self.bindings {
+        for i in 0..self.scratch_views.len() {
+            let id = self.scratch_views[i];
+            let Some(bindings) = self.bindings.get(&id) else {
+                continue;
+            };
             let Some(view) = find(id) else {
+                // View not mounted yet: keep it dirty for the next write.
+                self.dirty_views.insert(id);
                 continue;
             };
             let mut values = AnimValues::default();
@@ -338,6 +460,7 @@ impl Animator {
             }
             set(view, values, canvas);
         }
+        self.scratch_views.clear();
     }
 }
 
@@ -350,10 +473,19 @@ impl Animator {
         mut find: impl FnMut(u32) -> Option<V>,
         mut set: impl FnMut(V, &str, AnimatedPropValue),
     ) {
-        for (&id, bindings) in &self.bindings {
+        self.sync_dirty();
+        self.scratch_views.clear();
+        self.scratch_views
+            .extend(self.dirty_component_views.drain());
+        for i in 0..self.scratch_views.len() {
+            let id = self.scratch_views[i];
+            let Some(bindings) = self.bindings.get(&id) else {
+                continue;
+            };
             let Some(names) = self.component_slots.get(&id) else {
                 continue;
             };
+            let mut pending = false;
             for &(prop, node) in bindings {
                 let AnimationProp::ComponentSlot(slot) = prop else {
                     continue;
@@ -366,12 +498,17 @@ impl Animator {
                     continue;
                 }
                 let Some(view) = find(id) else {
+                    pending = true;
                     continue;
                 };
                 self.component_values.insert((id, slot), value);
                 set(view, name, value);
             }
+            if pending {
+                self.dirty_component_views.insert(id);
+            }
         }
+        self.scratch_views.clear();
     }
 }
 
@@ -639,5 +776,145 @@ mod tests {
         out.clear();
         a.write(Some, |id, values, _| out.push((id, values)));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn write_emits_only_dirty_views_and_respects_restyle_and_late_mount() {
+        let mut a = Animator::default();
+        for i in 1..=20u32 {
+            a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node: i,
+                value: i as f32 * 0.05,
+            }));
+            a.apply(&MountItem::AnimationBindings {
+                id: 100 + i,
+                bindings: vec![(AnimationProp::Opacity, i)],
+            });
+        }
+
+        // Simulate view 105 not mounted yet on the first write.
+        let mut written = Vec::new();
+        a.write(
+            |id| (id != 105).then_some(id),
+            |id, values, _| written.push((id, values)),
+        );
+        assert_eq!(written.len(), 19);
+
+        // Once view 105 is mounted, only view 105 is written (idle 19 are skipped).
+        written.clear();
+        a.write(Some, |id, values, _| written.push((id, values)));
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, 105);
+        assert_eq!(written[0].1.opacity, Some(0.25));
+
+        // No changes: zero views written.
+        written.clear();
+        a.write(Some, |id, values, _| written.push((id, values)));
+        assert!(written.is_empty());
+
+        // Mutating only node 3 writes only view 103.
+        a.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 3,
+            value: 0.9,
+        }));
+        written.clear();
+        a.write(Some, |id, values, _| written.push((id, values)));
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, 103);
+        assert_eq!(written[0].1.opacity, Some(0.9));
+
+        // Restyling idle view 110 re-emits only view 110.
+        a.apply(&MountItem::ViewStyle {
+            id: 110,
+            style: Box::new(crate::ViewStyle::default()),
+        });
+        written.clear();
+        a.write(Some, |id, values, _| written.push((id, values)));
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, 110);
+
+        // Deleting a view cleans up its reverse-index edges.
+        a.apply(&MountItem::Delete { id: 103 });
+        assert!(!a.node_views.contains_key(&3));
+        a.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 3,
+            value: 0.1,
+        }));
+        written.clear();
+        a.write(Some, |id, values, _| written.push((id, values)));
+        assert!(written.is_empty());
+    }
+
+    #[test]
+    fn write_and_write_components_preserve_each_others_dirty_notifications() {
+        let mut a = Animator::default();
+        a.apply(&MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.2,
+        }));
+        a.apply(&MountItem::ComponentPropSlots {
+            id: 10,
+            names: vec!["progress".into()],
+        });
+        a.apply(&MountItem::AnimationBindings {
+            id: 10,
+            bindings: vec![
+                (AnimationProp::Opacity, 1),
+                (AnimationProp::ComponentSlot(0), 1),
+            ],
+        });
+
+        // Calling `write` first must not drop pending `write_components`.
+        let mut view_writes = 0;
+        a.write(Some, |_, _, _| view_writes += 1);
+        assert_eq!(view_writes, 1);
+        assert_eq!(
+            component_writes(&mut a),
+            vec![(
+                10,
+                "progress".to_string(),
+                AnimatedPropValue::Number(0.2_f32 as f64)
+            )]
+        );
+
+        // Calling `write_components` first must not drop pending `write`.
+        a.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 1,
+            value: 0.8,
+        }));
+        assert_eq!(
+            component_writes(&mut a),
+            vec![(
+                10,
+                "progress".to_string(),
+                AnimatedPropValue::Number(0.8_f32 as f64)
+            )]
+        );
+        view_writes = 0;
+        a.write(Some, |_, values, _| {
+            assert_eq!(values.opacity, Some(0.8));
+            view_writes += 1;
+        });
+        assert_eq!(view_writes, 1);
+
+        // Late-mounted component (`find` initially `None`) stays pending until mounted.
+        a.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 1,
+            value: 0.9,
+        }));
+        let mut late = Vec::new();
+        a.write_components(
+            |_| Option::<u32>::None,
+            |id, n, v| late.push((id, n.to_string(), v)),
+        );
+        assert!(late.is_empty());
+        assert_eq!(
+            component_writes(&mut a),
+            vec![(
+                10,
+                "progress".to_string(),
+                AnimatedPropValue::Number(0.9_f32 as f64)
+            )]
+        );
     }
 }
