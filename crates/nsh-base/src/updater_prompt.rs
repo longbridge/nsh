@@ -7,13 +7,13 @@
 //! asks.
 
 use nsh_core::{
-    desktop::WindowAttributes,
+    desktop::{SizeToContent, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::{current_window, open_window, window},
     prelude::*,
     runtime::{UpdatePrompt, set_update_presenter},
 };
 
-use crate::{button, checkbox, progress, text_view, theme::theme};
+use crate::{button, checkbox, progress, text_view, theme::theme, title_bar};
 
 /// Installs the window as the engine's update prompt.
 pub(crate) fn install() {
@@ -42,11 +42,23 @@ fn present(prompt: &UpdatePrompt) -> bool {
     attributes.resizable = Some(false);
     attributes.minimizable = Some(false);
     attributes.maximizable = Some(false);
+    // The app draws the bar in the theme's colors: the system's follows the
+    // OS appearance, a light bar over a dark theme's prompt.
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    attributes.title_bar = Some(bar);
+    // Without notes there is nothing to fill: the window is as tall as what
+    // it says, not a fixed height with an empty middle.
+    let has_notes = prompt.notes.as_ref().is_some_and(|n| !n.trim().is_empty());
+    if !has_notes {
+        attributes.size_to_content = Some(SizeToContent::Height);
+    }
+    let height = if has_notes { 400.0 } else { 200.0 };
     open_window(
         window()
             .id("nsh-updater")
             .title("Software Update")
-            .default_size(size(px(560.0), px(400.0)))
+            .default_size(size(px(520.0), px(height)))
             .attributes(attributes)
             .content(move || prompt_view(prompt.clone())),
     )
@@ -76,6 +88,16 @@ fn action(label: &'static str, primary: bool, on_press: impl Fn() + 'static) -> 
         .h(px(28.0))
         .px(px(14.0))
         .rounded(move || Length::from(theme().radius))
+        // A secondary button has an edge: in dark themes its fill is close to
+        // the window's background and would read as a dark hole.
+        .border_1()
+        .border_color(move || {
+            if primary {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
         .bg(move || {
             if primary {
                 theme().primary
@@ -83,6 +105,7 @@ fn action(label: &'static str, primary: bool, on_press: impl Fn() + 'static) -> 
                 theme().secondary
             }
         })
+        .hover(|s| s.opacity(0.9))
         .active(|s| s.opacity(0.8))
         .child(
             text(label)
@@ -111,10 +134,16 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
         move || window.close()
     };
     let title = format!("A new version of {} is available!", prompt.app_name);
-    let subtitle = format!(
-        "{} {} is now available\u{2014}you have {}. Would you like to download it now?",
+    let versions = format!(
+        "{} {} is now available\u{2014}you have {}.",
         prompt.app_name, prompt.version, prompt.current_version
     );
+    // The question only while it is one: once the download started it reads
+    // as a statement.
+    let subtitle = move || match stage.get() {
+        Stage::Ask => format!("{versions} Would you like to download it now?"),
+        _ => versions.clone(),
+    };
     let notes = prompt.notes.clone().filter(|n| !n.trim().is_empty());
 
     let install = {
@@ -277,93 +306,115 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
         }
     };
 
+    let has_notes = notes.is_some();
     view()
-        .size_full()
-        .p(px(20.0))
-        .gap_3()
+        .w_full()
+        // Sized to its content without notes: a full-height root would ask the
+        // window for its own height.
+        .style_when(has_notes, |s| s.h_full())
         .bg(move || theme().background)
         .child(
-            view()
-                .gap_1()
-                .child(
-                    text(title)
-                        .text_base()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(subtitle)
-                        .text_sm()
-                        .text_color(move || theme().muted_foreground),
-                ),
+            title_bar().h(px(36.0)).items_center().child(
+                text("Software Update")
+                    .flex_1()
+                    .text_center()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().muted_foreground),
+            ),
         )
-        .child(match notes {
-            Some(notes) => view()
-                .flex_1()
-                .min_h(px(0.0))
-                .gap_1()
+        .child(
+            view()
+                .style_when(has_notes, |s| s.flex_1().min_h(px(0.0)))
+                .px(px(20.0))
+                .pt(px(4.0))
+                .pb(px(20.0))
+                .gap_4()
                 .child(
-                    text("Release Notes:")
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    scroll()
-                        .flex_1()
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .rounded(move || Length::from(theme().radius))
-                        .bg(move || theme().card)
+                    view()
+                        .gap_1()
                         .child(
-                            text_view()
-                                .markdown(move || Some(SharedString::from(notes.clone())))
-                                .selectable(true)
-                                .p(px(12.0))
-                                .gap_2()
+                            text(title)
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(subtitle)
                                 .text_sm()
-                                .text_color(move || theme().card_foreground),
+                                .text_color(move || theme().muted_foreground),
                         ),
                 )
-                .into_element(),
-            None => view().flex_1().into_element(),
-        })
-        .child(when(prompt.can_install, {
-            let prompt = prompt.clone();
-            move || {
-                let prompt = prompt.clone();
-                checkbox()
-                    .checked(automatic)
-                    .on_change(move |next: &bool| {
-                        automatic.set(*next);
-                        prompt.set_automatic(*next);
-                    })
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .indicator_style(|s| {
-                        s.size(px(16.0))
-                            .rounded(px(4.0))
-                            .border_1()
+                .child(match notes {
+                    Some(notes) => view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .gap_1()
+                        .child(
+                            text("Release Notes:")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .rounded(move || Length::from(theme().radius))
+                                .bg(move || theme().card)
+                                .child(
+                                    text_view()
+                                        .markdown(move || Some(SharedString::from(notes.clone())))
+                                        .selectable(true)
+                                        .p(px(12.0))
+                                        .gap_2()
+                                        .text_sm()
+                                        .text_color(move || theme().card_foreground),
+                                ),
+                        )
+                        .into_element(),
+                    None => view().into_element(),
+                })
+                .child(when(prompt.can_install, {
+                    let prompt = prompt.clone();
+                    move || {
+                        let prompt = prompt.clone();
+                        checkbox()
+                            .checked(automatic)
+                            .on_change(move |next: &bool| {
+                                automatic.set(*next);
+                                prompt.set_automatic(*next);
+                            })
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                    })
-                    .indicator_class("border-input checked:bg-primary checked:border-primary")
-                    .indicator(
-                        text("\u{2713}")
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(move || theme().primary_foreground)
-                            .style_when(move || !automatic.get(), |s| s.opacity(0.0)),
-                    )
-                    .child(
-                        text("Automatically download and install updates in the future")
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-            }
-        }))
-        .child(dynamic(footer))
+                            .gap_2()
+                            .indicator_style(|s| {
+                                s.size(px(16.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .items_center()
+                                    .justify_center()
+                            })
+                            .indicator_class(
+                                "border-input checked:bg-primary checked:border-primary",
+                            )
+                            .indicator(
+                                text("\u{2713}")
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(move || theme().primary_foreground)
+                                    .style_when(move || !automatic.get(), |s| s.opacity(0.0)),
+                            )
+                            .child(
+                                text("Automatically download and install updates in the future")
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                    }
+                }))
+                .child(dynamic(footer)),
+        )
 }
 
 #[cfg(test)]
