@@ -83,6 +83,22 @@ fn layout_text(layout: &DockAreaLayout) -> String {
     out
 }
 
+/// The layout of `two_groups` with the first group at 300, written as an app
+/// writes one in TSX: no node has an id (a `DockLayout` assigns them).
+fn written_without_ids() -> DockAreaLayout {
+    let tabs = |panels: &[&str]| DockNode::Tabs {
+        id: None,
+        panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+        active_index: 0,
+    };
+    DockAreaLayout::new(DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![tabs(&["a", "b"]), tabs(&["c"])],
+        sizes: vec![Some(px(300.0)), None],
+    })
+}
+
 /// Two groups side by side (`a b`, 400 wide, and `c`).
 fn two_groups() -> DockAreaLayout {
     DockAreaLayout::new(
@@ -293,17 +309,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                         .test_id("write-layout")
                         .w(px(20.0))
                         .h(px(20.0))
-                        .on_press(move || {
-                            // The app's own layout, written without ids.
-                            layout.set(DockAreaLayout::new(
-                                DockLayout::h_split()
-                                    .child(
-                                        DockLayout::tabs().panel("a").panel("b"),
-                                        Some(px(300.0)),
-                                    )
-                                    .child(DockLayout::tabs().panel("c"), None),
-                            ))
-                        }),
+                        .on_press(move || layout.set(written_without_ids())),
                 )
                 .child(button(
                     "show-group-a",
@@ -1033,6 +1039,7 @@ fn a_layout_the_app_writes_again_keeps_its_groups() {
     let mut app = start(two_groups(), 1000.0);
     let before = group_of_a(&mut app);
     assert_ne!(before, "None");
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
     // The app writes the layout anew, without ids, resizing the first group.
     app.press("id:write-layout").unwrap();
     // The new size shows the layout was passed again.
