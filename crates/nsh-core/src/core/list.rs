@@ -790,7 +790,7 @@ pub(super) struct ListState {
     /// change of columns.
     splice_anchor: f32,
     /// The item the last change of the items kept in place, until the user
-    /// scrolls: rows that change put above it in the viewport show with
+    /// or the app scrolls: rows that change put above it in the viewport show with
     /// estimated sizes, and measuring them keeps it in place too
     /// ([`Self::above_kept_item`]).
     kept_item: Option<u32>,
@@ -1521,8 +1521,9 @@ impl ListState {
     /// `offset` (animated or not); `None` (a plain offset) ends the pin.
     pub(super) fn pin(&mut self, target: Option<PinTarget>, offset: f32, animated: bool) {
         // The app scrolled the list (`initialScrollIndex` too): where it
-        // lands may be near the start.
+        // lands may be near the start, and other rows are read there.
         self.moved_by_scroll = true;
+        self.kept_item = None;
         self.pin = target.map(|target| Pin {
             target,
             at: offset,
@@ -3153,6 +3154,33 @@ mod tests {
             .sum();
         assert_eq!(scroll, 0.0);
         assert_eq!(in_viewport(&l, 0), 160.0);
+    }
+
+    /// A scroll command from the app (here to the new first row) ends
+    /// keeping the row rows were prepended above: the new rows measured
+    /// where it lands do not scroll, so they do not fight the command.
+    #[test]
+    fn a_scroll_command_ends_keeping_the_row_rows_were_prepended_above() {
+        let mut l = list(20, 50.0, 650.0);
+        l.loads_at_start = true;
+        l.extras[0].cell = 0;
+        l.extras[0].size = 160.0;
+        for i in 0..20 {
+            measure(&mut l, i, 100.0);
+        }
+        l.splice(0, 0, 20);
+        l.take_splice_anchor();
+        let target = PinTarget::Index {
+            index: 0,
+            view_position: 0.0,
+            view_offset: 0.0,
+        };
+        let offset = l.target_offset(target);
+        l.pin(Some(target), offset, false);
+        l.jump(offset);
+        for i in 0..5 {
+            assert_eq!(measure(&mut l, i, 100.0), 0.0, "{i}");
+        }
     }
 
     /// Once the user scrolls, rows prepended before no longer count as put
