@@ -220,8 +220,14 @@ jobs:
           # bundler or parser. Neither builds what only the hosts need: the
           # app's crate uses `nsh-platform-linux`, whose web views (WebKitGTK,
           # not installed here) the Linux host turns on.
+          # `nsh check` writes its workspace to `.nsh/rust-describe`, `nsh
+          # test` to `.nsh/rust` (each keyed by whether it unifies features).
           check() {
-            cargo tree --manifest-path examples/gallery-rs/.nsh/rust/Cargo.toml \
+            case "$1" in
+              describe) workspace=rust-describe ;;
+              *) workspace=rust ;;
+            esac
+            cargo tree --manifest-path "examples/gallery-rs/.nsh/$workspace/Cargo.toml" \
               -p "nsh-app-gallery-native-$1" -e normal --target all \
               > "$RUNNER_TEMP/$1-dependencies.txt"
             if grep -E "$2" "$RUNNER_TEMP/$1-dependencies.txt"; then
