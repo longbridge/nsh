@@ -1212,6 +1212,13 @@ fn is_break(unit: Option<&u16>) -> bool {
     )
 }
 
+/// True for whitespace stripped before a trimming ellipsis so an end
+/// ellipsis never follows a space.
+fn is_trim_space(unit: Option<&u16>) -> bool {
+    unit.and_then(|&u| char::from_u32(u32::from(u)))
+        .is_some_and(char::is_whitespace)
+}
+
 /// The line metrics of a configured layout.
 fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) {
     if buf.is_empty() {
@@ -1779,7 +1786,11 @@ impl DWriteTextEngine {
             } else {
                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
             });
-            let _ = format.SetWordWrapping(if t.no_wrap {
+            // Single-line text stays on one line so DirectWrite trims
+            // character-by-character at the box width (matching CoreText,
+            // Pango, StaticLayout, and Web) instead of word-wrapping a long
+            // following token off line 1 before applying the ellipsis.
+            let _ = format.SetWordWrapping(if t.no_wrap || t.max_lines == 1 {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             } else {
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK
@@ -1982,6 +1993,7 @@ impl DWriteTextEngine {
             && lines.len() > shown
             && shown > 0
             && lines[shown - 1].newlineLength > 0
+            && !lines[shown - 1].isTrimmed.as_bool()
     }
 
     /// The extents above and below the baseline of the line of `p` from
@@ -2418,7 +2430,7 @@ impl DWriteTextEngine {
             } else {
                 None
             };
-            let (drawn, recording, text) = match &cut {
+            let (drawn, mut recording, text) = match &cut {
                 Some(c) => (
                     &c.layout,
                     Self::record(&c.layout, &c.placeholders, &c.indents),
@@ -2473,6 +2485,102 @@ impl DWriteTextEngine {
                     .round()
                     .max(0.0) as usize
             };
+            // DirectWrite's character trimming on an unwrapped line can end
+            // right after a space ("Cache layer …"). Strip trailing whitespace
+            // before any trimming sign and close the gap in line alignment.
+            if cut.is_none() && recording.runs.iter().any(|r| r.sign) {
+                let align = match p.attributed.align {
+                    TextAlign::Auto if p.attributed.rtl || p.rtl => 1.0f32,
+                    TextAlign::Justify if p.rtl => 1.0,
+                    TextAlign::Auto | TextAlign::Left | TextAlign::Justify => 0.0,
+                    TextAlign::Center => 0.5,
+                    TextAlign::Right => 1.0,
+                };
+                for line_idx in 0..shown {
+                    if !recording
+                        .runs
+                        .iter()
+                        .any(|r| r.sign && line_of(r.y) == line_idx)
+                    {
+                        continue;
+                    }
+                    let last_attachment_index = recording
+                        .objects
+                        .iter()
+                        .filter_map(|&(n, _, oy)| {
+                            let a = p.attachments.get(n)?;
+                            (line_of(oy + a.height) == line_idx).then_some(a.index)
+                        })
+                        .max();
+                    let mut non_sign: Vec<usize> = recording
+                        .runs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, r)| {
+                            (!r.sign && line_of(r.y) == line_idx && !r.indices.is_empty())
+                                .then_some(i)
+                        })
+                        .collect();
+                    non_sign.sort_by_key(|&i| {
+                        recording.runs[i].indices.iter().copied().max().unwrap_or(0)
+                    });
+                    let mut removed = 0.0f32;
+                    let mut cut_at: Option<u32> = None;
+                    for &run_idx in non_sign.iter().rev() {
+                        let raw = &mut recording.runs[run_idx];
+                        let mut keep = raw.indices.len();
+                        while keep > 0 {
+                            let idx = raw.indices[keep - 1];
+                            if last_attachment_index.is_some_and(|a| p.orig(idx) <= a) {
+                                break;
+                            }
+                            if !is_trim_space(text.get(idx as usize)) {
+                                break;
+                            }
+                            removed += raw.advances[keep - 1];
+                            cut_at = Some(idx);
+                            keep -= 1;
+                        }
+                        if keep < raw.indices.len() {
+                            raw.glyphs.truncate(keep);
+                            raw.advances.truncate(keep);
+                            raw.offsets.truncate(keep);
+                            raw.indices.truncate(keep);
+                        }
+                        if keep > 0 {
+                            break;
+                        }
+                    }
+                    if removed > 0.0 {
+                        let (non_sign_shift, sign_shift) = if p.rtl {
+                            (-removed * (1.0 - align), removed * align)
+                        } else {
+                            (removed * align, -removed * (1.0 - align))
+                        };
+                        for raw in &mut recording.runs {
+                            if line_of(raw.y) != line_idx {
+                                continue;
+                            }
+                            if raw.sign {
+                                raw.x += sign_shift;
+                                if let Some(at) = cut_at {
+                                    raw.indices.fill(at);
+                                }
+                            } else {
+                                raw.x += non_sign_shift;
+                            }
+                        }
+                        for &mut (n, ref mut ox, oy) in &mut recording.objects {
+                            if let Some(a) = p.attachments.get(n)
+                                && line_of(oy + a.height) == line_idx
+                            {
+                                *ox += non_sign_shift;
+                            }
+                        }
+                    }
+                }
+                recording.runs.retain(|r| !r.glyphs.is_empty());
+            }
             // Runs by line, with the extent of their glyphs that are not
             // trailing whitespace.
             let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
@@ -4503,10 +4611,11 @@ mod tests {
     }
 
     /// An end ellipsis follows no whitespace on any backend (#4681).
-    /// DirectWrite's trimming already ends a line at a word or inside one,
-    /// never after a space ("for the catalogue ..."), so the engine needs no
-    /// cut of its own; this holds it to the rule at every width, whichever
-    /// way the text is aligned.
+    /// When DirectWrite's character trimming lands after a space on an
+    /// unwrapped single line ("for the catalogue …"), `layout_inner` strips
+    /// the trailing whitespace before the trimming sign and closes the gap;
+    /// this holds it to the rule at every width, whichever way the text is
+    /// aligned.
     #[test]
     fn an_end_ellipsis_follows_no_whitespace() {
         let engine = engine();
@@ -5048,6 +5157,26 @@ mod tests {
             assert_eq!(shown.starts_with("Start"), keeps_start, "{mode:?}: {shown}");
             assert_eq!(shown.ends_with(", end"), keeps_end, "{mode:?}: {shown}");
         }
+    }
+
+    #[test]
+    fn single_line_tail_ellipsis_keeps_partial_following_word() {
+        let engine = engine();
+        let mut t = text(&[("· 116.204.99.124", plain(13.0))]);
+        t.max_lines = 1;
+        t.ellipsize = EllipsizeMode::Tail;
+        let prepared = engine.prepare(&t);
+        let full = engine.measure(&prepared, None);
+        let narrow = engine.measure(&prepared, Some(px(full.width.0 * 0.7)));
+        let layout = engine.layout(&prepared, narrow);
+        let lines = engine.lines(&layout);
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].x + lines[0].width).0 <= narrow.width.0 + 1.0);
+        let shown = drawn(&t, &layout);
+        assert!(
+            shown.starts_with("· 116"),
+            "single-line ellipsis must truncate inside the following word: {shown:?}"
+        );
     }
 
     #[test]
