@@ -41,6 +41,8 @@ compiler = ["browser", "dep:nsh-bundler"]
 # `nsh/base` and the standard modules the app does not use. Never served
 # as it is.
 linkable = []
+# The prebuilt runtime for TSX pages. Rust apps can also construct their own cores.
+published-page = ["browser", "linkable", "nsh-core/web-page-layout"]
 # The development host's (`nsh-dev.wasm`): development bundles with hot
 # module replacement, and the model of the app that `nsh test --target web`
 # asks about (`nsh_testing::agent`).

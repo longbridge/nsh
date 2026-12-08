@@ -5260,7 +5260,9 @@ impl<M: TextEngine> Core<M> {
     /// Tells the layout what its grid takes from node `key`
     /// ([`Self::grid_role`]).
     fn sync_grid_role(&mut self, key: Key) {
-        if let Some(layout) = self.nodes[key as usize].layout {
+        if terminal_layout::Grid::SUPPORTED
+            && let Some(layout) = self.nodes[key as usize].layout
+        {
             let role = self.grid_role(key);
             if self.layout.set_role(layout, role) {
                 self.needs_layout = true;
