@@ -31,7 +31,7 @@ use crate::{
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
     geometry::Points,
-    list_diff::ListDiff,
+    list_diff::{ListDiff, longest_increasing},
     tailwind::ClassList,
 };
 
@@ -4673,25 +4673,9 @@ impl<M: TextEngine> Core<M> {
 
         // Longest strictly increasing subsequence of current positions in
         // desired order.
-        let mut tails: Vec<usize> = Vec::with_capacity(ranks.len());
-        let mut previous = vec![usize::MAX; ranks.len()];
-        for (i, &(_, rank)) in ranks.iter().enumerate() {
-            let at = tails.partition_point(|&j| ranks[j].1 < rank);
-            if at > 0 {
-                previous[i] = tails[at - 1];
-            }
-            if at == tails.len() {
-                tails.push(i);
-            } else {
-                tails[at] = i;
-            }
-        }
-        let mut keep = FxHashSet::with_capacity_and_hasher(tails.len(), Default::default());
-        let mut at = tails.last().copied().unwrap_or(usize::MAX);
-        while at != usize::MAX {
-            keep.insert(ids[ranks[at].0]);
-            at = previous[at];
-        }
+        let keep: FxHashSet<_> = longest_increasing(ranks.iter().map(|&(_, rank)| Some(rank)))
+            .map(|i| ids[ranks[i].0])
+            .collect();
 
         self.nodes[parent_key as usize].children = final_children;
         self.layout.replace_children(parent_layout, &final_layout);

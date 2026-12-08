@@ -24,7 +24,7 @@ use rquickjs::qjs;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    dom,
+    dom, host,
     modules::{Export, Item, Ts},
     reactive::{self, arg},
 };
@@ -183,6 +183,18 @@ fn set(cx: *mut JsContext, obj: JsValue, key: &CStr, v: JsValue) {
     unsafe { qjs::JS_SetPropertyStr(cx, obj, key.as_ptr(), v) };
 }
 
+/// `set` that reports a failed set: `Err(JS_EXCEPTION)` with the exception
+/// pending. `v` is taken either way.
+fn try_set(cx: *mut JsContext, obj: JsValue, key: &CStr, v: JsValue) -> Result<(), JsValue> {
+    // SAFETY: `obj` is a live value of `cx` and `key` is NUL-terminated;
+    // QuickJS takes `v`, freeing it when the set fails.
+    if unsafe { qjs::JS_SetPropertyStr(cx, obj, key.as_ptr(), v) } < 0 {
+        Err(qjs::JS_EXCEPTION)
+    } else {
+        Ok(())
+    }
+}
+
 fn get(cx: *mut JsContext, obj: JsValue, key: &CStr) -> JsValue {
     // SAFETY: a property read of a live value.
     unsafe {
@@ -257,17 +269,24 @@ fn point(cx: *mut JsContext, p: &TouchPoint, timestamp: f64) -> JsValue {
     o
 }
 
-/// `Modifiers` as a press event's (`{ control, alt, shift, platform, altGraph }`).
-fn modifiers_object(cx: *mut JsContext, m: &Modifiers) -> JsValue {
-    // SAFETY: a new object.
+/// `Modifiers` as a press event's (`{ control, alt, shift, platform, altGraph }`,
+/// the fields of [`host::modifier_fields`]); `Err(JS_EXCEPTION)` with the
+/// exception pending when it could not be built.
+fn modifiers_object(cx: *mut JsContext, m: &Modifiers) -> Result<JsValue, JsValue> {
+    // SAFETY: a new object of `cx`, owned here.
     let o = unsafe { qjs::JS_NewObject(cx) };
-    let flag = |v: bool| if v { qjs::JS_TRUE } else { qjs::JS_FALSE };
-    set(cx, o, c"control", flag(m.ctrl));
-    set(cx, o, c"alt", flag(m.alt));
-    set(cx, o, c"shift", flag(m.shift));
-    set(cx, o, c"platform", flag(m.cmd));
-    set(cx, o, c"altGraph", flag(m.alt_graph));
-    o
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(o) } {
+        return Err(o);
+    }
+    for (key, value) in host::modifier_fields(m) {
+        let flag = if value { qjs::JS_TRUE } else { qjs::JS_FALSE };
+        if let Err(err) = try_set(cx, o, key, flag) {
+            free(cx, o);
+            return Err(err);
+        }
+    }
+    Ok(o)
 }
 
 fn array(cx: *mut JsContext, mut values: Vec<JsValue>) -> JsValue {
@@ -287,7 +306,8 @@ unsafe extern "C" fn stop_propagation(
 }
 
 /// The event handlers get: about `about`, with `touches` down and
-/// `changed`.
+/// `changed`; `Err(JS_EXCEPTION)` with the exception pending when its
+/// modifiers could not be set.
 fn event(
     cx: *mut JsContext,
     about: &TouchPoint,
@@ -295,7 +315,7 @@ fn event(
     changed: &[&TouchPoint],
     timestamp: f64,
     modifiers: &Modifiers,
-) -> JsValue {
+) -> Result<JsValue, JsValue> {
     // SAFETY: a new object taking its fields.
     let e = unsafe { qjs::JS_NewObject(cx) };
     set(cx, e, c"identifier", number(about.id as f64));
@@ -306,7 +326,11 @@ fn event(
     set(cx, e, c"target", number(about.target as f64));
     set(cx, e, c"timestamp", number(timestamp));
     set_pointer(cx, e, about);
-    set(cx, e, c"modifiers", modifiers_object(cx, modifiers));
+    if let Err(err) = modifiers_object(cx, modifiers).and_then(|m| try_set(cx, e, c"modifiers", m))
+    {
+        free(cx, e);
+        return Err(err);
+    }
     let list = |ps: &[&TouchPoint]| array(cx, ps.iter().map(|p| point(cx, p, timestamp)).collect());
     set(cx, e, c"touches", list(touches));
     set(cx, e, c"changedTouches", list(changed));
@@ -319,7 +343,7 @@ fn event(
     );
     // SAFETY: a dup the object holds (a cycle the GC collects).
     set(cx, e, c"nativeEvent", unsafe { qjs::JS_DupValue(cx, e) });
-    e
+    Ok(e)
 }
 
 fn stopped(cx: *mut JsContext, e: JsValue) -> bool {
@@ -579,6 +603,10 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         &touch.modifiers,
     );
     let result = (|| -> Result<(), JsValue> {
+        // An event that could not be built fails like a throwing handler:
+        // the lifted touches' paths and a terminal responder are still
+        // cleaned up below.
+        let e = e?;
         let raw = match phase {
             TouchPhase::Start => "onTouchStart",
             TouchPhase::Move => "onTouchMove",
@@ -619,7 +647,9 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
         }
         Ok(())
     })();
-    free(cx, e);
+    if let Ok(e) = e {
+        free(cx, e);
+    }
     if lifted {
         let mut paths = touches(cx).paths.borrow_mut();
         for p in &changed {

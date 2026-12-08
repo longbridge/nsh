@@ -12190,36 +12190,21 @@ impl<M: TextEngine> Core<M> {
                 ));
                 let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout = engine.layout(&prepared, size);
-                cx.laid_out = Some(LaidText {
-                    content,
-                    layout: text_layout.clone(),
-                    text: text.clone(),
-                });
-                cx.metadata_changed = false;
-                if report_lines {
-                    self.events.push(crate::element::JsEvent::Event(
-                        id,
-                        EventKind::TextLayout,
-                        text_lines(engine, &text, &text_layout),
-                    ));
-                    keep_geometry(
-                        &self.geometry_engine,
-                        &mut self.geometries,
-                        id,
-                        &text_layout,
-                        &text,
-                        &cx.spacers,
-                    );
-                }
-                if !text.attachments.is_empty() {
-                    placements.push((key, text_layout.clone(), content));
-                }
-                self.mount.push(MountItem::Text {
+                commit_text(
+                    engine,
+                    &self.geometry_engine,
+                    &mut self.geometries,
+                    &mut self.events,
+                    &mut self.mount,
+                    &mut placements,
+                    cx,
+                    key,
                     id,
-                    text,
-                    layout: text_layout,
                     content,
-                });
+                    text,
+                    text_layout,
+                    report_lines,
+                );
                 continue;
             }
             if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), size.height) {
@@ -12238,84 +12223,57 @@ impl<M: TextEngine> Core<M> {
                 let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout =
                     engine.layout(&prepared, Size::new(typeset(size.width), size.height));
-                cx.laid_out = Some(LaidText {
-                    content,
-                    layout: text_layout.clone(),
-                    text: text.clone(),
-                });
-                cx.metadata_changed = false;
-                if report_lines {
-                    self.events.push(crate::element::JsEvent::Event(
-                        id,
-                        EventKind::TextLayout,
-                        text_lines(engine, &text, &text_layout),
-                    ));
-                    keep_geometry(
-                        &self.geometry_engine,
-                        &mut self.geometries,
-                        id,
-                        &text_layout,
-                        &text,
-                        &cx.spacers,
-                    );
-                }
-                if !text.attachments.is_empty() {
-                    placements.push((key, text_layout.clone(), content));
-                }
-                self.mount.push(MountItem::Text {
+                commit_text(
+                    engine,
+                    &self.geometry_engine,
+                    &mut self.geometries,
+                    &mut self.events,
+                    &mut self.mount,
+                    &mut placements,
+                    cx,
+                    key,
                     id,
-                    text,
-                    layout: text_layout,
                     content,
-                });
+                    text,
+                    text_layout,
+                    report_lines,
+                );
                 continue;
             }
-            let text_layout = match &cx.laid_out {
+            // Its lines are reported only when they were typeset again: a
+            // layout kept from before was reported when it was made.
+            let (text_layout, typeset_again) = match &cx.laid_out {
                 Some(l) if l.content == content => continue,
                 // Only moved (padding, vertical alignment): the same layout.
-                Some(l) if l.content.size == size => l.layout.clone(),
+                Some(l) if l.content.size == size => (l.layout.clone(), false),
                 // Another width with the same lines in the same places: what
                 // a window's resize does to most text, typeset for nothing.
-                Some(l) if keeps_lines(cx, l, size) => l.layout.clone(),
+                Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
                 _ => {
                     let prepared = cx.prepared.get_or_insert_with(|| {
                         engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
                     });
                     let layout =
                         engine.layout(prepared, Size::new(typeset(size.width), size.height));
-                    if report_lines {
-                        self.events.push(crate::element::JsEvent::Event(
-                            id,
-                            EventKind::TextLayout,
-                            text_lines(engine, &cx.text, &layout),
-                        ));
-                        keep_geometry(
-                            &self.geometry_engine,
-                            &mut self.geometries,
-                            id,
-                            &layout,
-                            &cx.text,
-                            &cx.spacers,
-                        );
-                    }
-                    layout
+                    (layout, true)
                 }
             };
-            cx.laid_out = Some(LaidText {
-                content,
-                layout: text_layout.clone(),
-                text: cx.text.clone(),
-            });
-            cx.metadata_changed = false;
-            if !cx.text.attachments.is_empty() {
-                placements.push((key, text_layout.clone(), content));
-            }
-            self.mount.push(MountItem::Text {
+            let text = cx.text.clone();
+            commit_text(
+                engine,
+                &self.geometry_engine,
+                &mut self.geometries,
+                &mut self.events,
+                &mut self.mount,
+                &mut placements,
+                cx,
+                key,
                 id,
-                text: cx.text.clone(),
-                layout: text_layout,
                 content,
-            });
+                text,
+                text_layout,
+                report_lines && typeset_again,
+            );
         }
         pending.clear();
         self.pending_text = pending;
@@ -12356,6 +12314,68 @@ impl<M: TextEngine> Core<M> {
             self.set_frame(a, rect(x, y, size.width, size.height));
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+    }
+
+    /// The frame geometry of laid-out `key` (`unrounded`, the view around
+    /// it at `origin`), as [`Core::emit_frames_in`] gives made views
+    /// theirs and [`Core::cull_frames_in`] culled ones. With `mirror_rtl`,
+    /// a child of a right-to-left horizontal scroll view is mirrored in its
+    /// content.
+    #[inline]
+    fn frame_geometry(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        unrounded: &taffy::Layout,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+        mirror_rtl: bool,
+    ) -> FrameGeometry {
+        // An absolute view in a positioned parent (React Native's default
+        // `relative`) is placed in that parent, whose origin is `origin`,
+        // summed in the same order as `layout_origin` sums it: only one
+        // placed further up walks there (every cell of a table would walk to
+        // the root, each frame the tree is laid out).
+        let position = self.layout.style(layout).position;
+        let escaping = position == Position::Fixed
+            || (position == Position::Absolute
+                && !self
+                    .layout
+                    .parent(layout)
+                    .is_some_and(|p| self.layout.style(p).position.is_positioned()));
+        let containing = if escaping {
+            self.containing_origin(layout)
+        } else {
+            origin
+        };
+        let l = rounded(unrounded, containing, ratio);
+        let offset = origin.to(containing, ratio);
+        let mut frame = rect(
+            l.location.x + offset.x,
+            l.location.y + offset.y,
+            l.size.width,
+            l.size.height,
+        );
+        // Children of a right-to-left horizontal scroll view: mirrored in
+        // its content.
+        if mirror_rtl
+            && let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
+            && parent.rtl
+            && let Some(ScrollState {
+                horizontal: true,
+                content: Some(content),
+                ..
+            }) = parent.scroll.as_deref()
+            && parent.kind == Kind::Scroll
+        {
+            frame.origin.x = content.width - frame.origin.x - frame.size.width;
+        }
+        FrameGeometry {
+            escaping,
+            containing,
+            rounded: l,
+            frame,
+        }
     }
 
     /// Emits the frame of `key` and its subtree (if changed).
@@ -12425,18 +12445,6 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &self.nodes[key as usize];
         let unrounded = *self.layout.unrounded_layout(layout);
-        // An absolute view in a positioned parent (React Native's default
-        // `relative`) is placed in that parent, whose origin is `origin`,
-        // summed in the same order as `layout_origin` sums it: only one
-        // placed further up walks there (every cell of a table would walk to
-        // the root, each frame the tree is laid out).
-        let position = self.layout.style(layout).position;
-        let escaping = position == Position::Fixed
-            || (position == Position::Absolute
-                && !self
-                    .layout
-                    .parent(layout)
-                    .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let ratio = self.frame_ratio();
         // A scroll that moves a table's rows walks the rows' origin, not
         // each cell.
@@ -12445,11 +12453,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.layout.emitted(layout);
-        let containing = if escaping {
-            self.containing_origin(layout)
-        } else {
-            origin
-        };
+        // A scroll view's bar is not mirrored: it sits over the viewport,
+        // not in the content.
+        let FrameGeometry {
+            escaping,
+            containing,
+            rounded: l,
+            mut frame,
+        } = self.frame_geometry(key, layout, &unrounded, origin, ratio, !node.decoration);
         let inner = Origin::of(
             taffy::Point {
                 x: containing.at.x + unrounded.location.x,
@@ -12458,28 +12469,6 @@ impl<M: TextEngine> Core<M> {
             unrounded.size,
             ratio,
         );
-        let l = rounded(&unrounded, containing, ratio);
-        let offset = origin.to(containing, ratio);
-        let mut frame = rect(
-            l.location.x + offset.x,
-            l.location.y + offset.y,
-            l.size.width,
-            l.size.height,
-        );
-        // Children of a right-to-left horizontal scroll view: mirrored in
-        // its content (not its bar, over the viewport).
-        if let Some(parent) = self.nodes.get(node.parent as usize)
-            && !node.decoration
-            && parent.rtl
-            && let Some(ScrollState {
-                horizontal: true,
-                content: Some(content),
-                ..
-            }) = parent.scroll.as_deref()
-            && parent.kind == Kind::Scroll
-        {
-            frame.origin.x = content.width - frame.origin.x - frame.size.width;
-        }
         if node.is_overlay() {
             frame.origin = self.overlay_origin(key, frame);
         }
@@ -13751,6 +13740,20 @@ fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Poi
     }
 }
 
+/// Where a laid-out node's frame goes ([`Core::frame_geometry`]).
+struct FrameGeometry {
+    /// Placed in a containing block further up than its parent: `fixed`,
+    /// or `absolute` in a parent that is not positioned.
+    escaping: bool,
+    /// The origin of the block it is placed in: its parent's, or that
+    /// containing block's when it escapes.
+    containing: Origin,
+    /// Its layout rounded to device pixels in that block ([`rounded`]).
+    rounded: taffy::Layout,
+    /// Its frame in its parent's view.
+    frame: Bounds<Points>,
+}
+
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
 /// it, to device pixels of `ratio` pixels per point on each axis
 /// ([`round`]; on a grid surface a Cell is a pixel: [`terminal_layout::Grid::ratio`]),
@@ -13909,6 +13912,57 @@ fn keep_geometry(
             crate::text::TextGeometry::new(engine.clone(), layout.clone(), text.clone(), spacers),
         );
     }
+}
+
+/// Commits text block `key`'s final layout `layout` of `text` in its
+/// `content` box: kept in its context as what it was laid out as, its
+/// lines reported to its `TextLayout` listener when `report`, its
+/// attachment views queued to be placed after the flush, and mounted.
+///
+/// A free function over the core's fields it writes, borrowed apart from
+/// its layout tree, which holds `cx`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the core's fields, borrowed apart from the text context"
+)]
+fn commit_text<M: TextEngine>(
+    engine: &M,
+    geometry_engine: &Option<Rc<dyn crate::text::GeometryEngine>>,
+    geometries: &mut rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
+    events: &mut Vec<crate::element::JsEvent>,
+    mount: &mut Vec<MountItem>,
+    placements: &mut Vec<(Key, TextLayout, Bounds<Points>)>,
+    cx: &mut TextContext<M::Prepared>,
+    key: Key,
+    id: NodeId,
+    content: Bounds<Points>,
+    text: Arc<AttributedText>,
+    layout: TextLayout,
+    report: bool,
+) {
+    cx.laid_out = Some(LaidText {
+        content,
+        layout: layout.clone(),
+        text: text.clone(),
+    });
+    cx.metadata_changed = false;
+    if report {
+        events.push(crate::element::JsEvent::Event(
+            id,
+            EventKind::TextLayout,
+            text_lines(engine, &text, &layout),
+        ));
+        keep_geometry(geometry_engine, geometries, id, &layout, &text, &cx.spacers);
+    }
+    if !text.attachments.is_empty() {
+        placements.push((key, layout.clone(), content));
+    }
+    mount.push(MountItem::Text {
+        id,
+        text,
+        layout,
+        content,
+    });
 }
 
 /// The lines of `layout` with their characters.

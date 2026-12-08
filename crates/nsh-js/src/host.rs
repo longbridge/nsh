@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Rc,
     sync::{
         Arc,
@@ -1803,17 +1804,29 @@ fn bounds_object<'js>(
     Ok(obj)
 }
 
+/// The fields of a JS `Modifiers` object (GPUI's names) with their values
+/// in `m`: the one mapping for every event that carries modifiers, the
+/// rquickjs builder here and the raw one of touch events.
+pub(crate) fn modifier_fields(m: &nsh_core::keymap::Modifiers) -> [(&'static CStr, bool); 5] {
+    [
+        (c"control", m.ctrl),
+        (c"alt", m.alt),
+        (c"shift", m.shift),
+        (c"platform", m.cmd),
+        (c"altGraph", m.alt_graph),
+    ]
+}
+
 /// `Modifiers` (`{ control, alt, shift, platform, altGraph }`, GPUI's names).
 fn modifiers_object<'js>(
     cx: &Ctx<'js>,
     m: &nsh_core::keymap::Modifiers,
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
     let obj = rquickjs::Object::new(cx.clone())?;
-    obj.set("control", m.ctrl)?;
-    obj.set("alt", m.alt)?;
-    obj.set("shift", m.shift)?;
-    obj.set("platform", m.cmd)?;
-    obj.set("altGraph", m.alt_graph)?;
+    for (key, value) in modifier_fields(m) {
+        // The keys are ASCII literals: borrowed, never replaced.
+        obj.set(&*key.to_string_lossy(), value)?;
+    }
     Ok(obj)
 }
 
