@@ -9,6 +9,7 @@ mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod desktop_menu;
 mod details;
 mod edit_cost;
 mod extensions;

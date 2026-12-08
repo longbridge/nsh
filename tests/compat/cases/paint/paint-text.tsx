@@ -161,6 +161,9 @@ function App() {
       <Text testID="shown-span" style={{ alignSelf: "flex-start" }}>
         Seen <Text style={{ visibility: "visible" }}>unseen</Text> words
       </Text>
+      <Text style={{ fontSmoothing: "antialiased" }}>
+        Lighter <Text class="subpixel-antialiased">default</Text>
+      </Text>
     </View>
   );
 }

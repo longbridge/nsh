@@ -363,6 +363,18 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The texts reported before `reported` that the app has not passed
+    /// back as `value` yet, oldest first: `onChange` round trips through
+    /// the app, so a busy app passes back a text the user has typed past.
+    /// Such a `value` is an echo, not an edit (taking it would undo the
+    /// newer keystrokes and type them again where the caret went).
+    pub(crate) unechoed: std::collections::VecDeque<nsh_core::element::SharedString>,
+    /// The app has passed a reported text back as `value` (it is
+    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    pub(crate) echoes: bool,
+    /// `reported` is a text `onChange` reported (not the app's `value`)
+    /// that the app has not passed back yet.
+    pub(crate) reported_pending: bool,
     /// The selections last reported (`onSelectionChange`).
     pub(crate) reported_selections: Vec<EditorSelection>,
     /// What a search in the selection searches, carried through edits
@@ -436,6 +448,9 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            unechoed: std::collections::VecDeque::new(),
+            echoes: false,
+            reported_pending: false,
             reported_selections: Vec::new(),
             search_scope: None,
         }
@@ -1130,8 +1145,10 @@ impl State {
             cuts.push(r.start);
             cuts.push(r.end);
         }
+        // A composition the edit that ended it has not cleared yet is not
+        // this text's; one still composing shows at a char's start.
         let mut composed = composing
-            .filter(|c| c.row == row)
+            .filter(|c| c.row == row && self.composition.is_some())
             .map(|c| self.composed_span(c, &info.range, &decorations, tokens, &fonts, line_start));
         if let Some((at, _)) = &composed {
             cuts.push(*at);
@@ -1274,7 +1291,7 @@ impl State {
         fonts: &[(Range<usize>, SpanFont)],
         line_start: usize,
     ) -> (usize, Span) {
-        let at = composing.at.clamp(range.start, range.end);
+        let at = self.buffer.clip(composing.at.clamp(range.start, range.end));
         let inside = |r: &Range<usize>| r.start < at && at < r.end;
         let over: Vec<(usize, Range<usize>)> = decorations
             .iter()
@@ -2249,7 +2266,7 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::buffer::EditKind;
+    use crate::editor::{buffer::EditKind, commands::Outcome};
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -2592,6 +2609,35 @@ mod tests {
             spans(&st, 1),
             vec![("next".to_owned(), Some(Token::Keyword), 1)]
         );
+    }
+
+    /// A composition read before an edit moved its byte (#4825): two bytes
+    /// replaced by three put its old place inside a char of the new text.
+    #[test]
+    fn a_composition_from_before_an_edit_slices_no_char_apart() {
+        let mut st = state("ab一二三\n");
+        st.selections = Selections::single(Selection::new(0, 2));
+        st.composition = Some("da".to_owned());
+        let stale = st.composing().unwrap();
+        assert_eq!(stale.at, 2);
+        let text = |st: &State| -> String {
+            st.row_content(0, Some(&stale))
+                .spans
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
+        // The commit: the composition ends and its text replaces the
+        // selection; the row is read before `composing` catches up.
+        st.composition = None;
+        if let Outcome::Edited(changes) = st.editing(1, |e| e.insert("大")) {
+            st.changed(&changes);
+        }
+        assert_eq!(text(&st), "大一二三");
+        // Still composing (the app set the text meanwhile): its place is
+        // clipped to the char it is in.
+        st.composition = Some("da".to_owned());
+        assert_eq!(text(&st), "da大一二三");
     }
 
     #[test]

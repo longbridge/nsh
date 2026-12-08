@@ -118,6 +118,6 @@
   },
   "regions": {
     "CH": {"numbers": {"decimal": ",", "group": "'", "percent": "%", "currencyDecimal": "."}},
-    "CA": {"dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
+    "CA": {"numbers": {"group": " "}, "dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
   }
 }
