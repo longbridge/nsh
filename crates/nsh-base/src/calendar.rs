@@ -1034,15 +1034,18 @@ impl Grid {
         day >= first && day < last
     }
 
-    /// The day the days' stop of Tab is on: the keyboard's, else the
-    /// selected one shown, else today, else the first shown.
+    /// The day the days' stop of Tab is on: the keyboard's (while shown
+    /// and enabled), else the selected one shown, else today, else the
+    /// first shown.
     fn stop(self) -> NaiveDate {
-        if let Some(day) = self.cursor.get() {
-            return day;
-        }
         let page = self.page.get();
         let last = page + Months::new(self.months());
         let shown = |d: &NaiveDate| *d >= page && *d < last;
+        if let Some(day) = self.cursor.get().filter(shown)
+            && !self.disabled(day)
+        {
+            return day;
+        }
         let day = self
             .shown
             .with(|v| v.start())
@@ -1240,6 +1243,7 @@ impl Grid {
             return self
                 .pick_cursor
                 .get()
+                .filter(|m| (1..=12).contains(m))
                 .unwrap_or_else(|| self.page.with(NaiveDate::month) as i32);
         }
         let years = self.page_years();
@@ -2342,6 +2346,8 @@ pub fn Calendar(props: CalendarProps, cx: Scope<CalendarEvent>) -> impl IntoElem
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::element::{Runtime, create_root};
+
     use super::*;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -2417,5 +2423,191 @@ mod tests {
         let r = Matcher::range(Some(d(2026, 10, 10)), None);
         assert_eq!(r.matched(&d(2026, 10, 9)), Some(false));
         assert_eq!(r.matched(&d(2030, 1, 1)), Some(true));
+    }
+
+    fn grid_for_stop(
+        today: NaiveDate,
+        shown: Date,
+        page: NaiveDate,
+        months: Signal<u32>,
+        disabled_matcher: Signal<Option<Matcher>>,
+    ) -> Grid {
+        let config = Config {
+            default_month: Prop::default(),
+            number_of_months: Prop::from(months),
+            first_day_of_week: Prop::new(0),
+            disabled_matcher: Prop::from(disabled_matcher),
+            year_range: Prop::default(),
+            previous_accessibility_label: Prop::default(),
+            next_accessibility_label: Prop::default(),
+            header_class: Prop::default(),
+            header_style: Prop::default(),
+            body_class: Prop::default(),
+            body_style: Prop::default(),
+            month_class: Prop::default(),
+            month_style: Prop::default(),
+            row_class: Prop::default(),
+            row_style: Prop::default(),
+            item_class: Prop::default(),
+            item_style: Prop::default(),
+            render_item: Prop::default(),
+        };
+        let grid = Grid {
+            config,
+            shown: signal(shown),
+            view: signal(Mode::Day),
+            page: signal(page),
+            year_page: signal(0),
+            today,
+            cursor: signal(None),
+            reach: signal(None),
+            focus_to: signal(None),
+            stop_lit: stored(std::array::from_fn(|_| signal(None))),
+            days_focused: signal(false),
+            focused_cell: stored(None),
+            moving: stored(false),
+            pick_cursor: signal(None),
+            pick_focus_to: signal(None),
+            picker_focused: signal(false),
+            picker_cell: stored(None),
+            picker_moving: stored(false),
+            js_disabled: stored(HashSet::new()),
+            js_answered: signal(0),
+            terminal: false,
+        };
+        grid.light_stop();
+        grid
+    }
+
+    #[test]
+    fn stop_ignores_stale_cursor_outside_shown_months() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, (grid, months, disabled)) = create_root(|| {
+            let months = signal(1_u32);
+            let disabled = signal(None::<Matcher>);
+            let grid = grid_for_stop(
+                d(2026, 10, 28),
+                d(2026, 10, 15).into(),
+                d(2026, 10, 1),
+                months,
+                disabled,
+            );
+            (grid, months, disabled)
+        });
+        assert_eq!(grid.stop(), d(2026, 10, 15));
+        assert!(grid.is_stop(d(2026, 10, 15)));
+
+        // Focus moves within the shown month.
+        grid.cursor.set(Some(d(2026, 10, 20)));
+        assert_eq!(grid.stop(), d(2026, 10, 20));
+        assert!(grid.is_stop(d(2026, 10, 20)));
+        assert!(!grid.is_stop(d(2026, 10, 15)));
+
+        // Controlled value changes to another month while `cursor` still holds
+        // the old month's day: the Tab stop moves to the new month's selected day.
+        grid.show(d(2026, 12, 10).into());
+        assert_eq!(grid.stop(), d(2026, 12, 10));
+        assert!(grid.is_stop(d(2026, 12, 10)));
+        assert!(!grid.is_stop(d(2026, 10, 20)));
+
+        // Turning to a month with neither selected nor today falls back to the
+        // first enabled day on the page.
+        disabled.set(Some(Matcher::interval(Some(d(2027, 1, 4)), None)));
+        grid.page.set(d(2027, 1, 1));
+        assert_eq!(grid.stop(), d(2027, 1, 4));
+        assert!(grid.is_stop(d(2027, 1, 4)));
+
+        // Shrinking `numberOfMonths` drops the second month's cursor out of the
+        // shown range and moves the stop back to the remaining shown month.
+        disabled.set(None);
+        months.set(2);
+        grid.shown.set(Date::Single(None));
+        grid.page.set(d(2026, 10, 1));
+        grid.cursor.set(Some(d(2026, 11, 15)));
+        assert_eq!(grid.stop(), d(2026, 11, 15));
+        assert!(grid.is_stop(d(2026, 11, 15)));
+
+        months.set(1);
+        assert_eq!(grid.stop(), d(2026, 10, 28));
+        assert!(grid.is_stop(d(2026, 10, 28)));
+        assert!(!grid.is_stop(d(2026, 11, 15)));
+        owner.dispose();
+    }
+
+    #[test]
+    fn stop_ignores_disabled_cursor_and_tracks_matcher_updates() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, (grid, disabled)) = create_root(|| {
+            let months = signal(1_u32);
+            let disabled = signal(None::<Matcher>);
+            let grid = grid_for_stop(
+                d(2026, 10, 28),
+                d(2026, 10, 15).into(),
+                d(2026, 10, 1),
+                months,
+                disabled,
+            );
+            (grid, disabled)
+        });
+        grid.cursor.set(Some(d(2026, 10, 20)));
+        assert_eq!(grid.stop(), d(2026, 10, 20));
+        assert!(grid.is_stop(d(2026, 10, 20)));
+
+        // Disabling the cursor day via interval matcher falls back to the shown
+        // selected day and updates `stop_lit` reactively.
+        disabled.set(Some(Matcher::interval(None, Some(d(2026, 10, 19)))));
+        assert_eq!(grid.stop(), d(2026, 10, 15));
+        assert!(grid.is_stop(d(2026, 10, 15)));
+        assert!(!grid.is_stop(d(2026, 10, 20)));
+
+        // When the fallback day is also disabled, the stop moves to the nearest
+        // enabled day on the page.
+        disabled.set(Some(Matcher::interval(None, Some(d(2026, 10, 14)))));
+        assert_eq!(grid.stop(), d(2026, 10, 14));
+        assert!(grid.is_stop(d(2026, 10, 14)));
+
+        // Disabling the focused today via a custom predicate moves the stop to
+        // the next enabled day.
+        disabled.set(None);
+        grid.shown.set(Date::Single(None));
+        grid.cursor.set(Some(d(2026, 10, 28)));
+        assert_eq!(grid.stop(), d(2026, 10, 28));
+        assert!(grid.is_stop(d(2026, 10, 28)));
+
+        disabled.set(Some(Matcher::custom(|day| *day == d(2026, 10, 28))));
+        assert_eq!(grid.stop(), d(2026, 10, 29));
+        assert!(grid.is_stop(d(2026, 10, 29)));
+        assert!(!grid.is_stop(d(2026, 10, 28)));
+        owner.dispose();
+    }
+
+    #[test]
+    fn pick_stop_ignores_out_of_range_cursor() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, grid) = create_root(|| {
+            grid_for_stop(
+                d(2026, 10, 28),
+                Date::Single(None),
+                d(2026, 10, 1),
+                signal(1_u32),
+                signal(None::<Matcher>),
+            )
+        });
+        grid.view.set(Mode::Month);
+        grid.pick_cursor.set(Some(2027));
+        assert_eq!(grid.pick_stop(), 10);
+        grid.pick_cursor.set(Some(4));
+        assert_eq!(grid.pick_stop(), 4);
+
+        grid.view.set(Mode::Year);
+        grid.year_page.set(2016);
+        grid.pick_cursor.set(Some(2040));
+        assert_eq!(grid.pick_stop(), 2026);
+        grid.pick_cursor.set(Some(2020));
+        assert_eq!(grid.pick_stop(), 2020);
+        owner.dispose();
     }
 }
