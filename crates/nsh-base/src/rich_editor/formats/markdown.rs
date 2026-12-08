@@ -997,14 +997,18 @@ impl Writer<'_> {
             };
             if keep < marks.len() {
                 // Leading whitespace stays outside the delimiters, which
-                // must touch the text to open.
+                // must touch the text to open. When nothing follows the
+                // whitespace (or the node has no Markdown form), skip
+                // opening marks so they do not close empty.
                 let trimmed = content.trim_start_matches([' ', '\t']);
                 out.push_str(&content[..content.len() - trimmed.len()]);
-                for mark in &marks[keep..] {
-                    out.push_str(&self.open(mark));
+                if !trimmed.is_empty() {
+                    for mark in &marks[keep..] {
+                        out.push_str(&self.open(mark));
+                    }
+                    open.extend_from_slice(&marks[keep..]);
+                    out.push_str(trimmed);
                 }
-                open.extend_from_slice(&marks[keep..]);
-                out.push_str(trimmed);
             } else {
                 out.push_str(&content);
             }
@@ -1292,6 +1296,227 @@ mod tests {
         assert_eq!(
             MarkdownFormat::default().serialize(&doc).unwrap(),
             "a **b** c\n"
+        );
+    }
+
+    #[test]
+    fn whitespace_only_and_empty_nodes_do_not_open_empty_marks() {
+        let schema = starter::schema();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        let strike = schema.mark("strike", None).unwrap();
+        let code = schema.mark("code", None).unwrap();
+        let underline = schema.mark("underline", None).unwrap();
+        let mut link_attrs = Attrs::new();
+        link_attrs.insert("href".into(), Value::from("https://example.com"));
+        let link = schema.mark("link", Some(link_attrs)).unwrap();
+
+        let serialize_para = |schema: &Schema, children: Vec<Node>| {
+            let para = schema
+                .node("paragraph", None, Fragment::from(children), Vec::new())
+                .unwrap();
+            let doc = schema
+                .node("doc", None, Fragment::from(vec![para]), Vec::new())
+                .unwrap();
+            MarkdownFormat::default().serialize(&doc).unwrap()
+        };
+
+        // 1. Standalone whitespace-only marked text nodes emit only whitespace.
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("   ", vec![bold.clone()])]),
+            "   \n"
+        );
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("\t", vec![italic.clone()])]),
+            "\t\n"
+        );
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("  ", vec![strike])]),
+            "  \n"
+        );
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text("   ", vec![link.clone()])]),
+            "   \n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![schema.text("  ", vec![bold.clone(), italic.clone()])]
+            ),
+            "  \n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![italic.clone()]),
+                    schema.text(" ", vec![bold.clone()]),
+                ]
+            ),
+            "*foo* \n"
+        );
+
+        // 2. Whitespace-only marked text before another marked node opens cleanly on text.
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("   ", vec![bold.clone()]),
+                    schema.text("hi", vec![bold.clone()]),
+                ]
+            ),
+            "   **hi**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("  ", vec![bold.clone()]),
+                    schema.text(" hi", vec![bold.clone(), italic.clone()]),
+                ]
+            ),
+            "   ***hi***\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("   ", vec![bold.clone(), underline.clone()]),
+                    schema.text(" hi", vec![bold.clone()]),
+                ]
+            ),
+            "    **hi**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("   ", vec![bold.clone()]),
+                    schema.text("hi", vec![italic.clone()]),
+                ]
+            ),
+            "   *hi*\n"
+        );
+
+        // 3. An already-open mark keeps spanning a whitespace-only node (and moves
+        // trailing whitespace outside when it closes).
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), underline.clone()]),
+                    schema.text("bar", vec![bold.clone()]),
+                ]
+            ),
+            "**foo bar**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), underline.clone()]),
+                    schema.text("bar", Vec::new()),
+                ]
+            ),
+            "**foo** bar\n"
+        );
+
+        // 4. Nested marks opening on a whitespace-only node inside an already-open mark
+        // are skipped while keeping the outer mark intact.
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), italic.clone()]),
+                    schema.text("bar", vec![bold.clone()]),
+                ]
+            ),
+            "**foo bar**\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), italic.clone(), underline]),
+                    schema.text(" bar", vec![bold.clone(), italic.clone()]),
+                ]
+            ),
+            "**foo  *bar***\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), italic.clone()]),
+                    schema.text("bar", vec![italic]),
+                ]
+            ),
+            "**foo** *bar*\n"
+        );
+        assert_eq!(
+            serialize_para(
+                &schema,
+                vec![
+                    schema.text("foo", vec![bold.clone()]),
+                    schema.text(" ", vec![bold.clone(), link.clone()]),
+                    schema.text("bar", vec![bold.clone()]),
+                ]
+            ),
+            "**foo bar**\n"
+        );
+
+        // 5. Non-empty Markdown forms (whitespace code spans, images, hard breaks) still
+        // open their enclosing marks.
+        assert_eq!(
+            serialize_para(&schema, vec![schema.text(" ", vec![bold.clone(), code])]),
+            "**` `**\n"
+        );
+        let mut img_attrs = Attrs::new();
+        img_attrs.insert("src".into(), Value::from("https://example.com/a.png"));
+        img_attrs.insert("alt".into(), Value::from("alt"));
+        let img = schema
+            .node("image", Some(img_attrs), Fragment::empty(), vec![link])
+            .unwrap();
+        assert_eq!(
+            serialize_para(&schema, vec![img]),
+            "[![alt](https://example.com/a.png)](https://example.com)\n"
+        );
+        let br = schema
+            .node("hardBreak", None, Fragment::empty(), vec![bold])
+            .unwrap();
+        assert_eq!(serialize_para(&schema, vec![br]), "**\\\n**\n");
+
+        // 6. Unrendered custom inline nodes do not emit empty mark delimiters.
+        let mut spec = starter::schema_spec();
+        spec.nodes.push((
+            "mention".into(),
+            crate::rich_editor::model::NodeSpec {
+                inline: true,
+                group: Some("inline".into()),
+                ..Default::default()
+            },
+        ));
+        let custom = Schema::new(spec).unwrap();
+        let custom_bold = custom.mark("bold", None).unwrap();
+        let mention = custom
+            .node("mention", None, Fragment::empty(), vec![custom_bold])
+            .unwrap();
+        assert_eq!(serialize_para(&custom, vec![mention.clone()]), "");
+        assert_eq!(
+            serialize_para(
+                &custom,
+                vec![
+                    custom.text("a", Vec::new()),
+                    mention,
+                    custom.text("b", Vec::new()),
+                ]
+            ),
+            "ab\n"
         );
     }
 
