@@ -1150,12 +1150,31 @@ impl GatePlan {
                 }
             }
         }
-        let main = linked_gates_of(Some(&first), app_sets);
+        let mut main = linked_gates_of(Some(&first), app_sets);
         let mut unmatched = BTreeMap::new();
         unmatched_imports(entry, app_sets, &mut unmatched);
         let every: Vec<&nsh_bundler::NativeUse> = std::iter::once(entry)
             .chain(chunks.iter().map(|(_, uses)| *uses))
             .collect();
+        // When any chunk has a computed `import(name)` or imports `fs/promises`
+        // whole (`import * as fs`, `await import("fs/promises")`) or for side
+        // effects only (`import "fs/promises"`), static facade linking is off or
+        // `nativeExports` omits `fs/promises`, so `runtime.js` builds the startup
+        // import map from `namespaces`; keep `nsh_std_fs` in `main` so
+        // `"fs/promises"` is registered before the import map is built.
+        let fs_needs_startup_map = chunks.iter().any(|(_, uses)| {
+            uses.computed_import
+                || ["fs/promises", "node:fs/promises"].iter().any(|spec| {
+                    match uses.imports.get(*spec) {
+                        Some(nsh_bundler::Imported::All) => true,
+                        Some(nsh_bundler::Imported::Names(names)) => names.is_empty(),
+                        None => false,
+                    }
+                })
+        });
+        if fs_needs_startup_map && !main.iter().any(|g| g == "nsh_std_fs") {
+            main.push("nsh_std_fs".into());
+        }
         let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
@@ -1527,6 +1546,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
         gates.push("nsh_std_zlib".into());
         gates.push("nsh_std_crypto".into());
         gates.push("nsh_std_url".into());
+        gates.push("nsh_std_fs".into());
         gates.push("nsh_feature_shader".into());
         gates.push(WOFF_GATE.into());
         gates.push(IMAGESIZE_GATE.into());
@@ -1561,6 +1581,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             "crypto" | "node:crypto" => add("nsh_std_crypto".into()),
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
+            "fs/promises" | "node:fs/promises" => add("nsh_std_fs".into()),
             // Shaders, GPU views, `Image`, and `Picker` are `nsh`'s exports.
             "nsh" => match imported {
                 nsh_bundler::Imported::All => {
@@ -3529,14 +3550,112 @@ mod tests {
             gates(&[("nsh", Some(&["mount", "gpuView"]))]),
             ["nsh_feature_shader"]
         );
-        // The parts, the three standard modules, shaders, the WOFF decoder,
+        // The parts, the four standard modules, shaders, the WOFF decoder,
         // and image header inspection (`imagesize`).
-        let every = nsh_base::parts::ALL.len() + 6;
+        let every = nsh_base::parts::ALL.len() + 7;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
         assert_eq!(linked_gates(Some(&computed)).len(), every);
         assert_eq!(linked_gates(None).len(), every);
+    }
+
+    #[test]
+    fn fs_is_linked_only_for_apps_that_import_fs_promises() {
+        let blank = uses(&[("nsh", Some(&["View", "Text", "mount"]))]);
+        assert!(linked_gates(Some(&blank)).is_empty());
+
+        for spec in ["fs/promises", "node:fs/promises"] {
+            assert_eq!(
+                linked_gates(Some(&uses(&[(spec, Some(&["readFile"]))]))),
+                ["nsh_std_fs"],
+                "{spec}"
+            );
+            assert_eq!(
+                linked_gates(Some(&uses(&[(spec, Some(&["default"]))]))),
+                ["nsh_std_fs"],
+                "{spec} default"
+            );
+            assert_eq!(
+                linked_gates(Some(&uses(&[(spec, None)]))),
+                ["nsh_std_fs"],
+                "{spec} namespace"
+            );
+        }
+
+        let built_with = |entry: nsh_bundler::NativeUse,
+                          chunks: Vec<(&str, nsh_bundler::NativeUse)>| {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            let mut all = entry.clone();
+            built.entry_native_use = Some(entry);
+            built.chunks = chunks
+                .into_iter()
+                .map(|(id, u)| {
+                    all.merge(&u);
+                    crate::build::BuiltChunk {
+                        id: id.to_owned(),
+                        code: String::new(),
+                        bytecode: Vec::new(),
+                        source_map: None,
+                        native_use: Some(u),
+                    }
+                })
+                .collect();
+            built.native_use = Some(all);
+            built
+        };
+
+        // Named import only in a lazy chunk splits `nsh_std_fs` into a side module.
+        let lazy_named = built_with(
+            blank.clone(),
+            vec![("Lazy.js", uses(&[("fs/promises", Some(&["readFile"]))]))],
+        );
+        let plan = GatePlan::of(&lazy_named);
+        assert!(plan.main.is_empty());
+        assert_eq!(plan.chunks.get("Lazy.js").unwrap(), &["nsh_std_fs"]);
+        assert_eq!(plan.lazy(), ["nsh_std_fs"]);
+
+        // Entry-imported chunk keeps `nsh_std_fs` in `main`.
+        let mut eager_chunk = lazy_named;
+        eager_chunk.entry_imports.push("Lazy.js".into());
+        let plan = GatePlan::of(&eager_chunk);
+        assert_eq!(plan.main, ["nsh_std_fs"]);
+        assert!(plan.chunks.is_empty());
+
+        // Whole-namespace `import * as fs` / `await import("fs/promises")` in a
+        // lazy chunk keeps `nsh_std_fs` in `main` so `"fs/promises"` is in the
+        // startup import map, for both `fs/promises` and `node:fs/promises`
+        // (even when mixed with a named import in the same chunk).
+        for chunk_uses in [
+            uses(&[("fs/promises", None)]),
+            uses(&[("node:fs/promises", None)]),
+            uses(&[
+                ("fs/promises", Some(&["readFile"])),
+                ("node:fs/promises", None),
+            ]),
+            uses(&[("fs/promises", Some(&[]))]),
+        ] {
+            let lazy_all = built_with(blank.clone(), vec![("Lazy.js", chunk_uses)]);
+            let plan = GatePlan::of(&lazy_all);
+            assert_eq!(plan.main, ["nsh_std_fs"]);
+            assert!(plan.chunks.is_empty());
+        }
+
+        // A lazy chunk with a computed `import(name)` disables static facades
+        // globally, so `nsh_std_fs` also stays in `main`.
+        let mut computed_chunk = uses(&[]);
+        computed_chunk.computed_import = true;
+        let lazy_computed = built_with(blank.clone(), vec![("Lazy.js", computed_chunk)]);
+        let plan = GatePlan::of(&lazy_computed);
+        assert!(plan.main.iter().any(|g| g == "nsh_std_fs"));
+
+        // Shared runtime puts `nsh_std_fs` in `entrySides` when entry uses it.
+        let lazy_all = built_with(blank, vec![("Lazy.js", uses(&[("fs/promises", None)]))]);
+        let plan = GatePlan::of(&lazy_all);
+        let published: BTreeSet<String> = ["nsh_std_fs".to_owned()].into_iter().collect();
+        assert_eq!(plan.entry_sides(&published, false), ["nsh_std_fs"]);
+        assert!(!rust_on_demand("nsh_std_fs"));
     }
 
     #[test]

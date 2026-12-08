@@ -287,6 +287,15 @@ fn widths_without_a_color_are_current_color() {
         parse(&theme, "border-red-500 p-4").deps() & deps::CURRENT_COLOR,
         0
     );
+    // A template image's tint (#5077).
+    let s = resolve("tint-current", inherited);
+    assert_eq!(s.view.tint_color, Some(white));
+    let s = resolve("tint-current text-red-500", inherited);
+    assert_eq!(s.view.tint_color, Some(Color(0xfb2c_36ff)));
+    assert_ne!(
+        parse(&theme, "tint-current").deps() & deps::CURRENT_COLOR,
+        0
+    );
     // ...or the node's own, a class's or its inline style's...
     let red = Color(0xfb2c_36ff);
     let s = resolve("border-t text-red-500 inset-ring", inherited);

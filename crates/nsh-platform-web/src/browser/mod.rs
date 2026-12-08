@@ -179,11 +179,15 @@ impl Runtime {
             }
             200 => {
                 let registries = self.registries.borrow().clone();
-                self.modules.describe(if registries.is_empty() {
-                    nsh_core::runtime::registries()
+                if registries.is_empty() {
+                    let mut fallback = nsh_core::runtime::registries().to_vec();
+                    if let Some(fs) = crate::fs_registry() {
+                        fallback.push(fs);
+                    }
+                    self.modules.describe(&fallback)
                 } else {
-                    &registries
-                })
+                    self.modules.describe(&registries)
+                }
             }
             402 => {
                 use nsh_core::element::Token;
@@ -463,9 +467,19 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
                 nsh_core::runtime::registries()
                     .iter()
                     .cloned()
+                    .chain(crate::fs_registry())
                     .chain([fixtures::registry()]),
             );
     });
+}
+
+/// Attaches the host virtual filesystem to the running browser host when
+/// `nsh_std_fs` loads lazily after startup.
+pub(crate) fn set_filesystem(fs: Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>>) {
+    let Some(runtime) = REACTIVE.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    runtime.bindings.system.borrow_mut().filesystem = fs;
 }
 
 /// Serves `ui_sets` (grown by a gate called after the app started) to
