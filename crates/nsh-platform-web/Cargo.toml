@@ -54,7 +54,9 @@ crate-type = ["cdylib", "rlib"]
 # Empty off WebAssembly (like the other platform crates off their targets).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `woff-gate`: the WOFF decoder comes from the gate `nsh_feature_woff`.
-nsh-core = { workspace = true, features = ["glsl", "woff-gate"] }
+# `url-host`: `nsh-core` parses URLs through the browser's `URL` (`ffi::parse_url`).
+# `imagesize-gate`: `imagesize` comes from the gate `nsh_feature_imagesize`.
+nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate"] }
 nsh-engine.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { workspace = true, optional = true }

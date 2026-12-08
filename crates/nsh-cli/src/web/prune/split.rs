@@ -1358,4 +1358,168 @@ mod tests {
         assert!(linked.main.len() > without.main.len() + 120_000);
         assert!(linked.main.len() > lazy.main.len() + 120_000);
     }
+
+    /// A blank app's main module leaves `url`, `idna` and ICU's normalization
+    /// tables out (`nsh-core` uses the browser's `URL` via `url-host`), while
+    /// `nsh_std_url` keeps `domainToASCII`/`domainToUnicode` and IDNA when an
+    /// app imports `url`.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn blank_page_leaves_out_url_and_idna() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let url_gate = "nsh_std_url";
+        assert!(
+            module.exports.iter().any(|e| e.name == url_gate),
+            "the runtime has no {url_gate}"
+        );
+        let blank_roots = module
+            .exports
+            .iter()
+            .filter(|e| e.kind == super::ExternalKind::Func && !crate::web::is_gate(e.name))
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        // Match functions defined in `url`, `idna`, `idna_adapter` and ICU's
+        // data/normalizer modules (not generic `core`/`alloc` instantiations
+        // that LLVM happens to merge from those CGUs).
+        let leaked: Vec<&str> = module
+            .func_names
+            .iter()
+            .filter(|&&(func, name)| {
+                live.funcs[func as usize]
+                    && (name.contains("3url6parser")
+                        || name.contains("3url4host")
+                        || name.contains("4idna5uts465Uts46")
+                        || name.contains("4idna8punycode")
+                        || name.contains("12idna_adapter")
+                        || name.contains("14icu_normalizer19ComposingNormalizer")
+                        || name.contains("19icu_normalizer_data")
+                        || name.contains("19icu_properties_data"))
+            })
+            .map(|&(_, name)| name)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "blank app still reaches url/idna/icu functions: {leaked:?}"
+        );
+        let main: Vec<&str> = module
+            .exports
+            .iter()
+            .filter(|e| !crate::web::is_gate(e.name))
+            .map(|e| e.name)
+            .collect();
+        let without = super::split(&wasm, &main, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main, &[url_gate], false).unwrap();
+        let mut with_url = main.clone();
+        with_url.push(url_gate);
+        let linked = super::split(&wasm, &with_url, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(url_gate))
+            .expect("the url gate's side module");
+        assert!(
+            linked.main.len() > without.main.len() + 100_000,
+            "expected {url_gate} to carry url/idna when linked ({} vs {})",
+            linked.main.len(),
+            without.main.len()
+        );
+        assert!(
+            side.bytes.len() > 100_000,
+            "expected {url_gate} side module to carry url/idna ({} B)",
+            side.bytes.len()
+        );
+    }
+
+    /// The main module of a blank app's runtime without `nsh_feature_imagesize`
+    /// leaves `imagesize` out; linking it or splitting it as a side module
+    /// brings `imagesize` back.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_imagesize_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let exports = super::super::exports(&wasm).unwrap();
+        let gate = "nsh_feature_imagesize";
+        assert!(
+            exports.iter().any(|e| e == gate),
+            "the runtime has no {gate}"
+        );
+        let blank_roots = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func
+                    && (!crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            })
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        let leaked: Vec<&str> = module
+            .func_names
+            .iter()
+            .filter_map(|&(func, name)| {
+                (live.funcs[func as usize]
+                    && (name.contains("9imagesize9blob_size")
+                        || name.contains("9imagesize10image_type")
+                        || name.contains("9imagesize7formats")))
+                    .then_some(name)
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "a blank page (even with nsh_part_core) still reaches imagesize: {leaked:?}"
+        );
+
+        let main: Vec<&str> = exports
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !crate::web::is_gate(n))
+            .collect();
+        let brotli = |bytes: &[u8]| {
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 11,
+                lgwin: 24,
+                size_hint: bytes.len(),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            brotli::BrotliCompress(&mut &bytes[..], &mut out, &params).unwrap();
+            out.len()
+        };
+        let without = super::split(&wasm, &main, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main, &[gate], false).unwrap();
+        let mut with_gate = main.clone();
+        with_gate.push(gate);
+        let linked = super::split(&wasm, &with_gate, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(gate))
+            .expect("the imagesize side module");
+        println!(
+            "main without imagesize {} (brotli {}), with it as a side module {} (brotli {}), \
+             with it linked {} (brotli {}); the side module {} (brotli {})",
+            without.main.len(),
+            brotli(&without.main),
+            lazy.main.len(),
+            brotli(&lazy.main),
+            linked.main.len(),
+            brotli(&linked.main),
+            side.bytes.len(),
+            brotli(&side.bytes),
+        );
+        assert!(linked.main.len() > without.main.len() + 20_000);
+        assert!(linked.main.len() > lazy.main.len() + 20_000);
+        assert!(side.bytes.len() > 20_000);
+    }
 }

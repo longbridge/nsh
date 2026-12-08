@@ -33,6 +33,11 @@ use crate::{
 /// opened) never comes. When `lifecycle()` leaves `Active`, the view loses
 /// the focus, or the app opens a menu or an alert while a key is held,
 /// treat the keys held as released.
+///
+/// A key the system cancels while it is down (iOS `pressesCancelled`,
+/// Android `FLAG_CANCELED`) also sends no up: NSH clears the held state as
+/// for a lost focus. A cancelled back gesture reaches `on_back_progress`
+/// with its cancel phase.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct KeyEvent {

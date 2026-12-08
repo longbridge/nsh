@@ -160,9 +160,10 @@ impl Fs {
         options: Option<MakeDirectoryOptions>,
         sys: System,
     ) -> Result<Later<()>, JsError> {
-        let recursive = options.and_then(|o| o.recursive).unwrap_or(false);
+        let recursive = options.as_ref().and_then(|o| o.recursive).unwrap_or(false);
+        let mode = options.and_then(|o| o.mode);
         let grant = grant(&sys, &path, true)?;
-        start(&sys, grant.mkdir(recursive))
+        start(&sys, grant.mkdir(recursive, mode))
     }
 
     /// The entry's metadata, following a symlink.
@@ -293,6 +294,9 @@ impl JsValue for FileData {
 pub(crate) struct MakeDirectoryOptions {
     /// Creates the missing parents too.
     recursive: Option<bool>,
+    /// Permission bits for the new directories (e.g. `0o700`), before the
+    /// process umask, as in Node. Unix only; ignored on Windows and the Web.
+    mode: Option<u32>,
 }
 
 /// `readdir`'s options.
@@ -1097,15 +1101,20 @@ impl Grant {
         .await
     }
 
-    async fn mkdir(self, recursive: bool) -> Result<(), JsError> {
+    async fn mkdir(self, recursive: bool, mode: Option<u32>) -> Result<(), JsError> {
         blocking(move || {
             self.open(true)
                 .and_then(|(dir, relative)| {
-                    if recursive {
-                        dir.create_dir_all(relative)
-                    } else {
-                        dir.create_dir(relative)
+                    let mut builder = cap_std::fs::DirBuilder::new();
+                    builder.recursive(recursive);
+                    #[cfg(unix)]
+                    if let Some(mode) = mode {
+                        use cap_std::fs::DirBuilderExt as _;
+                        builder.mode(mode & 0o7777);
                     }
+                    #[cfg(not(unix))]
+                    let _ = mode;
+                    dir.create_dir_with(relative, &builder)
                 })
                 .map_err(|e| self.error("create", "mkdir", e))
         })
@@ -1335,7 +1344,8 @@ impl VirtualGrant {
         self.unit(crate::filesystem::FileOperation::Write(bytes), "write")
             .await
     }
-    async fn mkdir(self, recursive: bool) -> Result<(), JsError> {
+    /// The host filesystem has no permission bits to set: `mode` is ignored.
+    async fn mkdir(self, recursive: bool, _mode: Option<u32>) -> Result<(), JsError> {
         self.unit(
             crate::filesystem::FileOperation::Mkdir { recursive },
             "mkdir",

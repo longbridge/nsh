@@ -49,7 +49,12 @@ callbacks Rust holds are found by the identity the page gives each value, held w
 are dropped whenever the table has doubled (`src/browser/handles.rs`, tested on the host in `tests/text`).
 
 Browser fetch, streams, WebCrypto, URL, timers and promises use browser implementations, including their
-CORS, secure-context and permission rules; the browser knows no `asset:` scheme, so `fetch` of the app's files
+CORS, secure-context and permission rules; `nsh-core` also parses URLs through the browser's `URL`
+(`url-host`, `nsh.parse_url`), leaving `url`, `idna` and ICU's normalization tables behind `nsh_std_url` for apps that
+import `url`'s IDNA helpers. Because web URL parsing and IDNA follow the user's browser (`new URL()` and its UTS #46 /
+Unicode version), older engines can differ from `rust-url` on non-special URLs (for example, Chromium before 130 kept
+`myapp://Host/a/../b` as an opaque path) or link-host normalization, and web parse error messages come from the
+browser's `TypeError`. The browser knows no `asset:` scheme, so `fetch` of the app's files
 (`asset:/`) goes through the engine's network in every session, which reads them as on the other platforms
 (`web/browser/fetch.js`, `src/browser/fetch.rs`). Synchronous hash/compression APIs retain Rust implementations;
 Buffer and POSIX path use pinned vendored implementations with licenses in `third_party/`. Mobile-only APIs
@@ -277,6 +282,10 @@ component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
 the first time a font needs it; every other runtime, native or wasm32, links it.
+
+Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
+pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
+links `imagesize`.
 
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
@@ -506,7 +515,9 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
-  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. The threaded
+  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. It goes round
+  four times at most, and each round handles only what was queued when it began, then turns: input that keeps
+  coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses

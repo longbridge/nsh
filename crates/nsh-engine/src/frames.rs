@@ -17,15 +17,25 @@ use std::sync::{
 use crate::shader_frame::SharedTexture;
 use crate::shader_frame::{Frame, PixelFormat};
 
-/// Bytes to write into buffers just before a frame's commands run: its
-/// uniforms. They go with the frame, so they are written in the order the
-/// frames are submitted, on whichever thread submits them.
-pub(crate) type Writes = Vec<(wgpu::Buffer, Vec<u8>)>;
+/// Bytes to write into buffers just before a frame's commands run: a
+/// shader's built-ins and uniforms. They go with the frame, so they are
+/// written in the order the frames are submitted, on whichever thread
+/// submits them, and each frame keeps the bytes it was encoded with.
+#[derive(Default)]
+pub(crate) struct Writes {
+    /// The built-ins, inline: new with every frame.
+    pub(crate) builtins: Option<(wgpu::Buffer, [u8; 32])>,
+    /// The uniforms, shared with the frames before while they are the same.
+    pub(crate) uniforms: Option<(wgpu::Buffer, Arc<[u8]>)>,
+}
 
 /// Writes `writes` into their buffers.
 fn write(queue: &wgpu::Queue, writes: Writes) {
-    for (buffer, bytes) in writes {
-        queue.write_buffer(&buffer, 0, &bytes);
+    if let Some((buffer, bytes)) = &writes.builtins {
+        queue.write_buffer(buffer, 0, bytes);
+    }
+    if let Some((buffer, bytes)) = &writes.uniforms {
+        queue.write_buffer(buffer, 0, bytes);
     }
 }
 
@@ -48,7 +58,7 @@ impl Submission {
     #[cfg(any(target_vendor = "apple", windows))]
     pub(crate) fn transfer(encoder: wgpu::CommandEncoder) -> Self {
         Self {
-            writes: Writes::new(),
+            writes: Writes::default(),
             encoder,
             completion: Completion::Transfer,
         }
@@ -492,7 +502,7 @@ impl FrameTarget {
         destination: Destination,
         encoder: wgpu::CommandEncoder,
     ) {
-        self.submit_on(queue, None, destination, encoder, Writes::new());
+        self.submit_on(queue, None, destination, encoder, Writes::default());
     }
 
     /// As [`Self::submit`], after writing `writes`. When using `send`, the
@@ -779,7 +789,7 @@ pub(crate) mod tests {
                 Some(&|submission| queued.set(Some(submission))),
                 destination,
                 encoder,
-                Writes::new(),
+                Writes::default(),
             );
             queued.into_inner().unwrap()
         };

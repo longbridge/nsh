@@ -327,6 +327,22 @@ pub extern "C" fn nsh_feature_woff() {
     ));
 }
 
+/// Links image header inspection (`imagesize`) for `Natural::of` and
+/// `PickedFile`. The page calls it, as every gate the module exports; a
+/// runtime published for an app keeps it in the main module when the entry
+/// uses images, pickers, or file drop, in a side module when only a lazy
+/// chunk does, or leaves it out.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_imagesize() {
+    // `black_box`: as in `nsh_feature_woff`, without it LTO devirtualizes
+    // the slot and keeps `imagesize` in a main module published without the
+    // gate.
+    nsh_core::image_header::set_reader(
+        std::hint::black_box(nsh_core::image_header::read_size as nsh_core::image_header::ReadSize),
+        std::hint::black_box(nsh_core::image_header::sniff as nsh_core::image_header::Sniff),
+    );
+}
+
 /// Asks the page for the WOFF decoder, which a font needs and this runtime
 /// was published without: it loads the gate's side module (or runs the gate
 /// a module published whole has), then [`nsh_after_gate`]. Fonts registered
@@ -842,6 +858,9 @@ fn init() {
         nsh_core::runtime_data::set_loader(ffi::load_data);
         // The WOFF decoder, when a font needs it and the gate has not run.
         nsh_core::woff::set_requester(request_woff);
+        // URL parsing through the browser's `URL`, so a blank app leaves
+        // `url`, `idna` and ICU's normalization tables out.
+        nsh_core::url_host::set_parser(ffi::parse_url);
         // The parts of `nsh/base` a Rust app makes components of by name.
         #[cfg(feature = "rust-parts")]
         nsh_core::set_part_requester(request_part);

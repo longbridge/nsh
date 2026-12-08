@@ -174,9 +174,11 @@ events are the runtime's: they keep the stack in step and call the app's props (
 ## Runtime modules
 
 - `PanResponder` (`nsh`): the responder system and `PanResponder` (`touch.rs`), in Rust as it runs on every touch move.
-- Animation (`nsh`, `animated.rs`): operations are encoded as a few values (`ANIMATION_*`) and decoded into `AnimationOp`s
-  (`protocol::decode_animation_op`); nodes and composites are released by their finalizers; a started animation's promise
-  settles when the core reports its end (`Host::animations_finished`).
+- Animation (`nsh`, `animated.rs`): a value's own operations (`set`, `stop`, reads, offsets, a driver's start) and a
+  composite's or motion's stop and reset are made as `AnimationOp`s directly, with no JS array between; those carrying
+  the app's ranges and trees (derived nodes, a composite's start) are encoded as a few values (`ANIMATION_*`) and
+  decoded (`protocol::decode_animation_op`); nodes and composites are released by their finalizers; a started
+  animation's promise settles when the core reports its end (`Host::animations_finished`).
 - `WebView`, `Video`, `nativeComponent`, `nativeModule` (`nsh`) and the hand-written part of `nsh/mobile` (`isAvailable`, `InputAccessoryView`,
   `BackHandler`'s listeners): `platform_modules.rs`.
 - `Canvas` (`nsh`, `canvas.rs`): a drawing makes thousands of calls, so the context records into a Rust list instead of a

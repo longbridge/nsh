@@ -15,7 +15,7 @@ use nsh_core::{
         protocol::*,
     },
 };
-use rquickjs::{Array, Ctx, Exception, Object, Type, Value};
+use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dom::{MAX_ARRAY_ITEMS, MAX_DEPTH};
@@ -101,14 +101,6 @@ impl<'js> Reader<'_, 'js> {
             .ok_or_else(|| Exception::throw_type(self.cx, "nsh/animated: expected an integer"))
     }
 
-    #[inline]
-    fn number(&mut self) -> rquickjs::Result<f32> {
-        let v = self.value()?;
-        v.as_number()
-            .map(|n| n as f32)
-            .ok_or_else(|| Exception::throw_type(self.cx, "nsh/animated: expected a number"))
-    }
-
     fn numbers(&mut self) -> rquickjs::Result<Vec<f32>> {
         let v = self.value()?;
         let Some(items) = v.as_array() else {
@@ -149,8 +141,10 @@ impl<'js> Reader<'_, 'js> {
     }
 }
 
-/// Decodes an animation operation, encoded as `nsh/animated` builds it
-/// (`ANIMATION_*`, the node, then the operation's values).
+/// Decodes an animation operation carrying the app's ranges or trees (a
+/// derived node, a composite's start), encoded as `nsh/animated` builds it
+/// (`ANIMATION_*`, the node, then the operation's values). A value's own
+/// operations are made directly (`animated.rs`).
 pub(crate) fn decode_animation_op<'js>(
     cx: &Ctx<'js>,
     buf: &Array<'js>,
@@ -680,43 +674,68 @@ pub(crate) fn decode_style_prop<'js>(
     Ok((style, patch, animated))
 }
 
+/// The bytes of C string `text` as QuickJS made it: an ASCII string's
+/// own, not copied, held until `text` drops. Read here rather than with
+/// [`rquickjs::CString::as_str`], which assumes UTF-8 that a lone
+/// surrogate's encoding is not.
+fn c_bytes<'a>(text: &'a rquickjs::CString<'_>) -> &'a [u8] {
+    // SAFETY: `as_ptr` and `len` are the C string `text` owns (never
+    // null) until it drops, after this borrow ends.
+    unsafe { std::slice::from_raw_parts(text.as_ptr().cast::<u8>(), text.len()) }
+}
+
+/// The text of C string `text`, borrowed: what
+/// [`rquickjs::String::to_string`] reads, without its copy. Invalid UTF-8
+/// (a lone surrogate's encoding) is the same `Utf8` error.
+fn utf8<'a>(text: &'a rquickjs::CString<'_>) -> rquickjs::Result<&'a str> {
+    Ok(std::str::from_utf8(c_bytes(text))?)
+}
+
 /// A style's properties in the order they were first set, the last value
-/// of each.
+/// of each. Keys are atoms: one name is one atom, so keys compare as
+/// integers, and a key is read as text only when its entry is decoded.
 #[derive(Default)]
 struct StyleEntries<'js> {
-    list: Vec<(String, Value<'js>)>,
-    /// Where each key is in `list`, once it holds more keys than a scan of
-    /// it finds quickly: a scan per key would make a style of n keys n²
-    /// comparisons, in a native loop the time budget cannot interrupt.
-    index: Option<FxHashMap<String, usize>>,
+    list: Vec<(Atom<'js>, Value<'js>)>,
+    /// Where each key is in `list`, once a key is looked up among more
+    /// keys than a scan finds quickly: a scan per key would make a style
+    /// of n keys n² comparisons, in a native loop the time budget cannot
+    /// interrupt.
+    index: Option<FxHashMap<Atom<'js>, usize>>,
 }
 
 impl<'js> StyleEntries<'js> {
     /// Keys a style is set with at most before it is indexed.
     const SCANNED: usize = 32;
 
-    fn set(&mut self, key: String, value: Value<'js>) {
+    /// Sets `key`, which may be set already: its value is replaced where
+    /// it was first set.
+    fn set(&mut self, key: Atom<'js>, value: Value<'js>) {
+        if self.index.is_none() && self.list.len() > Self::SCANNED {
+            let index = self
+                .list
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (k.clone(), i));
+            self.index = Some(index.collect());
+        }
         let at = match &self.index {
             Some(index) => index.get(&key).copied(),
             None => self.list.iter().position(|(k, _)| *k == key),
         };
         match at {
             Some(at) => self.list[at].1 = value,
-            None => {
-                if let Some(index) = &mut self.index {
-                    index.insert(key.clone(), self.list.len());
-                }
-                self.list.push((key, value));
-                if self.index.is_none() && self.list.len() > Self::SCANNED {
-                    let index = self
-                        .list
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (k, _))| (k.clone(), i));
-                    self.index = Some(index.collect());
-                }
-            }
+            None => self.push(key, value),
         }
+    }
+
+    /// Adds `key`, which is not set yet (an object's own keys are
+    /// distinct, so none of the first object read is).
+    fn push(&mut self, key: Atom<'js>, value: Value<'js>) {
+        if let Some(index) = &mut self.index {
+            index.insert(key.clone(), self.list.len());
+        }
+        self.list.push((key, value));
     }
 }
 
@@ -726,7 +745,9 @@ impl<'js> StyleEntries<'js> {
 /// are read natively, where neither the time budget nor the interpreter's
 /// stack limit applies: their items are taken from `budget`, and styles
 /// nested more than [`MAX_DEPTH`] deep throw (one holding itself would
-/// recurse until the engine thread's stack overflows).
+/// recurse until the engine thread's stack overflows). Every value is read
+/// here, before any is decoded, so a style's own getters run before those
+/// of its shadows' layers and transform steps.
 fn style_entries<'js>(
     value: &Value<'js>,
     out: &mut StyleEntries<'js>,
@@ -745,9 +766,17 @@ fn style_entries<'js>(
             style_entries(&items.get::<Value>(i)?, out, depth + 1, budget)?;
         }
     } else if let Some(obj) = value.as_object() {
-        for prop in obj.props::<String, Value>() {
+        // An object's own keys are distinct: those of the first object
+        // read (a style of one object, or an array's first) are not
+        // looked up.
+        let first = out.list.is_empty();
+        for prop in obj.props::<Atom<'js>, Value<'js>>() {
             let (key, value) = prop?;
-            out.set(key, value);
+            if first {
+                out.push(key, value);
+            } else {
+                out.set(key, value);
+            }
         }
     }
     Ok(())
@@ -757,7 +786,7 @@ fn style_entries<'js>(
 /// from `budget`. When `animated` is `Some`, collects every animated-value
 /// JS object referenced by a recorded declaration.
 fn decode_style<'js>(
-    entries: Vec<(String, Value<'js>)>,
+    entries: Vec<(Atom<'js>, Value<'js>)>,
     style: &mut Style,
     warnings: &mut Warnings,
     budget: &mut u32,
@@ -770,14 +799,20 @@ fn decode_style<'js>(
         if value.is_undefined() {
             continue;
         }
+        // The key's text, borrowed: all of it (a NUL is part of the
+        // name), invalid UTF-8 (a lone surrogate) read as U+FFFD, a name
+        // no property has.
+        let text = key.to_js_string()?.to_cstring()?;
+        let name = String::from_utf8_lossy(c_bytes(&text));
+        let key: &str = &name;
         if (key == "boxShadow" || key == "textShadow")
             && let Some(layers) = value.as_array()
         {
             // The structured form: the same layers as the string's.
             let len = take_len(layers, budget)?;
-            match shadow_list(&key, layers, len) {
+            match shadow_list(key, layers, len) {
                 Ok(css) => {
-                    if let Err(e) = patch.set(style, &key, StyleValue::Str(&css)) {
+                    if let Err(e) = patch.set(style, key, StyleValue::Str(&css)) {
                         warnings.warn(format!("style `{key}`: {e:?}"));
                     }
                 }
@@ -801,7 +836,7 @@ fn decode_style<'js>(
             )?;
             continue;
         }
-        if let Some((property, axes)) = transform_property(&key) {
+        if let Some((property, axes)) = transform_property(key) {
             // `[x, y]`, or an animated value: the bridge's forms, which CSS's
             // string cannot hold.
             let mut step_animated = Vec::new();
@@ -809,7 +844,7 @@ fn decode_style<'js>(
                 Some(items) => {
                     let collect = animated.is_some().then_some(&mut step_animated);
                     match transform_axes(
-                        &key,
+                        key,
                         items,
                         take_len(items, budget)?,
                         axes,
@@ -854,13 +889,13 @@ fn decode_style<'js>(
                 }
             }
             let joined = words.join(" ");
-            if let Err(e) = patch.set(style, &key, StyleValue::Str(&joined)) {
+            if let Err(e) = patch.set(style, key, StyleValue::Str(&joined)) {
                 warnings.warn(format!("style `{key}`: {e:?}"));
             }
             continue;
         }
         if let Some(node) = animated_value(&value) {
-            match AnimationProp::from_name(&key) {
+            match AnimationProp::from_name(key) {
                 Some(prop) => {
                     if patch.push(style, StyleDecl::Animated(prop, node)).is_ok()
                         && let Some(out) = animated.as_deref_mut()
@@ -878,8 +913,8 @@ fn decode_style<'js>(
                 StyleValue::Number(value.as_number().unwrap_or_default() as f32)
             }
             Type::String => {
-                string = value.as_string().expect("string").to_string()?;
-                StyleValue::Str(&string)
+                string = value.into_string().expect("string").to_cstring()?;
+                StyleValue::Str(utf8(&string)?)
             }
             Type::Null | Type::Undefined => StyleValue::Null,
             _ => {
@@ -887,7 +922,7 @@ fn decode_style<'js>(
                 continue;
             }
         };
-        match patch.set(style, &key, v) {
+        match patch.set(style, key, v) {
             Ok(()) => {}
             Err(StyleError::UnknownProperty) => {
                 warnings.warn(format!("unsupported style property `{key}`"))
@@ -1019,11 +1054,12 @@ fn transform_axes<'js>(
         let step = match (item.as_number(), item.as_string()) {
             (Some(n), _) => Some((kind, n as f32)),
             (None, Some(s)) if translate => {
-                nsh_core::translation(i == 1, &s.to_string()?).map(|op| (op.kind, op.value))
+                let text = s.clone().to_cstring()?;
+                nsh_core::translation(i == 1, utf8(&text)?).map(|op| (op.kind, op.value))
             }
             (None, Some(s)) => {
-                let s = s.to_string()?;
-                let s = s.trim();
+                let text = s.clone().to_cstring()?;
+                let s = utf8(&text)?.trim();
                 match s.strip_suffix('%') {
                     Some(p) => p.trim().parse::<f32>().ok().map(|p| p / 100.0),
                     None => s.parse().ok(),
@@ -1078,8 +1114,15 @@ fn decode_transform_list<'js>(
                 }
                 None => (
                     match value.as_string() {
-                        Some(s) if kind.is_angle() => parse_angle(&s.to_string()?),
-                        Some(s) => s.to_string()?.trim().parse().ok(),
+                        Some(s) => {
+                            let text = s.clone().to_cstring()?;
+                            let s = utf8(&text)?;
+                            if kind.is_angle() {
+                                parse_angle(s)
+                            } else {
+                                s.trim().parse().ok()
+                            }
+                        }
                         None => number(&value),
                     },
                     None,
@@ -1133,10 +1176,6 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> rquickjs::Result<AnimationOp> {
     let sub = r.int()?;
     let node = r.int()? as nsh_core::animation::NodeId;
     Ok(match sub {
-        ANIMATION_VALUE => AnimationOp::CreateValue {
-            node,
-            value: r.number()?,
-        },
         ANIMATION_INTERPOLATE => {
             let input = r.int()? as nsh_core::animation::NodeId;
             let input_range = r.numbers()?;
@@ -1180,9 +1219,6 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> rquickjs::Result<AnimationOp> {
                 spec: decode_composite(r, &spec, 0)?,
             }
         }
-        ANIMATION_STOP_ANIMATION => AnimationOp::StopAnimation { animation: node },
-        ANIMATION_RESET_COMPOSITE => AnimationOp::ResetComposite { key: node },
-        ANIMATION_RELEASE_COMPOSITE => AnimationOp::ReleaseComposite { key: node },
         ANIMATION_MATH => {
             let op = match r.string()?.as_str() {
                 "add" => MathOp::Add,
@@ -1195,32 +1231,6 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> rquickjs::Result<AnimationOp> {
             let b = r.operand()?;
             AnimationOp::CreateMath { node, op, a, b }
         }
-        ANIMATION_SET => AnimationOp::Set {
-            node,
-            value: r.number()?,
-        },
-        ANIMATION_START => {
-            let animation = r.int()? as nsh_core::animation::AnimationId;
-            let config = r.value()?;
-            let driver = decode_driver(r.cx, &config, &mut r.budget)?;
-            AnimationOp::Start {
-                node,
-                animation,
-                driver,
-            }
-        }
-        ANIMATION_STOP => AnimationOp::Stop { node },
-        ANIMATION_RELEASE => AnimationOp::Release { node },
-        ANIMATION_SET_OFFSET => AnimationOp::SetOffset {
-            node,
-            offset: r.number()?,
-        },
-        ANIMATION_FLATTEN_OFFSET => AnimationOp::FlattenOffset { node },
-        ANIMATION_EXTRACT_OFFSET => AnimationOp::ExtractOffset { node },
-        ANIMATION_READ => AnimationOp::Read {
-            node,
-            request: r.int()? as nsh_core::animation::AnimationId,
-        },
         other => {
             return Err(Exception::throw_type(
                 r.cx,
@@ -1530,7 +1540,7 @@ fn json<'js>(
 
 #[cfg(test)]
 mod decode_bench {
-    use rquickjs::{Array, Context, Runtime};
+    use rquickjs::{Array, Context, Runtime, Value};
 
     /// The drawing of `docs/dev/performance.md`'s canvas recording (17 500
     /// calls), decoded.
@@ -1563,6 +1573,128 @@ mod decode_bench {
                 best = best.min(t.elapsed());
             }
             eprintln!("decode 17500 calls: best {best:?}");
+        });
+    }
+
+    /// Style `value`'s entries and the text of their keys and string values,
+    /// read as the decoder read them before: `String` keys, each looked up
+    /// by a scan, string values copied. The bytes read.
+    fn text_before(value: &Value<'_>) -> rquickjs::Result<usize> {
+        fn collect<'js>(
+            value: &Value<'js>,
+            out: &mut Vec<(String, Value<'js>)>,
+        ) -> rquickjs::Result<()> {
+            if let Some(items) = value.as_array() {
+                for i in 0..super::length(items)? as usize {
+                    collect(&items.get::<Value>(i)?, out)?;
+                }
+            } else if let Some(obj) = value.as_object() {
+                for prop in obj.props::<String, Value>() {
+                    let (key, value) = prop?;
+                    match out.iter().position(|(k, _)| *k == key) {
+                        Some(at) => out[at].1 = value,
+                        None => out.push((key, value)),
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut list = Vec::new();
+        collect(value, &mut list)?;
+        let mut read = 0;
+        for (key, value) in list {
+            if value.is_undefined() {
+                continue;
+            }
+            read += key.len();
+            if let Some(s) = value.as_string() {
+                read += s.to_string()?.len();
+            }
+        }
+        Ok(read)
+    }
+
+    /// The same, read as the decoder reads them now: atom keys, the first
+    /// object's not looked up, the text borrowed.
+    fn text_now(value: &Value<'_>) -> rquickjs::Result<usize> {
+        let mut entries = super::StyleEntries::default();
+        super::style_entries(value, &mut entries, 0, &mut { super::MAX_ARRAY_ITEMS })?;
+        let mut read = 0;
+        for (key, value) in entries.list {
+            if value.is_undefined() {
+                continue;
+            }
+            let text = key.to_js_string()?.to_cstring()?;
+            read += String::from_utf8_lossy(super::c_bytes(&text)).len();
+            if let Some(s) = value.into_string() {
+                let text = s.to_cstring()?;
+                read += super::utf8(&text)?.len();
+            }
+        }
+        Ok(read)
+    }
+
+    /// A row's inline style (eight keys, four of them strings) and a React
+    /// Native array of three styles, 100 000 times each (the best of five):
+    /// their entries and text read as before and now, then `style_patch`
+    /// whole.
+    #[test]
+    #[ignore]
+    fn bench_style_decode() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            let row: Value = cx
+                .eval(
+                    "({ flexDirection: 'row', alignItems: 'center', padding: 12, \
+                     backgroundColor: '#ffffff', borderRadius: 8, color: '#1f2937', \
+                     fontSize: 14, opacity: 0.9 })",
+                )
+                .unwrap();
+            let array: Value = cx
+                .eval(
+                    "[{ flexDirection: 'row', alignItems: 'center', padding: 12, \
+                     backgroundColor: '#ffffff', borderRadius: 8 }, false, \
+                     { backgroundColor: '#e5e7eb', opacity: 0.9 }, { padding: 16 }]",
+                )
+                .unwrap();
+            let best = |run: &mut dyn FnMut()| {
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    for _ in 0..100_000 {
+                        run();
+                    }
+                    best = best.min(t.elapsed());
+                }
+                best
+            };
+            for (name, value) in [("row", &row), ("array", &array)] {
+                assert_eq!(
+                    text_before(value).unwrap(),
+                    text_now(value).unwrap(),
+                    "{name}"
+                );
+                let before = best(&mut || {
+                    std::hint::black_box(text_before(std::hint::black_box(value)).unwrap());
+                });
+                let now = best(&mut || {
+                    std::hint::black_box(text_now(std::hint::black_box(value)).unwrap());
+                });
+                let whole = best(&mut || {
+                    let patch = super::style_patch(
+                        std::hint::black_box(value),
+                        &mut super::Warnings::default(),
+                    )
+                    .unwrap();
+                    std::hint::black_box(patch);
+                });
+                eprintln!(
+                    "style {name} x100000: entries and text before {before:?}, now {now:?} \
+                     ({:.2}x); style_patch {whole:?}",
+                    before.as_secs_f64() / now.as_secs_f64()
+                );
+            }
         });
     }
 }
@@ -1727,20 +1859,24 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let cx = Context::full(&rt).unwrap();
         cx.with(|cx| {
+            let key = |name: &str| Atom::from_str(cx.clone(), name).unwrap();
             let n = StyleEntries::SCANNED + 8;
             let mut entries = StyleEntries::default();
             for i in 0..n {
-                entries.set(format!("k{i}"), Value::new_int(cx.clone(), i as i32));
+                entries.set(key(&format!("k{i}")), Value::new_int(cx.clone(), i as i32));
             }
             for i in [0, StyleEntries::SCANNED, n - 1] {
-                entries.set(format!("k{i}"), Value::new_int(cx.clone(), -(i as i32)));
+                entries.set(
+                    key(&format!("k{i}")),
+                    Value::new_int(cx.clone(), -(i as i32)),
+                );
             }
-            entries.set("late".into(), Value::new_int(cx.clone(), 7));
-            entries.set("late".into(), Value::new_int(cx.clone(), 8));
+            entries.set(key("late"), Value::new_int(cx.clone(), 7));
+            entries.set(key("late"), Value::new_int(cx.clone(), 8));
             let got: Vec<(String, i32)> = entries
                 .list
                 .iter()
-                .map(|(k, v)| (k.clone(), v.as_int().unwrap()))
+                .map(|(k, v)| (k.to_string().unwrap(), v.as_int().unwrap()))
                 .collect();
             let mut want: Vec<(String, i32)> = (0..n)
                 .map(|i| {
@@ -1759,6 +1895,103 @@ mod tests {
             );
             assert_eq!(got, want);
         });
+    }
+
+    #[test]
+    fn a_first_object_past_the_scan_is_indexed_once_looked_up() {
+        // The first object's keys are pushed without a lookup, however many:
+        // the index is made by the first lookup among more than
+        // `StyleEntries::SCANNED` keys, and finds them all.
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            let key = |name: &str| Atom::from_str(cx.clone(), name).unwrap();
+            let n = StyleEntries::SCANNED + 8;
+            let mut entries = StyleEntries::default();
+            for i in 0..n {
+                entries.push(key(&format!("k{i}")), Value::new_int(cx.clone(), i as i32));
+            }
+            assert!(entries.index.is_none());
+            entries.set(key("k3"), Value::new_int(cx.clone(), -3));
+            entries.set(key("late"), Value::new_int(cx.clone(), 1));
+            entries.set(key("late"), Value::new_int(cx.clone(), 2));
+            assert!(entries.index.is_some());
+            assert_eq!(entries.list.len(), n + 1);
+            assert_eq!(entries.list[3].1.as_int(), Some(-3));
+            assert_eq!(entries.list[n].0, key("late"));
+            assert_eq!(entries.list[n].1.as_int(), Some(2));
+        });
+    }
+
+    #[test]
+    fn a_styles_own_getters_run_before_its_nested_ones() {
+        // Every value of a style is read before any is decoded: the getters
+        // of its transform's steps and its shadow's layers run after the
+        // style's own, in an array's later objects too.
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            let value: Value = cx
+                .eval(
+                    "globalThis.order = []; \
+                     [{ get transform() { order.push('transform'); \
+                     return [{ get rotateY() { order.push('rotateY'); return '90deg'; } }]; } }, \
+                     { get boxShadow() { order.push('boxShadow'); \
+                     return [{ get x() { order.push('x'); return 1; }, y: 2 }]; }, \
+                     get opacity() { order.push('opacity'); return 0.5; } }]",
+                )
+                .unwrap();
+            style_patch(&value, &mut Warnings::default()).unwrap();
+            let order: String = cx.eval("order.join()").unwrap();
+            assert_eq!(order, "transform,boxShadow,opacity,rotateY,x");
+        });
+    }
+
+    #[test]
+    fn style_strings_are_read_as_strictly_as_they_were_copied() {
+        // A lone surrogate is no UTF-8: the value's `Utf8` error, as copying
+        // it into a Rust string gave, wherever a style holds it.
+        for source in [
+            "{ color: '\\uD800' }",
+            "{ transform: [{ rotateY: '\\uD800' }] }",
+            "{ translate: ['\\uD800', 0] }",
+            "{ scale: ['\\uD800'] }",
+        ] {
+            let decoded = with_value(source, |v| {
+                style_patch(&v.value, &mut Warnings::default()).map(|_| ())
+            });
+            assert!(
+                matches!(decoded, Err(rquickjs::Error::Utf8(_))),
+                "{source}: {decoded:?}"
+            );
+        }
+        // Text beyond ASCII, whole or concatenated, reads as it is.
+        let mut want = StylePatch::default();
+        want.set(
+            &mut Style::default(),
+            "fontFamily",
+            StyleValue::Str("Helvetica Ünïcödé"),
+        )
+        .unwrap();
+        assert_eq!(style("{ fontFamily: 'Helvetica Ünïcödé' }"), want);
+        assert_eq!(
+            style("(() => { const a = 'Helvetica'; return { fontFamily: a + ' Ünïcödé' }; })()"),
+            want
+        );
+    }
+
+    #[test]
+    fn style_keys_are_read_whole() {
+        // A key is its whole name: one holding a NUL is no property (not the
+        // name before the NUL), nor is one that is no UTF-8.
+        let mut warnings = Warnings::default();
+        let decoded = with_value("{ 'opacity\\0': 0.5, '\\uD800': 1, padding: 4 }", |v| {
+            style_patch(&v.value, &mut warnings).unwrap()
+        });
+        assert_eq!(decoded, style("{ padding: 4 }"));
+        assert!(warnings.reported("unsupported style property `opacity\0`"));
+        let surrogate = String::from_utf8_lossy(b"\xED\xA0\x80");
+        assert!(warnings.reported(&format!("unsupported style property `{surrogate}`")));
     }
 
     #[test]
