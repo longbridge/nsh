@@ -990,42 +990,6 @@ fn prop_keys(cx: *mut JsContext, index: usize, spec: &ComponentSpec) -> Option<R
     Some(keys)
 }
 
-/// A function returning `props[key]` (read when the renderer calls it).
-fn prop_reader(cx: *mut JsContext, props: JsValue, key: &str) -> JsValue {
-    let mut data = [props, new_string(cx, key)];
-    // SAFETY: the function keeps dups of `data`; our string is freed.
-    unsafe {
-        let f = qjs::JS_NewCFunctionData(cx, Some(read_prop), 0, 0, 2, data.as_mut_ptr());
-        qjs::JS_FreeValue(cx, data[1]);
-        f
-    }
-}
-
-unsafe extern "C" fn read_prop(
-    cx: *mut JsContext,
-    _this: JsValue,
-    _argc: c_int,
-    _argv: *mut JsValue,
-    _magic: c_int,
-    data: *mut JsValue,
-) -> JsValue {
-    // SAFETY: two data values (`prop_reader`): the props and the key, a
-    // string; the atom is freed.
-    unsafe {
-        let (props, key) = (*data, *data.add(1));
-        if !qjs::JS_IsObject(props) {
-            return UNDEFINED;
-        }
-        let atom = qjs::JS_ValueToAtom(cx, key);
-        if atom == qjs::JS_ATOM_NULL {
-            return qjs::JS_EXCEPTION;
-        }
-        let v = qjs::JS_GetProperty(cx, props, atom);
-        qjs::JS_FreeAtom(cx, atom);
-        v
-    }
-}
-
 /// Renders a Rust component: `render(props)` is the component's function.
 unsafe extern "C" fn render(
     cx: *mut JsContext,
@@ -1067,7 +1031,7 @@ fn render_component(
         let r = dom::set_prop_value(cx, holder.1, "componentSlot", slot_name);
         unsafe { qjs::JS_FreeValue(cx, slot_name) };
         r?;
-        let reader = Owned(cx, prop_reader(cx, props, slot));
+        let reader = Owned(cx, dom::prop_reader(cx, props, slot));
         dom::insert_value_at(cx, holder.1, reader.1, None)?;
         dom::insert_node(cx, node, holder.1, None)?;
         if anchor.is_none() {
@@ -1084,7 +1048,7 @@ fn render_component(
             if !has(cx, props, key) {
                 continue;
             }
-            let getter = prop_reader(cx, props, key);
+            let getter = dom::prop_reader(cx, props, key);
             let k = CString::new(*key).unwrap_or_default();
             unsafe {
                 let atom = qjs::JS_NewAtom(cx, k.as_ptr());
@@ -1241,7 +1205,7 @@ fn render_component(
     // Before the slots' holders: clearing the children must not remove
     // them.
     if spec.takes_children() && has(cx, props, "children") {
-        let reader = Owned(cx, prop_reader(cx, props, "children"));
+        let reader = Owned(cx, dom::prop_reader(cx, props, "children"));
         let children = match &lazy {
             Some(shown) => {
                 let c = Owned(cx, dom::cond_value(cx, shown.1, reader.1));
