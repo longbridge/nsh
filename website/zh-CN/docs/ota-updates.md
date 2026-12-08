@@ -214,67 +214,102 @@ jobs:
 
 ## 在应用中
 
-和 `nsh/updater` 的其他函数一样，这些函数一次只运行一个：另一个检查、下载或安装进行时再调用会 reject。下面这个模块先检查包，没有包时才检查新应用：
+应用可以在后台检查并下载已签名的包。下面的示例默认开启自动下载，并保存用户的设置。
+定时检查和手动检查共用正在进行的任务。
 
 ```tsx
 // updates.ts
-import { openUrl, signal } from "nsh";
+import { signal, Storage } from "nsh";
 import { isAvailable as canRestart } from "nsh/desktop";
 import {
   checkForPackage,
-  checkForUpdate,
   downloadPackage,
-  downloadUpdate,
-  installAndRestart,
   restartToPackage,
-  type AppUpdate,
+  runningPackage,
+  shellInfo,
+  type PackageUpdate,
 } from "nsh/updater";
 
-/** 包已下载，应用可以重启进入它（桌面端）。 */
-export const packageReady = signal(false);
-/** 新应用，用于包无法承载的改动。 */
-export const appUpdate = signal<AppUpdate | null>(null);
+const preferenceKey = "updates.autoDownload";
+const checkInterval = 24 * 60 * 60 * 1000;
+const retryInterval = 15 * 60 * 1000;
 
-export async function checkForUpdates() {
+export const currentVersion = () => runningPackage()?.version ?? shellInfo().version;
+export const automaticDownloads = signal(true);
+export const packageReady = signal<PackageUpdate | null>(null);
+export const updateStatus = signal<"idle" | "checking" | "downloading" | "current" | "failed">("idle");
+export { canRestart, restartToPackage };
+
+let inFlight: Promise<void> | undefined;
+let nextCheck = 0;
+
+export async function setAutomaticDownloads(enabled: boolean) {
+  await Storage.setItem(preferenceKey, enabled ? "on" : "off");
+  automaticDownloads.set(enabled);
+}
+
+async function checkAndDownload() {
   try {
-    if (await checkForPackage()) {
+    updateStatus.set("checking");
+    const update = await checkForPackage();
+    const ready = packageReady();
+    if (update && (!ready || update.build > ready.build)) {
+      updateStatus.set("downloading");
       await downloadPackage();
-      // iOS 和 Android：无需提示，包在下次冷启动时运行。
-      packageReady.set(canRestart);
+      packageReady.set(update);
     }
-    // `shell`: the code is current, only the installed app is behind; offer it quietly.
-    appUpdate.set(await checkForUpdate());
+    updateStatus.set(packageReady() ? "idle" : "current");
+    nextCheck = Date.now() + checkInterval;
   } catch (error) {
-    console.warn("update check failed:", error); // 下次检查时再试
+    updateStatus.set("failed");
+    nextCheck = Date.now() + retryInterval;
+    console.warn("OTA update failed", error);
   }
 }
 
-export const restart = () => restartToPackage();
+export function checkNow() {
+  inFlight ??= Promise.resolve().then(checkAndDownload).finally(() => {
+    inFlight = undefined;
+  });
+  return inFlight;
+}
 
-export async function installApp() {
-  const update = appUpdate();
-  if (!update) return;
-  if (!update.canInstall) return openUrl(update.url); // 应用商店
-  await downloadUpdate();
-  await installAndRestart();
+export async function startUpdateChecks() {
+  automaticDownloads.set((await Storage.getItem(preferenceKey)) !== "off");
+  const checkIfDue = () => {
+    if (automaticDownloads() && Date.now() >= nextCheck) void checkNow();
+  };
+  checkIfDue();
+  const timer = setInterval(checkIfDue, 60 * 1000);
+  return () => clearInterval(timer);
 }
 ```
 
-应用启动后调用一次 `checkForUpdates()`；如果应用会长时间开着，隔一段时间再调用。在桌面端提示用户重启：
+首屏显示后调用一次 `await startUpdateChecks()`，卸载时调用它返回的清理函数。应用运行期间，每天检查一次，失败后 15 分钟再试。
+设置页可用 `currentVersion()` 显示当前版本，用 `automaticDownloads()` 和
+`setAutomaticDownloads(enabled)` 绑定开关。「立即检查」调用 `checkNow()`，有更新时也会下载。
+`updateStatus()` 可用于显示检查中、下载中、已是最新版本或检查失败。
+整包应用更新见[应用更新](./app-updates.md)。如果同一界面也提供整包更新，请将下载和安装与 OTA 操作串行执行。
+
+包下载完成后显示更新提示。
 
 ```tsx
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
-import { packageReady, restart } from "./updates";
+import { canRestart, packageReady, restartToPackage } from "./updates";
 
 export function UpdateBanner() {
   return (
     <If when={packageReady()}>
       <View class="flex-row items-center gap-3 rounded-(--radius) bg-muted px-4 py-2">
-        <Text class="flex-1 text-foreground">新版本已就绪。</Text>
-        <Button onPress={restart} class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90">
-          <Text class="text-primary-foreground">重启</Text>
-        </Button>
+        <Text class="flex-1 text-foreground">
+          {canRestart ? "新版本已就绪。" : "更新将在下次冷启动时生效。"}
+        </Text>
+        <If when={canRestart}>
+          <Button onPress={restartToPackage} class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90">
+            <Text class="text-primary-foreground">重启应用</Text>
+          </Button>
+        </If>
       </View>
     </If>
   );
@@ -397,7 +432,7 @@ running package com.example.notes 1.2.1 (build 13), shipped build 12
 
    应用会试运行它，10 秒后它成为 `current.nshpkg`。若要试回滚，可以让包的 `App.tsx` 在顶层抛出异常：应用会报告错误，下次启动运行之前的代码。
 
-要试完整流程，可以在本机提供 `latest.json` 和包（`"url": "http://127.0.0.1:8000/latest.json"`，并配 `publicKey`；明文 HTTP 只允许访问本机），然后调用 `checkForUpdates()`。
+要试完整流程，可以在本机提供 `latest.json` 和包（`"url": "http://127.0.0.1:8000/latest.json"`，并配 `publicKey`；明文 HTTP 只允许访问本机），然后调用 `checkNow()`。
 
 ## 另请参阅
 

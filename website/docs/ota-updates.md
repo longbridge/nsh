@@ -253,69 +253,104 @@ To publish to your own host, replace the last step with your upload, in the orde
 
 ## In the app
 
-The functions run one at a time, like the rest of `nsh/updater`: a call while another check, download or install runs
-rejects. This module checks for a package first, and for a new app only when there is none:
+Your app can check for and download signed packages in the background. This example enables automatic
+downloads by default and stores the user’s preference. Scheduled and manual checks share any work already in progress.
 
 ```tsx
 // updates.ts
-import { openUrl, signal } from "nsh";
+import { signal, Storage } from "nsh";
 import { isAvailable as canRestart } from "nsh/desktop";
 import {
   checkForPackage,
-  checkForUpdate,
   downloadPackage,
-  downloadUpdate,
-  installAndRestart,
   restartToPackage,
-  type AppUpdate,
+  runningPackage,
+  shellInfo,
+  type PackageUpdate,
 } from "nsh/updater";
 
-/** A package is downloaded and the app can restart into it (the desktops). */
-export const packageReady = signal(false);
-/** A new app, for a change a package cannot carry. */
-export const appUpdate = signal<AppUpdate | null>(null);
+const preferenceKey = "updates.autoDownload";
+const checkInterval = 24 * 60 * 60 * 1000;
+const retryInterval = 15 * 60 * 1000;
 
-export async function checkForUpdates() {
+export const currentVersion = () => runningPackage()?.version ?? shellInfo().version;
+export const automaticDownloads = signal(true);
+export const packageReady = signal<PackageUpdate | null>(null);
+export const updateStatus = signal<"idle" | "checking" | "downloading" | "current" | "failed">("idle");
+export { canRestart, restartToPackage };
+
+let inFlight: Promise<void> | undefined;
+let nextCheck = 0;
+
+export async function setAutomaticDownloads(enabled: boolean) {
+  await Storage.setItem(preferenceKey, enabled ? "on" : "off");
+  automaticDownloads.set(enabled);
+}
+
+async function checkAndDownload() {
   try {
-    if (await checkForPackage()) {
+    updateStatus.set("checking");
+    const update = await checkForPackage();
+    const ready = packageReady();
+    if (update && (!ready || update.build > ready.build)) {
+      updateStatus.set("downloading");
       await downloadPackage();
-      // iOS and Android: nothing to show, the package runs from the next cold start.
-      packageReady.set(canRestart);
+      packageReady.set(update);
     }
-    // `shell`: the code is current, only the installed app is behind; offer it quietly.
-    appUpdate.set(await checkForUpdate());
+    updateStatus.set(packageReady() ? "idle" : "current");
+    nextCheck = Date.now() + checkInterval;
   } catch (error) {
-    console.warn("update check failed:", error); // the next check tries again
+    updateStatus.set("failed");
+    nextCheck = Date.now() + retryInterval;
+    console.warn("OTA update failed", error);
   }
 }
 
-export const restart = () => restartToPackage();
+export function checkNow() {
+  inFlight ??= Promise.resolve().then(checkAndDownload).finally(() => {
+    inFlight = undefined;
+  });
+  return inFlight;
+}
 
-export async function installApp() {
-  const update = appUpdate();
-  if (!update) return;
-  if (!update.canInstall) return openUrl(update.url); // the store
-  await downloadUpdate();
-  await installAndRestart();
+export async function startUpdateChecks() {
+  automaticDownloads.set((await Storage.getItem(preferenceKey)) !== "off");
+  const checkIfDue = () => {
+    if (automaticDownloads() && Date.now() >= nextCheck) void checkNow();
+  };
+  checkIfDue();
+  const timer = setInterval(checkIfDue, 60 * 1000);
+  return () => clearInterval(timer);
 }
 ```
 
-Call `checkForUpdates()` once the app has started, and again now and then if it stays open for long. On the desktop,
-offer the restart:
+Call `await startUpdateChecks()` once after the first screen appears. Call the returned cleanup function
+when that screen unmounts. While the app stays open, checks run daily and failed checks retry after 15 minutes.
+In Settings, show `currentVersion()` and bind the toggle to `automaticDownloads()` and
+`setAutomaticDownloads(enabled)`. A “Check now” button calls `checkNow()` and downloads an available package.
+Use `updateStatus()` to show checking, downloading, up to date, or failed.
+See [App updates](./app-updates.md) for whole-app releases. If your settings offer both kinds of update,
+run whole-app downloads and installs in sequence with OTA operations.
+
+Show the update banner once the package is ready.
 
 ```tsx
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
-import { packageReady, restart } from "./updates";
+import { canRestart, packageReady, restartToPackage } from "./updates";
 
 export function UpdateBanner() {
   return (
     <If when={packageReady()}>
       <View class="flex-row items-center gap-3 rounded-(--radius) bg-muted px-4 py-2">
-        <Text class="flex-1 text-foreground">A new version is ready.</Text>
-        <Button onPress={restart} class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90">
-          <Text class="text-primary-foreground">Restart</Text>
-        </Button>
+        <Text class="flex-1 text-foreground">
+          {canRestart ? "A new version is ready." : "The update will run the next time you start the app from cold."}
+        </Text>
+        <If when={canRestart}>
+          <Button onPress={restartToPackage} class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90">
+            <Text class="text-primary-foreground">Restart app</Text>
+          </Button>
+        </If>
       </View>
     </If>
   );
@@ -458,7 +493,7 @@ running package com.example.notes 1.2.1 (build 13), shipped build 12
    tries the rollback: the app reports the error, and the next start runs the code before it.
 
 To try the whole flow, serve `latest.json` and the package from your machine (`"url": "http://127.0.0.1:8000/latest.json"`
-with a `publicKey`; plain HTTP is allowed only to this machine) and call `checkForUpdates()`.
+with a `publicKey`; plain HTTP is allowed only to this machine) and call `checkNow()`.
 
 ## See also
 
