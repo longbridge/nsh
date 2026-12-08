@@ -416,7 +416,7 @@ impl CustomSelection for CellSelection {
     fn replace(&self, tr: &mut Transaction, content: &Slice) -> bool {
         let map_from = tr.steps.len();
         for (i, range) in self.ranges.iter().enumerate() {
-            let mapping = tr.mapping.slice_from(map_from);
+            let mapping = tr.mapping.slice_from_ref(map_from);
             let from = mapping.map(range.from.pos, 1);
             let to = mapping.map(range.to.pos, 1);
             let slice = if i == 0 {
@@ -428,7 +428,7 @@ impl CustomSelection for CellSelection {
         }
         let to = tr
             .mapping
-            .slice_from(map_from)
+            .slice_from_ref(map_from)
             .map(self.ranges[0].to.pos, 1);
         if let Some(pos) = resolve(tr.doc(), to.min(tr.doc().content().size()))
             && let Some(selection) = Selection::find_from(&pos, -1, false)

@@ -39,7 +39,9 @@ the kernel; formats and commands take type names or types as parameters.
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
 against the document it applied to, maps over other changes, may merge with the next one and serializes to JSON. A
 `Transform` collects steps, the documents between them and the mapping of all of them; a step that fails leaves the
-transform unchanged.
+transform unchanged. Code that maps a few positions through part of a transform's mapping right away (the steps since a
+command began) borrows it (`Mapping::slice_ref`, `slice_from_ref`); `Mapping::slice` copies every map, which in a loop
+over blocks, cells or history items costs the square of the steps.
 
 A `Transaction` is a transform with the state's selection, stored marks, metadata and an origin
 (`TransactionOrigin`: user, input, paste, drop, remote, history, plugin, API). One user action is one transaction: a
