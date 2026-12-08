@@ -71,6 +71,8 @@ export function segmentedLook(o?: SegmentedLookOptions) {
         flexDirection: "row",
         alignSelf: spread ? "stretch" : "flex-start",
         padding: inset,
+        // Segments keep the same gap from each other as from the track, so a hovered one never touches the thumb.
+        gap: inset,
         borderRadius: pointer ? 9 : 10,
         borderCurve: "continuous",
         // Sunk like the pill bar's, not the switch's track: in dark the track is
