@@ -1059,8 +1059,8 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                 };
                 match event {
                     Ok(FetchEvent::Head(head)) => {
-                        if matches!(head.status, 301 | 302 | 303 | 307 | 308)
-                            && let Some(location) = updater_header(&head.headers, "location")
+                        if access::is_redirect(head.status)
+                            && let Some(location) = access::header(&head.headers, "location")
                         {
                             if hops == MAX_REDIRECTS {
                                 break Err("too many redirects".to_owned());
@@ -1080,10 +1080,10 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                             redirect_to = Some(next);
                             break Ok(());
                         }
-                        let content_length = updater_header(&head.headers, "content-length")
+                        let content_length = access::header(&head.headers, "content-length")
                             .and_then(|value| value.trim().parse::<u64>().ok());
                         if from > 0 && head.status == 206 {
-                            let valid = updater_header(&head.headers, "content-range")
+                            let valid = access::header(&head.headers, "content-range")
                                 .and_then(parse_content_range)
                                 .filter(|range| {
                                     range.start == from
@@ -1152,13 +1152,8 @@ const UPDATER_STALL_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(60)
 };
 
-/// First value of header `target` (ASCII case-insensitive).
-fn updater_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(target))
-        .map(|(_, value)| value.as_str())
-}
+#[cfg(test)]
+use access::header as updater_header;
 
 /// A parsed RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3163,17 +3158,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // A resize that came while the app started is in the first frame:
         // reported as a turn reports it, or a platform waiting for the
         // layout at that size waits until something else wakes the engine.
-        if let Some(size) = state.resized.take() {
-            sink.resized(size);
-        }
-        for (id, size) in state.roots_resized.drain(..) {
-            sink.root_resized(id, size);
-        }
-        state.report_handled(&**sink);
-        state.net.pump(script, &mut state.core);
-        state.load_chunks(script, &**sink);
-        state.request_frame(script, &**sink);
-        driver.check_stopped();
+        driver.after_submit();
         for message in moves {
             if !driver.handle(message, rx) {
                 return None;
@@ -3537,6 +3522,22 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
+        self.after_submit();
+        self.sync_quit_listeners();
+    }
+
+    /// What follows a frame's submission, at the start as after each turn:
+    /// reports the sizes and handled events the commit left to the
+    /// platform, moves requests and chunk loads on, asks for the next
+    /// display frame and notices a stop.
+    fn after_submit(&mut self) {
+        let Driver {
+            state,
+            script,
+            sink,
+            ..
+        } = self;
+        let script = script.as_ref();
         if let Some(size) = state.resized.take() {
             sink.resized(size);
         }
@@ -3548,7 +3549,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
         self.check_stopped();
-        self.sync_quit_listeners();
     }
 
     /// Tells the [`Engine`] whether the app has quit listeners now.

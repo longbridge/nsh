@@ -44,7 +44,7 @@
 
 use taffy::Position;
 
-use super::{Core, Key, Kind, NO_KEY, Origin, centers_content, rounded, scroll_extent};
+use super::{Core, FrameGeometry, Key, Kind, NO_KEY, Origin, centers_content, scroll_extent};
 use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
 
 /// How far around its viewport a scroll view mounts its content, in
@@ -240,31 +240,17 @@ impl<M: TextEngine> Core<M> {
         }
         self.framing_culled();
         let unrounded = *self.layout.unrounded_layout(layout);
-        // Placed in a containing block further up, as `emit_frames_in`
-        // places it.
-        let position = self.layout.style(layout).position;
-        let escaping = position == Position::Fixed
-            || (position == Position::Absolute
-                && !self
-                    .layout
-                    .parent(layout)
-                    .is_some_and(|p| self.layout.style(p).position.is_positioned()));
-        let containing = if escaping {
-            self.containing_origin(layout)
-        } else {
-            origin
-        };
+        // Placed as `emit_frames_in` places it: in a containing block
+        // further up, mirrored in a right-to-left horizontal scroll view.
+        let FrameGeometry {
+            escaping,
+            containing,
+            rounded: l,
+            frame,
+        } = self.frame_geometry(key, layout, &unrounded, origin, ratio, true);
         let frame = if hidden {
             Bounds::default()
         } else {
-            let l = rounded(&unrounded, containing, ratio);
-            let offset = origin.to(containing, ratio);
-            let mut frame = crate::geometry::rect(
-                l.location.x + offset.x,
-                l.location.y + offset.y,
-                l.size.width,
-                l.size.height,
-            );
             // A scroll view's content size, sent with the frame when it is
             // made (a list's view in its parent's viewport has none).
             let node = &mut self.nodes[key as usize];
@@ -276,15 +262,6 @@ impl<M: TextEngine> Core<M> {
                     scroll.horizontal,
                     centers_content(&scroll.behavior),
                 ));
-            }
-            if let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
-                && parent.rtl
-                && parent.kind == Kind::Scroll
-                && let Some(scroll) = parent.scroll.as_deref()
-                && scroll.horizontal
-                && let Some(content) = scroll.content
-            {
-                frame.origin.x = content.width - frame.origin.x - frame.size.width;
             }
             frame
         };
