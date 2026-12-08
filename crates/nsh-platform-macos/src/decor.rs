@@ -228,9 +228,9 @@ impl Decor {
         let Some((decoded, _)) = &img.contents else {
             return;
         };
-        if decoded.frames.len() > 1 && img.tint.is_none() {
-            let values: Vec<Retained<AnyObject>> =
-                decoded.frames.iter().map(|f| image_object(f)).collect();
+        if img.tint.is_none()
+            && let Some(values) = decoded.animation_objects()
+        {
             let times: Vec<Retained<NSNumber>> = decoded
                 .key_times
                 .iter()
@@ -266,12 +266,10 @@ impl Decor {
             }
             None => layer.clone(),
         };
-        let image = img
-            .contents
-            .as_ref()
-            .map(|(d, _)| image_object(&d.frames[0]));
-        // SAFETY: a CGImage is a valid `contents` object.
-        unsafe { target.setContents(image.as_deref()) };
+        // The mask shares the picture's own store too: no per-view copy.
+        let contents = img.contents.as_ref().map(|(d, _)| d.contents_object());
+        // SAFETY: a CGImage or IOSurface is a valid `contents` object.
+        unsafe { target.setContents(contents.as_deref()) };
     }
 
     /// How an image view fits its image.
@@ -1078,6 +1076,14 @@ pub(crate) fn image_object(image: &objc2_core_graphics::CGImage) -> Retained<Any
     let ptr = image as *const objc2_core_graphics::CGImage as *mut AnyObject;
     // SAFETY: CF objects are Objective-C objects; retained for the result.
     unsafe { Retained::retain(ptr) }.expect("image")
+}
+
+/// An IOSurface as an object (`contents` values).
+pub(crate) fn surface_object(surface: &objc2_io_surface::IOSurfaceRef) -> Retained<AnyObject> {
+    let ptr = surface as *const objc2_io_surface::IOSurfaceRef as *mut AnyObject;
+    // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`, toll-free
+    // bridged); retained for the result.
+    unsafe { Retained::retain(ptr) }.expect("surface")
 }
 
 /// Sets the dash pattern of a stroke `width` wide in `style`.
