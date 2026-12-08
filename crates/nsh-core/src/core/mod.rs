@@ -1370,9 +1370,34 @@ struct TextContext<P> {
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
-    /// ([`pretty_width`]), with the last width asked for and what it gave
-    /// (`NAN` for none). Boxed: few texts say it.
-    pretty: Option<Box<(f32, Points)>>,
+    /// ([`pretty_width`]). Boxed: few texts say it.
+    pretty: Option<Box<Pretty<P>>>,
+}
+
+/// What `text-pretty` keeps of a text between layouts ([`pretty_width`]).
+struct Pretty<P> {
+    /// The last width asked for (`NAN` for none) and the width it gave.
+    asked: f32,
+    gave: Points,
+    /// A clamped text prepared without its clamp, made the first time it is
+    /// needed and dropped with [`TextContext::prepared`].
+    unclamped: Option<P>,
+}
+
+impl<P> Pretty<P> {
+    fn new() -> Self {
+        Self {
+            asked: f32::NAN,
+            gave: Points::ZERO,
+            unclamped: None,
+        }
+    }
+
+    /// Forgets what it worked out: the text, or how it is typeset, changed.
+    fn reset(&mut self) {
+        self.asked = f32::NAN;
+        self.unclamped = None;
+    }
 }
 
 /// A text measures `size` at every maximum width from `narrowest` to
@@ -3304,6 +3329,9 @@ impl<M: TextEngine> Core<M> {
             cx.same_lines = None;
             cx.no_ahead = false;
             cx.laid_out = None;
+            if let Some(p) = &mut cx.pretty {
+                p.reset();
+            }
             if let Some(field) = &mut cx.field {
                 field.prepared = None;
                 field.cache = None;
@@ -11582,7 +11610,7 @@ impl<M: TextEngine> Core<M> {
         cx.spacers = spacers;
         let pretty_changed = cx.pretty.is_some() != pretty;
         if pretty_changed {
-            cx.pretty = pretty.then(|| Box::new((f32::NAN, Points::ZERO)));
+            cx.pretty = pretty.then(|| Box::new(Pretty::new()));
             cx.laid_out = None;
         }
         if *cx.text == text && cx.alignments == alignments && cx.options == options {
@@ -11636,7 +11664,7 @@ impl<M: TextEngine> Core<M> {
         cx.min_content = None;
         cx.laid_out = None;
         if let Some(p) = &mut cx.pretty {
-            p.0 = f32::NAN;
+            p.reset();
         }
         if !same_layout {
             cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
@@ -15493,14 +15521,15 @@ fn pretty_width<M: TextEngine>(
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Points {
-    if let Some(&(w, out)) = cx.pretty.as_deref()
-        && w == width.0
+    if let Some(p) = cx.pretty.as_deref()
+        && p.asked == width.0
     {
-        return out;
+        return p.gave;
     }
     let out = narrower_lines(engine, cx, width).unwrap_or(width);
     if let Some(p) = &mut cx.pretty {
-        **p = (width.0, out);
+        p.asked = width.0;
+        p.gave = out;
     }
     out
 }
@@ -15522,17 +15551,24 @@ fn narrower_lines<M: TextEngine>(
         return None;
     }
     // A clamped text is broken without its clamp, which its engine would
-    // cut a narrower width's lines to.
+    // cut a narrower width's lines to. That is prepared once, as its own
+    // preparation is, whatever the widths it is broken at.
     let clamp = text.max_lines as usize;
-    let unclamped;
-    let prepared = if clamp > 0 {
-        let mut free = crate::AttributedText::clone(text);
+    let unclamped = || {
+        let mut free = crate::AttributedText::clone(&cx.text);
         free.max_lines = 0;
-        unclamped = engine.prepare_with(&free, &cx.alignments, &cx.options);
-        &unclamped
-    } else {
-        &*cx.prepared
-            .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options))
+        engine.prepare_with(&free, &cx.alignments, &cx.options)
+    };
+    let local;
+    let prepared = match cx.pretty.as_deref_mut() {
+        _ if clamp == 0 => &*cx
+            .prepared
+            .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options)),
+        Some(p) => &*p.unclamped.get_or_insert_with(unclamped),
+        None => {
+            local = unclamped();
+            &local
+        }
     };
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
