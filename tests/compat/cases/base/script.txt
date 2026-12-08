@@ -3425,8 +3425,14 @@ prop label:Alpha accessibilityValue min=0 max=100 now=99 text=99
 # `disabled`: the parts take nothing.
 tap id:disable
 prop label:Hue accessibilityState disabled=true
-tap label:Blue
+prop label:Blue accessibilityState disabled=true
+prop id:preview accessibilityState disabled=true
+event label:Alpha onAccessibilityAction actionName=decrement
 expect Color #304040fc
+tap id:disable
+prop label:Blue accessibilityState {}
+prop id:preview accessibilityState {}
+listens label:Blue onPress
 # A picker of its own color (`defaultValue`), a drag of its
 # brightness to half, reported in OKLCH.
 touch start label:Brightness 5 5
