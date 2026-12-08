@@ -5542,7 +5542,10 @@ opt-level = \"s\"
                 package: &package,
                 triple: Some(triple),
                 release: !dev,
-                profile: None,
+                // A release library is a runner like the desktop ones: fat
+                // LTO over one codegen unit. `release` alone has neither, and
+                // made an app's library far larger than its desktop runner.
+                profile: (!dev).then_some(RUNNER_PROFILE),
                 extra: features,
                 artifact: &artifact,
                 what: &match self.packages() {
@@ -5551,7 +5554,11 @@ opt-level = \"s\"
                     p => format!("libnsh.so of {p} for {abi}"),
                 },
             };
-            let lib = self.build_with(sdk.ndk_cargo(triple)?, &build)?;
+            let mut cargo = sdk.ndk_cargo(triple)?;
+            // The runner profile strips, but `symbols/<abi>` below keeps the
+            // symbol table for crash reports: the APK's copy is stripped here.
+            cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
+            let lib = self.build_with(cargo, &build)?;
             let dir = out.join("lib").join(&abi);
             fs::create_dir_all(&dir)?;
             let dest = dir.join("libnsh.so");
