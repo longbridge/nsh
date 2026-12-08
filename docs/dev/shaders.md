@@ -221,9 +221,10 @@ each platform that draws them does it; the others ignore `MountItem::ShaderTrans
 macOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (`NshView::changed`, `moved`, `redraw_rect`, a scroll view's offset), at most once
 per frame, and only those its program reads (`ShaderState::reads_children`: a screen effect that never calls
-`sample_content` does not picture the surface again when a view in it moves); a transition pictures its children (or its
-running frame) as its `from` when it starts and takes `to` again as its children change. Each picture draws into a
-bitmap context it keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
+`sample_content` does not picture the surface again when a view in it moves; one already due, like an overlay's `Mark`
+already set, takes no walk up from the view that changed); a transition pictures its children (or its running frame) as
+its `from` when it starts and takes `to` again as its children change. Each picture draws into a bitmap context it
+keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
 pictures both sides on its first display frame; its live side (the upper one coming, the lower going) again on the next
 three, while AppKit lays out and draws what navigation just showed, and after that only when a view under its host
 changed (`Mark`, set by `ui_changed`, which looks only at the surface the changed view is in). Its run is the shader's
@@ -245,9 +246,10 @@ leaves the change to its own `animation`.
 iOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (animated values, scrolling, image loads), at most once per frame, and only those
 its program reads (`reads_children`: a screen effect that never calls `sample_content` does not picture the root again
-when a view in it changes); a transition pictures its children (or its running frame) as its `from` when it starts
-and takes `to` again as its children change. Each picture draws into a bitmap context it keeps (`Canvas`), made again
-only when its size changes. `renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
+pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
+Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
+`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
@@ -377,7 +379,8 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   frame. Screen layers are the root's. A backdrop is the surface's views drawn anew up to the view (`skipped`,
   `past`; the widgets views host, as GTK last drew them, up to it too) after the frame clock paints, again when the
   core marks it or a view that draws behind it changes on the UI thread (`NshView::changed`, `moved`; `behind`: an
-  ancestor or a view before it, not one in it or after it; a shader's own frame only `redraw`s), and given to the
+  ancestor or a view before it, not one in it or after it, told by the two children where their branches meet; a reader
+  already marked for the next painted frame is not looked at; a shader's own frame only `redraw`s), and given to the
   shader when its pixels changed. Pages and dialogs: pictures of the host drawn anew without and with the upper side
   (the same way), through a `NavPainter` on the shader's own transition clock (`start_transition`, backwards when it
   goes) in a layer over the stack or the root; the starting side shows until the first frame. Without a GPU device an

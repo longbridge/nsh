@@ -2374,7 +2374,7 @@ mod tests {
         let setup =
             tailwind_setup(&app_dir(&dir.join("tests")), false, &AppInfo::default()).unwrap();
         assert_eq!(
-            crate::classes::check(code, oxc::span::SourceType::tsx(), &setup.theme),
+            crate::classes::check_source(code, oxc::span::SourceType::tsx(), &setup.theme),
             []
         );
         // An app of its own in a directory of another keeps its own.

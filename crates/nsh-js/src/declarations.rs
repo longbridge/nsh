@@ -785,6 +785,9 @@ const TS_GLOBALS: &[&str] = &[
 /// `nsh/jsx-runtime.d.ts` (where TypeScript finds the JSX namespace:
 /// `jsxImportSource: "nsh"`) and `nsh/globals.d.ts`.
 pub fn type_definitions(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
+    if !nsh_core::element::DECLARATIONS {
+        return Vec::new();
+    }
     let files = bodies(ui_sets);
     // Who declares each name.
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();

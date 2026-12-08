@@ -35,6 +35,8 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 use super::{Core, Key, Kind, dirty};
 use crate::{
     NodeId, ScrollEdgeElement,
@@ -42,9 +44,59 @@ use crate::{
     text::TextEngine,
 };
 
+/// Active relators with an O(1) `Key -> slot` index so `sync_relations`,
+/// updates, and node releases stay linear in the entries touched.
+#[derive(Debug, Default)]
+pub(super) struct Relators {
+    items: Vec<Relator>,
+    index: FxHashMap<Key, usize>,
+}
+
+impl Relators {
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn get(&self, key: Key) -> Option<&Relator> {
+        self.index.get(&key).map(|&i| &self.items[i])
+    }
+
+    fn get_mut(&mut self, key: Key) -> Option<&mut Relator> {
+        self.index.get(&key).map(|&i| &mut self.items[i])
+    }
+
+    fn get_or_insert(&mut self, key: Key) -> &mut Relator {
+        if let Some(&i) = self.index.get(&key) {
+            return &mut self.items[i];
+        }
+        let i = self.items.len();
+        self.items.push(Relator {
+            key,
+            active_descendant: None,
+            controls: Vec::new(),
+            described_by: None,
+            own_description: None,
+            scroll_edge: None,
+        });
+        self.index.insert(key, i);
+        &mut self.items[i]
+    }
+
+    fn remove(&mut self, key: Key) -> bool {
+        let Some(i) = self.index.remove(&key) else {
+            return false;
+        };
+        self.items.swap_remove(i);
+        if let Some(moved) = self.items.get(i) {
+            self.index.insert(moved.key, i);
+        }
+        true
+    }
+}
+
 /// What one view names.
 #[derive(Debug)]
-pub(super) struct Relator {
+struct Relator {
     key: Key,
     /// Its `accessibilityActiveDescendant`.
     active_descendant: Option<ElementTarget>,
@@ -88,28 +140,18 @@ impl<M: TextEngine> Core<M> {
     /// The relations of view `key`, made when `make` (else `None` while it
     /// has none).
     fn relator(&mut self, key: Key, make: bool) -> Option<&mut Relator> {
-        match self.relators.iter().position(|r| r.key == key) {
-            Some(i) => Some(&mut self.relators[i]),
-            None if !make => None,
-            None => {
-                self.relators.push(Relator {
-                    key,
-                    active_descendant: None,
-                    controls: Vec::new(),
-                    described_by: None,
-                    own_description: None,
-                    scroll_edge: None,
-                });
-                self.relators.last_mut()
-            }
+        if make {
+            Some(self.relators.get_or_insert(key))
+        } else {
+            self.relators.get_mut(key)
         }
     }
 
     /// Drops view `key` from the pass once it names nothing: its props
     /// lose the ids now, as it leaves the pass.
     fn drop_cleared(&mut self, key: Key) {
-        if self.relators.iter().any(|r| r.key == key && r.is_empty()) {
-            self.relators.retain(|r| r.key != key);
+        if self.relators.get(key).is_some_and(Relator::is_empty) {
+            self.relators.remove(key);
             self.apply_relations(key, Resolved::default(), &[]);
         }
     }
@@ -175,8 +217,8 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn set_own_description(&mut self, key: Key, description: &Option<Arc<str>>) -> bool {
         let Some(r) = self
             .relators
-            .iter_mut()
-            .find(|r| r.key == key && r.described_by.is_some())
+            .get_mut(key)
+            .filter(|r| r.described_by.is_some())
         else {
             return false;
         };
@@ -188,8 +230,8 @@ impl<M: TextEngine> Core<M> {
     /// (`None`: it is not, its description is its own).
     pub(super) fn own_description(&self, key: Key) -> Option<Option<Arc<str>>> {
         self.relators
-            .iter()
-            .find(|r| r.key == key && r.described_by.is_some())
+            .get(key)
+            .filter(|r| r.described_by.is_some())
             .map(|r| r.own_description.clone())
     }
 
@@ -221,8 +263,8 @@ impl<M: TextEngine> Core<M> {
     /// out.
     pub(super) fn sync_relations(&mut self) {
         let mut targets = Vec::new();
-        for i in 0..self.relators.len() {
-            let r = &self.relators[i];
+        for i in 0..self.relators.items.len() {
+            let r = &self.relators.items[i];
             let key = r.key;
             targets.clear();
             for target in &r.controls {
@@ -237,18 +279,19 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
-            let resolved = self.resolved(r);
+            let resolved = self.resolved_relator(r);
             self.apply_relations(key, resolved, &targets);
         }
     }
 
-    /// What the relations of view `key` give it now.
-    fn resolved(&self, r: &Relator) -> Resolved {
-        let named = |t: &Option<ElementTarget>| {
-            t.as_ref()
-                .and_then(|t| self.key(t.node()?).ok())
+    /// What the relations of relator `r` give its view now.
+    fn resolved_relator(&self, r: &Relator) -> Resolved {
+        let named_target = |t: &ElementTarget| {
+            self.key(t.node()?)
+                .ok()
                 .map(|k| (k, self.nodes[k as usize].id))
         };
+        let named = |t: &Option<ElementTarget>| t.as_ref().and_then(named_target);
         // Only while it is on screen: a region keeps an element it took
         // out until it lets it go, and its text is no longer there.
         let describing = named(&r.described_by).filter(|&(k, _)| self.in_tree(k));
@@ -256,7 +299,7 @@ impl<M: TextEngine> Core<M> {
         // culled one is made later, in the batch's next round, which sends
         // it then; a list in its parent's viewport scrolls with that view.
         let scroll_edge = r.scroll_edge.as_ref().and_then(|t| {
-            let (k, scroll_view) = named(&Some(t.scroll_view.clone()))?;
+            let (k, scroll_view) = named_target(&t.scroll_view)?;
             let node = &self.nodes[k as usize];
             let scrolls = matches!(node.kind, Kind::Scroll | Kind::List)
                 && node.list.as_ref().is_none_or(|l| !l.parent);
@@ -366,6 +409,6 @@ impl<M: TextEngine> Core<M> {
 
     /// Forgets view `key`, being released.
     pub(super) fn release_relator(&mut self, key: Key) {
-        self.relators.retain(|r| r.key != key);
+        self.relators.remove(key);
     }
 }

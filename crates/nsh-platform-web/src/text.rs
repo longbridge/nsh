@@ -1428,7 +1428,12 @@ impl TextEngine for WebTextEngine {
             Some(max) => width.min(max),
             None => width,
         };
-        Size::new(Points(width.ceil()), Points(height.ceil()))
+        // The width rounds up so a measured width never wraps the text when
+        // laid out at it. The height stays exact, as on the other backends:
+        // a fractional line height stacks like a View of that height, and
+        // layout snaps the final edges to device pixels (rounding up per
+        // label added up to a point per label).
+        Size::new(Points(width.ceil()), Points(height))
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {

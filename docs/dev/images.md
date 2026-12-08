@@ -69,8 +69,12 @@
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
-  SVG raster; each frame reserves two page-rounded stores at its actual CGImage row stride,
-  for the decoded pixels and Core Animation's display copy (a conservative estimate, not a process footprint cap);
+  SVG raster; static single-frame 8-bit sRGB / Display P3 images (and SVG / transparent RGBA decodes) are backed by a
+  single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
+  reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
+  Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
+  secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
   grows; it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
@@ -78,8 +82,10 @@
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
   atlas copy (once drawn) and each variant (its pixels and their atlas copy, given back when trimmed) count in the
-  entry through `add_cost`. glibc keeps freed heap pages, so the budget has the allocator give memory back
-  (`malloc_trim(0)`, glibc only) after `Budget::clear` and after every 64 MiB evicted. Measured with
+  entry through `add_cost`. Allocators retain freed heap pages (glibc in resident memory; Apple's
+  libmalloc in magazine and large-cache pages counted in `phys_footprint`), so the budget has the
+  allocator give memory back (`malloc_trim(0)` on glibc, `malloc_zone_pressure_relief(NULL, 0)` on
+  Apple targets) after `Budget::clear` and after every 64 MiB evicted. Measured with
   `heap_while_scrolling_remote_photos` (ignored; `cargo test -p nsh-platform-linux heap_while -- --ignored
   --nocapture`): 1,000 4000×3000 JPEGs (4.8 MB each) from a local server, 200×150-point thumbnails at 2×, a row every
   100 ms (`NSH_IMAGE_ROWS` rows on screen, `NSH_IMAGE_BUDGET_MIB` the budget). With the default budget (256 MiB
@@ -183,8 +189,9 @@
   Windows, macOS, Linux and GPUI take the pixels in their decoder closures (`from_rgba`: no decode or
   downsampling). macOS scans the alpha bytes: fully opaque buffers become sRGB `NoneSkipLast` CGImages over a
   data provider holding the original `ImageData`, with no pixel copy or premultiplication; the provider releases
-  its source when its last image reference goes away. Buffers with transparency still copy and premultiply into
-  bitmap storage. The existing budget reservation remains conservative (backing storage plus a display copy).
+  its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
+  transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
+  back to bitmap storage if surface allocation fails).
   The other backends copy into their own format; every other path
   reading `ImageData::bytes()` (iOS's `NSData`, Android's `Native.imageBytes`, the web's `image_bytes`, `getSize`)
   gets an uncompressed PNG (stored deflate blocks) built once on first use. Old frames leave the caches as any

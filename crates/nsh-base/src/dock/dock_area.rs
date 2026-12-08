@@ -831,20 +831,26 @@ impl AreaCx {
         true
     }
 
-    /// The options of panel `panel` (tracked).
-    pub(crate) fn options(self, panel: &PanelId) -> DockPanelOptions {
+    /// Panel `panel`'s flag `flag` (tracked): on unless `panels` lists the
+    /// panel with it off. Read in place, so the checks (several per panel
+    /// whenever a group renders) clone nothing.
+    fn panel_flag(
+        self,
+        panel: &PanelId,
+        flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
+    ) -> bool {
         self.props.panels.with(|panels| {
             panels
                 .iter()
                 .find(|options| options.id == *panel)
-                .cloned()
-                .unwrap_or_else(|| DockPanelOptions::new(panel.clone()))
+                .and_then(flag)
+                .unwrap_or(true)
         })
     }
 
     /// Whether panel `panel` shows (tracked).
     pub(crate) fn visible(self, panel: &PanelId) -> bool {
-        self.options(panel).visible.unwrap_or(true)
+        self.panel_flag(panel, |options| options.visible)
     }
 
     /// Whether tab group `node`'s tabs can be dragged out of it (tracked).
@@ -860,7 +866,7 @@ impl AreaCx {
             return false;
         };
         let locked = self.props.locked.get();
-        self.options(panel).closable.unwrap_or(true)
+        self.panel_flag(panel, |options| options.closable)
             && !locked
             && self
                 .area
@@ -932,8 +938,11 @@ impl AreaCx {
         let zoomable = untracked(|| {
             self.area
                 .with(|area| area.group(node))
-                .and_then(|group| group.active().cloned())
-                .is_some_and(|panel| self.options(&panel).zoomable.unwrap_or(true))
+                .is_some_and(|group| {
+                    group
+                        .active()
+                        .is_some_and(|panel| self.panel_flag(panel, |options| options.zoomable))
+                })
         });
         if zoomable {
             self.set_zoom(Some(node));

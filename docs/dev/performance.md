@@ -1711,6 +1711,14 @@ main thread, so the work is held by counts the backend's tests check on Xvfb, no
   no frame for it: a change that leaves the view's box as it was costs the drawing, the readback and the hash, not
   an upload and a shader frame. Each reader is listed once, however often its layer is sent (every uniform update
   sends it). Before, any change on the UI thread took every reader's backdrop again and gave it to its shader.
+- Telling whether a change on the UI thread draws behind a reader (`behind`) climbs both to where their branches
+  meet and compares the two children there, walking on from both toward the last child: as far as the nearer of the
+  other one and the end, whatever their places among their siblings. A reader already marked for the next painted
+  frame, or without a GPU device, is not looked at, so of a frame's changes behind it only the first is ordered.
+  Before, every change counted its own and every reader's place among its siblings at every level (`draw_path`, two
+  allocations): a header reading its backdrop over a list of 2,000 changing rows walked about two million siblings a
+  frame (row *i* counted the *i* rows before it), and now none (`ordering_a_change_walks_past_no_rows_before_it`).
+  `backdrop_ordering_cost` (ignored; `--release --ignored --nocapture`) times both orders over such a list.
 
 ## Continuous corners on Linux
 
@@ -2240,7 +2248,9 @@ cargo test -p nsh-cli bench_dev_startup -- --ignored --nocapture
 
 The ignored benchmark runs the unchanged counter and gallery three times, splitting hot bundling,
 script/source-map assembly and QuickJS bytecode compilation. It checks that compilation produces bytecode;
-it reports timings rather than imposing a machine-dependent startup threshold.
+it reports timings rather than imposing a machine-dependent startup threshold. The hot update goes out once
+bundling and the script are done, before the bytecode compiles (`DevServer::publish_hot`), and a rebuild of
+the same script compares it instead of compiling; the benchmark prints both.
 
 Linux x86_64, debug, revision `889872685`, three runs after building the CLI and TUI host:
 
@@ -2343,6 +2353,23 @@ stale-records part was not measured alone, as what it fixes shows when panels mo
 and this scenario moves nothing. CPU differs by −4.5 points between revisions, about one
 standard error of its own spread (3–37% within one run): this bench shows no CPU difference
 either way; paint and frame times are what it resolves.
+
+## Windows memory while minimized
+
+Measured on Windows 11 on 2026-12-08, release, 24 logical processors, NVIDIA GPU; `examples/tasks-rs` started without
+activation, 6 s after its first frame, then minimized (`SW_SHOWMINNOACTIVE`) and read 5 s later. Private working set
+is what Task Manager's Memory column shows; working set includes shared DLL pages.
+
+| Revision | Shown: private WS | Shown: WS | Minimized: private WS | Minimized: WS | Private bytes |
+| --- | --- | --- | --- | --- | --- |
+| Before | 14.6 MB | 58.0 MB | 14.5 MB | 61.0 MB | 58.4 MB |
+| `app::release_process_memory` | 14.6 MB | 58.0 MB | 0.4 MB | 1.3 MB | 57.3 MB |
+
+Restored, the window draws its frame at once and holds 13 MB until it touches more. An animating window (a canvas
+drawn every frame and 40 rows updated each second) resumes at the same CPU after a restore. About 36 MB of the private
+bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp64.dll`), which any Direct3D device
+brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
+examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
 
 ## Cross-platform baseline sampler (`bench.py`)
 

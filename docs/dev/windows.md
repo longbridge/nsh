@@ -152,6 +152,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).
+- **Memory while unseen**: once no window of the thread can be seen (hidden, minimized), `gfx::trim` drops the
+  device caches and trims the device, and a standalone app (`run_app`) also compacts the process heaps and empties its
+  working set (`app::release_process_memory`): a minimized app holds about 1 MB of physical memory instead of its
+  whole working set, and what it touches again returns from the standby list. An embedded view leaves the process to
+  its host.
 - **Frames**: a ticker thread waits for each composition (`DwmFlush`) and posts `WM_NSH_TICK` (one at a time) while
   something animates: native animation values (`animation.rs` over `nsh_core::animation`), JS frame requests,
   transitions and keyframes (`transition.rs`; curves, interpolation and timing in `nsh_core::transition`), scroll
@@ -411,6 +416,10 @@ frame: changed views queue their old and new painted areas on their surface (`Su
 and the one before (`SwapChain::to_draw`), widened to the whole box and overflow of each shader view reading what is
 behind it that the damage meets (`with_backdrops`: the back buffer holds its own earlier output), and `Present1`
 presents only the changed rectangles.
+Merging (`render::merged`) joins the rectangles that overlap or touch in sweeps sorted by their left edge
+(`coalesced`: a sort and a sweep per pass, not a check of every pair); while more than 64 stay apart, their edges
+move out to a grid that doubles from 16 pixels, then the pair whose box adds the fewest pixels is joined until at
+most 24 are left, so many scattered changes draw near where they are rather than the box around them all.
 A frame of several areas draws through a layer masked by their rectangles, and the layer is blended over the back
 buffer, so the clear inside it would keep what a transparent window (whose background is clear) had there: such a
 window first clears each area on the back buffer under an axis-aligned clip.
@@ -660,7 +669,9 @@ the close, Escape and blur policies on the spot from the attributes already
 mounted: a close the user asks for reports `ClosePress` first and, with
 `closeOnPress`, closes the window once the engine has run the app's handlers.
 `windowDrag`, `windowControl` and `windowResize` views take part in
-`WM_NCHITTEST`, so the system moves, snaps and resizes the window. A window of
+`WM_NCHITTEST`, so the system moves, snaps and resizes the window; while no
+view of the surface is marked so (`input::props_changed` keeps the set), it
+answers each mouse move without a hit test of the views. A window of
 the app's own opens hidden and shows after its first frame is drawn. Each window
 carries its own content: a UI Automation tree of its own views on
 `WM_GETOBJECT`, its popups and dialogs inside its root, its web views in its own

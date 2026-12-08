@@ -663,9 +663,10 @@ pub(crate) fn event_root(surface: &Surface) -> NshView {
 
 fn handle(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
     pen_sample(event);
-    // Decided before nsh's own handling moves anything.
-    let shielded = shields_page(surface, event);
-    let propagation = dispatch(surface, event);
+    // Decided before nsh's own handling moves anything; a mouse move's
+    // hover takes what it picked.
+    let (shielded, hit) = shields_page(surface, event);
+    let propagation = dispatch(surface, event, hit);
     if shielded {
         glib::Propagation::Stop
     } else {
@@ -678,11 +679,12 @@ fn handle(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
 /// `overflow: hidden`, `hidden` or `pointerEvents`, so without this a
 /// page clipped by a parent would take clicks, hovers and wheels outside
 /// what is drawn of it. nsh's own handling of the event goes on (the view
-/// actually under the pointer gets it); only the page is kept from it.
-fn shields_page(surface: &Surface, event: &gdk::Event) -> bool {
+/// actually under the pointer gets it); only the page is kept from it. What
+/// nsh picked under the pointer to tell comes with the answer ([`dispatch`]).
+fn shields_page(surface: &Surface, event: &gdk::Event) -> (bool, Option<Hit>) {
     use gdk::EventType as T;
     if !surface.native.has_pages() {
-        return false;
+        return (false, None);
     }
     let buttons = gdk::ModifierType::BUTTON1_MASK
         | gdk::ModifierType::BUTTON2_MASK
@@ -697,21 +699,26 @@ fn shields_page(surface: &Surface, event: &gdk::Event) -> bool {
         _ => None,
     };
     let Some((x, y)) = point else {
-        return false;
+        return (false, None);
     };
     let Some(page) = event_root(surface)
         .pick(x as f64, y as f64, gtk::PickFlags::DEFAULT)
         .and_then(|target| crate::native::page_of(&target))
     else {
-        return false;
+        return (false, None);
     };
-    let shown = pick(&event_root(surface), x, y)
-        .and_then(|hit| hit.native)
-        .is_some_and(|native| native == page || native.is_ancestor(&page));
-    !shown
+    let hit = pick(&event_root(surface), x, y);
+    let shown = hit
+        .as_ref()
+        .and_then(|hit| hit.native.as_ref())
+        .is_some_and(|native| *native == page || native.is_ancestor(&page));
+    (!shown, hit)
 }
 
-fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
+/// nsh's own handling of `event`. `hit` is what is under the pointer when
+/// [`shields_page`] picked it at the event's point, before anything moved: a
+/// mouse move hovers it rather than picking again.
+fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib::Propagation {
     use gdk::EventType as T;
     let ty = event.event_type();
     if matches!(ty, T::ButtonPress | T::TouchBegin) {
@@ -863,10 +870,10 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
             }
             let state = event.modifier_state();
             surface.input.last_state.set(Some(state));
-            // `onMouseEnter` / `onMouseLeave` first (`motion` hovers), as
-            // in browsers; `onMouseMove` then goes to the views hovered.
+            // `onMouseEnter` / `onMouseLeave` first, the links' too, as in
+            // browsers; `onMouseMove` then goes to the views hovered.
+            hover(surface, x, y, hit);
             motion(surface, Key::Mouse, x, y, time);
-            link_cursor(surface, x, y);
             if event.device_tool().is_none()
                 && !event.device().is_some_and(|device| {
                     matches!(
@@ -1559,8 +1566,8 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 .input
                 .last_state
                 .set(Some(gdk::ModifierType::empty()));
+            hover(surface, x, y, None);
             motion(surface, Key::Mouse, x, y, time);
-            link_cursor(surface, x, y);
             mouse_moved(surface, x, y, gdk::ModifierType::empty());
         }
         Simulated::Wheel(x, y, dx, dy) => {
@@ -1576,8 +1583,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
         }
         Simulated::Hover(x, y) => {
             surface.input.last_state.set(Some(held));
-            hover(surface, x, y);
-            link_cursor(surface, x, y);
+            hover(surface, x, y, None);
             mouse_moved(surface, x, y, held);
         }
         // A right click: the press opens the menu, the release follows,
@@ -1730,8 +1736,16 @@ struct Hit {
     native: Option<gtk::Widget>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Picks made ([`pick`]), counted for the tests.
+    static PICKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The innermost view at `(x, y)` (root coordinates).
 fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
+    #[cfg(test)]
+    PICKS.set(PICKS.get() + 1);
     pick_in(root, graphene::Point::new(x, y))
 }
 
@@ -1954,17 +1968,16 @@ fn chain(view: &NshView) -> Vec<NshView> {
     out
 }
 
-/// A point in root coordinates in `view`'s.
 /// The cursor is per widget: a text with pressable link spans shows the
 /// pointer while the mouse at `(x, y)` (root coordinates) is on one, its
 /// own cursor elsewhere. The link under it hears the mouse come and go
-/// ([`hover_link`]).
-fn link_cursor(surface: &Surface, x: f32, y: f32) {
-    let Some(hit) = pick(&event_root(surface), x, y) else {
+/// ([`hover_link`]). `view` is the innermost view under the mouse, as
+/// [`hover`] picked it.
+fn link_cursor(surface: &Surface, view: Option<&NshView>, x: f32, y: f32) {
+    let Some(view) = view else {
         hover_link(surface, None, x, y);
         return;
     };
-    let view = &hit.view;
     // `None`: no text with links (its own cursor stays).
     let link = {
         let s = view.state();
@@ -2027,6 +2040,7 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
     }
 }
 
+/// A point in root coordinates in `view`'s.
 fn local(surface: &Surface, view: &NshView, x: f32, y: f32) -> (f32, f32) {
     event_root(surface)
         .compute_point(view, &graphene::Point::new(x, y))
@@ -2252,9 +2266,6 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
 }
 
 fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
-    if key == Key::Mouse {
-        hover(surface, x, y);
-    }
     let Some(mut p) = take(surface, key) else {
         return;
     };
@@ -3100,22 +3111,25 @@ fn wheel_zoom(surface: &Rc<Surface>, x: f32, y: f32, dy: f32) -> bool {
 // --- Hover --------------------------------------------------------------------------
 
 /// The mouse moved to `(x, y)`: updates `HOVERED` and raises
-/// `onMouseEnter` / `onMouseLeave` along the views under it.
-fn hover(surface: &Rc<Surface>, x: f32, y: f32) {
+/// `onMouseEnter` / `onMouseLeave` along the views under it, then the link
+/// of a text under it ([`link_cursor`]). One pick serves them all and the
+/// scroll views' thumbs: `hit`, when the event's handling already picked at
+/// `(x, y)` ([`shields_page`]).
+fn hover(surface: &Rc<Surface>, x: f32, y: f32, hit: Option<Hit>) {
     let input = &surface.input;
-    let views = pick(&event_root(surface), x, y)
-        .map(|hit| chain(&hit.view))
-        .unwrap_or_default();
+    let hit = hit.or_else(|| pick(&event_root(surface), x, y));
+    let views = hit.as_ref().map(|hit| chain(&hit.view)).unwrap_or_default();
     // Reveal only the scroll thumb under the pointer, including in nested scroll views.
     for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
         let (lx, ly) = local(surface, v, x, y);
         crate::scroll::hovered(surface, v, lx, ly);
     }
-    if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
-        return;
+    if !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty() {
+        let views = views.into_iter().filter(hoverable).collect();
+        set_hovered(surface, views, x, y);
     }
-    let views = views.into_iter().filter(hoverable).collect();
-    set_hovered(surface, views, x, y);
+    // The same pick says which link of a text the mouse is over.
+    link_cursor(surface, hit.as_ref().map(|hit| &hit.view), x, y);
 }
 
 /// The views under the mouse at `(x, y)` (root coordinates) are `views`
@@ -3887,6 +3901,65 @@ mod tests {
                 assert_eq!(v.state().states & HOVERED, 0);
             }
             assert_ne!(outer.state().states & HOVERED, 0);
+        });
+    }
+
+    /// A mouse move picks what is under it once: its hover, the scroll
+    /// views' thumbs and the link of a text under it share the pick, and
+    /// one the event's handling made already ([`shields_page`]) is not
+    /// made again.
+    #[test]
+    fn a_mouse_move_picks_once() {
+        use nsh_core::MountItem;
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            // A view whose hover is tracked, and one beside it whose is not.
+            for (id, at) in [(2, 0.0), (4, 100.0)] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(at, at, 100.0, 100.0),
+                });
+            }
+            items.push(MountItem::TrackStates {
+                id: 2,
+                states: HOVERED,
+            });
+            apply(&surface, &items);
+            let [tracked, other] = [2, 4].map(|id| view(&surface, id));
+            let window = show(&surface);
+            assert!(wait_until(|| [&tracked, &other]
+                .iter()
+                .all(|v| v.is_mapped() && v.width() > 0)));
+            let before = PICKS.get();
+            hover(&surface, 50.0, 50.0, None);
+            let picked = PICKS.get() - before;
+            let hovered = surface.input.hovered.borrow().clone();
+            // Onto the other one, with what is there picked already.
+            let hit = pick(&surface.root, 150.0, 150.0);
+            let under = hit.as_ref().map(|hit| hit.view.clone());
+            let before = PICKS.get();
+            hover(&surface, 150.0, 150.0, hit);
+            let picked_again = PICKS.get() - before;
+            let left = surface.input.hovered.borrow().is_empty();
+            window.destroy();
+            assert_eq!(picked, 1, "one pick for the hover and the link");
+            assert_eq!(hovered, vec![tracked]);
+            assert_eq!(under, Some(other));
+            assert_eq!(picked_again, 0, "a pick made already is not made again");
+            assert!(left, "the mouse left the tracked view");
         });
     }
 

@@ -203,7 +203,10 @@ pub fn remove_column(tr: &mut Transaction, rect: &TableRect, col: usize) {
         };
         let spans = (col > 0 && map.map[index - 1] == pos)
             || (col + 1 < map.width && map.map[index + 1] == pos);
-        let at = tr.mapping.slice_from(map_from).map(table_start + pos, 1);
+        let at = tr
+            .mapping
+            .slice_from_ref(map_from)
+            .map(table_start + pos, 1);
         if spans {
             let attrs = remove_col_span(cell.attrs(), col - map.col_count(pos), 1);
             let _ = tr.set_node_markup(at, None, Some(attrs), None);
@@ -404,7 +407,10 @@ pub fn remove_row(tr: &mut Transaction, rect: &TableRect, row: usize) {
             // It starts above: one row shorter.
             let mut attrs = cell.attrs().clone();
             attrs.insert("rowspan".into(), Value::from(rowspan(&cell) - 1));
-            let at = tr.mapping.slice_from(map_from).map(pos + table_start, 1);
+            let at = tr
+                .mapping
+                .slice_from_ref(map_from)
+                .map(pos + table_start, 1);
             let _ = tr.set_node_markup(at, None, Some(attrs), None);
             col += colspan(&cell);
             continue;
@@ -419,7 +425,7 @@ pub fn remove_row(tr: &mut Transaction, rect: &TableRect, row: usize) {
                 let new_pos = map.position_at(row + 1, col, table);
                 let at = tr
                     .mapping
-                    .slice_from(map_from)
+                    .slice_from_ref(map_from)
                     .map(table_start + new_pos, 1);
                 let _ = tr.insert(at, Fragment::from(vec![copy]));
             }

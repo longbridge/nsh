@@ -1323,6 +1323,14 @@ fn collect_after(delay: Duration) {
     }
 }
 
+/// Marks idle pooled text-raster surfaces volatile immediately (for
+/// backgrounding and OS memory pressure) so the kernel can reclaim their
+/// backing pages without waiting for [`QUIET`], leaving in-use surfaces
+/// untouched.
+pub(crate) fn trim_idle() {
+    POOL.collect(now(), true);
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -2377,6 +2385,26 @@ mod tests {
         pool.batch(ms(t), |delay| due.push(delay));
         assert_eq!(due.len(), 2 + RETRIES as usize);
         with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
+    }
+
+    #[test]
+    fn trim_idle_marks_free_surfaces_volatile_without_touching_in_use_ones() {
+        let pool = Pool::new();
+        let in_use = pool.take(40, 27).unwrap();
+        let idle = pool.take(40, 28).unwrap();
+        let idle_ptr: *const IOSurfaceRef = &*idle;
+        let in_use_ptr: *const IOSurfaceRef = &*in_use;
+        drop(idle);
+        // Immediate collection (`all = true`, as `trim_idle` calls) marks the
+        // free surface volatile without waiting for `QUIET` and leaves the
+        // held surface non-volatile.
+        pool.collect(0, true);
+        assert!(volatile(&pool, idle_ptr));
+        assert!(!volatile(&pool, in_use_ptr));
+        assert_eq!(
+            purgeability(&in_use),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
     }
 
     /// The detached AppKit hierarchies of these tests, one at a time: no

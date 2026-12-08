@@ -2995,7 +2995,7 @@ class Player {
     // for the text JS had, not for what the user typed since).
     this.staleValues = null;
     for (const item of batch) {
-      const handler = this[`op_${item[0]}`];
+      const handler = this[OP_METHODS.get(item[0]) ?? `op_${item[0]}`];
       if (handler) handler.call(this, item);
     }
     this.staleValues = null;
@@ -5429,7 +5429,7 @@ class Player {
     if (!gl || gl.isContextLost()) return false;
     const program = this.shaderProgram(gl, layer);
     const revision = layer.sourceRevision;
-    if (program === false && revision && el && el._refusedRevision !== revision) {
+    if (program === false && layer.role === 0 && revision && el && el._refusedRevision !== revision) {
       el._refusedRevision = revision;
       // The core handles attachment and listeners; only a replaced view or source is stale.
       queueMicrotask(() => {
@@ -5655,6 +5655,16 @@ class Player {
     target._2d ??= target.getContext("2d");
     target._2d.globalCompositeOperation = "copy";
     target._2d.drawImage(canvas, 0, 0, pw, ph, 0, 0, pw, ph);
+    // The first frame of this source (`onReady`), once.
+    const revision = s.layer.sourceRevision;
+    if (revision && el._drawnRevision !== revision) {
+      el._drawnRevision = revision;
+      queueMicrotask(() => {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision) {
+          this.call((w) => w.nsh_shader_first_frame(el._id, BigInt(revision)));
+        }
+      });
+    }
     // A screen effect pictures what shaders in the surface drew.
     const screen = this.screenShader;
     if (screen && screen !== el && screen._shader && role !== 3 && !s.nav) {
@@ -12123,10 +12133,10 @@ class Player {
   }
 
   /** Where `e` is in the coordinates of the root view it is on: the root,
-   * or `layer`, a dialog over the window. */
-  point(e, layer = this.windowLayer(e.target)) {
-    const [left, top] = this.origin(layer);
-    const [sx, sy] = this.layerScale(layer);
+   * or `layer`, a dialog over the window. `transform` is `layer`'s
+   * (`pointTransform`), for a caller that maps several positions. */
+  point(e, layer = this.windowLayer(e.target), transform = this.pointTransform(layer)) {
+    const [left, top, sx, sy] = transform;
     return [e.clientX / sx - left, e.clientY / sy - top];
   }
 
@@ -12280,8 +12290,7 @@ class Player {
   /** The top left of `el` in the coordinates `point` gives for `layer`. */
   corner(el, layer) {
     const r = el.getBoundingClientRect();
-    const [left, top] = this.origin(layer);
-    const [sx, sy] = this.layerScale(layer);
+    const [left, top, sx, sy] = this.pointTransform(layer);
     return [r.left / sx - left, r.top / sy - top];
   }
 
@@ -12291,14 +12300,17 @@ class Player {
     return this.viewportDialogs ? node?.closest?.(".nsh-modal.nsh-viewport") ?? null : null;
   }
 
-  /** The client position of the top left of the root, or of the window for
-   * a dialog over it (`layer`), whose motion moves its views, not their
-   * layout. */
-  origin(layer) {
-    if (layer) return [0, 0];
+  /** How `point` maps a client position for `layer`: `[left, top, sx, sy]`, `(x, y)`
+   * being at `(x / sx - left, y / sy - top)`, where `left`, `top` is the top left
+   * of the root, or of the window for a dialog over it (`layer`), whose motion
+   * moves its views, not their layout. It reads the root's box and the CSS
+   * zoom (without `currentCSSZoom`, every ancestor's computed style): a
+   * pointer move reads it once for itself and its coalesced samples. */
+  pointTransform(layer) {
+    const [sx, sy] = this.layerScale(layer);
+    if (layer) return [0, 0, sx, sy];
     const r = this.root.getBoundingClientRect();
-    const [sx, sy] = this.layerScale(null);
-    return [r.left / sx, r.top / sy];
+    return [r.left / sx, r.top / sy, sx, sy];
   }
 
   touchEvent(phase, changedId, activated) {
@@ -12649,7 +12661,10 @@ class Player {
       this.dragBar(p, e);
       return;
     }
-    const [x, y] = this.point(e, p.layer);
+    // The move and the samples merged into it map with one read of the
+    // root's box and zoom.
+    const transform = this.pointTransform(p.layer);
+    const [x, y] = this.point(e, p.layer, transform);
     const now = performance.now();
     const dt = Math.max(1, now - p.t);
     p.vx = ((x - p.x) / dt) * 1000;
@@ -12663,11 +12678,14 @@ class Player {
     p.tiltX = e.tiltX || 0;
     p.tiltY = e.tiltY || 0;
     Object.assign(p, penButtons(e));
-    // The samples the browser merged into this move, but its own.
-    p.coalesced = (e.getCoalescedEvents?.() ?? []).slice(0, -1).map((c) => {
-      const [cx, cy] = this.point(c, p.layer);
-      return { pageX: cx, pageY: cy, pressure: c.pressure, tiltX: c.tiltX || 0, tiltY: c.tiltY || 0, time: c.timeStamp };
-    });
+    // The samples the browser merged into this move, but its own: only
+    // `onTouch` listeners get them (`touchEvent`).
+    if (p.touchPath.length) {
+      p.coalesced = (e.getCoalescedEvents?.() ?? []).slice(0, -1).map((c) => {
+        const [cx, cy] = this.point(c, p.layer, transform);
+        return { pageX: cx, pageY: cy, pressure: c.pressure, tiltX: c.tiltX || 0, tiltY: c.tiltY || 0, time: c.timeStamp };
+      });
+    }
     this.track(p, now);
     const tx = x - p.startX;
     const ty = y - p.startY;
@@ -13045,6 +13063,16 @@ class Player {
     this.pointers.clear();
   }
 }
+
+/** The method that applies each kind of mount item, by the item's name
+ * (`["f", …]` is `op_f`'s): the names of `Player`'s `op_` methods, made once, so a
+ * batch builds no string per item. `apply` still looks the method up on the
+ * player (a player's own one wins), and a name not here as `op_<name>`. */
+const OP_METHODS = new Map(
+  Object.getOwnPropertyNames(Player.prototype)
+    .filter((name) => name.startsWith("op_"))
+    .map((name) => [name.slice(3), name]),
+);
 
 /** A pen's eraser end (the DOM's eraser button, `buttons & 32`) and held
  * barrel button (`buttons & 2`) in pointer event `e`. */

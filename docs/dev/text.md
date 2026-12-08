@@ -88,6 +88,11 @@
   aligned by baseline is asked (`layout_tree::Aligned`, from its `align-self` or its container's `align-items`), and
   only when it is laid out, not measured (Taffy's baseline pass lays its items out); a text measured by an estimate has
   none.
+- CoreText (macOS and iOS) measures a text by typesetting it in a box as wide as the constraint and reading CoreText's
+  suggested size from that frame's lines (`Prepared::frame_size`). Laying it out in a box that frame holds (as wide,
+  or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
+  instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
+  too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover

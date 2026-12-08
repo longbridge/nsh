@@ -104,7 +104,9 @@ module:
   what to write.
 - **Components** that take their props apart in their first parameter (`function Title({ text })`) get a build
   warning naming the props to read instead (`props.rs`, target `nsh::build`): each would be read once. Taking them
-  apart in the body (`const { id } = props;`) is left alone.
+  apart in the body (`const { id } = props;`) is left alone. This check and the unknown-class one (`classes.rs`) read
+  the program `compile_native` parsed, before the hot transform and the JSX compiler change it: each module is parsed
+  once.
 - **Text** follows Babel's algorithm (what React renders): lines are trimmed except at the text's ends, whitespace-only
   lines dropped, the rest joined with a space; whitespace on one line is kept (`{a} {b}` keeps its space).
 - The app's expressions keep their spans, so the source map points at the app.

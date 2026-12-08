@@ -345,6 +345,11 @@ fn length(cx: *mut JsContext, array: JsValue) -> i64 {
     len
 }
 
+/// Maximum changed middle span (on either side) for extracting every JS key
+/// into a full [`ListDiff::new_partial`]. Larger bulk sorts/replacements emit
+/// a structural splice instead of calling `keyExtractor` millions of times.
+const FULL_KEY_DIFF_LIMIT: i64 = 4096;
+
 /// Maximum row count accepted for a `ReadonlyListSource`.
 /// `nsh-core` allocates dense per-row geometry (`Vec<f32>` + Fenwick `Vec<f64>`,
 /// ~12 bytes/row), so capping at 2^22 (~4.19M rows, ~50 MiB) keeps constant-sized
@@ -925,11 +930,17 @@ unsafe extern "C" fn items_run(
                         inserted as u32,
                     )
                 };
-                // Rows on both sides of the change are matched by key: the rows
-                // that stay keep their cells and measurements wherever they go
-                // (one moved to the top, the rows it passed, a window of rows
-                // that slides), and the viewport its rows.
-                let diff = if removed > 0 && inserted > 0 {
+                // Rows on both sides of the change are matched by key when the
+                // changed middle is bounded: the rows that stay keep their cells
+                // and measurements wherever they go (one moved to the top, the
+                // rows it passed, a window of rows that slides), and the
+                // viewport its rows. Huge bulk sorts/replacements fall back to
+                // a structural splice to avoid millions of JS key extractions.
+                let diff = if removed > 0
+                    && inserted > 0
+                    && removed <= FULL_KEY_DIFF_LIMIT
+                    && inserted <= FULL_KEY_DIFF_LIMIT
+                {
                     // The keys stay alive until they are compared: an object's
                     // is its address, which a freed key's memory could reuse.
                     let (mut atoms, mut held) = (Vec::new(), Vec::new());
@@ -1028,8 +1039,8 @@ unsafe extern "C" fn items_run(
         };
         if let Some(diff) = computed_diff {
             // Where each cell's row is now (a removed row's cell keeps
-            // its index until it is bound), found for all the cells in
-            // one pass over the runs: after a sort there is a run per row.
+            // its index until it is bound), via `ListDiff::new_indices_of`
+            // without forcing `diff.runs()` / `longest_increasing`.
             let olds: Vec<Option<u32>> = indices
                 .iter()
                 .map(|&index| {
@@ -1053,33 +1064,18 @@ unsafe extern "C" fn items_run(
 }
 
 /// The new index of each of `olds` (old row indices) under `diff`, `None`
-/// for a row removed or no row: [`ListDiff::new_index`] for them all in one
-/// pass over the runs, O(runs × log olds) instead of O(runs × olds).
+/// for a row removed or no row: delegates to [`ListDiff::new_indices_of`] so
+/// `diff.runs()` (and its O(N log N) patience sort) is never forced.
 fn new_indices_of(diff: &ListDiff, olds: &[Option<u32>]) -> Vec<Option<u32>> {
-    let mut out = vec![None; olds.len()];
-    let mut sorted: Vec<(u32, usize)> = olds
-        .iter()
-        .enumerate()
-        .filter_map(|(n, old)| Some(((*old)?, n)))
-        .collect();
-    if sorted.is_empty() {
-        return out;
+    let valid: Vec<u32> = olds.iter().copied().flatten().collect();
+    if valid.is_empty() {
+        return vec![None; olds.len()];
     }
-    sorted.sort_unstable();
-    let mut at = 0;
-    for run in diff.runs() {
-        if let Some(from) = run.from() {
-            let start = sorted.partition_point(|&(old, _)| old < from);
-            for &(old, n) in &sorted[start..] {
-                if old >= from + run.len() {
-                    break;
-                }
-                out[n] = Some(at + old - from);
-            }
-        }
-        at += run.len();
-    }
-    out
+    let resolved = diff.new_indices_of(&valid);
+    let mut iter = resolved.into_iter();
+    olds.iter()
+        .map(|old| old.and_then(|_| iter.next().flatten()))
+        .collect()
 }
 
 /// What `===` compares a row's key by, where it can be looked up: a string
@@ -4673,5 +4669,123 @@ mod tests {
             "bind_list of {CELLS} cells: {:.2}us/bind",
             t.elapsed().as_secs_f64() * 1e6 / f64::from(ROUNDS)
         );
+    }
+
+    #[test]
+    fn large_array_sort_skips_full_key_extraction_and_updates_cells() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(
+            r#"
+            import { List, Text, mount, signal } from "nsh";
+            const N = 10_000;
+            const rows = signal(Array.from({ length: N }, (_, i) => ({ id: "r" + i })));
+            const state = globalThis.largeSort = { rows, keyCalls: 0, seen: [] };
+            mount(() => List({
+                get each() { return rows(); },
+                keyExtractor: item => { state.keyCalls++; return item.id; },
+                children: (item, index) => Text({
+                    get children() {
+                        const v = index() + ":" + item().id;
+                        state.seen.push(v);
+                        return v;
+                    },
+                }),
+            }));
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        host.bind_list(list, &[(0, 0), (1, 1), (2, 2)]);
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            host.eval_script(
+                "reverse-10k",
+                "largeSort.keyCalls = 0; largeSort.rows.set([...largeSort.rows()].reverse()); true",
+            )
+            .unwrap()
+        );
+        ops.clear();
+        host.take_ops(&mut ops);
+        let d = diffs(&ops);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].as_splice(), Some((0, 10_000, 10_000)));
+        // Only the prefix/suffix boundary checks ran `keyExtractor`, not 20,000 calls.
+        assert!(
+            host.eval_script("few-key-calls", "largeSort.keyCalls <= 8")
+                .unwrap()
+        );
+        // Bound cells immediately show the newly sorted items at their slots.
+        assert!(
+            host.eval_script(
+                "cells-updated",
+                "largeSort.seen.includes('0:r9999') && largeSort.seen.includes('1:r9998')",
+            )
+            .unwrap()
+        );
+    }
+
+    /// `cargo test -p nsh-js --release bench_js_list_reorder -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_js_list_reorder() {
+        use std::time::Instant;
+
+        for n in [100_000usize, 1_000_000] {
+            let host = Host::with_options(HostOptions::default()).unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ List, Text, mount, signal }} from "nsh";
+                const initial = Array.from({{ length: {n} }}, (_, i) => ({{ id: "r" + i }}));
+                const reversed = [...initial].reverse();
+                const rows = signal(initial);
+                globalThis.benchList = {{ rows, initial, reversed }};
+                mount(() => List({{
+                    get each() {{ return rows(); }},
+                    keyExtractor: item => item.id,
+                    children: item => Text({{ get children() {{ return item().id; }} }}),
+                }}));
+                "#
+            ))
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let list = ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Create {
+                        id,
+                        tag: nsh_core::Tag::List,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            let binds: Vec<(u32, u32)> = (0..45).map(|i| (i, i)).collect();
+            host.bind_list(list, &binds);
+            ops.clear();
+            host.take_ops(&mut ops);
+
+            let t = Instant::now();
+            assert!(
+                host.eval_script("reorder", "benchList.rows.set(benchList.reversed); true")
+                    .unwrap()
+            );
+            let elapsed = t.elapsed();
+            ops.clear();
+            host.take_ops(&mut ops);
+            assert_eq!(diffs(&ops).len(), 1);
+            eprintln!("js list reorder {n} rows (45 cells): {elapsed:?}");
+        }
     }
 }

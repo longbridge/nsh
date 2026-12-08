@@ -597,7 +597,9 @@ impl Assets for ViewAssets {
 
 /// # Safety
 ///
-/// `handle` must be a live handle returned by `nativeCreate`.
+/// `handle` must be a live handle: one `Native.create` returned that
+/// `destroy` has not freed, or one `Native.retain` returned that `release`
+/// has not freed.
 pub(crate) unsafe fn host<'a>(handle: jlong) -> &'a Arc<Host> {
     // SAFETY: guaranteed by the caller.
     unsafe { &*(handle as *const Arc<Host>) }
@@ -1196,6 +1198,44 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
     crate::component::destroy_surface(&mut env, &host);
+}
+
+/// `Native.retain`: a handle of its own to the host of `handle` (0 for 0),
+/// for work off the UI thread that may outlive `NshView.destroy` (an image
+/// download, a pick being read). The work passes it where it would pass the
+/// view's handle and gives it back with `Native.release`, never `destroy`.
+/// It keeps the host alive, not its engine, which `destroy` stops. Called on
+/// the UI thread, where `destroy` runs, so the handle Java reads there is
+/// live or 0.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_retain(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Java passes its live handle, read on the UI thread, where
+    // `destroy` frees it.
+    let host = unsafe { host(handle) };
+    Box::into_raw(Box::new(Arc::clone(host))) as jlong
+}
+
+/// `Native.release`: gives back a handle from `retain` (0: none) after its
+/// last use. Any thread: once `destroy` has run, the host holds nothing
+/// tied to the UI thread, so the last handle may drop it anywhere.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_release(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    if handle != 0 {
+        // SAFETY: a handle `retain` returned, which Java releases exactly
+        // once, after its last use.
+        drop(unsafe { Box::from_raw(handle as *mut Arc<Host>) });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2373,8 +2413,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     if !refusals.is_empty()
         && let Some(control) = host.control()
     {
-        for (id, revision) in refusals {
-            control.shader_pipeline_refused(id, revision);
+        for (id, revision, first_frame) in refusals {
+            if first_frame {
+                control.shader_first_frame(id, revision);
+            } else {
+                control.shader_pipeline_refused(id, revision);
+            }
         }
     }
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);

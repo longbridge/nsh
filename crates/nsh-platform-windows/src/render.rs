@@ -2118,71 +2118,98 @@ fn pixel_rects(rects: &[D2D_RECT_F], scale: f32, size: (u32, u32)) -> Vec<RECT> 
 /// At most this many areas make a partial frame's clip; more are merged.
 const MAX_AREAS: usize = 24;
 
+/// At most this many areas apart are merged pair by pair (each merge
+/// weighs every pair); more are first snapped out to a coarser grid.
+const MAX_PAIRED: usize = 64;
+
 /// `rects` merged where they overlap or touch (drawn apart, the overlap
-/// would be drawn twice) or their union adds no pixels, then the cheapest
-/// pairs merged until at most [`MAX_AREAS`] are left.
-fn merged(mut rects: Vec<RECT>) -> Vec<RECT> {
+/// would be drawn twice), then the cheapest pairs merged until at most
+/// [`MAX_AREAS`] are left. Past [`MAX_PAIRED`] areas apart, their edges
+/// first move out to a grid that doubles from 16 pixels until few are
+/// left: many scattered changes cost a few sorts, and the frame draws near
+/// them rather than the box around them all.
+fn merged(rects: Vec<RECT>) -> Vec<RECT> {
     let area = |r: &RECT| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
-    let union = |a: &RECT, b: &RECT| RECT {
+    let mut rects = coalesced(rects);
+    let mut cell = 16;
+    while rects.len() > MAX_PAIRED {
+        let bounds = rects[1..].iter().fold(rects[0], |u, r| bounding(&u, r));
+        rects = coalesced(rects.iter().map(|r| snapped(r, cell, &bounds)).collect());
+        cell *= 2;
+    }
+    if rects.len() > MAX_AREAS {
+        while rects.len() > MAX_AREAS {
+            // The pair whose union adds the fewest pixels to the two.
+            let mut best = (0, 1, i64::MAX);
+            for i in 0..rects.len() {
+                for j in i + 1..rects.len() {
+                    let growth =
+                        area(&bounding(&rects[i], &rects[j])) - area(&rects[i]) - area(&rects[j]);
+                    if growth < best.2 {
+                        best = (i, j, growth);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            rects[i] = bounding(&rects[i], &rects[j]);
+            rects.swap_remove(j);
+        }
+        // The box around a pair may meet others.
+        rects = coalesced(rects);
+    }
+    rects
+}
+
+/// `rects` with every two that overlap or touch replaced by the box around
+/// both, until none do (a rectangle inside another, or the same one twice,
+/// is gone). One sweep from left to right per pass: the boxes reaching the
+/// sweep line touch none of each other, so they lie apart along it, top to
+/// bottom, and a rectangle meets a run of them. A box that grew may meet
+/// one the sweep already left behind: the next pass joins them, and a pass
+/// that joins nothing is the last.
+fn coalesced(mut rects: Vec<RECT>) -> Vec<RECT> {
+    let mut done = Vec::with_capacity(rects.len());
+    let mut open: Vec<RECT> = Vec::new();
+    loop {
+        let count = rects.len();
+        rects.sort_unstable_by_key(|r| r.left);
+        for r in rects.drain(..) {
+            // Left of the sweep line: they touch nothing after it.
+            done.extend(open.extract_if(.., |o| o.right < r.left));
+            let first = open.partition_point(|o| o.bottom < r.top);
+            let end = open.partition_point(|o| o.top <= r.bottom);
+            let joined = open.drain(first..end).fold(r, |u, o| bounding(&u, &o));
+            open.insert(first, joined);
+        }
+        done.append(&mut open);
+        if done.len() == count {
+            return done;
+        }
+        // The next pass sweeps what this one left, in the same buffers.
+        std::mem::swap(&mut rects, &mut done);
+    }
+}
+
+/// `r` with its edges moved out to multiples of `cell` (pixels), within
+/// `bounds` (around `r`).
+fn snapped(r: &RECT, cell: i32, bounds: &RECT) -> RECT {
+    let down = |v: i32| v.div_euclid(cell) * cell;
+    RECT {
+        left: down(r.left).max(bounds.left),
+        top: down(r.top).max(bounds.top),
+        right: (down(r.right - 1) + cell).min(bounds.right),
+        bottom: (down(r.bottom - 1) + cell).min(bounds.bottom),
+    }
+}
+
+/// The box around `a` and `b`.
+fn bounding(a: &RECT, b: &RECT) -> RECT {
+    RECT {
         left: a.left.min(b.left),
         top: a.top.min(b.top),
         right: a.right.max(b.right),
         bottom: a.bottom.max(b.bottom),
-    };
-    // The same area twice (a view drawn where it was), or inside another.
-    rects.sort_unstable_by_key(|r| std::cmp::Reverse(area(r)));
-    let mut kept: Vec<RECT> = Vec::with_capacity(rects.len());
-    for r in rects {
-        let inside = |k: &RECT| {
-            k.left <= r.left && k.top <= r.top && k.right >= r.right && k.bottom >= r.bottom
-        };
-        if !kept.iter().any(inside) {
-            kept.push(r);
-        }
     }
-    let mut rects = kept;
-    if rects.len() > 256 {
-        let all = rects.iter().skip(1).fold(rects[0], |a, b| union(&a, b));
-        return vec![all];
-    }
-    loop {
-        // The pair whose union adds the fewest pixels to the two.
-        let mut best: Option<(usize, usize, i64)> = None;
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                let growth = area(&union(&rects[i], &rects[j])) - area(&rects[i]) - area(&rects[j]);
-                if best.is_none_or(|(_, _, g)| growth < g) {
-                    best = Some((i, j, growth));
-                }
-            }
-        }
-        match best {
-            Some((i, j, growth))
-                if growth <= 0 || rects.len() > MAX_AREAS || touching(&rects[i], &rects[j]) =>
-            {
-                let u = union(&rects[i], &rects[j]);
-                rects.swap_remove(j);
-                rects[i] = u;
-            }
-            _ => {
-                // The cheapest pair does not touch; another pair may.
-                let touch = (0..rects.len())
-                    .flat_map(|i| (i + 1..rects.len()).map(move |j| (i, j)))
-                    .find(|&(i, j)| touching(&rects[i], &rects[j]));
-                let Some((i, j)) = touch else {
-                    return rects;
-                };
-                let u = union(&rects[i], &rects[j]);
-                rects.swap_remove(j);
-                rects[i] = u;
-            }
-        }
-    }
-}
-
-/// True when `a` and `b` overlap or share an edge.
-fn touching(a: &RECT, b: &RECT) -> bool {
-    a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom
 }
 
 /// `rects` (what a partial frame draws, in pixels) with every reader's
@@ -4173,6 +4200,260 @@ mod tests {
         // Never more than MAX_AREAS.
         let many: Vec<RECT> = (0..20).map(|i| r(i * 50, 0, 10, 10)).collect();
         assert!(merged(many).len() <= MAX_AREAS);
+    }
+
+    fn ltrb(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// True when `a` and `b` overlap or share an edge.
+    fn touching(a: &RECT, b: &RECT) -> bool {
+        a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom
+    }
+
+    /// `merged` before the sweep (a containment pass over every kept
+    /// rectangle, then a search over every pair per merge, and past 256 the
+    /// box around them all): the oracle of few rectangles and the
+    /// benchmark's baseline.
+    fn merged_before(mut rects: Vec<RECT>) -> Vec<RECT> {
+        let area = |r: &RECT| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+        let union = |a: &RECT, b: &RECT| RECT {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        };
+        rects.sort_unstable_by_key(|r| std::cmp::Reverse(area(r)));
+        let mut kept: Vec<RECT> = Vec::with_capacity(rects.len());
+        for r in rects {
+            let inside = |k: &RECT| {
+                k.left <= r.left && k.top <= r.top && k.right >= r.right && k.bottom >= r.bottom
+            };
+            if !kept.iter().any(inside) {
+                kept.push(r);
+            }
+        }
+        let mut rects = kept;
+        if rects.len() > 256 {
+            let all = rects.iter().skip(1).fold(rects[0], |a, b| union(&a, b));
+            return vec![all];
+        }
+        loop {
+            let mut best: Option<(usize, usize, i64)> = None;
+            for i in 0..rects.len() {
+                for j in i + 1..rects.len() {
+                    let growth =
+                        area(&union(&rects[i], &rects[j])) - area(&rects[i]) - area(&rects[j]);
+                    if best.is_none_or(|(_, _, g)| growth < g) {
+                        best = Some((i, j, growth));
+                    }
+                }
+            }
+            match best {
+                Some((i, j, growth))
+                    if growth <= 0 || rects.len() > MAX_AREAS || touching(&rects[i], &rects[j]) =>
+                {
+                    let u = union(&rects[i], &rects[j]);
+                    rects.swap_remove(j);
+                    rects[i] = u;
+                }
+                _ => {
+                    let touch = (0..rects.len())
+                        .flat_map(|i| (i + 1..rects.len()).map(move |j| (i, j)))
+                        .find(|&(i, j)| touching(&rects[i], &rects[j]));
+                    let Some((i, j)) = touch else {
+                        return rects;
+                    };
+                    let u = union(&rects[i], &rects[j]);
+                    rects.swap_remove(j);
+                    rects[i] = u;
+                }
+            }
+        }
+    }
+
+    /// A xorshift generator: random rectangles without a crate, the same on
+    /// every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: i32) -> i32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 33) % n as u64) as i32
+        }
+
+        /// `count` rectangles with sides of up to `max` pixels in a window
+        /// of `size`.
+        fn rects(&mut self, count: usize, size: (i32, i32), max: i32) -> Vec<RECT> {
+            (0..count)
+                .map(|_| {
+                    let (w, h) = (1 + self.below(max), 1 + self.below(max));
+                    let (l, t) = (self.below(size.0 - w + 1), self.below(size.1 - h + 1));
+                    ltrb(l, t, l + w, t + h)
+                })
+                .collect()
+        }
+    }
+
+    /// The pixels `rects` cover, overlaps counted twice.
+    fn pixels(rects: &[RECT]) -> i64 {
+        rects
+            .iter()
+            .map(|r| i64::from(r.right - r.left) * i64::from(r.bottom - r.top))
+            .sum()
+    }
+
+    fn sorted(mut rects: Vec<RECT>) -> Vec<RECT> {
+        rects.sort_unstable_by_key(|r| (r.left, r.top, r.right, r.bottom));
+        rects
+    }
+
+    #[test]
+    fn merged_areas_cover_the_damage_apart_and_few() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for count in [0, 1, 2, 5, 24, 25, 64, 65, 300, 3000] {
+            for max in [8, 64, 400] {
+                let input = rng.rects(count, (1920, 1080), max);
+                let out = merged(input.clone());
+                assert!(
+                    out.len() <= MAX_AREAS,
+                    "{count} x {max}: {} areas",
+                    out.len()
+                );
+                for r in &input {
+                    assert!(
+                        out.iter().any(|o| o.left <= r.left
+                            && o.top <= r.top
+                            && o.right >= r.right
+                            && o.bottom >= r.bottom),
+                        "{r:?} is not covered: {out:?}"
+                    );
+                }
+                for (i, a) in out.iter().enumerate() {
+                    assert!(
+                        !out[i + 1..].iter().any(|b| touching(a, b)),
+                        "{a:?} touches another: {out:?}"
+                    );
+                    // In the window: `Present1`'s rectangles lie in the buffer.
+                    assert!(a.left >= 0 && a.top >= 0 && a.right <= 1920 && a.bottom <= 1080);
+                }
+            }
+        }
+    }
+
+    /// Up to [`MAX_AREAS`] rectangles, only those that touch are joined, as
+    /// the pairwise merge did.
+    #[test]
+    fn merged_areas_of_few_rectangles_are_as_before() {
+        let mut rng = Rng(7);
+        for _ in 0..500 {
+            let count = 1 + rng.below(MAX_AREAS as i32) as usize;
+            let input = rng.rects(count, (400, 300), 60);
+            assert_eq!(sorted(merged(input.clone())), sorted(merged_before(input)));
+        }
+    }
+
+    /// A box that grows may meet a rectangle the sweep has passed: the next
+    /// pass joins them.
+    #[test]
+    fn a_grown_box_joins_what_the_sweep_left_behind() {
+        let passed = ltrb(0, 0, 5, 10);
+        let apart = ltrb(2, 100, 20, 110);
+        let bridge = ltrb(6, 0, 8, 200);
+        assert_eq!(
+            coalesced(vec![passed, apart, bridge]),
+            vec![ltrb(0, 0, 20, 200)]
+        );
+        // Inside another, or the same one twice: gone.
+        let outer = ltrb(10, 10, 50, 50);
+        assert_eq!(
+            coalesced(vec![ltrb(20, 20, 30, 30), outer, outer]),
+            vec![outer]
+        );
+        // A shared edge touches; a pixel between does not.
+        assert_eq!(
+            coalesced(vec![ltrb(0, 0, 10, 10), ltrb(10, 0, 20, 10)]),
+            vec![ltrb(0, 0, 20, 10)]
+        );
+        assert_eq!(
+            coalesced(vec![ltrb(0, 0, 10, 10), ltrb(11, 0, 20, 10)]).len(),
+            2
+        );
+    }
+
+    /// Many areas apart are snapped to a grid rather than drawn as the box
+    /// around them all: two corners of the window and many small changes
+    /// near one of them leave the rest of the window out.
+    #[test]
+    fn many_areas_apart_stay_near_what_changed() {
+        let mut input = vec![ltrb(0, 0, 10, 10), ltrb(1900, 1060, 1920, 1080)];
+        // 300 dots of a pixel, 3 pixels apart, near the top left corner.
+        input.extend((0..300).map(|i| {
+            let (x, y) = (20 + (i % 20) * 3, 20 + (i / 20) * 3);
+            ltrb(x, y, x + 1, y + 1)
+        }));
+        let out = merged(input);
+        assert!(out.len() <= MAX_AREAS);
+        assert!(pixels(&out) < 1920 * 1080 / 10, "{out:?}");
+    }
+
+    /// The damage merge before and after the sweep: a frame's few changes,
+    /// scattered small ones, a ticker's cells apart, a re-sorted table's
+    /// cells (each where it was and where it is) and a restyle of thousands
+    /// of views. Run in release:
+    /// `cargo test -p nsh-platform-windows --release --lib merged_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn merged_bench() {
+        let mut rng = Rng(0x5eed);
+        // A 40 × 25 grid of 40 × 20 cells, 6 pixels apart.
+        let ticker: Vec<RECT> = (0..1000)
+            .map(|i| {
+                let (x, y) = ((i % 40) * 46, (i / 40) * 26);
+                ltrb(x, y, x + 40, y + 20)
+            })
+            .collect();
+        // 20 columns × 50 rows of 96 × 21 cells, the rows reversed.
+        let table: Vec<RECT> = (0..1000)
+            .flat_map(|i| {
+                let (x, row) = ((i % 20) * 96, i / 20);
+                [
+                    ltrb(x, row * 21, x + 96, row * 21 + 21),
+                    ltrb(x, (49 - row) * 21, x + 96, (49 - row) * 21 + 21),
+                ]
+            })
+            .collect();
+        let scenarios = [
+            ("a frame's few: 40", rng.rects(40, (1920, 1080), 120)),
+            ("scattered: 250 small", rng.rects(250, (1920, 1080), 10)),
+            ("ticker: 1,000 cells apart", ticker),
+            ("table re-sorted: 2,000 cells", table),
+            ("restyle: 6,000 random", rng.rects(6000, (1920, 1080), 60)),
+        ];
+        for (name, input) in scenarios {
+            let time = |merge: fn(Vec<RECT>) -> Vec<RECT>| {
+                let runs = 20;
+                let start = std::time::Instant::now();
+                let mut out = Vec::new();
+                for _ in 0..runs {
+                    out = std::hint::black_box(merge(std::hint::black_box(input.clone())));
+                }
+                (start.elapsed() / runs, out.len(), pixels(&out))
+            };
+            let (before, before_areas, before_pixels) = time(merged_before);
+            let (after, after_areas, after_pixels) = time(merged);
+            println!(
+                "{name}: before {before:?} ({before_areas} areas, {before_pixels} px), \
+                 after {after:?} ({after_areas} areas, {after_pixels} px)"
+            );
+        }
     }
 
     #[test]
