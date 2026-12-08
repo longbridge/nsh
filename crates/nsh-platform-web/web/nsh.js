@@ -5947,6 +5947,7 @@ class Player {
       if (el._bar) el._bar.firstChild.style.opacity = "0";
       return;
     }
+    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     if (!el._bar) {
       el._bar = document.createElement("div");
       el._bar.className = "nsh-bar";
@@ -5954,7 +5955,6 @@ class Player {
       el.insertBefore(el._bar, el.firstChild);
     }
     const [start, len] = thumb;
-    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     el._bar.firstChild.style.cssText = el._horizontal
       ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
       : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
@@ -6032,7 +6032,6 @@ class Player {
   scrolled(el) {
     el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
-    if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
@@ -6040,8 +6039,18 @@ class Player {
       el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
+    // The page still scrolls when a trapped engine can no longer be called.
+    if (this.trapped) {
+      if (this.desktopUI) this.showBar(el);
+      return;
+    }
     // Pulled to refresh, the offset is negative, as on the native backends.
-    this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+    this.call((w) => {
+      // Reading an offset after positioning the thumb forces a layout on every scroll.
+      const { scrollLeft, scrollTop } = el;
+      if (this.desktopUI) this.showBar(el);
+      return w.nsh_scroll(el._id, scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
+    });
   }
 
   /** The browser's scrolling stopped: the end, unless the scroll is driven
