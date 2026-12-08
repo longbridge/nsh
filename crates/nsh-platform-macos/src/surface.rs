@@ -1020,7 +1020,6 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
-        crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
             self.set_raster_scale(window.backingScaleFactor());
         }
