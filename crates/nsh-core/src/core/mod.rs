@@ -15507,12 +15507,23 @@ fn narrower_lines<M: TextEngine>(
     width: Points,
 ) -> Option<Points> {
     let text = &cx.text;
-    if text.no_wrap || text.max_lines > 0 || width <= Points::ZERO || text.text.contains('\n') {
+    if text.no_wrap || width <= Points::ZERO || text.text.contains('\n') {
         return None;
     }
-    let prepared = cx
-        .prepared
-        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+    // A clamped text is broken without its clamp, which its engine would
+    // cut a narrower width's lines to.
+    let clamp = text.max_lines as usize;
+    let unclamped;
+    let prepared = if clamp > 0 {
+        let mut free = crate::AttributedText::clone(text);
+        free.max_lines = 0;
+        unclamped = engine.prepare_with(&free, &cx.alignments, &cx.options);
+        &unclamped
+    } else {
+        &*cx
+            .prepared
+            .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options))
+    };
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
     let short = |w: Points| -> Option<bool> {
@@ -15533,6 +15544,11 @@ fn narrower_lines<M: TextEngine>(
     let lines = engine
         .lines(&engine.layout(prepared, Size { width, height }))
         .len();
+    // Lines past the clamp are cut where they break at the box's width;
+    // narrowing never adds a line, so a text within its clamp stays uncut.
+    if clamp > 0 && lines > clamp {
+        return None;
+    }
     let (mut lo, mut hi) = (width * ((lines - 1) as f32 / lines as f32), width);
     let mut found = None;
     for _ in 0..8 {
