@@ -1704,6 +1704,9 @@ pub trait Native: Send + Sync {
     /// Answers the dialog the app shows now (the oldest): presses its
     /// button with the text `button`, or closes it without one.
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String>;
+    /// Time the agent spent waiting for the app to settle. A platform that
+    /// synthesizes click counts can exclude this from its inter-click interval.
+    fn did_settle(&self, _elapsed: Duration) {}
     /// Whether a native animation runs now that ends by itself: one that
     /// loops forever (a spinner) does not count, or no step would settle.
     fn animating(&self) -> bool;
@@ -3232,6 +3235,7 @@ impl Agent {
     /// changes by itself: [`Agent::changing`]), [`SETTLE`] at most, then
     /// fails if it threw meanwhile.
     fn settled(&self) -> Result<(), String> {
+        let waiting = Instant::now();
         self.clear_quiet();
         // The input the step gave the app was sent to the engine, but the
         // engine may take longer than the quiet window to handle it (JS of
@@ -3278,6 +3282,7 @@ impl Agent {
             }
             self.scene.wait_for_batch(activity.batches, POLL);
         }
+        self.native.did_settle(waiting.elapsed());
         self.check()?;
         *self.quiet.lock().unwrap_or_else(|e| e.into_inner()) = quiet_batches;
         Ok(())
