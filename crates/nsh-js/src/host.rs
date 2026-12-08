@@ -1947,6 +1947,16 @@ declare class DOMException extends Error {
 }
 "#;
 
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
+
 fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
@@ -1961,14 +1971,13 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             Function::new(
                 cx.clone(),
                 move |callback: Function<'_>, delay: Opt<f64>| -> u32 {
-                    let ms = delay.0.unwrap_or(0.0);
-                    let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                        ms / 1000.0
-                    } else {
-                        0.0
-                    });
-                    let callback = Persistent::save(&callback.ctx().clone(), callback);
-                    s.timers.borrow_mut().add(callback, delay, repeat)
+                    match timer_delay(delay.0.unwrap_or(0.0)) {
+                        Some(delay) => {
+                            let callback = Persistent::save(&callback.ctx().clone(), callback);
+                            s.timers.borrow_mut().add(callback, delay, repeat)
+                        }
+                        None => s.timers.borrow_mut().next_id(),
+                    }
                 },
             )?,
         )?;
@@ -3721,6 +3730,42 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
+    }
+
+    #[test]
+    fn large_and_non_finite_timer_delays_do_not_panic() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            const huge = [
+                setTimeout(() => log.push("huge1"), 1e308),
+                setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
+                setTimeout(() => log.push("huge3"), 1e22),
+                setInterval(() => log.push("huge4"), 1e308),
+            ];
+            if (!huge.every((id) => id > 0)) throw new Error("expected positive ids");
+            "#,
+        )
+        .unwrap();
+        // Unrepresentable delays are skipped instead of panicking or waking the loop.
+        assert!(host.next_timer().is_none());
+        host.eval_source(
+            r#"
+            setTimeout(() => log.push("nan"), NaN);
+            setTimeout(() => log.push("inf"), Infinity);
+            setTimeout(() => log.push("ninf"), -Infinity);
+            setTimeout(() => log.push("neg"), -5);
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["nan,inf,ninf,neg"]);
     }
 
     fn sandboxed(limits: Limits) -> Host {
