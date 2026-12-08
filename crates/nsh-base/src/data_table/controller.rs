@@ -138,6 +138,10 @@ pub(crate) struct Dt {
     /// than the viewport's by the column a terminal's bar takes.
     pub(crate) rows_width: Signal<Option<Points>>,
     pub(crate) hover: Signal<Option<usize>>,
+    /// The cursor the app's views in the hovered custom cell set, which
+    /// the hit layer shows: the platforms pick the cursor from the hit
+    /// layer, over the body that takes no pointer (#4971).
+    pub(crate) cell_cursor: Signal<Cursor>,
     pub(crate) focused: Signal<bool>,
     /// Whether Tab and Shift+Tab have no cell to move to (`Nav::tab`), so
     /// they are left unbound and move the focus out of the table.
@@ -281,6 +285,7 @@ impl Dt {
             viewport: signal(Size::default()),
             rows_width: signal(None),
             hover: signal(None),
+            cell_cursor: signal(Cursor::Auto),
             focused: signal(false),
             tab_edges: signal((true, true)),
             hit: element_ref(),
@@ -1835,10 +1840,29 @@ impl Dt {
         if let Some((key, view)) = before
             && cell.is_none_or(|(k, _)| k != key)
         {
-            view.hover_at(None);
+            drop(view.hover_at(None));
         }
-        if let Some((_, view)) = cell {
-            view.hover_at(Some(*mouse));
+        match cell {
+            Some((key, view)) => {
+                let cursor = view.hover_at(Some(*mouse));
+                let dt = self.clone();
+                spawn(async move {
+                    let cursor = cursor.await;
+                    // Only while the pointer is still over that cell.
+                    if dt.hovered_cell.get().is_some_and(|(k, _)| k == key)
+                        && dt.cell_cursor.get_untracked() != cursor
+                    {
+                        dt.cell_cursor.set(cursor);
+                    }
+                });
+            }
+            None => self.set_cell_cursor(Cursor::Auto),
+        }
+    }
+
+    fn set_cell_cursor(&self, cursor: Cursor) {
+        if self.cell_cursor.get_untracked() != cursor {
+            self.cell_cursor.set(cursor);
         }
     }
 
@@ -1847,8 +1871,9 @@ impl Dt {
         if self.hover.get_untracked().is_some() {
             self.hover.set(None);
         }
+        self.set_cell_cursor(Cursor::Auto);
         if let Some((_, view)) = self.hovered_cell.take() {
-            view.hover_at(None);
+            drop(view.hover_at(None));
         }
     }
 
