@@ -3,17 +3,27 @@
 //! leaf layer in the box's own layer, which AppKit draws below the backdrop
 //! view in process (the scripts' screenshots), where glass hid it and a
 //! blur veiled it.
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    time::{Duration, Instant},
+};
 
 use nsh_core::{GlassEffect, prelude::*};
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+    objc2::{
+        MainThreadMarker, MainThreadOnly, Message, msg_send,
+        rc::Retained,
+        runtime::{AnyClass, NSObjectProtocol},
+    },
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize},
 };
+
+// Drive style changes on the same mounted pill from the native check.
+static MODE: AtomicU8 = AtomicU8::new(0);
 
 fn pill(id: &'static str, glass: bool, label: &'static str) -> AnyElement {
     let v = view()
@@ -26,7 +36,20 @@ fn pill(id: &'static str, glass: bool, label: &'static str) -> AnyElement {
         .bg(rgba(0xffffff40))
         .backdrop_blur(20.0);
     let v = if glass {
+        let mode = signal(0u8);
+        set_interval(Duration::from_millis(10), move || {
+            let next = MODE.load(Ordering::Relaxed);
+            if mode.get_untracked() != next {
+                mode.set(next);
+            }
+        });
         v.glass_effect(GlassEffect::Regular)
+            .style_with(move |style| match mode.get() {
+                0 => style,
+                2 => style.overflow_hidden().glass_effect(GlassEffect::None),
+                _ => style.overflow_hidden(),
+            })
+            .macos_backdrop(move || (mode.get() == 3).then(Default::default))
     } else {
         v
     };
@@ -139,13 +162,57 @@ pub(super) fn run() {
         let subviews = pill.subviews();
         assert!(
             subviews.count() >= 2,
-            "{id}: the text is a view beside the backdrop ({} subviews)",
-            subviews.count()
+            "{id}: the text starts beside the backdrop"
         );
         // Text shows up as dark pixels once its raster is in.
         until(&format!("{id}: text drawn over the backdrop"), || {
             dark_pixels(&root, &pill) > 20
         });
+    }
+    if AnyClass::get(c"NSGlassEffectView").is_some() {
+        let pill = find(&root, "glass").unwrap();
+        let text = pill.subviews().lastObject().expect("visible text");
+        // Visible -> clipped -> blur -> glass -> material -> glass -> visible.
+        for mode in [1, 2, 1, 3, 1, 0] {
+            MODE.store(mode, Ordering::Relaxed);
+            until("text mounted in the requested backdrop", || {
+                let children = pill.subviews();
+                let host = children.firstObject().expect("backdrop");
+                let glass = host
+                    .subviews()
+                    .firstObject()
+                    .filter(|v| v.isKindOfClass(AnyClass::get(c"NSGlassEffectView").unwrap()));
+                if mode != 1 {
+                    return glass.is_some() == (mode == 0)
+                        && children.count() == 2
+                        && children.lastObject().as_deref() == Some(&*text);
+                }
+                let Some(glass) = glass else { return false };
+                // SAFETY: we checked this object's runtime class above.
+                let content: Option<Retained<NSView>> = unsafe { msg_send![&*glass, contentView] };
+                let Some(content) = content else { return false };
+                if children.count() != 1
+                    || content.subviews().count() != 1
+                    || content.subviews().firstObject().as_deref() != Some(&*text)
+                {
+                    return false;
+                }
+                let center = NSPoint::new(
+                    text.bounds().size.width / 2.0,
+                    text.bounds().size.height / 2.0,
+                );
+                assert_eq!(
+                    host.hitTest(text.convertPoint_toView(center, Some(&pill)))
+                        .as_deref(),
+                    Some(&*text)
+                );
+                assert!(
+                    host.hitTest(NSPoint::new(1.0, 1.0)).is_none(),
+                    "decoration took the hit"
+                );
+                true
+            });
+        }
     }
     app.stop();
     window.close();

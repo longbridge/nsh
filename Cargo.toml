@@ -48,6 +48,11 @@ nsh-i18n = { version = "0.8.0", path = "crates/nsh-i18n" }
 nsh-updater = { version = "0.8.0", path = "crates/nsh-updater" }
 # Without `highlight`: the platforms turn it on, the CLI and the bundler leave it off.
 nsh-base = { version = "0.8.0", path = "crates/nsh-base", default-features = false }
+# The official nshm the prebuilt development host serves (`nsh-macos-host`'s
+# `nshm` feature, `nsh-cli` `runtime_nshm.rs`): `nsh-icon` is released on its own
+# (huacnlee/nsh-icon); its `nsh-core` is this one (`[patch.crates-io]`).
+nsh-extra = { version = "0.8.0", path = "crates/nsh-extra" }
+nsh-icon = "0.2.4"
 nsh-macros = { version = "0.8.0", path = "crates/nsh-macros" }
 # Without `zlib` and `crypto`: what enables the VM picks them (`nsh-engine`'s `js`, the web runtime).
 nsh-js = { version = "0.8.0", path = "crates/nsh-js", default-features = false }
@@ -648,6 +653,11 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSWindow",
   "NSWorkspace",
 ] }
+
+# `nsh-icon` (crates.io) builds against this workspace's `nsh-core`, not a
+# released one: one `Registry` type for the host that links both.
+[patch.crates-io]
+nsh-core = { path = "crates/nsh-core" }
 
 [profile.release]
 opt-level = 3

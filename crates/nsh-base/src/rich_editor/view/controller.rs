@@ -9,7 +9,10 @@ use std::{
     collections::VecDeque,
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -312,6 +315,15 @@ struct Floating {
     table: Option<(u64, Points)>,
 }
 
+/// Whether `a` and `b` select the same, as the view draws and reports it.
+fn same_selection(a: &EditorState, b: &EditorState) -> bool {
+    let (a, b) = (a.selection(), b.selection());
+    a.json_id() == b.json_id()
+        && a.anchor() == b.anchor()
+        && a.head() == b.head()
+        && a.affinity() == b.affinity()
+}
+
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
 /// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
 /// up to words) only over text it sees before the input's caret; in an
@@ -409,6 +421,15 @@ pub(crate) struct Rv {
     pub(crate) composition: Signal<Option<String>>,
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
+    /// The state the view's own last transaction left the session in, until
+    /// the view takes it (`take_state`): any other state came from outside
+    /// the view (the app's `dispatch`), which none of the sink's own
+    /// handlers see.
+    own_state: Rc<RefCell<Option<EditorState>>>,
+    /// The session's notifications, counted by its subscriber: one while the
+    /// view dispatches is its own transaction's; more are those made in
+    /// answer to it (an app's listener), which the view did not make.
+    notices: Arc<AtomicUsize>,
     next_composition: Rc<Cell<i64>>,
     drag: Rc<RefCell<Option<Drag>>>,
     /// Pastes waiting for the app's JS paste hooks, in order (text, HTML).
@@ -507,6 +528,8 @@ impl Rv {
             composition: signal(None),
             sink_value: signal(String::new()),
             sink: Rc::default(),
+            own_state: Rc::default(),
+            notices: Arc::default(),
             next_composition: Rc::new(Cell::new(1)),
             drag: Rc::default(),
             pastes: Rc::default(),
@@ -558,7 +581,11 @@ impl Rv {
         // which writes the view's signals on the engine thread.
         let wake = Wake::default();
         let changed = wake.clone();
-        let id = self.session.subscribe(Arc::new(move |_| changed.wake()));
+        let notices = self.notices.clone();
+        let id = self.session.subscribe(Arc::new(move |_| {
+            notices.fetch_add(1, Ordering::Relaxed);
+            changed.wake();
+        }));
         let pending: Arc<std::sync::Mutex<Vec<ViewRequest>>> = Arc::default();
         let queue = pending.clone();
         let requested = wake.clone();
@@ -726,17 +753,21 @@ impl Rv {
         if self.sync_decorations(&state) {
             self.deco_rev.update(|r| *r += 1);
         }
-        let selection_changed = doc_changed
-            || old.selection().json_id() != state.selection().json_id()
-            || old.selection().anchor() != state.selection().anchor()
-            || old.selection().head() != state.selection().head()
-            || old.selection().affinity() != state.selection().affinity();
+        let selection_changed = doc_changed || !same_selection(&old, &state);
+        let own = self
+            .own_state
+            .borrow_mut()
+            .take()
+            .is_some_and(|own| own.doc().ptr_eq(state.doc()) && same_selection(&own, &state));
         if selection_changed {
             self.sel_rev.update(|r| *r += 1);
             self.sync_active_blocks();
             self.sync_selection_rects();
             self.sync_node_selection(&state);
             self.touch_follow();
+            if !own {
+                self.resync_sink();
+            }
         }
         if state.scroll_to_selection() != old.scroll_to_selection() {
             let mut wait = self.scroll_wait.get();
@@ -1121,9 +1152,22 @@ impl Rv {
 
     pub(crate) fn dispatch(&self, tr: Transaction) {
         let tr = self.keep_selection_in_view(tr);
+        self.dispatch_own(tr);
+    }
+
+    /// Dispatches the view's own `tr` as it is, noting the state it leaves
+    /// (`own_state`) when that is its alone: not when a listener dispatched
+    /// in answer to it, nor when the app commits it later (its own
+    /// `dispatchTransaction`). Whether the session took it.
+    pub(crate) fn dispatch_own(&self, tr: Transaction) -> bool {
+        self.notices.store(0, Ordering::Relaxed);
         if let Err(e) = self.session.dispatch(tr) {
             log::warn!("RichEditor: a transaction was refused: {e}");
+            return false;
         }
+        let own = self.notices.load(Ordering::Relaxed) == 1;
+        *self.own_state.borrow_mut() = own.then(|| self.session.state());
+        true
     }
 
     /// `tr` with its selection moved out of content that is not drawn (a
@@ -1619,6 +1663,29 @@ impl Rv {
         sink.record_emptied(held);
         drop(sink);
         self.sink_value.set(context);
+    }
+
+    /// A state from outside the view (the app's `dispatch`: a toolbar
+    /// button, a command, a remote edit) moved the caret or changed the
+    /// text before it: where the sink holds that text
+    /// ([`sink_holds_context`]) and no longer does, it is set again, as the
+    /// view's own edits and moves set it. Else UIKit's next Delete deletes
+    /// in the text the sink still holds, and that deletion is read against
+    /// the editor's caret (#4854). Left alone while an input method
+    /// composes there, its edit is applied, or the keyboard's trackpad
+    /// moves the caret (`empty_sink`).
+    fn resync_sink(&self) {
+        if !sink_holds_context() {
+            return;
+        }
+        let context = self.sink_context();
+        let stale = {
+            let sink = self.sink.borrow();
+            !sink.composing && !sink.editing && !sink.holds(&context)
+        };
+        if stale {
+            self.empty_sink();
+        }
     }
 
     /// The text the sink holds for the caret on iOS ([`sink_holds_context`]):

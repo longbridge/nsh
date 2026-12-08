@@ -292,11 +292,8 @@ impl Native for LinuxNative {
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
-        match self.sim(false, move |s| crate::file_drop::drop_uris(s, x, y, uris)) {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
-            None => Err("the window is gone".into()),
-        }
+        self.sim(false, move |s| crate::file_drop::drop_uris(s, x, y, uris))
+            .unwrap_or_else(|| Err("the window is gone".into()))
     }
 
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {

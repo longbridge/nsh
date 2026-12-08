@@ -316,15 +316,15 @@ python3 examples/gallery/tools/memory.py --out target/agents/memory/gtk.json --s
 
 用 `nsh init` 的每种模板生成的 hello world 应用，以及两个实际在用的应用，由 `nsh package --target linux` 为 x86_64 构建。运行器是应用唯一的可执行文件；
 压缩包是它发布用的 `.tar.gz`。hello world 都以链接时优化构建并去除符号（`CARGO_PROFILE_RELEASE_LTO=fat`、
-`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`、`CARGO_PROFILE_RELEASE_STRIP=true`）：
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`、`CARGO_PROFILE_RELEASE_STRIP=true`），2026-12-07 在 main `968b7abd7` 上测得：
 
 <div class="data-table">
 
 | 应用 | 编写语言 | 运行器 | 压缩包 |
 |---|---|---|---|
-| Hello world（`--template rust`） | Rust | 16.5 MB | 7.5 MB |
-| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 25.7 MB | 11.6 MB |
-| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 25.8 MB | 11.7 MB |
+| Hello world（`--template rust`） | Rust | 24.3 MB | 11.1 MB |
+| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 23.1 MB | 10.8 MB |
+| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 43.6 MB | 19.7 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 20.9 MB（去除符号后） | 9.7 MB |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 22.3 MB | 9.8 MB |
 
@@ -455,13 +455,13 @@ Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7�
 
 ### 内存
 
-启动 3 秒后的静止内存（release 运行时）。*占用（footprint）*是 macOS 计入这个进程的内存（活动监视器显示的值）；*常驻内存*还包含系统共享库的页面。TSX 计数器和 AppKit 窗口在 Mac mini 上用 0.8.1 重测，Rust 应用没有重测：
+启动 3 秒后的静止内存（release 运行时）。*占用（footprint）*是 macOS 计入这个进程的内存（活动监视器显示的值）；*常驻内存*还包含系统共享库的页面。TSX 计数器和 AppKit 窗口在 Mac mini 上用 0.8.1 重测，Rust 应用于 2026-12-07 重测（crates.io 上的 0.8.1，`cargo build --release`，footprint 用 `top` 读取）：
 
 <div class="data-table">
 
 | 应用 | 窗口 | 占用 | 常驻内存（RSS） |
 |---|---|---|---|
-| Rust 应用（`nsh init --template rust`），0.8.1 之前 | 1200 × 800 | ~19 MB | ~86 MB |
+| Rust 应用（`nsh init --template rust`） | 480 × 640 | ~22 MB | ~100 MB |
 | TSX 计数器（`examples/counter`） | 应用自己的窗口 | ~26.5 MB | ~108 MB |
 | 只有一个 label 的 AppKit 窗口，作为参照 | 480 × 640 | ~18.8 MB | ~80 MB |
 
@@ -472,15 +472,15 @@ Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7�
 ### 应用体积
 
 用 `nsh init` 的每种模板生成的 hello world 应用，由 `nsh package --target macos` 为 Apple 芯片（arm64）构建，与 Linux 一样以链接时优化构建并去除符号；以及上面两个应用为 Apple 芯片发布的版本。
-可执行文件是 `.app` 里的运行器；zip 是压缩后的 `.app`（`ditto -c -k`）。这些体积没有用 0.8.1 重测：
+可执行文件是 `.app` 里的运行器；zip 是压缩后的 `.app`（`ditto -c -k`）。模板用 2026-12-05 的 nightly（`2e42bb9`）测量，它包含 0.8.1 缺少一部分的体积优化（#3856、#3857、#4193）。Rust 模板按 #4846 生成的 `Cargo.toml` 测量：它只打开 `nsh-platform-macos` 的 `svg` 特性，打包的运行器只加上应用代码用到的特性。#4846 之前模板打开全部特性（编辑器、富文本编辑器、图表、终端、公式、代码高亮、着色器等），可执行文件 19.0 MB（zip 后 9.1 MB），比 TSX 模板还大。mixed 模板按 #4848 在 2026-12-07 的 main（`4e7cd3f`）上测量：它的运行器与 TSX 应用一样，只保留 bundle 导入的 `nsh/base` 组件。
 
 <div class="data-table">
 
 | 应用 | 编写语言 | 可执行文件 | 压缩后的 `.app` |
 |---|---|---|---|
-| Hello world（`--template rust`） | Rust | 12.4 MB | 6.0 MB |
-| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 19.8 MB | 9.5 MB |
-| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 19.8 MB | 9.5 MB |
+| Hello world（`--template rust`） | Rust | 13.8 MB | 6.6 MB |
+| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 17.6 MB | 8.6 MB |
+| Hello world（`--template mixed`） | TSX 加一个 Rust crate | 18.2 MB | 8.8 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 21.6 MB | 8.4 MB（它发布的 `.tar.gz`） |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 18.4 MB | 9.7 MB（它发布的 `.tar.gz`） |
 
@@ -586,8 +586,8 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 
 | 应用 | 编写语言 | 可执行文件 | Zip |
 |---|---|---|---|
-| Hello world（`--template rust`） | Rust | 25.3 MB | 10.7 MB |
-| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 28.6 MB | 12.4 MB |
+| Hello world（`--template rust`） | Rust | 27.4 MB | 11.7 MB |
+| Hello world（`--template ts`） | TSX，运行在 QuickJS 上 | 25.3 MB | 10.9 MB |
 | Hello world（`--template mixed`） | TSX 加一个 Rust crate | 26.3 MB | 11.5 MB |
 
 </div>
