@@ -21,10 +21,10 @@ const finish = {
     "bg-[#f3f4f7] border-[#cacbcd] inset-shadow-[0_1px_0_#ffffff] shadow-[0_1px_0_rgba(10,15,25,0.05)] " +
     "dark:bg-[#33353b] dark:border-[rgba(0,0,0,0.5)] dark:inset-shadow-[0_1px_1px_rgba(255,255,255,0.08)] dark:shadow-[0_1px_1px_rgba(0,0,0,0.12)]",
   light:
-    "bg-[#97c926] border-[#6f9e12] inset-shadow-[0_1px_0_rgba(255,255,255,0.55)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
+    "bg-[#a7d834] border-[#7fae17] inset-shadow-[0_1px_0_rgba(255,255,255,0.55)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
     "dark:bg-[#c4ec6a] dark:border-[rgba(40,60,0,0.55)] dark:inset-shadow-[0_1px_1px_rgba(255,255,255,0.35)] dark:shadow-[0_1px_1px_rgba(0,0,0,0.12)]",
   accent:
-    "bg-[#97c926] border-[#6f9e12] inset-shadow-[0_1px_0_rgba(255,255,255,0.55)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
+    "bg-[#a7d834] border-[#7fae17] inset-shadow-[0_1px_0_rgba(255,255,255,0.55)] shadow-[0_1px_0_rgba(60,90,0,0.14)] " +
     "dark:bg-[#c4ec6a] dark:border-[rgba(40,60,0,0.55)] dark:inset-shadow-[0_1px_1px_rgba(255,255,255,0.35)] dark:shadow-[0_1px_1px_rgba(0,0,0,0.12)]",
 };
 

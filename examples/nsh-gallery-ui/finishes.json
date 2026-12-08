@@ -127,16 +127,16 @@
       "borderColor": "#c1c2c4"
     },
     "light": {
-      "backgroundColor": "#97c926",
-      "backgroundImage": "linear-gradient(180deg, #97c926 0%, #97c926 100%)",
+      "backgroundColor": "#a7d834",
+      "backgroundImage": "linear-gradient(180deg, #a7d834 0%, #a7d834 100%)",
       "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(60,90,0,0.12), 0 1px 0 rgba(60,90,0,0.14)",
-      "borderColor": "#6f9e12"
+      "borderColor": "#7fae17"
     },
     "accent": {
-      "backgroundColor": "#97c926",
-      "backgroundImage": "linear-gradient(180deg, #97c926 0%, #97c926 100%)",
+      "backgroundColor": "#a7d834",
+      "backgroundImage": "linear-gradient(180deg, #a7d834 0%, #a7d834 100%)",
       "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.55), inset 0 -1px 0 rgba(60,90,0,0.12), 0 1px 0 rgba(60,90,0,0.14)",
-      "borderColor": "#6f9e12"
+      "borderColor": "#7fae17"
     },
     "track": {
       "boxShadow": "inset 0 1px 1px rgba(10,15,25,0.05)",
