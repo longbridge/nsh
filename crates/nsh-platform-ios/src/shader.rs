@@ -572,12 +572,15 @@ impl Shaders {
                 continue;
             }
             state.take_pictures(renderer, now);
-            if state
+            let shown = state
                 .view
                 .render_with_refusal(renderer, now, &mut |revision| {
                     control.shader_pipeline_refused(id, revision);
-                })
-            {
+                });
+            if let Some(revision) = state.view.take_first_frame() {
+                control.shader_first_frame(id, revision);
+            }
+            if shown {
                 state.show();
             }
             // A transition that ended: its children show as they are

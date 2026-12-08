@@ -1866,6 +1866,9 @@ fn show_frame(
         .render_with_refusal(renderer, now, &mut |revision| {
             surface.control(|control| control.shader_pipeline_refused(id, revision));
         });
+    if let Some(revision) = shader.view.take_first_frame() {
+        surface.control(|control| control.shader_first_frame(id, revision));
+    }
     let transition = matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition);
     // A frame can complete after a transition has already revealed its children.
     if showed && (!transition || shader.view.has_transition()) {

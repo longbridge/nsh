@@ -1683,6 +1683,7 @@ enum Message {
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
     ShaderPipelineRefused(NodeId, u64),
+    ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
@@ -1985,6 +1986,13 @@ impl EngineControl {
         let _ = self
             .tx
             .send(Message::ShaderPipelineRefused(id, source_revision));
+    }
+
+    /// Reports that a fill's or an effect's first frame for its mounted
+    /// [source revision](nsh_core::shader::ShaderLayer::source_revision)
+    /// was drawn ([`shader::ShaderView::take_first_frame`]): `onReady`.
+    pub fn shader_first_frame(&self, id: NodeId, source_revision: u64) {
+        let _ = self.tx.send(Message::ShaderFirstFrame(id, source_revision));
     }
 
     /// Reports the displays (desktops: on start, in
@@ -3342,7 +3350,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::ShaderPipelineRefused(id, revision) => {
+            Message::ShaderPipelineRefused(id, revision) | Message::ShaderFirstFrame(id, revision) => {
+                let ready = matches!(message, Message::ShaderFirstFrame(..));
                 // A preceding handler may have replaced the source in this same
                 // turn. Apply its JS ops and Rust bindings before checking the result.
                 let script = self.script.as_ref();
@@ -3352,10 +3361,19 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !self.quitting {
                     self.state.submit_mount(&*self.sink, batch);
                 }
-                if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
+                let event = if ready {
                     self.state
-                        .events
-                        .push(JsEvent::Event(id, EventKind::Error, payload));
+                        .core
+                        .shader_first_frame(id, revision)
+                        .map(|payload| (EventKind::Ready, payload))
+                } else {
+                    self.state
+                        .core
+                        .shader_pipeline_refused(id, revision)
+                        .map(|payload| (EventKind::Error, payload))
+                };
+                if let Some((kind, payload)) = event {
+                    self.state.events.push(JsEvent::Event(id, kind, payload));
                     self.state.deliver_events(script);
                 }
                 true
@@ -5302,7 +5320,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         // Only the startup drain bypasses the driver's refusal handling:
         // before the first mount there is no fill that could be refused.
-        Message::ShaderPipelineRefused(..) => {}
+        Message::ShaderPipelineRefused(..) | Message::ShaderFirstFrame(..) => {}
         Message::ShadersUnavailable => {
             state.shaders_unavailable = true;
             if state.environment.shaders {

@@ -2373,8 +2373,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     if !refusals.is_empty()
         && let Some(control) = host.control()
     {
-        for (id, revision) in refusals {
-            control.shader_pipeline_refused(id, revision);
+        for (id, revision, first_frame) in refusals {
+            if first_frame {
+                control.shader_first_frame(id, revision);
+            } else {
+                control.shader_pipeline_refused(id, revision);
+            }
         }
     }
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
