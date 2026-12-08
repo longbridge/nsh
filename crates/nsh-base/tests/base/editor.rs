@@ -2036,3 +2036,28 @@ fn a_reveal_asked_before_the_first_layout_applies_once_laid_out() {
         );
     }
 }
+
+#[test]
+fn triple_click_on_the_last_line_excludes_the_previous_newline() {
+    let mut app = start(HarnessProps {
+        text: "alpha\nbeta\ngamma".into(),
+        ..Default::default()
+    });
+    // Triple-clicking the first line still selects through its trailing newline.
+    for _ in 0..3 {
+        app.press_at("text:alpha", point(px(5.0), px(5.0))).unwrap();
+    }
+    see(&mut app, "Sel 0:0-1:0");
+
+    // Wait past the multi-click interval, then triple-click the last line.
+    app.wait(Duration::from_secs(1)).unwrap();
+    for _ in 0..3 {
+        app.press_at("text:gamma", point(px(5.0), px(5.0))).unwrap();
+    }
+    see(&mut app, "Sel 2:0-2:5");
+
+    // Deleting the selection must clear only the last line, keeping the
+    // newline after the previous line intact.
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &value("alpha\nbeta\n"));
+}

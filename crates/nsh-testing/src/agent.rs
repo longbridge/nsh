@@ -128,6 +128,57 @@ pub struct Model {
     changed: Condvar,
     /// What the test set the app up with ([`Model::set_up`]).
     setup: Mutex<Option<Setup>>,
+    /// A test holds the app's manual clock ([`Model::move_clock`] with
+    /// [`ClockChange::Pause`]): its platform's animations are timed by it
+    /// meanwhile ([`Model::clock_held`]).
+    #[cfg(target_os = "windows")]
+    clock_held: std::sync::atomic::AtomicBool,
+    /// The hold now on, if any: when it began and where the engine's clock
+    /// stood then ([`Model::hold`]).
+    #[cfg(target_os = "windows")]
+    hold: Mutex<Option<Hold>>,
+    /// How the holds of the app's manual clock that ended since a platform
+    /// last took one ended ([`Release`]), summed: what a platform that times
+    /// its animations by the held clock takes to let them go on from where
+    /// they stood, in place of jumping by the holds' real time
+    /// ([`Model::take_release`]).
+    #[cfg(target_os = "windows")]
+    released: Mutex<Option<Release>>,
+}
+
+/// The beginning of a hold of the app's manual clock ([`Model::hold`]): for
+/// a platform that times its animations by the engine's clock while it is
+/// held.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hold {
+    /// When the engine took the hold.
+    pub at: std::time::Instant,
+    /// Where the engine's clock stood then.
+    pub clock: nsh_core::time::Instant,
+}
+
+/// How holds of the app's manual clock ended ([`Model::take_release`]): for
+/// a platform that times its animations by the engine's clock while it is
+/// held.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+pub struct Release {
+    /// How far the engine's clock moved through them: what the test moved
+    /// it.
+    pub moved: std::time::Duration,
+    /// How long they lasted, in real time.
+    pub held: std::time::Duration,
+}
+
+#[cfg(target_os = "windows")]
+impl Release {
+    /// What they leave on a clock that goes on from where the animations
+    /// stood: in seconds, how far the engine's clock moved through the
+    /// holds less how long they lasted.
+    pub fn by(&self) -> f64 {
+        self.moved.as_secs_f64() - self.held.as_secs_f64()
+    }
 }
 
 /// What a test session's app starts with, in place of the platform's.
@@ -399,6 +450,11 @@ impl Model {
                 (Some(_), None) => return Err("the app's engine did not start".into()),
             }
         };
+        match change {
+            ClockChange::Pause => return self.hold_clock(&engine, &clock, true),
+            ClockChange::Resume => return self.hold_clock(&engine, &clock, false),
+            _ => {}
+        }
         let by = match change {
             ClockChange::RunFor { ms } => Duration::from_millis(ms),
             ClockChange::FastForward { ms } => {
@@ -409,6 +465,8 @@ impl Model {
                 clock.set_system_time(unix_time(unix_ms));
                 return Ok(());
             }
+            // (Held or let go above.)
+            ClockChange::Pause | ClockChange::Resume => unreachable!("held above"),
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -435,6 +493,151 @@ impl Model {
             engine.advance_clock(by, || {});
             Ok(())
         }
+    }
+
+    /// Holds the app's manual clock, or lets it move again ([`Model::move_clock`]
+    /// with [`ClockChange::Pause`], `clock.pause()`): the engine's frames no
+    /// longer move it, and one the app asks for waits for the test's next
+    /// move. Whether the app's animations can be held to the clock is the
+    /// platform's: where they keep a time of their own, this is an error.
+    fn hold_clock(
+        &self,
+        engine: &nsh_engine::EngineControl,
+        clock: &nsh_core::time::Clock,
+        held: bool,
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (engine, clock, held);
+            Err(crate::failure::unsupported_here(
+                if held { "clock.pause" } else { "clock.resume" },
+                "with `--target` it runs on Windows only for now; run the test without `--target`",
+            ))
+        }
+        // (Windows times its animations by the engine's clock while a test
+        // holds it.)
+        #[cfg(target_os = "windows")]
+        {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let clock = clock.clone();
+            engine.hold_clock(held, move || {
+                // Where the engine's clock stands as the hold takes effect,
+                // read on its thread, before a frame moves it again.
+                let _ = tx.send(Hold {
+                    at: std::time::Instant::now(),
+                    clock: clock.now(),
+                });
+            });
+            let took = rx.recv_timeout(CLOCK_TIMEOUT);
+            let taken = took.map_err(|_| {
+                format!(
+                    "the app's engine did not {} its clock in {} s",
+                    if held { "hold" } else { "release" },
+                    CLOCK_TIMEOUT.as_secs()
+                )
+            })?;
+            self.noted(held, taken);
+            Ok(())
+        }
+    }
+
+    /// Notes what the engine took: a hold now on, or one let go
+    /// ([`Model::hold`], [`Model::take_release`]).
+    #[cfg(target_os = "windows")]
+    fn noted(&self, held: bool, taken: Hold) {
+        let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
+        if held {
+            // (Held already: the hold stands as it began, when and where the
+            // clock was. The real time since is no hold's: taken as a new
+            // beginning, it would jump the animations it holds.)
+            if hold.is_none() {
+                *hold = Some(taken);
+            }
+            // The flag comes last: what reads it set finds the hold.
+            self.clock_held
+                .store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        // (Let go with no hold on: nothing ended. What a platform has not
+        // taken yet stays its to take.)
+        if let Some(began) = hold.take() {
+            let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+            let ended = Release {
+                moved: taken.clock.saturating_duration_since(began.clock),
+                held: taken.at.saturating_duration_since(began.at),
+            };
+            // Added to what no platform took yet, not put in its place. A
+            // platform takes an end when its clock is read with no hold on:
+            // a hold that begins before a frame reads it would end the last
+            // one's for good, and the real time of that hold would reach the
+            // animations, as a jump. It is counted meanwhile
+            // ([`Model::release_by`]).
+            *released = Some(match released.take() {
+                Some(earlier) => Release {
+                    moved: earlier.moved.saturating_add(ended.moved),
+                    held: earlier.held.saturating_add(ended.held),
+                },
+                None => ended,
+            });
+        }
+        // The flag comes last here too: what reads it clear finds how the
+        // hold ended.
+        self.clock_held
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The hold of the app's manual clock now on ([`Model::clock_held`]):
+    /// when it began, and where the engine's clock stood then. A platform
+    /// that times its animations by the engine's clock while it is held goes
+    /// by where they stood then.
+    #[cfg(target_os = "windows")]
+    pub fn hold(&self) -> Option<Hold> {
+        *self.hold.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How the holds of the app's manual clock that ended since a platform
+    /// last took one ended ([`Model::clock_held`]): given once, to what goes
+    /// on from where the engine's clock stood then (the Windows surface, for
+    /// the animations it times by the held clock).
+    #[cfg(target_os = "windows")]
+    pub fn take_release(&self) -> Option<Release> {
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// What the holds that ended leave on a clock that goes on from where
+    /// the animations stood ([`Release::by`]), while no platform has taken
+    /// them yet ([`Model::take_release`]): for one that is held again
+    /// already, whose clock is not read without a hold on in between.
+    #[cfg(target_os = "windows")]
+    pub fn release_by(&self) -> f64 {
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0.0, Release::by)
+    }
+
+    /// Whether a test holds the app's manual clock (`clock.pause()`): a
+    /// platform that times its animations by the engine's clock does so
+    /// meanwhile ([`Model::clock`]), and what waits for an animation to end
+    /// does not, as the clock stands until the test moves it.
+    #[cfg(target_os = "windows")]
+    pub fn clock_held(&self) -> bool {
+        self.clock_held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The app's manual clock ([`Model::clock_held`]), once the test set the
+    /// app up.
+    #[cfg(target_os = "windows")]
+    pub fn clock(&self) -> Option<nsh_core::time::Clock> {
+        self.setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.clock.clone())
     }
 
     /// The text on the test's clipboard (after [`Model::set_up`]).
@@ -593,6 +796,13 @@ pub trait Scene: Send + Sync {
     /// the agent moves as time passes in a step (a long press's hold) and
     /// in a wait (`waitFor`, `waitUntil`).
     fn manual_clock(&self) -> bool {
+        false
+    }
+    /// Whether a test holds the manual clock ([`Model::move_clock`] with
+    /// [`ClockChange::Pause`]): then no step and no wait moves it, and the
+    /// animations, which a platform times by it, are not a change to wait
+    /// for.
+    fn clock_held(&self) -> bool {
         false
     }
     /// The embedding app sends event `name` to the app
@@ -837,6 +1047,10 @@ impl Scene for Model {
     fn manual_clock(&self) -> bool {
         let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         setup.as_ref().is_some_and(|s| s.clock.is_some())
+    }
+    #[cfg(target_os = "windows")]
+    fn clock_held(&self) -> bool {
+        Model::clock_held(self)
     }
     fn send_host_event(&self, name: &str, data: serde_json::Value) -> Result<(), String> {
         Model::send_host_event(self, name, data)
@@ -1985,7 +2199,7 @@ impl Agent {
                 self.clear_quiet();
                 let seen = self.scene.activity()?.batches;
                 let left = Duration::from_millis(ms);
-                if self.scene.manual_clock() {
+                if self.scene.manual_clock() && !self.scene.clock_held() {
                     self.next_frame(seen, left)?;
                 } else {
                     self.scene.wait_for_batch(seen, left);
@@ -2941,7 +3155,8 @@ impl Agent {
         Selector::parse(selector)?;
         let deadline = Instant::now() + timeout;
         // On a manual clock: how far the wait moved it.
-        let mut moved = self.scene.manual_clock().then_some(Duration::ZERO);
+        let mut moved =
+            (self.scene.manual_clock() && !self.scene.clock_held()).then_some(Duration::ZERO);
         loop {
             let seen = self.scene.activity()?.batches;
             let holds = self.scene.matches(selector)? != gone;
@@ -2993,7 +3208,8 @@ impl Agent {
     /// animation that ends by itself runs ([`Native::animating`]), or a
     /// window of the app's own waits to show ([`Native::opening`]).
     fn changing(&self) -> bool {
-        self.native.animating() || self.native.opening()
+        // (A held clock stops the animations too: they wait for the test.)
+        (!self.scene.clock_held() && self.native.animating()) || self.native.opening()
     }
 
     /// [`Agent::settled`], but not again for an app that has not changed
@@ -3126,6 +3342,127 @@ mod tests {
     use nsh_engine::{EngineConfig, EngineControl};
 
     use super::{Key, *};
+
+    /// A pause while the clock is held already changes nothing: the hold
+    /// stands from when and where it began, so the real time between the two
+    /// pauses reaches no animation.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_pause_while_the_clock_is_held_already_changes_nothing() {
+        let model = Model::default();
+        let base = Instant::now();
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        model.noted(
+            true,
+            Hold {
+                at: base,
+                clock: clock.now(),
+            },
+        );
+        // 10 s of real time later, the clock 1 s on: paused again.
+        model.noted(
+            true,
+            Hold {
+                at: base + Duration::from_secs(10),
+                clock: clock.now() + Duration::from_secs(1),
+            },
+        );
+        assert!(model.clock_held());
+        assert_eq!(
+            model.hold(),
+            Some(Hold {
+                at: base,
+                clock: clock.now(),
+            })
+        );
+        // 4 s of real time later again, the clock 2 s on: let go. Both pauses
+        // are one hold.
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(14),
+                clock: clock.now() + Duration::from_secs(3),
+            },
+        );
+        let taken = model.take_release().unwrap();
+        assert_eq!(
+            (taken.moved, taken.held, taken.by()),
+            (Duration::from_secs(3), Duration::from_secs(14), -11.0)
+        );
+    }
+
+    /// A hold that begins before a platform's frame took how the one before
+    /// it ended keeps that end: the real time of the first hold never reaches
+    /// the animations, as a jump.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_hold_begun_before_the_last_one_s_end_is_taken_keeps_it() {
+        let model = Model::default();
+        let base = Instant::now();
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        // The first hold: 10 s of real time, through which the test moved
+        // the clock 1 s.
+        model.noted(
+            true,
+            Hold {
+                at: base,
+                clock: clock.now(),
+            },
+        );
+        assert!(model.clock_held());
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(10),
+                clock: clock.now() + Duration::from_secs(1),
+            },
+        );
+        assert!(!model.clock_held());
+        assert!(model.hold().is_none());
+        // The second begins before any frame read a clock with no hold on.
+        model.noted(
+            true,
+            Hold {
+                at: base + Duration::from_secs(12),
+                clock: clock.now() + Duration::from_secs(1),
+            },
+        );
+        assert!(model.clock_held());
+        assert_eq!(
+            model.hold().map(|held| held.at),
+            Some(base + Duration::from_secs(12))
+        );
+        // A clock held again goes on from where the animations stood: the
+        // first hold's real time (9 s more than its clock moved) is out.
+        assert_eq!(model.release_by(), -9.0);
+        // The second: 4 s of real time, 2 s of the clock. Both ends go to
+        // the platform together.
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(16),
+                clock: clock.now() + Duration::from_secs(3),
+            },
+        );
+        assert!(model.hold().is_none());
+        assert!(!model.clock_held());
+        let taken = model.take_release().unwrap();
+        assert_eq!(
+            (taken.moved, taken.held, taken.by()),
+            (Duration::from_secs(3), Duration::from_secs(14), -11.0)
+        );
+        assert_eq!(model.release_by(), 0.0);
+        assert!(model.take_release().is_none());
+        // Letting go with no hold on ends nothing.
+        model.noted(
+            false,
+            Hold {
+                at: base + Duration::from_secs(20),
+                clock: clock.now(),
+            },
+        );
+        assert!(model.take_release().is_none());
+    }
 
     /// A count and a button that adds one.
     #[component]

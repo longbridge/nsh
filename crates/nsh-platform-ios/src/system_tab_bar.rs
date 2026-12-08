@@ -22,10 +22,11 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    UIColor, UIImage, UIImageOrientation, UIImageRenderingMode, UIResponder, UIScreen, UITabBar,
-    UITabBarDelegate, UITabBarItem, UITraitEnvironment, UIView,
+    NSFontAttributeName, NSForegroundColorAttributeName, UIColor, UIControlState, UIFont, UIImage,
+    UIImageOrientation, UIImageRenderingMode, UIResponder, UIScreen, UITabBar, UITabBarDelegate,
+    UITabBarItem, UITraitEnvironment, UIView,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -376,6 +377,33 @@ impl TabDelegate {
     }
 }
 
+/// The size of the dot's glyph: a 7 pt dot, as small as Android's.
+const DOT_FONT_SIZE: f64 = 9.0;
+
+/// Shows a badge with no text as a small dot. UIKit draws an empty badge as
+/// large as a one-digit one whatever its font, but sizes a badge with text
+/// to the text: the dot is a glyph in the badge's red on a clear badge, in
+/// the place UIKit gives badges.
+fn set_dot_badge(item: &UITabBarItem) {
+    item.setBadgeValue(Some(&NSString::from_str("\u{25CF}")));
+    item.setBadgeColor(Some(&UIColor::clearColor()));
+    // SAFETY: immutable UIKit constants.
+    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+    let font = UIFont::systemFontOfSize(DOT_FONT_SIZE);
+    let color = UIColor::systemRedColor();
+    let attributes = NSDictionary::from_retained_objects(
+        &keys,
+        &[
+            Retained::into_super(Retained::into_super(font)),
+            Retained::into_super(Retained::into_super(color)),
+        ],
+    );
+    for state in [UIControlState::Normal, UIControlState::Selected] {
+        // SAFETY: a valid text attributes dictionary.
+        unsafe { item.setBadgeTextAttributes_forState(Some(&attributes), state) };
+    }
+}
+
 /// The tab bar of one `TabBar` element.
 pub(crate) struct SystemTabBar {
     bar: Retained<NshTabBar>,
@@ -437,11 +465,12 @@ impl SystemTabBar {
                 if let Some(selected_image) = selected_image {
                     item.setSelectedImage(Some(&selected_image));
                 }
-                // The system's badge, in its color (an empty text is its
-                // badge with no text, as large as a one-digit one);
-                // VoiceOver says it with the tab.
-                if let Some(badge) = badge {
-                    item.setBadgeValue(Some(&NSString::from_str(&badge)));
+                // The system's badge, in its color; VoiceOver says it with
+                // the tab. An empty text is a small dot.
+                match badge.as_deref() {
+                    Some("") => set_dot_badge(&item),
+                    Some(badge) => item.setBadgeValue(Some(&NSString::from_str(badge))),
+                    None => {}
                 }
                 item
             })
