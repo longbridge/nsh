@@ -316,6 +316,36 @@ Things that were found the hard way. Read the section of the area you change bef
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
   candidates are placed by its marked text's rect (`sink_text_rect`).
+- **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
+  or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
+  so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
+  the app lays it out (a send button showing beside a composer, a rotation) lost the user's place in a long text. The
+  container follows the view's width inside `setFrame:` / `setBounds:`, once the `setBounds:` that `setFrame:` makes
+  has returned; the input's autoresizing sets that frame as its container resizes, before `InputContent` reaches the
+  input. In a view animation (an eased layout animation, the keyboard's) the container waits for the animation's
+  completion; in a property animator (a spring's physics, a Bézier curve) it follows at once. Either completion
+  scrolls to an offset of UIKit's own (`_setFrameOrBounds:fromOldRect:settingAction:`), with no layout after it.
+  `Area` anchors what its viewport shows as its width changes (the caret when its middle is in view, as the caret
+  UIKit scrolls to the bottom edge reaches below the text by under a point; else the first character of the top line)
+  and scrolls the anchor back once the container has the view's width: at the outermost `setFrame:` / `setBounds:`, at
+  those completions, and in the layouts after, the first of which with no animation of the view's frame left lets the
+  anchor go. A scroll of the user's, an edit or a new selection meanwhile anchors anew while a completion is to come,
+  and is the text view's own otherwise (`Area::will_resize`, iOS `tests/text_area`).
+- **After a change of width, TextKit 2 has laid out only the lines at the top of the text, and the content's height
+  covers only them**: a line beyond is where TextKit 2 estimates it, past what the text can scroll (a 400-line text
+  area that narrowed was 954 points tall, of the 16,200 its text came to). A scroll lays out the viewport where it
+  goes, inside `-[UITextView setContentOffset:]`, which places the line anew and grows the content's height by what
+  it laid out: scrolls to the caret's estimated line crept down the text about 450 points at a time, and as the text
+  view then set its content size, UIKit moved the offset to an estimated end with the caret's line below it. UIKit's
+  own animated scroll to the caret goes where the estimate was as it started. Relocating the viewport to the line
+  (`textViewportLayoutController.relocateViewportToTextLocation:`) places it by an estimate too, which iOS 18.6
+  corrects once the text view settles, 12,000 points further down. `Area` lays the text out from its start to the
+  anchor's character first (`NSTextLayoutManager.ensureLayoutForRange:`), so that the line stays where it is, then
+  lays out the viewport (`layoutViewport`, which sets the content size; `ensureLayoutForRange:` does not) and scrolls
+  there once. The layout is what the creeping scrolls did anyway: 9 to 21 ms for 400 lines (15,000 characters) in
+  the simulator the first time, under 2 ms for 40. `onCaretMove` reports the caret as the text area scrolls,
+  before that layout, as its selection changes and as the app renders: a line TextKit 2 places anew moves the caret
+  with none of these, so `tests/text_area` renders 200 ms after each edit, and again once any animation ended.
 - **objc2 crates are used with `default-features = false`** and an explicit feature list in the root `Cargo.toml` (one feature per
   header): the defaults link CloudKit, CoreData, CoreImage, CoreLocation, Metal, ... into every app (each one costs dyld time at
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
