@@ -76,7 +76,7 @@ fn open_device() -> Option<Device> {
                     continue;
                 }
             };
-        if !crate::shader::takes(adapter.get_info().device_type, i + 1 == order.len()) {
+        if !crate::shader::takes(&adapter.get_info(), i + 1 == order.len()) {
             continue;
         }
         // Every stable feature: experimental ones need an opt-in wgpu

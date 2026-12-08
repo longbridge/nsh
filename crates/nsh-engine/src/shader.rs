@@ -167,7 +167,9 @@ enum Submit {
 /// once, wgpu takes the Vulkan adapter where the driver has one, and its
 /// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
 /// every backend at once, as before, for a machine whose only Direct3D 12
-/// adapter is the software one ([`takes`]).
+/// adapter is the software one ([`takes`]). Android offers OpenGL ES alone
+/// second, for a phone whose Vulkan driver the renderer passes over
+/// ([`broken_vulkan`]).
 pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(all(target_os = "linux", not(target_os = "android"))) {
         vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
@@ -176,18 +178,49 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
             wgpu::Backends::DX12,
             wgpu::Backends::PRIMARY | wgpu::Backends::GL,
         ]
+    } else if cfg!(target_os = "android") {
+        vec![
+            wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            wgpu::Backends::GL,
+        ]
     } else {
         vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
     }
 }
 
-/// Whether the renderer tries an adapter of `device_type` found by an entry
-/// of [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
+/// Whether the renderer tries `adapter`, found by an entry of
+/// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
 /// from the last entry, which offers every backend, so that a hardware
-/// adapter of another one sorts ahead of it.
-pub(crate) fn takes(device_type: wgpu::DeviceType, last_entry: bool) -> bool {
-    last_entry || !cfg!(windows) || device_type != wgpu::DeviceType::Cpu
+/// adapter of another one sorts ahead of it. On Android never one whose
+/// Vulkan driver crashes ([`broken_vulkan`]): OpenGL ES is next.
+pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
+    if cfg!(target_os = "android") && broken_vulkan(adapter) {
+        log::info!(
+            "shaders: passing over the Vulkan driver of {}; trying OpenGL ES",
+            adapter.name
+        );
+        return false;
+    }
+    last_entry || !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
+}
+
+/// Imagination's PCI vendor id.
+const IMAGINATION: u32 = 0x1010;
+
+/// Whether `adapter` is Vulkan on one of the low-end PowerVR Rogue GE8xxx
+/// GPUs (GE8300, GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35
+/// and their kin), whose driver opens a device fine and then dereferences
+/// a null pointer inside `vkQueueSubmit`, taking the app's main thread
+/// with it (#5057; Unity, Flutter and Godot route around the same parts).
+/// A crash in the driver leaves nothing to fall back from, so the adapter
+/// is passed over before its device opens. Matched by name, not vendor:
+/// later Imagination GPUs (the PowerVR D-Series of the Pixel 10) share the
+/// vendor id and run Vulkan well.
+fn broken_vulkan(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.backend == wgpu::Backend::Vulkan
+        && adapter.vendor == IMAGINATION
+        && adapter.name.contains("PowerVR Rogue GE8")
 }
 
 impl Renderer {
@@ -226,9 +259,9 @@ impl Renderer {
                         continue;
                     }
                 };
-            if !takes(adapter.get_info().device_type, i + 1 == order.len()) {
+            if !takes(&adapter.get_info(), i + 1 == order.len()) {
                 log::debug!(
-                    "shaders: only a software adapter on {backends:?}; trying the next backends"
+                    "shaders: passing over the adapter on {backends:?}; trying the next backends"
                 );
                 continue;
             }
@@ -2488,21 +2521,82 @@ mod tests {
 
     #[test]
     fn a_software_adapter_is_tried_only_from_the_last_backends() {
-        assert_eq!(takes(wgpu::DeviceType::Cpu, false), !cfg!(windows));
-        assert!(takes(wgpu::DeviceType::Cpu, true));
+        let cpu = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", wgpu::DeviceType::Cpu);
+        assert_eq!(takes(&cpu, false), !cfg!(windows));
+        assert!(takes(&cpu, true));
         for hardware in [
             wgpu::DeviceType::DiscreteGpu,
             wgpu::DeviceType::IntegratedGpu,
             wgpu::DeviceType::VirtualGpu,
             wgpu::DeviceType::Other,
         ] {
-            assert!(takes(hardware, false), "{hardware:?}");
+            let info = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", hardware);
+            assert!(takes(&info, false), "{hardware:?}");
         }
         if cfg!(windows) {
             assert_eq!(
                 backend_order().last(),
                 Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
                 "the last entry offers every backend"
+            );
+        }
+    }
+
+    fn adapter_info(
+        backend: wgpu::Backend,
+        vendor: u32,
+        name: &str,
+        device_type: wgpu::DeviceType,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
+            subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
+            transient_saves_memory: false,
+        }
+    }
+
+    #[test]
+    fn only_the_vulkan_driver_of_powervr_rogue_ge8_parts_is_passed_over() {
+        let integrated = wgpu::DeviceType::IntegratedGpu;
+        let info = |backend, vendor, name| adapter_info(backend, vendor, name, integrated);
+        use wgpu::Backend::{Gl, Vulkan};
+        for name in [
+            "PowerVR Rogue GE8320",
+            "PowerVR Rogue GE8322",
+            "PowerVR Rogue GE8300",
+        ] {
+            assert!(broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
+            assert!(
+                !broken_vulkan(&info(Gl, IMAGINATION, name)),
+                "{name} on GLES"
+            );
+        }
+        for name in [
+            // The Pixel 10's: same vendor, a working driver.
+            "PowerVR D-Series DXT-48-1536",
+            "PowerVR B-Series BXM-8-256",
+            "PowerVR Rogue GM9446",
+        ] {
+            assert!(!broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
+        }
+        assert!(!broken_vulkan(&info(Vulkan, 0x13b5, "Mali-G57")));
+        assert_eq!(
+            takes(&info(Vulkan, IMAGINATION, "PowerVR Rogue GE8320"), true),
+            !cfg!(target_os = "android")
+        );
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                backend_order().last(),
+                Some(&wgpu::Backends::GL),
+                "OpenGL ES alone comes after a passed-over Vulkan adapter"
             );
         }
     }
