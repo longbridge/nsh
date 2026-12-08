@@ -468,6 +468,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   transition: background 140ms ease, color 140ms ease;
 }
 .site-nav__link:hover { background: var(--nav-hover); color: var(--foreground); }
+/* The top nav's current section stays quiet; the sidebar carries the lit selection, so a docs page shows one, not two. */
+.site-nav__link.active { background: var(--nav-active, var(--nav-hover)); color: var(--foreground); font-weight: 600; }
 
 .site-nav__actions { display: flex; align-items: center; gap: 0.25rem; margin-inline-start: auto; }
 
@@ -668,8 +670,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 /* The current page: the important callout's finish (a citrus hairline, a faint tint, a top highlight), so the
    selection reads as a lit surface rather than a grey block. */
 .sidebar-item.active,
-.sidebar-item.active:hover,
-.site-nav__link.active {
+.sidebar-item.active:hover {
   border: 1px solid color-mix(in srgb, var(--important) 25%, transparent);
   background: linear-gradient(
     color-mix(in srgb, var(--important) calc(var(--callout-tint) + 4%), var(--callout-base)),
