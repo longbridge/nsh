@@ -130,9 +130,11 @@ impl Clock {
     }
 
     /// Stops a clock's moving with the display's frames, or starts it
-    /// again ([`Clock::with_frames`]): a test that holds its app's clock
-    /// (`nsh test`'s `clock.pause()`) stops it, and lets it move on
-    /// `clock.resume()`. Nothing on the system's clock.
+    /// again ([`Clock::with_frames`]): the engine does it as a test holds
+    /// the app's clock (`nsh test`'s `clock.pause()`), which stops it, and
+    /// lets it move on `clock.resume()`. Nothing on the system's clock.
+    /// Not for apps: a test's hold of the clock is the engine's to take.
+    #[doc(hidden)]
     pub fn move_with_frames(&self, frames: bool) {
         if let Some(mut m) = self.manual_state() {
             m.frames = frames;
