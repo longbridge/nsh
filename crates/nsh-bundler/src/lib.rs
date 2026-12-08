@@ -67,6 +67,7 @@ pub fn compile_module(
         compile::Instrumentation::Build { hot_key: None },
         Some(name),
         &modules,
+        None,
     )
     .map_err(|e| compile::strip_ansi(&e))?;
     for d in &compiled.destructured {
