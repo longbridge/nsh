@@ -449,6 +449,7 @@ Text styles apply to `<Text>` and `<Input>`. They are also inherited, as in CSS:
 | `fontFamily` | `string` | `.font_family(name)` | A system family, or the name an imported font evaluates to (`import Inter from "./Inter.ttf"`), or a list of them, most preferred first (`"Brand, 'Noto Sans SC', sans-serif"`). See [Fonts](../docs/fonts.md#fallback-lists). |
 | `fontStyle` | `"normal" \| "italic"` | `.italic()` | Italic. |
 | `fontVariant` | `FontVariantName[] \| string` | `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.tabular_nums()`, `.proportional_nums()` | OpenType number and letter forms, a list (`["tabular-nums"]`) or CSS's names separated by spaces (`"tabular-nums small-caps"`). `tabular-nums` keeps digits the same width, useful for counters and timers. |
+| `fontFeatureSettings` | `string` | `.font_feature_settings(settings)` | Inherited OpenType feature tags, e.g. `'liga' off, 'ss01' 2`. Quote four ASCII letters, digits or underscores per tag; omit the value for 1, or use `on`, `off`, or an integer from 0 to 2,147,483,647. Explicit tags override `fontVariant`; `normal` resets inherited explicit settings. See [Fonts](../docs/fonts.md#font-features) for limits and platform behavior. |
 | `fontSmoothing` | `"auto" \| "antialiased"` | `.font_smoothing(FontSmoothing::Antialiased)` | Inherited. The default is `"auto"` for platform rendering. Choose `"antialiased"` for lighter grayscale rendering on macOS. The browser setting takes effect on macOS. |
 
 ### Spacing and alignment

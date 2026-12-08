@@ -754,8 +754,14 @@ fn text_css(
     if let Some(numeric) = font_variant_numeric(style.font_variant) {
         let _ = write!(css, "font-variant-numeric:{numeric};");
     }
-    if style.font_variant.0 & nsh_core::FontVariant::SMALL_CAPS != 0 {
-        css.push_str("font-variant-caps:small-caps;");
+    // The font shorthand resets font-feature-settings to normal, including
+    // on inherited styles and when an existing run changes class.
+    if style.font_feature_settings != Default::default() {
+        let _ = write!(
+            css,
+            "font-feature-settings:{};",
+            style.font_feature_settings.css()
+        );
     }
     // An explicit reset also overrides smoothing inherited from the host page.
     css.push_str(match style.font_smoothing {
@@ -2075,6 +2081,27 @@ mod tests {
     use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
 
     use super::*;
+
+    #[test]
+    fn font_features_follow_the_font_and_variant() {
+        let mut style = nsh_core::ResolvedTextStyle::default();
+        style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS);
+        style.font_feature_settings =
+            nsh_core::FontFeatureSettings::parse("\"tnum\" off, \"ss01\" 2").unwrap();
+        let css = text_css(&style, None, false);
+        assert!(css.contains(
+            "font-variant-numeric:tabular-nums;font-feature-settings:\"ss01\" 2, \"tnum\" 0;"
+        ));
+        style.font_feature_settings = Default::default();
+        // The shorthand resets the features; normal doesn't need a separate
+        // property in every run's class.
+        assert!(!text_css(&style, None, false).contains("font-feature-settings:"));
+        style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::SMALL_CAPS);
+        style.font_feature_settings = nsh_core::FontFeatureSettings::new(&[(*b"smcp", 0)]).unwrap();
+        let css = text_css(&style, None, false);
+        assert!(!css.contains("small-caps"));
+        assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
+    }
 
     #[test]
     fn a_runs_font_smoothing_is_css_webkit_font_smoothing() {

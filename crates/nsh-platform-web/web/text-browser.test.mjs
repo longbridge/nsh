@@ -24,6 +24,84 @@ for (const candidate of candidates) {
   } catch {}
 }
 
+test('measurement and caret geometry follow explicit font features and reset them', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-caret-features-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, measureWidth, measureDrawnText, textClusterBoxes };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><body><script type="module">
+      import { Player, measureWidth, measureDrawnText, textClusterBoxes } from '${module}';
+      try {
+        const player = Object.create(Player.prototype);
+        const field = document.createElement('input');
+        field.style.cssText = 'font: 48px Arial; width: 900px; padding:0; border:0';
+        field.value = 'AVAVAVAVH';
+        document.body.append(field);
+        field.setSelectionRange(field.value.length, field.value.length);
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute; font:48px Arial; white-space:pre';
+        probe.textContent = field.value;
+        document.body.append(probe);
+        const widths = [];
+        for (const features of ['"kern" 0', '"kern" 1', 'normal']) {
+          field.style.fontFeatureSettings = probe.style.fontFeatureSettings = features;
+          const expected = probe.getBoundingClientRect().width;
+          const x = player.caretBounds(field, field)[0] - field.offsetLeft;
+          if (Math.abs(x - expected) > 1) throw Error(features + ': caret ' + x + ', width ' + expected);
+          widths.push(expected);
+        }
+        if (Math.abs(widths[0] - widths[1]) < 2) throw Error('font did not change geometry');
+        // A plain run's font shorthand resets inherited feature settings.
+        // This is also what happens when the mounter swaps a run's class.
+        document.body.style.fontFeatureSettings = '"kern" 0';
+        probe.style.cssText = 'position:absolute; font:48px Arial; white-space:pre';
+        if (getComputedStyle(probe).fontFeatureSettings !== 'normal') throw Error('font did not reset features');
+        if (Math.abs(probe.getBoundingClientRect().width - widths[2]) > 0.01) throw Error('reset width mismatch');
+        document.body.style.fontFeatureSettings = 'normal';
+        const canvas = document.createElement('canvas').getContext('2d');
+        const systemFont = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        for (const features of ['"tnum" 0', '"tnum" 1', '"liga" 0', 'normal']) {
+          for (const text of ['111.11', 'office']) {
+            probe.style.cssText = 'position:absolute;white-space:pre;font:' + systemFont + ';font-variant-numeric:tabular-nums;font-feature-settings:' + features;
+            probe.textContent = text;
+            const measured = measureWidth(canvas, systemFont, text, 'tabular-nums', features);
+            if (Math.abs(measured - probe.getBoundingClientRect().width) > 0.01) throw Error(features + ': width mismatch');
+          }
+        }
+        // Arial has no smcp and CSS small-caps synthesizes glyphs even with
+        // the OpenType tag off. Explicit smcp overrides omit small-caps from
+        // the font shorthand, as css_font does, for measurement and drawing.
+        const font = '400 20px Arial';
+        probe.style.cssText = 'position:absolute;white-space:pre;font:' + font;
+        probe.textContent = 'mmmmmmmm';
+        const smallCaps = measureWidth(canvas, 'small-caps ' + font, probe.textContent);
+        const explicitCapsOff = measureWidth(canvas, font, probe.textContent, 'normal', '"smcp" 0');
+        if (Math.abs(smallCaps - explicitCapsOff) < 1) throw Error('expected synthesized small caps to change width');
+        if (Math.abs(explicitCapsOff - probe.getBoundingClientRect().width) > 0.01) throw Error('explicit smcp off differs from plain text');
+        // The same hidden span serves width measurements and selection. A
+        // feature-bearing range must use its run's shaping and not leave that
+        // feature behind for the next plain measurement.
+        const kernFont = '400 48px Arial';
+        const text = field.value;
+        const normal = measureDrawnText(kernFont, 'normal', text);
+        const unkerned = measureDrawnText(kernFont, 'normal', text, '"kern" 0');
+        const near = (a,b) => { if (Math.abs(a-b)>0.05) throw Error(a+' != '+b); };
+        near(normal, widths[2]);
+        near(unkerned, widths[0]);
+        near(textClusterBoxes(kernFont, '', 0, text, [[0,text.length]], '"kern" 0')[0][1], unkerned);
+        near(measureDrawnText(kernFont, 'normal', text), normal);
+        near(textClusterBoxes(kernFont, '', 0, text, [[0,text.length]])[0][1], normal);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('tabular digits are measured as wide as the DOM draws them', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-browser-'));
   try {
@@ -36,9 +114,9 @@ test('tabular digits are measured as wide as the DOM draws them', { skip: !chrom
         const font = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         const canvas = document.createElement('canvas').getContext('2d');
         // A run as the mounter draws it: its class's font, then the variant.
-        const drawn = (text, family = font, numeric = 'tabular-nums') => {
+        const drawn = (text, family = font, numeric = 'tabular-nums', features = 'normal') => {
           const run = document.createElement('span');
-          run.style.cssText = 'position:absolute;white-space:pre;font:' + family + ';font-variant-numeric:' + numeric;
+          run.style.cssText = 'position:absolute;white-space:pre;font:' + family + ';font-variant-numeric:' + numeric + ';font-feature-settings:' + features;
           run.textContent = text;
           document.body.append(run);
           const width = run.getBoundingClientRect().width;

@@ -1456,6 +1456,11 @@ fn scale_factor(v: &str) -> Option<f32> {
 
 /// Parses one utility.
 pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
+    if let Some(value) = utility.strip_prefix("[font-feature-settings:") {
+        let value = value.strip_suffix(']')?;
+        let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
+        return one(arb(K::FontFeatureSettings, &decoded)?);
+    }
     if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
         let normalized = rem_lengths(utility, theme.rem);
         if normalized != utility {
@@ -2482,6 +2487,10 @@ static PREFIXES: &[(&str, Handler)] = &[
     ("auto-cols", |_, v, n| auto_tracks(K::GridAutoColumns, v, n)),
     ("auto-rows", |_, v, n| auto_tracks(K::GridAutoRows, v, n)),
     // Typography.
+    ("font-features", |_, v, _| {
+        let a = arbitrary(v)?;
+        one(arb(K::FontFeatureSettings, &a)?)
+    }),
     ("font", |t, v, _| {
         if let Some(w) = t.weights.get(v) {
             return one(setn(K::FontWeight, *w as f32));

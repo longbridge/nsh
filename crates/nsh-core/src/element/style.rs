@@ -3974,6 +3974,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Explicit OpenType feature settings (an empty list resets inheritance).
+    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
+        self.style().value(
+            StyleKey::FontFeatureSettings,
+            PropertyValue::FontFeatureSettings(Some(settings)),
+        );
+        self
+    }
+
     /// Italic text.
     fn italic(mut self) -> Self {
         self.style()

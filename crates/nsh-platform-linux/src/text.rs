@@ -1501,13 +1501,17 @@ impl TextEngine for PangoTextEngine {
                 let (ascent, descent) = self.natural_metrics(context, &desc);
                 natural.push((start, end, ascent, descent));
             }
-            if style.font_variant.0 != 0 {
-                let features: Vec<String> = style
-                    .font_variant
-                    .tags()
-                    .map(|t| format!("{t}=1"))
-                    .collect();
-                insert(pango::AttrFontFeatures::new(&features.join(",")).into());
+            use std::fmt::Write;
+            let mut features = String::new();
+            for (tag, value) in style.font_feature_settings.effective(style.font_variant) {
+                if !features.is_empty() {
+                    features.push(',');
+                }
+                let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+                let _ = write!(features, "{tag}={value}");
+            }
+            if !features.is_empty() {
+                insert(pango::AttrFontFeatures::new(&features).into());
             }
         }
         let mut attachments = Vec::with_capacity(text.attachments.len());
@@ -3576,6 +3580,31 @@ mod tests {
             t.push(s, *style);
         }
         t
+    }
+
+    #[test]
+    fn font_features_change_measured_width() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        engine
+            .register_font(include_bytes!(
+                "../../../examples/gallery/fonts/Pacifico-Regular.ttf"
+            ))
+            .unwrap();
+        let width = |features| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("Pacifico")),
+                font_size: Points(40.0),
+                font_feature_settings: nsh_core::FontFeatureSettings::parse(features).unwrap(),
+                ..Default::default()
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("1111", style)])), None)
+                .width
+        };
+        let normal = width("normal");
+        assert!(width("'sups' 1") > normal);
+        assert_eq!(width("'sups' 0"), normal);
+        assert_eq!(width("normal"), normal);
     }
 
     /// A wrapped layout kept across a width change (its lines break the

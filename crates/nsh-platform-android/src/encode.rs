@@ -1877,7 +1877,10 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     // its text scrolled (a bar of the app's follows it).
     e.bool(c.scrollbar_visible);
     e.bool(c.report_scroll);
-    e.int(s.font_variant.0 as i32);
+    match crate::text::font_features(s) {
+        Some(features) => e.string(features),
+        None => e.int(-1),
+    }
 }
 
 // --- Canvas drawings (`CanvasPainter.java`) ---------------------------------
@@ -2512,7 +2515,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_carry_text_layout_align_letter_spacing_and_font_variant() {
+    fn inputs_carry_text_layout_align_letter_spacing_and_font_features() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
         let config = InputConfig {
@@ -2523,8 +2526,8 @@ mod tests {
             },
             ..InputConfig::default()
         };
-        let ints_for = |cfg: InputConfig| {
-            let encoded = encode(
+        let encode_for = |cfg: InputConfig| {
+            encode(
                 MountBatch {
                     items: vec![MountItem::Input {
                         id: 5,
@@ -2532,8 +2535,10 @@ mod tests {
                     }],
                 },
                 0,
-            );
-            encoded
+            )
+        };
+        let ints_for = |cfg: InputConfig| {
+            encode_for(cfg)
                 .bytes
                 .as_chunks::<4>()
                 .0
@@ -2561,16 +2566,25 @@ mod tests {
 
         let with_variant = ints_for(config.clone());
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
-        assert_eq!(
-            *with_variant.last().unwrap(),
-            (FontVariant::TABULAR_NUMS | FontVariant::SMALL_CAPS) as i32
+        let encoded = encode_for(config.clone());
+        assert!(
+            matches!(&encoded.objects[*with_variant.last().unwrap() as usize],
+            Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
 
-        let mut reset = config;
+        let mut explicit = config.clone();
+        explicit.style.font_feature_settings =
+            nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
+        let index = *ints_for(explicit.clone()).last().unwrap() as usize;
+        assert!(matches!(&encode_for(explicit.clone()).objects[index],
+            Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
+
+        let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
         reset.style.font_variant = FontVariant(0);
+        reset.style.font_feature_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(*reset_ints.last().unwrap(), 0);
+        assert_eq!(*reset_ints.last().unwrap(), -1);
     }
 }

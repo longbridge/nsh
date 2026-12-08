@@ -42,12 +42,17 @@ mod wrap;
 /// The placeholder character of an inline attachment.
 const OBJECT: char = '\u{fffc}';
 
-/// What a measured width is keyed by: font, `font-variant-numeric`, text.
-type WidthKey = (Arc<str>, Option<Arc<str>>, String);
+/// What a measured width is keyed by: font, numeric variant, explicit features, text.
+type WidthKey = (
+    Arc<str>,
+    Option<Arc<str>>,
+    nsh_core::FontFeatureSettings,
+    String,
+);
 
 #[derive(Default)]
 pub(crate) struct WebTextEngine {
-    /// Width of `(font, font-variant-numeric, text)`.
+    /// Width of `(font, numeric variant, explicit features, text)`.
     widths: RefCell<FxHashMap<WidthKey, f32>>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
@@ -83,28 +88,47 @@ impl WebTextEngine {
     }
 
     /// The width of `text` in a run style's font and numeric variant.
-    fn width(&self, font: &Arc<str>, numeric: Option<&Arc<str>>, text: &str) -> f32 {
+    fn width(
+        &self,
+        font: &Arc<str>,
+        numeric: Option<&Arc<str>>,
+        features: nsh_core::FontFeatureSettings,
+        text: &str,
+    ) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         // A figure is measured by its characters and pairs, each once: a
         // live value lays the page out for no new one, and its strings, new
         // on every update, stay out of the cache.
-        if text.chars().nth(1).is_some() && measured_by_char(text) {
-            return figure_width(text, |part| self.measured(font, numeric, part));
+        if features == Default::default() && text.chars().nth(1).is_some() && measured_by_char(text)
+        {
+            return figure_width(text, |part| self.measured(font, numeric, features, part));
         }
-        self.measured(font, numeric, text)
+        self.measured(font, numeric, features, text)
     }
 
     /// The width of `text` measured whole, cached.
-    fn measured(&self, font: &Arc<str>, numeric: Option<&Arc<str>>, text: &str) -> f32 {
-        let key = (font.clone(), numeric.cloned(), text.to_owned());
+    fn measured(
+        &self,
+        font: &Arc<str>,
+        numeric: Option<&Arc<str>>,
+        features: nsh_core::FontFeatureSettings,
+        text: &str,
+    ) -> f32 {
+        let key = (font.clone(), numeric.cloned(), features, text.to_owned());
         if let Some(&w) = self.widths.borrow().get(&key) {
             return w;
         }
-        let w = match numeric {
-            Some(numeric) => ffi::measure_numeric_text(font, numeric, text),
-            None => ffi::measure_text(font, text),
+        let w = if numeric.is_some() || features != Default::default() {
+            ffi::measure_numeric_text(
+                font,
+                numeric.map_or("normal", |n| n.as_ref()),
+                features.css(),
+                text,
+            )
+        } else {
+            ffi::measure_text(font, text)
         };
         let mut widths = self.widths.borrow_mut();
         // Bounded: a long-running app measures many distinct strings.
@@ -116,7 +140,12 @@ impl WebTextEngine {
     }
 
     fn run_width(&self, run: &RunStyle, text: &str) -> f32 {
-        let advance = self.width(&run.font, run.numeric.as_ref(), text);
+        let advance = self.width(
+            &run.font,
+            run.numeric.as_ref(),
+            run.style.font_feature_settings,
+            text,
+        );
         if text.is_empty() || run.style.letter_spacing.0 == 0.0 {
             advance
         } else {
@@ -194,6 +223,7 @@ impl WebTextEngine {
                     ffi::text_cluster_boxes(
                         &run.font,
                         run.numeric.as_deref().unwrap_or(""),
+                        run.style.font_feature_settings.css(),
                         run.style.letter_spacing.0,
                         &drawn.text,
                         drawn.rtl,
@@ -1874,7 +1904,7 @@ impl TextEngine for WebTextEngine {
 pub(crate) fn canvas_width(font: &nsh_core::canvas::CanvasFont, text: &str) -> f32 {
     let css = crate::canvas::font(font);
     match css::font_variant_numeric(font.variant) {
-        Some(numeric) => ffi::measure_numeric_text(&css, &numeric, text),
+        Some(numeric) => ffi::measure_numeric_text(&css, &numeric, "normal", text),
         None => ffi::measure_text(&css, text),
     }
 }

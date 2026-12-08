@@ -16,6 +16,7 @@ struct FakeEngine {
     layouts: Cell<u32>,
     /// [`TextEngine::draws_colors_from_text`].
     colors_at_draw: bool,
+    native_input: Cell<bool>,
 }
 
 /// A text engine that records the options its text blocks ask for
@@ -78,6 +79,10 @@ impl TextEngine for FakeEngine {
 
     fn draws_colors_from_text(&self) -> bool {
         self.colors_at_draw
+    }
+
+    fn supports_input_font_features(&self) -> bool {
+        !self.native_input.get()
     }
 
     fn layout(&self, (chars, attachments): &(usize, Vec<u32>), _: Size<Points>) -> TextLayout {
@@ -6867,6 +6872,72 @@ fn input_measures_its_placeholder_and_reports_its_content_box() {
 }
 
 #[test]
+fn input_font_features_follow_the_native_editor_capability() {
+    let features = crate::FontFeatureSettings::parse("'pnum' 1").unwrap();
+    for native in [false, true] {
+        let mut c = input_core();
+        c.text_engine.native_input.set(native);
+        c.apply(style_op(
+            2,
+            &[
+                ("fontFeatureSettings", StyleValue::Str("'pnum' 1")),
+                ("fontVariant", StyleValue::Str("tabular-nums")),
+            ],
+        ))
+        .unwrap();
+        let batch = c.commit().unwrap();
+        assert!(batch.items.iter().any(|i| matches!(i,
+            MountItem::Input { id: 2, config } if config.style.font_feature_settings == features)));
+        let key = c.key(2).unwrap();
+        let layout = c.nodes[key as usize].layout.unwrap();
+        let body_features = if native { Default::default() } else { features };
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.spans[0].style.font_feature_settings, features);
+        assert_eq!(
+            cx.field.as_ref().unwrap().text.spans[0]
+                .style
+                .font_feature_settings,
+            body_features
+        );
+        // The same characters as the placeholder, now entered or composed.
+        c.input_changed(2, "Name", 1);
+        c.commit();
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.spans[0].style.font_feature_settings, body_features);
+        assert!(
+            cx.text.spans[0]
+                .style
+                .font_variant
+                .has(crate::FontVariant::TABULAR_NUMS)
+        );
+        c.input_composing(2, Some("Composing"));
+        c.commit();
+        assert_eq!(
+            c.text_cx(layout).text.spans[0].style.font_feature_settings,
+            body_features
+        );
+        // Clearing the value restores the authored features on the placeholder.
+        c.input_composing(2, None);
+        c.input_changed(2, "", 2);
+        c.commit();
+        assert_eq!(
+            c.text_cx(layout).text.spans[0].style.font_feature_settings,
+            features
+        );
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Placeholder("".into()),
+        })
+        .unwrap();
+        c.commit();
+        assert_eq!(
+            c.text_cx(layout).text.spans[0].style.font_feature_settings,
+            body_features
+        );
+    }
+}
+
+#[test]
 fn input_out_of_the_layout_has_no_content_box() {
     // `display: none` around an input leaves it no box, and a platform that
     // does not clip a view's children to it (a browser) would draw its
@@ -7326,7 +7397,7 @@ fn multiline_inputs_measure_long_runs_in_pieces() {
     .unwrap();
     c.commit();
     let key = c.key(2).unwrap();
-    let measured = |c: &Core<FakeEngine>, content: &str| c.input_text(key, content).text;
+    let measured = |c: &Core<FakeEngine>, content: &str| c.input_text(key, content, false).text;
     // A run without white space as long as minified JSON or Base64 is
     // measured with a line break after every 1024 characters (platform
     // line breakers take quadratic time on one long run)...
@@ -11653,6 +11724,55 @@ fn text_inherits_from_views_and_classes_set_props() {
     c.apply(class_op(2, "text-black text-lg")).unwrap();
     let batch = c.commit().unwrap();
     assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color(0x0000_00ff))));
+}
+
+#[test]
+fn font_feature_settings_are_available_on_mounted_text() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "font-features-['ss01'_2,'liga'_off]");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            style_op(3, &[("fontVariant", StyleValue::Str("lining-nums"))]),
+            Op::CreateText {
+                id: 4,
+                text: "Lining figures".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id: 3, text, .. } => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    let style = &text.spans[0].style;
+    assert!(style.font_variant.has(crate::FontVariant::LINING_NUMS));
+    assert_eq!(style.font_feature_settings.css(), "\"liga\" 0, \"ss01\" 2");
+    c.apply(style_op(
+        3,
+        &[("fontFeatureSettings", StyleValue::Str("normal"))],
+    ))
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.font_feature_settings == Default::default())));
 }
 
 #[test]
@@ -40058,7 +40178,8 @@ fn perspective_gives_children_depth_from_the_center() {
     assert_eq!(steps(&batch, 3).unwrap(), [(T::RotateY, 45.0)]);
 }
 
-/// Each character half its font size wide, one line: lengths in `ch`.
+/// Each character half its font size wide (or the full size for tabular
+/// figures), one line: lengths in `ch`.
 struct SizedEngine;
 
 impl TextEngine for SizedEngine {
@@ -40067,7 +40188,15 @@ impl TextEngine for SizedEngine {
     fn prepare(&self, text: &AttributedText) -> f32 {
         text.spans
             .iter()
-            .map(|s| (s.end - s.start) as f32 * s.style.font_size.0 / 2.0)
+            .map(|s| {
+                let tabular = s
+                    .style
+                    .font_feature_settings
+                    .effective(s.style.font_variant)
+                    .any(|(tag, value)| tag == *b"tnum" && value != 0);
+                let advance = if tabular { 1.0 } else { 0.5 };
+                (s.end - s.start) as f32 * s.style.font_size.0 * advance
+            })
             .sum()
     }
 
@@ -40130,6 +40259,19 @@ fn prose_is_65ch_of_the_font() {
     c.apply(class_op(2, "text-[16px]")).unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(width(&batch, 3), Some(520.0));
+    // The same family, size, weight and slant can have another zero advance
+    // when OpenType features change, including features inherited from a view.
+    c.apply(class_op(2, "text-[16px] font-features-['tnum']"))
+        .unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(3).unwrap().frame.size.width, px(1040.0));
+    c.apply(class_op(2, "text-[16px] font-features-[normal]"))
+        .unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(3).unwrap().frame.size.width, px(520.0));
+    c.apply(class_op(2, "text-[16px] tabular-nums")).unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(3).unwrap().frame.size.width, px(1040.0));
 }
 
 #[test]
