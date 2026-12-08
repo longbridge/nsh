@@ -104,6 +104,51 @@ fn start(root: Root) -> Headless {
     app
 }
 
+/// A menu with a list of three rows, each counting in `gone:` when what it
+/// made goes; `x` takes the list away.
+#[component]
+fn RemovedRows() -> impl IntoElement {
+    let show = signal(true);
+    let gone = signal(0u32);
+    on_key("x", move |_| show.set(false));
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("open")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Open")),
+                )
+                .child(when(show, move || {
+                    menu_list()
+                        .count(3)
+                        .render_item(move |e: &MenuListEntry| {
+                            cleanup(move || gone.update(|n| *n += 1));
+                            menu_item()
+                                .child(view().h(px(30.0)).child(text(format!("Row {}", e.index))))
+                        })
+                        .w(px(200.0))
+                        .h(px(150.0))
+                })),
+        )
+        .child(text(move || format!("gone:{}", gone.get())))
+}
+
+/// What a list's rows made goes with the list, the renderer going with it.
+#[test]
+fn what_the_rows_of_a_removed_list_made_goes_with_it() {
+    let mut app = start(nsh_testing::windowed_root::<RemovedRows>());
+    app.press("id:open").unwrap();
+    app.wait_for("Row 2").unwrap();
+    assert!(app.shows("gone:0"), "nothing went while the rows show");
+    app.press_key("x").unwrap();
+    app.wait_for("text:gone:3").unwrap();
+}
+
 /// Opens the menu with a press (no item focused), presses `keys` one by
 /// one, then chooses the focused item with `choose`; the text says what
 /// was chosen.
