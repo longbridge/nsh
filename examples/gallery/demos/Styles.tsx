@@ -199,7 +199,7 @@ function LiquidGlass() {
           style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, objectFit: "cover" }}
         />
         <View style={{ flex: 1, flexDirection: "row", padding: 16, gap: 16 }}>
-          <GlassColumn heading={() => "Default"} prefix="default" label="Default" symbol="+" isInteractive={() => false} />
+          <GlassColumn heading={() => "Default"} prefix="default" label="Default" symbol="☆" isInteractive={() => false} />
           <GlassColumn
             heading={() => (interactive() ? "Interactive" : "Interactive (off)")}
             prefix="interactive"
