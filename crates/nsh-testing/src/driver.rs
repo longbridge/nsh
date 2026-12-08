@@ -40,7 +40,8 @@ pub(crate) trait Driver: Send {
     ) -> Result<(), String>;
     /// An input method composes `text` in the input `selector` names.
     fn compose(&mut self, selector: &str, text: &str) -> Result<(), String>;
-    /// Drops local files (`file:` URLs) on what `selector` names.
+    /// Drops local files (`file:` URLs) or web links (`http:`, `https:`)
+    /// on what `selector` names.
     fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
         let _ = (selector, uris);
         Err("`dropFiles` runs headless, on Linux and on macOS for now".into())

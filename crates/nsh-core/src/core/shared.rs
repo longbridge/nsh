@@ -689,7 +689,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Where `key`'s frame lies in the window, its viewports not cutting
     /// it (the coordinates its children are placed in).
-    fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
+    pub(super) fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, false)
     }
 

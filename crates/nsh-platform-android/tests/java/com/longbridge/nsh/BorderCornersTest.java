@@ -56,6 +56,7 @@ public final class BorderCornersTest extends android.app.Instrumentation {
         failed += run("equal widths keep diagonal joins between different colors", BorderCornersTest::equalWidths);
         failed += run("a side without width leaves its corners' arcs to its neighbours", BorderCornersTest::noWidthSide);
         failed += run("thick and thin sides keep to their own parts", BorderCornersTest::thickAndThin);
+        failed += run("only a standalone gradient is a single decoration", BorderCornersTest::singleGradient);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
         result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
@@ -152,5 +153,21 @@ public final class BorderCornersTest extends android.app.Instrumentation {
                 new float[] {16, 16, 16, 16});
         return all(expect(b, 100, 4, RED), expect(b, 100, 35, GREEN), expect(b, 0, 20, BLUE), expect(b, 199, 20, BLUE),
                 expect(b, 100, 20, NONE));
+    }
+
+    private static String singleGradient() {
+        Decor decor = new Decor();
+        Decor.Gradient gradient = new Decor.Gradient();
+        decor.gradients = new Decor.Gradient[] {gradient};
+        if (!decor.hasSingleDecoration()) return "a standalone gradient needs a layer";
+        decor.fill = RED;
+        if (decor.hasSingleDecoration()) return "a gradient over a fill skips the layer";
+        decor.fill = NONE;
+        java.util.Arrays.fill(decor.borderWidths, 3);
+        java.util.Arrays.fill(decor.borderColors, BLUE);
+        if (decor.hasSingleDecoration()) return "a gradient under a border skips the layer";
+        java.util.Arrays.fill(decor.borderWidths, 0);
+        decor.gradients = new Decor.Gradient[] {gradient, gradient};
+        return decor.hasSingleDecoration() ? "two gradients skip the layer" : null;
     }
 }
