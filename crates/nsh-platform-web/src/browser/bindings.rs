@@ -433,6 +433,15 @@ impl JsHost for Bindings {
     fn node_value(&self, node: u32) -> JsRaw {
         raw(invoke(15, node, 0, 0, 0.0) as u32)
     }
+    fn animated_value(&self, value: JsRaw) -> Option<nsh_core::animation::NodeId> {
+        let v = Value::borrowed(id(value));
+        let node = v.get("__av").ok()?.as_number()?;
+        if !node.is_finite() || node <= 0.0 || node.fract() != 0.0 || node > u32::MAX as f64 {
+            return None;
+        }
+        let set = v.get("set").ok()?;
+        (invoke(0, set.0, 0, 0, 0.0) as u32 == 6).then_some(node as u32)
+    }
     fn instance(&self, value: JsRaw) -> Option<Rc<dyn ClassInstance>> {
         let index = invoke(29, id(value), 0, 0, 0.0) as u32;
         self.instances
