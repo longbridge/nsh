@@ -16,6 +16,7 @@ struct FakeEngine {
     layouts: Cell<u32>,
     /// [`TextEngine::draws_colors_from_text`].
     colors_at_draw: bool,
+    native_input: Cell<bool>,
 }
 
 /// A text engine that records the options its text blocks ask for
@@ -78,6 +79,10 @@ impl TextEngine for FakeEngine {
 
     fn draws_colors_from_text(&self) -> bool {
         self.colors_at_draw
+    }
+
+    fn supports_input_font_features(&self) -> bool {
+        !self.native_input.get()
     }
 
     fn layout(&self, (chars, attachments): &(usize, Vec<u32>), _: Size<Points>) -> TextLayout {
@@ -6867,6 +6872,72 @@ fn input_measures_its_placeholder_and_reports_its_content_box() {
 }
 
 #[test]
+fn input_font_features_follow_the_native_editor_capability() {
+    let features = crate::FontFeatureSettings::parse("'pnum' 1").unwrap();
+    for native in [false, true] {
+        let mut c = input_core();
+        c.text_engine.native_input.set(native);
+        c.apply(style_op(
+            2,
+            &[
+                ("fontFeatureSettings", StyleValue::Str("'pnum' 1")),
+                ("fontVariant", StyleValue::Str("tabular-nums")),
+            ],
+        ))
+        .unwrap();
+        let batch = c.commit().unwrap();
+        assert!(batch.items.iter().any(|i| matches!(i,
+            MountItem::Input { id: 2, config } if config.style.font_feature_settings == features)));
+        let key = c.key(2).unwrap();
+        let layout = c.nodes[key as usize].layout.unwrap();
+        let body_features = if native { Default::default() } else { features };
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.spans[0].style.font_feature_settings, features);
+        assert_eq!(
+            cx.field.as_ref().unwrap().text.spans[0]
+                .style
+                .font_feature_settings,
+            body_features
+        );
+        // The same characters as the placeholder, now entered or composed.
+        c.input_changed(2, "Name", 1);
+        c.commit();
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.spans[0].style.font_feature_settings, body_features);
+        assert!(
+            cx.text.spans[0]
+                .style
+                .font_variant
+                .has(crate::FontVariant::TABULAR_NUMS)
+        );
+        c.input_composing(2, Some("Composing"));
+        c.commit();
+        assert_eq!(
+            c.text_cx(layout).text.spans[0].style.font_feature_settings,
+            body_features
+        );
+        // Clearing the value restores the authored features on the placeholder.
+        c.input_composing(2, None);
+        c.input_changed(2, "", 2);
+        c.commit();
+        assert_eq!(
+            c.text_cx(layout).text.spans[0].style.font_feature_settings,
+            features
+        );
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Placeholder("".into()),
+        })
+        .unwrap();
+        c.commit();
+        assert_eq!(
+            c.text_cx(layout).text.spans[0].style.font_feature_settings,
+            body_features
+        );
+    }
+}
+
+#[test]
 fn input_out_of_the_layout_has_no_content_box() {
     // `display: none` around an input leaves it no box, and a platform that
     // does not clip a view's children to it (a browser) would draw its
@@ -7326,7 +7397,7 @@ fn multiline_inputs_measure_long_runs_in_pieces() {
     .unwrap();
     c.commit();
     let key = c.key(2).unwrap();
-    let measured = |c: &Core<FakeEngine>, content: &str| c.input_text(key, content).text;
+    let measured = |c: &Core<FakeEngine>, content: &str| c.input_text(key, content, false).text;
     // A run without white space as long as minified JSON or Base64 is
     // measured with a line break after every 1024 characters (platform
     // line breakers take quadratic time on one long run)...
@@ -8112,7 +8183,7 @@ fn relations_in(batch: &MountBatch, id: NodeId) -> Option<(Option<NodeId>, Optio
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::ViewProps { id: at, props } if *at == id => Some((
             props.accessibility.active_descendant,
-            props.accessibility.controls,
+            props.accessibility.controls.first().copied(),
         )),
         _ => None,
     })
@@ -8152,9 +8223,9 @@ fn accessibility_relations_name_other_views() {
             active(Some(6)),
             Op::SetProp {
                 id: 2,
-                prop: Prop::Accessibility(AccessibilityProp::Controls(Some(
+                prop: Prop::Accessibility(AccessibilityProp::Controls(vec![
                     ElementTarget::of_node(4),
-                ))),
+                ])),
             },
         ],
     );
@@ -8200,13 +8271,435 @@ fn accessibility_relations_name_other_views() {
             active(None),
             Op::SetProp {
                 id: 2,
-                prop: Prop::Accessibility(AccessibilityProp::Controls(None)),
+                prop: Prop::Accessibility(AccessibilityProp::Controls(Vec::new())),
             },
         ],
     );
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((None, None)));
     assert!(c.relators.is_empty());
+}
+
+fn controls_op(id: NodeId, targets: &[NodeId]) -> Op {
+    let t = targets
+        .iter()
+        .copied()
+        .map(crate::element::ElementTarget::of_node)
+        .collect();
+    Op::SetProp {
+        id,
+        prop: Prop::Accessibility(AccessibilityProp::Controls(t)),
+    }
+}
+
+fn a11y_in(batch: &MountBatch, id: NodeId) -> Option<&crate::Accessibility> {
+    batch.items.iter().rev().find_map(|item| match item {
+        MountItem::ViewProps { id: at, props } if *at == id => Some(&props.accessibility),
+        _ => None,
+    })
+}
+
+fn add_root_node(id: NodeId, tag: Tag) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+#[test]
+fn disclosure_controls_follow_only_the_mounted_direct_rows() {
+    let mut c = core();
+    let (projects, design, docs) = (2, 4, 6);
+    let ctrls = |b: &MountBatch| a11y_in(b, projects).map(|a| a.controls.clone());
+    let run = |c: &mut Core<FakeEngine>, op| {
+        apply(c, vec![op]);
+        c.commit().unwrap()
+    };
+    views(&mut c, &[(projects, ROOT_ID, ""), (docs, ROOT_ID, "")]);
+    assert_eq!(
+        ctrls(&run(&mut c, controls_op(projects, &[design, docs, docs]))),
+        Some(vec![docs])
+    );
+
+    views(&mut c, &[(design, ROOT_ID, "")]);
+    let expanded = c.commit().unwrap();
+    assert_eq!(ctrls(&expanded), Some(vec![design, docs]));
+    let set_id = Op::SetProp {
+        id: docs,
+        prop: Prop::TestId(Some("Docs".into())),
+    };
+    assert_eq!(ctrls(&run(&mut c, set_id)), None);
+
+    let rm = Op::Remove {
+        parent: ROOT_ID,
+        child: docs,
+    };
+    assert_eq!(
+        (ctrls(&run(&mut c, rm)), ctrls(&expanded)),
+        (Some(vec![design]), Some(vec![design, docs]))
+    );
+    let ins = Op::Insert {
+        parent: ROOT_ID,
+        child: docs,
+        before: None,
+    };
+    assert_eq!(ctrls(&run(&mut c, ins)), Some(vec![design, docs]));
+
+    for next in [&[docs, design][..], &[design], &[]] {
+        assert_eq!(
+            ctrls(&run(&mut c, controls_op(projects, next))),
+            Some(next.to_vec())
+        );
+    }
+}
+
+#[test]
+fn controls_follow_scroll_culled_and_reclaimed_views() {
+    let mut c = core();
+    let (scroll, wrapper, ctrl, near_row, far_row) = (2, 4, 6, 10, 88);
+    views(&mut c, &[(ctrl, ROOT_ID, "")]);
+    let mut ops = add_root_node(scroll, Tag::Scroll);
+    ops.push(style_op(scroll, &[("height", StyleValue::Number(100.0))]));
+    ops.extend(child_view(wrapper, scroll, 2000.0, &[]));
+    for i in 0..40u32 {
+        ops.extend(child_view(10 + 2 * i, wrapper, 50.0, &[]));
+    }
+    ops.push(controls_op(ctrl, &[near_row, far_row]));
+    apply(&mut c, ops);
+
+    let first = c.commit().unwrap();
+    assert!(created_in(&first).contains(&near_row) && !created_in(&first).contains(&far_row));
+    assert_eq!(
+        a11y_in(&first, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[near_row][..])
+    );
+
+    for (y, gone, want) in [(1900.0, near_row, &[far_row][..]), (950.0, far_row, &[])] {
+        c.set_scroll_offset(scroll, point(Points::ZERO, Points(y)), 0);
+        let b = c.commit().unwrap();
+        assert!(
+            b.items
+                .iter()
+                .any(|i| matches!(i, MountItem::Delete { id } if *id == gone))
+        );
+        assert_eq!(a11y_in(&b, ctrl).map(|a| a.controls.as_slice()), Some(want));
+    }
+}
+
+#[test]
+fn controls_clear_when_mounted_target_moves_into_culled_ancestor() {
+    let mut c = core();
+    let (scroll, spacer, far_box, ctrl, near_row, panel) = (2, 4, 6, 8, 10, 12);
+    views(
+        &mut c,
+        &[
+            (ctrl, ROOT_ID, ""),
+            (near_row, ROOT_ID, ""),
+            (panel, ROOT_ID, ""),
+        ],
+    );
+    let mut ops = add_root_node(scroll, Tag::Scroll);
+    ops.push(style_op(scroll, &[("height", StyleValue::Number(100.0))]));
+    ops.extend(child_view(spacer, scroll, 2000.0, &[]));
+    ops.extend(child_view(far_box, scroll, 50.0, &[]));
+    ops.push(controls_op(ctrl, &[panel, near_row]));
+    apply(&mut c, ops);
+
+    let first = c.commit().unwrap();
+    assert!(created_in(&first).contains(&panel) && !created_in(&first).contains(&far_box));
+    assert_eq!(
+        a11y_in(&first, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[panel, near_row][..])
+    );
+
+    // Move already-mounted `panel` into offscreen uncreated `far_box`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: far_box,
+            child: panel,
+            before: None,
+        }],
+    );
+    let moved = c.commit().unwrap();
+    assert!(
+        moved
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == panel))
+    );
+    assert!(
+        !moved
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { child, .. } if *child == panel))
+    );
+    assert_eq!(
+        a11y_in(&moved, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[near_row][..])
+    );
+
+    // Scrolling `far_box` into view creates it, remounts `panel`, and restores controls.
+    c.set_scroll_offset(scroll, point(Points::ZERO, Points(2000.0)), 0);
+    let shown = c.commit().unwrap();
+    assert!(created_in(&shown).contains(&far_box));
+    assert!(
+        shown
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { parent, child, .. } if *parent == far_box && *child == panel))
+    );
+    assert_eq!(
+        a11y_in(&shown, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[panel, near_row][..])
+    );
+}
+
+#[test]
+fn controls_dedup_and_unrelated_commits_leave_relations_clean() {
+    let mut c = core();
+    let (ctrl, other) = (2, 4);
+    let mut list = vec![(ctrl, ROOT_ID, ""), (other, ROOT_ID, "")];
+    let rows: Vec<NodeId> = (0..128u32).map(|i| 10 + 2 * i).collect();
+    for &r in &rows {
+        list.push((r, ROOT_ID, ""));
+    }
+    views(&mut c, &list);
+    // Repeat every row twice to exercise order-preserving deduplication.
+    let mut duped = rows.clone();
+    duped.extend(rows.iter().rev().copied());
+    apply(&mut c, vec![controls_op(ctrl, &duped)]);
+    let first = c.commit().unwrap();
+    assert_eq!(
+        a11y_in(&first, ctrl).map(|a| a.controls.as_slice()),
+        Some(rows.as_slice())
+    );
+
+    // An unrelated prop change does not re-emit ctrl's props.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: other,
+            prop: Prop::TestId(Some("other".into())),
+        }],
+    );
+    let second = c.commit().unwrap();
+    assert_eq!(a11y_in(&second, ctrl), None);
+}
+
+#[test]
+fn controls_exclude_parked_list_cells_and_unmounted_overlay_or_fixed_targets() {
+    use crate::OverlayProp as O;
+    let check = |b: &MountBatch, id, ctrls: &[NodeId]| {
+        let a = a11y_in(b, id).expect("ViewProps");
+        assert_eq!(a.controls.as_slice(), ctrls);
+    };
+
+    let mut c = core();
+    thousand_rows(&mut c);
+    let (ctrl, r0, r3) = (50, 900, 902);
+    views(&mut c, &[(ctrl, ROOT_ID, "")]);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 25);
+    c.commit();
+    views(&mut c, &[(r0, cells[0], ""), (r3, cells[3], "")]);
+    apply(&mut c, vec![controls_op(ctrl, &[r0, r3])]);
+    check(&c.commit().unwrap(), ctrl, &[r0, r3]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Count(3),
+        }],
+    );
+    check(&c.commit().unwrap(), ctrl, &[r0]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Count(1000),
+        }],
+    );
+    c.commit();
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 22);
+    check(&c.commit().unwrap(), ctrl, &[r0, r3]);
+    let cell0_key = c.key(cells[0]).unwrap();
+    c.set_left_behind(cell0_key, true);
+    check(&c.commit().unwrap(), ctrl, &[r3]);
+    assert!(c.commit().is_none());
+
+    let mut c = core();
+    let (ctrl, overlay, panel, section, fixed) = (2, 4, 6, 8, 10);
+    views(
+        &mut c,
+        &[
+            (ctrl, ROOT_ID, ""),
+            (section, ROOT_ID, ""),
+            (fixed, section, ""),
+        ],
+    );
+    let mut ops = add_root_node(overlay, Tag::Overlay);
+    ops.extend([
+        overlay_prop(
+            overlay,
+            O::Hint(Some(std::time::Duration::from_millis(300))),
+        ),
+        overlay_prop(overlay, O::Open(Some(true))),
+        style_op(fixed, &[("position", StyleValue::Str("fixed"))]),
+    ]);
+    apply(&mut c, ops);
+    views(&mut c, &[(panel, overlay, "")]);
+    apply(&mut c, vec![controls_op(ctrl, &[panel, fixed])]);
+    check(&c.commit().unwrap(), ctrl, &[panel, fixed]);
+    for (open, disp, ctrls) in [
+        (false, "none", &[][..]),
+        (true, "flex", &[panel, fixed][..]),
+    ] {
+        apply(
+            &mut c,
+            vec![
+                overlay_prop(overlay, O::Open(Some(open))),
+                style_op(section, &[("display", StyleValue::Str(disp))]),
+            ],
+        );
+        check(&c.commit().unwrap(), ctrl, ctrls);
+    }
+    assert!(c.commit().is_none());
+}
+
+#[test]
+fn controls_exclude_held_modals_under_display_none() {
+    let check = |batch: &MountBatch, id: NodeId, want: &[NodeId]| {
+        let got = batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ViewProps { id: v, props } if *v == id => {
+                Some(props.accessibility.controls.as_slice())
+            }
+            _ => None,
+        });
+        assert_eq!(got, Some(want));
+    };
+
+    // Initially hidden modal is held without Insert and excluded from controls.
+    let mut c = core();
+    let (ctrl, section, modal, panel) = (2, 4, 6, 8);
+    views(&mut c, &[(ctrl, ROOT_ID, ""), (section, ROOT_ID, "")]);
+    apply(
+        &mut c,
+        vec![
+            style_op(section, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: modal,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: section,
+                child: modal,
+                before: None,
+            },
+        ],
+    );
+    views(&mut c, &[(panel, modal, "")]);
+    apply(&mut c, vec![controls_op(ctrl, &[modal, panel])]);
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Insert { child, .. } if *child == modal))
+    );
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewProps { id, .. } if *id == ctrl)),
+        "initially held modal must not emit ViewProps with controls on controller"
+    );
+    assert!(
+        c.nodes[c.key(ctrl).unwrap() as usize]
+            .props
+            .as_ref()
+            .is_none_or(|p| p.accessibility.controls.is_empty())
+    );
+
+    // Showing the section inserts the modal and exposes both targets; hiding it
+    // removes the modal natively and clears controls again.
+    for (disp, want) in [
+        ("flex", &[modal, panel][..]),
+        ("none", &[][..]),
+        ("flex", &[modal, panel][..]),
+    ] {
+        apply(
+            &mut c,
+            vec![style_op(section, &[("display", StyleValue::Str(disp))])],
+        );
+        check(&c.commit().unwrap(), ctrl, want);
+    }
+    assert!(c.commit().is_none());
+}
+
+#[test]
+fn controls_exclude_inline_text_spans_but_keep_inline_attachment_views() {
+    let mut c = core();
+    let (ctrl, para, span, raw, badge) = (2, 4, 6, 8, 10);
+    views(&mut c, &[(ctrl, ROOT_ID, "")]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: para,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: para,
+                before: None,
+            },
+            Op::Create {
+                id: span,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: para,
+                child: span,
+                before: None,
+            },
+            Op::CreateText {
+                id: raw,
+                text: "Label ".into(),
+            },
+            Op::Insert {
+                parent: span,
+                child: raw,
+                before: None,
+            },
+            Op::Create {
+                id: badge,
+                tag: Tag::View,
+            },
+            class_op(badge, "w-[10px] h-[10px]"),
+            Op::Insert {
+                parent: span,
+                child: badge,
+                before: None,
+            },
+            controls_op(ctrl, &[span, raw, badge]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let created = created_in(&batch);
+    assert!(created.contains(&para));
+    assert!(created.contains(&badge));
+    assert!(!created.contains(&span));
+    assert!(!created.contains(&raw));
+    assert_eq!(
+        a11y_in(&batch, ctrl).map(|a| a.controls.as_slice()),
+        Some(&[badge][..])
+    );
 }
 
 /// The description and the view `accessibilityDescribedBy` names in one
@@ -10537,6 +11030,65 @@ fn glass_tint_updates_and_removal_keeps_effects() {
 }
 
 #[test]
+fn glass_interactive_updates_and_resets_without_losing_glass() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let style = |interactive: Option<bool>| {
+        let mut props = [
+            ("backdropFilter", StyleValue::Str("blur(12px)")),
+            ("glassEffect", StyleValue::Str("regular")),
+        ];
+        if interactive == Some(true) {
+            props[1] = ("glassEffect", StyleValue::Str("regular interactive"));
+        }
+        style_op(2, &props)
+    };
+    c.apply(style(None)).unwrap();
+    let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert!(!mounted.glass_interactive);
+    assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
+
+    c.apply(style(Some(true))).unwrap();
+    let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert!(mounted.glass_interactive);
+    assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
+
+    c.apply(style(Some(false))).unwrap();
+    assert!(
+        !view_style_of(&c.commit().unwrap(), 2)
+            .unwrap()
+            .glass_interactive
+    );
+
+    c.apply(style(Some(true))).unwrap();
+    assert!(
+        view_style_of(&c.commit().unwrap(), 2)
+            .unwrap()
+            .glass_interactive
+    );
+    // Back to the plain material: no longer interactive; glass and blur stay.
+    c.apply(style(None)).unwrap();
+    let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert!(!mounted.glass_interactive);
+    assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
+    assert!(!mounted.effects.unwrap().backdrop_filters.is_empty());
+}
+
+#[test]
 fn classes_style_views_and_inline_styles_win() {
     let mut c = core();
     view_with_classes(&mut c, 2, "w-20 h-10 p-2 bg-blue-500 rounded-lg");
@@ -11653,6 +12205,55 @@ fn text_inherits_from_views_and_classes_set_props() {
     c.apply(class_op(2, "text-black text-lg")).unwrap();
     let batch = c.commit().unwrap();
     assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color(0x0000_00ff))));
+}
+
+#[test]
+fn font_feature_settings_are_available_on_mounted_text() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "font-features-['ss01'_2,'liga'_off]");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            style_op(3, &[("fontVariant", StyleValue::Str("lining-nums"))]),
+            Op::CreateText {
+                id: 4,
+                text: "Lining figures".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id: 3, text, .. } => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    let style = &text.spans[0].style;
+    assert!(style.font_variant.has(crate::FontVariant::LINING_NUMS));
+    assert_eq!(style.font_feature_settings.css(), "\"liga\" 0, \"ss01\" 2");
+    c.apply(style_op(
+        3,
+        &[("fontFeatureSettings", StyleValue::Str("normal"))],
+    ))
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.font_feature_settings == Default::default())));
 }
 
 #[test]
@@ -40058,7 +40659,8 @@ fn perspective_gives_children_depth_from_the_center() {
     assert_eq!(steps(&batch, 3).unwrap(), [(T::RotateY, 45.0)]);
 }
 
-/// Each character half its font size wide, one line: lengths in `ch`.
+/// Each character half its font size wide (or the full size for tabular
+/// figures), one line: lengths in `ch`.
 struct SizedEngine;
 
 impl TextEngine for SizedEngine {
@@ -40067,7 +40669,15 @@ impl TextEngine for SizedEngine {
     fn prepare(&self, text: &AttributedText) -> f32 {
         text.spans
             .iter()
-            .map(|s| (s.end - s.start) as f32 * s.style.font_size.0 / 2.0)
+            .map(|s| {
+                let tabular = s
+                    .style
+                    .font_feature_settings
+                    .effective(s.style.font_variant)
+                    .any(|(tag, value)| tag == *b"tnum" && value != 0);
+                let advance = if tabular { 1.0 } else { 0.5 };
+                (s.end - s.start) as f32 * s.style.font_size.0 * advance
+            })
             .sum()
     }
 
@@ -40130,6 +40740,19 @@ fn prose_is_65ch_of_the_font() {
     c.apply(class_op(2, "text-[16px]")).unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(width(&batch, 3), Some(520.0));
+    // The same family, size, weight and slant can have another zero advance
+    // when OpenType features change, including features inherited from a view.
+    c.apply(class_op(2, "text-[16px] font-features-['tnum']"))
+        .unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(3).unwrap().frame.size.width, px(1040.0));
+    c.apply(class_op(2, "text-[16px] font-features-[normal]"))
+        .unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(3).unwrap().frame.size.width, px(520.0));
+    c.apply(class_op(2, "text-[16px] tabular-nums")).unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(3).unwrap().frame.size.width, px(1040.0));
 }
 
 #[test]
@@ -43669,6 +44292,12 @@ impl crate::js::host::HostInput for J {
     fn truthy(&self) -> bool {
         !self.0.is_null()
     }
+    fn node(&self) -> Option<NodeId> {
+        self.0
+            .get("$node")
+            .and_then(|v| v.as_u64())
+            .map(|id| id as NodeId)
+    }
 }
 
 /// The JS shapes, through the host decoding.
@@ -43763,6 +44392,41 @@ fn capture_keys_decode_from_js() {
         ]))
     );
     assert!(cx.warnings.iter().any(|w| w.contains("captureKeys")));
+}
+
+#[test]
+fn accessibility_controls_decode_ignores_invalid_entries_with_warnings() {
+    use serde_json::json;
+
+    use crate::{
+        element::ElementTarget,
+        js::host::{HostCx, HostProps},
+    };
+    for (value, want, warns) in [
+        (
+            json!([{ "$node": 4 }, "bad", null, { "$node": 6 }]),
+            &[4, 6][..],
+            2,
+        ),
+        (json!(["bad", 42]), &[], 2),
+        (json!("bad"), &[], 1),
+        (json!(null), &[], 0),
+        (json!({ "$node": 8 }), &[8], 0),
+    ] {
+        let mut cx = HostCx::default();
+        let prop = <Prop as HostProps>::decode("accessibilityControls", &J(value), &mut cx);
+        let want: Vec<_> = want.iter().copied().map(ElementTarget::of_node).collect();
+        assert_eq!(
+            prop,
+            Some(Some(Prop::Accessibility(AccessibilityProp::Controls(want))))
+        );
+        assert_eq!(cx.warnings.len(), warns);
+        assert!(
+            cx.warnings
+                .iter()
+                .all(|w| w.contains("accessibilityControls"))
+        );
+    }
 }
 
 #[test]

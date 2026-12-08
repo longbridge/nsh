@@ -28,11 +28,12 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
-    RichEditorSelection, RichEditorUnreadFile,
+    RichEditorScrollOptions, RichEditorSelection, RichEditorUnreadFile,
     geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, slot_id},
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
+    render::{WINDOWED_BLOCKS, estimate_block_rect, unmounted_block_index},
     session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
     table::{TableGesture, TablePreview},
 };
@@ -84,6 +85,8 @@ const DIRECT_SLACK: f32 = 6.0;
 /// How many half-line steps a caret moving up or down probes past a gap
 /// between blocks before it takes the document's edge.
 const GAP_PROBES: usize = 64;
+/// Native scroll offsets can be rounded to a device pixel.
+const SCROLL_TOLERANCE: Points = Points(1.0);
 
 /// A rendered block: its id (kept while the block is the same block across
 /// changes), its node and the box its frame is measured in.
@@ -349,10 +352,17 @@ fn sink_context_limit() -> usize {
     if os() == Os::MacOs { 8 } else { SINK_CONTEXT }
 }
 
-/// The view's controller. Cloned into the closures that need it.
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Selection,
+    Offset(Points),
+    Position(usize, RichEditorScrollOptions),
+}
+
+/// A pending scroll shares the layout and slot measurements of the view.
 #[derive(Clone, Copy)]
 struct ScrollWait {
-    pending: bool,
+    target: Option<ScrollTarget>,
     /// Generation of the active scroll request (non-zero).
     epoch: u64,
     /// `epoch` for which an `after_answer` callback is currently queued (0 if none).
@@ -361,6 +371,8 @@ struct ScrollWait {
     measure_fallback_epoch: u64,
     /// Off-window estimated jumps issued for the active request.
     unmounted_jumps: u8,
+    /// Origin of a position request and the last destination sent to the scroll view.
+    position_scroll: Option<(Points, Points)>,
     /// Editable node-view slots whose async origin measurement is in flight.
     measuring_slots: u32,
 }
@@ -368,11 +380,12 @@ struct ScrollWait {
 impl Default for ScrollWait {
     fn default() -> Self {
         Self {
-            pending: false,
+            target: None,
             epoch: 1,
             queued_epoch: 0,
             measure_fallback_epoch: 0,
             unmounted_jumps: 0,
+            position_scroll: None,
             measuring_slots: 0,
         }
     }
@@ -387,7 +400,7 @@ impl Drop for SlotMeasure {
         let mut wait = self.0.scroll_wait.get();
         wait.measuring_slots = wait.measuring_slots.saturating_sub(1);
         self.0.scroll_wait.set(wait);
-        if wait.measuring_slots == 0 && wait.pending {
+        if wait.measuring_slots == 0 && wait.target.is_some() {
             self.0.schedule_scroll(false);
         }
     }
@@ -419,6 +432,7 @@ pub(crate) struct Rv {
     /// them (a table's cells) and texts' lines change far more often and
     /// leave it standing.
     pub(crate) doc_frames_rev: Signal<u64>,
+    doc_frames_pending: Rc<Cell<bool>>,
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
     pub(crate) focused: Signal<bool>,
@@ -470,7 +484,7 @@ pub(crate) struct Rv {
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
-    /// Pending scroll-to-selection state and in-flight slot measurement count.
+    /// Pending scrolling state and in-flight slot measurement count.
     scroll_wait: Rc<Cell<ScrollWait>>,
     /// Component owner used to schedule post-layout `after_answer` scrolls.
     scroll_owner: Owner,
@@ -527,6 +541,7 @@ impl Rv {
             deco_rev: signal(0),
             layout_rev: signal(0),
             doc_frames_rev: signal(0),
+            doc_frames_pending: Rc::default(),
             notified: signal(0),
             focused: signal(false),
             blink: signal(true),
@@ -705,7 +720,7 @@ impl Rv {
             rv.layout_rev.get();
             rv.viewport.get();
             let wait = rv.scroll_wait.get();
-            if wait.pending && wait.measuring_slots == 0 {
+            if wait.target.is_some() && wait.measuring_slots == 0 {
                 rv.schedule_scroll(false);
             }
         });
@@ -779,11 +794,7 @@ impl Rv {
             }
         }
         if state.scroll_to_selection() != old.scroll_to_selection() {
-            let mut wait = self.scroll_wait.get();
-            wait.pending = true;
-            wait.unmounted_jumps = 0;
-            self.scroll_wait.set(wait);
-            self.schedule_scroll(true);
+            self.request_scroll(ScrollTarget::Selection);
         }
         if doc_changed {
             self.cx.emit(RichEditorEvent::Change(RichEditorChange {
@@ -3754,6 +3765,79 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    /// Recompute the virtual window after the layout has delivered all of
+    /// its frames. A gap between one new frame and one from the preceding
+    /// layout can make the window and its spacers chase each other.
+    pub(super) fn document_frames_changed(&self) {
+        if self.doc_frames_pending.get()
+            || self
+                .tree
+                .borrow()
+                .children
+                .get(&DOC)
+                .is_none_or(|blocks| blocks.len() <= WINDOWED_BLOCKS)
+        {
+            return;
+        }
+        self.doc_frames_pending.set(true);
+        let pending = self.doc_frames_pending.clone();
+        let revision = self.doc_frames_rev;
+        self.scroll_owner.run(|| {
+            after_answer(move || {
+                pending.set(false);
+                revision.update(|r| *r += 1);
+            });
+        });
+    }
+
+    /// Takes the scroll view's actual metrics, including geometry-only changes.
+    pub(super) fn scroll_reported(&self, event: &ScrollEvent) {
+        let top = event.offset.y;
+        self.scrolled.set(top);
+        self.scroll_y.set(top);
+        if let Some((_, projected)) = self.scroll_wait.get().position_scroll {
+            let max = (event.content_size.height - event.size.height).max(Points::ZERO);
+            if (top - projected.clamp(Points::ZERO, max)).abs() <= SCROLL_TOLERANCE {
+                self.schedule_scroll(false);
+            }
+        }
+        if event.size != Size::default() {
+            self.cx.emit(RichEditorEvent::Scroll(
+                Point::new(Points::ZERO, top),
+                event.content_size,
+                event.size,
+            ));
+        }
+    }
+
+    pub(super) fn set_scroll_offset(&self, y: Points) {
+        if !y.0.is_finite() {
+            log::warn!("RichEditor.setScrollOffset: expected a finite vertical offset, got {y:?}");
+            return;
+        }
+        self.request_scroll(ScrollTarget::Offset(y.max(Points::ZERO)));
+    }
+
+    pub(super) fn scroll_to_position(&self, pos: usize, options: RichEditorScrollOptions) {
+        let size = self.session.state().doc().content().size();
+        if pos > size {
+            log::warn!(
+                "RichEditor.scrollToPosition: {pos} out of range (the document's positions are 0 to {size})"
+            );
+            return;
+        }
+        self.request_scroll(ScrollTarget::Position(pos, options));
+    }
+
+    fn request_scroll(&self, target: ScrollTarget) {
+        let mut wait = self.scroll_wait.get();
+        wait.target = Some(target);
+        wait.unmounted_jumps = 0;
+        wait.position_scroll = None;
+        self.scroll_wait.set(wait);
+        self.schedule_scroll(true);
+    }
+
     /// Schedules a post-layout scroll inside the current commit's merged
     /// `after_answer` round, after this round's `on_layout` and `on_text_layout`
     /// events have been delivered.
@@ -3761,7 +3845,7 @@ impl Rv {
     /// `fresh_request` advances `epoch` so a newer scroll request waits for its
     /// own commit boundary; retries for the same request coalesce when an
     /// `after_answer` callback is already queued for the current epoch.
-    pub(crate) fn schedule_scroll(&self, fresh_request: bool) {
+    fn schedule_scroll(&self, fresh_request: bool) {
         let mut wait = self.scroll_wait.get();
         let target = if fresh_request {
             wait.epoch = wait.epoch.wrapping_add(1).max(1);
@@ -3782,8 +3866,8 @@ impl Rv {
                     wait.queued_epoch = 0;
                     rv.scroll_wait.set(wait);
                 }
-                if wait.epoch == target && wait.pending {
-                    rv.scroll_into_view(false);
+                if wait.epoch == target {
+                    rv.apply_scroll(false);
                 }
             });
         });
@@ -3800,8 +3884,111 @@ impl Rv {
 
     fn clear_scroll_pending(&self) {
         let mut wait = self.scroll_wait.get();
-        wait.pending = false;
+        wait.target = None;
+        wait.position_scroll = None;
         self.scroll_wait.set(wait);
+    }
+
+    fn apply_scroll(&self, allow_measuring: bool) {
+        match self.scroll_wait.get().target {
+            Some(ScrollTarget::Selection) => self.scroll_into_view(allow_measuring),
+            Some(ScrollTarget::Offset(y)) => {
+                self.clear_scroll_pending();
+                self.scroll.scroll_to(Point::new(Points::ZERO, y), false);
+            }
+            Some(ScrollTarget::Position(pos, options)) => {
+                self.scroll_position_into_view(pos, options, allow_measuring);
+            }
+            None => {}
+        }
+    }
+
+    /// Lets editable slots finish measuring before using geometry inside
+    /// them. A slot can still be in flight on the next frame, when the
+    /// request uses the geometry that is available.
+    fn wait_for_scroll_geometry(&self, allow_measuring: bool) -> bool {
+        let mut wait = self.scroll_wait.get();
+        if allow_measuring || wait.measuring_slots == 0 {
+            return false;
+        }
+        if wait.measure_fallback_epoch != wait.epoch {
+            let target = wait.epoch;
+            wait.measure_fallback_epoch = target;
+            self.scroll_wait.set(wait);
+            let rv = self.clone();
+            self.scroll_owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    if rv.scroll_wait.get().epoch == target {
+                        rv.apply_scroll(true);
+                    }
+                });
+            });
+        }
+        true
+    }
+
+    /// Resolve a position first against the block or text at that position.
+    /// An opaque node view can enclose positions it does not lay out. Use
+    /// its own box for those positions.
+    fn position_rect(&self, pos: usize) -> Option<Bounds<Points>> {
+        self.node_box(pos)
+            .or_else(|| self.geo.borrow().caret_rect(pos, Affinity::Downstream))
+            .or_else(|| self.block_edge_rect(pos))
+            .or_else(|| {
+                let at = self.st.borrow().doc().resolve(pos).ok()?;
+                (1..=at.depth)
+                    .rev()
+                    .find_map(|depth| self.node_box(at.before(depth)))
+            })
+    }
+
+    fn scroll_position_into_view(
+        &self,
+        pos: usize,
+        options: RichEditorScrollOptions,
+        allow_measuring: bool,
+    ) {
+        let height = self.viewport.get_untracked().height;
+        if height <= Points::ZERO {
+            return;
+        }
+        if pos > self.st.borrow().doc().content().size() {
+            self.clear_scroll_pending();
+            return;
+        }
+        let top = self.scrolled.get();
+        let max = (self.content_height.get_untracked() - height).max(Points::ZERO);
+        let alignment = options.block.unwrap_or(ScrollAlignment::Nearest);
+        let animated = options.animated.unwrap_or(true);
+        let mut wait = self.scroll_wait.get();
+        let from = if let Some((from, projected)) = wait.position_scroll {
+            // Blocks mounted along the way can shift the target through their
+            // effect on the spacers. Realign once the scroll and layout land.
+            if (top - projected.clamp(Points::ZERO, max)).abs() > SCROLL_TOLERANCE {
+                return;
+            }
+            from
+        } else {
+            top
+        };
+        let rect = match unmounted_block_index(self, pos, Affinity::Downstream) {
+            Some(index) => Some(estimate_block_rect(self, index)),
+            None if self.wait_for_scroll_geometry(allow_measuring) => return,
+            None => self.position_rect(pos),
+        };
+        if let Some(rect) = rect {
+            // Nearest aligns against the viewport the request started from.
+            let to = aligned_scroll_y(rect, height, from, alignment).clamp(Points::ZERO, max);
+            if (to - top).abs() > SCROLL_TOLERANCE {
+                wait.position_scroll = Some((from, to));
+                self.scroll_wait.set(wait);
+                self.scroll
+                    .scroll_to(Point::new(Points::ZERO, to), animated);
+                return;
+            }
+        }
+        self.clear_scroll_pending();
     }
 
     fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
@@ -3838,7 +4025,12 @@ impl Rv {
         if height <= px(0.0) {
             return;
         }
-        if let Some((y, h)) = super::render::unmounted_block_span(self, state.selection().head()) {
+        // A node selection's head is at the end of the selected node.
+        if let Some(index) =
+            unmounted_block_index(self, state.selection().head(), Affinity::Upstream)
+        {
+            let block = estimate_block_rect(self, index);
+            let (y, h) = (block.origin.y, block.size.height);
             let top = self.scroll_y.get_untracked();
             let margin = self.props.scroll_margin.get_untracked();
             let target =
@@ -3856,23 +4048,7 @@ impl Rv {
             }
             return;
         }
-        if !allow_measuring && self.scroll_wait.get().measuring_slots > 0 {
-            let mut wait = self.scroll_wait.get();
-            if wait.measure_fallback_epoch != wait.epoch {
-                let target = wait.epoch;
-                wait.measure_fallback_epoch = target;
-                self.scroll_wait.set(wait);
-                let rv = self.clone();
-                self.scroll_owner.run(|| {
-                    spawn(async move {
-                        next_frame().await;
-                        let wait = rv.scroll_wait.get();
-                        if wait.epoch == target && wait.pending {
-                            rv.scroll_into_view(true);
-                        }
-                    });
-                });
-            }
+        if self.wait_for_scroll_geometry(allow_measuring) {
             return;
         }
         let Some(caret) = self.scroll_target_rect(&state) else {
@@ -3926,6 +4102,24 @@ fn reveal_offset(
         Some(y + h + mb - height)
     } else {
         None
+    }
+}
+
+/// Places a range of the document in the viewport, with the same nearest-edge
+/// behavior as `ViewRef.reveal` for targets taller than the viewport.
+fn aligned_scroll_y(
+    rect: Bounds<Points>,
+    height: Points,
+    top: Points,
+    alignment: ScrollAlignment,
+) -> Points {
+    let start = rect.origin.y;
+    let end = start + rect.size.height - height;
+    match alignment {
+        ScrollAlignment::Start => start,
+        ScrollAlignment::Center => (start + end) / 2.0,
+        ScrollAlignment::End => end,
+        _ => top.clamp(start.min(end), start.max(end)),
     }
 }
 

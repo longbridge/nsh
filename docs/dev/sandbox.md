@@ -151,8 +151,11 @@ trusted: every limit and check is enforced in Rust, never in JS.
   `O_NOFOLLOW` from `/`, ancestors for search only) as a cap-std `Dir`, so no symlink leads it outside; a write
   creates a root that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
-  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}` and
-  `${homeDir}` are resolved from trusted host configuration. Relative roots are anchored at the host plugin
+  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
+  `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
+  directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
+  the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded
+  where roots are walked, not in the signed manifest). Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)

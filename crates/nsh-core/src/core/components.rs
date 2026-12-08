@@ -534,8 +534,9 @@ pub(super) fn js_host_attribute(prop: &Prop) -> bool {
 /// component element's attributes) sets to `host`, over the ones of the
 /// same kind there: its test id, tooltip, focus stop and the screen
 /// readers' label, description, value, actions (added up), active
-/// descendant and controlled element ([`crate::element::ComponentElement`]).
-/// A `None` among them is none given: the root keeps its own.
+/// descendant and controlled elements ([`crate::element::ComponentElement`]).
+/// A `None` or an empty controlled list among them is none given: the root
+/// keeps its own.
 pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
     use crate::AccessibilityProp as A;
     for prop in &given.props {
@@ -544,10 +545,9 @@ pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
             Prop::TestId(Some(_))
                 | Prop::Tooltip(_)
                 | Prop::Focusable(_)
-                | Prop::Accessibility(
-                    A::Actions(_) | A::ActiveDescendant(Some(_)) | A::Controls(Some(_))
-                )
-        ) {
+                | Prop::Accessibility(A::Actions(_) | A::ActiveDescendant(Some(_)))
+        ) || matches!(prop, Prop::Accessibility(A::Controls(t)) if !t.is_empty())
+        {
             give_host(host, prop.clone());
         }
     }

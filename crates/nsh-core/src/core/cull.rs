@@ -807,47 +807,53 @@ impl<M: TextEngine> Core<M> {
     /// player, a page, a scroll position, a component), holds the focus,
     /// an overlay or a selection, is pressed or hovered, or may show
     /// away from its frame; and it is small enough to tell.
-    fn reclaimable(&self, key: Key, holders: &[Key]) -> bool {
+    fn reclaimable(&mut self, key: Key, holders: &[Key]) -> bool {
         use crate::tailwind::state;
         let live = state::PRESSED | state::HOVERED | state::FOCUSED | state::FOCUS_WITHIN;
-        let mut stack = vec![key];
+        let mut stack = std::mem::take(&mut self.reclaim_scratch);
+        stack.clear();
+        stack.push(key);
         let mut seen = 0;
-        while let Some(k) = stack.pop() {
-            seen += 1;
-            if seen > RECLAIM_MAX_NODES {
-                return false;
+        let reclaimable = 'walk: {
+            while let Some(k) = stack.pop() {
+                seen += 1;
+                if seen > RECLAIM_MAX_NODES {
+                    break 'walk false;
+                }
+                let node = &self.nodes[k as usize];
+                // A hint not shown has no view to keep: made again with its
+                // anchor's, its host is worked out again.
+                if node.is_overlay() && !node.created {
+                    continue;
+                }
+                let keeps = matches!(
+                    node.kind,
+                    Kind::Input
+                        | Kind::WebView
+                        | Kind::Video
+                        | Kind::Native
+                        | Kind::Canvas
+                        | Kind::Shader
+                        | Kind::GpuView
+                        | Kind::Scroll
+                        | Kind::List
+                        | Kind::Stack
+                ) || node.kind.is_root()
+                    || node.rare().component.is_some()
+                    // Its animation bindings go with its view.
+                    || !node.rare().animated.is_empty()
+                    || node.states & live != 0
+                    || node.layout.is_some() && self.never_culled(k)
+                    || holders.contains(&k);
+                if keeps {
+                    break 'walk false;
+                }
+                stack.extend(node.children.iter().copied());
             }
-            let node = &self.nodes[k as usize];
-            // A hint not shown has no view to keep: made again with its
-            // anchor's, its host is worked out again.
-            if node.is_overlay() && !node.created {
-                continue;
-            }
-            let keeps = matches!(
-                node.kind,
-                Kind::Input
-                    | Kind::WebView
-                    | Kind::Video
-                    | Kind::Native
-                    | Kind::Canvas
-                    | Kind::Shader
-                    | Kind::GpuView
-                    | Kind::Scroll
-                    | Kind::List
-                    | Kind::Stack
-            ) || node.kind.is_root()
-                || node.rare().component.is_some()
-                // Its animation bindings go with its view.
-                || !node.rare().animated.is_empty()
-                || node.states & live != 0
-                || node.layout.is_some() && self.never_culled(k)
-                || holders.contains(&k);
-            if keeps {
-                return false;
-            }
-            stack.extend(node.children.iter().copied());
-        }
-        true
+            true
+        };
+        self.reclaim_scratch = stack;
+        reclaimable
     }
 
     /// Gives up the views of made `key`'s subtree: it is culled again, its

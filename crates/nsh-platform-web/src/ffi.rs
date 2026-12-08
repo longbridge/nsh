@@ -12,6 +12,8 @@ unsafe extern "C" {
         font_len: usize,
         numeric: *const u8,
         numeric_len: usize,
+        features: *const u8,
+        features_len: usize,
         text: *const u8,
         text_len: usize,
     ) -> f64;
@@ -21,6 +23,8 @@ unsafe extern "C" {
         font_len: usize,
         numeric: *const u8,
         numeric_len: usize,
+        features: *const u8,
+        features_len: usize,
         spacing: f32,
         text: *const u8,
         text_len: usize,
@@ -142,9 +146,9 @@ pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
     unsafe { js_measure_text(font.as_ptr(), font.len(), text.as_ptr(), text.len()) as f32 }
 }
 
-/// The width of `text` in CSS `font` with `font-variant-numeric:
-/// numeric`, in points, as the DOM draws it.
-pub(crate) fn measure_numeric_text(font: &str, numeric: &str, text: &str) -> f32 {
+/// The width of `text` with CSS `font`, `font-variant-numeric` and
+/// `font-feature-settings`, in points, as the DOM draws it.
+pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, text: &str) -> f32 {
     // SAFETY: the slices are valid for the call; JS only reads them.
     unsafe {
         js_measure_numeric_text(
@@ -152,6 +156,8 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, text: &str) -> f32
             font.len(),
             numeric.as_ptr(),
             numeric.len(),
+            features.as_ptr(),
+            features.len(),
             text.as_ptr(),
             text.len(),
         ) as f32
@@ -162,6 +168,7 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, text: &str) -> f32
 pub(crate) fn text_cluster_boxes(
     font: &str,
     numeric: &str,
+    features: &str,
     spacing: f32,
     text: &str,
     rtl: bool,
@@ -177,6 +184,8 @@ pub(crate) fn text_cluster_boxes(
             font.len(),
             numeric.as_ptr(),
             numeric.len(),
+            features.as_ptr(),
+            features.len(),
             spacing,
             text.as_ptr(),
             text.len(),

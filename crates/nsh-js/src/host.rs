@@ -1474,6 +1474,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
             obj.set("timestamp", event.timestamp)?;
+            obj.set("cancelled", event.cancelled)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;

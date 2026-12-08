@@ -45,6 +45,53 @@ const VERSION_ID: u16 = 1;
 /// 200% scaling, and Explorer's largest view.
 const ICON_SIZES: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
 
+/// The DirectX Shader Compiler and its licences, which the runtime has
+/// next to its executables (`xtask dist`).
+const DXC_FILES: [&str; 4] = [
+    "dxcompiler.dll",
+    "dxcompiler.LICENSE-LLVM.txt",
+    "dxcompiler.LICENSE-MIT.txt",
+    "dxcompiler.LICENSE-MS.txt",
+];
+
+/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature:
+/// wgpu compiles a shader view's pipeline with it, next to the executable,
+/// about ten times faster than with Windows' own FXC (#4763). An app
+/// without shader views is packaged without it (22 MB). `None` also when
+/// the runtime has none (a checkout's, an older one): the app then
+/// compiles with FXC, as before.
+fn shader_compiler(
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runner: &Path,
+) -> Option<std::path::PathBuf> {
+    let rust = crate::rust_app::current()
+        .map(|app| crate::rust_app::rust_code_use(&app))
+        .unwrap_or_default();
+    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
+        .into_iter()
+        .any(|c| c.feature == "shader" && c.keep);
+    if !shader {
+        return None;
+    }
+    let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());
+    let found = [
+        runner.parent().map(Path::to_path_buf),
+        std::env::var_os("NSH_RUNTIME").map(|root| runtime_dir(root.into())),
+        runtime::cli_exe()
+            .ok()
+            .and_then(|exe| Some(runtime_dir(exe.parent()?.join("../runtime")))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join(DXC_FILES[0]))
+    .find(|dll| dll.is_file());
+    if found.is_none() {
+        ui::debug("the runtime has no dxcompiler.dll: shader views compile with FXC");
+    }
+    found
+}
+
 /// A directory `<out>/<name>`: the release runner as `<name>.exe` (the
 /// app's icon embedded), the bundle and assets in `nsh\` (where the runner
 /// looks, next to itself), `nsh\app.json` (the window's title, the app's
@@ -58,6 +105,7 @@ pub(crate) fn package(
     built: &crate::build::Built,
 ) -> anyhow::Result<()> {
     let mut runner = runtime::file(Platform::Windows, true)?;
+    let shader_compiler = shader_compiler(config, built, &runner);
     // A prebuilt runner with a link kit is linked again with only the
     // parts the app imports; a failure leaves the prebuilt one, with all.
     if crate::rust_app::current().is_none()
@@ -108,6 +156,15 @@ pub(crate) fn package(
     fs::copy(&runner, &exe).with_context(|| format!("copy {}", runner.display()))?;
     if runner.starts_with(options.out) {
         let _ = fs::remove_file(&runner);
+    }
+    if let Some(dll) = &shader_compiler {
+        for name in DXC_FILES {
+            let from = dll.with_file_name(name);
+            if from.exists() {
+                fs::copy(&from, dir.join(name))
+                    .with_context(|| format!("copy {}", from.display()))?;
+            }
+        }
     }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {

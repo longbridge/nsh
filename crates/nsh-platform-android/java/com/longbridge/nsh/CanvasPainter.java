@@ -42,6 +42,19 @@ final class CanvasPainter {
     private float[] slots = new float[0];
     /** Images it draws, by URI, once loaded. */
     final HashMap<String, Images.Image> images = new HashMap<>();
+    void putImage(String uri, Images.Image image) {
+        Images.Image old = images.put(uri, image.retain());
+        if (old != null) old.release();
+    }
+
+    void keepImages(java.util.Collection<String> uris) {
+        images.entrySet().removeIf(entry -> {
+            if (uris.contains(entry.getKey())) return false;
+            entry.getValue().release();
+            return true;
+        });
+    }
+
     /** Composite operations or clearRect: the drawing gets a layer of its own. */
     private boolean needsLayer;
     /** The drawing sets a shadow (see {@link CanvasBox}). */

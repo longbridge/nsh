@@ -966,6 +966,7 @@ final class Mounter {
         }
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
+            releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
             if (v instanceof ScrollBox) {
@@ -1173,6 +1174,18 @@ final class Mounter {
         }
     }
 
+    private void releaseImages(View view) {
+        if (view instanceof ImageBox) {
+            ImageBox image = (ImageBox) view;
+            cancelImage(image);
+            image.setImage(null, 0);
+        } else if (view instanceof CanvasBox) {
+            ((CanvasBox) view).releaseImages();
+        } else if (view instanceof VideoBox) {
+            ((VideoBox) view).hidePoster();
+        }
+    }
+
     private void delete(int id) {
         View v = views.get(id);
         // Still in the tree: a subtree released at once comes as deletes
@@ -1209,11 +1222,7 @@ final class Mounter {
         if (running != null) running.cancel();
         stopEffects(id);
         detach(v);
-        if (v instanceof ImageBox) {
-            cancelImage((ImageBox) v);
-            // Its bitmaps go with it, not when the view is collected.
-            ((ImageBox) v).setImage(null, 0);
-        }
+        releaseImages(v);
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
@@ -2029,17 +2038,16 @@ final class Mounter {
     /** A canvas's drawing; loads the images it draws (an SVG as its rasterized bitmap). */
     private void drawing(CanvasBox canvas, int[] code, Object[] objects) {
         for (String uri : canvas.setDrawing(code, objects)) {
-            if (canvas.images.containsKey(uri)) continue;
+            if (canvas.hasImage(uri)) continue;
             // At their natural size: the drawing may scale them anyway.
             Images.Image cached = images.request(uri, 0, 0, (image, error) -> {
                 if (image != null) {
-                    canvas.images.put(uri, image);
-                    canvas.invalidate();
+                    canvas.imageReady(uri, image);
                 } else {
                     android.util.Log.w("nsh", "canvas image failed: " + error);
                 }
             });
-            if (cached != null) canvas.images.put(uri, cached);
+            if (cached != null) canvas.imageReady(uri, cached);
         }
     }
 
@@ -2829,7 +2837,7 @@ final class Mounter {
         boolean pasteInserts = b.getInt() != 0;
         int pasteMaxSize = b.getInt();
         boolean scrollbarVisible = b.getInt() != 0, reportScroll = b.getInt() != 0;
-        int fontVariant = b.getInt();
+        String fontFeatures = optString(b, objects);
         if (!(v instanceof InputBox)) return;
         if (autoFocus && !((InputBox) v).isConfigured()) focusAsked = true;
         ((InputBox) v).pasteInserts = pasteInserts;
@@ -2842,7 +2850,7 @@ final class Mounter {
         ((InputBox) v).configure(size, weight, italic, color, family, spacing, align, placeholder,
                 hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect,
                 multiline, maxLength, editable, autoFocus, selectOnFocus, hasSelection, selection, hasCaret, caret, submit,
-                inputRtl, fontVariant);
+                inputRtl, fontFeatures);
     }
 
     /**

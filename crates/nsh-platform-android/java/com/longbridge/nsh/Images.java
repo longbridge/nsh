@@ -52,6 +52,27 @@ final class Images {
         /** Unrounded intrinsic SVG size in points, used for drawing. */
         final float intrinsicWidth, intrinsicHeight;
 
+        // Only reusable bitmaps enter the shared budget. All owners change on the UI thread.
+        private String cacheKey;
+        private int owners;
+        private long lease;
+
+        Image retain() {
+            if (cacheKey != null) {
+                if (owners == 0) lease = Native.holdImage(cacheKey, this, ((Bitmap) content).getAllocationByteCount());
+                owners++;
+            }
+            return this;
+        }
+
+        void release() {
+            if (cacheKey != null && --owners == 0 && lease != 0) {
+                long held = lease;
+                lease = 0;
+                Native.releaseImage(held);
+            }
+        }
+
         Image(Object content, int width, int height) {
             this(content, width, height, false, 0, 0);
         }
@@ -116,15 +137,6 @@ final class Images {
         t.setDaemon(true);
         return t;
     });
-    /** Bitmaps only. */
-    private static final LruCache<String, Image> CACHE =
-            new LruCache<String, Image>((int) Math.min(Runtime.getRuntime().maxMemory() / 8, 96L << 20)) {
-                @Override
-                protected int sizeOf(String key, Image image) {
-                    return ((Bitmap) image.content).getAllocationByteCount();
-                }
-            };
-
     /** Encoded images kept for `Image.prefetch` / `getSize` until a view decodes them. */
     private static final LruCache<String, byte[]> DATA = new LruCache<String, byte[]>(32 << 20) {
         @Override
@@ -132,12 +144,8 @@ final class Images {
             return bytes.length;
         }
     };
-    /**
-     * Drops the decoded images and the prefetched bytes ({@link Caches}). The views keep what they show; a
-     * request finds nothing cached and loads again.
-     */
+    /** Drops prefetched encoded bytes. Decoded bitmaps are trimmed by the shared Rust budget. */
     static void clearCaches() {
-        CACHE.evictAll();
         DATA.evictAll();
     }
 
@@ -227,7 +235,7 @@ final class Images {
     Image request(String uri, int maxPx, int blurPx, boolean cacheable, Callback callback) {
         String key = key(uri, maxPx, blurPx);
         if (cacheable) {
-            Image cached = CACHE.get(key);
+            Image cached = Native.cachedImage(key);
             if (cached != null) return cached;
         }
         Inflight existing = inflight.get(key);
@@ -572,19 +580,27 @@ final class Images {
         if (inflight.get(request.key) != request) return;
         inflight.remove(request.key);
         if (request.cacheable && image != null && image.content instanceof Bitmap) {
-            CACHE.put(request.key, image);
+            // Another surface may have finished the same variant while this one decoded.
+            Image cached = Native.cachedImage(request.key);
+            if (cached != null) image = cached;
+            image.cacheKey = request.key;
+            image.retain();
         }
         // Shown now: the encoded bytes are not needed any more.
         if (image != null) DATA.remove(request.uri);
-        for (int i = 0; i < request.waiters.size(); i++) {
-            Image shared = image;
-            // Each view plays its own animation.
-            if (i > 0 && image != null && image.content instanceof android.graphics.drawable.Drawable) {
-                android.graphics.drawable.Drawable.ConstantState state =
-                        ((android.graphics.drawable.Drawable) image.content).getConstantState();
-                if (state != null) shared = new Image(state.newDrawable(), image.width, image.height);
+        try {
+            for (int i = 0; i < request.waiters.size(); i++) {
+                Image shared = image;
+                // Each view plays its own animation.
+                if (i > 0 && image != null && image.content instanceof android.graphics.drawable.Drawable) {
+                    android.graphics.drawable.Drawable.ConstantState state =
+                            ((android.graphics.drawable.Drawable) image.content).getConstantState();
+                    if (state != null) shared = new Image(state.newDrawable(), image.width, image.height);
+                }
+                request.waiters.get(i).done(shared, error);
             }
-            request.waiters.get(i).done(shared, error);
+        } finally {
+            if (image != null) image.release();
         }
     }
 

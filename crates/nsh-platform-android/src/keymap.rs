@@ -35,8 +35,11 @@
 //! `defaultPrevented` is. A release is decided from the focus, listeners
 //! and mounted rules at the moment it arrives (a shortcut whose press it
 //! consumed keeps the release consumed, while a view listening now still
-//! hears the `KeyUp`); releasing, cancelling or losing the window forgets
-//! the held keys, and no release is invented (`Native.keyReset`).
+//! hears the `KeyUp`; a cancelled release with `FLAG_CANCELED` or
+//! `onBackCancelled` is still reported as a `KeyUp` with `cancelled: true`
+//! without newly capturing a default Android already cancelled); losing
+//! the window forgets the held keys, and no release is invented
+//! (`Native.keyReset`).
 //!
 //! Managed views take real focus, not only the root: `focusable={true}`,
 //! or unset on a view that takes presses, is an Android focus stop
@@ -169,12 +172,6 @@ impl KeymapState {
     /// Removes key `code` from the held keys: `true` when the table
     /// consumed its press (then its release is consumed too).
     fn release(&mut self, code: i32) -> bool {
-        remove(&mut self.held, code)
-    }
-
-    /// Forgets key `code` without reporting a release: `true` when its
-    /// press was consumed.
-    fn cancel(&mut self, code: i32) -> bool {
         remove(&mut self.held, code)
     }
 }
@@ -316,8 +313,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
 /// A key came up (`focused`: the node focused now, 0 when a native child
 /// owns the keys): the release uses the current `default_prevented` and
 /// `raw` decisions, not what its down happened to do. A view listening now
-/// hears the `KeyUp` even when the app's shortcuts consumed its press;
-/// only the consumption carries over (`true`: Android runs no default).
+/// hears the `KeyUp` even when the app's shortcuts consumed its press or
+/// when Android cancelled the release (`cancelled`: `FLAG_CANCELED` or
+/// `onBackCancelled`, reported with [`KeyEvent::cancelled`] set and
+/// `default_prevented: false`); only the consumption carries over (`true`:
+/// Android runs no default).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
@@ -332,6 +332,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     time: jlong,
     focused: jint,
     default_prevented: jboolean,
+    cancelled: jboolean,
     raw: jboolean,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
@@ -340,10 +341,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
         let mut state = host.keymap.lock().unwrap_or_else(|e| e.into_inner());
         state.release(code)
     };
-    let prevented = default_prevented != 0;
+    let cancelled = cancelled != 0;
+    let prevented = release_prevented(default_prevented != 0, cancelled);
     if release_observed(raw != 0, focused) {
-        let mut event = key_event(code, unicode, text, meta, scan_code, false, prevented);
-        event.timestamp = time as f64;
+        let event = release_event(
+            code, unicode, text, meta, scan_code, time, prevented, cancelled,
+        );
         host.dispatch(
             focused as NodeId,
             EventKind::KeyUp,
@@ -355,25 +358,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     } else {
         JNI_FALSE
     }
-}
-
-/// A key's release was cancelled (the system took the gesture): forget it
-/// without reporting a `KeyUp`; `true` when its press was consumed.
-#[unsafe(no_mangle)]
-extern "system" fn Java_com_longbridge_nsh_Native_keyCancel(
-    _: JNIEnv<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    code: jint,
-) -> jboolean {
-    // SAFETY: Java passes its live handle.
-    let host = unsafe { crate::host::host(handle) };
-    let consumed = host
-        .keymap
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancel(code);
-    if consumed { JNI_TRUE } else { JNI_FALSE }
 }
 
 /// The window lost the focus or the app went away: no held key has a
@@ -840,6 +824,39 @@ fn named_key(code: i32) -> Option<&'static str> {
     })
 }
 
+/// Whether a release is prevented by a mounted capture rule: a cancelled
+/// release (`FLAG_CANCELED`, `onBackCancelled`) is never newly captured, as
+/// Android has already cancelled its default.
+fn release_prevented(default_prevented: bool, cancelled: bool) -> bool {
+    !cancelled && default_prevented
+}
+
+/// Builds the [`KeyEvent`] for a normal or cancelled release.
+#[allow(clippy::too_many_arguments)]
+fn release_event(
+    code: i32,
+    unicode: i32,
+    text: i32,
+    meta: i32,
+    scan_code: i32,
+    time: i64,
+    default_prevented: bool,
+    cancelled: bool,
+) -> KeyEvent {
+    let mut event = key_event(
+        code,
+        unicode,
+        text,
+        meta,
+        scan_code,
+        false,
+        release_prevented(default_prevented, cancelled),
+    );
+    event.timestamp = time as f64;
+    event.cancelled = cancelled;
+    event
+}
+
 /// Whether a release is observed at the current focus: the current
 /// listeners/capture rules accept it. A shortcut's release is consumed
 /// on its own ([`release_consumed`]) without suppressing the observation.
@@ -1003,6 +1020,28 @@ mod tests {
         assert!(release_consumed(true, false));
         assert!(release_consumed(false, true));
         assert!(!release_consumed(false, false));
+
+        // A cancelled release (`FLAG_CANCELED` / `onBackCancelled`) is still
+        // observed at a listening focus with `cancelled: true`, never newly
+        // sets `default_prevented`, and only consumes the event if a shortcut
+        // held its press.
+        assert!(!release_prevented(true, true));
+        assert!(release_prevented(true, false));
+        assert!(release_consumed(true, release_prevented(true, true)));
+        assert!(!release_consumed(false, release_prevented(true, true)));
+
+        let cancelled = release_event(23, 0, 0, 0, 28, 4200, true, true);
+        assert_eq!(&*cancelled.key, "Enter");
+        assert_eq!(&*cancelled.code, "Enter");
+        assert!(cancelled.cancelled);
+        assert!(!cancelled.default_prevented);
+        assert!(!cancelled.repeat);
+        assert_eq!(cancelled.timestamp, 4200.0);
+
+        let normal = release_event(23, 0, 0, 0, 28, 4300, true, false);
+        assert!(!normal.cancelled);
+        assert!(normal.default_prevented);
+        assert_eq!(normal.timestamp, 4300.0);
     }
 
     #[test]
@@ -1019,11 +1058,6 @@ mod tests {
         assert!(state.release(29));
         assert!(!state.release(29));
         assert!(state.held.is_empty());
-
-        // A cancel reports what its press did without a `KeyUp`.
-        state.consume(31);
-        assert!(state.cancel(31));
-        assert!(!state.release(31));
 
         state.consume(32);
         state.reset_keys();

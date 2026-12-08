@@ -1187,7 +1187,7 @@ pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
 }
 
 /// `Input`.
-pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
@@ -1202,7 +1202,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
-        crate::access::editor_replaced(view, &editor.widget());
+        crate::access::editor_replaced(surface, view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
         if focused {
@@ -1283,7 +1283,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
         *input.css.borrow_mut() = css;
     }
     *input.config.borrow_mut() = config.clone();
-    report_scroll(_surface, view, &input);
+    report_scroll(surface, view, &input);
     input.update_placeholder();
     let first = !input.configured.replace(true);
     if first && config.auto_focus {
@@ -1698,6 +1698,18 @@ fn css(config: &InputConfig) -> String {
         if s.italic { "italic" } else { "normal" },
         s.letter_spacing.0,
     );
+    let mut features = s.font_feature_settings.effective(s.font_variant).peekable();
+    if features.peek().is_some() {
+        font.push_str(" font-feature-settings: ");
+        for (i, (tag, value)) in features.enumerate() {
+            if i != 0 {
+                font.push_str(", ");
+            }
+            let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+            let _ = write!(font, "\"{tag}\" {value}");
+        }
+        font.push(';');
+    }
     let caret = if config.caret_hidden {
         "transparent".to_owned()
     } else {
@@ -2410,6 +2422,19 @@ mod tests {
     }
 
     #[test]
+    fn input_font_features_override_variants_and_reset() {
+        let mut config = InputConfig::default();
+        config.style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS);
+        assert!(css(&config).contains("font-feature-settings: \"tnum\" 1;"));
+        config.style.font_feature_settings =
+            nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
+        assert!(css(&config).contains("font-feature-settings: \"ss01\" 3, \"tnum\" 0;"));
+        config.style.font_feature_settings = Default::default();
+        config.style.font_variant = Default::default();
+        assert!(!css(&config).contains("font-feature-settings"));
+    }
+
+    #[test]
     fn alignment() {
         assert_eq!(xalign(TextAlign::Auto, false), 0.0);
         assert_eq!(xalign(TextAlign::Auto, true), 1.0);
@@ -2597,11 +2622,14 @@ mod tests {
 /// (`nsh-caret-off`, the input's style sheet): two repaints a blink, and a
 /// key paints at once.
 mod blink {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    use gtk4::{self as gtk, glib, prelude::*};
+
     use super::InputState;
-    use gtk4::prelude::*;
-    use gtk4::{self as gtk, glib};
-    use std::cell::Cell;
-    use std::time::{Duration, Instant};
 
     /// The blink GTK's settings ask for: the period, and how long after the
     /// last edit the caret blinks before it stays on.

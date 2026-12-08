@@ -153,15 +153,17 @@ struct Backdrop {
     glass_style: GlassEffect,
     /// The tint `glass` was given.
     tint: Option<Color>,
+    /// Whether `glass` currently has `effectIsInteractive` enabled.
+    interactive: bool,
     /// The size `glass` was given: the box's, or larger while the box's
     /// frame animates ([`glass_size`]).
     glass_size: CGSize,
     /// The material, blending and state `view` was given (material only).
     material: MacOsBackdrop,
-    /// The frame and corners `view` (and its layer) were last shaped to:
+    /// The frame, corners and bounds clipping last applied to the host:
     /// writing the same frame or corner radius again is not free, since
     /// `NSGlassEffectView` lays its SwiftUI content out again for each.
-    shape: Option<(CGRect, CornerRadii)>,
+    shape: Option<(CGRect, CornerRadii, bool)>,
 }
 
 define_class!(
@@ -263,11 +265,17 @@ impl MaterialBackdrop {
     }
 }
 
+/// Ivars of [`GlassBackdrop`].
+struct GlassBackdropIvars {
+    content: Option<Retained<Container>>,
+    interactive: Cell<bool>,
+}
+
 define_class!(
     /// Clips the possibly oversized glass at the current animated box.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Option<Retained<Container>>]
+    #[ivars = GlassBackdropIvars]
     #[name = "NshGlassBackdrop"]
     struct GlassBackdrop;
 
@@ -278,15 +286,19 @@ define_class!(
         fn is_flipped(&self) -> bool {
             // The content uses NSH's top-left coordinates, including while
             // the native glass is taller than its animated host.
-            self.ivars().is_some()
+            self.ivars().content.is_some()
         }
 
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
-            self.ivars().as_ref().and_then(|content| {
+            self.ivars().content.as_ref().and_then(|content| {
                 // SAFETY: NSView's hit test on the main thread.
                 let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
-                hit.filter(|v| v.isDescendantOf(content) && v.downcast_ref::<Container>().is_none())
+                let interactive = self.ivars().interactive.get();
+                hit.filter(|v| {
+                    v.isDescendantOf(content)
+                        && (interactive || v.downcast_ref::<Container>().is_none())
+                })
             })
         }
     }
@@ -298,9 +310,16 @@ impl GlassBackdrop {
         content: Option<Retained<Container>>,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(content);
+        let this = Self::alloc(mtm).set_ivars(GlassBackdropIvars {
+            content,
+            interactive: Cell::new(false),
+        });
         // SAFETY: NSView's designated initializer on the main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_interactive(&self, interactive: bool) {
+        self.ivars().interactive.set(interactive);
     }
 }
 
@@ -462,6 +481,49 @@ fn glass_class() -> Option<&'static AnyClass> {
     AnyClass::get(c"NSGlassEffectView")
 }
 
+/// Whether AppKit's `NSGlassEffectView` exposes `effectIsInteractive`
+/// (macOS 27 and later). Cached once per process.
+pub(crate) fn glass_interactive_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        glass_class().is_some_and(|class| {
+            // SAFETY: `instancesRespondToSelector:` is an NSObject class method
+            // returning BOOL on a valid runtime class.
+            unsafe {
+                msg_send![
+                    class,
+                    instancesRespondToSelector: objc2::sel!(setEffectIsInteractive:)
+                ]
+            }
+        })
+    })
+}
+
+fn uses_glass_content_with(
+    has_glass: bool,
+    clips: bool,
+    interactive: bool,
+    supported: impl FnOnce() -> bool,
+) -> bool {
+    has_glass && (clips || (interactive && supported()))
+}
+
+/// Whether a glass view mounts its content inside `NSGlassEffectView.contentView`:
+/// clipped views always do, and interactive glass does where AppKit supports
+/// `effectIsInteractive` (macOS 27+) so presses hit inside the glass.
+///
+/// Short-circuits on `glass_effect == None` / `macos_backdrop.is_some()` and
+/// `!glass_interactive` so ordinary views never query Objective-C runtime
+/// classes or selectors.
+pub(crate) fn uses_glass_content(state: &ViewState) -> bool {
+    uses_glass_content_with(
+        state.style.glass_effect != GlassEffect::None && state.style.macos_backdrop.is_none(),
+        state.clips(),
+        state.style.glass_interactive,
+        glass_interactive_supported,
+    )
+}
+
 /// A glass view of `style` at `frame`, where AppKit has one.
 fn new_glass(style: GlassEffect, frame: CGRect) -> Option<Retained<NSView>> {
     if style == GlassEffect::None {
@@ -549,6 +611,19 @@ fn brightness_matrix(brightness: f32, opaque: bool) -> bool {
     brightness > 1.0 || (brightness < 1.0 && !opaque)
 }
 
+/// Sets a glass view's interactivity (`effectIsInteractive`, macOS 27+).
+/// Returns whether interactive glass is now active on `view`.
+fn set_glass_interactive(view: &NSView, interactive: bool) -> bool {
+    if !view.respondsToSelector(objc2::sel!(setEffectIsInteractive:)) {
+        return false;
+    }
+    // SAFETY: NSGlassEffectView's `setEffectIsInteractive:` takes a BOOL on
+    // the main thread (guarded by `respondsToSelector:` above).
+    let _: () =
+        unsafe { msg_send![view, setEffectIsInteractive: objc2::runtime::Bool::new(interactive)] };
+    interactive
+}
+
 /// Whether `style` has effects that draw outside the box (they need an
 /// unclipped layer, so clipping moves to a content view).
 pub(crate) fn draws_outside(style: &ViewStyle) -> bool {
@@ -619,7 +694,7 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
 }
 
 impl Visual {
-    /// The flipped NSH content container, only for glass with clipped children.
+    /// The flipped NSH content container, only for glass with hosted children.
     pub(crate) fn glass_content(&self) -> Option<&NSView> {
         let backdrop = self.backdrop.as_ref()?;
         if backdrop.kind != BackdropKind::ClippedGlass {
@@ -630,6 +705,24 @@ impl Visual {
                 .view
                 .downcast_ref::<GlassBackdrop>()?
                 .ivars()
+                .content
+                .as_deref()?,
+        )
+    }
+
+    /// The flipped NSH content container when this view hosts active
+    /// interactive Liquid Glass (macOS 27+).
+    pub(crate) fn interactive_glass_content(&self) -> Option<&NSView> {
+        let backdrop = self.backdrop.as_ref()?;
+        if backdrop.kind != BackdropKind::ClippedGlass || !backdrop.interactive {
+            return None;
+        }
+        Some(
+            backdrop
+                .view
+                .downcast_ref::<GlassBackdrop>()?
+                .ivars()
+                .content
                 .as_deref()?,
         )
     }
@@ -743,7 +836,7 @@ impl Visual {
         });
         let masked = effects.is_some_and(|e| !e.mask_images.is_empty());
         let mut backdrop = backdrop_kind(style, blur, masked, glass_class().is_some());
-        if backdrop == Some(BackdropKind::Glass) && state.clips() {
+        if backdrop == Some(BackdropKind::Glass) && uses_glass_content(state) {
             backdrop = Some(BackdropKind::ClippedGlass);
         }
         self.set_backdrop(view, style, blur, backdrop, local, radii, heading);
@@ -1295,9 +1388,8 @@ impl Visual {
             self.backdrop = Some(backdrop);
         }
         let b = self.backdrop.as_mut().expect("just inserted");
-        let shape = (local, radii);
-        let reshape = b.shape != Some(shape);
-        if b.shape.is_none_or(|(frame, _)| frame != local) {
+        let shared_radius = crate::decor::shared(&radii);
+        if b.shape.is_none_or(|(frame, _, _)| frame != local) {
             b.view.setFrame(local);
         }
         match kind {
@@ -1327,6 +1419,15 @@ impl Visual {
                         set_glass_tint(glass, style.glass_tint_color);
                         b.tint = style.glass_tint_color;
                     }
+                    let want_interactive = kind == BackdropKind::ClippedGlass
+                        && style.glass_interactive
+                        && glass_interactive_supported();
+                    if b.interactive != want_interactive {
+                        b.interactive = set_glass_interactive(glass, want_interactive);
+                        if let Some(host) = b.view.downcast_ref::<GlassBackdrop>() {
+                            host.set_interactive(b.interactive);
+                        }
+                    }
                     // The glass lays its SwiftUI content out again for every
                     // size it is given, which made up most of a layout
                     // animation's frame where one resized on each (Noop's
@@ -1341,8 +1442,8 @@ impl Visual {
                         b.glass_size = size;
                     }
                     // The glass draws its own rounded shape.
-                    if b.shape.is_none_or(|(_, old)| old != radii) {
-                        let r = crate::decor::shared(&radii).unwrap_or(0.0) as CGFloat;
+                    if b.shape.is_none_or(|(_, old, _)| old != radii) {
+                        let r = shared_radius.unwrap_or(0.0) as CGFloat;
                         // SAFETY: NSGlassEffectView's `setCornerRadius:`, a
                         // CGFloat, on the main thread.
                         let _: () = unsafe { msg_send![&**glass, setCornerRadius: r] };
@@ -1350,7 +1451,12 @@ impl Visual {
                 }
             }
         }
-        if !reshape {
+        // Native glass clips its content and swells beyond its resting frame on a press.
+        // The host still crops an oversized glass during layout animation and masks asymmetric corners below.
+        let clip_bounds = shared_radius.is_some()
+            && (!b.interactive || heading.is_some() || b.glass_size != local.size);
+        let shape = (local, radii, clip_bounds);
+        if b.shape == Some(shape) {
             return;
         }
         let Some(layer) = b.view.layer() else {
@@ -1359,10 +1465,10 @@ impl Visual {
         b.shape = Some(shape);
         // Below the background's fill layer and every effect.
         layer.setZPosition(BACKDROP_Z);
-        match crate::decor::shared(&radii) {
+        match shared_radius {
             Some(r) => {
                 crate::decor::set_corners(&layer, r as CGFloat, radii.continuous);
-                layer.setMasksToBounds(true);
+                layer.setMasksToBounds(clip_bounds);
                 // SAFETY: clearing the mask.
                 unsafe { layer.setMask(None) };
             }
@@ -1405,6 +1511,7 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
+                interactive: false,
                 glass_size: CGSize::ZERO,
                 material,
                 shape: None,
@@ -1422,6 +1529,7 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
+                interactive: false,
                 glass_size: CGSize::ZERO,
                 material,
                 shape: None,
@@ -1431,7 +1539,7 @@ fn new_backdrop(
             // Sized by `set_backdrop`, not by its host's autoresizing.
             let glass = new_glass(style.glass_effect, CGRect::new(CGPoint::ZERO, local.size))?;
             let content = (kind == BackdropKind::ClippedGlass).then(|| {
-                let content = Container::new(view.mtm(), local);
+                let content = Container::new_glass_content(view.mtm(), local);
                 content.setWantsLayer(true);
                 // SAFETY: new_glass returned an NSGlassEffectView. AppKit clips
                 // contentView in the render server even when its own flags are off.
@@ -1447,6 +1555,7 @@ fn new_backdrop(
                 glass: Some(glass),
                 glass_style: style.glass_effect,
                 tint: None,
+                interactive: false,
                 glass_size: local.size,
                 material: MacOsBackdrop::default(),
                 shape: None,
@@ -2219,5 +2328,54 @@ mod tests {
             backdrop_kind(&tinted, 0.0, false, true),
             Some(BackdropKind::Glass)
         );
+
+        let interactive_only = ViewStyle {
+            glass_interactive: true,
+            ..ViewStyle::default()
+        };
+        assert_eq!(
+            backdrop_kind(&interactive_only, 0.0, false, true),
+            None,
+            "interactive glass needs glassEffect"
+        );
+        assert!(!has_backdrop(&interactive_only));
+    }
+
+    #[test]
+    fn interactive_glass_hosts_content_only_when_supported() {
+        let mut probed = false;
+        assert!(!uses_glass_content_with(false, false, false, || {
+            probed = true;
+            true
+        }));
+        assert!(
+            !probed,
+            "ordinary views without glass must never probe selector support"
+        );
+        assert!(!uses_glass_content_with(true, false, false, || {
+            probed = true;
+            true
+        }));
+        assert!(
+            !probed,
+            "static glass views must never probe selector support"
+        );
+        assert!(uses_glass_content_with(true, true, false, || {
+            probed = true;
+            true
+        }));
+        assert!(
+            !probed,
+            "clipped static glass views must never probe selector support"
+        );
+        assert!(
+            !uses_glass_content_with(true, false, true, || false),
+            "older macOS without effectIsInteractive keeps overflow: visible glass unclipped"
+        );
+        assert!(
+            uses_glass_content_with(true, false, true, || true),
+            "supported interactive glass hosts overflow: visible content inside contentView"
+        );
+        assert!(uses_glass_content_with(true, true, true, || true));
     }
 }

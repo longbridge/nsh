@@ -43,7 +43,7 @@ function App() {
         Old figures
       </Text>
       {/* CSS's names in a string */}
-      <Text testID="variant-lining" style={{ fontVariant: "lining-nums" }}>
+      <Text testID="variant-lining" style={{ fontVariant: "lining-nums", fontFeatureSettings: '"liga" 0, "ss01" 2' }}>
         Lining figures
       </Text>
       <Text testID="underline" style={{ textDecorationLine: "underline", textDecorationColor: "#ff3b30" }}>
@@ -163,6 +163,9 @@ function App() {
       </Text>
       <Text style={{ fontSmoothing: "antialiased" }}>
         Lighter <Text class="subpixel-antialiased">default</Text>
+      </Text>
+      <Text testID="features-class" class="font-features-['liga'_off,'ss01'_2]">
+        Class features
       </Text>
     </View>
   );

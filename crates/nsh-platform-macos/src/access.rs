@@ -782,12 +782,23 @@ pub(crate) fn active_descendant(view: &NshView) -> Option<Retained<AnyObject>> {
         .map(|v| Retained::into_super(Retained::into_super(Retained::into_super(v.ns().retain()))))
 }
 
-/// The view whose content `view` controls (`accessibilityControls`): its
-/// `AXLinkedUIElements`, as WebKit gives ARIA's `aria-controls`.
-pub(crate) fn controlled(view: &NshView) -> Option<Retained<AnyObject>> {
-    let id = view.try_state()?.props.accessibility.controls;
-    named(view, id)
+/// The views whose content `view` controls (`accessibilityControls`), in
+/// declaration order: its `AXLinkedUIElements`, as WebKit gives ARIA's
+/// `aria-controls`.
+pub(crate) fn controlled(view: &NshView) -> Option<Retained<NSArray>> {
+    let state = view.try_state()?;
+    let controls = &state.props.accessibility.controls;
+    if controls.is_empty() {
+        return None;
+    }
+    let surface = view.surface()?;
+    let mounter = surface.mounter.try_borrow().ok()?;
+    let elements: Vec<Retained<AnyObject>> = controls
+        .iter()
+        .filter_map(|id| mounter.views.get(id))
         .map(|v| Retained::into_super(Retained::into_super(Retained::into_super(v.ns().retain()))))
+        .collect();
+    (!elements.is_empty()).then(|| NSArray::from_retained_slice(&elements))
 }
 
 /// What an input's editor answers as the element of the input
@@ -833,8 +844,8 @@ pub(crate) struct ComboboxField {
     pub(crate) expanded: bool,
     /// Its active descendant.
     pub(crate) active: Option<Retained<AnyObject>>,
-    /// The list it controls.
-    pub(crate) controls: Option<Retained<AnyObject>>,
+    /// The views it controls.
+    pub(crate) controls: Option<Retained<NSArray>>,
 }
 
 /// An input that is a combo box (`role="combobox"`): its field, which

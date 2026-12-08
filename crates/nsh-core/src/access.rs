@@ -289,8 +289,9 @@ pub struct ProcessGrants {
     pub env: Vec<String>,
 }
 
-/// Filesystem roots an app may read or write. `${dataDir}` is resolved by
-/// the host to this app's own data directory, never to a JS supplied root.
+/// Filesystem roots an app may read or write. `${dataDir}` and `${cacheDir}`
+/// are resolved by the host to this app's own data and cache directories,
+/// never to a JS supplied root.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct FileGrants {
@@ -308,6 +309,9 @@ pub struct TrustedPaths {
     pub plugin_dir: Option<PathBuf>,
     /// The native user's home directory, when known.
     pub home_dir: Option<PathBuf>,
+    /// This app's cache directory ([`crate::cache_dir`]), when it keeps
+    /// one. `None` (the web, disk caching off) grants nothing.
+    pub cache_dir: Option<PathBuf>,
 }
 impl TrustedPaths {
     /// Expand one manifest root against host anchors. Relative roots are
@@ -318,6 +322,7 @@ impl TrustedPaths {
             ("${dataDir}", Some(data_dir)),
             ("${pluginDir}", self.plugin_dir.as_deref()),
             ("${homeDir}", self.home_dir.as_deref()),
+            ("${cacheDir}", self.cache_dir.as_deref()),
         ] {
             if let Some(tail) = root.strip_prefix(placeholder) {
                 let anchor = anchor
@@ -343,6 +348,52 @@ impl TrustedPaths {
             within(anchor, &path, root)
         }
     }
+}
+
+/// `roots` as the platform reads them: on Windows, whose paths start at a
+/// drive, `"/"` is every local drive (`C:\`, `D:\`, ...; not network
+/// ones), so one manifest grants the whole file system everywhere (#4851).
+/// Each other root is itself.
+pub(crate) fn fs_roots(roots: &[String]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    roots.iter().flat_map(|root| {
+        let drives = if cfg!(windows) && root == "/" {
+            local_drives()
+        } else {
+            Vec::new()
+        };
+        let own = drives
+            .is_empty()
+            .then_some(std::borrow::Cow::Borrowed(root.as_str()));
+        own.into_iter()
+            .chain(drives.into_iter().map(std::borrow::Cow::Owned))
+    })
+}
+
+/// The roots of this machine's local drives (`C:\`, ...): fixed,
+/// removable and optical ones, never a mapped network share.
+#[cfg(windows)]
+fn local_drives() -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM; never DRIVE_REMOTE (4),
+    // DRIVE_RAMDISK is 6.
+    const LOCAL: [u32; 4] = [2, 3, 5, 6];
+    // SAFETY: no arguments; a bit mask of the drive letters in use.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated root path.
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            LOCAL.contains(&kind)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn local_drives() -> Vec<String> {
+    Vec::new()
 }
 
 /// `path` without `.` and `..`, resolved by its text.
@@ -458,12 +509,9 @@ impl MediaFiles {
             }
             let data = data_dir.map(Path::to_path_buf).unwrap_or_default();
             let roots = |grants: &Capabilities| {
-                grants
-                    .fs
-                    .read
-                    .iter()
+                fs_roots(&grants.fs.read)
                     .filter_map(|root| {
-                        let expanded = lexical(&paths.resolve_root(root, &data).ok()?);
+                        let expanded = lexical(&paths.resolve_root(&root, &data).ok()?);
                         let canonical = resolved(&expanded).ok()?;
                         Some((expanded, canonical))
                     })
@@ -1915,7 +1963,7 @@ fn validate_path_pattern(path: &str) -> Result<(), String> {
     }) {
         return Err("use ${homeDir} for the native home directory".into());
     }
-    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}"]
+    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}", "${cacheDir}"]
         .into_iter()
         .find(|prefix| path.starts_with(prefix));
     let tail = placeholder.and_then(|prefix| path.strip_prefix(prefix));
@@ -2326,9 +2374,9 @@ impl Access {
         let resolved = resolved_path(&requested).map_err(FileRefusal::Invalid)?;
         let allowed = self.each(|c| {
             let roots = if write { &c.fs.write } else { &c.fs.read };
-            roots.iter().any(|root| {
+            fs_roots(roots).any(|root| {
                 paths
-                    .resolve_root(root, data_dir)
+                    .resolve_root(&root, data_dir)
                     .and_then(|r| resolved_path(&r))
                     .is_ok_and(|root| resolved.starts_with(root))
             })
@@ -2795,6 +2843,32 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn slash_is_every_local_drive_on_windows() {
+        use super::{TrustedPaths, inside};
+        use std::path::Path;
+        let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
+        let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
+        if cfg!(windows) {
+            assert!(got.iter().any(|r| r == "C:\\"), "{got:?}");
+            assert!(!got.iter().any(|r| r == "/"), "{got:?}");
+            let paths = TrustedPaths::default();
+            let read = |file: &str| {
+                got.iter().any(|root| {
+                    paths
+                        .resolve_root(root, Path::new("C:\\data"))
+                        .is_ok_and(|r| inside(Path::new(file), &r).is_some())
+                })
+            };
+            assert!(read("C:\\Windows\\win.ini"));
+            assert!(read("c:\\users\\a\\f.txt"));
+            assert!(!read("\\\\srv\\share\\f"));
+        } else {
+            assert_eq!(got, roots);
+        }
+        assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
+    }
+
+    #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
         assert_eq!(plain(r"\\?\C:\Users\a").as_deref(), Some(r"C:\Users\a"));
@@ -2842,6 +2916,7 @@ mod tests {
         let paths = super::TrustedPaths {
             plugin_dir: Some(app.clone()),
             home_dir: None,
+            cache_dir: None,
         };
         let root = paths.resolve_root("${pluginDir}/a//b/", &app).unwrap();
         assert_eq!(root, app.join("a").join("b"));
@@ -3027,14 +3102,20 @@ mod tests {
         let anchors = TrustedPaths {
             plugin_dir: Some(root.clone()),
             home_dir: Some(root.join("native-home")),
+            cache_dir: Some(root.join("native-cache")),
         };
         let access = Access {
             declared: caps(
-                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content"]}}"#,
+                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content","${cacheDir}/thumbs"]}}"#,
             ),
             granted: None,
         };
-        for path in ["assets/file", "native-home/settings/file", "content/file"] {
+        for path in [
+            "assets/file",
+            "native-home/settings/file",
+            "content/file",
+            "native-cache/thumbs/file",
+        ] {
             assert!(
                 access
                     .authorize_file_with_paths(&root.join(path), &root, &anchors, false)
@@ -3054,6 +3135,12 @@ mod tests {
         assert!(
             TrustedPaths::default()
                 .resolve_root("${homeDir}/settings", &root)
+                .is_err()
+        );
+        // No cache directory (the web, disk caching off): nothing granted.
+        assert!(
+            TrustedPaths::default()
+                .resolve_root("${cacheDir}/thumbs", &root)
                 .is_err()
         );
         assert!(

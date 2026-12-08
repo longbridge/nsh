@@ -1150,6 +1150,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             package::read_config(entry)?;
         }
         check::warn_locales(entry);
+        check::warn_fs_roots(entry);
     }
     if let Some(entry) = command.entry_mut()
         && rust_app::is_root(entry)

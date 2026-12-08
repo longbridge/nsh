@@ -48,8 +48,8 @@ pub(super) struct Relator {
     key: Key,
     /// Its `accessibilityActiveDescendant`.
     active_descendant: Option<ElementTarget>,
-    /// Its `accessibilityControls`.
-    controls: Option<ElementTarget>,
+    /// Its `accessibilityControls`, in declaration order.
+    controls: Vec<ElementTarget>,
     /// Its `accessibilityDescribedBy`.
     described_by: Option<ElementTarget>,
     /// Its own `accessibilityDescription`, while `described_by` is set.
@@ -61,25 +61,23 @@ pub(super) struct Relator {
 impl Relator {
     fn is_empty(&self) -> bool {
         self.active_descendant.is_none()
-            && self.controls.is_none()
+            && self.controls.is_empty()
             && self.described_by.is_none()
             && self.scroll_edge.is_none()
     }
 }
 
-/// Which relation a prop sets.
+/// Which single-target relation a prop sets.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Relation {
     ActiveDescendant,
-    Controls,
     DescribedBy,
 }
 
-/// What a view's relations give its accessibility now.
+/// What a view's scalar relations give its accessibility now.
 #[derive(Debug, Default, PartialEq)]
 struct Resolved {
     active_descendant: Option<NodeId>,
-    controls: Option<NodeId>,
     described_by: Option<NodeId>,
     /// Its description, while it names an element describing it.
     description: Option<Option<Arc<str>>>,
@@ -97,7 +95,7 @@ impl<M: TextEngine> Core<M> {
                 self.relators.push(Relator {
                     key,
                     active_descendant: None,
-                    controls: None,
+                    controls: Vec::new(),
                     described_by: None,
                     own_description: None,
                     scroll_edge: None,
@@ -112,7 +110,7 @@ impl<M: TextEngine> Core<M> {
     fn drop_cleared(&mut self, key: Key) {
         if self.relators.iter().any(|r| r.key == key && r.is_empty()) {
             self.relators.retain(|r| r.key != key);
-            self.apply_relations(key, Resolved::default());
+            self.apply_relations(key, Resolved::default(), &[]);
         }
     }
 
@@ -125,6 +123,14 @@ impl<M: TextEngine> Core<M> {
         };
         relator.scroll_edge = target;
         self.drop_cleared(key);
+    }
+
+    /// View `key` names the ordered views `targets` as `accessibilityControls`.
+    pub(super) fn set_controls(&mut self, key: Key, targets: Vec<ElementTarget>) {
+        if let Some(relator) = self.relator(key, !targets.is_empty()) {
+            relator.controls = targets;
+            self.drop_cleared(key);
+        }
     }
 
     /// View `key` names `target` (or nothing) by `relation`.
@@ -144,7 +150,6 @@ impl<M: TextEngine> Core<M> {
         let mut restore = None;
         match relation {
             Relation::ActiveDescendant => relator.active_descendant = target,
-            Relation::Controls => relator.controls = target,
             Relation::DescribedBy => {
                 match (relator.described_by.is_some(), target.is_some()) {
                     // Its description is its own until now.
@@ -156,13 +161,11 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if let Some(description) = restore {
-            self.apply_relations(
-                key,
-                Resolved {
-                    description: Some(description),
-                    ..self.resolved(key)
-                },
-            );
+            let props = self.nodes[key as usize].props.get_or_insert_default();
+            if props.accessibility.description != description {
+                props.accessibility.description = description;
+                self.mark(key, dirty::VIEW_PROPS);
+            }
         }
         self.drop_cleared(key);
     }
@@ -190,22 +193,57 @@ impl<M: TextEngine> Core<M> {
             .map(|r| r.own_description.clone())
     }
 
+    /// Whether `key` hangs from the root without passing through a parked
+    /// (`spare` or `left_behind`) virtualized list cell, an uncreated
+    /// scroll-culled layout ancestor, an unmounted overlay / `position: fixed`
+    /// host, or a `display: none`-held modal root.
+    fn in_live_tree(&self, mut key: Key) -> bool {
+        while key != super::NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.spare
+                || node.left_behind
+                || (node.layout.is_some() && !node.created)
+                || (node.is_overlay() && self.overlay(key).is_none_or(|s| s.host.is_none()))
+                || node.root.as_ref().is_some_and(|r| r.held)
+            {
+                return false;
+            }
+            if key == self.root {
+                return true;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
     /// The native views the relations of every view name now, and the
     /// text describing it, into their props: before the round's views go
     /// out.
     pub(super) fn sync_relations(&mut self) {
+        let mut targets = Vec::new();
         for i in 0..self.relators.len() {
-            let key = self.relators[i].key;
-            let resolved = self.resolved(key);
-            self.apply_relations(key, resolved);
+            let r = &self.relators[i];
+            let key = r.key;
+            targets.clear();
+            for target in &r.controls {
+                if let Some(id) = target.node()
+                    && let Ok(k) = self.key(id)
+                    && self.nodes[k as usize].created
+                    && self.in_live_tree(k)
+                {
+                    let node_id = self.nodes[k as usize].id;
+                    if !targets.contains(&node_id) {
+                        targets.push(node_id);
+                    }
+                }
+            }
+            let resolved = self.resolved(r);
+            self.apply_relations(key, resolved, &targets);
         }
     }
 
     /// What the relations of view `key` give it now.
-    fn resolved(&self, key: Key) -> Resolved {
-        let Some(r) = self.relators.iter().find(|r| r.key == key) else {
-            return Resolved::default();
-        };
+    fn resolved(&self, r: &Relator) -> Resolved {
         let named = |t: &Option<ElementTarget>| {
             t.as_ref()
                 .and_then(|t| self.key(t.node()?).ok())
@@ -229,7 +267,6 @@ impl<M: TextEngine> Core<M> {
         });
         Resolved {
             active_descendant: named(&r.active_descendant).map(|(_, id)| id),
-            controls: named(&r.controls).map(|(_, id)| id),
             described_by: describing.map(|(_, id)| id),
             description: r.described_by.as_ref().map(|_| {
                 describing
@@ -295,13 +332,12 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    fn apply_relations(&mut self, key: Key, resolved: Resolved) {
+    fn apply_relations(&mut self, key: Key, resolved: Resolved, controls: &[NodeId]) {
         let node = &mut self.nodes[key as usize];
         let scroll_edge = node.props.as_ref().and_then(|p| p.scroll_edge_element);
         let a = node.props.as_ref().map(|p| &p.accessibility);
         let current = Resolved {
             active_descendant: a.and_then(|a| a.active_descendant),
-            controls: a.and_then(|a| a.controls),
             described_by: a.and_then(|a| a.described_by),
             description: resolved
                 .description
@@ -309,14 +345,18 @@ impl<M: TextEngine> Core<M> {
                 .map(|_| a.and_then(|a| a.description.clone())),
             scroll_edge,
         };
-        if current == resolved {
+        let controls_equal = a.map_or(&[][..], |a| a.controls.as_slice()) == controls;
+        if current == resolved && controls_equal {
             return;
         }
         let props = node.props.get_or_insert_default();
         props.scroll_edge_element = resolved.scroll_edge;
         let a = &mut props.accessibility;
         a.active_descendant = resolved.active_descendant;
-        a.controls = resolved.controls;
+        if !controls_equal {
+            a.controls.clear();
+            a.controls.extend_from_slice(controls);
+        }
         a.described_by = resolved.described_by;
         if let Some(description) = resolved.description {
             a.description = description;

@@ -26,19 +26,17 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-#[cfg(feature = "dev")]
-use objc2_foundation::NSDictionary;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSMutableAttributedString,
-    NSMutableDictionary, NSObject, NSRange, NSSet, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
+    NSMutableDictionary, NSNumber, NSObject, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
-    NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, NSTextAlignment,
-    UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets, UIKeyCommand,
-    UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
-    UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
-    UITextInlinePredictionType, UITextSmartDashesType, UITextSmartQuotesType,
-    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
+    NSObjectUIAccessibility, NSTextAlignment, UIAccessibilityIdentification, UIColor, UIControl,
+    UIControlEvents, UIEdgeInsets, UIKeyCommand, UIKeyboardAppearance, UIKeyboardType, UILabel,
+    UIPress, UIPressesEvent, UIResponder, UIReturnKeyType, UITextAutocapitalizationType,
+    UITextAutocorrectionType, UITextField, UITextInlinePredictionType, UITextSmartDashesType,
+    UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -1472,6 +1470,27 @@ enum Editor {
     },
 }
 
+impl Editor {
+    fn typing_attributes(
+        &self,
+    ) -> Option<Retained<NSDictionary<NSAttributedStringKey, AnyObject>>> {
+        match self {
+            Self::Line(field) => field.typingAttributes(),
+            Self::Area { view, .. } => Some(view.typingAttributes()),
+        }
+    }
+
+    fn set_typing_attributes(&self, attributes: &NSDictionary<NSAttributedStringKey, AnyObject>) {
+        // SAFETY: callers provide UIKit attributes with valid value types.
+        unsafe {
+            match self {
+                Self::Line(field) => field.setTypingAttributes(Some(attributes)),
+                Self::Area { view, .. } => view.setTypingAttributes(attributes),
+            }
+        }
+    }
+}
+
 /// The native side of an `<input>`.
 pub(crate) struct Input {
     container: Retained<UIView>,
@@ -1490,11 +1509,13 @@ pub(crate) struct Input {
     /// progress: setting it then would end the input method's session and
     /// commit what it composes, so it waits for the composition to end.
     pending: Option<(String, u32)>,
-    /// Last locale applied to the active editor (`None` until applied once).
-    applied_locale: Option<Option<nsh_core::platform::Locale>>,
-    /// A locale update arrived during an IME composition and waits until the
+    /// Last locale and explicit kerning setting applied to the active editor.
+    applied_attributes: Option<(Option<nsh_core::platform::Locale>, bool)>,
+    /// An attribute update arrived during an IME composition and waits until the
     /// composition ends before touching editor attributes or text storage.
-    pending_locale: bool,
+    pending_attributes: bool,
+    /// A feature-bearing font (or its reset) must not replace marked text.
+    pending_font: bool,
     /// The focused input's keyboard traits changed during an IME
     /// composition: the keyboard shows them once it ends
     /// ([`Self::reload_keyboard`]).
@@ -1520,8 +1541,9 @@ impl Input {
             known: String::new(),
             composition: None,
             pending: None,
-            applied_locale: None,
-            pending_locale: false,
+            applied_attributes: None,
+            pending_attributes: false,
+            pending_font: false,
             pending_reload: false,
             config: None,
             content: Bounds::default(),
@@ -1691,8 +1713,9 @@ impl Input {
             } else {
                 Editor::Line(Field::new(mtm))
             };
-            self.applied_locale = None;
-            self.pending_locale = false;
+            self.applied_attributes = None;
+            self.pending_attributes = false;
+            self.pending_font = false;
             self.attach(target);
             self.editor_view()
                 .setAccessibilityLabel(label.as_deref(), mtm);
@@ -1705,6 +1728,14 @@ impl Input {
             }
         }
         let font = text::ui_font(&config.style);
+        let feature_font = self.pending_font
+            || config.style.font_feature_settings != Default::default()
+            || self
+                .config
+                .as_ref()
+                .is_some_and(|old| old.style.font_feature_settings != Default::default());
+        self.pending_font = feature_font
+            && (self.composition.is_some() || marked_text(self.editor_view()).is_some());
         let color = ui_color(config.style.color);
         let align = match config.align {
             // Natural follows the editor's (mirrored) direction.
@@ -1723,7 +1754,9 @@ impl Input {
         };
         match &self.editor {
             Editor::Line(field) => {
-                field.setFont(Some(&font));
+                if !self.pending_font {
+                    field.setFont(Some(&font));
+                }
                 field.setTextColor(Some(&color));
                 field.setTextAlignment(align);
                 field.setEnabled(config.editable);
@@ -1736,7 +1769,9 @@ impl Input {
                 field.ivars().sink.set(is_sink(&config));
             }
             Editor::Area { view, placeholder } => {
-                view.setFont(Some(&font));
+                if !self.pending_font {
+                    view.setFont(Some(&font));
+                }
                 view.setTextColor(Some(&color));
                 view.setTextAlignment(align);
                 view.setEditable(config.editable);
@@ -1782,7 +1817,9 @@ impl Input {
         let auto_focus = config.auto_focus;
         let reports = config.report_scroll;
         self.config = Some(config);
-        self.sync_locale(false);
+        // Font setters may reset attributes even when the settings stayed
+        // the same. Reapply them to opted-in inputs.
+        self.sync_text_attributes(feature_font);
         self.layout_placeholder();
         self.update_placeholder();
         if reload {
@@ -1868,6 +1905,9 @@ impl Input {
     /// every edit (a commit that changed the text was reported first).
     pub(crate) fn compose(&mut self, marked: Option<String>) -> Option<(bool, String)> {
         if self.composition == marked {
+            if marked.is_none() {
+                self.finish_attributes();
+            }
             return None;
         }
         self.composition.clone_from(&marked);
@@ -1879,9 +1919,7 @@ impl Input {
         {
             self.apply_value(&text, count);
         }
-        if self.pending_locale {
-            self.sync_locale(true);
-        }
+        self.finish_attributes();
         if self.pending_reload {
             self.reload_keyboard();
         }
@@ -1903,27 +1941,67 @@ impl Input {
         }
     }
 
-    /// Applies `config.locale` to the active editor when it changed (or when
+    /// Applies locale and explicit kerning to the active editor when changed (or when
     /// `force` is set after replacing text / ending composition). Defers
     /// without mutating attributes or storage while IME marked text is active.
-    fn sync_locale(&mut self, force: bool) {
+    fn sync_text_attributes(&mut self, force: bool) {
         let Some(config) = self.config.as_ref() else {
             return;
         };
-        if !force && self.applied_locale == Some(config.locale) {
-            self.pending_locale = false;
+        let kern_off = input_kern_off(config);
+        let attributes = (config.locale, kern_off);
+        if !force && !self.pending_font && self.applied_attributes == Some(attributes) {
+            self.pending_attributes = false;
             return;
         }
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
-            self.pending_locale = true;
+            self.pending_attributes = true;
             return;
         }
-        match &self.editor {
-            Editor::Line(field) => apply_field_locale(field, config),
-            Editor::Area { view, .. } => apply_text_view_locale(view, config.locale),
+        if self.pending_font {
+            let selected = selection(self.editor_view());
+            let font = text::ui_font(&config.style);
+            match &self.editor {
+                Editor::Line(field) => field.setFont(Some(&font)),
+                Editor::Area { view, .. } => view.setFont(Some(&font)),
+            }
+            self.pending_font = false;
+            if let Some((start, end)) = selected
+                && selection(self.editor_view()) != selected
+            {
+                self.select(start, end);
+            }
         }
-        self.applied_locale = Some(config.locale);
-        self.pending_locale = false;
+        let kern =
+            (kern_off || self.applied_attributes.is_some_and(|(_, off)| off)).then_some(kern_off);
+        match &self.editor {
+            Editor::Line(field) => apply_field_attributes(field, config, kern),
+            Editor::Area { view, .. } => apply_text_view_attributes(view, config.locale, kern),
+        }
+        self.applied_attributes = Some(attributes);
+        self.pending_attributes = false;
+    }
+
+    /// Flushes deferred attributes or repairs explicit kerning in typing
+    /// attributes, which UIKit can reset on selection changes.
+    fn finish_attributes(&mut self) {
+        if self.pending_attributes || self.pending_font {
+            self.sync_text_attributes(true);
+            return;
+        }
+        if !self.config.as_ref().is_some_and(input_kern_off)
+            || self.composition.is_some()
+            || marked_text(self.editor_view()).is_some()
+        {
+            return;
+        }
+        if let Some(typing) = self.editor.typing_attributes()
+            && !typing_matches_kern(&typing, true)
+        {
+            let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
+            set_kern_attribute(&updated, true);
+            self.editor.set_typing_attributes(&updated);
+        }
     }
 
     fn set_text(&mut self, text: &str) {
@@ -1933,7 +2011,7 @@ impl Input {
             Editor::Line(field) => field.setText(Some(&text)),
             Editor::Area { view, .. } => view.setText(Some(&text)),
         }
-        self.sync_locale(true);
+        self.sync_text_attributes(true);
         self.update_placeholder();
     }
 
@@ -2177,6 +2255,13 @@ fn language_attr_key() -> Retained<NSAttributedStringKey> {
     NSString::from_str("NSLanguage")
 }
 
+// UIKit inputs do not currently apply letterSpacing. Preserve that behavior;
+// only add the explicit disable-kerning attribute at zero spacing.
+fn input_kern_off(config: &InputConfig) -> bool {
+    config.style.letter_spacing == Points::ZERO
+        && config.style.font_feature_settings.get(*b"kern") == Some(0)
+}
+
 /// Whether every character in `attr` already carries `NSLanguage` matching
 /// `wanted` (`None` meaning absent).
 fn attributed_matches_language(
@@ -2184,20 +2269,25 @@ fn attributed_matches_language(
     key: &NSAttributedStringKey,
     wanted: Option<&NSString>,
 ) -> bool {
+    attributed_matches(attr, key, |current| match (current, wanted) {
+        (None, None) => true,
+        (Some(found), Some(expected)) => found.downcast_ref::<NSString>() == Some(expected),
+        _ => false,
+    })
+}
+
+fn attributed_matches(
+    attr: &NSAttributedString,
+    key: &NSAttributedStringKey,
+    matches: impl Fn(Option<&AnyObject>) -> bool,
+) -> bool {
     let len = attr.length();
     let mut index = 0;
     while index < len {
         let mut effective = NSRange::new(0, 0);
         // SAFETY: `index < len` and `effective` is a valid writable out-pointer.
         let current = unsafe { attr.attribute_atIndex_effectiveRange(key, index, &mut effective) };
-        let matches = match (current, wanted) {
-            (None, None) => true,
-            (Some(found), Some(expected)) => found
-                .downcast_ref::<NSString>()
-                .is_some_and(|s| s == expected),
-            _ => false,
-        };
-        if !matches {
+        if !matches(current.as_deref()) {
             return false;
         }
         index = effective
@@ -2208,10 +2298,27 @@ fn attributed_matches_language(
     true
 }
 
-/// Applies `config.locale` to a single-line `UITextField`. Caller must ensure
+fn attributed_matches_kern(attr: &NSAttributedString, off: bool) -> bool {
+    // SAFETY: immutable UIKit attribute key.
+    attributed_matches(attr, unsafe { NSKernAttributeName }, |current| {
+        kern_matches(current, off)
+    })
+}
+
+fn kern_matches(current: Option<&AnyObject>, off: bool) -> bool {
+    if off {
+        current
+            .and_then(|v| v.downcast_ref::<NSNumber>())
+            .is_some_and(|v| v.doubleValue() == 0.0)
+    } else {
+        current.is_none()
+    }
+}
+
+/// Applies locale and explicit kerning to a single-line `UITextField`. Caller must ensure
 /// no IME marked text is active (`setDefaultTextAttributes:` updates existing
 /// text as well as subsequent typing).
-fn apply_field_locale(field: &UITextField, config: &InputConfig) {
+fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Option<bool>) {
     let key = language_attr_key();
     let wanted = config.locale.map(|l| NSString::from_str(l.as_str()));
     let sel = selection(field.as_ref());
@@ -2222,23 +2329,16 @@ fn apply_field_locale(field: &UITextField, config: &InputConfig) {
             Some(value) => defaults.insert(&*key, &**value),
             None => defaults.removeObjectForKey(&*key),
         }
-        field.setDefaultTextAttributes(&defaults);
-    }
-    if let Some(typing) = field.typingAttributes() {
-        let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
-        // SAFETY: same valid key/value types as above.
-        unsafe {
-            match &wanted {
-                Some(value) => updated.insert(&*key, &**value),
-                None => updated.removeObjectForKey(&*key),
-            }
-            field.setTypingAttributes(Some(&updated));
+        if let Some(off) = kern {
+            set_kern_attribute(&defaults, off);
         }
+        field.setDefaultTextAttributes(&defaults);
     }
     if !config.secure
         && let Some(current) = field.attributedText()
         && current.length() > 0
-        && !attributed_matches_language(&current, &key, wanted.as_deref())
+        && (!attributed_matches_language(&current, &key, wanted.as_deref())
+            || kern.is_some_and(|off| !attributed_matches_kern(&current, off)))
     {
         let mutable = NSMutableAttributedString::initWithAttributedString(
             NSMutableAttributedString::alloc(),
@@ -2252,27 +2352,40 @@ fn apply_field_locale(field: &UITextField, config: &InputConfig) {
                 None => mutable.removeAttribute_range(&key, range),
             }
         }
+        if let Some(off) = kern {
+            set_storage_kern(&mutable, range, off);
+        }
         field.setAttributedText(Some(&mutable));
     }
     if let Some((a, b)) = sel {
         set_selection(field.as_ref(), a, b);
     }
+    // Restoring selection can reset typing attributes.
+    if let Some(typing) = field.typingAttributes() {
+        let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
+        // SAFETY: same valid key/value types as above.
+        unsafe {
+            match &wanted {
+                Some(value) => updated.insert(&*key, &**value),
+                None => updated.removeObjectForKey(&*key),
+            }
+            if let Some(off) = kern {
+                set_kern_attribute(&updated, off);
+            }
+            field.setTypingAttributes(Some(&updated));
+        }
+    }
 }
 
-/// Applies `locale` to a multiline `UITextView`'s typing attributes and
+/// Applies locale and explicit kerning to a multiline `UITextView`'s typing attributes and
 /// existing `textStorage`. Caller must ensure no IME marked text is active.
-fn apply_text_view_locale(view: &UITextView, locale: Option<nsh_core::platform::Locale>) {
+fn apply_text_view_attributes(
+    view: &UITextView,
+    locale: Option<nsh_core::platform::Locale>,
+    kern: Option<bool>,
+) {
     let key = language_attr_key();
     let wanted = locale.map(|l| NSString::from_str(l.as_str()));
-    let typing = NSMutableDictionary::dictionaryWithDictionary(&view.typingAttributes());
-    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
-    unsafe {
-        match &wanted {
-            Some(value) => typing.insert(&*key, &**value),
-            None => typing.removeObjectForKey(&*key),
-        }
-        view.setTypingAttributes(&typing);
-    }
     let storage = view.textStorage();
     let len = storage.length();
     if len > 0 && !attributed_matches_language(&storage, &key, wanted.as_deref()) {
@@ -2283,6 +2396,59 @@ fn apply_text_view_locale(view: &UITextView, locale: Option<nsh_core::platform::
                 Some(value) => storage.addAttribute_value_range(&key, value, range),
                 None => storage.removeAttribute_range(&key, range),
             }
+        }
+    }
+    if let Some(off) = kern
+        && len > 0
+        && !attributed_matches_kern(&storage, off)
+    {
+        set_storage_kern(&storage, NSRange::new(0, len), off);
+    }
+    let typing = NSMutableDictionary::dictionaryWithDictionary(&view.typingAttributes());
+    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
+    unsafe {
+        match &wanted {
+            Some(value) => typing.insert(&*key, &**value),
+            None => typing.removeObjectForKey(&*key),
+        }
+        if let Some(off) = kern {
+            set_kern_attribute(&typing, off);
+        }
+        view.setTypingAttributes(&typing);
+    }
+}
+
+fn typing_matches_kern(typing: &NSDictionary<NSAttributedStringKey, AnyObject>, off: bool) -> bool {
+    // SAFETY: immutable UIKit attribute key.
+    kern_matches(
+        typing
+            .objectForKey(unsafe { NSKernAttributeName })
+            .as_deref(),
+        off,
+    )
+}
+
+fn set_kern_attribute(
+    attributes: &NSMutableDictionary<NSAttributedStringKey, AnyObject>,
+    off: bool,
+) {
+    // SAFETY: NSKernAttributeName takes an NSNumber.
+    unsafe {
+        if off {
+            attributes.insert(NSKernAttributeName, &*NSNumber::new_f64(0.0));
+        } else {
+            attributes.removeObjectForKey(NSKernAttributeName);
+        }
+    }
+}
+
+fn set_storage_kern(storage: &NSMutableAttributedString, range: NSRange, off: bool) {
+    // SAFETY: callers pass a range covering storage; NSKernAttributeName takes an NSNumber.
+    unsafe {
+        if off {
+            storage.addAttribute_value_range(NSKernAttributeName, &NSNumber::new_f64(0.0), range);
+        } else {
+            storage.removeAttribute_range(NSKernAttributeName, range);
         }
     }
 }
@@ -2301,6 +2467,9 @@ fn placeholder_attributed(
     unsafe {
         attributes.insert(NSFontAttributeName, font);
         attributes.insert(NSForegroundColorAttributeName, &color);
+        if input_kern_off(config) {
+            set_kern_attribute(&attributes, true);
+        }
         if let Some(locale) = config.locale {
             let key = language_attr_key();
             let value = NSString::from_str(locale.as_str());
@@ -2560,7 +2729,7 @@ mod tests {
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
     #[allow(clippy::field_reassign_with_default)]
-    fn locale_updates_apply_to_existing_text_and_defer_during_composition() {
+    fn attribute_updates_apply_to_existing_text_and_defer_during_composition() {
         use std::{cell::RefCell, sync::Arc};
 
         use dispatch2::MainThreadBound;
@@ -2598,6 +2767,7 @@ mod tests {
         );
 
         let key = language_attr_key();
+        let kern_off = nsh_core::FontFeatureSettings::new(&[(*b"kern", 0)]).unwrap();
         let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
         let ja = nsh_core::platform::Locale::parse("ja").unwrap();
         let hk = nsh_core::platform::Locale::parse("zh-HK").unwrap();
@@ -2620,13 +2790,15 @@ mod tests {
             input.configure(cfg.clone(), &target, mtm);
             input.set_value("直骨", 0);
 
-            let check_lang = |input: &Input, expected: &NSString| match &input.editor {
+            let check_lang = |input: &Input, expected: &NSString, off| match &input.editor {
                 Editor::Line(field) => {
                     let attr = field.attributedText().expect("field attributedText");
                     assert!(
                         attributed_matches_language(&attr, &key, Some(expected)),
                         "field attributedText did not carry {expected}"
                     );
+                    assert!(attributed_matches_kern(&attr, off));
+                    assert!(typing_matches_kern(&field.defaultTextAttributes(), off));
                 }
                 Editor::Area { view, .. } => {
                     let storage = view.textStorage();
@@ -2634,9 +2806,21 @@ mod tests {
                         attributed_matches_language(&storage, &key, Some(expected)),
                         "textStorage did not carry {expected}"
                     );
+                    assert!(attributed_matches_kern(&storage, off));
+                    assert!(typing_matches_kern(&view.typingAttributes(), off));
                 }
             };
-            check_lang(&input, &zh_ns);
+            check_lang(&input, &zh_ns, false);
+
+            // A feature-only change must not be skipped by the locale cache.
+            cfg.style.font_feature_settings = kern_off;
+            input.configure(cfg.clone(), &target, mtm);
+            check_lang(&input, &zh_ns, true);
+            input.configure(cfg.clone(), &target, mtm);
+            check_lang(&input, &zh_ns, true);
+            cfg.style.font_feature_settings = Default::default();
+            input.configure(cfg.clone(), &target, mtm);
+            check_lang(&input, &zh_ns, false);
 
             // Start a real UIKit marked-text composition through UITextInput
             // and reconfigure with a new locale while the marked range is live.
@@ -2662,10 +2846,15 @@ mod tests {
             input.compose(marked_text(input.editor_view()));
 
             cfg.locale = Some(ja);
+            cfg.style.font_feature_settings = kern_off;
             input.configure(cfg.clone(), &target, mtm);
             assert!(
-                input.pending_locale,
+                input.pending_attributes,
                 "locale update should defer during marked text (multiline={multiline})"
+            );
+            assert!(
+                input.pending_font,
+                "font update must defer during marked text"
             );
             assert_eq!(
                 marked_text(input.editor_view()).as_deref(),
@@ -2684,13 +2873,35 @@ mod tests {
             let _: () = unsafe { msg_send![input.editor_view(), unmarkText] };
             assert_eq!(marked_text(input.editor_view()), None);
             input.compose(None);
-            assert!(!input.pending_locale);
-            check_lang(&input, &ja_ns);
+            assert!(!input.pending_attributes);
+            assert!(!input.pending_font);
+            check_lang(&input, &ja_ns, true);
+
+            // The selection callback must restore typing attributes even when
+            // neither the text nor the composition changed.
+            input.select(0, 0);
+            let typing = input
+                .editor
+                .typing_attributes()
+                .expect("focused editor typing attributes");
+            let typing = NSMutableDictionary::dictionaryWithDictionary(&typing);
+            set_kern_attribute(&typing, false);
+            input.editor.set_typing_attributes(&typing);
+            input.compose(None);
+            let typing = input
+                .editor
+                .typing_attributes()
+                .expect("focused editor typing attributes");
+            assert!(
+                typing_matches_kern(&typing, true),
+                "selection callback lost explicit kerning"
+            );
 
             // Subsequent locale switch outside composition applies immediately.
             cfg.locale = Some(hk);
+            cfg.style.font_feature_settings = Default::default();
             input.configure(cfg, &target, mtm);
-            check_lang(&input, &hk_ns);
+            check_lang(&input, &hk_ns, false);
 
             input.editor_view().resignFirstResponder();
             input.container.removeFromSuperview();

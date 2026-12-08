@@ -382,8 +382,14 @@ struct Face {
     metrics: Metrics,
 }
 
-/// What resolves a font: `(fontFamily, weight, italic, fontVariant)`.
-type FaceKey = (Option<FontFamily>, u16, bool, u8);
+/// What resolves a font: family, weight, italic, variant and explicit features.
+type FaceKey = (
+    Option<FontFamily>,
+    u16,
+    bool,
+    u8,
+    nsh_core::FontFeatureSettings,
+);
 
 /// The fonts an engine knows, as of a [`FONT_GENERATION`].
 struct Fonts {
@@ -508,6 +514,7 @@ impl GpuiTextEngine {
             style.font_weight,
             style.italic,
             style.font_variant.0,
+            style.font_feature_settings,
         );
         let mut fonts = self.fonts();
         if let Some(face) = fonts.faces.get(&key) {
@@ -548,13 +555,20 @@ impl GpuiTextEngine {
             Some(gpui::FontFallbacks::from_fonts(fallbacks))
         };
         let features: Vec<(String, u32)> = style
-            .font_variant
-            .tags()
-            .map(|t| (t.to_owned(), 1))
+            .font_feature_settings
+            .effective(style.font_variant)
+            .map(|(tag, value)| {
+                let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+                (tag.to_owned(), value)
+            })
             .collect();
         let font = Font {
             family,
-            features: FontFeatures(Arc::new(features)),
+            features: if features.is_empty() {
+                FontFeatures::default()
+            } else {
+                FontFeatures(Arc::new(features))
+            },
             fallbacks,
             weight: FontWeight(f32::from(style.font_weight)),
             style: if style.italic {
@@ -4519,6 +4533,17 @@ pub(crate) mod tests {
             system().all_font_names().iter().any(|n| n == "Pacifico"),
         );
         assert_eq!(&*engine.face(&style).font.family, "Pacifico");
+        let featured = ResolvedTextStyle {
+            font_variant: nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS),
+            font_feature_settings: nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3")
+                .unwrap(),
+            ..style
+        };
+        assert_eq!(
+            engine.font(&featured).features.tag_value_list(),
+            &[("ss01".to_owned(), 3), ("tnum".to_owned(), 0)]
+        );
+        assert!(engine.font(&style).features.tag_value_list().is_empty());
         // Pacifico is tall: its lines are more than 1.5 ems.
         assert!(after.height.0 > 30.0, "{after:?}");
 

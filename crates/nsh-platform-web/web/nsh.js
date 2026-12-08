@@ -112,7 +112,7 @@ function heldModifier(e) {
 const CARET_STYLE = [
   "direction", "boxSizing", "width", "height", "borderTopWidth", "borderRightWidth", "borderBottomWidth",
   "borderLeftWidth", "borderStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontStyle",
-  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "textAlign",
+  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings", "textAlign",
   "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
 ];
 /** `accessibilityRole`s whose ARIA role has another name; others are the same. */
@@ -621,6 +621,22 @@ const LEAVING_SCHEMES = /^(?:https?|blob|data|file|about):$/;
 function navigationIndex() {
   const index = globalThis.navigation?.currentEntry?.index;
   return Number.isInteger(index) && index >= 0 ? index : null;
+}
+
+/** How far back a traversal of the page's own may go from the entry at
+ * `from` (`delta` < 0) without leaving the document: no further than the
+ * document's first entry in the tab's history (`sameDocument` among the
+ * Navigation API's entries). A tab whose history is full drops the oldest
+ * entries a page pushed with no user action to make room for new ones, so
+ * the page can have fewer entries than it pushed. `delta` itself where the
+ * browser has no Navigation API. */
+function stepWithinDocument(delta, from) {
+  const navigation = globalThis.navigation;
+  if (delta >= 0 || from == null || typeof navigation?.entries !== "function") return delta;
+  const entries = navigation.entries();
+  let first = Math.min(from, entries.length - 1);
+  while (first > 0 && entries[first - 1]?.sameDocument) first--;
+  return Math.max(delta, first - from);
 }
 
 /** The offset of local time at `ms` (since the epoch) in seconds east of UTC. */
@@ -1177,8 +1193,8 @@ function measureContext() {
  * measures it at. The run's layout is forced for each string; the engine
  * caches the widths and measures figures by their characters.
  */
-function measureWidth(cx, font, text, numeric = "normal") {
-  const width = measureDrawnText(font, numeric, text);
+function measureWidth(cx, font, text, numeric = "normal", features = "normal") {
+  const width = measureDrawnText(font, numeric, text, features);
   if (width != null) return width;
   cx.font = font;
   return cx.measureText(text).width;
@@ -1193,7 +1209,7 @@ let measureSpan = null;
  * CSS (font-variant-numeric: Chrome 52, Firefox 34, Safari 9.1), or null
  * without a document to measure in.
  */
-function measureDrawnText(font, numeric, text) {
+function measureDrawnText(font, numeric, text, features = "normal") {
   if (typeof document === "undefined" || !document.body) return null;
   if (!measureSpan?.isConnected) {
     const box = document.createElement("div");
@@ -1202,15 +1218,16 @@ function measureDrawnText(font, numeric, text) {
       + "visibility:hidden;pointer-events:none;contain:strict";
     measureSpan = document.createElement("span");
     measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
-      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;"
-      + "font-feature-settings:normal";
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
     box.append(measureSpan);
     document.body.append(box);
   }
-  // `font` resets the variant: set it first, as the run's CSS does.
+  // `font` resets the variant and feature settings: set it first, as the
+  // run's CSS does. Plain text needs no extra feature declaration.
   measureSpan.style.letterSpacing = "normal";
   measureSpan.style.font = font;
   measureSpan.style.fontVariantNumeric = numeric;
+  if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
   measureSpan.textContent = text;
   return measureSpan.getBoundingClientRect().width;
 }
@@ -1218,8 +1235,8 @@ function measureDrawnText(font, numeric, text) {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges, rtl = false) {
-  measureDrawnText(font, numeric || "normal", text);
+function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false) {
+  measureDrawnText(font, numeric || "normal", text, features);
   measureSpan.style.direction = rtl ? "rtl" : "ltr";
   measureSpan.style.unicodeBidi = rtl ? "bidi-override" : "normal";
   measureSpan.style.letterSpacing = `${spacing}px`;
@@ -1549,12 +1566,12 @@ class Player {
           }
           return measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl));
         },
-        measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
-          measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
-        text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count, rtl) => {
+        measure_numeric_text: (fp, fl, np, nl, ep, el, tp, tl) =>
+          measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl), this.str(ep, el)),
+        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, rtl);
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl);
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
@@ -2400,6 +2417,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
     root._events = new Set();
@@ -3008,6 +3026,13 @@ class Player {
     return `${this.classPrefix}v${id}`;
   }
 
+  relationId(source, id) {
+    const target = this.view(id);
+    if (target) return target.id || (target.id = this.domId(id));
+    (this.relating ??= new Set()).add(source);
+    return "";
+  }
+
   /** The views that name others (`aria-activedescendant`,
    * `aria-controls`, `aria-describedby`) point at them by DOM id, after
    * the batch made them: a row may be made after the field naming it. A
@@ -3018,20 +3043,26 @@ class Player {
     const pending = this.relating;
     this.relating = null;
     for (const el of pending) {
-      if (el.isConnected === false) continue;
+      // Skip deleted views, not detached-but-live ones (e.g. a closed overlay):
+      // clearing or updating their attributes while detached keeps them in sync
+      // when they are re-inserted without a new ViewProps.
+      if (el._id != null && this.view(el._id) !== el) continue;
       const p = el._props ?? {};
       // The element that keeps the focus: an input's field.
       const focused = el._field ?? el;
-      for (const [name, id] of [
+      for (const [name, target] of [
         ["aria-activedescendant", p.activeDescendant],
         ["aria-controls", p.controls],
         ["aria-describedby", p.describedBy],
       ]) {
         if (focused !== el) el.removeAttribute(name);
-        const target = id == null ? null : this.view(id);
-        if (target && !target.id) target.id = this.domId(id);
-        if (id != null && !target) (this.relating ??= new Set()).add(el);
-        const ids = [target?.id, name === "aria-describedby" && this.valueNode(el)?.id].filter(Boolean);
+        const ids = Array.isArray(target)
+          ? target.map(id => this.relationId(el, id)).filter(Boolean)
+          : target == null ? [] : [this.relationId(el, target)].filter(Boolean);
+        if (name === "aria-describedby") {
+          const valueId = this.valueNode(el)?.id;
+          if (valueId) ids.push(valueId);
+        }
         if (ids.length) focused.setAttribute(name, ids.join(" "));
         else focused.removeAttribute(name);
       }
@@ -7592,11 +7623,21 @@ class Player {
   }
 
   /** A traversal of the player's own (`watchLeaving` tells its `navigate`
-   * from the user's). */
+   * from the user's). One the browser dropped the page's entries for stops
+   * at the page's first (`stepWithinDocument`), and that entry takes the
+   * place of the one it was for once it lands (`popState`). */
   goOwn(delta) {
+    const step = stepWithinDocument(delta, this.ownIndex());
+    if (step !== delta) this.shortStep = true;
+    if (!step) {
+      // Already at the page's first entry: `history.go(0)` would reload
+      // the page. It lands where it is.
+      setTimeout(() => this.popState({ state: history.state }), 0);
+      return;
+    }
     // With the API's entries unavailable no `navigate` comes either.
-    if (navigationIndex() != null) this.ownSteps?.push(delta);
-    history.go(delta);
+    if (navigationIndex() != null) this.ownSteps?.push(step);
+    history.go(step);
   }
 
   /** Goes `delta` entries through the history, its `popstate` ignored;
@@ -8036,6 +8077,13 @@ class Player {
         this.ignoredPops++;
         this.goOwn(delta);
         return;
+      }
+      if (this.shortStep) {
+        // It stopped short of the entry it was for (`goOwn`): the entry it
+        // landed on becomes that one, with its depth and address.
+        this.shortStep = false;
+        const index = this.historyIndex;
+        history.replaceState(this.historyState(this.historyDepths[index] ?? 0), "", this.historyUrls[index]);
       }
       // A traversal of the player's own landed: the address waiting for it
       // goes to the entry, or the core takes the entry's (the app did not
