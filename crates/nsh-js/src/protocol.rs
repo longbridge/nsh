@@ -826,6 +826,7 @@ fn decode_style<'js>(
             Type::Int | Type::Float => {
                 StyleValue::Number(value.as_number().unwrap_or_default() as f32)
             }
+            Type::Bool => StyleValue::Bool(value.as_bool().unwrap_or(false)),
             Type::String => {
                 string = value.as_string().expect("string").to_string()?;
                 StyleValue::Str(&string)

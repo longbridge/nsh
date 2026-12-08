@@ -759,6 +759,8 @@ pub struct ViewStyle {
     pub glass_effect: GlassEffect,
     /// `glassTintColor`: the tint of `glassEffect`'s native material.
     pub glass_tint_color: Option<Color>,
+    /// `glassInteractive`: lets `glassEffect`'s native material react to presses.
+    pub glass_interactive: bool,
     /// The macOS backdrop from `macos={{ backdrop }}`, projected at mount time.
     pub macos_backdrop: Option<MacOsBackdrop>,
     /// The Windows backdrop from `windows={{ backdrop }}`, projected at
@@ -1116,6 +1118,7 @@ impl ViewStyle {
         backdrop_material: BackdropMaterial::UltraThin,
         glass_effect: GlassEffect::None,
         glass_tint_color: None,
+        glass_interactive: false,
         macos_backdrop: None,
         windows_backdrop: None,
         outline: Outline::NONE,
@@ -1901,6 +1904,7 @@ style_keys! {
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
     GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
+    GlassInteractive = "glassInteractive": View "boolean" "Lets the native Liquid Glass (`glassEffect`) react to presses on macOS 27 and later: the glass swells and highlights under the pointer, clipping its content to the glass shape regardless of `overflow`. Defaults to `false`. Has no effect without glass or on earlier systems and other platforms.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
     OutlineColor = "outlineColor": View "ColorValue",
@@ -2010,6 +2014,8 @@ style_keys! {
 pub enum StyleValue<'a> {
     /// A number.
     Number(f32),
+    /// A boolean.
+    Bool(bool),
     /// A string.
     Str(&'a str),
     /// `null` / `undefined`: resets the property to its default.
@@ -2656,6 +2662,7 @@ impl Len {
                 .map(|p| Len::Pct(p / 100.0))
                 .ok_or(StyleError::InvalidValue),
             StyleValue::Null => Ok(Len::Auto),
+            StyleValue::Bool(_) => Err(StyleError::InvalidValue),
         }
     }
 
@@ -2778,7 +2785,7 @@ fn number(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
     match v {
         StyleValue::Number(n) => Ok(n),
         StyleValue::Null => Ok(default),
-        StyleValue::Str(_) => Err(StyleError::InvalidValue),
+        StyleValue::Str(_) | StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -2792,7 +2799,7 @@ fn opt_number(v: StyleValue<'_>) -> Result<Option<f32>, StyleError> {
     match v {
         StyleValue::Number(n) => Ok(Some(n)),
         StyleValue::Null => Ok(None),
-        StyleValue::Str(_) => Err(StyleError::InvalidValue),
+        StyleValue::Str(_) | StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -2804,7 +2811,7 @@ fn color(v: StyleValue<'_>) -> Result<Option<Color>, StyleError> {
     match v {
         StyleValue::Str(s) => Color::parse(s).map(Some).ok_or(StyleError::InvalidValue),
         StyleValue::Null => Ok(None),
-        StyleValue::Number(_) => Err(StyleError::InvalidValue),
+        StyleValue::Number(_) | StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -2837,7 +2844,7 @@ fn dasharray(v: StyleValue<'_>) -> Result<Option<Arc<[Points]>>, StyleError> {
     let lengths: Vec<Points> = match v {
         StyleValue::Null => return Ok(None),
         StyleValue::Number(n) if n >= 0.0 => vec![px(n)],
-        StyleValue::Number(_) => return Err(StyleError::InvalidValue),
+        StyleValue::Number(_) | StyleValue::Bool(_) => return Err(StyleError::InvalidValue),
         StyleValue::Str(s) if s.trim().eq_ignore_ascii_case("none") => Vec::new(),
         StyleValue::Str(s) => s
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -2858,7 +2865,7 @@ fn keyword<'a>(v: StyleValue<'a>) -> Result<Option<&'a str>, StyleError> {
     match v {
         StyleValue::Str(s) => Ok(Some(s)),
         StyleValue::Null => Ok(None),
-        StyleValue::Number(_) => Err(StyleError::InvalidValue),
+        StyleValue::Number(_) | StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -2912,6 +2919,7 @@ fn font_weight(v: StyleValue<'_>) -> Result<Option<u16>, StyleError> {
                 .map_err(|_| StyleError::InvalidValue)?
                 .clamp(100, 900),
         ),
+        StyleValue::Bool(_) => return Err(StyleError::InvalidValue),
     })
 }
 
@@ -2921,6 +2929,7 @@ fn length_value(v: StyleValue<'_>, default: f32) -> Result<f32, StyleError> {
         StyleValue::Number(n) => Ok(n),
         StyleValue::Str(s) => css::length(s).ok_or(StyleError::InvalidValue),
         StyleValue::Null => Ok(default),
+        StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -2929,6 +2938,7 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
     match v {
         StyleValue::Number(n) => Ok(n.max(0.0)),
         StyleValue::Null => Ok(0.0),
+        StyleValue::Bool(_) => Err(StyleError::InvalidValue),
         StyleValue::Str(s) => {
             let s = s.trim();
             let ms = if let Some(n) = s.strip_suffix("ms") {
@@ -3060,6 +3070,7 @@ fn grid_placement(v: StyleValue<'_>) -> Result<taffy::GridPlacement<String>, Sty
         StyleValue::Null => Ok(taffy::GridPlacement::Auto),
         StyleValue::Number(n) => line_index(n),
         StyleValue::Str(s) => grid::placement(s).ok_or(StyleError::InvalidValue),
+        StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -3097,6 +3108,7 @@ fn grid_line(v: StyleValue<'_>) -> Result<taffy::Line<taffy::GridPlacement<Strin
         }),
         StyleValue::Number(n) => Ok(grid::line_from(line_index(n)?)),
         StyleValue::Str(s) => grid::line(s).ok_or(StyleError::InvalidValue),
+        StyleValue::Bool(_) => Err(StyleError::InvalidValue),
     }
 }
 
@@ -3245,7 +3257,9 @@ impl StyleKey {
                 let (grow, shrink, basis) = match value {
                     StyleValue::Null => (0.0, 0.0, Dimension::auto()),
                     StyleValue::Number(n) if n >= 0.0 => (n, 1.0, Dimension::length(0.0)),
-                    StyleValue::Number(_) => return Err(StyleError::InvalidValue),
+                    StyleValue::Number(_) | StyleValue::Bool(_) => {
+                        return Err(StyleError::InvalidValue);
+                    }
                     StyleValue::Str(s) => {
                         let (grow, shrink, basis) = css::flex(s).ok_or(StyleError::InvalidValue)?;
                         let basis = match basis.map(|b| (b, css::length_or_percent(b))) {
@@ -3427,7 +3441,9 @@ impl StyleKey {
                     Some(n) if n >= 0.0 => Some(px(n)),
                     _ => return Err(StyleError::InvalidValue),
                 },
-                StyleValue::Number(_) => return Err(StyleError::InvalidValue),
+                StyleValue::Number(_) | StyleValue::Bool(_) => {
+                    return Err(StyleError::InvalidValue);
+                }
             }),
             K::StrokeDasharray => PropertyValue::Dashes(dasharray(value)?),
             K::FontWeight => PropertyValue::FontWeight(font_weight(value)?),
@@ -3604,6 +3620,11 @@ impl StyleKey {
                 None => GlassEffect::None,
                 Some(s) => GlassEffect::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
+            K::GlassInteractive => PropertyValue::Bool(match value {
+                StyleValue::Null => false,
+                StyleValue::Bool(v) => v,
+                _ => return Err(StyleError::InvalidValue),
+            }),
             K::MixBlendMode => PropertyValue::BlendMode(match keyword(value)? {
                 None => BlendMode::Normal,
                 Some(s) => BlendMode::parse(s).ok_or(StyleError::InvalidValue)?,
@@ -3699,6 +3720,7 @@ fn transform_value(
             vec![crate::TransformOp { kind, value: n }]
         }
         StyleValue::Str(s) => parse(s).ok_or(StyleError::InvalidValue)?,
+        StyleValue::Bool(_) => return Err(StyleError::InvalidValue),
     };
     Ok(PropertyValue::Transform(
         ops.iter().map(|op| (op.kind, op.value, None)).collect(),
@@ -3753,6 +3775,7 @@ fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
                 .filter(|n| *n >= 0.0)
                 .ok_or(StyleError::InvalidValue)?,
         ),
+        StyleValue::Bool(_) => return Err(StyleError::InvalidValue),
     })
 }
 
@@ -4283,6 +4306,7 @@ impl Style {
                 self.edit_effects(|e| e.backdrop_filters = list);
             }
             (K::GlassEffect, V::GlassEffect(v)) => self.view.glass_effect = *v,
+            (K::GlassInteractive, V::Bool(v)) => self.view.glass_interactive = *v,
             (K::MixBlendMode, V::BlendMode(v)) => self.view.blend_mode = *v,
             (K::OutlineWidth, V::Points(width)) => {
                 self.pending.outline_width = *width;
@@ -5718,6 +5742,27 @@ mod tests {
         );
         assert_eq!(
             s.set("glassEffect", StyleValue::Number(1.0)),
+            Err(StyleError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn glass_interactive_parses_and_resets() {
+        let mut s = Style::default();
+        assert!(!s.view.glass_interactive);
+        s.set("glassInteractive", StyleValue::Bool(true)).unwrap();
+        assert!(s.view.glass_interactive);
+        s.set("glassInteractive", StyleValue::Bool(false)).unwrap();
+        assert!(!s.view.glass_interactive);
+        s.set("glassInteractive", StyleValue::Bool(true)).unwrap();
+        s.set("glassInteractive", StyleValue::Null).unwrap();
+        assert!(!s.view.glass_interactive);
+        assert_eq!(
+            s.set("glassInteractive", StyleValue::Str("true")),
+            Err(StyleError::InvalidValue)
+        );
+        assert_eq!(
+            s.set("glassInteractive", StyleValue::Number(1.0)),
             Err(StyleError::InvalidValue)
         );
     }

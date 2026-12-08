@@ -1892,6 +1892,22 @@ struct Hit {
     /// The hosted AppKit view the point is on, as picking found it in its
     /// host's stacking order and coordinates.
     native: Option<Retained<objc2_app_kit::NSView>>,
+    /// The innermost active interactive Liquid Glass `contentView` along the
+    /// winning hit path (populated while unwinding `pick_in` only when a node
+    /// hosts glass content, avoiding any extra ancestor walk on ordinary hits).
+    interactive_glass: Option<Retained<objc2_app_kit::NSView>>,
+    /// Set once unwinding `pick_in` passes a `ViewKind::Modal` boundary so
+    /// hits inside a modal never attach to interactive glass behind it.
+    in_modal: bool,
+}
+
+/// Non-default AppKit view target picked at a root coordinate for `root_hit` /
+/// `PopupHost::hit`.
+pub(crate) enum HitTarget {
+    /// A hosted AppKit view (`NSTextField`, `WKWebView`, ...).
+    Native(Retained<objc2_app_kit::NSView>),
+    /// An active interactive `NSGlassEffectView.contentView` container.
+    InteractiveGlass(Retained<objc2_app_kit::NSView>),
 }
 
 /// Whether a press at `(x, y)` (root coordinates) lands on a view in
@@ -1939,6 +1955,8 @@ fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit>
     Some(Hit {
         view: crate::text_input::pad_owner(&sub).unwrap_or_else(|| root.clone()),
         native: Some(sub),
+        interactive_glass: None,
+        in_modal: false,
     })
 }
 
@@ -1953,7 +1971,7 @@ fn view_hit(view: &NshView, p: (f32, f32)) -> (PointerEvents, bool, bool) {
         s.frame.size,
         s.props.hit_slop,
         s.overflow,
-        s.clips(),
+        s.clips() || view.has_glass_content(),
         laid_out(s.kind, s.id),
     )
     .clipped(s.style.clip_path(), at, s.frame.size);
@@ -1961,6 +1979,19 @@ fn view_hit(view: &NshView, p: (f32, f32)) -> (PointerEvents, bool, bool) {
 }
 
 fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
+    let mut hit = pick_in_node(view, p)?;
+    if hit.native.is_none() && hit.interactive_glass.is_none() && !hit.in_modal {
+        if view.has_glass_content() {
+            hit.interactive_glass = view.interactive_glass_content();
+        }
+        if view.kind() == ViewKind::Modal {
+            hit.in_modal = true;
+        }
+    }
+    Some(hit)
+}
+
+fn pick_in_node(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     // Hidden (screens under the top one, `hidden`), animating out, or
     // `pointerEvents: none`: neither it nor its subtree.
     if !view.can_target() {
@@ -1971,6 +2002,8 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
         (pe != PointerEvents::BoxNone && in_slop).then(|| Hit {
             view: view.clone(),
             native: None,
+            interactive_glass: None,
+            in_modal: false,
         })
     };
     if !children {
@@ -2043,6 +2076,8 @@ fn native_hit(view: &NshView, sub: &objc2_app_kit::NSView, p: (f32, f32)) -> Opt
         .then(|| Hit {
             view: crate::text_input::pad_owner(sub).unwrap_or_else(|| view.clone()),
             native: Some(Retained::from(sub)),
+            interactive_glass: None,
+            in_modal: false,
         })
 }
 
@@ -4471,6 +4506,17 @@ fn in_hidden_title_bar(surface: &Surface, y: f32) -> bool {
 /// transform, and its input's view hosts nothing.
 pub(crate) fn native_at(root: &NshView, x: f32, y: f32) -> Option<Retained<objc2_app_kit::NSView>> {
     pick(root, x, y)?.native
+}
+
+/// The hosted AppKit view or active interactive glass container under `(x, y)`
+/// in `root` coordinates, computed during the single `pick` traversal.
+pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
+    let hit = pick(root, x, y)?;
+    if let Some(native) = hit.native {
+        Some(HitTarget::Native(native))
+    } else {
+        hit.interactive_glass.map(HitTarget::InteractiveGlass)
+    }
 }
 
 /// The closest file-drop listener under the pointer, within its modal root.

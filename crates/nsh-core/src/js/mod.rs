@@ -146,6 +146,7 @@ mod tests {
             ("rotate", "string | number | AnimatedNode"),
             ("tintColor", "ColorValue"),
             ("glassTintColor", "ColorValue"),
+            ("glassInteractive", "boolean"),
             (
                 "display",
                 "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\"",

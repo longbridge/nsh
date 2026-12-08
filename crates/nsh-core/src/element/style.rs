@@ -3221,6 +3221,19 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Lets the native Liquid Glass (`glassEffect`) react to presses on
+    /// macOS 27 and later (`glassInteractive`). Interactive glass clips its
+    /// content to the glass shape regardless of `overflow`. Defaults to
+    /// `false`. Has no effect without `glassEffect` or on earlier systems and
+    /// other platforms.
+    fn glass_interactive(mut self, interactive: impl IntoReactive<bool>) -> Self {
+        self.style()
+            .bind_value(interactive, |s, interactive: bool| {
+                s.value(StyleKey::GlassInteractive, PropertyValue::Bool(interactive));
+            });
+        self
+    }
+
     /// The pointer's look over the element (`cursor`; desktops, and iPad
     /// and Android with a mouse).
     fn cursor(mut self, cursor: Cursor) -> Self {

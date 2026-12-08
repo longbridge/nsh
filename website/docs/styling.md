@@ -272,6 +272,7 @@ Text elements do not draw gradients on iOS.
 | `backdropFilter` | Filters of what is behind the view: `"blur(10px)"` (frosted glass) | `.backdrop_blur(px(10.0))`, `.backdrop_saturate(n)`, ... |
 | `glassEffect` | `"regular"` or `"clear"` for Apple's Liquid Glass on iOS 26 and macOS 26 and later; `"none"` (the default) uses `backdropFilter` | `.glass_effect(GlassEffect::Regular)` |
 | `glassTintColor` | On iOS 26 and macOS 26, a color the glass takes on; `null` (the default) restores the system's own | `.glass_tint_color(color)` / `.glass_tint_color(None)` |
+| `glassInteractive` | `true` lets Liquid Glass react to presses on macOS 27 and later (swelling and pointer highlight), clipping content to the glass shape; `false` (the default) keeps static glass | `.glass_interactive(true)` |
 | `mixBlendMode` | How the view blends with what is behind it: `"multiply"`, `"screen"`, `"overlay"`, ... | `.mix_blend_mode(BlendMode::Multiply)` |
 
 ```tsx tabs
@@ -349,6 +350,39 @@ tint.set(Some(AdaptiveColor::rgb(0x5080ff, 0x5080ff)));
 
 ```tsx
 <View style={{ height: 80, borderRadius: 16, backdropFilter: "blur(12px)", glassEffect: "regular", glassTintColor: "rgba(255, 210, 120, 0.35)" }} />
+```
+
+On macOS 27 and later, set `glassInteractive: true` on a `glassEffect` control to make the glass swell and the
+highlight follow the pointer during a press. The glass clips its content to its shape even with `overflow: "visible"`.
+Existing clips and per-corner masks can limit the visible expansion. The default `false` keeps the view's usual
+overflow behavior. In Rust, `.glass_interactive(...)` accepts a `bool` or a reactive `Signal<bool>`.
+
+```tsx tabs
+<View
+  onPress={onAction}
+  style={{
+    height: 36,
+    paddingHorizontal: 18,
+    borderRadius: 18,
+    backdropFilter: "blur(20px)",
+    glassEffect: "regular",
+    glassInteractive: true,
+  }}
+>
+  <Text>Share</Text>
+</View>
+```
+
+```rust tabs
+view()
+    .h(px(36.0))
+    .px(px(18.0))
+    .rounded(px(18.0))
+    .backdrop_blur(px(20.0))
+    .glass_effect(GlassEffect::Regular)
+    .glass_interactive(true)
+    .on_press(on_action)
+    .child(text("Share"))
 ```
 
 On macOS, `macos={{ backdrop: { material, blending, state } }}` selects an `NSVisualEffectView` material of its
@@ -559,6 +593,7 @@ These keys and classes carry what native platforms do beyond CSS:
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
 | `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, the `backdropFilter` elsewhere |
 | `glassTintColor` | | The tint of that glass on iOS 26 and macOS 26; `null` restores the native default |
+| `glassInteractive` | | Interactive Liquid Glass on macOS 27 and later (press swell and highlight; clips content to the glass shape); `false` by default |
 | `writingDirection` | | A text's base direction, `"auto"` (the default: from its content, as the platforms' text views do), `"ltr"` or `"rtl"`; `direction` sets the layout's |
 | `textAlignVertical` | | Where text shorter than its `<Text>` box sits: `"top"` (the default), `"center"` or `"bottom"` |
 | `textAlign: "auto"` | | The text's natural side, by its direction (the default) |
