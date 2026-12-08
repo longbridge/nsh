@@ -742,7 +742,10 @@ password required right after sleep) to run tests that way.
   `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter); before,
   the `backdropFilter: blur()` blur stands in (an `NSVisualEffectView` with the popover material and withinWindow
   blending, whose radius AppKit picks, or a radius-exact `PlainBlur` under a mask), and glass alone draws
-  nothing. The effect views are the view's first subview and refuse `hitTest:`, so they never take input. A material
+  nothing. When `ViewState::clips()` is true, AppKit's glass `contentView` holds NSH's painting and subviews, including any
+  scrolling or clipping container. The host clips the glass to the current frame during layout animations.
+  Its hit test passes through empty glass and accepts mounted descendants. Overflow-visible glass keeps its content
+  above the effect as siblings so descendants can paint beyond its rounded shape. A material
   blending `behindWindow` shows what is behind the window only where the window is nonopaque:
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;

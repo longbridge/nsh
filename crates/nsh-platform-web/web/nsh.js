@@ -607,6 +607,10 @@ function newHistorySession() {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 }
 
+/** The schemes of a navigation that replaces the document; others
+ * (`mailto:`, `tel:`) go to another app. */
+const LEAVING_SCHEMES = /^(?:https?|blob|data|file|about):$/;
+
 /** The current entry's place in the tab's history (the Navigation API's
  * `navigation.currentEntry.index`), `null` where the browser has no
  * Navigation API. */
@@ -7459,6 +7463,130 @@ class Player {
     // the entry shown (a page the app keeps on a back keeps it).
     this.firstUrl = this.shownUrl = location.href;
     window.addEventListener("popstate", (e) => this.popState(e));
+    this.watchLeaving();
+  }
+
+  /**
+   * A navigation to another document (the app's host page or a link sent
+   * the page elsewhere) is cancelled by a traversal asked for after it
+   * started and before it commits: a step of the player's own
+   * (`stepHistory`) would bring the page back to its entry. From such a
+   * navigation's `navigate` event (not a download, nor a link to a scheme
+   * the browser hands to another app, `mailto:` or `tel:`) the player's
+   * steps wait: the entry they go to is kept (`owedTo`, a Navigation API
+   * index) and their `popstate` stays counted. They are taken once the
+   * page is known to stay: it shows again from the back / forward cache,
+   * or the user presses or types on it. A navigation that ends without
+   * leaving (a 204 or a response that downloads) has no event of its own,
+   * so the user's next press or key ends every wait of it, with or without
+   * a step waiting. A traversal of the user's meanwhile (the browser's
+   * back) cancels the navigation itself: its `popstate` is taken as the
+   * steps' when it lands on their entry, the rest goes after it when it
+   * lands above, and it is the user's own when it lands below or goes
+   * forward. A navigation the page cancels (`defaultPrevented`) leaves
+   * nothing. Only the Navigation API tells; without it, or with its
+   * entries unavailable (an opaque origin), the steps go at once.
+   */
+  watchLeaving() {
+    this.leaving = [];
+    this.owedTo = null;
+    this.restOfStep = 0;
+    // The player's own steps asked for whose `navigate` has not come yet.
+    this.ownSteps = [];
+    const navigation = globalThis.navigation;
+    if (!navigation?.addEventListener) {
+      this.ownSteps = null;
+      return;
+    }
+    navigation.addEventListener("navigate", (e) => {
+      if (!e.destination?.sameDocument) {
+        // A `mailto:` or `tel:` link fires one too, and the page stays.
+        if (e.downloadRequest == null && LEAVING_SCHEMES.test(new URL(e.destination.url).protocol)) this.leaving.push(e);
+      } else if (e.navigationType === "traverse") {
+        // The player's own step, asked for before the navigation started,
+        // leaves it going.
+        if (this.ownSteps.length) {
+          this.ownSteps.shift();
+          return;
+        }
+        // Pushes and replaces (the player's own entries among them) and a
+        // `#fragment` followed leave the navigation going.
+        this.leaving.length = 0;
+        const at = e.destination.index;
+        this.settleStep(at > navigationIndex() ? null : at, true);
+      }
+    });
+    window.addEventListener("pageshow", (e) => {
+      if (!e.persisted) return;
+      // Nothing of the page's is on its way any more, a step the browser
+      // dropped (one that fires no `navigate`) among them.
+      this.ownSteps.length = 0;
+      this.leaving.length = 0;
+      this.settleStep(this.ownIndex(), false);
+    });
+    const acted = (e) => {
+      if (e.repeat) return;
+      this.leaving.length = 0;
+      this.settleStep(this.ownIndex(), false);
+    };
+    for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, acted, true);
+  }
+
+  /** Whether a navigation to another document is under way (`watchLeaving`). */
+  pageLeaving() {
+    if (this.leaving?.length) this.leaving = this.leaving.filter((e) => !e.defaultPrevented);
+    return !!this.leaving?.length;
+  }
+
+  /**
+   * The page stays, at the entry `at` (a traversal's when `traversal`,
+   * whose `popstate` is still to come; `null`: one the steps don't reach
+   * from, the user's forward): the steps that waited go from there.
+   */
+  settleStep(at, traversal) {
+    const to = this.owedTo;
+    if (to == null) return;
+    this.owedTo = null;
+    if (at != null && at > to) {
+      if (traversal) this.restOfStep = to - at;
+      else this.goOwn(to - at);
+    } else if (!traversal || at == null || at < to) {
+      // No `popstate` of the steps' comes: what waited for it goes now.
+      if (!--this.ignoredPops) this.syncHistorySoon();
+    }
+  }
+
+  /** The entry the player's own steps still on their way land on. */
+  ownIndex() {
+    const at = navigationIndex();
+    return at == null ? null : at + (this.ownSteps ?? []).reduce((sum, step) => sum + step, 0);
+  }
+
+  /** A traversal of the player's own (`watchLeaving` tells its `navigate`
+   * from the user's). */
+  goOwn(delta) {
+    // With the API's entries unavailable no `navigate` comes either.
+    if (navigationIndex() != null) this.ownSteps?.push(delta);
+    history.go(delta);
+  }
+
+  /** Goes `delta` entries through the history, its `popstate` ignored;
+   * while the page is leaving it waits (`watchLeaving`), steps that come
+   * meanwhile going with it in one: the entry it goes to is the current
+   * one's index after the player's own steps still on their way. */
+  stepHistory(delta) {
+    if (this.owedTo != null) {
+      this.owedTo += delta;
+      return;
+    }
+    const at = this.ownIndex();
+    if (at == null || !this.pageLeaving()) {
+      this.ignoredPops++;
+      this.goOwn(delta);
+      return;
+    }
+    this.ignoredPops++;
+    this.owedTo = at + delta;
   }
 
   /** Whether the entry the user went to is before the app's first: the
@@ -7490,8 +7618,7 @@ class Player {
     this.historyDepth = 0;
     this.heldIndex = -1;
     if (!index) return;
-    this.ignoredPops++;
-    history.go(-index);
+    this.stepHistory(-index);
   }
 
   /** A new entry after the current one, at `depth`, with address `url`
@@ -7760,6 +7887,9 @@ class Player {
   syncHistory() {
     const depth = this.backDepth();
     const have = this.historyDepth;
+    // Entries pushed now would go after the entry a waiting step leaves
+    // (`stepHistory`): they are written once its traversal lands.
+    if (this.owedTo != null && depth > have) return;
     const held = depth > have && this.heldIndex === this.historyIndex && this.holdsBack();
     const earlier = this.writeEarlierUrls(depth, have, held);
     if (held) this.liftHeldEntry();
@@ -7776,8 +7906,7 @@ class Player {
       // Where it lands, before it may (a browser lands later).
       this.historyIndex = to;
       this.historyDepth = Math.min(depth, this.historyDepths[to] ?? 0);
-      this.ignoredPops++;
-      history.go(delta);
+      this.stepHistory(delta);
     } else {
       this.historyDepth = depth;
     }
@@ -7870,6 +7999,15 @@ class Player {
   popState(e) {
     if (this.ignoredPops > 0) {
       if (--this.ignoredPops) return;
+      if (this.restOfStep) {
+        // The user's traversal went part of the way of steps that waited
+        // (`settleStep`): the rest goes now.
+        const delta = this.restOfStep;
+        this.restOfStep = 0;
+        this.ignoredPops++;
+        this.goOwn(delta);
+        return;
+      }
       // A traversal of the player's own landed: the address waiting for it
       // goes to the entry, or the core takes the entry's (the app did not
       // set one). Levels the entry lacks get theirs.
