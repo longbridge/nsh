@@ -11,9 +11,11 @@
 //! row without a key pairs with none); of the rows paired, those that kept
 //! their order are [`DiffRun::Kept`] and the others [`DiffRun::Moved`].
 
-use std::hash::{BuildHasher, Hash};
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::{
+    hash::{BuildHasher, Hash},
+    rc::Rc,
+    sync::OnceLock,
+};
 
 use rustc_hash::FxHashMap;
 
@@ -229,7 +231,10 @@ impl ListDiff {
             // Which of the rows paired keep their order: the longest
             // increasing run of old rows.
             let sources = m.sources();
-            let kept = longest_increasing(sources);
+            let mut kept = vec![false; sources.len()];
+            for j in longest_increasing(sources.iter().map(|&i| (i != NONE).then_some(i))) {
+                kept[j] = true;
+            }
             for (j, &i) in sources.iter().enumerate() {
                 diff.push(if i == NONE {
                     DiffRun::Inserted { len: 1 }
@@ -744,40 +749,72 @@ fn match_keys_in<T, K: Copy + Eq + Hash>(
         .collect()
 }
 
-/// Which of `sources` (old indices, [`NONE`] skipped) form a longest
-/// strictly increasing subsequence: the rows that keep their order.
-fn longest_increasing(sources: &[u32]) -> Vec<bool> {
+/// The indices of a longest strictly increasing subsequence of `values`
+/// (`None` skipped), found by patience sorting in O(n log n).
+///
+/// Ties are deterministic: an equal value replaces a run's tail, and the
+/// run returned ends at the last tail of the longest length. The indices
+/// come last first, as the backtracking reaches them.
+pub(crate) fn longest_increasing<V: Copy + Ord>(
+    values: impl ExactSizeIterator<Item = Option<V>>,
+) -> IncreasingRun {
+    debug_assert!(values.len() < NONE as usize);
     // `tails[k]`: the position of the smallest last value of an increasing
     // run of length k + 1; `prev`: each position's predecessor in its run.
-    // `values[k]`: that last value, kept beside `tails` so the search reads
+    // `lasts[k]`: that last value, kept beside `tails` so the search reads
     // one array.
     let mut tails: Vec<u32> = Vec::new();
-    let mut values: Vec<u32> = Vec::new();
-    let mut prev = vec![NONE; sources.len()];
-    for (j, &value) in sources.iter().enumerate() {
-        if value == NONE {
+    let mut lasts: Vec<V> = Vec::new();
+    let mut prev = vec![NONE; values.len()];
+    for (j, value) in values.enumerate() {
+        let Some(value) = value else {
             continue;
-        }
-        let k = values.partition_point(|&v| v < value);
+        };
+        let k = lasts.partition_point(|&v| v < value);
         if k > 0 {
             prev[j] = tails[k - 1];
         }
         if k == tails.len() {
             tails.push(j as u32);
-            values.push(value);
+            lasts.push(value);
         } else {
             tails[k] = j as u32;
-            values[k] = value;
+            lasts[k] = value;
         }
     }
-    let mut kept = vec![false; sources.len()];
-    let mut at = tails.last().copied().unwrap_or(NONE);
-    while at != NONE {
-        kept[at as usize] = true;
-        at = prev[at as usize];
+    IncreasingRun {
+        prev,
+        at: tails.last().copied().unwrap_or(NONE),
+        len: tails.len(),
     }
-    kept
 }
+
+/// The indices [`longest_increasing`] selects, last first.
+pub(crate) struct IncreasingRun {
+    prev: Vec<u32>,
+    at: u32,
+    len: usize,
+}
+
+impl Iterator for IncreasingRun {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.at == NONE {
+            return None;
+        }
+        let at = self.at as usize;
+        self.at = self.prev[at];
+        self.len -= 1;
+        Some(at)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+
+impl ExactSizeIterator for IncreasingRun {}
 
 #[cfg(test)]
 mod tests {

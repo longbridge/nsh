@@ -667,21 +667,27 @@ fn main() {
             inactive_frame_interval: None,
             ..Default::default()
         };
-        if std::env::args().any(|a| a == "--alone") {
+        // GPUI opens the window as the task runs: the app activates once
+        // it is open.
+        let opening = if std::env::args().any(|a| a == "--alone") {
             // One surface filling a window with no host widgets: Tab wraps
             // around its stops, as in a standalone app.
-            cx.open_window(options, |window, cx| {
+            let opening = cx.open_window(options, move |window, cx| {
                 let view = open_app(&bundle, window, cx).expect("the bundle loads");
                 window.focus(&view.focus_handle(cx), cx);
                 view
-            })
-            .expect("a window opens");
+            });
+            cx.spawn(async move |_| opening.await.map(drop))
         } else {
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Shell::new(bundle, window, cx))
-            })
-            .expect("a window opens");
-        }
-        cx.activate(true);
+            });
+            cx.spawn(async move |_| opening.await.map(drop))
+        };
+        cx.spawn(async move |cx| {
+            opening.await.expect("a window opens");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

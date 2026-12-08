@@ -216,6 +216,18 @@ fn from_text_affinity(affinity: nsh_core::Affinity) -> Affinity {
 /// for common fonts, whose ascender and descender span some 1.2 em.
 const CARET_EM: f32 = 0.85;
 
+/// A textblock's part of a selection, as [`Geometry::selection_key`]
+/// gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectionKey {
+    start: usize,
+    end: usize,
+    from: usize,
+    to: usize,
+    through: bool,
+    before: bool,
+}
+
 /// A place a point lands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hit {
@@ -443,6 +455,22 @@ impl Geometry {
             );
         }
         out
+    }
+
+    /// What [`Self::text_range_rects`] of `from..to` in textblock `id`
+    /// depends on besides the block's layout: its range and the
+    /// selection's part of it. `None` without the block.
+    pub(crate) fn selection_key(&self, id: u64, from: usize, to: usize) -> Option<SelectionKey> {
+        let geo = self.texts.get(&id)?;
+        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size);
+        Some(SelectionKey {
+            start,
+            end,
+            from: from.clamp(start, end.max(start)),
+            to: to.clamp(start, end.max(start)),
+            through: to > end,
+            before: from <= start,
+        })
     }
 
     /// The boxes of `from..to` in textblock `id`, in its text's box: one

@@ -31,6 +31,7 @@ unsafe extern "C" {
         ranges: *const u32,
         out: *mut f32,
         count: usize,
+        rtl: u32,
     );
     #[link_name = "font_ascent"]
     fn js_font_ascent(font: *const u8, font_len: usize) -> f64;
@@ -170,6 +171,7 @@ pub(crate) fn text_cluster_boxes(
     features: &str,
     spacing: f32,
     text: &str,
+    rtl: bool,
     ranges: &[[u32; 2]],
     out: &mut [[f32; 2]],
 ) {
@@ -190,6 +192,7 @@ pub(crate) fn text_cluster_boxes(
             ranges.as_ptr().cast(),
             out.as_mut_ptr().cast(),
             ranges.len(),
+            u32::from(rtl),
         )
     }
 }

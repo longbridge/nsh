@@ -351,6 +351,7 @@ const KEYFRAMES = `
    textUnderlineOffset (its style class) replaces the offset. */
 .nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
   text-underline-offset: 0.2em; }
+.nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }
 /* A view of no size (\`display: none\` lays it out at none) draws nothing of
@@ -1058,16 +1059,15 @@ function textCaretAt(text, x, y) {
   const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
   const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
   // The line: the nearest run's (the first, the upper one, of two as
-  // near), its runs left to right.
+  // near), its runs in the text's order and left to right.
   const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
-  const line = boxes
-    .filter(([, box]) => box.top < near.bottom && near.top < box.bottom)
-    .sort((a, b) => a[1].left - b[1].left);
-  const [first, firstBox] = line[0];
-  const [last, lastBox] = line[line.length - 1];
-  const rtl = getComputedStyle(first).direction === "rtl";
-  if (x <= firstBox.left) return rtl ? runEdge(first, true) : runEdge(first, false);
-  if (x >= lastBox.right) return rtl ? runEdge(last, false) : runEdge(last, true);
+  const logical = boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
+  const line = [...logical].sort((a, b) => a[1].left - b[1].left);
+  // The line's direction is the text's: a run's own may differ (`nsh-rtl`).
+  const rtl = getComputedStyle(text).direction === "rtl";
+  const edge = (end) => runEdge(logical[end ? logical.length - 1 : 0][0], end);
+  if (x <= line[0][1].left) return edge(rtl);
+  if (x >= line[line.length - 1][1].right) return edge(!rtl);
   // Over the line, above or below its runs: the character at `x` on it.
   const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
   const middle = (box.top + box.bottom) / 2;
@@ -1075,7 +1075,7 @@ function textCaretAt(text, x, y) {
   if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
   const range = document.caretRangeFromPoint?.(x, middle);
   if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
-  return runEdge(run, x - box.left > box.right - x);
+  return runEdge(run, (x - box.left > box.right - x) !== (getComputedStyle(run).direction === "rtl"));
 }
 
 /** The runs of the paragraph `run` is in: from the run after the last hard
@@ -1219,19 +1219,23 @@ function measureDrawnText(font, numeric, text, features = "normal") {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal") {
+function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false) {
   measureDrawnText(font, numeric || "normal", text, features);
-  measureSpan.style.direction = "ltr";
+  measureSpan.style.direction = rtl ? "rtl" : "ltr";
+  measureSpan.style.unicodeBidi = rtl ? "bidi-override" : "normal";
   measureSpan.style.letterSpacing = `${spacing}px`;
   const origin = measureSpan.getBoundingClientRect().left;
   const node = measureSpan.firstChild;
   const range = document.createRange();
-  return ranges.map(([start, end]) => {
+  const boxes = ranges.map(([start, end]) => {
     range.setStart(node, start);
     range.setEnd(node, end);
     const box = range.getBoundingClientRect();
     return [box.left - origin, box.right - origin];
   });
+  measureSpan.style.direction = "ltr";
+  measureSpan.style.unicodeBidi = "normal";
+  return boxes;
 }
 
 /** Whether `locale`'s script is written right to left. */
@@ -1548,10 +1552,10 @@ class Player {
         },
         measure_numeric_text: (fp, fl, np, nl, ep, el, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl), this.str(ep, el)),
-        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count) => {
+        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el));
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl);
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
@@ -3671,10 +3675,10 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
-      const className = name ? `nsh-run ${name}` : "nsh-run";
+      const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       this.placeRun(span, name, cx + x, cy + y, height);
       if (span.firstChild.data !== text) span.firstChild.data = text;
@@ -3732,10 +3736,10 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
-      span.className = name ? `nsh-run ${name}` : "nsh-run";
+      span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       this.placeRun(span, name, cx + x, cy + y, height);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
