@@ -188,8 +188,13 @@ fn ui_sets() -> Vec<Registry> {
             sets
         });
     #[cfg(feature = "browser-core")]
-    if let Some(fs) = fs_registry() {
-        sets.push(fs);
+    {
+        if let Some(fs) = fs_registry() {
+            sets.push(fs);
+        }
+        if let Some(audio) = audio_registry() {
+            sets.push(audio);
+        }
     }
     sets
 }
@@ -441,6 +446,79 @@ pub unsafe extern "C" fn nsh_filesystem_reply(
 /// until then wait in the core.
 fn request_woff() {
     ffi::load_data("feature:woff");
+}
+
+#[cfg(feature = "browser-core")]
+type AudioRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeAudioFn = fn(&mut encode::Out, u32, &nsh_core::audio::AudioCommand);
+#[cfg(feature = "browser-core")]
+type AudioPayloadFn = fn(&serde_json::Value) -> nsh_core::EventPayload;
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static AUDIO_REGISTRY: Cell<Option<AudioRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_AUDIO: Cell<Option<EncodeAudioFn>> = const { Cell::new(None) };
+    static AUDIO_PAYLOAD: Cell<Option<AudioPayloadFn>> = const { Cell::new(None) };
+}
+
+/// Links `Sound` and `AudioPlayer` (`nsh_core::runtime::audio`) together with
+/// the web runtime's audio command encoder and event decoder. The page calls
+/// it, as every gate the module exports; a runtime published for an app keeps
+/// it in the main module when the entry imports `Sound` or `AudioPlayer`, in
+/// a side module when only a lazy chunk does, or leaves it out otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_audio() {
+    // `black_box`: as in `nsh_feature_shader`, without it LTO calls the one
+    // function each slot ever holds directly and keeps audio in a main module
+    // published without the gate.
+    AUDIO_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::audio_registry as AudioRegistryFn,
+        )))
+    });
+    ENCODE_AUDIO.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_audio as EncodeAudioFn,
+        )))
+    });
+    AUDIO_PAYLOAD.with(|s| {
+        s.set(Some(std::hint::black_box(
+            event::audio_payload as AudioPayloadFn,
+        )))
+    });
+}
+
+/// The gated `Sound` and `AudioPlayer` registry when [`nsh_feature_audio`]
+/// has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn audio_registry() -> Option<Registry> {
+    AUDIO_REGISTRY.with(|s| s.get()).map(|build| build())
+}
+
+/// Encodes an audio command when audio is linked (always in Rust-only apps;
+/// after [`nsh_feature_audio`] in browser apps).
+pub(crate) fn encode_audio_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::audio::AudioCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_AUDIO.with(|s| s.get()) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_audio(out, id, command);
+}
+
+/// Decodes an `onAudio` event payload when [`nsh_feature_audio`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::EventPayload {
+    match AUDIO_PAYLOAD.with(|s| s.get()) {
+        Some(decode) => decode(value),
+        None => nsh_core::EventPayload::None,
+    }
 }
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls

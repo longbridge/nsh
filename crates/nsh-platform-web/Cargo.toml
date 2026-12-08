@@ -57,7 +57,8 @@ crate-type = ["cdylib", "rlib"]
 # `url-host`: `nsh-core` parses URLs through the browser's `URL` (`ffi::parse_url`).
 # `imagesize-gate`: `imagesize` comes from the gate `nsh_feature_imagesize`.
 # `fs-gate`: `fs/promises` comes from the gate `nsh_std_fs`.
-nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate"] }
+# `audio-gate`: `Sound` and `AudioPlayer` come from `nsh_feature_audio`.
+nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate", "audio-gate"] }
 nsh-engine.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { workspace = true, optional = true }

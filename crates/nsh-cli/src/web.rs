@@ -513,6 +513,10 @@ const WOFF_GATE: &str = "nsh_feature_woff";
 /// Image header inspection (`imagesize`, `nsh_core::image_header`), which
 /// `<Image>`, `Image.getSize`, `Picker`, and `onFileDrop` need.
 const IMAGESIZE_GATE: &str = "nsh_feature_imagesize";
+/// `Sound` and `AudioPlayer` (`nsh_core::runtime::audio`): linked when the
+/// app imports either from `nsh` (or `nsh` whole), or uses its own Rust UI
+/// sets whose components may call `nsh_core::element`'s audio API.
+const AUDIO_GATE: &str = "nsh_feature_audio";
 /// `EmojiPicker`'s emoji, which the page fetches for the first picker.
 const EMOJI_FILE: &str = "nsh-emoji.bin";
 
@@ -1175,6 +1179,18 @@ impl GatePlan {
         if fs_needs_startup_map && !main.iter().any(|g| g == "nsh_std_fs") {
             main.push("nsh_std_fs".into());
         }
+        // When any chunk takes `nsh` whole (`import * as`, `import("nsh")`) or
+        // uses a computed `import(name)`, `nsh` is not in `nativeExports` and
+        // `runtime.js` builds its startup facade from the namespace keys
+        // present before lazy chunks run. Promote `nsh_feature_audio` into
+        // `main` so `Sound` and `AudioPlayer` are present in that facade.
+        let audio_needs_startup = every.iter().any(|uses| {
+            uses.computed_import
+                || matches!(uses.imports.get("nsh"), Some(nsh_bundler::Imported::All))
+        });
+        if audio_needs_startup && !main.iter().any(|g| g == AUDIO_GATE) {
+            main.push(AUDIO_GATE.to_owned());
+        }
         let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
@@ -1550,6 +1566,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
         gates.push("nsh_feature_shader".into());
         gates.push(WOFF_GATE.into());
         gates.push(IMAGESIZE_GATE.into());
+        gates.push(AUDIO_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -1582,11 +1599,12 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
             "fs/promises" | "node:fs/promises" => add("nsh_std_fs".into()),
-            // Shaders, GPU views, `Image`, and `Picker` are `nsh`'s exports.
+            // Shaders, GPU views, `Image`, `Picker`, and audio are `nsh`'s exports.
             "nsh" => match imported {
                 nsh_bundler::Imported::All => {
                     add("nsh_feature_shader".into());
                     add(IMAGESIZE_GATE.into());
+                    add(AUDIO_GATE.into());
                 }
                 nsh_bundler::Imported::Names(names) => {
                     if names.iter().any(|n| SHADER_EXPORTS.contains(&n.as_str())) {
@@ -1597,6 +1615,9 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                         .any(|n| matches!(n.as_str(), "Image" | "Picker"))
                     {
                         add(IMAGESIZE_GATE.into());
+                    }
+                    if names.iter().any(|n| AUDIO_EXPORTS.contains(&n.as_str())) {
+                        add(AUDIO_GATE.into());
                     }
                 }
             },
@@ -1623,6 +1644,8 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                         add(gate);
                     }
                     add(IMAGESIZE_GATE.into());
+                    // The app's own Rust components may call `nsh_core::element`'s audio API.
+                    add(AUDIO_GATE.into());
                 }
             }
         }
@@ -1655,6 +1678,10 @@ const SHADER_EXPORTS: &[&str] = &[
     "ScreenTransition",
     "gpuView",
 ];
+
+/// `nsh`'s audio classes, on the audio gate: an import of either keeps
+/// `Sound` and `AudioPlayer` and their web command/event codecs.
+const AUDIO_EXPORTS: &[&str] = &["Sound", "AudioPlayer"];
 
 /// Whether code that uses `uses` may register a font while it runs, which
 /// may be a WOFF or WOFF2 file: it imports `registerFont` from `nsh` (or
@@ -3551,8 +3578,8 @@ mod tests {
             ["nsh_feature_shader"]
         );
         // The parts, the four standard modules, shaders, the WOFF decoder,
-        // and image header inspection (`imagesize`).
-        let every = nsh_base::parts::ALL.len() + 7;
+        // image header inspection (`imagesize`), and audio.
+        let every = nsh_base::parts::ALL.len() + 8;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
@@ -3656,6 +3683,125 @@ mod tests {
         let published: BTreeSet<String> = ["nsh_std_fs".to_owned()].into_iter().collect();
         assert_eq!(plan.entry_sides(&published, false), ["nsh_std_fs"]);
         assert!(!rust_on_demand("nsh_std_fs"));
+    }
+
+    #[test]
+    fn audio_is_linked_only_for_apps_that_import_sound_or_audio_player() {
+        let uses = |entries: &[(&str, Option<&[&str]>)]| {
+            let mut u = nsh_bundler::NativeUse::default();
+            for &(module, names) in entries {
+                u.imports.insert(
+                    module.to_owned(),
+                    match names {
+                        Some(names) => nsh_bundler::Imported::Names(
+                            names.iter().map(|n| (*n).to_owned()).collect(),
+                        ),
+                        None => nsh_bundler::Imported::All,
+                    },
+                );
+            }
+            u
+        };
+        let chunk = |id: &str, u: nsh_bundler::NativeUse| crate::build::BuiltChunk {
+            id: id.to_owned(),
+            code: String::new(),
+            bytecode: Vec::new(),
+            source_map: None,
+            native_use: Some(u),
+        };
+        let built_with = |entry: nsh_bundler::NativeUse, chunks: Vec<crate::build::BuiltChunk>| {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.entry_native_use = Some(entry);
+            built.chunks = chunks;
+            built
+        };
+
+        // Blank app leaves `nsh_feature_audio` out.
+        let blank = built_with(uses(&[("nsh", Some(&["mount", "View"]))]), Vec::new());
+        let plan = GatePlan::of(&blank);
+        assert!(!plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert!(!plan.lazy().contains(&AUDIO_GATE));
+
+        // Eager `Sound` or `AudioPlayer` links it into `main`.
+        for export in ["Sound", "AudioPlayer"] {
+            let eager = built_with(uses(&[("nsh", Some(&["mount", export]))]), Vec::new());
+            let plan = GatePlan::of(&eager);
+            assert!(plan.main.iter().any(|g| g == AUDIO_GATE));
+            assert!(!plan.lazy().contains(&AUDIO_GATE));
+        }
+
+        // Only a lazy chunk importing named `Sound`/`AudioPlayer` splits it into a side module.
+        let lazy_named = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk("LazyAudio.js", uses(&[("nsh", Some(&["Sound"]))]))],
+        );
+        let plan = GatePlan::of(&lazy_named);
+        assert!(!plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert_eq!(
+            plan.chunks.get("LazyAudio.js"),
+            Some(&vec![AUDIO_GATE.to_owned()])
+        );
+        assert!(plan.lazy().contains(&AUDIO_GATE));
+
+        // Lazy `import * as nsh` / `await import("nsh")` promotes it into `main`
+        // so `Sound` and `AudioPlayer` exist when `runtime.js` builds the startup facade.
+        let lazy_all = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk("LazyAll.js", uses(&[("nsh", None)]))],
+        );
+        let plan = GatePlan::of(&lazy_all);
+        assert!(plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert!(!plan.lazy().contains(&AUDIO_GATE));
+
+        // Lazy computed `import(name)` also promotes it into `main`.
+        let mut computed = uses(&[("nsh", Some(&["View"]))]);
+        computed.computed_import = true;
+        let lazy_computed = built_with(
+            uses(&[("nsh", Some(&["mount", "View"]))]),
+            vec![chunk("LazyComputed.js", computed)],
+        );
+        let plan = GatePlan::of(&lazy_computed);
+        assert!(plan.main.iter().any(|g| g == AUDIO_GATE));
+        assert!(!plan.lazy().contains(&AUDIO_GATE));
+
+        // Importing one of the app's own Rust UI sets keeps `nsh_feature_audio`
+        // for `nsh_core::element`'s audio API.
+        let app_sets = vec![AppSet {
+            specifier: "app/custom".into(),
+            ..AppSet::default()
+        }];
+        let with_app_set = uses(&[
+            ("nsh", Some(&["mount", "View"])),
+            ("app/custom", Some(&["Widget"])),
+        ]);
+        let gates = linked_gates_of(Some(&with_app_set), &app_sets);
+        assert!(gates.iter().any(|g| g == AUDIO_GATE));
+
+        // Shared runtime splits `nsh_feature_audio` off and selects it in `entry_sides`
+        // only when `main` needs it.
+        let exports = vec![
+            "nsh_start".to_owned(),
+            AUDIO_GATE.to_owned(),
+            "nsh_part_core".to_owned(),
+        ];
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!(keep, ["nsh_start"]);
+        assert_eq!(lazy, [AUDIO_GATE, "nsh_part_core"]);
+        let published: BTreeSet<String> = lazy.into_iter().map(str::to_owned).collect();
+        let eager_sound = built_with(uses(&[("nsh", Some(&["mount", "Sound"]))]), Vec::new());
+        assert!(
+            GatePlan::of(&eager_sound)
+                .entry_sides(&published, false)
+                .iter()
+                .any(|g| g == AUDIO_GATE)
+        );
+        assert!(
+            !GatePlan::of(&blank)
+                .entry_sides(&published, false)
+                .iter()
+                .any(|g| g == AUDIO_GATE)
+        );
     }
 
     #[test]

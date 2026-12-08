@@ -163,6 +163,9 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         // `{ id, event, ... }`: what a sound or a player reported
         // (`nsh.js`'s `audioEvent`; durations and positions in seconds).
+        #[cfg(all(target_arch = "wasm32", feature = "browser-core"))]
+        EventKind::Audio => crate::decode_audio_payload(&value),
+        #[cfg(not(all(target_arch = "wasm32", feature = "browser-core")))]
         EventKind::Audio => audio_payload(&value),
         EventKind::Host => EventPayload::Json(value),
         // `{ name, data }`: what a registered component's `emit` sent.
@@ -276,7 +279,7 @@ fn mouse_button(name: &str) -> Option<nsh_core::MouseButton> {
 
 /// The payload of an `onAudio` event: `{ id, event, duration?, position?,
 /// bytes?, truncated?, buffering?, error?, message? }`.
-fn audio_payload(value: &serde_json::Value) -> EventPayload {
+pub(crate) fn audio_payload(value: &serde_json::Value) -> EventPayload {
     use std::time::Duration;
 
     use nsh_core::audio::{AudioError, AudioEvent as E};
