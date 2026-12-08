@@ -199,14 +199,37 @@ fn base_set_of(parts: &[String]) -> String {
     if BASE_PARTS.iter().all(|(name, _)| has(name)) {
         return "nsh_base::registry()".to_owned();
     }
+    let picked: Vec<(&str, Option<&str>)> = BASE_PARTS
+        .iter()
+        .filter(|(name, _)| has(name))
+        .copied()
+        .collect();
+    // A `#[cfg]` on an expression is not Rust: `#[cfg(..)] x as T` in an
+    // array is E0658 on stable, and `cfg` is not supported in that position
+    // on nightly either. A part that needs a runner feature is pushed in a
+    // statement, where `cfg` is allowed; the others stay in the array.
+    if picked.iter().any(|(_, feature)| feature.is_some()) {
+        let mut set = String::from(
+            "{ #[allow(unused_mut)] let mut parts = \
+             vec![nsh_base::parts::core as nsh_base::parts::Part]; ",
+        );
+        for (name, feature) in picked {
+            if let Some(feature) = feature {
+                set.push_str(&format!("#[cfg(feature = {feature:?})] "));
+            }
+            set.push_str(&format!(
+                "parts.push(nsh_base::parts::{name} as nsh_base::parts::Part); "
+            ));
+        }
+        set.push_str("nsh_base::registry_of(parts) }");
+        return set;
+    }
     let mut set =
         String::from("nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part");
-    for (name, feature) in BASE_PARTS.iter().filter(|(name, _)| has(name)) {
-        set.push_str(", ");
-        if let Some(feature) = feature {
-            set.push_str(&format!("#[cfg(feature = {feature:?})] "));
-        }
-        set.push_str(&format!("nsh_base::parts::{name} as nsh_base::parts::Part"));
+    for (name, _) in picked {
+        set.push_str(&format!(
+            ", nsh_base::parts::{name} as nsh_base::parts::Part"
+        ));
     }
     set.push_str("])");
     set
@@ -6512,14 +6535,34 @@ mod tests {
             super::base_set_of(&[]),
             "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"
         );
+        // No part needs a runner feature: one array, nothing to guard.
+        assert_eq!(
+            super::base_set_of(&parts(&["menu", "unknown"])),
+            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part, \
+             nsh_base::parts::menu as nsh_base::parts::Part])"
+        );
+        // One does: it is pushed in a statement, which is where a `#[cfg]`
+        // belongs (`#[cfg(..)] x as T` in the array is E0658).
         let set = super::base_set_of(&parts(&["menu", "rich_editor", "unknown"]));
         assert_eq!(
             set,
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part, \
-             nsh_base::parts::menu as nsh_base::parts::Part, \
-             #[cfg(feature = \"rich-editor\")] nsh_base::parts::rich_editor as nsh_base::parts::Part])"
+            "{ #[allow(unused_mut)] let mut parts = \
+             vec![nsh_base::parts::core as nsh_base::parts::Part]; \
+             parts.push(nsh_base::parts::menu as nsh_base::parts::Part); \
+             #[cfg(feature = \"rich-editor\")] \
+             parts.push(nsh_base::parts::rich_editor as nsh_base::parts::Part); \
+             nsh_base::registry_of(parts) }"
         );
         assert!(!set.contains("text_view"), "{set}");
+        // An app that links only a gated part guards every push.
+        assert_eq!(
+            super::base_set_of(&parts(&["rich_editor"])),
+            "{ #[allow(unused_mut)] let mut parts = \
+             vec![nsh_base::parts::core as nsh_base::parts::Part]; \
+             #[cfg(feature = \"rich-editor\")] \
+             parts.push(nsh_base::parts::rich_editor as nsh_base::parts::Part); \
+             nsh_base::registry_of(parts) }"
+        );
         let all: Vec<String> = super::BASE_PARTS
             .iter()
             .map(|(n, _)| (*n).to_owned())
