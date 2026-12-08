@@ -5716,8 +5716,12 @@ test("a forward the app shows goes on from the entry the browser is at", () => {
  * the app's back depth; `calls` what reaches the history and the core. */
 /** `before`: the page's own state-less entries before the app's first (a
  * `#fragment` followed while the app loaded, the host page's `pushState`).
- * `navigation`: whether the browser has the Navigation API. */
-function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigation = true } = {}) {
+ * `earlier`: entries of another document before those (a page the tab was
+ * on before this one); a traversal onto one leaves the page (`left`).
+ * `navigation`: whether the browser has the Navigation API. `drop(i)`
+ * takes entry `i` out of the history, as a browser whose tab history is
+ * full does. */
+function historyPlayer(t, { href = "https://a.test/inbox", before = [], earlier = [], navigation = true } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls = [];
   const saved = {
@@ -5728,10 +5732,19 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     navigation: globalThis.navigation,
   };
   t.after(() => Object.assign(globalThis, saved));
-  const entries = [...before.map((url) => ({ state: null, url })), { state: null, url: href }];
+  const entries = [
+    ...earlier.map((url) => ({ state: null, url, other: true })),
+    ...before.map((url) => ({ state: null, url })),
+    { state: null, url: href },
+  ];
   globalThis.document = { baseURI: href };
   let at = entries.length - 1;
-  globalThis.navigation = navigation ? { get currentEntry() { return { index: at }; } } : undefined;
+  globalThis.navigation = navigation
+    ? {
+        get currentEntry() { return { index: at }; },
+        entries: () => entries.map((e, index) => ({ index, url: e.url, sameDocument: !e.other })),
+      }
+    : undefined;
   globalThis.location = { href, origin: "https://a.test" };
   globalThis.window = { addEventListener() {} };
   const land = () => {
@@ -5754,7 +5767,8 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     go(n) {
       calls.push(["go", n]);
       at += n;
-      land();
+      if (entries[at].other) calls.push(["left", entries[at].url]);
+      else land();
     },
   };
   const app = { depth: 0, lets: true };
@@ -5778,8 +5792,52 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     entries.push({ state: null, url });
     land();
   };
-  return { player, calls, app, user, type, entries: () => entries, at: () => at };
+  const drop = (i) => {
+    entries.splice(i, 1);
+    if (i < at) at--;
+  };
+  return { player, calls, app, user, type, drop, entries: () => entries, at: () => at };
 }
+
+test("the app's own back stops at the page's first entry when the browser dropped some of the page's entries", (t) => {
+  // A tab whose history is full drops the oldest entries a page pushed
+  // with no user action to make room: the page has fewer entries than the
+  // app's pages, and a back by their count would go past its first one.
+  const { player, calls, app, drop, entries, at } = historyPlayer(t, {
+    earlier: ["https://a.test/elsewhere", "https://a.test/elsewhere#2"],
+  });
+  app.depth = 3;
+  player.syncHistory();
+  drop(2);
+  drop(2);
+  calls.splice(0);
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), [["go", -1]]);
+  // The entry it lands on takes the place of the app's first.
+  assert.equal(at(), 2);
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.equal(player.historyIndex, 0);
+  assert.equal(player.historyDepth, 0);
+});
+
+test("the app's own back stays put when the browser kept only the current entry of the page's", (t) => {
+  const { player, calls, app, drop, entries, at } = historyPlayer(t, { earlier: ["https://a.test/elsewhere"] });
+  app.depth = 2;
+  player.syncHistory();
+  drop(1);
+  drop(1);
+  calls.splice(0);
+  app.depth = 0;
+  player.syncHistory();
+  t.mock.timers.tick(0);
+  // No traversal (`history.go(0)` would reload the page).
+  assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), []);
+  assert.equal(at(), 1);
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.equal(player.historyIndex, 0);
+  assert.equal(player.ignoredPops, 0);
+});
 
 test("an address the user types is an entry of the app's, and back and forward between such entries move the app (change)", (t) => {
   const { player, calls, user, type } = historyPlayer(t);
