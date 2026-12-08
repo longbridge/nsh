@@ -628,6 +628,23 @@ crate 会导出给 TSX。列出的每个 crate 都有自己的包名和导入名
 `"root"` 是列出的第一个 crate 中的组件。`nsh run` 和 `nsh dev` 期间，修改其中任何一个 crate，或它们通过路径依赖的
 crate，都会重新构建并重启应用。
 
+如果某个 crate 只需要在部分 target 上链接（例如不兼容 Web 的原生音频或 SQLite 依赖），可以写成对象形式
+`{ "path": "…", "targets": […] }`（单独使用或放在列表中均可），`"targets"` 的名字与 `platform.os` 相同
+（`macos`、`windows`、`linux`、`ios`、`android`、`web`；Mac Catalyst 对应 `ios`，GPUI 或终端宿主对应所在机器的操作系统）：
+
+```json
+{
+  "rust": { "path": "native", "targets": ["macos", "windows", "linux", "ios", "android"] },
+  "resolve": { "alias": { "app/native": "./src/native-web.ts" } }
+}
+```
+
+面向其他 target 的命令（如 `nsh run --target web`、`nsh test --target web`）会跳过该 crate 并保留已有的 `.nsh/types`；
+如果没有其他 Rust crate 需要链接，会直接使用预构建运行时。在跳过该 crate 的 target 上，静态 `import` 它的模块名会报错，
+除非通过 `"resolve"` `"alias"` 指定替代模块（在已链接该 crate 的 target 上仍优先使用原生模块）；放在 `platform.os` 判断后的
+动态 `import()` 会保留为外部导入。`nsh check`、`nsh build`、`nsh publish` 和 `nsh dev --server-only` 面向所有 target，
+仍会链接全部列出的 crate。
+
 ## 只链接应用导入的组件
 
 在 Web 上，TSX 应用只链接 Rust 集合中代码实际导入的组件，所以只用大组件库里一个组件的应用不会带上整个组件库。集合的写法不变：

@@ -1225,7 +1225,8 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
     if types && let Some(entry) = command.entry_mut() {
-        types = nshm::left_out(entry, target)?.is_empty();
+        types = nshm::left_out(entry, target)?.is_empty()
+            && rust_app::left_out(entry, target)?.is_empty();
     }
     let Some(app) = app else {
         if let Some(entry) = command.entry_mut() {

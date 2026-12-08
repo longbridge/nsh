@@ -58,7 +58,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 pub(crate) use cargo_toml::relative;
-pub(crate) use dep::Added;
+pub(crate) use dep::{Added, parse_targets};
 use dep::{Dep, Origin};
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
@@ -360,13 +360,13 @@ impl App {
 
     /// The directory of its own crate (the first of `"rust"`), if any.
     fn own_crate(&self) -> anyhow::Result<Option<PathBuf>> {
-        let first = match self.config.get("rust") {
-            Some(serde_json::Value::String(p)) => Some(p.clone()),
-            Some(serde_json::Value::Array(ps)) => {
-                ps.first().and_then(|p| p.as_str()).map(str::to_owned)
-            }
-            _ => None,
+        let Some(rust) = self.config.get("rust") else {
+            return Ok(None);
         };
+        let first = rust_app::parse_rust_entries(rust)?
+            .into_iter()
+            .next()
+            .map(|e| e.path);
         first
             .map(|p| {
                 dunce::canonicalize(self.dir.join(&p))
@@ -377,21 +377,16 @@ impl App {
 
     /// Its own crates, named by their paths.
     fn own_crates(&self) -> anyhow::Result<Vec<(String, AppCrate)>> {
-        let paths: Vec<String> = match self.config.get("rust") {
-            Some(serde_json::Value::String(p)) => vec![p.clone()],
-            Some(serde_json::Value::Array(ps)) => ps
-                .iter()
-                .filter_map(|p| p.as_str().map(str::to_owned))
-                .collect(),
-            _ => Vec::new(),
+        let Some(rust) = self.config.get("rust") else {
+            return Ok(Vec::new());
         };
-        paths
+        rust_app::parse_rust_entries(rust)?
             .into_iter()
-            .map(|path| {
-                let dir = dunce::canonicalize(self.dir.join(&path))
-                    .with_context(|| format!("nsh.json: \"rust\": no crate at {path}"))?;
+            .map(|entry| {
+                let dir = dunce::canonicalize(self.dir.join(&entry.path))
+                    .with_context(|| format!("nsh.json: \"rust\": no crate at {}", entry.path))?;
                 let package = rust_app::package_name(&dir.join("Cargo.toml"))?;
-                Ok((path, AppCrate::new(package, dir)))
+                Ok((entry.path, AppCrate::new(package, dir)))
             })
             .collect()
     }

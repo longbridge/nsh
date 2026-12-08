@@ -1688,10 +1688,16 @@ pub(crate) fn of(
     let rust = config.get("rust");
     // The app's own crates, then the nshm it installed (`nsh add`):
     // one list of UI sets, checked together.
-    let mut crates = match rust {
-        Some(rust) => crates(dir, rust)?,
-        None => Vec::new(),
+    let (mut crates, first_left_out) = match rust {
+        Some(rust) => crates_for(dir, rust, target)?,
+        None => (Vec::new(), None),
     };
+    if is_root(&entry)
+        && let Some(path) = first_left_out
+    {
+        let name = target.map_or("this target", nsh_core::platform::Os::name);
+        bail!("nsh.json: \"root\" is in {path}, which \"targets\" leaves out of {name}");
+    }
     // nsh's crates come from where the app's own crates take them; an
     // nshm's requirement on them is patched to that place. An app with
     // nshm only builds with this CLI's, as a TSX app's runner does
@@ -1706,7 +1712,7 @@ pub(crate) fn of(
         Ok(found.get_or_init(|| nsh).clone())
     };
     let modules = crate::nshm::crates(dir, &config, &nsh_of, target)?;
-    if rust.is_none() && modules.is_empty() {
+    if crates.is_empty() && modules.is_empty() {
         return Ok(None);
     }
     let nsh = nsh_of()?;
@@ -2174,30 +2180,130 @@ fn prune_shared(builds: &Path) {
     }
 }
 
-/// The crates `rust` (`nsh.json` `"rust"` of the app in `dir`) lists: a
-/// crate's directory or a list of them. Each is checked as the workspace
-/// is written: two of the same package or the same specifier
-/// (`#[native_module("…")]`, [`specifier_of`]) would make two sets one
-/// import cannot tell apart.
-fn crates(dir: &Path, rust: &serde_json::Value) -> anyhow::Result<Vec<AppCrate>> {
-    const WHAT: &str = "nsh.json: \"rust\" is the path of the app's crate (\".\", \"native\") or a list of them (\"native/charts\", \"native/storage\")";
-    let paths: Vec<&str> = match rust {
-        serde_json::Value::String(path) => vec![path],
-        serde_json::Value::Array(paths) if !paths.is_empty() => paths
-            .iter()
-            .map(|p| p.as_str().context(WHAT))
-            .collect::<anyhow::Result<_>>()?,
-        _ => bail!(WHAT),
-    };
-    let mut crates: Vec<(String, AppCrate)> = Vec::new();
-    for path in paths {
-        let dir = dunce::canonicalize(dir.join(path))
-            .with_context(|| format!("nsh.json: \"rust\": no crate at {path}"))?;
-        let package = package_name(&dir.join("Cargo.toml"))?;
-        crates.push((path.to_owned(), AppCrate::new(package, dir)));
+/// One entry of `nsh.json`'s `"rust"` field: a crate path and the targets it
+/// is linked for (empty: every target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RustEntry {
+    pub(crate) path: String,
+    pub(crate) targets: Vec<nsh_core::platform::Os>,
+}
+
+impl RustEntry {
+    /// Whether this crate is linked for `target` (`None`: a command for every
+    /// target, which links it).
+    pub(crate) fn is_for(&self, target: Option<nsh_core::platform::Os>) -> bool {
+        self.targets.is_empty() || target.is_none_or(|t| self.targets.contains(&t))
     }
-    check_crates(&crates)?;
-    Ok(crates.into_iter().map(|(_, c)| c).collect())
+}
+
+/// Parses `nsh.json`'s `"rust"` field: a crate path (`"native"`), an object
+/// (`{ "path": "native", "targets": ["macos", "ios"] }`), or a non-empty list
+/// mixing them.
+pub(crate) fn parse_rust_entries(rust: &serde_json::Value) -> anyhow::Result<Vec<RustEntry>> {
+    const WHAT: &str = "nsh.json: \"rust\" is the path of the app's crate (\".\", \"native\"), \
+                        { \"path\", \"targets\" }, or a list of them";
+    let one = |value: &serde_json::Value| -> anyhow::Result<RustEntry> {
+        if let Some(path) = value.as_str() {
+            return Ok(RustEntry {
+                path: path.to_owned(),
+                targets: Vec::new(),
+            });
+        }
+        if !value.is_object() {
+            bail!(WHAT);
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            path: String,
+            targets: Option<Vec<String>>,
+        }
+        let obj: Obj = serde_json::from_value(value.clone()).with_context(|| WHAT)?;
+        let targets =
+            crate::nshm::parse_targets(&format!("nsh.json: \"rust\": {}", obj.path), obj.targets)?;
+        Ok(RustEntry {
+            path: obj.path,
+            targets,
+        })
+    };
+    match rust {
+        serde_json::Value::String(_) | serde_json::Value::Object(_) => Ok(vec![one(rust)?]),
+        serde_json::Value::Array(items) if !items.is_empty() => items.iter().map(one).collect(),
+        _ => bail!(WHAT),
+    }
+}
+
+/// Whether `config`'s `"rust"` lists any crate linked for `target`.
+pub(crate) fn has_crates_for(
+    config: &serde_json::Value,
+    target: Option<nsh_core::platform::Os>,
+) -> anyhow::Result<bool> {
+    let Some(rust) = config.get("rust") else {
+        return Ok(false);
+    };
+    Ok(parse_rust_entries(rust)?.iter().any(|e| e.is_for(target)))
+}
+
+/// The `"rust"` crate paths of the app whose entry is `entry` that `target`
+/// leaves out.
+pub(crate) fn left_out(
+    entry: &Path,
+    target: Option<nsh_core::platform::Os>,
+) -> anyhow::Result<Vec<String>> {
+    let Ok(entry) = dunce::canonicalize(entry) else {
+        return Ok(Vec::new());
+    };
+    let dir = nsh_bundler::app_dir::app_dir_of(&entry);
+    let Ok(text) = nsh_bundler::app_dir::read(&dir.join("nsh.json")) else {
+        return Ok(Vec::new());
+    };
+    let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
+    let Some(rust) = config.get("rust") else {
+        return Ok(Vec::new());
+    };
+    Ok(parse_rust_entries(rust)?
+        .into_iter()
+        .filter(|e| !e.is_for(target))
+        .map(|e| e.path)
+        .collect())
+}
+
+/// The crates `rust` (`nsh.json` `"rust"` of the app in `dir`) lists for
+/// `target`: a crate's directory, `{ "path", "targets" }`, or a list of them.
+/// Every listed crate is checked up front so missing paths, duplicate packages
+/// and clashing specifiers fail on every target; then entries whose `"targets"`
+/// omit `target` are filtered out. Returns the linked crates and, when the
+/// first entry was filtered out, its path (for `"root"`).
+fn crates_for(
+    dir: &Path,
+    rust: &serde_json::Value,
+    target: Option<nsh_core::platform::Os>,
+) -> anyhow::Result<(Vec<AppCrate>, Option<String>)> {
+    let entries = parse_rust_entries(rust)?;
+    let mut all: Vec<(String, AppCrate)> = Vec::new();
+    for entry in &entries {
+        let dir = dunce::canonicalize(dir.join(&entry.path))
+            .with_context(|| format!("nsh.json: \"rust\": no crate at {}", entry.path))?;
+        let package = package_name(&dir.join("Cargo.toml"))?;
+        all.push((entry.path.clone(), AppCrate::new(package, dir)));
+    }
+    check_crates(&all)?;
+    let first_left_out = entries
+        .first()
+        .filter(|e| !e.is_for(target))
+        .map(|e| e.path.clone());
+    let linked = entries
+        .iter()
+        .zip(all)
+        .filter(|(entry, _)| entry.is_for(target))
+        .map(|(_, (_, c))| c)
+        .collect();
+    Ok((linked, first_left_out))
+}
+
+#[cfg(test)]
+fn crates(dir: &Path, rust: &serde_json::Value) -> anyhow::Result<Vec<AppCrate>> {
+    crates_for(dir, rust, None).map(|(crates, _)| crates)
 }
 
 /// Checks the crates the app links (`"rust"`'s and the nshm's, each
@@ -2245,28 +2351,13 @@ pub(crate) fn check_crates(crates: &[(String, AppCrate)]) -> anyhow::Result<()> 
 /// in `dir` (its `[lib] path`, or `src/lib.rs`), if it has one; the build
 /// fails on a crate without one ([`RustApp::app_sets`]).
 pub(crate) fn specifier_of(dir: &Path) -> Option<String> {
-    let code = lib_source(dir)?;
-    code.lines().find_map(|line| {
-        const ATTR: &str = "native_module";
-        let attr = line.trim().strip_prefix("#[")?;
-        let rest = attr[attr.find(ATTR)? + ATTR.len()..].trim_start();
-        let rest = rest.strip_prefix('(')?.trim_start().strip_prefix('"')?;
-        Some(rest[..rest.find('"')?].to_owned())
-    })
+    nsh_bundler::nshm::crate_specifier(dir)
 }
 
 /// The source of the root of the crate in `dir`: its `[lib] path`, or
 /// `src/lib.rs`.
 fn lib_source(dir: &Path) -> Option<String> {
-    let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
-    let lib = toml_tables(&manifest)
-        .find_map(|(table, line)| {
-            (table == "lib")
-                .then(|| toml_string(line, "path"))
-                .flatten()
-        })
-        .unwrap_or_else(|| "src/lib.rs".to_owned());
-    fs::read_to_string(dir.join(lib)).ok()
+    nsh_bundler::nshm::crate_lib_source(dir)
 }
 
 /// Whether the crate in `dir` registers nothing: its root is `use` items of
@@ -10899,5 +10990,132 @@ mod stale_nsh_core_tests {
         let message = stale_nsh_core(&behind, "0.8.0").unwrap();
         assert!(message.contains("requires nsh-core ^0.7"), "{message}");
         assert!(!message.contains("`nsh update`"), "{message}");
+    }
+
+    #[test]
+    fn rust_entries_support_per_target_filtering() {
+        use nsh_core::platform::Os;
+
+        use super::{RustEntry, parse_rust_entries};
+
+        // String, object, and mixed array forms.
+        let one = parse_rust_entries(&serde_json::json!("native")).unwrap();
+        assert_eq!(
+            one,
+            [RustEntry {
+                path: "native".into(),
+                targets: vec![],
+            }]
+        );
+        assert!(one[0].is_for(Some(Os::Web)));
+        assert!(one[0].is_for(None));
+
+        let obj = parse_rust_entries(&serde_json::json!({
+            "path": "native",
+            "targets": ["macos", "ios", "macos"]
+        }))
+        .unwrap();
+        assert_eq!(
+            obj,
+            [RustEntry {
+                path: "native".into(),
+                targets: vec![Os::MacOs, Os::Ios],
+            }]
+        );
+        assert!(obj[0].is_for(Some(Os::MacOs)));
+        assert!(obj[0].is_for(Some(Os::Ios)));
+        assert!(!obj[0].is_for(Some(Os::Web)));
+        assert!(obj[0].is_for(None));
+
+        let mixed = parse_rust_entries(&serde_json::json!([
+            "native/shared",
+            { "path": "native/audio", "targets": ["macos", "windows", "linux", "ios", "android"] }
+        ]))
+        .unwrap();
+        assert_eq!(mixed.len(), 2);
+        assert!(mixed[0].is_for(Some(Os::Web)));
+        assert!(!mixed[1].is_for(Some(Os::Web)));
+        assert!(mixed[1].is_for(Some(Os::Android)));
+
+        // Validation errors.
+        let empty_targets = parse_rust_entries(&serde_json::json!({
+            "path": "native",
+            "targets": []
+        }))
+        .unwrap_err();
+        assert!(
+            empty_targets.to_string().contains("\"targets\""),
+            "{empty_targets}"
+        );
+
+        let unknown_target = parse_rust_entries(&serde_json::json!({
+            "path": "native",
+            "targets": ["catalyst"]
+        }))
+        .unwrap_err();
+        assert!(
+            unknown_target.to_string().contains("is not a target"),
+            "{unknown_target}"
+        );
+
+        assert!(parse_rust_entries(&serde_json::json!([])).is_err());
+        assert!(parse_rust_entries(&serde_json::json!({ "path": "native", "extra": 1 })).is_err());
+        assert!(parse_rust_entries(&serde_json::json!(42)).is_err());
+    }
+
+    #[test]
+    fn rust_app_of_and_left_out_respect_targets() {
+        use nsh_core::platform::Os;
+
+        use super::{has_crates_for, left_out, of};
+
+        let dir = std::env::temp_dir().join(format!("nsh-rust-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("native/src")).unwrap();
+        std::fs::write(dir.join("App.tsx"), "export default () => null;\n").unwrap();
+        std::fs::write(
+            dir.join("native/Cargo.toml"),
+            "[package]\nname = \"app-audio\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("native/src/lib.rs"),
+            "#[nsh_core::native_module(\"app/audio\")]\npub fn register() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "rust": { "path": "native", "targets": ["macos", "ios"] } }"#,
+        )
+        .unwrap();
+
+        let entry = dir.join("App.tsx");
+        // Web leaves `native` out: `of()` returns None so the prebuilt runtime runs.
+        assert!(of(&entry, true, Some(Os::Web)).unwrap().is_none());
+        assert_eq!(left_out(&entry, Some(Os::Web)).unwrap(), ["native"]);
+        assert!(left_out(&entry, Some(Os::MacOs)).unwrap().is_empty());
+        assert!(left_out(&entry, None).unwrap().is_empty());
+
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("nsh.json")).unwrap()).unwrap();
+        assert!(!has_crates_for(&config, Some(Os::Web)).unwrap());
+        assert!(has_crates_for(&config, Some(Os::MacOs)).unwrap());
+        assert!(has_crates_for(&config, None).unwrap());
+
+        // A pure Rust app (`"root"`) whose first crate is left out reports it clearly.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "rust": { "path": "native", "targets": ["macos"] }, "root": "App" }"#,
+        )
+        .unwrap();
+        let err = of(&dir.join("nsh.json"), true, Some(Os::Web))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"root\" is in native") && err.contains("web"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

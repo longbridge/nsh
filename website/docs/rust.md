@@ -701,6 +701,24 @@ name and a specifier of its own; `nsh` reports a repeated one with the two paths
 `"root"` is a component of the first crate listed. During `nsh run` and `nsh dev`, a change to any of them, or to a
 crate they depend on by path, rebuilds the app and restarts it.
 
+A crate that only some targets need (for example, native audio or SQLite that does not compile for the web) can take
+`{ "path": "…", "targets": […] }` — alone or inside the list — with `"targets"` named as `platform.os` names them
+(`macos`, `windows`, `linux`, `ios`, `android`, `web`; Mac Catalyst is `ios`, and a GPUI or terminal host is its
+machine's OS):
+
+```json
+{
+  "rust": { "path": "native", "targets": ["macos", "windows", "linux", "ios", "android"] },
+  "resolve": { "alias": { "app/native": "./src/native-web.ts" } }
+}
+```
+
+Commands for another target (such as `nsh run --target web` or `nsh test --target web`) skip that crate and keep
+`.nsh/types` intact; if no other Rust crates apply, they use the prebuilt runtime. On a target that leaves a crate
+out, a static `import` of its specifier fails the build unless `"resolve"` `"alias"` provides a stand-in (the native
+module still wins where linked), while a guarded dynamic `import()` stays external. `nsh check`, `nsh build`,
+`nsh publish` and `nsh dev --server-only` serve every target and link every listed crate.
+
 ## Only the components the app imports
 
 On the web, a TSX app links only the components of a Rust set that its code imports, so an app that uses one

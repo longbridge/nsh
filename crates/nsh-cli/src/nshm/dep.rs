@@ -189,24 +189,7 @@ impl Dep {
             (None, Some(path)) => Origin::Path(path),
             (None, None) => Origin::Registry,
         };
-        if full.targets.as_ref().is_some_and(Vec::is_empty) {
-            bail!(
-                "dependencies: {name}: \"targets\" names the targets it is linked for; \
-                 leave it out to link it for every target"
-            );
-        }
-        let mut targets = Vec::new();
-        for target in full.targets.iter().flatten() {
-            let os = os_named(target).with_context(|| {
-                format!(
-                    "dependencies: {name}: targets: {target:?} is not a target ({})",
-                    OSES.map(Os::name).join(", ")
-                )
-            })?;
-            if !targets.contains(&os) {
-                targets.push(os);
-            }
-        }
+        let targets = parse_targets(&format!("dependencies: {name}"), full.targets)?;
         let dep = Dep {
             name: name.to_owned(),
             req: star(full.version),
@@ -319,6 +302,31 @@ pub(crate) fn read_all(config: &serde_json::Value) -> anyhow::Result<Vec<Dep>> {
     map.iter()
         .map(|(name, v)| Dep::read(name, v).map_err(|e| e.context("nsh.json")))
         .collect()
+}
+
+/// Parses an optional `"targets"` list (as `platform.os` names them): empty
+/// is refused (`leave it out to link it for every target`), unknown names are
+/// refused, duplicates are collapsed.
+pub(crate) fn parse_targets(prefix: &str, targets: Option<Vec<String>>) -> anyhow::Result<Vec<Os>> {
+    if targets.as_ref().is_some_and(Vec::is_empty) {
+        bail!(
+            "{prefix}: \"targets\" names the targets it is linked for; \
+             leave it out to link it for every target"
+        );
+    }
+    let mut out = Vec::new();
+    for target in targets.iter().flatten() {
+        let os = os_named(target).with_context(|| {
+            format!(
+                "{prefix}: targets: {target:?} is not a target ({})",
+                OSES.map(Os::name).join(", ")
+            )
+        })?;
+        if !out.contains(&os) {
+            out.push(os);
+        }
+    }
+    Ok(out)
 }
 
 /// The targets a dependency can be linked for, as `platform.os` names

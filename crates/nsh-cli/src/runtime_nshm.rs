@@ -103,7 +103,7 @@ pub(crate) fn app_nshm(
         return Ok(None);
     };
     let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
-    if config.get("rust").is_some() {
+    if crate::rust_app::has_crates_for(&config, target)? {
         return Ok(None);
     }
     let nsh_of = || crate::rust_app::Nsh::for_app(&[]);

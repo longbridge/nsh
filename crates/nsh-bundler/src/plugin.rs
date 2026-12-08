@@ -23,6 +23,20 @@ use crate::{
     coverage,
 };
 
+/// Where `nsh.json` lists a Rust module left out of this target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftOutSource {
+    Dependencies,
+    Rust,
+}
+
+/// A Rust module left out of this target (`"targets"` in `nsh.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeftOut {
+    pub(crate) source: LeftOutSource,
+    pub(crate) name: String,
+}
+
 /// Compiles the app's modules with nsh's JSX compiler against the native
 /// modules (kept as imports) and loads its assets.
 #[derive(Debug)]
@@ -57,9 +71,9 @@ pub(crate) struct NshPlugin {
     pub(crate) preloads: Option<Arc<Mutex<std::collections::BTreeSet<String>>>>,
     /// The native modules there are.
     pub(crate) modules: Arc<NativeModules>,
-    /// The Rust modules of the app's nshm its target leaves out, by
-    /// specifier, with their package: a static import of one is refused.
-    pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
+    /// The Rust modules of the app's nshm or `"rust"` crates its target leaves
+    /// out, by specifier: a static import of one is refused.
+    pub(crate) left_out: Arc<std::collections::BTreeMap<String, LeftOut>>,
     /// The specifiers `nsh.json` `"resolve"` `"alias"` replaces: Rolldown's
     /// resolver applies them, so the builtins below are not refused first.
     pub(crate) aliased: Arc<std::collections::BTreeSet<String>>,
@@ -587,7 +601,7 @@ impl Plugin for NshPlugin {
             .importer
             .map(|i| format!("{}: ", self.rel(Path::new(i))))
             .unwrap_or_default();
-        if let Some(package) = self.left_out.get(spec) {
+        if let Some(left_out) = self.left_out.get(spec) {
             // An `import()` the app makes only where the module is linked
             // stays, as other optional native modules do.
             if args.kind.is_dynamic() {
@@ -596,10 +610,15 @@ impl Plugin for NshPlugin {
                     ..HookResolveIdOutput::from_id(spec)
                 }));
             }
+            let key = match left_out.source {
+                LeftOutSource::Dependencies => "dependencies",
+                LeftOutSource::Rust => "rust",
+            };
             return Err(self.refuse(format!(
-                "{from}`{spec}` is not linked for this target: nsh.json's \"dependencies\" \
-                 lists {package} for other \"targets\". Import it with `import()` where it is \
-                 linked, or give this target a stand-in with \"resolve\" \"alias\""
+                "{from}`{spec}` is not linked for this target: nsh.json's \"{key}\" \
+                 lists {} for other \"targets\". Import it with `import()` where it is \
+                 linked, or give this target a stand-in with \"resolve\" \"alias\"",
+                left_out.name
             )));
         }
         if spec == "solid-js" || spec.starts_with("solid-js/") {

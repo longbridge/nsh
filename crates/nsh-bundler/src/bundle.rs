@@ -317,6 +317,9 @@ struct ResolveSetup {
     /// The Rust modules of the app's nshm (`nsh.lock`,
     /// [`crate::nshm::modules`]): package and specifier.
     nshm_modules: Vec<(String, String)>,
+    /// The Rust modules of the app's own `"rust"` crates that list `"targets"`
+    /// ([`crate::nshm::rust_modules`]): crate path and specifier.
+    rust_modules: Vec<(String, String)>,
 }
 
 impl ResolveSetup {
@@ -395,24 +398,40 @@ impl ResolveSetup {
             ));
         }
         self.nshm_modules = crate::nshm::modules(dir).map_err(BundleError::other)?;
+        self.rust_modules = crate::nshm::rust_modules(dir);
         Ok(self)
     }
 
-    /// The Rust modules of the app's nshm this build's hosts do not serve
-    /// (`modules`, from its UI sets) and no alias stands in for, by
-    /// specifier, with their package: the target leaves them out.
+    /// The Rust modules of the app's nshm and targeted `"rust"` crates this
+    /// build's hosts do not serve (`modules`, from its UI sets) and no alias
+    /// stands in for, by specifier: the target leaves them out.
     fn left_out(
         &self,
         modules: &compile::NativeModules,
-    ) -> std::collections::BTreeMap<String, String> {
-        self.nshm_modules
-            .iter()
-            .filter(|(_, specifier)| {
-                !modules.contains(specifier)
-                    && !self.alias.iter().any(|(from, _)| from == specifier)
-            })
-            .map(|(package, specifier)| (specifier.clone(), package.clone()))
-            .collect()
+    ) -> std::collections::BTreeMap<String, plugin::LeftOut> {
+        let mut out = std::collections::BTreeMap::new();
+        for (package, specifier) in &self.nshm_modules {
+            if !modules.contains(specifier) && !self.alias.iter().any(|(from, _)| from == specifier)
+            {
+                out.insert(
+                    specifier.clone(),
+                    plugin::LeftOut {
+                        source: plugin::LeftOutSource::Dependencies,
+                        name: package.clone(),
+                    },
+                );
+            }
+        }
+        for (path, specifier) in &self.rust_modules {
+            if !modules.contains(specifier) && !self.alias.iter().any(|(from, _)| from == specifier)
+            {
+                out.entry(specifier.clone()).or_insert(plugin::LeftOut {
+                    source: plugin::LeftOutSource::Rust,
+                    name: path.clone(),
+                });
+            }
+        }
+        out
     }
 
     /// Sets `options`' platform and resolution (`production`: the value of
@@ -2340,6 +2359,100 @@ mod tests {
         let dynamic = with(false).unwrap();
         assert!(
             dynamic.code.contains("import(\"acme-speech\")"),
+            "{}",
+            dynamic.code
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app's own `"rust"` crate with `"targets"`: imported natively where
+    /// the build's hosts serve it, refused where its target leaves it out,
+    /// unless `"resolve"` `"alias"` stands in for it there; an `import()` stays.
+    #[test]
+    fn a_left_out_rust_crate_takes_its_stand_in_or_fails_the_build() {
+        let dir = single(
+            "left-out-rust",
+            "import * as audio from \"app/audio\";\n\
+             import { mount, Text } from \"nsh\";\n\
+             mount(() => <Text>{String(audio.Engine)}</Text>);\n",
+        );
+        std::fs::create_dir_all(dir.join("native/src")).unwrap();
+        std::fs::write(
+            dir.join("native/Cargo.toml"),
+            "[package]\nname = \"app-audio\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("native/src/lib.rs"),
+            "#[nsh_core::native_module(\"app/audio\")]\npub fn register() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stand-in.ts"),
+            "export const Engine = \"the web stand-in\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "rust": { "path": "native", "targets": ["macos", "ios"] } }"#,
+        )
+        .unwrap();
+        let with = |linked: bool| {
+            bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                ui_sets: if linked {
+                    vec![nsh_core::element::Registry::ui_set("app/audio").into()]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            })
+        };
+        let native = with(true).unwrap();
+        assert!(native.natives.iter().any(|n| n == "app/audio"));
+        let error = with(false).unwrap_err().plain;
+        assert!(
+            error.contains("`app/audio` is not linked for this target")
+                && error.contains("\"rust\"")
+                && error.contains("native"),
+            "{error}"
+        );
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{
+                "rust": { "path": "native", "targets": ["macos", "ios"] },
+                "resolve": { "alias": { "app/audio": "./stand-in.ts" } }
+            }"#,
+        )
+        .unwrap();
+        // The native module wins over the alias where linked.
+        let native = with(true).unwrap();
+        assert!(native.natives.iter().any(|n| n == "app/audio"));
+        assert!(!native.code.contains("the web stand-in"), "{}", native.code);
+        // The stand-in replaces it where the target leaves the crate out.
+        let stand_in = with(false).unwrap();
+        assert!(stand_in.natives.iter().all(|n| n != "app/audio"));
+        assert!(
+            stand_in.code.contains("the web stand-in"),
+            "{}",
+            stand_in.code
+        );
+        // Without the alias, a guarded `import()` stays external.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "rust": { "path": "native", "targets": ["macos", "ios"] } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, Text, platform } from \"nsh\";\n\
+             if (platform.os !== \"web\") import(\"app/audio\").then((m) => console.log(m));\n\
+             mount(() => <Text>hi</Text>);\n",
+        )
+        .unwrap();
+        let dynamic = with(false).unwrap();
+        assert!(
+            dynamic.code.contains("import(\"app/audio\")"),
             "{}",
             dynamic.code
         );
