@@ -1434,6 +1434,20 @@ test("a listener whose owner went runs unowned, as QuickJS runs it", { skip: !pa
   close();
 });
 
+test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  api.root(() => {
+    const node = dom.rt.element("view");
+    for (const name of ["onDoubleClick", "onClick", "onHoverIn", "onPressIn", "onDrag"]) {
+      assert.doesNotThrow(() => dom.rt.prop(node, name, () => {}));
+      assert.doesNotThrow(() => dom.rt.prop(node, name, undefined));
+    }
+    // A known handler on the same view still listens.
+    assert.doesNotThrow(() => dom.rt.prop(node, "onPress", () => {}));
+  });
+  close();
+});
+
 test("host events preserve order, owner cleanup and platform calls", { skip: !path }, async () => {
   const { createHost } = await import("./host.js");
   const { api, invoke, dom, close } = await fixture();
