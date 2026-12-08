@@ -1243,6 +1243,12 @@ fn manifest_xml(
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="{theme}">{rust}{share_meta}
+        <!-- The window manager's folding feature (`foldState()`): without
+            these the system gives the app no Window Extensions, and the
+            feature never arrives. Merged into the manifest by Gradle for
+            apps with androidx.window; aapt2 merges nothing. -->
+        <uses-library android:name="androidx.window.extensions" android:required="false" />
+        <uses-library android:name="androidx.window.sidecar" android:required="false" />
         <!-- Serves the app's own files to the apps that open them
             (`SystemUi.openPath`): the authority matches what
             `FilesProvider.uriFor` builds. -->
@@ -3057,6 +3063,12 @@ mod tests {
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- The window manager's folding feature (`foldState()`): without
+            these the system gives the app no Window Extensions, and the
+            feature never arrives. Merged into the manifest by Gradle for
+            apps with androidx.window; aapt2 merges nothing. -->
+        <uses-library android:name="androidx.window.extensions" android:required="false" />
+        <uses-library android:name="androidx.window.sidecar" android:required="false" />
         <!-- Serves the app's own files to the apps that open them
             (`SystemUi.openPath`): the authority matches what
             `FilesProvider.uriFor` builds. -->

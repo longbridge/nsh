@@ -309,7 +309,8 @@ final class Native {
 
     /**
      * values: safe area top, right, bottom, left, keyboard height, keyboard
-     * animation duration (s), font scale, 1 if the language is right to left.
+     * animation duration (s), font scale, 1 if the language is right to left; the rest as
+     * {@code Java_com_longbridge_nsh_Native_environment} (host.rs) lists them, in order.
      * locale: the default locale's language tag (`Intl`'s default).
      * timeZone: the system's time zone's ID (`Europe/Berlin`).
      * languages: the preferred languages' tags, most preferred first, comma-separated.

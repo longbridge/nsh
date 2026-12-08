@@ -1005,6 +1005,11 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            // `foldState()`, `orientation()`, `platform.deviceClass` (a TV is no tablet), `foldable()`.
+            facts.fold, DeviceFacts.orientation(c),
+            (c.uiMode & Configuration.UI_MODE_TYPE_MASK) != Configuration.UI_MODE_TYPE_TELEVISION
+                    && DeviceFacts.pad(getContext(), density) ? 1 : 0,
+            DeviceFacts.foldable(getContext()) ? 1 : 0,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
@@ -1055,6 +1060,14 @@ public class NshView extends FrameLayout {
 
     /** The device's default network (`network()`), the process's. */
     private final NetworkState network = NetworkState.of(getContext());
+
+    /** The fold and the window manager's folding feature (`foldState()`, `foldable()`). */
+    private final DeviceFacts facts = new DeviceFacts(this);
+
+    /** The fold changed (`foldState()`). */
+    void deviceFactsChanged() {
+        if (isAttachedToWindow()) publishEnvironment(getRootWindowInsets());
+    }
 
     /** The default network changed (`network()`). */
     void networkChanged() {
@@ -1320,6 +1333,7 @@ public class NshView extends FrameLayout {
         // The route's changes, while attached (`network()`); the insets
         // applied next report the route as it is now.
         network.views.add(this);
+        facts.attach(activity);
         // The zone may have changed while the view was detached. The
         // broadcasts are the system's alone: no export flag is needed.
         timeZone = java.util.TimeZone.getDefault().getID();
@@ -1349,6 +1363,7 @@ public class NshView extends FrameLayout {
         AppFocus.FOCUS.unlisten(appFocusChanged);
         AppFocus.FOCUS.set(this, false);
         network.views.remove(this);
+        facts.detach();
         getContext().unregisterReceiver(timeChanged);
     }
 

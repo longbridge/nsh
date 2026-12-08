@@ -606,11 +606,18 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
-    </queries>{}
+    </queries>
+    <application{}>
+        <!-- The window manager's folding feature (`foldState()`): the
+            library the system ships, which Gradle merges for apps with
+            androidx.window and the manifest has to name otherwise. -->
+        <uses-library android:name="androidx.window.extensions" android:required="false" />
+        <uses-library android:name="androidx.window.sidecar" android:required="false" />
+    </application>
 </manifest>
 "#,
             if dev {
-                "\n    <application android:usesCleartextTraffic=\"true\" />"
+                " android:usesCleartextTraffic=\"true\""
             } else {
                 ""
             }

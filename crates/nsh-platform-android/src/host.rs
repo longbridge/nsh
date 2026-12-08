@@ -21,7 +21,7 @@ use nsh_core::{
     EventKind, EventPayload, MountBatch, MountItem, NodeId, PayloadValue, Points, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
-    platform::{Network, NetworkKind},
+    platform::{DeviceClass, FoldState, Network, NetworkKind, Orientation},
 };
 use nsh_engine::{
     App, Assets, Bundle, ColorScheme, Edges, Engine, EngineConfig, EngineControl, Environment,
@@ -1377,7 +1377,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// density, screen reader (1), API level, idiom (0 phone, 1 pad, 3 TV),
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
-/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
+/// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), fold
+/// state (`DeviceFacts.java`: 0 none, 1 folded, 2 half open, 3 open),
+/// orientation (0 unknown, 1 portrait, 2 landscape), device class (0 phone,
+/// 1 pad), foldable (1).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension.
 #[unsafe(no_mangle)]
@@ -1394,7 +1397,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 18];
+    let mut v = [0f32; 22];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1424,6 +1427,23 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
         3 => Idiom::Tv,
         _ => Idiom::Phone,
     };
+    environment.fold_state = match v[18] as u8 {
+        1 => FoldState::Folded,
+        2 => FoldState::HalfOpen,
+        3 => FoldState::Open,
+        _ => FoldState::None,
+    };
+    environment.orientation = match v[19] as u8 {
+        1 => Orientation::Portrait,
+        2 => Orientation::Landscape,
+        _ => Orientation::Unknown,
+    };
+    environment.device_class = Some(if v[20] != 0.0 {
+        DeviceClass::Pad
+    } else {
+        DeviceClass::Phone
+    });
+    environment.foldable = v[21] != 0.0;
     // `NshView`'s activity: resumed, paused or stopped.
     environment.lifecycle = match v[13] as u8 {
         1 => Lifecycle::Inactive,
