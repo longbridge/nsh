@@ -127,3 +127,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.regex-syntax]
 opt-level = 3
+# The Editor's search (`regex`'s engine reading its rope).
+[profile.dev.package.regex-cursor]
+opt-level = 3
