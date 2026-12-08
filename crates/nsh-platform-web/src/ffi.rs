@@ -108,8 +108,10 @@ unsafe extern "C" {
     fn js_fetch_pause(id: u32, paused: u32);
     #[link_name = "fetch_cancel"]
     fn js_fetch_cancel(id: u32);
+    #[cfg(feature = "browser-core")]
     #[link_name = "filesystem_start"]
     fn js_filesystem_start(id: u32, p: *const u8, l: usize, bp: *const u8, bl: usize);
+    #[cfg(feature = "browser-core")]
     #[link_name = "filesystem_cancel"]
     fn js_filesystem_cancel(id: u32);
     #[link_name = "websocket_start"]
@@ -532,6 +534,7 @@ pub(crate) fn websocket_cancel(id: u32) {
 }
 
 /// Begins a browser OPFS operation.
+#[cfg(feature = "browser-core")]
 pub(crate) fn filesystem_start(id: u32, request: &str, bytes: &[u8]) {
     // SAFETY: JS copies both slices during this call.
     unsafe {
@@ -545,6 +548,7 @@ pub(crate) fn filesystem_start(id: u32, request: &str, bytes: &[u8]) {
     }
 }
 /// Detaches an operation when its engine future is dropped.
+#[cfg(feature = "browser-core")]
 pub(crate) fn filesystem_cancel(id: u32) {
     // SAFETY: only an opaque integer crosses the boundary.
     unsafe { js_filesystem_cancel(id) }

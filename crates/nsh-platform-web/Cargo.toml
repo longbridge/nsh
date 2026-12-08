@@ -56,7 +56,8 @@ crate-type = ["cdylib", "rlib"]
 # `woff-gate`: the WOFF decoder comes from the gate `nsh_feature_woff`.
 # `url-host`: `nsh-core` parses URLs through the browser's `URL` (`ffi::parse_url`).
 # `imagesize-gate`: `imagesize` comes from the gate `nsh_feature_imagesize`.
-nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate"] }
+# `fs-gate`: `fs/promises` comes from the gate `nsh_std_fs`.
+nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate"] }
 nsh-engine.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { workspace = true, optional = true }

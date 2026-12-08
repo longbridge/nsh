@@ -281,7 +281,9 @@ constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runt
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
-the first time a font needs it; every other runtime, native or wasm32, links it.
+the first time a font needs it; every other runtime, native or wasm32, links it. `fs/promises` and the browser OPFS
+filesystem service sit behind `nsh_std_fs` (`fs-gate`), linked when the entry imports `fs/promises` or split into a
+side module when only a lazy chunk imports named or default exports from it.
 
 Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime

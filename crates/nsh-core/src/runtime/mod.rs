@@ -51,6 +51,16 @@ pub const WEBSOCKETS: &str = "websocket.connections";
 /// WebSockets open or connecting at once in one VM, of both APIs.
 pub const MAX_WEBSOCKETS: usize = 32;
 
+/// The `fs/promises` runtime module's registry. Included in [`registries`] on
+/// every target unless the `fs-gate` feature leaves it to the web runtime's
+/// `nsh_std_fs` gate.
+#[doc(hidden)]
+pub fn fs_registry() -> Registry {
+    let mut fs = Registry::runtime("fs/promises");
+    fs.module::<fs::Fs>();
+    fs
+}
+
 /// The runtime's Rust modules, one registry per JS module (its
 /// [`Registry::namespace`]: `nsh/android`).
 pub fn registries() -> &'static [Registry] {
@@ -91,8 +101,6 @@ pub fn registries() -> &'static [Registry] {
             .native_values(&["nextTick"]);
         let mut net = Registry::runtime("net");
         net.module::<net::Net>();
-        let mut fs = Registry::runtime("fs/promises");
-        fs.module::<fs::Fs>();
         let websocket = {
             let mut websocket = Registry::runtime("websocket");
             websocket.module::<websocket::WebSocket>();
@@ -100,9 +108,11 @@ pub fn registries() -> &'static [Registry] {
         };
         let mut updater = Registry::runtime("nsh/updater");
         updater.module::<updater::Updater>();
-        vec![
-            nsh, desktop, mobile, os, net, process, fs, websocket, updater,
-        ]
+        #[allow(unused_mut)]
+        let mut list = vec![nsh, desktop, mobile, os, net, process, websocket, updater];
+        #[cfg(not(feature = "fs-gate"))]
+        list.push(fs_registry());
+        list
     })
 }
 
@@ -119,5 +129,17 @@ mod tests {
                 registry.namespace()
             );
         }
+        let fs = super::fs_registry();
+        assert_eq!(fs.undocumented(), Vec::<String>::new(), "fs/promises");
+    }
+
+    #[test]
+    fn fs_registry_follows_fs_gate_feature() {
+        let fs = super::fs_registry();
+        assert_eq!(fs.namespace(), Some("fs/promises"));
+        let in_registries = super::registries()
+            .iter()
+            .any(|r| r.namespace() == Some("fs/promises"));
+        assert_eq!(in_registries, !cfg!(feature = "fs-gate"));
     }
 }

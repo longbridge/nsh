@@ -37,6 +37,7 @@ mod canvas;
 mod encode;
 mod event;
 mod ffi;
+#[cfg(feature = "browser-core")]
 mod filesystem;
 mod net;
 mod shader;
@@ -62,11 +63,17 @@ use nsh_engine::{
 
 use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
 pub use crate::{
-    filesystem::nsh_filesystem_reply,
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
     websocket::{nsh_websocket_event, nsh_websocket_reply},
 };
+
+#[cfg(feature = "browser-core")]
+type FsRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type FsFactoryFn = fn(String) -> std::sync::Arc<dyn nsh_core::filesystem::FileSystem>;
+#[cfg(feature = "browser-core")]
+type FsReplyFn = fn(u32, &str, &[u8]) -> f64;
 
 thread_local! {
     static APP: RefCell<Option<Running>> = const { RefCell::new(None) };
@@ -109,6 +116,18 @@ thread_local! {
     /// What the last [`nsh_compile`] made: the module or the error.
     #[cfg(feature = "compiler")]
     static COMPILED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// `fs/promises`'s registry builder, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_REGISTRY: Cell<Option<FsRegistryFn>> = const { Cell::new(None) };
+    /// Browser OPFS filesystem constructor, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_FACTORY: Cell<Option<FsFactoryFn>> = const { Cell::new(None) };
+    /// OPFS reply handler, installed by [`nsh_std_fs`].
+    #[cfg(feature = "browser-core")]
+    static FS_REPLY: Cell<Option<FsReplyFn>> = const { Cell::new(None) };
+    /// The running app's persistent browser filesystem namespace (for lazy [`nsh_std_fs`]).
+    #[cfg(feature = "browser-core")]
+    static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// What [`ui_sets!`] gives.
@@ -156,7 +175,8 @@ pub fn add_ui_set_part(
 /// sets its sets before the page can start it, and a default would keep
 /// parts of `nsh/base` the app never uses in its module.
 fn ui_sets() -> Vec<Registry> {
-    UI_SETS
+    #[allow(unused_mut)]
+    let mut sets = UI_SETS
         .with(|s| s.borrow().clone())
         .map(with_gated_parts)
         .unwrap_or_else(|| {
@@ -166,7 +186,33 @@ fn ui_sets() -> Vec<Registry> {
             let mut sets = vec![base_set()];
             APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
             sets
-        })
+        });
+    #[cfg(feature = "browser-core")]
+    if let Some(fs) = fs_registry() {
+        sets.push(fs);
+    }
+    sets
+}
+
+/// The `fs/promises` runtime module registry when [`nsh_std_fs`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn fs_registry() -> Option<Registry> {
+    FS_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Opens the browser OPFS filesystem for `namespace` when [`nsh_std_fs`] has run.
+#[cfg(feature = "browser-core")]
+fn open_filesystem(
+    namespace: &str,
+) -> Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>> {
+    FS_FACTORY
+        .with(Cell::get)
+        .map(|open| open(namespace.to_owned()))
+}
+
+#[cfg(feature = "browser-core")]
+fn open_current_filesystem() -> Option<std::sync::Arc<dyn nsh_core::filesystem::FileSystem>> {
+    FS_NAMESPACE.with(|n| n.borrow().as_deref().and_then(open_filesystem))
 }
 
 /// A Rust app's sets with the parts of `nsh/base` whose gates ran since
@@ -341,6 +387,52 @@ pub extern "C" fn nsh_feature_imagesize() {
         std::hint::black_box(nsh_core::image_header::read_size as nsh_core::image_header::ReadSize),
         std::hint::black_box(nsh_core::image_header::sniff as nsh_core::image_header::Sniff),
     );
+}
+
+/// Links the `fs/promises` runtime module and browser OPFS filesystem
+/// service. The page calls it as every gate the module exports; a runtime
+/// published for an app keeps it in the main module when the entry imports
+/// `fs/promises`, in a side module when only a lazy chunk imports named or
+/// default exports from `fs/promises`, or leaves it out.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_std_fs() {
+    // `black_box`: prevents LTO from devirtualizing the slots and keeping
+    // `runtime::fs` and `filesystem` in a main module published without the gate.
+    FS_REGISTRY.with(|slot| {
+        slot.set(Some(std::hint::black_box(
+            nsh_core::runtime::fs_registry as FsRegistryFn,
+        )));
+    });
+    FS_FACTORY.with(|slot| {
+        slot.set(Some(std::hint::black_box(filesystem::open as FsFactoryFn)));
+    });
+    FS_REPLY.with(|slot| {
+        slot.set(Some(std::hint::black_box(filesystem::reply as FsReplyFn)));
+    });
+}
+
+/// Receives an OPFS operation result and resumes the engine.
+///
+/// # Safety
+/// Both input regions are allocated by `nsh_alloc` and valid for their lengths.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_filesystem_reply(
+    id: u32,
+    p: *const u8,
+    l: usize,
+    bp: *const u8,
+    bl: usize,
+) -> f64 {
+    let Some(reply) = FS_REPLY.with(Cell::get) else {
+        return -1.0;
+    };
+    // SAFETY: guaranteed by the caller.
+    let json = unsafe { string(p, l) };
+    // SAFETY: guaranteed by the caller.
+    let bytes = unsafe { bytes(bp, bl) };
+    reply(id, &json, bytes)
 }
 
 /// Asks the page for the WOFF decoder, which a font needs and this runtime
@@ -893,9 +985,16 @@ pub unsafe extern "C" fn nsh_data(
 fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limits) -> f64 {
     let storage =
         BASE_URL.with(|b| storage::LocalStorage::open(app.app_id(), b.borrow().as_deref()));
-    let namespace = BASE_URL.with(|b| {
-        nsh_engine::local_storage_prefix(app.app_id(), b.borrow().as_deref().unwrap_or(""))
-    });
+    #[cfg(feature = "browser-core")]
+    let filesystem = {
+        let namespace = BASE_URL.with(|b| {
+            nsh_engine::local_storage_prefix(app.app_id(), b.borrow().as_deref().unwrap_or(""))
+        });
+        FS_NAMESPACE.with(|slot| *slot.borrow_mut() = Some(namespace.clone()));
+        open_filesystem(&namespace)
+    };
+    #[cfg(not(feature = "browser-core"))]
+    let filesystem = None;
     #[allow(unused_mut)]
     let mut config = EngineConfig {
         app,
@@ -916,9 +1015,7 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
         data_dir: None,
         // The browser keeps what it downloads in its HTTP cache.
         cache: nsh_engine::CacheOptions::off(),
-        filesystem: Some(std::sync::Arc::new(filesystem::BrowserFileSystem {
-            namespace,
-        })),
+        filesystem,
         storage: Some(storage),
         clock: Default::default(),
         context: Default::default(),
@@ -992,11 +1089,11 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 /// `nsh_feature_*`, an app UI set's) ran once an app had started, as when
 /// a side module loads before a chunk that needs it: the running engine
 /// and its JavaScript host serve the UI sets as they are now to what is
-/// mounted and imported from then on. `gate` names it (for the log only);
-/// the standard modules and the shader compiler need nothing more, as
-/// their calls read what the gate set; fonts that waited for the WOFF
-/// decoder are registered then. Returns the delay (ms) until
-/// [`nsh_pump`] is due, or -1.
+/// mounted and imported from then on. `gate` names it (for the log and for
+/// gates that need post-load wiring: `nsh_feature_woff` registers waiting
+/// fonts, `nsh_feature_shader` submits waiting shaders on Rust apps, and
+/// `nsh_std_fs` attaches the browser OPFS filesystem before extending
+/// registries). Returns the delay (ms) until [`nsh_pump`] is due, or -1.
 ///
 /// # Safety
 ///
@@ -1031,6 +1128,12 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     log::debug!(target: "nsh::perf", "{gate} registered after the app started");
+    // Attach the browser OPFS filesystem to the running host when `nsh_std_fs`
+    // loads lazily in a side module.
+    #[cfg(feature = "browser-core")]
+    if gate == "nsh_std_fs" {
+        browser::set_filesystem(open_current_filesystem());
+    }
     let sets = ui_sets();
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().as_mut() {
@@ -1262,6 +1365,8 @@ pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    #[cfg(feature = "browser-core")]
+    FS_NAMESPACE.with(|n| n.borrow_mut().take());
 }
 
 /// Applies the submitted batches: animation items to the animator, the
