@@ -619,6 +619,20 @@ public class NshView extends FrameLayout {
         }
     }
 
+    /** A component's event ({@link NshComponentContext#emit}): any thread, serialized with destroy as {@link #send}. */
+    void componentEvent(int id, String event, String json) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentEvent(handle, id, event, json);
+        }
+    }
+
+    /** A component's own size ({@link NshComponentContext#setSize}): any thread, as {@link #componentEvent}. */
+    void componentSize(int id, float width, float height) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentSize(handle, id, width, height);
+        }
+    }
+
     /**
      * Handles the app's calls ({@code await host.call(name, data)}) and posts
      * ({@code host.post(name, data)}) of {@code name} on the UI thread,
