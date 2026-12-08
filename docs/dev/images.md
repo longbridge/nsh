@@ -78,8 +78,10 @@
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
   atlas copy (once drawn) and each variant (its pixels and their atlas copy, given back when trimmed) count in the
-  entry through `add_cost`. glibc keeps freed heap pages, so the budget has the allocator give memory back
-  (`malloc_trim(0)`, glibc only) after `Budget::clear` and after every 64 MiB evicted. Measured with
+  entry through `add_cost`. Allocators retain freed heap pages (glibc in resident memory; Apple's
+  libmalloc in magazine and large-cache pages counted in `phys_footprint`), so the budget has the
+  allocator give memory back (`malloc_trim(0)` on glibc, `malloc_zone_pressure_relief(NULL, 0)` on
+  Apple targets) after `Budget::clear` and after every 64 MiB evicted. Measured with
   `heap_while_scrolling_remote_photos` (ignored; `cargo test -p nsh-platform-linux heap_while -- --ignored
   --nocapture`): 1,000 4000×3000 JPEGs (4.8 MB each) from a local server, 200×150-point thumbnails at 2×, a row every
   100 ms (`NSH_IMAGE_ROWS` rows on screen, `NSH_IMAGE_BUDGET_MIB` the budget). With the default budget (256 MiB
