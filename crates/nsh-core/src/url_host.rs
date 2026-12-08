@@ -7,9 +7,9 @@
 //! tables out.
 
 /// Parses `input` (resolved against `base` when `Some`) according to the
-/// WHATWG URL standard, returning its serialized `href`, or `None` when
-/// invalid.
-pub type ParseUrl = fn(&str, Option<&str>) -> Option<String>;
+/// WHATWG URL standard, returning its serialized `href`, or an error message
+/// when invalid.
+pub type ParseUrl = fn(&str, Option<&str>) -> Result<String, String>;
 
 #[cfg(feature = "url-host")]
 thread_local! {
@@ -139,18 +139,18 @@ mod imp {
 mod imp {
     use super::{PARSER, ParsedHost};
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct ParseError;
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ParseError(String);
 
     impl std::fmt::Display for ParseError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("invalid URL")
+            f.write_str(&self.0)
         }
     }
 
-    fn parse_raw(input: &str, base: Option<&str>) -> Option<String> {
+    fn parse_raw(input: &str, base: Option<&str>) -> Result<String, ParseError> {
         if let Some(parse) = PARSER.with(std::cell::Cell::get) {
-            return parse(input, base);
+            return parse(input, base).map_err(ParseError);
         }
         // Host unit tests built with `--features url-host` have no browser:
         // fall back to `url::Url` for serialization so every existing test
@@ -158,14 +158,17 @@ mod imp {
         #[cfg(test)]
         {
             let parsed = match base {
-                Some(base) => url::Url::parse(base).ok()?.join(input).ok()?,
-                None => url::Url::parse(input).ok()?,
+                Some(base) => url::Url::parse(base)
+                    .map_err(|e| ParseError(e.to_string()))?
+                    .join(input)
+                    .map_err(|e| ParseError(e.to_string()))?,
+                None => url::Url::parse(input).map_err(|e| ParseError(e.to_string()))?,
             };
-            Some(parsed.into())
+            Ok(parsed.into())
         }
         #[cfg(not(test))]
         {
-            None
+            Err(ParseError("invalid URL".into()))
         }
     }
 
@@ -186,15 +189,13 @@ mod imp {
 
     impl ParsedUrl {
         pub(crate) fn parse(input: &str) -> Result<Self, ParseError> {
-            parse_raw(input, None)
-                .and_then(Self::from_href)
-                .ok_or(ParseError)
+            let href = parse_raw(input, None)?;
+            Self::from_href(href).ok_or_else(|| ParseError("invalid URL".into()))
         }
 
         pub(crate) fn join(&self, input: &str) -> Result<Self, ParseError> {
-            parse_raw(input, Some(&self.href))
-                .and_then(Self::from_href)
-                .ok_or(ParseError)
+            let href = parse_raw(input, Some(&self.href))?;
+            Self::from_href(href).ok_or_else(|| ParseError("invalid URL".into()))
         }
 
         /// Slices a canonical WHATWG URL string (`new URL(...).href`) into its
@@ -554,11 +555,12 @@ mod tests {
                 PARSER.with(|slot| slot.set(None));
             }
         }
-        fn fake(input: &str, base: Option<&str>) -> Option<String> {
+        fn fake(input: &str, base: Option<&str>) -> Result<String, String> {
             match (input, base) {
-                ("https://host.test/a", None) => Some("https://host.test/a".into()),
-                ("b", Some("https://host.test/a")) => Some("https://host.test/b".into()),
-                _ => None,
+                ("https://host.test/a", None) => Ok("https://host.test/a".into()),
+                ("b", Some("https://host.test/a")) => Ok("https://host.test/b".into()),
+                ("ws://[::1", None) => Err("invalid IPv6 address".into()),
+                _ => Err("Invalid URL".into()),
             }
         }
         let _reset = Reset;
@@ -566,6 +568,15 @@ mod tests {
         let base = ParsedUrl::parse("https://host.test/a").unwrap();
         assert_eq!(base.host_str(), Some("host.test"));
         assert_eq!(base.join("b").unwrap().as_str(), "https://host.test/b");
-        assert!(ParsedUrl::parse("https://other.test/").is_err());
+        assert_eq!(
+            ParsedUrl::parse("ws://[::1").unwrap_err().to_string(),
+            "invalid IPv6 address"
+        );
+        assert_eq!(
+            ParsedUrl::parse("https://other.test/")
+                .unwrap_err()
+                .to_string(),
+            "Invalid URL"
+        );
     }
 }

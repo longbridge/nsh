@@ -9578,32 +9578,47 @@ test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow l
     const out = 1024;
     mem.fill(0xaa, out, out + cap + 8);
     const len = parseUrl(ip, il, bp, bl, out, cap);
-    const text = len > 0 && len <= cap ? decoder.decode(mem.subarray(out, out + len)) : null;
+    const ok = len > 0 && len <= cap ? mem[out] === 0 : null;
+    const text = len > 0 && len <= cap ? decoder.decode(mem.subarray(out + 1, out + len)) : null;
     const guardIntact = mem.subarray(out + cap, out + cap + 8).every((b) => b === 0xaa);
-    return { len, text, guardIntact };
+    return { len, ok, text, guardIntact };
   };
 
   // Absolute URL with IDNA host normalization.
   const abs = call("https://bücher.example:443/a/../b?q=1#f", null, 128);
+  assert.equal(abs.ok, true);
   assert.equal(abs.text, "https://xn--bcher-kva.example/b?q=1#f");
-  assert.equal(abs.len, encoder.encode(abs.text).length);
+  assert.equal(abs.len, encoder.encode(abs.text).length + 1);
   assert.equal(abs.guardIntact, true);
 
   // Relative URL resolved against base.
   const rel = call("../next?x=1", "https://example.com/a/b", 128);
+  assert.equal(rel.ok, true);
   assert.equal(rel.text, "https://example.com/next?x=1");
   assert.equal(rel.guardIntact, true);
 
-  // Invalid URL returns 0 without writing past the output buffer.
-  const bad = call("not a url", null, 32);
-  assert.equal(bad.len, 0);
-  assert.equal(bad.text, null);
+  // Invalid URL returns status 1 and the browser's TypeError message.
+  let expectedErr;
+  try {
+    new URL("ws://[::1");
+  } catch (error) {
+    expectedErr = error.message;
+  }
+  const bad = call("ws://[::1", null, 128);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.text, expectedErr);
+  assert.equal(bad.len, encoder.encode(expectedErr).length + 1);
   assert.equal(bad.guardIntact, true);
 
-  // Buffer too small: returns required byte length and writes nothing.
+  // Buffer too small (ok and error): returns required byte length and writes nothing.
   const want = "https://example.com/some/path";
   const small = call(want, null, 8);
-  assert.equal(small.len, encoder.encode(want).length);
+  assert.equal(small.len, encoder.encode(want).length + 1);
   assert.equal(small.text, null);
   assert.equal(mem.subarray(1024, 1024 + 16).every((b) => b === 0xaa), true);
+
+  const smallErr = call("ws://[::1", null, 2);
+  assert.equal(smallErr.len, encoder.encode(expectedErr).length + 1);
+  assert.equal(smallErr.text, null);
+  assert.equal(mem.subarray(1024, 1024 + 10).every((b) => b === 0xaa), true);
 });

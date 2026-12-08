@@ -1650,16 +1650,26 @@ class Player {
         },
         // WHATWG URL parsing for `nsh-core` (`url-host`), using the browser's
         // `URL` so a blank app leaves `url`, `idna` and ICU's tables out.
+        // Writes a status byte (`0` = serialized `href`, `1` = error message)
+        // followed by UTF-8 bytes; returns total bytes needed without writing
+        // when it exceeds `cap`.
         parse_url: (ip, il, bp, bl, p, cap) => {
-          let href;
+          let tag = 0;
+          let text;
           try {
-            href = (bl ? new URL(this.str(ip, il), this.str(bp, bl)) : new URL(this.str(ip, il))).href;
-          } catch {
-            return 0;
+            text = (bl ? new URL(this.str(ip, il), this.str(bp, bl)) : new URL(this.str(ip, il))).href;
+          } catch (error) {
+            tag = 1;
+            text = (error && typeof error.message === "string" && error.message) || "invalid URL";
           }
-          const bytes = encoder.encode(href);
-          if (bytes.length <= cap) this.bytes(p, cap).set(bytes);
-          return bytes.length;
+          const bytes = encoder.encode(text);
+          const total = bytes.length + 1;
+          if (total <= cap) {
+            const out = this.bytes(p, cap);
+            out[0] = tag;
+            out.set(bytes, 1);
+          }
+          return total;
         },
         fetch_start: (id, mp, ml, up, ul, hp, hl, bp, bl, kind, follow, cp, cl) =>
           this.fetchStart(id, this.str(mp, ml), this.str(up, ul), JSON.parse(this.str(hp, hl)),
