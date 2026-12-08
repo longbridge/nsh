@@ -905,6 +905,47 @@ fn retain_in(
     }
 }
 
+/// Replaces the animated-value JS handles retained for `node`'s `style`
+/// prop: empty for plain styles so plain style objects are never pinned and
+/// `NodeData::retained` does not even allocate.
+fn retain_style(cx: *mut JsContext, p: *mut NodeData, animated: &[Value<'_>]) {
+    // SAFETY: live node data; no JS runs while mutating `retained`. New
+    // handles are dup'd before old ones are freed so an animated value kept
+    // across style updates never transiently drops to refcount 0.
+    let old = unsafe {
+        let retained = &mut (*p).retained;
+        if retained.is_empty() && animated.is_empty() {
+            return;
+        }
+        let mut old = Vec::new();
+        let mut i = 0;
+        while i < retained.len() {
+            if retained[i].0 == "style" {
+                old.push(retained.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        for v in animated {
+            let raw = v.as_raw();
+            if qjs::JS_IsObject(raw)
+                && !retained
+                    .iter()
+                    .any(|(k, kept)| *k == "style" && same(*kept, raw))
+            {
+                retained.push((
+                    std::borrow::Cow::Borrowed("style"),
+                    qjs::JS_DupValue(cx, raw),
+                ));
+            }
+        }
+        old
+    };
+    if !old.is_empty() {
+        free_values(cx, old);
+    }
+}
+
 /// The host's shared state.
 pub(crate) fn shared(cx: *mut JsContext) -> Rc<Shared> {
     dom(cx).shared.clone()
@@ -1697,10 +1738,28 @@ fn set_prop(
     {
         return set_event(cx, p, event, value);
     }
+    if name == "style" {
+        // SAFETY: a context reference for the decoder, which reads `value`.
+        let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
+        let v = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, value)) };
+        // Decoding may run JS (getters): no borrow is held meanwhile.
+        let mut warnings = crate::protocol::Warnings::deferred();
+        let decoded = crate::protocol::decode_style_prop(&v, &mut warnings);
+        dom(cx).shared.warnings.borrow_mut().merge(warnings);
+        return match decoded {
+            Ok((style, patch, animated)) => {
+                // Keep only the animated-value handles actually referenced by
+                // this style, releasing any previous style's handles.
+                retain_style(cx, p, &animated);
+                dom(cx).push(cx, Op::SetStyle { id, style, patch })
+            }
+            Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
+            Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
+        };
+    }
     // Native animation nodes these props use (a shader's `uniforms`
     // hold them inside), and a `tooltip`'s element, stay alive with the view.
     if let Some(&key) = [
-        "style",
         "pan",
         "pinch",
         "rotation",
@@ -2701,7 +2760,10 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Not the outputs of an `<Each>`'s rows: the rows own memos of the
+    // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
+        && each_handle(cx, unsafe { *data }).is_null()
         && let Some(memos) = memoize_run(cx, r)
     {
         // SAFETY: the copy holds what it needs of `r`.
@@ -2898,7 +2960,10 @@ fn show_each(
         mark_each_shared(cx, p);
         unsafe { qjs::JS_FreeValue(cx, rows_obj) };
         let arr = new_array(cx, outputs);
-        let r = insert_items(cx, parent, marker, arr, shown);
+        // The rows own memos of the functions they render
+        // (`own_row_output`): the effect reads them, with no memos of its
+        // own (`insert_items`).
+        let r = insert_effect(cx, insert_items_run, [parent, marker, arr, shown]);
         unsafe { qjs::JS_FreeValue(cx, arr) };
         return r;
     }
@@ -3986,6 +4051,42 @@ fn update_reused_row(cx: *mut JsContext, row: &mut Row, item: JsValue, i: usize)
     }
 }
 
+/// What a row keeps as its output (owned; takes `output`), made under the
+/// row's root: a function that makes nodes (an `<If>` whose branch is an
+/// expression, a component's `children` shown by one) gets an
+/// [`item_memo`], and so does each function of an array, at any depth.
+/// Whoever calls such a function owns the nodes it makes: called by the
+/// parent's effect, or by memos the parent made anew on each structural
+/// run, it would make them again whenever a row came or went or a sibling
+/// of the list changed. The parent reads these memos as they are
+/// ([`item_run`], [`show_each`]). Nodes, and `<Each>` handles, whose rows
+/// own their outputs, stay as they are.
+fn own_row_output(cx: *mut JsContext, output: JsValue, depth: u32) -> JsValue {
+    // SAFETY: inline checks of a live value.
+    if unsafe { qjs::JS_IsFunction(cx, output) } {
+        if node_ptr(cx, output).is_null() && each_handle(cx, output).is_null() {
+            return item_memo(cx, output);
+        }
+        return output;
+    }
+    if !is_dynamic(cx, output, depth) {
+        return output;
+    }
+    let Some(items) = array_items(cx, output) else {
+        // Too long: left as it is, and rendering it reports the error.
+        // SAFETY: frees the pending exception.
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        return output;
+    };
+    // SAFETY: the copy holds what it needs of `output`.
+    unsafe { qjs::JS_FreeValue(cx, output) };
+    let items = items
+        .into_iter()
+        .map(|v| own_row_output(cx, v, depth + 1))
+        .collect();
+    new_array(cx, items)
+}
+
 /// Creates a new row (placeholder when lazy past [`EAGER_ROWS`], otherwise
 /// rendered eagerly); takes ownership of `key_value`.
 #[allow(clippy::too_many_arguments)]
@@ -4021,7 +4122,8 @@ fn create_each_row(
         let (owner, output) = reactive::with_root(cx, || {
             let mut args = [item_signal, index_signal];
             // SAFETY: call of the live render function.
-            unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) }
+            let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
+            own_row_output(cx, output, 0)
         });
         let row = Row {
             key,
@@ -4535,7 +4637,8 @@ fn render_pending(cx: *mut JsContext, each: JsValue, id: NodeId) -> Result<bool,
         reactive::with_root_under(cx, owner, || {
             let mut args = [item_signal, index_signal];
             // SAFETY: a call of the live render function.
-            unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) }
+            let output = unsafe { qjs::JS_Call(cx, render, UNDEFINED, 2, args.as_mut_ptr()) };
+            own_row_output(cx, output, 0)
         })
     });
     unsafe { qjs::JS_FreeValue(cx, render) };
@@ -7287,6 +7390,106 @@ mod tests {
         assert_eq!(row_texts(view, &children, &texts), ["caught:lazy-boom"]);
     }
 
+    /// A row whose `<If>` branch is an expression (the branch gives a
+    /// function that makes the nodes) makes them once, whether the row was
+    /// made with the list or later in place of its placeholder: rows that
+    /// come after leave them (`own_row_output`).
+    #[test]
+    fn a_rows_branch_expression_is_made_once() {
+        use std::collections::HashMap;
+
+        let host = Host::new().unwrap();
+        host.set_lazy_rows(true);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ mount, signal }} from "nsh";
+            import {{ cond, element, insert, each }} from "nsh:rt";
+            const items = signal(Array.from({{ length: 34 }}, (_, i) => i));
+            const made = [];
+            globalThis.add = () => items.set([...items(), items().length]);
+            globalThis.check = () => report(Array.from(items(), (n) => made[n] ?? 0).join(""));
+            mount(() => {{
+                const v = element("view");
+                insert(v, each(() => items(), (item) => {{
+                    const n = item();
+                    return cond(() => true, () => () => {{
+                        made[n] = (made[n] ?? 0) + 1;
+                        return element("view");
+                    }});
+                }}));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        let mut children = HashMap::new();
+        let mut texts = HashMap::new();
+        let ph = replay_tree(&host, &mut children, &mut texts);
+        assert_eq!(ph.len(), 2); // rows 32 and 33
+        host.deliver(nsh_core::element::JsEvent::Rows(vec![ph[1]]));
+        replay_tree(&host, &mut children, &mut texts);
+        host.eval_script("add.js", "add(); add();").unwrap();
+        replay_tree(&host, &mut children, &mut texts);
+        host.eval_script("check.js", "check()").unwrap();
+        // Rows 32, 34 and 35 are placeholders still.
+        assert_eq!(reported(&host), [format!("\"{}0100\"", "1".repeat(32))]);
+    }
+
+    /// The parent of an `<Each>` whose rows render functions reads the memos
+    /// the rows own (`own_row_output`) as they are, whether the list is in
+    /// a run of children (`item_run`), alone in its parent (`show_each`) or
+    /// read straight by the parent's effect (`resolve_each`, rows that came
+    /// after mount): the same reactive nodes, none made per row by the
+    /// parent.
+    #[test]
+    fn a_lists_parent_reads_the_memos_its_rows_own_as_they_are() {
+        let slots_in_use = |alone: bool, later: bool| {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ mount, signal }} from "nsh";
+                import {{ cond, each, element, insert, text }} from "nsh:rt";
+                const rows = Array.from({{ length: 100 }}, (_, i) => i);
+                const items = signal({initial});
+                const other = signal(false);
+                globalThis.change = () => {{
+                    items.set(rows);
+                    items.set([...items(), items().length]);
+                    other.set(!other());
+                }};
+                mount(() => {{
+                    const v = element("view");
+                    const list = each(() => items(), () => cond(() => true, () => element("view")));
+                    {insert};
+                    return v;
+                }});
+                "#,
+                initial = if later { "[]" } else { "rows" },
+                insert = if alone {
+                    "insert(v, list)"
+                } else {
+                    r#"insert(v, [list, () => (other() ? text("other") : null)])"#
+                },
+            ))
+            .unwrap();
+            host.eval_script("change.js", "change()").unwrap();
+            host.collect_garbage();
+            // SAFETY: the host's state; no JS runs meanwhile.
+            host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+        };
+        let read_by_the_effect = slots_in_use(false, true);
+        let in_a_run = slots_in_use(false, false);
+        let alone = slots_in_use(true, false);
+        assert!(
+            in_a_run.abs_diff(read_by_the_effect) < 10,
+            "{in_a_run} vs {read_by_the_effect}"
+        );
+        assert!(
+            alone.abs_diff(read_by_the_effect) < 10,
+            "{alone} vs {read_by_the_effect}"
+        );
+    }
+
     /// Tests `<Each>` prefix/suffix fast paths (same-key update without
     /// structural ops, append, truncate, prepend, middle splice, swap, reverse,
     /// full clear), throwing `key_fn` recovery, and direct `each()()` / shared
@@ -7683,6 +7886,364 @@ mod tests {
             let clear_ms = t2.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "lazy n={n}: mount={mount_ms:.2}ms scroll_25x20={scroll_total_ms:.2}ms ({per_batch_ms:.3}ms/batch) clear={clear_ms:.2}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_style_does_not_retain_js_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r##"
+            import { element, prop } from "nsh:rt";
+            const n = element("view");
+            prop(n, "style", {
+                padding: 8,
+                backgroundColor: "#112233",
+                transform: [{ translateX: 4 }],
+                translate: [2, 3],
+            });
+            prop(n, "style", [{ padding: 4 }, { margin: 8 }]);
+            globalThis.node = n;
+            "##,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let (len, cap) = host.with_raw(|raw| {
+            let p = super::dom(raw).by_id(id);
+            assert!(!p.is_null());
+            // SAFETY: live node data inspected in test.
+            unsafe { ((*p).retained.len(), (*p).retained.capacity()) }
+        });
+        assert_eq!(len, 0, "plain styles must not retain JS objects");
+        assert_eq!(cap, 0, "plain styles must not allocate NodeData::retained");
+
+        // Repeated plain style updates must be freed immediately by QuickJS
+        // reference counting without needing cycle GC.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.churnStyles = (n) => {
+                for (let i = 0; i < n; i++) {
+                    prop(globalThis.node, "style", { padding: i % 16, opacity: 0.9 });
+                }
+            };
+            churnStyles(1);
+            "#,
+        )
+        .unwrap();
+        host.take_ops(&mut ops);
+        let before = host.object_count();
+        host.eval_script("churn.js", "churnStyles(1000);").unwrap();
+        host.take_ops(&mut ops);
+        let after = host.object_count();
+        assert!(
+            after <= before + 10,
+            "plain styles leaked JS objects without GC: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn animated_style_retains_handles_until_replaced_or_unmounted() {
+        use nsh_core::animation::AnimationOp;
+
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r##"
+            import { AnimatedValue, signal } from "nsh";
+            import { bindProp, element, prop } from "nsh:rt";
+            const n = element("view");
+            globalThis.node = n;
+            prop(n, "style", [
+                { opacity: new AnimatedValue(0.5), color: new AnimatedValue(0).interpolate({
+                    inputRange: [0, 1],
+                    outputRange: ["#111111", "#222222"],
+                }) },
+                {
+                    opacity: new AnimatedValue(1),
+                    backgroundColor: new AnimatedValue(0).interpolate({
+                        inputRange: [0, 1],
+                        outputRange: ["#000000", "#ffffff"],
+                    }),
+                    borderColor: new AnimatedValue(0).interpolate({
+                        inputRange: [0, 1],
+                        outputRange: ["#333333", "#444444"],
+                    }),
+                    transform: [{ translateX: new AnimatedValue(0) }],
+                    translate: [new AnimatedValue(0), 10],
+                    scale: new AnimatedValue(1),
+                },
+            ]);
+            const showExtra = signal(true);
+            globalThis.showExtra = showExtra;
+            const b = element("view");
+            globalThis.boundNode = b;
+            bindProp(b, "style", () => {
+                if (showExtra() === "plain") {
+                    return { padding: 12 };
+                }
+                return { opacity: new AnimatedValue(0.8) };
+            });
+            "##,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let ids: Vec<_> = ops
+            .iter()
+            .filter_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let id = ids[0];
+        let bound_id = ids[1];
+        let releases = |ops: &[Op]| {
+            ops.iter()
+                .filter(|o| matches!(o, Op::Animation(AnimationOp::Release { .. })))
+                .count()
+        };
+        let initial_releases = releases(&ops);
+        // Force GC: the overwritten `opacity` AnimatedValue is released
+        // (either immediately by refcounting or during GC), while all 7 bound
+        // animated handles on `n` and 1 on `b` stay alive.
+        host.collect_garbage();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert_eq!(
+            initial_releases + releases(&ops),
+            1,
+            "only the overwritten animated value should be released: {ops:?}"
+        );
+        let retained_len = host.with_raw(|raw| {
+            let p = super::dom(raw).by_id(id);
+            // SAFETY: live node data inspected in test.
+            unsafe { (*p).retained.len() }
+        });
+        assert_eq!(
+            retained_len, 7,
+            "all 7 bound animated handles must be retained"
+        );
+
+        // Replacing the bound style with a plain style releases its animated handle.
+        host.eval_script("plain.js", r#"showExtra.set("plain");"#)
+            .unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        let plain_releases = releases(&ops);
+        host.collect_garbage();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            plain_releases + releases(&ops) >= 1,
+            "switching to plain style must release the bound animated handle: {ops:?}"
+        );
+        let retained_after = host.with_raw(|raw| {
+            let p = super::dom(raw).by_id(bound_id);
+            // SAFETY: live node data inspected in test.
+            unsafe { (*p).retained.len() }
+        });
+        assert_eq!(
+            retained_after, 0,
+            "plain style must clear previous style retentions"
+        );
+
+        // Unmounting a node with an animated style releases its animated handle.
+        host.eval_source(
+            r#"
+            import { AnimatedValue } from "nsh";
+            import { element, prop } from "nsh:rt";
+            {
+                const temp = element("view");
+                prop(temp, "style", { opacity: new AnimatedValue(0.5) });
+            }
+            "#,
+        )
+        .unwrap();
+        ops.clear();
+        host.take_ops(&mut ops);
+        let unmount_releases = releases(&ops);
+        host.collect_garbage();
+        ops.clear();
+        host.take_ops(&mut ops);
+        assert!(
+            unmount_releases + releases(&ops) >= 1,
+            "collecting a node must release its retained animated style handles: {ops:?}"
+        );
+    }
+
+    /// Micro-benchmark for plain style retention, unhandled event dispatch, and
+    /// touch event cycles (`cargo test --release -p nsh-js --lib
+    /// bench_style_retention_and_events -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_style_retention_and_events() {
+        use std::time::Instant;
+
+        use nsh_core::{
+            MouseEvent, PointerType, TouchEvent, TouchPhase, TouchPoint,
+            geometry::{point, px},
+        };
+
+        // 1. Mount 5,000 styled views and inspect QuickJS heap_usage().
+        {
+            let host = Host::new().unwrap();
+            let t0 = Instant::now();
+            host.eval_source(
+                r##"
+                import { mount } from "nsh";
+                import { append, element, prop } from "nsh:rt";
+                mount(() => {
+                    const root = element("view");
+                    for (let i = 0; i < 5000; i++) {
+                        const v = element("view");
+                        prop(v, "style", {
+                            padding: 8,
+                            margin: 4,
+                            backgroundColor: "#112233",
+                            borderRadius: 6,
+                            opacity: 0.9,
+                        });
+                        append(root, v);
+                    }
+                    return root;
+                });
+                "##,
+            )
+            .unwrap();
+            let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let (bytes_before_gc, objs_before_gc) = host.heap_usage();
+            host.collect_garbage();
+            let (bytes_after_gc, objs_after_gc) = host.heap_usage();
+            println!(
+                "5000 styled views: mount={mount_ms:.2}ms heap_before_gc=({bytes_before_gc}B, {objs_before_gc} objs) heap_after_gc=({bytes_after_gc}B, {objs_after_gc} objs)"
+            );
+        }
+
+        // 2. Dispatch 10,000 unhandled MouseMove events.
+        {
+            let host = Host::new().unwrap();
+            host.eval_source(
+                r#"
+                import { element } from "nsh:rt";
+                globalThis.v = element("view");
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let id = ops
+                .iter()
+                .find_map(|o| match *o {
+                    Op::Create { id, .. } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            let payload = EventPayload::Mouse(MouseEvent::new(
+                point(px(12.0), px(34.0)),
+                point(px(112.0), px(134.0)),
+                Default::default(),
+                None,
+            ));
+            let (bytes_before, objs_before) = host.heap_usage();
+            let t0 = Instant::now();
+            for _ in 0..10_000 {
+                host.dispatch_event(id, EventKind::MouseMove, &payload);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (bytes_after, objs_after) = host.heap_usage();
+            println!(
+                "10000 unhandled mousemove: {elapsed_ms:.2}ms ({:.2}us/ev) objs={objs_before}->{objs_after} bytes={bytes_before}->{bytes_after}",
+                elapsed_ms * 1000.0 / 10_000.0,
+            );
+        }
+
+        // 3. Dispatch 10,000 touch move events (no GC between dispatches).
+        {
+            let host = Host::new().unwrap();
+            host.eval_source(
+                r#"
+                import { element, spread } from "nsh:rt";
+                const v = element("view");
+                globalThis.moves = 0;
+                spread(v, {
+                    onTouchMove: (e) => {
+                        if (e.nativeEvent !== e) throw new Error("nativeEvent mismatch");
+                        globalThis.moves += 1;
+                    },
+                });
+                globalThis.v = v;
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let id = ops
+                .iter()
+                .find_map(|o| match *o {
+                    Op::Create { id, .. } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            let touch_payload = |phase: TouchPhase, x: f32, t: f64| {
+                EventPayload::Touch(Box::new(TouchEvent {
+                    phase,
+                    timestamp: t,
+                    modifiers: Default::default(),
+                    activated: None,
+                    points: vec![TouchPoint {
+                        id: 1,
+                        target: id,
+                        path: vec![id],
+                        page: point(px(x), px(20.0)),
+                        location: point(px(x), px(20.0)),
+                        changed: true,
+                        pointer_type: PointerType::Touch,
+                        pressure: 0.5,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        coalesced: Vec::new(),
+                        eraser: false,
+                        barrel: false,
+                    }],
+                }))
+            };
+            host.dispatch_event(
+                id,
+                EventKind::Touch,
+                &touch_payload(TouchPhase::Start, 0.0, 0.0),
+            );
+            host.dispatch_event(
+                id,
+                EventKind::Touch,
+                &touch_payload(TouchPhase::Move, 1.0, 1.0),
+            );
+            let (bytes_before, objs_before) = host.heap_usage();
+            let t0 = Instant::now();
+            for i in 0..10_000 {
+                let p = touch_payload(TouchPhase::Move, i as f32, i as f64);
+                host.dispatch_event(id, EventKind::Touch, &p);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (bytes_after, objs_after) = host.heap_usage();
+            host.dispatch_event(
+                id,
+                EventKind::Touch,
+                &touch_payload(TouchPhase::End, 0.0, 10_001.0),
+            );
+            println!(
+                "10000 touch moves (no GC): {elapsed_ms:.2}ms ({:.2}us/ev) objs={objs_before}->{objs_after} bytes={bytes_before}->{bytes_after}",
+                elapsed_ms * 1000.0 / 10_000.0,
             );
         }
     }

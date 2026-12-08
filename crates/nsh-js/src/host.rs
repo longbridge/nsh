@@ -604,6 +604,17 @@ impl Host {
                     crate::window::platform_event(cx.as_raw().as_ptr(), id, window);
                     return;
                 }
+                let raw = cx.as_raw().as_ptr();
+                // Nodes hold their handlers natively: check before allocating
+                // JS payload objects for unhandled events.
+                let Some(handler) = crate::dom::handler(raw, id, event) else {
+                    return;
+                };
+                // SAFETY: an owned function value of this context.
+                let handler = unsafe { Value::from_raw(cx.clone(), handler) };
+                let Some(f) = handler.into_function() else {
+                    return;
+                };
                 let payload = match (event, payload) {
                     // `onChange({ value })`: the text, in one object as every
                     // event (`api-naming.md` "Payloads").
@@ -651,19 +662,9 @@ impl Host {
                     }
                     _ => payload_object(&cx, payload),
                 };
-                let raw = cx.as_raw().as_ptr();
                 let result = payload.and_then(|payload| {
-                    // Nodes hold their handlers natively.
-                    let Some(handler) = crate::dom::handler(raw, id, event) else {
-                        return Ok(());
-                    };
                     grant_user_files(raw, event, payload_in);
-                    // SAFETY: an owned function value of this context.
-                    let handler = unsafe { Value::from_raw(cx.clone(), handler) };
-                    match handler.into_function() {
-                        Some(f) => f.call::<_, ()>((payload,)),
-                        None => Ok(()),
-                    }
+                    f.call::<_, ()>((payload,))
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -4291,5 +4292,68 @@ const report = (v) => text(String(v));
         assert_eq!(errors.borrow().len(), 1, "{:?}", errors.borrow());
         assert!(errors.borrow()[0].contains("limited to 16 MB"));
         assert_eq!(rejections(&logs::take()), Vec::<&String>::new());
+    }
+
+    #[test]
+    fn dispatch_event_without_handler_allocates_no_payload_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element } from "nsh:rt";
+            globalThis.node = element("view");
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+            point(px(10.0), px(20.0)),
+            point(px(110.0), px(120.0)),
+            nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            Some(nsh_core::MouseButton::Left),
+        ));
+        let scroll = EventPayload::Scroll(point(px(0.0), px(42.0)));
+
+        let (bytes_before, objs_before) = host.heap_usage();
+        for _ in 0..1_000 {
+            host.dispatch_event(id, EventKind::MouseMove, &mouse);
+            host.dispatch_event(id, EventKind::Scroll, &scroll);
+            host.dispatch_event(999_998, EventKind::MouseMove, &mouse);
+        }
+        let (bytes_after, objs_after) = host.heap_usage();
+        assert_eq!(
+            objs_after, objs_before,
+            "unhandled events must not allocate JS objects"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "unhandled events must not grow the JS heap"
+        );
+
+        // Once a handler is attached, the event payload is constructed and delivered.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.seen = "";
+            prop(globalThis.node, "onMouseMove", (e) => {
+                globalThis.seen = `${e.position.x},${e.pagePosition.y},${e.modifiers.shift}`;
+            });
+            "#,
+        )
+        .unwrap();
+        host.dispatch_event(id, EventKind::MouseMove, &mouse);
+        let seen: String = host.cx.with(|cx| cx.eval("globalThis.seen").unwrap());
+        assert_eq!(seen, "10,120,true");
     }
 }

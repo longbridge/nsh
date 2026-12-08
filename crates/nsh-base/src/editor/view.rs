@@ -1159,6 +1159,7 @@ fn match_rects(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.marks_rev.get();
+        ed.current_match_rev.get();
         ed.sel_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();

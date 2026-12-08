@@ -783,9 +783,20 @@ impl ElementRef {
     /// pointer left the element. For a component whose own hit layer lies
     /// over content the app renders (a table's cells), from the hit layer's
     /// `onMouseMove` and `onMouseLeave`. The element's own `pointerEvents`
-    /// do not count.
-    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) {
-        self.reach(|node, executor| executor.act(Action::HoverAt(node, mouse)));
+    /// do not count. Answers the cursor of the innermost view under the
+    /// pointer that sets one ([`crate::Cursor::Auto`] for none, or when the
+    /// pointer left), for the hit layer to show: the platforms pick the
+    /// cursor from the view under the pointer, which is the hit layer's.
+    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) -> Answer<crate::Cursor> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::HoverAt(node, mouse, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(crate::Cursor::Auto);
+        }
+        answer
     }
 
     /// How long the element's transitions run (`transition*`: the

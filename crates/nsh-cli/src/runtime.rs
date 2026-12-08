@@ -421,7 +421,7 @@ impl WebKind {
     /// The features `nsh-platform-web` is built with for it.
     pub(crate) fn features(self) -> &'static [&'static str] {
         match self {
-            WebKind::Browser => &["--no-default-features", "--features", "browser,linkable"],
+            WebKind::Browser => &["--no-default-features", "--features", "published-page"],
             WebKind::Dev => &["--no-default-features", "--features", "dev"],
         }
     }
@@ -1418,7 +1418,7 @@ mod tests {
         use super::WebKind;
         assert_eq!(
             WebKind::Browser.features(),
-            ["--no-default-features", "--features", "browser,linkable"]
+            ["--no-default-features", "--features", "published-page"]
         );
         assert_eq!(WebKind::Browser.file(), "nsh-browser.wasm");
     }

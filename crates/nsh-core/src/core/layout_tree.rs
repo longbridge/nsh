@@ -50,8 +50,12 @@
 //!   missed its cache, and all of them were laid out again; keyed without
 //!   the sides of its parent it does not read, a row keeps its layout.
 
-use std::rc::Rc;
+use std::{
+    hash::{Hash, Hasher},
+    rc::Rc,
+};
 
+use rustc_hash::FxHasher;
 use taffy::{
     AvailableSpace, BlockContext, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
     FlexDirection, FlexWrap, Layout, LayoutBlockContainer, LayoutContainingBlock,
@@ -210,9 +214,9 @@ pub(crate) struct LayoutTree<C> {
     /// What a leaf is measured with in a terminal: the algorithm resolves
     /// its sizes and insets in Cells itself ([`terminal_layout::compute`]).
     plain: Style,
-    /// The styles set last, newest last: what a node styled like one of
-    /// them shares ([`LayoutTree::share`]).
-    shared: Vec<Rc<Style>>,
+    /// Bounded 4-way set-associative cache of recently used styles, lazily
+    /// allocated on the first non-default style ([`LayoutTree::share`]).
+    shared: Vec<SharedSet>,
     /// The style of an unstyled view (`crate::style::unstyled_layout()`),
     /// shared directly on node creation and by text-only nodes.
     default_style: Rc<Style>,
@@ -224,8 +228,14 @@ pub(crate) struct LayoutTree<C> {
     pub(super) computed: u64,
 }
 
-/// How many recent styles [`LayoutTree::share`] looks among.
-const SHARED: usize = 4;
+/// Number of sets in [`LayoutTree::shared`]: 128 sets × 4 ways = 512 cached
+/// styles (8 KiB table, lazily allocated on the first non-default style).
+const SHARED_SETS: usize = 128;
+/// Associativity per set: 4 × 16 bytes = one 64-byte cache line, ordered
+/// most-recently-used first.
+const SHARED_WAYS: usize = 4;
+
+type SharedSet = [Option<(u64, Rc<Style>)>; SHARED_WAYS];
 
 fn key(node: NodeId) -> usize {
     usize::from(node)
@@ -257,30 +267,48 @@ impl<C> LayoutTree<C> {
             dirty_boundaries: Vec::new(),
             grid: None,
             plain: Style::DEFAULT,
-            shared: Vec::with_capacity(SHARED),
+            shared: Vec::new(),
             default_style: Rc::new(crate::style::unstyled_layout()),
             baseline_nodes: 0,
             computed: 0,
         }
     }
 
-    /// `style`, shared with the nodes styled alike among the last styles
-    /// set: rows of a list, cells of a table and runs of text repeat a few.
+    /// `style`, shared with nodes styled alike via a bounded 4-way
+    /// set-associative cache: rows of a list, cells of a table and runs of
+    /// text repeat a bounded set of layout styles.
     pub(crate) fn share(&mut self, style: Style) -> Rc<Style> {
         if *self.default_style == style {
             return self.default_style.clone();
         }
-        if let Some(i) = self.shared.iter().rposition(|s| **s == style) {
-            let s = self.shared.remove(i);
-            self.shared.push(s.clone());
-            return s;
+        let hash = hash_taffy_style(&style);
+        if self.shared.is_empty() {
+            self.shared = vec![[const { None }; SHARED_WAYS]; SHARED_SETS];
         }
-        if self.shared.len() == SHARED {
-            self.shared.remove(0);
+        let index = (hash as usize) & (SHARED_SETS - 1);
+        let set = &mut self.shared[index];
+        for i in 0..SHARED_WAYS {
+            let Some((h, ref s)) = set[i] else {
+                // Entries stay packed at the front of the set, so the first
+                // empty slot ends the search.
+                let rc = Rc::new(style);
+                set[i] = Some((hash, rc.clone()));
+                set[..=i].rotate_right(1);
+                return rc;
+            };
+            if h == hash && **s == style {
+                let rc = s.clone();
+                if i > 0 {
+                    set[..=i].rotate_right(1);
+                }
+                return rc;
+            }
         }
-        let s = Rc::new(style);
-        self.shared.push(s.clone());
-        s
+        // Evict the least-recently-used way (at the end) and insert at front.
+        let rc = Rc::new(style);
+        set[SHARED_WAYS - 1] = Some((hash, rc.clone()));
+        set.rotate_right(1);
+        rc
     }
 
     fn insert(&mut self, style: Style, context: Option<C>, children: &[NodeId]) -> NodeId {
@@ -323,14 +351,14 @@ impl<C> LayoutTree<C> {
 
     /// The Cell grid of a terminal surface, if it is one.
     pub(crate) fn grid(&self) -> Option<Grid> {
-        self.grid
+        self.grid.filter(|_| Grid::SUPPORTED)
     }
 
     /// Whether `node`'s last layout in a terminal laid it out as its
     /// accessibility label in place of its content (an icon button whose
     /// icon is left out), and how; `No` off a terminal.
     pub(crate) fn labelled(&self, node: NodeId) -> terminal_layout::Labelled {
-        if self.grid.is_some() {
+        if self.grid().is_some() {
             self.nodes[key(node)]
                 .terminal
                 .as_ref()
@@ -361,7 +389,7 @@ impl<C> LayoutTree<C> {
     /// its indicator, as a scroll view's content does
     /// ([`terminal_layout::bar_room`]); none elsewhere.
     pub(crate) fn list_bar_room(&self, node: NodeId, horizontal: bool) -> f32 {
-        let Some(grid) = self.grid else {
+        let Some(grid) = self.grid() else {
             return 0.0;
         };
         let n = &self.nodes[key(node)];
@@ -377,12 +405,15 @@ impl<C> LayoutTree<C> {
     /// control has no border and what a terminal cannot show is left out.
     /// Returns whether its layout changed.
     pub(crate) fn set_role(&mut self, node: NodeId, role: Role) -> bool {
+        if !Grid::SUPPORTED {
+            return false;
+        }
         let n = &mut self.nodes[key(node)];
         if n.role() == role {
             return false;
         }
         n.role = role;
-        if self.grid.is_none() {
+        if self.grid().is_none() {
             return false;
         }
         // A role decides its parent's borders too (a box of text).
@@ -444,7 +475,7 @@ impl<C> LayoutTree<C> {
     pub(crate) fn displays_none(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
         n.style.display == Display::None
-            || (self.grid.is_some() && terminal_layout::left_out(&n.style, n.role().left_out))
+            || (self.grid().is_some() && terminal_layout::left_out(&n.style, n.role().left_out))
     }
 
     /// `node`'s style.
@@ -712,6 +743,10 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].context.as_deref_mut()
     }
 
+    pub(crate) fn try_get_node_context_mut(&mut self, node: NodeId) -> Option<&mut C> {
+        self.nodes.get_mut(key(node))?.context.as_deref_mut()
+    }
+
     pub(crate) fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes[key(node)].parent.get()
     }
@@ -750,6 +785,37 @@ impl<C> LayoutTree<C> {
         }
         self.mark_dirty(parent);
         self.mark_stale(child);
+    }
+
+    /// Replaces `old_child` at `index` in `parent` with detached `new_child`
+    /// in place without shifting `parent`'s children vector.
+    pub(crate) fn replace_child_at_index(
+        &mut self,
+        parent: NodeId,
+        index: usize,
+        old_child: NodeId,
+        new_child: NodeId,
+    ) {
+        debug_assert!(!self.nodes[key(parent)].detached_children);
+        debug_assert_eq!(self.nodes[key(parent)].children[index], old_child);
+        let was_through = self.baseline_nodes > 0 && self.through(parent);
+        self.nodes[key(old_child)].parent = Link::NONE;
+        self.nodes[key(new_child)].parent = Link::to(parent);
+        self.nodes[key(parent)].children[index] = new_child;
+        if self.nodes[key(old_child)].aligned == Aligned::Baseline
+            || (self.baseline_nodes > 0 && self.through(old_child))
+        {
+            self.sync_aligned(old_child);
+        }
+        if self.baseline_nodes > 0 {
+            if was_through || self.through(parent) {
+                self.sync_children_aligned(parent);
+            } else {
+                self.sync_aligned(new_child);
+            }
+        }
+        self.mark_dirty(parent);
+        self.mark_stale(new_child);
     }
 
     /// Replaces `parent`'s children with `children`, already the ones it
@@ -904,7 +970,7 @@ impl<C> LayoutTree<C> {
     /// compared after ([`LayoutTree::relayout_boundaries`]).
     pub(crate) fn is_boundary(&self, node: NodeId) -> bool {
         // A terminal's sizes follow content, explicit or not.
-        if self.grid.is_some() {
+        if self.grid().is_some() {
             return false;
         }
         let n = &self.nodes[key(node)];
@@ -969,7 +1035,7 @@ impl<C> LayoutTree<C> {
     where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
-        let plain = self.grid.is_some();
+        let plain = self.grid().is_some();
         let n = &mut self.nodes[key(node)];
         let Some(measured) = &n.measured else {
             return false;
@@ -1381,7 +1447,7 @@ where
     /// parent's size only (a terminal's layout reads all of it). It is laid
     /// out with all of it.
     fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
-        if self.tree.grid.is_none() {
+        if self.tree.grid().is_none() {
             let reads = self.node(node).reads_parent;
             if !reads.width {
                 input.parent_size.width = None;
@@ -1409,7 +1475,7 @@ where
         let keyed = self.keyed(node, inputs);
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
             view.tree.computed += 1;
-            if let Some(grid) = view.tree.grid {
+            if let Some(grid) = view.tree.grid() {
                 return if view.tree.displays_none(node) {
                     compute_hidden_layout(view, node)
                 } else {
@@ -1507,7 +1573,7 @@ where
     }
 
     fn page(&self) -> crate::Color {
-        self.tree.grid.map_or(crate::Color::BLACK, |g| g.page)
+        self.tree.grid().map_or(crate::Color::BLACK, |g| g.page)
     }
 
     fn backdrop(&self, node: NodeId) -> Option<crate::Color> {
@@ -1756,13 +1822,489 @@ where
     }
 }
 
+/// Deterministic hash of a [`taffy::Style`] consistent with `PartialEq`
+/// (`a == b` implies `hash_taffy_style(a) == hash_taffy_style(b)`).
+fn hash_taffy_style(s: &Style) -> u64 {
+    #[inline]
+    fn f32_bits(v: f32) -> u32 {
+        if v == 0.0 { 0 } else { v.to_bits() }
+    }
+    #[inline]
+    fn compact_bits(c: taffy::CompactLength) -> u64 {
+        let v = c.value().to_bits();
+        let v = if v == 0x8000_0000 { 0 } else { v };
+        (c.tag() as u64) | ((v as u64) << 32)
+    }
+    #[inline]
+    fn align_items_bits(a: taffy::AlignItems) -> u64 {
+        (a.keyword as u64) | ((a.safety as u64) << 4)
+    }
+    #[inline]
+    fn opt_align_items_bits(a: Option<taffy::AlignSelf>) -> u64 {
+        match a {
+            None => 0,
+            Some(v) => 1 | (align_items_bits(v) << 1),
+        }
+    }
+    #[inline]
+    fn align_content_bits(a: taffy::AlignContent) -> u64 {
+        (a.keyword as u64) | ((a.safety as u64) << 4)
+    }
+    #[inline]
+    fn overflow_bits(o: taffy::Overflow) -> u64 {
+        match o {
+            taffy::Overflow::Visible => 0,
+            taffy::Overflow::Clip => 1,
+            taffy::Overflow::Hidden => 2,
+            taffy::Overflow::Scroll => 3,
+        }
+    }
+    fn hash_track(h: &mut FxHasher, t: &taffy::TrackSizingFunction) {
+        h.write_u64(compact_bits(t.min.into_raw()));
+        h.write_u64(compact_bits(t.max.into_raw()));
+    }
+    fn hash_template(h: &mut FxHasher, tracks: &[taffy::GridTemplateComponent<String>]) {
+        h.write_usize(tracks.len());
+        for c in tracks {
+            match c {
+                taffy::GridTemplateComponent::Single(t) => {
+                    h.write_u8(0);
+                    hash_track(h, t);
+                }
+                taffy::GridTemplateComponent::Repeat(r) => {
+                    h.write_u8(1);
+                    match r.count {
+                        taffy::RepetitionCount::AutoFill => h.write_u32(0),
+                        taffy::RepetitionCount::AutoFit => h.write_u32(1),
+                        taffy::RepetitionCount::Count(n) => h.write_u32(2 | ((n as u32) << 2)),
+                    }
+                    h.write_usize(r.tracks.len());
+                    for t in &r.tracks {
+                        hash_track(h, t);
+                    }
+                    h.write_usize(r.line_names.len());
+                    for names in &r.line_names {
+                        h.write_usize(names.len());
+                        for name in names {
+                            name.hash(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn hash_placement(h: &mut FxHasher, p: &taffy::GridPlacement<String>) {
+        match p {
+            taffy::GridPlacement::Auto => h.write_u8(0),
+            taffy::GridPlacement::Line(line) => {
+                h.write_u8(1);
+                h.write_i16(line.as_i16());
+            }
+            taffy::GridPlacement::NamedLine(name, idx) => {
+                h.write_u8(2);
+                name.hash(h);
+                h.write_i16(*idx);
+            }
+            taffy::GridPlacement::Span(n) => {
+                h.write_u8(3);
+                h.write_u16(*n);
+            }
+            taffy::GridPlacement::NamedSpan(name, n) => {
+                h.write_u8(4);
+                name.hash(h);
+                h.write_u16(*n);
+            }
+        }
+    }
+
+    let display = match s.display {
+        Display::Block => 0u64,
+        Display::FlowRoot => 1,
+        Display::Flex => 2,
+        Display::Grid => 3,
+        Display::None => 4,
+    };
+    let box_sizing = match s.box_sizing {
+        taffy::BoxSizing::BorderBox => 0u64,
+        taffy::BoxSizing::ContentBox => 1,
+    };
+    let direction = match s.direction {
+        taffy::Direction::Ltr => 0u64,
+        taffy::Direction::Rtl => 1,
+    };
+    let contain = u64::from(s.contain.contains(taffy::Contain::LAYOUT))
+        | (u64::from(s.contain.contains(taffy::Contain::PAINT)) << 1);
+    let position = match s.position {
+        taffy::Position::Static => 0u64,
+        taffy::Position::Relative => 1,
+        taffy::Position::Absolute => 2,
+        taffy::Position::Fixed => 3,
+        taffy::Position::Sticky => 4,
+    };
+    let text_align = match s.text_align {
+        taffy::TextAlign::Auto => 0u64,
+        taffy::TextAlign::LegacyLeft => 1,
+        taffy::TextAlign::LegacyRight => 2,
+        taffy::TextAlign::LegacyCenter => 3,
+    };
+    let flex_direction = match s.flex_direction {
+        FlexDirection::Row => 0u64,
+        FlexDirection::Column => 1,
+        FlexDirection::RowReverse => 2,
+        FlexDirection::ColumnReverse => 3,
+    };
+    let flex_wrap = match s.flex_wrap {
+        FlexWrap::NoWrap => 0u64,
+        FlexWrap::Wrap => 1,
+        FlexWrap::WrapReverse => 2,
+    };
+    let grid_auto_flow = match s.grid_auto_flow {
+        taffy::GridAutoFlow::Row => 0u64,
+        taffy::GridAutoFlow::Column => 1,
+        taffy::GridAutoFlow::RowDense => 2,
+        taffy::GridAutoFlow::ColumnDense => 3,
+    };
+
+    let flags = display
+        | (u64::from(s.item_is_table) << 3)
+        | (u64::from(s.item_is_replaced) << 4)
+        | (u64::from(s.item_is_compressible_replaced) << 5)
+        | (box_sizing << 6)
+        | (direction << 7)
+        | (overflow_bits(s.overflow.x) << 8)
+        | (overflow_bits(s.overflow.y) << 10)
+        | (contain << 12)
+        | (position << 14)
+        | (text_align << 17)
+        | (flex_direction << 19)
+        | (flex_wrap << 21)
+        | (grid_auto_flow << 24)
+        | (align_items_bits(s.align_items) << 26)
+        | (align_items_bits(s.justify_items) << 32)
+        | (align_content_bits(s.align_content) << 38)
+        | (align_content_bits(s.justify_content) << 44)
+        | (opt_align_items_bits(s.align_self) << 50)
+        | (opt_align_items_bits(s.justify_self) << 57);
+
+    let mut h = FxHasher::default();
+    h.write_u64(flags);
+    h.write_u64((f32_bits(s.flex_grow) as u64) | ((f32_bits(s.flex_shrink) as u64) << 32));
+    h.write_u32(f32_bits(s.scrollbar_width));
+    match s.aspect_ratio {
+        None => h.write_u8(0),
+        Some(v) => {
+            h.write_u8(1);
+            h.write_u32(f32_bits(v));
+        }
+    }
+
+    h.write_u64(compact_bits(s.size.width.into_raw()));
+    h.write_u64(compact_bits(s.size.height.into_raw()));
+    h.write_u64(compact_bits(s.min_size.width.into_raw()));
+    h.write_u64(compact_bits(s.min_size.height.into_raw()));
+    h.write_u64(compact_bits(s.max_size.width.into_raw()));
+    h.write_u64(compact_bits(s.max_size.height.into_raw()));
+    h.write_u64(compact_bits(s.gap.width.into_raw()));
+    h.write_u64(compact_bits(s.gap.height.into_raw()));
+    h.write_u64(compact_bits(s.flex_basis.into_raw()));
+
+    h.write_u64(compact_bits(s.inset.left.into_raw()));
+    h.write_u64(compact_bits(s.inset.right.into_raw()));
+    h.write_u64(compact_bits(s.inset.top.into_raw()));
+    h.write_u64(compact_bits(s.inset.bottom.into_raw()));
+
+    h.write_u64(compact_bits(s.margin.left.into_raw()));
+    h.write_u64(compact_bits(s.margin.right.into_raw()));
+    h.write_u64(compact_bits(s.margin.top.into_raw()));
+    h.write_u64(compact_bits(s.margin.bottom.into_raw()));
+
+    h.write_u64(compact_bits(s.padding.left.into_raw()));
+    h.write_u64(compact_bits(s.padding.right.into_raw()));
+    h.write_u64(compact_bits(s.padding.top.into_raw()));
+    h.write_u64(compact_bits(s.padding.bottom.into_raw()));
+
+    h.write_u64(compact_bits(s.border.left.into_raw()));
+    h.write_u64(compact_bits(s.border.right.into_raw()));
+    h.write_u64(compact_bits(s.border.top.into_raw()));
+    h.write_u64(compact_bits(s.border.bottom.into_raw()));
+
+    // Fast path: non-grid styles leave all grid fields empty / auto.
+    let has_grid = !s.grid_template_rows.is_empty()
+        || !s.grid_template_columns.is_empty()
+        || !s.grid_auto_rows.is_empty()
+        || !s.grid_auto_columns.is_empty()
+        || s.grid_template_areas.is_some()
+        || !s.grid_template_column_names.is_empty()
+        || !s.grid_template_row_names.is_empty()
+        || !matches!(s.grid_row.start, taffy::GridPlacement::Auto)
+        || !matches!(s.grid_row.end, taffy::GridPlacement::Auto)
+        || !matches!(s.grid_column.start, taffy::GridPlacement::Auto)
+        || !matches!(s.grid_column.end, taffy::GridPlacement::Auto);
+    if has_grid {
+        hash_template(&mut h, &s.grid_template_rows);
+        hash_template(&mut h, &s.grid_template_columns);
+        h.write_usize(s.grid_auto_rows.len());
+        for t in &s.grid_auto_rows {
+            hash_track(&mut h, t);
+        }
+        h.write_usize(s.grid_auto_columns.len());
+        for t in &s.grid_auto_columns {
+            hash_track(&mut h, t);
+        }
+        if let Some(areas) = &s.grid_template_areas {
+            h.write_u8(1);
+            h.write_u16(areas.row_count);
+            h.write_u16(areas.column_count);
+            h.write_usize(areas.areas.len());
+            for a in &areas.areas {
+                a.name.hash(&mut h);
+                h.write_u16(a.row_start);
+                h.write_u16(a.row_end);
+                h.write_u16(a.column_start);
+                h.write_u16(a.column_end);
+            }
+        } else {
+            h.write_u8(0);
+        }
+        h.write_usize(s.grid_template_column_names.len());
+        for names in &s.grid_template_column_names {
+            h.write_usize(names.len());
+            for name in names {
+                name.hash(&mut h);
+            }
+        }
+        h.write_usize(s.grid_template_row_names.len());
+        for names in &s.grid_template_row_names {
+            h.write_usize(names.len());
+            for name in names {
+                name.hash(&mut h);
+            }
+        }
+        hash_placement(&mut h, &s.grid_row.start);
+        hash_placement(&mut h, &s.grid_row.end);
+        hash_placement(&mut h, &s.grid_column.start);
+        hash_placement(&mut h, &s.grid_column.end);
+    }
+
+    let mut x = h.finish();
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use rustc_hash::FxHashSet;
+    use taffy::{
+        AlignItems, Dimension, Display, FlexDirection, GridPlacement, JustifyContent,
+        LengthPercentage, LengthPercentageAuto, Line, Rect, Size, Style,
+    };
+
+    use super::{LayoutTree, SHARED_SETS, SHARED_WAYS, hash_taffy_style};
+
+    fn distinct_row_styles(count: usize) -> Vec<Style> {
+        (0..count)
+            .map(|i| {
+                let n = (i + 1) as f32;
+                Style {
+                    display: Display::Flex,
+                    flex_direction: if i % 2 == 0 {
+                        FlexDirection::Row
+                    } else {
+                        FlexDirection::Column
+                    },
+                    size: Size {
+                        width: Dimension::length(40.0 + n * 4.0),
+                        height: Dimension::length(20.0 + (i % 5) as f32 * 4.0),
+                    },
+                    padding: Rect {
+                        left: LengthPercentage::length(n),
+                        right: LengthPercentage::length(n),
+                        top: LengthPercentage::length(2.0),
+                        bottom: LengthPercentage::length(2.0),
+                    },
+                    margin: Rect {
+                        left: LengthPercentageAuto::length((i % 3) as f32 * 2.0),
+                        right: LengthPercentageAuto::length(0.0),
+                        top: LengthPercentageAuto::length(0.0),
+                        bottom: LengthPercentageAuto::length(0.0),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::length((i % 4) as f32 * 4.0),
+                        height: LengthPercentage::length(0.0),
+                    },
+                    align_items: if i % 3 == 0 {
+                        AlignItems::CENTER
+                    } else {
+                        AlignItems::STRETCH
+                    },
+                    justify_content: if i % 4 == 0 {
+                        JustifyContent::SPACE_BETWEEN
+                    } else {
+                        JustifyContent::FLEX_START
+                    },
+                    flex_grow: if i % 5 == 0 { 1.0 } else { 0.0 },
+                    ..Style::DEFAULT
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn layout_node_size() {
         // A node's style is shared, not kept in it ([`super::LayoutTree::share`]).
         let node = std::mem::size_of::<super::LayoutNode<u64>>();
         eprintln!("LayoutNode {node} B");
         assert!(node <= 420, "LayoutNode grew to {node} bytes");
+    }
+
+    #[test]
+    fn hash_taffy_style_consistency_and_neg_zero() {
+        let pos = Style {
+            flex_grow: 0.0,
+            flex_shrink: 0.0,
+            scrollbar_width: 0.0,
+            aspect_ratio: Some(0.0),
+            padding: Rect::length(0.0),
+            ..Style::DEFAULT
+        };
+        let neg = Style {
+            flex_grow: -0.0,
+            flex_shrink: -0.0,
+            scrollbar_width: -0.0,
+            aspect_ratio: Some(-0.0),
+            padding: Rect::length(-0.0),
+            ..Style::DEFAULT
+        };
+        // Direct f32 fields treat -0.0 == 0.0 in PartialEq, so hashes must match.
+        let pos_f32_only = Style {
+            padding: Rect::length(0.0),
+            ..pos.clone()
+        };
+        let neg_f32_only = Style {
+            padding: Rect::length(0.0),
+            ..neg.clone()
+        };
+        assert_eq!(pos_f32_only, neg_f32_only);
+        assert_eq!(
+            hash_taffy_style(&pos_f32_only),
+            hash_taffy_style(&neg_f32_only)
+        );
+        // Normalized CompactLength zeroes also hash identically.
+        assert_eq!(hash_taffy_style(&pos), hash_taffy_style(&neg));
+
+        // Grid fields participate in the hash.
+        let grid_a = Style {
+            display: Display::Grid,
+            grid_row: Line {
+                start: GridPlacement::Line(1.into()),
+                end: GridPlacement::Span(2),
+            },
+            ..Style::DEFAULT
+        };
+        let grid_b = Style {
+            display: Display::Grid,
+            grid_row: Line {
+                start: GridPlacement::Line(2.into()),
+                end: GridPlacement::Span(2),
+            },
+            ..Style::DEFAULT
+        };
+        assert_ne!(grid_a, grid_b);
+        assert_ne!(hash_taffy_style(&grid_a), hash_taffy_style(&grid_b));
+    }
+
+    #[test]
+    fn share_deduplicates_repeating_row_styles_and_stays_bounded() {
+        for style_count in [11usize, 32, 64] {
+            let mut tree = LayoutTree::<()>::with_capacity(0);
+            let templates = distinct_row_styles(style_count);
+            let mut first_row: Vec<Rc<Style>> = Vec::with_capacity(style_count);
+            let mut ptrs: FxHashSet<*const Style> = FxHashSet::default();
+
+            for row in 0..3_000 {
+                for (i, tpl) in templates.iter().enumerate() {
+                    let shared = tree.share(tpl.clone());
+                    assert_eq!(*shared, *tpl);
+                    ptrs.insert(Rc::as_ptr(&shared));
+                    if row == 0 {
+                        first_row.push(shared);
+                    } else if style_count <= 32 {
+                        assert!(
+                            Rc::ptr_eq(&shared, &first_row[i]),
+                            "expected style {i} on row {row} to reuse shared Rc"
+                        );
+                    }
+                }
+            }
+            // For 11 and 32 styles, every single style across all 3,000 rows
+            // shares one Rc allocation. For 64 styles, at most a tiny handful
+            // of sets can exceed 4 ways, still saving >99% of allocations.
+            if style_count <= 32 {
+                assert_eq!(ptrs.len(), style_count);
+            } else {
+                assert!(
+                    ptrs.len() <= style_count * 4,
+                    "expected high sharing for {style_count} styles, got {} unique Rcs",
+                    ptrs.len()
+                );
+            }
+        }
+
+        // Bounded memory: cycling through far more unique transient styles than
+        // cache capacity must evict old entries rather than leaking them.
+        let mut tree = LayoutTree::<()>::with_capacity(0);
+        let cap = SHARED_SETS * SHARED_WAYS;
+        let mut weaks = Vec::new();
+        for i in 0..(cap * 8) {
+            let style = Style {
+                size: Size {
+                    width: Dimension::length((i + 1) as f32),
+                    height: Dimension::auto(),
+                },
+                ..Style::DEFAULT
+            };
+            let rc = tree.share(style);
+            weaks.push(Rc::downgrade(&rc));
+        }
+        let retained = weaks.iter().filter(|w| w.upgrade().is_some()).count();
+        assert!(
+            retained <= cap,
+            "cache retained {retained} styles, exceeding cap {cap}"
+        );
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark"]
+    fn bench_layout_style_sharing() {
+        let rows = 3_000usize;
+        let per_row = 11usize;
+        let templates = distinct_row_styles(per_row);
+        let mut tree = LayoutTree::<()>::with_capacity(rows * per_row);
+        let start = std::time::Instant::now();
+        let mut ids = Vec::with_capacity(rows * per_row);
+        for _ in 0..rows {
+            for tpl in &templates {
+                ids.push(tree.new_leaf(tpl.clone()));
+            }
+        }
+        let elapsed = start.elapsed();
+        let mut ptrs: FxHashSet<*const Style> = FxHashSet::default();
+        for id in ids {
+            ptrs.insert(Rc::as_ptr(&tree.nodes[super::key(id)].style));
+        }
+        eprintln!(
+            "bench_layout_style_sharing: {} styles ({} rows x {} distinct) -> {} unique Rc<Style> in {:.2} ms",
+            rows * per_row,
+            rows,
+            per_row,
+            ptrs.len(),
+            elapsed.as_secs_f64() * 1000.0,
+        );
+        assert_eq!(ptrs.len(), per_row);
     }
 }

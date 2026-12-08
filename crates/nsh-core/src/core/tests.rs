@@ -27819,7 +27819,7 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
             size(4, 200.0, 50.0, &[("flexDirection", StyleValue::Str("row"))]),
             class_op(4, "group"),
             size(6, 20.0, 20.0, &[("marginLeft", StyleValue::Number(50.0))]),
-            class_op(6, "hover:opacity-50"),
+            class_op(6, "hover:opacity-50 cursor-pointer"),
             listen(6, EventKind::MouseEnter),
             listen(6, EventKind::MouseLeave),
             listen(6, EventKind::MouseMove),
@@ -27848,9 +27848,24 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
     };
     let opacity = |batch: &MountBatch, id| view_style_of(batch, id).map(|s| s.opacity);
 
+    // Passes a pointer on and answers the cursor under it (#4971).
+    let hover = |c: &mut Core<FakeEngine>, m: Option<crate::MouseEvent>| {
+        let (answer, slot) = crate::element::Answer::<crate::Cursor>::new();
+        c.components.hovers.push((2, m, slot.clone()));
+        (answer, slot)
+    };
+    let cursor = |slot: &std::rc::Rc<
+        std::cell::RefCell<crate::element::task::Output<crate::Cursor>>,
+    >| { slot.borrow_mut().value.take() };
+
     // Over 6 (at 50..70 in 4, which is at 40 in the root).
-    c.components.hovers.push((2, Some(mouse(55.0, 45.0))));
+    let (_a, over) = hover(&mut c, Some(mouse(55.0, 45.0)));
     let batch = c.commit().unwrap();
+    assert_eq!(
+        cursor(&over),
+        Some(crate::Cursor::Pointer),
+        "6's own cursor"
+    );
     assert_eq!(opacity(&batch, 6), Some(0.5), "hover:");
     assert_eq!(opacity(&batch, 8), Some(0.25), "group-hover:");
     assert_eq!(
@@ -27862,7 +27877,7 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
     );
 
     // A move inside 6 only moves.
-    c.components.hovers.push((2, Some(mouse(56.0, 46.0))));
+    let (_a, _s) = hover(&mut c, Some(mouse(56.0, 46.0)));
     c.commit();
     assert_eq!(
         mouse_events(&mut c),
@@ -27870,8 +27885,9 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
     );
 
     // Off 6, still in the group: 6 is left, the group stays hovered.
-    c.components.hovers.push((2, Some(mouse(150.0, 45.0))));
+    let (_a, off) = hover(&mut c, Some(mouse(150.0, 45.0)));
     let batch = c.commit().unwrap();
+    assert_eq!(cursor(&off), Some(crate::Cursor::Auto), "none set there");
     assert_eq!(opacity(&batch, 6), Some(1.0));
     assert_eq!(opacity(&batch, 8), None, "unchanged");
     assert_eq!(
@@ -27880,8 +27896,9 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
     );
 
     // The pointer leaves.
-    c.components.hovers.push((2, None));
+    let (_a, gone) = hover(&mut c, None);
     let batch = c.commit().unwrap();
+    assert_eq!(cursor(&gone), Some(crate::Cursor::Auto));
     assert_eq!(opacity(&batch, 8), Some(1.0));
     assert!(mouse_events(&mut c).is_empty());
     assert!(c.passed_hovers.is_empty());
@@ -44660,6 +44677,109 @@ impl TextEngine for BorderlineEngine {
     }
 }
 
+/// Two lines whose last one holds a lone word at `.0` or wider, and a
+/// longer one below it: the word moves down a fraction of a point inside
+/// the width the text is measured in.
+struct LoneWordEngine(f32);
+
+impl TextEngine for LoneWordEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn measure(&self, _: &(), max_width: Option<Points>) -> Size<Points> {
+        size_pt(max_width.map_or(self.0, |m| m.0.min(self.0)), 32.0)
+    }
+
+    fn layout(&self, _: &(), size: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(size.width.0))
+    }
+
+    fn lines(&self, layout: &TextLayout) -> Vec<crate::TextLine> {
+        let width = *layout.downcast::<f32>().expect("typeset width");
+        let last = if width >= self.0 { 8.0 } else { width * 0.5 };
+        [width, last]
+            .into_iter()
+            .map(|w| crate::TextLine {
+                width: Points(w),
+                ..crate::TextLine::default()
+            })
+            .collect()
+    }
+}
+
+/// A `text-pretty` text whose lone last word moves down less than a pixel
+/// inside its box is typeset at the width it was narrowed to, with room to
+/// spare, not taken back to the box it was measured in, where the word
+/// goes back up.
+#[test]
+fn pretty_text_is_typeset_at_its_narrowed_width() {
+    for ratio in [2.0, 3.0, 2.75, 1.0] {
+        for inset in [21.0, 10.5, 14.3] {
+            let measured = 320.0 - inset;
+            let mut c = Core::new(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
+            at_ratio(&mut c, ratio);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 2,
+                        tag: Tag::View,
+                    },
+                    Op::Create {
+                        id: 3,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: 4,
+                        text: "paragraph".into(),
+                    },
+                    Op::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: 3,
+                        before: None,
+                    },
+                    class_op(3, "text-pretty"),
+                    style_op(2, &[("paddingLeft", StyleValue::Number(inset))]),
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let (layout, content) = batch
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    MountItem::Text {
+                        id: 3,
+                        layout,
+                        content,
+                        ..
+                    } => Some((layout.clone(), *content)),
+                    _ => None,
+                })
+                .expect("text layout");
+            let typeset = *layout.downcast::<f32>().expect("typeset width");
+            assert!(
+                typeset <= measured - 0.3 - PRETTY_MARGIN.0 + 1.0,
+                "at {ratio}, inset {inset}: typeset in {typeset}, measured in {measured}"
+            );
+            assert_eq!(
+                typeset, content.size.width.0,
+                "at {ratio}, inset {inset}: drawn in the box it was typeset in"
+            );
+        }
+    }
+}
+
 #[test]
 fn stretched_text_is_typeset_in_the_width_it_was_measured_in() {
     // A paragraph stretched across a list item's content, 21 points in
@@ -60378,9 +60498,9 @@ mod live_row_reorders {
         update(&mut c, &keys, &mut replay, &mut names);
         let shifted: Vec<NodeId> = initial[1..].iter().copied().chain([initial[0]]).collect();
         // Shifting the rows up brings the culled placeholder after the
-        // near range into it: the next round makes its row in the same
-        // slot (#4670) and places it with a plan of its own. Every other
-        // row, culled or not, keeps its node.
+        // near range into it: the next round materializes its row in place
+        // without a reorder batch plan. Every other row, culled or not,
+        // keeps its node.
         let expected = logical_children(&c, parent);
         let mut made = 0;
         for (&now, &before) in expected.iter().zip(&shifted) {
@@ -60395,8 +60515,8 @@ mod live_row_reorders {
         assert!(made <= 1, "one placeholder comes into the near range");
         assert_eq!(
             c.components.reorder_batch_plans.get(),
-            1 + made,
-            "the culled keepers do not split the reorder into more batches"
+            1,
+            "the culled keepers do not split the reorder into more batches, and placeholder materialization swaps in place"
         );
         assert_eq!(layout_children(&c, parent), expected);
         let created_order = |c: &Core<FakeEngine>, replay: &NativeReplay| {
@@ -65546,6 +65666,9 @@ mod component_host;
 #[path = "host_children_tests.rs"]
 mod host_children;
 
+#[path = "each_placeholder_tests.rs"]
+mod each_placeholder;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;
@@ -66670,6 +66793,52 @@ impl TextEngine for LinesEngine {
     }
 }
 
+/// [`LinesEngine`] counting the texts it prepares.
+#[derive(Default)]
+struct CountedLines(std::cell::Cell<usize>);
+
+impl TextEngine for CountedLines {
+    type Prepared = String;
+
+    fn prepare(&self, text: &AttributedText) -> String {
+        self.0.set(self.0.get() + 1);
+        LinesEngine.prepare(text)
+    }
+
+    fn measure(&self, text: &String, max_width: Option<Points>) -> Size<Points> {
+        LinesEngine.measure(text, max_width)
+    }
+
+    fn layout(&self, text: &String, size: Size<Points>) -> TextLayout {
+        LinesEngine.layout(text, size)
+    }
+
+    fn lines(&self, layout: &TextLayout) -> Vec<crate::TextLine> {
+        LinesEngine.lines(layout)
+    }
+}
+
+/// A clamped `text-pretty` text is prepared without its clamp once, not
+/// at each width it is broken at (a window dragged wider), until the
+/// text changes.
+#[test]
+fn a_clamped_pretty_text_is_prepared_unclamped_once() {
+    let engine = CountedLines::default();
+    let text = "aaaa bbbb cccc dddd eeee ff";
+    let mut cx = words_context(text, 2);
+    cx.pretty = Some(Box::new(Pretty::new()));
+    for width in [200.0, 204.0, 196.0, 210.0, 200.0] {
+        let narrowed = pretty_width(&engine, &mut cx, Points(width));
+        assert!(narrowed < Points(width), "at {width}: {narrowed:?}");
+    }
+    assert_eq!(engine.0.get(), 1, "prepared once");
+    // The text changed: prepared again, once.
+    cx.pretty.as_mut().unwrap().reset();
+    pretty_width(&engine, &mut cx, Points(200.0));
+    pretty_width(&engine, &mut cx, Points(206.0));
+    assert_eq!(engine.0.get(), 2, "prepared again after a reset");
+}
+
 /// `text-pretty` breaks a paragraph whose last line holds a lone word
 /// narrower, as many lines with a longer last one; a paragraph that ends
 /// well, or fits on a line, keeps its box's width.
@@ -66678,7 +66847,7 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
     // At 200: "aaaa bbbb cccc dddd eeee" (192) and "ff" (16).
     let text = "aaaa bbbb cccc dddd eeee ff";
     let mut cx = words_context(text, 0);
-    cx.pretty = Some(Box::new((f32::NAN, Points::ZERO)));
+    cx.pretty = Some(Box::new(Pretty::new()));
     let width = pretty_width(&LinesEngine, &mut cx, Points(200.0));
     assert!(width < Points(200.0), "{width:?}");
     let lines = word_lines(text, width.0);
@@ -66687,6 +66856,10 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
         lines[1] >= width.0 * PRETTY_LAST_LINE,
         "{lines:?} at {width:?}"
     );
+    // Off the edge where "eeee" moves back up: a little wider breaks the
+    // same, so a platform's glyphs a fraction wider keep the lines.
+    let wider = word_lines(text, width.0 + PRETTY_MARGIN.0 * 0.9);
+    assert_eq!(wider, lines, "at {width:?}");
     // Asked again: the same, from what it kept.
     assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
 
@@ -66700,8 +66873,12 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
         pretty_width(&LinesEngine, &mut cx, Points(200.0)),
         Points(200.0)
     );
-    // A clamp keeps its lines where they are.
+    // Within its clamp, a clamped text narrows the same; cut at its clamp,
+    // it keeps its lines where they are.
     let mut cx = words_context(text, 2);
+    cx.pretty = Some(Box::new(Pretty::new()));
+    assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
+    let mut cx = words_context(text, 1);
     assert_eq!(
         pretty_width(&LinesEngine, &mut cx, Points(200.0)),
         Points(200.0)
@@ -72710,6 +72887,365 @@ fn bench_tree_hot_paths() {
             },
         );
     }
+}
+
+#[derive(Clone, Default)]
+struct CountingPreparedEngine {
+    live: std::rc::Rc<Cell<usize>>,
+    total_prepares: std::rc::Rc<Cell<usize>>,
+}
+
+struct TrackedPrepared {
+    chars: usize,
+    live: std::rc::Rc<Cell<usize>>,
+}
+
+impl Drop for TrackedPrepared {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - 1);
+    }
+}
+
+impl TextEngine for CountingPreparedEngine {
+    type Prepared = TrackedPrepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        self.total_prepares.set(self.total_prepares.get() + 1);
+        self.live.set(self.live.get() + 1);
+        TrackedPrepared {
+            chars: text.text.chars().count(),
+            live: self.live.clone(),
+        }
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        let natural = prepared.chars as f32 * 8.0;
+        let width = max_width.map_or(natural, |m| natural.min(m.0.max(8.0)));
+        let per_line = (width / 8.0).floor().max(1.0);
+        let lines = ((prepared.chars as f32) / per_line).ceil().max(1.0);
+        size_pt(width, lines * 20.0)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new((prepared.chars, size)))
+    }
+}
+
+#[test]
+fn text_prepared_is_released_after_commit_and_reprepares_on_change() {
+    let engine = CountingPreparedEngine::default();
+    let mut c = Core::new(engine.clone(), Size::new(Points(400.0), Points(300.0)));
+
+    let mut ops = Vec::new();
+    let mut next_id = 2u32;
+    let mut first_text_id = 0u32;
+    let mut first_leaf_id = 0u32;
+    for i in 0..1_000u32 {
+        let text_id = next_id;
+        let leaf_id = next_id + 1;
+        next_id += 2;
+        if i == 0 {
+            first_text_id = text_id;
+            first_leaf_id = leaf_id;
+        }
+        ops.push(Op::Create {
+            id: text_id,
+            tag: Tag::Text,
+        });
+        ops.push(Op::CreateText {
+            id: leaf_id,
+            text: format!("Order row {i:04} status: settled!!"),
+        });
+        ops.push(Op::Insert {
+            parent: text_id,
+            child: leaf_id,
+            before: None,
+        });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: text_id,
+            before: None,
+        });
+    }
+
+    // Also cover Input (including field sample), no_wrap Text, hidden Text, and fitted Text.
+    let input_id = next_id;
+    let nowrap_id = next_id + 1;
+    let nowrap_leaf = next_id + 2;
+    let hidden_id = next_id + 3;
+    let hidden_leaf = next_id + 4;
+    let fit_id = next_id + 5;
+    let fit_leaf = next_id + 6;
+    next_id += 7;
+    ops.extend([
+        Op::Create {
+            id: input_id,
+            tag: Tag::Input,
+        },
+        Op::SetProp {
+            id: input_id,
+            prop: Prop::Value("hello world".into()),
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: input_id,
+            before: None,
+        },
+        Op::Create {
+            id: nowrap_id,
+            tag: Tag::Text,
+        },
+        Op::SetProp {
+            id: nowrap_id,
+            prop: Prop::Class("whitespace-nowrap".into()),
+        },
+        Op::CreateText {
+            id: nowrap_leaf,
+            text: "single line text".into(),
+        },
+        Op::Insert {
+            parent: nowrap_id,
+            child: nowrap_leaf,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: nowrap_id,
+            before: None,
+        },
+        Op::Create {
+            id: hidden_id,
+            tag: Tag::Text,
+        },
+        style_op(hidden_id, &[("display", StyleValue::Str("none"))]),
+        Op::CreateText {
+            id: hidden_leaf,
+            text: "hidden text".into(),
+        },
+        Op::Insert {
+            parent: hidden_id,
+            child: hidden_leaf,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: hidden_id,
+            before: None,
+        },
+        Op::Create {
+            id: fit_id,
+            tag: Tag::Text,
+        },
+        style_op(
+            fit_id,
+            &[
+                ("width", StyleValue::Number(60.0)),
+                ("height", StyleValue::Number(20.0)),
+            ],
+        ),
+        Op::SetProp {
+            id: fit_id,
+            prop: Prop::AdjustsFontSizeToFit(true),
+        },
+        Op::CreateText {
+            id: fit_leaf,
+            text: "shrink to fit label".into(),
+        },
+        Op::Insert {
+            parent: fit_id,
+            child: fit_leaf,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: fit_id,
+            before: None,
+        },
+    ]);
+
+    apply(&mut c, ops);
+    let initial = c.commit().expect("initial commit");
+    assert!(engine.total_prepares.get() >= 1_000);
+    assert_eq!(
+        engine.live.get(),
+        0,
+        "all TextContext::prepared handles must be released after commit"
+    );
+    for (_, node) in c.nodes.iter() {
+        if let Some(layout) = node.layout
+            && let Some(LeafContext::Text(cx)) = c.layout.get_node_context(layout)
+        {
+            assert!(cx.prepared.is_none());
+            assert!(cx.field.as_ref().is_none_or(|f| f.prepared.is_none()));
+        }
+    }
+    assert_eq!(
+        frame_of(&initial, first_text_id)
+            .expect("first text frame")
+            .size
+            .height,
+        Points(20.0)
+    );
+
+    // An unrelated commit that does not touch existing text must reuse cached
+    // measurements without re-preparing and must leave live prepared == 0.
+    let prepares_before_unrelated = engine.total_prepares.get();
+    let extra_view = next_id;
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: extra_view,
+                tag: Tag::View,
+            },
+            style_op(
+                extra_view,
+                &[
+                    ("width", StyleValue::Number(10.0)),
+                    ("height", StyleValue::Number(10.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: extra_view,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(engine.total_prepares.get(), prepares_before_unrelated);
+    assert_eq!(engine.live.get(), 0);
+
+    // Narrowing the viewport forces re-wrapping: texts re-prepare cleanly,
+    // produce the exact wrapped height, and release `prepared` again.
+    c.set_viewport(Size::new(Points(120.0), Points(300.0)));
+    let resized = c.commit().expect("resize commit");
+    assert_eq!(
+        frame_of(&resized, first_text_id)
+            .expect("wrapped text frame")
+            .size
+            .height,
+        Points(60.0)
+    );
+    assert_eq!(engine.live.get(), 0);
+
+    // Updating a single text node re-prepares it, mounts the new text, and
+    // releases `prepared` again.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: first_leaf_id,
+            text: "short".into(),
+        }],
+    );
+    let updated = c.commit().expect("text update commit");
+    let mounted_text = updated.items.iter().rev().find_map(|item| match item {
+        MountItem::Text { id, text, .. } if *id == first_text_id => Some(text.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(mounted_text, Some("short"));
+    assert_eq!(
+        frame_of(&updated, first_text_id)
+            .expect("short text frame")
+            .size
+            .height,
+        Points(20.0)
+    );
+    assert_eq!(engine.live.get(), 0);
+
+    // During a live window resize burst, near-screen wrapping texts keep
+    // `prepared` across drag frames and release all of them on `set_resizing(false)`.
+    c.set_resizing(true);
+    c.set_viewport(Size::new(Points(80.0), Points(300.0)));
+    c.commit();
+    assert!(
+        engine.live.get() > 0,
+        "expected near-screen texts to retain prepared during active resize drag"
+    );
+    c.set_resizing(false);
+    assert_eq!(
+        engine.live.get(),
+        0,
+        "set_resizing(false) must release all retained prepared handles"
+    );
+    c.commit();
+    assert_eq!(engine.live.get(), 0);
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_text_prepared_retention() {
+    let rows = 3_000u32;
+    let cols = 5u32;
+    let engine = CountingPreparedEngine::default();
+    let mut c = Core::new(engine.clone(), Size::new(Points(1200.0), Points(800.0)));
+
+    let mut ops = Vec::with_capacity((rows * (1 + cols * 2)) as usize * 2);
+    let mut next_id = 2u32;
+    for r in 0..rows {
+        let row_id = next_id;
+        next_id += 1;
+        ops.push(Op::Create {
+            id: row_id,
+            tag: Tag::View,
+        });
+        ops.push(style_op(
+            row_id,
+            &[
+                ("flexDirection", StyleValue::Str("row")),
+                ("gap", StyleValue::Number(8.0)),
+            ],
+        ));
+        for col in 0..cols {
+            let text_id = next_id;
+            let leaf_id = next_id + 1;
+            next_id += 2;
+            ops.push(Op::Create {
+                id: text_id,
+                tag: Tag::Text,
+            });
+            ops.push(Op::CreateText {
+                id: leaf_id,
+                text: format!("R{r:04}-C{col} value 123.45"),
+            });
+            ops.push(Op::Insert {
+                parent: text_id,
+                child: leaf_id,
+                before: None,
+            });
+            ops.push(Op::Insert {
+                parent: row_id,
+                child: text_id,
+                before: None,
+            });
+        }
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: row_id,
+            before: None,
+        });
+    }
+
+    apply(&mut c, ops);
+    let t0 = std::time::Instant::now();
+    c.commit().expect("mount commit");
+    let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let live_after_mount = engine.live.get();
+    let prepares_after_mount = engine.total_prepares.get();
+
+    c.set_viewport(Size::new(Points(480.0), Points(800.0)));
+    let t1 = std::time::Instant::now();
+    c.commit().expect("resize commit");
+    let resize_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let live_after_resize = engine.live.get();
+    let prepares_after_resize = engine.total_prepares.get();
+
+    eprintln!(
+        "bench_text_prepared_retention ({} texts): mount={mount_ms:.2}ms (prepares={prepares_after_mount}, live={live_after_mount}), resize={resize_ms:.2}ms (prepares={prepares_after_resize}, live={live_after_resize})",
+        rows * cols,
+    );
+    assert_eq!(live_after_mount, 0);
+    assert_eq!(live_after_resize, 0);
 }
 
 /// Off-screen rows containing unreclaimable controls (e.g. Canvas icons) reclaim

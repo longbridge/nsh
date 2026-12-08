@@ -16,6 +16,8 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use rustc_hash::FxHashMap;
+
 use super::{
     Core, NO_KEY,
     components::{Classes, Expanded, Instance, NewChild, Part, Placement},
@@ -25,7 +27,7 @@ use crate::{
     element::{
         Attrs, BoundListConfig, ElNode, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
-        flow::{Region, RegionElement},
+        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders},
         reactive::render_effect,
     },
 };
@@ -54,6 +56,11 @@ pub(super) enum Patch {
     Region {
         region: u32,
         elements: Vec<RegionElement>,
+    },
+    /// Materialized rows of an `each` replacing their placeholders in place.
+    Placeholders {
+        region: u32,
+        replacements: Vec<PlaceholderReplacement>,
     },
     /// A list's layout, its bound parts read again.
     Layout {
@@ -118,9 +125,46 @@ pub(super) struct RegionState {
     anchor: Anchor,
     /// Its elements, as applied.
     pub(super) children: Vec<Expanded>,
+    /// Cached offset from a child's index in `children` to its index in
+    /// `parent`'s child list (`O(1)` hint for in-place placeholder replacement).
+    parent_offset: usize,
+    /// Lazy index of placeholder keys -> index in `children`, populated only
+    /// if a direct hint lookup misses (e.g. after 0- or multi-element rows).
+    placeholder_index: Option<Box<FxHashMap<SharedString, usize>>>,
     /// The slot whose fill it is part of, in content of the nested
     /// component `parent`.
     fill: Option<&'static str>,
+}
+
+impl RegionState {
+    /// Locates placeholder `key` in `self.children` in O(1), checking `hint`
+    /// first and building `self.placeholder_index` lazily only on a miss.
+    fn find_placeholder(&mut self, key: &SharedString, hint: usize) -> Option<usize> {
+        if self
+            .children
+            .get(hint)
+            .is_some_and(|e| e.key.as_ref() == Some(key))
+        {
+            return Some(hint);
+        }
+        let index = self.placeholder_index.get_or_insert_with(|| {
+            let mut map = FxHashMap::default();
+            for (i, e) in self.children.iter().enumerate() {
+                if let Some(k) = e.key.as_ref()
+                    && k.as_bytes().first() == Some(&1)
+                    && k.as_bytes().last() == Some(&b'p')
+                {
+                    map.insert(k.clone(), i);
+                }
+            }
+            Box::new(map)
+        });
+        index.get(key).copied().filter(|&at| {
+            self.children
+                .get(at)
+                .is_some_and(|e| e.key.as_ref() == Some(key))
+        })
+    }
 }
 
 /// What a region's nodes (or a host's JS children) go before in their
@@ -375,6 +419,8 @@ impl<M: TextEngine> Core<M> {
                 parent,
                 anchor: Anchor::End,
                 children: Vec::new(),
+                parent_offset: 0,
+                placeholder_index: None,
                 fill: self
                     .components
                     .filling
@@ -382,6 +428,22 @@ impl<M: TextEngine> Core<M> {
                     .map(|(_, name)| name),
             },
         );
+        // Lazy only where culling makes the rows as they come near: a
+        // column of rows elsewhere is made whole anyway.
+        let lazy = self.culls_content
+            && (self.components.in_scroll > 0
+                || [parent, host]
+                    .into_iter()
+                    .any(|id| self.key(id).is_ok_and(|key| self.cull_scope(key).is_some())));
+        let replace = (lazy && matches!(region, Region::Each(_))).then(|| {
+            let patches = self.components.patches.clone();
+            Rc::new(move |replacements| {
+                patches.borrow_mut().push(Patch::Placeholders {
+                    region: id,
+                    replacements,
+                });
+            }) as ReplacePlaceholders
+        });
         let patches = self.components.patches.clone();
         region.bind(
             Rc::new(move |elements| {
@@ -390,13 +452,7 @@ impl<M: TextEngine> Core<M> {
                     elements,
                 });
             }),
-            // Lazy only where culling makes the rows as they come near: a
-            // column of rows elsewhere is made whole anyway.
-            self.culls_content
-                && (self.components.in_scroll > 0
-                    || [parent, host]
-                        .into_iter()
-                        .any(|id| self.key(id).is_ok_and(|key| self.cull_scope(key).is_some()))),
+            replace,
         );
         id
     }
@@ -547,6 +603,10 @@ impl<M: TextEngine> Core<M> {
         }
         match patch {
             Patch::Region { region, elements } => self.reconcile_region(region, elements),
+            Patch::Placeholders {
+                region,
+                replacements,
+            } => self.replace_row_placeholders(region, replacements),
             Patch::Rows {
                 list,
                 binding,
@@ -814,6 +874,8 @@ impl<M: TextEngine> Core<M> {
                 parent,
                 anchor: state.anchor,
                 children: out,
+                parent_offset: state.parent_offset,
+                placeholder_index: None,
                 fill: state.fill,
             },
         );
@@ -872,6 +934,11 @@ impl<M: TextEngine> Core<M> {
             self.key(id)
                 .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
         }) {
+            if let Some(start) = next
+                && let Some(state) = self.components.regions.get_mut(&region)
+            {
+                state.parent_offset = start;
+            }
             for &child in &nodes {
                 let _ = self.apply_op(Op::Insert {
                     parent,
@@ -940,6 +1007,238 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             before = Some(child);
+        }
+    }
+
+    /// Replaces materialized row placeholders in `region` in place without
+    /// re-reconciling the rest of the region.
+    ///
+    /// Common 1-for-1 plain rows swap directly in `RegionState::children`,
+    /// `parent.children`, and `layout.children` in strict O(1) without
+    /// shifting vectors or triggering a host-wide binding sweep. Multi-element
+    /// rows, empty rows, nested regions, nested component parents, slot fills,
+    /// and special nodes (modals, overlays, ranked nodes) fall back to general
+    /// insertion before the placeholder followed by releasing it.
+    fn replace_row_placeholders(&mut self, region: u32, replacements: Vec<PlaceholderReplacement>) {
+        let Some(mut state) = self.components.regions.remove(&region) else {
+            return;
+        };
+        let host = state.host;
+        let Some(mut inst) = self.components.instances.remove(&host) else {
+            return;
+        };
+        let parent = state.parent;
+        let nested = parent != host && self.is_host(parent);
+        let fill = state.fill;
+        let old_place = inst.children_at;
+        let before_release = self.components.release_generation;
+        let mut refilled = false;
+
+        for rep in replacements {
+            // Skip rows whose owner was already disposed (e.g. a subsequent
+            // `items` update in the same batch removed the row).
+            if !rep.owner.is_live() {
+                continue;
+            }
+            let Some(slot) = state.find_placeholder(&rep.placeholder, rep.hint) else {
+                continue;
+            };
+            let new: Vec<NewChild> = rep
+                .elements
+                .into_iter()
+                .map(|el| NewChild::Made(Some(rep.owner), el))
+                .collect();
+            let (mut out, placeholder_at) =
+                self.match_children(parent, Vec::new(), new, host, &mut inst);
+
+            // Fast O(1) 1-for-1 in-place swap for the standard plain-parent case.
+            if !nested
+                && fill.is_none()
+                && out.len() == 1
+                && matches!(
+                    out[0].part,
+                    Part::Node | Part::Component(_) | Part::VirtualList
+                )
+                && state.children[slot].is_plain_placeholder()
+                && !self.is_alias(state.children[slot].id)
+                && !self
+                    .components
+                    .fill_holders
+                    .contains(&state.children[slot].id)
+            {
+                let old_id = state.children[slot].id;
+                let new_id = out[0].id;
+                debug_assert!(inst.handlers.of(old_id).is_empty());
+                debug_assert!(!inst.bound.contains_key(&old_id));
+                debug_assert!(!inst.event_handlers.iter().any(|(id, _)| *id == old_id));
+                debug_assert!(!inst.responders.iter().any(|(id, _)| *id == old_id));
+                if self.replace_placeholder_node_in_place(
+                    parent,
+                    old_id,
+                    new_id,
+                    slot,
+                    &mut state.parent_offset,
+                ) {
+                    if let Some(index) = state.placeholder_index.as_mut() {
+                        index.remove(&rep.placeholder);
+                    }
+                    let _old_exp = std::mem::replace(&mut state.children[slot], out.pop().unwrap());
+                    self.update_preceding_anchors(
+                        &state.children,
+                        slot,
+                        old_id,
+                        Anchor::Node(new_id),
+                        &mut inst,
+                    );
+                    continue;
+                }
+            }
+
+            // General path: 0 elements, >1 elements, nested regions, nested
+            // component parents, slot fills, or special nodes.
+            let old_id = state.children[slot].id;
+            let tail_anchor = self.anchor_after(&state.children[slot + 1..], &inst, state.anchor);
+            let place = |after| {
+                if nested {
+                    Placement::Nested(parent, after)
+                } else {
+                    Placement::At(parent, after)
+                }
+            };
+            self.set_region_anchors(&out, &inst, tail_anchor);
+            if let Some(at) = placeholder_at {
+                inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+            }
+            self.place_filled(&out, &mut inst, tail_anchor, place);
+            let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
+            for e in &out {
+                match e.part {
+                    Part::Children => inst.js_children.extend_into(&mut nodes),
+                    Part::Filled(name) => {
+                        if let Some(fill) = self.fill_of(&inst, name) {
+                            nodes.extend(self.fill_nodes(fill));
+                        }
+                    }
+                    Part::Region(_) | Part::Fill(_) => nodes.extend(self.placed(e)),
+                    Part::Tooltip => {}
+                    _ => nodes.push(e.id),
+                }
+            }
+            let old_exp = if out.len() == 1 {
+                if let Some(index) = state.placeholder_index.as_mut() {
+                    index.remove(&rep.placeholder);
+                }
+                std::mem::replace(&mut state.children[slot], out.pop().unwrap())
+            } else {
+                state.placeholder_index = None;
+                let removed = state.children.remove(slot);
+                state.children.splice(slot..slot, out);
+                removed
+            };
+            let new_anchor = self.anchor_after(&state.children[slot..], &inst, state.anchor);
+            self.update_preceding_anchors(&state.children, slot, old_id, new_anchor, &mut inst);
+
+            if fill.is_some() {
+                self.release_expanded(old_exp);
+                refilled = true;
+            } else if nested {
+                let before = self
+                    .components
+                    .instances
+                    .get(&parent)
+                    .and_then(|p| p.js_children.contains(&old_id).then_some(old_id))
+                    .or_else(|| self.anchor_node(tail_anchor));
+                self.place_in_nested(parent, &nodes, before);
+                self.forget_nested(parent, old_id);
+                self.release_expanded(old_exp);
+            } else {
+                let before = self
+                    .key(parent)
+                    .ok()
+                    .zip(self.key(old_id).ok())
+                    .and_then(|(pk, ok)| (self.nodes[ok as usize].parent == pk).then_some(old_id))
+                    .or_else(|| self.anchor_node(tail_anchor));
+                for &child in &nodes {
+                    let _ = self.apply_op(Op::Insert {
+                        parent,
+                        child,
+                        before,
+                    });
+                }
+                self.release_expanded(old_exp);
+            }
+        }
+
+        if self.components.release_generation != before_release {
+            self.components.released_hosts.insert(host);
+        }
+        if inst.children_at != old_place {
+            self.children_placed(host, &mut inst, old_place);
+        }
+        self.components.instances.insert(host, inst);
+        self.components.regions.insert(region, state);
+        if refilled && let Some(name) = fill {
+            if let Some(mut inst) = self.components.instances.remove(&host) {
+                self.note_passed(parent, name, host, &mut inst);
+                self.components.instances.insert(host, inst);
+            }
+            self.refill(parent, name);
+        }
+    }
+
+    /// Updates any preceding sibling region, `Children` placement, or `Filled`
+    /// slot in `children[..slot]` whose anchor pointed to `Anchor::Node(old_id)`
+    /// to `new_anchor`. Stops at the first concrete node or region (O(1) when
+    /// `children[slot - 1]` is a normal row node).
+    fn update_preceding_anchors(
+        &mut self,
+        children: &[Expanded],
+        slot: usize,
+        old_id: NodeId,
+        new_anchor: Anchor,
+        inst: &mut Instance,
+    ) {
+        for e in children[..slot].iter().rev() {
+            match e.part {
+                Part::Region(prev_region) => {
+                    if let Some(prev) = self.components.regions.get_mut(&prev_region)
+                        && prev.anchor == Anchor::Node(old_id)
+                    {
+                        prev.anchor = new_anchor;
+                    }
+                    break;
+                }
+                Part::Children => {
+                    match &mut inst.children_at {
+                        Placement::At(_, a) | Placement::Nested(_, a)
+                            if *a == Anchor::Node(old_id) =>
+                        {
+                            *a = new_anchor;
+                        }
+                        _ => {}
+                    }
+                    if !inst.js_children.is_empty() {
+                        break;
+                    }
+                }
+                Part::Filled(name) => {
+                    for fill in &mut inst.fills {
+                        if fill.name == name {
+                            match &mut fill.at {
+                                Placement::At(_, a) | Placement::Nested(_, a)
+                                    if *a == Anchor::Node(old_id) =>
+                                {
+                                    *a = new_anchor;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Part::Fill(_) | Part::Tooltip => {}
+                _ if e.id != 0 => break,
+                _ => {}
+            }
         }
     }
 

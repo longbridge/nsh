@@ -3227,9 +3227,10 @@ pub trait Styled: Sized {
 
     /// The pointer's look over the element (`cursor`; desktops, and iPad
     /// and Android with a mouse).
-    fn cursor(mut self, cursor: Cursor) -> Self {
-        self.style()
-            .value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+    fn cursor(mut self, cursor: impl IntoReactive<Cursor>) -> Self {
+        self.style().bind_value(cursor, |s, cursor: Cursor| {
+            s.value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+        });
         self
     }
 

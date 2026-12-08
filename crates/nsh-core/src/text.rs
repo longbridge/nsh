@@ -1550,6 +1550,7 @@ pub trait TextEngine {
     /// Whether the editable input's native text honors explicit OpenType
     /// feature settings. If not, the core measures its value and field
     /// sample without them, while still allowing them on the placeholder.
+    #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
         true
     }
@@ -2320,6 +2321,10 @@ pub(crate) struct MeasureCache {
     /// How many times the text engine measured a text, which no clearing
     /// resets ([`crate::WorkCounts::text_measures`]).
     pub(crate) measures: u64,
+    /// Layout nodes whose `TextContext::prepared` was populated during this
+    /// commit and should be released once `flush_text` finishes laying out
+    /// (unless a live resize is under way).
+    pub(crate) prepared_layouts: Vec<taffy::NodeId>,
 }
 
 impl Default for MeasureCache {
@@ -2332,6 +2337,7 @@ impl Default for MeasureCache {
             resizing: None,
             lines: Vec::new(),
             measures: 0,
+            prepared_layouts: Vec::new(),
         }
     }
 }
@@ -2341,6 +2347,26 @@ impl MeasureCache {
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
+    /// Retained capacity ceiling for [`Self::prepared_layouts`] between
+    /// commits so a large initial mount does not keep a large scratch buffer.
+    pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
+
+    /// Records a layout node whose `TextContext::prepared` was created during
+    /// this commit, so `Core::flush_text` can release it once layout finishes.
+    #[inline]
+    pub(crate) fn record_prepared(&mut self, layout: taffy::NodeId) {
+        if self.resizing.is_none() {
+            self.prepared_layouts.push(layout);
+        }
+    }
+
+    /// Clears [`Self::prepared_layouts`] and trims oversized scratch capacity.
+    pub(crate) fn clear_prepared(&mut self) {
+        self.prepared_layouts.clear();
+        if self.prepared_layouts.capacity() > Self::PREPARED_SCRATCH_CAP {
+            self.prepared_layouts.shrink_to(Self::PREPARED_SCRATCH_CAP);
+        }
+    }
 
     /// The device pixels per point the measurements are rounded to.
     pub(crate) fn pixel_ratio(&self) -> f32 {

@@ -106,6 +106,10 @@ pub(crate) struct Ed {
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
     pub(crate) marks_rev: Signal<u64>,
+    /// The search's current match may have changed (the primary selection
+    /// moved) while the matches did not: only the matches' layer reads it,
+    /// so a caret move does not lay out every row in view again.
+    pub(crate) current_match_rev: Signal<u64>,
     /// What an input method composes changed.
     pub(crate) composition_rev: Signal<u64>,
     /// What an input method is composing and where it shows (`follow_composition`).
@@ -206,6 +210,7 @@ impl Ed {
             hl_rev: signal(0),
             sel_rev: signal(0),
             marks_rev: signal(0),
+            current_match_rev: signal(0),
             composition_rev: signal(0),
             composing: signal(None),
             scroll_y: signal(px(0.0)),
@@ -1651,7 +1656,7 @@ impl Ed {
     fn report_search_position(&self) {
         let has = self.st.borrow().search.is_some();
         if has {
-            self.marks_rev.update(|r| *r += 1);
+            self.current_match_rev.update(|r| *r += 1);
             self.report_search();
         }
     }

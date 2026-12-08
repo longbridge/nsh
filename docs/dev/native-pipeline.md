@@ -131,8 +131,11 @@ module:
   `<If>`, `<Each>` or expression among siblings re-runs only that part (an input beside it keeps its text and focus).
 - `each` keys rows (`key(item, index)`, the index for `key="index"`, else the item; objects by identity, primitives by
   value) and updates the item and index of kept rows (rows get accessors: `item()`, `index()`); each row has its own
-  owner. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an accessor of
-  `when`'s value (Solid's `<Show>`).
+  owner, and a function the row renders (an `<If>` whose branch is an expression, each one in a fragment) gets a memo
+  under it (`own_row_output`; the browser host's `each` does the same), which the list's parent reads as it is: the
+  row keeps what that function made while other rows come and go and its siblings change, and a change of rows makes
+  no memo per row. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an
+  accessor of `when`'s value (Solid's `<Show>`).
 - Errors: a computation that throws is thrown out of the native that ended the round (the first wins), unless an
   `ErrorBoundary` is above it, which then shows `fallback(error, reset)`; what fails in the fallback goes to the
   boundary above. A handler's exception goes to the boundary of the owner its node was made under

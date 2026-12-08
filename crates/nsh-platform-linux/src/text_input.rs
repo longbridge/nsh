@@ -352,11 +352,15 @@ impl Ctx {
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
         if !input.pending.replace(true) {
-            // Reported before the frame the key starts paints
-            // ([`flush_pending`]), or after the key's handlers: the edits of
-            // one key are reported together.
+            // Reported ahead of GDK's redraw (`GDK_PRIORITY_REDRAW`, 120) and
+            // before the frame the key starts paints ([`flush_pending`]): the
+            // edits of one key are reported together without waiting for
+            // default-idle (200) behind redraws.
             PENDING.with(|p| p.borrow_mut().push(self.clone()));
-            glib::idle_add_local_once(flush_pending);
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, || {
+                flush_pending();
+                glib::ControlFlow::Break
+            });
         }
     }
 

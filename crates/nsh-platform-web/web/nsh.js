@@ -107,6 +107,20 @@ const TEXT_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
 function heldModifier(e) {
   return e.metaKey || e.ctrlKey || e.shiftKey || e.altKey;
 }
+
+/**
+ * Whether boundary event `e` (`pointerenter` / `pointerleave`) of view `el`
+ * has the pointer come from, or go to, somewhere in `el`: it neither entered
+ * nor left. Chromium sends boundary events to a pseudo-element the pointer is
+ * on (`hitSlop`'s `::before`) as to a child, retargeted to its view, while an
+ * ancestor listens to them in the capture phase: the mouse going from the
+ * view's slop or padding onto a child left the view, and coming back entered
+ * it. Coming in over the slop, it enters twice in one input, and going out
+ * over it leaves twice (`installMouse`).
+ */
+function withinView(el, e) {
+  return !!e.relatedTarget && el.contains(e.relatedTarget);
+}
 // What lays out a field's text, copied to the hidden copy that finds its
 // caret (`caretBounds`).
 const CARET_STYLE = [
@@ -3960,17 +3974,24 @@ class Player {
    * under the mouse too, as with `:hover`), with or without a button down;
    * leaving, from where the mouse went. Whether the mouse is over `el`
    * (`_hoverIn`) also decides who hears a modifier key change
-   * (`modifiersChanged`). Moves are `mouseMoved`'s.
+   * (`modifiersChanged`). The mouse moving within `el` neither enters nor
+   * leaves it (`withinView`), and of an entry or exit a view with `hitSlop`
+   * hears twice, the second is none. Moves are `mouseMoved`'s.
    */
   installMouse(el) {
     el._mouseEvents = true;
     el.addEventListener("pointerenter", (e) => {
-      if (e.pointerType !== "mouse") return;
+      if (e.pointerType !== "mouse" || withinView(el, e)) return;
+      // The slop's own entry, the second of one input (`withinView`); a later
+      // entry while `_hoverIn` is set is one: a view taken out from under the
+      // mouse hears no leave.
+      if (el._hoverIn && el._enteredAt === e.timeStamp) return;
       el._hoverIn = true;
+      el._enteredAt = e.timeStamp;
       if (el._events.has("onMouseEnter")) this.event(el._id, "onMouseEnter", this.mouseEvent(el, e, true));
     });
     el.addEventListener("pointerleave", (e) => {
-      if (!el._hoverIn) return;
+      if (!el._hoverIn || withinView(el, e)) return;
       el._hoverIn = false;
       if (el._events.has("onMouseLeave")) this.event(el._id, "onMouseLeave", this.mouseEvent(el, e, true));
     });
@@ -4014,11 +4035,12 @@ class Player {
     if (states & HOVERED && !el._hoverListeners) this.installHover(el);
   }
 
-  /** `hover:` of view `el` (`op_ts`), from the mouse's pointer events. */
+  /** `hover:` of view `el` (`op_ts`), from the mouse's pointer events (a
+   * leave to somewhere in it is none, `withinView`). */
   installHover(el) {
     el._hoverListeners = true;
     el.addEventListener("pointerenter", (e) => e.pointerType === "mouse" && this.setState(el, HOVERED, true));
-    el.addEventListener("pointerleave", () => this.setState(el, HOVERED, false));
+    el.addEventListener("pointerleave", (e) => withinView(el, e) || this.setState(el, HOVERED, false));
   }
 
   /** Tells the core the input modality (0 the keyboard, 1 a pointer);
@@ -5977,6 +5999,7 @@ class Player {
       if (el._bar) el._bar.firstChild.style.opacity = "0";
       return;
     }
+    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     if (!el._bar) {
       el._bar = document.createElement("div");
       el._bar.className = "nsh-bar";
@@ -5984,7 +6007,6 @@ class Player {
       el.insertBefore(el._bar, el.firstChild);
     }
     const [start, len] = thumb;
-    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     el._bar.firstChild.style.cssText = el._horizontal
       ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
       : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
@@ -6062,7 +6084,6 @@ class Player {
   scrolled(el) {
     el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
-    if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
@@ -6070,8 +6091,18 @@ class Player {
       el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
+    // The page still scrolls when a trapped engine can no longer be called.
+    if (this.trapped) {
+      if (this.desktopUI) this.showBar(el);
+      return;
+    }
     // Pulled to refresh, the offset is negative, as on the native backends.
-    this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+    this.call((w) => {
+      // Reading an offset after positioning the thumb forces a layout on every scroll.
+      const { scrollLeft, scrollTop } = el;
+      if (this.desktopUI) this.showBar(el);
+      return w.nsh_scroll(el._id, scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
+    });
   }
 
   /** The browser's scrolling stopped: the end, unless the scroll is driven

@@ -35,7 +35,7 @@ use super::{
     node_view::{NodeView, NodeViewEvent},
     render::{WINDOWED_BLOCKS, estimate_block_rect, unmounted_block_index},
     session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
-    table::{TableGesture, TablePreview},
+    table::{TableGesture, TableMemo, TablePreview},
 };
 use crate::{
     autoscroll::{self, AutoScroll},
@@ -510,6 +510,12 @@ pub(crate) struct Rv {
     /// Per-table layout revisions, of the tables whose controls are drawn
     /// (`Rv::watch_table`), moved only for the tables a layout changes.
     pub(crate) table_revs: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<u64>>>>,
+    /// Memoized per-table data (map, widths, cell rects, placements) keyed
+    /// by the table's block id (`Rv::track_table`).
+    pub(crate) table_views: Rc<RefCell<FxHashMap<u64, TableMemo>>>,
+    /// Block ids of cells currently covered by a `CellSelection` (empty
+    /// otherwise); `PartialEq` skips cell updates when none is active.
+    pub(crate) selected_cells: Memo<Rc<FxHashSet<u64>>>,
     /// Position of the current `NodeSelection`, `None` for any other selection.
     pub(crate) node_sel_pos: Signal<Option<usize>>,
     /// The fold of each `details` block, by block id: its spec's `open` is
@@ -527,17 +533,40 @@ impl Rv {
         let mac = apple_keys();
         let base_keymap = Keymap::new(base_keymap_for(mac), &KeymapOptions { mac: Some(mac) })
             .unwrap_or_default();
+        let st: Rc<RefCell<EditorState>> = Rc::new(RefCell::new(state.clone()));
+        let tree: Rc<RefCell<Tree>> = Rc::default();
+        let doc_rev = signal(0);
+        let sel_rev = signal(0);
+        let selected_cells = {
+            let st = st.clone();
+            let tree = tree.clone();
+            computed(move || {
+                sel_rev.get();
+                let state = st.borrow();
+                let Some(cells) = state.selection().as_custom::<CellSelection>() else {
+                    return Rc::new(FxHashSet::default());
+                };
+                doc_rev.get();
+                let tree = tree.borrow();
+                let set: FxHashSet<u64> = cells
+                    .positions()
+                    .iter()
+                    .filter_map(|&pos| tree.id_at(pos))
+                    .collect();
+                Rc::new(set)
+            })
+        };
         let rv = Rv {
             node_views: Rc::new(RefCell::new(session.node_views())),
             session,
             props,
             cx,
-            st: Rc::new(RefCell::new(state.clone())),
-            tree: Rc::default(),
+            st,
+            tree,
             geo: Rc::default(),
             decorations: Rc::default(),
-            doc_rev: signal(0),
-            sel_rev: signal(0),
+            doc_rev,
+            sel_rev,
             deco_rev: signal(0),
             layout_rev: signal(0),
             doc_frames_rev: signal(0),
@@ -583,6 +612,8 @@ impl Rv {
             active_blocks: Rc::default(),
             sel_rects: Rc::default(),
             table_revs: Rc::default(),
+            table_views: Rc::default(),
+            selected_cells,
             node_sel_pos: signal(None),
             details: Rc::default(),
         };

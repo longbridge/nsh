@@ -380,6 +380,17 @@ document's tables in order, and `Tree::table_holders` those in each other box), 
 (a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
 (`drop_line`).
 
+Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
+`view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).
+`TableData` seeds its `Arc<TableMap>` from `EditorState::table_map` (so maps already built by `fix_tables` or
+toolbar `can()` checks are reused) and computes column `widths`, per-cell `rects`, and `CellPlacements` in a single
+pass. Separate `placements` and `widths` memos keep `CellPlacements::eq` and `Vec<Option<Points>>` equality stopping
+downstream cell and track updates when text changes inside a cell, while `Rv::table_data` updates `latest` on demand
+regardless of reactive flush order between `doc_blocks` and `controls` / `active_grips`. `layout_of`, `active_grips`,
+`line_selection`, `stretched`, and `table_vertical` all read `TableData` (falling back to `EditorState::table_map` for
+unmounted tables), and `Rv::selected_cells` memoizes the active `CellSelection`'s block ids so keystrokes outside a
+cell selection wake zero cells.
+
 ## The JS API (`rich_editor/js/`)
 
 ```tsx
@@ -573,11 +584,20 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 
 - `TableMap` (`map.rs`): the grid of a table, each slot the offset of the cell covering it, computed as
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
-  disagreeing column widths, zero size). `TableMap::get` caches the last 16 maps by node identity. `find_cell`,
+  disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
+  1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
+  caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
+  commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per
+  node (`view/table.rs`). `find_cell`,
   `col_count`, `next_cell`, `rect_between`, `cells_in_rect`, `position_at`, and `cells()` (each cell with its
   `Rect`), which with `column_widths(table)` is what the view lays a table out from.
 - `CellSelection` (`cell_selection.rs`): a `CustomSelection` (JSON `{type: "cell", anchor, head}`, which
-  `Selection::from_json` knows, so chains and stored states keep it) whose ranges are its cells' contents. It maps
+  `Selection::from_json` knows, so chains and stored states keep it) whose ranges are its cells' contents, and which
+  caches its `Arc<TableMap>`, `table_start`, `Rect`, and ascending `positions` so `rect()`, `cell_positions()`,
+  `contains_cell()` (`O(log K)` binary search), `for_each_cell()`, `is_row_selection()`, `cells_content()`, and
+  same-table `map()` reuse it without recomputing. It maps
   as prosemirror-tables' (a row or column selection stays one when its table changed), has a bookmark, and its
   `content()` is the rectangle as rows (`cells_content`). The `replace` hook of `CustomSelection` (added for it,
   `false` by default) fills the first cell and empties the others, so typing over and pasting into a cell

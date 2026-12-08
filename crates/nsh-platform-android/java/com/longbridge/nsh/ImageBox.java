@@ -66,7 +66,12 @@ final class ImageBox extends View implements Node {
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
-    private final Path path = new Path();
+    private Path path;
+
+    private Path path() {
+        if (path == null) path = new Path();
+        return path;
+    }
     private final android.graphics.RectF dest = new android.graphics.RectF();
 
     ImageBox(Context context, int id, Images.Callback callback, Images.Callback placeholderCallback) {
@@ -139,7 +144,15 @@ final class ImageBox extends View implements Node {
      * a bitmap, shown a pixel per pixel).
      */
     private float contentWidth, contentHeight, previousWidth, previousHeight;
-    private final Paint previousPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private Paint previousPaint;
+
+    private Paint previousPaint() {
+        if (previousPaint == null) {
+            previousPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            previousPaint.setColorFilter(paint.getColorFilter());
+        }
+        return previousPaint;
+    }
     private long fadeStart;
     private int fading;
 
@@ -148,7 +161,7 @@ final class ImageBox extends View implements Node {
         tint = color;
         PorterDuffColorFilter filter = (color >>> 24) == 0 ? null : new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
         paint.setColorFilter(filter);
-        previousPaint.setColorFilter(filter);
+        if (previousPaint != null) previousPaint.setColorFilter(filter);
         if (current != null && current.content instanceof Drawable) ((Drawable) current.content).setColorFilter(filter);
         invalidate();
     }
@@ -169,7 +182,8 @@ final class ImageBox extends View implements Node {
         current = next;
         previousWidth = contentWidth;
         previousHeight = contentHeight;
-        previousPaint.setShader(previous == null ? null : shader((Bitmap) previous.content));
+        if (previous != null) previousPaint().setShader(shader((Bitmap) previous.content));
+        else if (previousPaint != null) previousPaint.setShader(null);
         boolean vector = decoded != null && decoded.vector;
         float density = getResources().getDisplayMetrics().density;
         contentWidth = vector ? decoded.intrinsicWidth * density : 0;
@@ -218,10 +232,10 @@ final class ImageBox extends View implements Node {
                 // The fade is over: its shader would keep the old bitmap.
                 if (previous != null) previous.release();
                 previous = null;
-                previousPaint.setShader(null);
+                if (previousPaint != null) previousPaint.setShader(null);
             }
         }
-        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint, 255);
+        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint(), 255);
         if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
         decor.drawBorders(canvas);
     }
@@ -282,14 +296,27 @@ final class ImageBox extends View implements Node {
         matrix.mapRect(dest);
         canvas.save();
         canvas.clipRect(dest);
-        Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path);
-        if (image instanceof Bitmap) {
+        if (decor.rounded()) {
+            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path());
+            if (image instanceof Bitmap) {
+                paint.getShader().setLocalMatrix(matrix);
+                paint.setAlpha(alpha);
+                canvas.drawPath(shape, paint);
+            } else {
+                Drawable d = (Drawable) image;
+                canvas.clipPath(shape);
+                canvas.concat(matrix);
+                d.setBounds(0, 0, (int) bw, (int) bh);
+                d.setAlpha(alpha);
+                d.draw(canvas);
+            }
+        } else if (image instanceof Bitmap) {
             paint.getShader().setLocalMatrix(matrix);
             paint.setAlpha(alpha);
-            canvas.drawPath(shape, paint);
+            canvas.drawRect(0, 0, w, h, paint);
         } else {
             Drawable d = (Drawable) image;
-            canvas.clipPath(shape);
+            canvas.clipRect(0, 0, w, h);
             canvas.concat(matrix);
             d.setBounds(0, 0, (int) bw, (int) bh);
             d.setAlpha(alpha);
