@@ -126,13 +126,14 @@ test("a tooltip given by a function is the element the function gives", () => {
 async function fixture() {
   const module = await WebAssembly.compile(await readFile(path));
   let bridge;
+  let valueCalls = 0;
   const imports = {};
   for (const entry of WebAssembly.Module.imports(module)) {
     assert.equal(entry.kind, "function");
     (imports[entry.module] ??= {})[entry.name] = () => 0;
     assert.doesNotMatch(entry.name, /rquickjs/);
   }
-  imports.nsh_browser = { value: (...args) => bridge.value(...args) };
+  imports.nsh_browser = { value: (...args) => { valueCalls++; return bridge.value(...args); } };
   const raw = (await WebAssembly.instantiate(module, imports)).exports;
   // As `nsh.js` does: link every part, standard module and feature the runtime kept.
   for (const name of Object.keys(raw)) if (/^nsh_(part|std|feature)_/.test(name)) raw[name]();
@@ -147,7 +148,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -1722,4 +1723,171 @@ test("released DOM nodes and disposed row lists reject stale operations includin
   }
   assert.throws(() => dom.rt.prop(released[0], "testID", "stale"), /released node/);
   close();
+});
+
+test("browser DOM child insertion, reorder, and removal stay linear across the value bridge", { skip: !path }, async () => {
+  const f = await fixture();
+  const { dom, invoke, values } = f;
+  try {
+    const measure = n => {
+      const parent = dom.rt.element("view");
+      const kids = Array.from({ length: n }, () => dom.rt.element("view"));
+      let prev = invoke(308, [parent, kids, [], null]);
+      f.resetValueCalls();
+      prev = invoke(308, [parent, kids, prev, null]);
+      const sameOrder = f.valueCalls;
+      f.resetValueCalls();
+      prev = invoke(308, [parent, [...kids].reverse(), prev, null]);
+      const reversed = f.valueCalls;
+      f.resetValueCalls();
+      invoke(308, [parent, [], prev, null]);
+      const cleared = f.valueCalls;
+      return { sameOrder, reversed, cleared };
+    };
+    const c100 = measure(100);
+    const c400 = measure(400);
+    assert.ok(c400.sameOrder < c100.sameOrder * 6, `re-insert scaled super-linearly: 100=${c100.sameOrder}, 400=${c400.sameOrder}`);
+    assert.ok(c400.reversed < c100.reversed * 6, `reverse scaled super-linearly: 100=${c100.reversed}, 400=${c400.reversed}`);
+    assert.ok(c400.cleared < c100.cleared * 6, `clear scaled super-linearly: 100=${c100.cleared}, 400=${c400.cleared}`);
+
+    // Same-parent moves (head, tail, adjacent anchor) keep sibling links consistent,
+    // releasing a linked child unlinks it cleanly, and scroll contentClass migrates
+    // surviving children into the content container.
+    const box = dom.rt.element("view");
+    const x = dom.rt.element("view"), y = dom.rt.element("view"), z = dom.rt.element("view");
+    let shown = invoke(308, [box, [x, y, z], [], null]);
+    shown = invoke(308, [box, [z, x, y], shown, null]);
+    shown = invoke(308, [box, [y, z, x], shown, null]);
+    assert.deepEqual(shown, [y, z, x]);
+
+    const scroll = dom.rt.element("scroll");
+    const a = dom.rt.element("view"), b = dom.rt.element("view"), c = dom.rt.element("view"), d = dom.rt.element("view");
+    dom.rt.append(scroll, a);
+    dom.rt.append(scroll, b);
+    dom.rt.append(scroll, c);
+    invoke(307, [values.nodeIds.get(b)]);
+    dom.rt.prop(scroll, "contentClass", "p-2");
+    dom.rt.prop(scroll, "contentClass", "p-4");
+    // Anchoring before `c` inserts into the content container and fails unless
+    // `b` was cleanly unlinked and `c` migrated into the content container.
+    invoke(302, [scroll, d, c]);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(a)]), true);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(c)]), true);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(d)]), true);
+    assert.equal(invoke(313, [values.nodeIds.get(scroll), values.nodeIds.get(b)]), false);
+  } finally { f.close(); }
+});
+
+test("keyed rows skip unchanged index writes and structure-preserving churn while tracking moves and errors", { skip: !path }, async () => {
+  const { api, dom, invoke, close } = await fixture();
+  try {
+    // Custom factory directly verifies index.set is skipped when position is unchanged
+    // and resyncs cleanly if index.set throws.
+    const listId = invoke(310, []);
+    let indexSetCalls = 0;
+    let failIndexOnce = false;
+    const lastIndex = new Map();
+    const factory = (item, pos) => {
+      const id = item.id;
+      lastIndex.set(id, pos);
+      return {
+        item: { set() {} },
+        index: {
+          set(next) {
+            indexSetCalls++;
+            lastIndex.set(id, next);
+            if (failIndexOnce) {
+              failIndexOnce = false;
+              throw new Error("index setter failed");
+            }
+          },
+        },
+        output: id,
+        dispose() {},
+      };
+    };
+    const key = item => item.id;
+    const out0 = invoke(311, [listId, [{ id: "a" }, { id: "b" }, { id: "c" }], factory, key]);
+    assert.deepEqual(out0, ["a", "b", "c"]);
+    assert.equal(indexSetCalls, 0);
+
+    // Same keys, same order: zero index.set calls, identical cached array returned.
+    const out1 = invoke(311, [listId, [{ id: "a" }, { id: "b" }, { id: "c" }], factory, key]);
+    assert.equal(out1, out0);
+    assert.equal(indexSetCalls, 0);
+
+    // Reverse: b stays at 1 (no write), a and c move (2 index.set calls), fresh array.
+    const out2 = invoke(311, [listId, [{ id: "c" }, { id: "b" }, { id: "a" }], factory, key]);
+    assert.notEqual(out2, out0);
+    assert.deepEqual(out2, ["c", "b", "a"]);
+    assert.equal(indexSetCalls, 2);
+    assert.deepEqual(Object.fromEntries(lastIndex), { a: 2, b: 1, c: 0 });
+
+    // If index.set throws after mutating the row's signal, moving the row back to its
+    // prior position still writes the index instead of treating it as unchanged.
+    failIndexOnce = true;
+    assert.throws(() => invoke(311, [listId, [{ id: "a" }, { id: "b" }, { id: "c" }], factory, key]), /index setter failed/);
+    assert.equal(lastIndex.get("a"), 0);
+    // Row "a" was kept at index 0 in `next` (old_len=1); moving it back to index 2
+    // must still write its index rather than assuming it never changed.
+    const out3 = invoke(311, [listId, [{ id: "x" }, { id: "y" }, { id: "a" }], factory, key]);
+    assert.deepEqual(out3, ["x", "y", "a"]);
+    assert.equal(lastIndex.get("a"), 2);
+    invoke(312, [listId]);
+
+    // A throwing `output` getter on a newly created row still disposes that row.
+    let badDisposed = 0;
+    const badListId = invoke(310, []);
+    assert.throws(
+      () => invoke(311, [badListId, ["x"], () => ({
+        get output() { throw new Error("output failed"); },
+        dispose() { badDisposed++; },
+      }), null]),
+      /output failed/,
+    );
+    assert.equal(badDisposed, 1);
+    invoke(312, [badListId]);
+
+    // Throwing at index 1 after matching index 0 invalidates cached outputs even when
+    // recovery has the same length and order as the surviving prefix.
+    const items = api.signal([
+      { id: "a", label: "A0" },
+      { id: "b", label: "B0" },
+    ]);
+    let failOn = null;
+    const seenLabels = new Map();
+    let rowsMemo;
+    let dispose;
+    api.root(stop => {
+      dispose = stop;
+      const parent = dom.rt.element("view");
+      rowsMemo = dom.rt.each(
+        items,
+        item => {
+          const id = item().id;
+          api.effect(() => { seenLabels.set(id, item().label); });
+          return dom.rt.text(id);
+        },
+        item => {
+          if (item.id === failOn) throw new Error("key failed");
+          return item.id;
+        },
+      );
+      dom.rt.insert(parent, rowsMemo);
+    });
+    const initial = rowsMemo();
+    items.set([{ id: "a", label: "A1" }, { id: "b", label: "B1" }]);
+    assert.equal(rowsMemo(), initial);
+    assert.deepEqual(Object.fromEntries(seenLabels), { a: "A1", b: "B1" });
+
+    failOn = "b";
+    assert.throws(() => items.set([{ id: "a", label: "A2" }, { id: "b", label: "B2" }]), /key failed/);
+    failOn = null;
+    // Surviving prefix has only ["a"]; recovery with ["a"] has same_order=true and must
+    // return a 1-element array, not the stale 2-element cached array.
+    items.set([{ id: "a", label: "A3" }]);
+    assert.equal(rowsMemo().length, 1);
+    assert.equal(seenLabels.get("a"), "A3");
+    dispose();
+  } finally { close(); }
 });
