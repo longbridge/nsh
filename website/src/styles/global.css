@@ -226,7 +226,7 @@ html.light {
 }
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
-  /* The primary button takes the shared theme's light finish: the logo's green gradient. */
+  /* The primary button takes the shared theme's light finish: the logo's green as one flat fill. */
   --logo-edge: #3f6606;
   --logo-shine: #d4f178;
   --logo-bead-lo: #1b1e24;
