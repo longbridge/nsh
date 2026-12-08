@@ -900,8 +900,13 @@ impl PopupHost {
         host
     }
 
+    /// The surface key and root node id this popup host forwards to.
+    pub(crate) fn root_key(&self) -> (u64, NodeId) {
+        (self.ivars().surface, self.ivars().root)
+    }
+
     /// The root view whose overlay the host holds.
-    fn root(&self) -> Option<NshView> {
+    pub(crate) fn root(&self) -> Option<NshView> {
         let surface = Surface::with_key(self.ivars().surface)?;
         crate::window::root_view(&surface, self.ivars().root)
     }
@@ -935,8 +940,17 @@ impl PopupHost {
         };
         let outer = crate::view::superview(self);
         let p = self.convertPoint_fromView(point, outer.as_deref());
-        let Some(native) = crate::input::native_at(&root, p.x as f32, p.y as f32) else {
-            return me();
+        let native = match crate::input::hit_target(&root, p.x as f32, p.y as f32) {
+            Some(crate::input::HitTarget::Native(native)) => native,
+            Some(crate::input::HitTarget::InteractiveGlass(content)) => {
+                if crate::view::interactive_glass_event(self.mtm())
+                    && content.window().as_deref() == self.window().as_deref()
+                {
+                    return content;
+                }
+                return me();
+            }
+            None => return me(),
         };
         // Only a view of this panel: the root's own are in its window.
         if native.window().as_deref() != self.window().as_deref() {

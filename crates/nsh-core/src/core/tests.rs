@@ -10608,6 +10608,65 @@ fn glass_tint_updates_and_removal_keeps_effects() {
 }
 
 #[test]
+fn glass_interactive_updates_and_resets_without_losing_glass() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let style = |interactive: Option<bool>| {
+        let mut props = [
+            ("backdropFilter", StyleValue::Str("blur(12px)")),
+            ("glassEffect", StyleValue::Str("regular")),
+        ];
+        if interactive == Some(true) {
+            props[1] = ("glassEffect", StyleValue::Str("regular interactive"));
+        }
+        style_op(2, &props)
+    };
+    c.apply(style(None)).unwrap();
+    let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert!(!mounted.glass_interactive);
+    assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
+
+    c.apply(style(Some(true))).unwrap();
+    let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert!(mounted.glass_interactive);
+    assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
+
+    c.apply(style(Some(false))).unwrap();
+    assert!(
+        !view_style_of(&c.commit().unwrap(), 2)
+            .unwrap()
+            .glass_interactive
+    );
+
+    c.apply(style(Some(true))).unwrap();
+    assert!(
+        view_style_of(&c.commit().unwrap(), 2)
+            .unwrap()
+            .glass_interactive
+    );
+    // Back to the plain material: no longer interactive; glass and blur stay.
+    c.apply(style(None)).unwrap();
+    let mounted = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert!(!mounted.glass_interactive);
+    assert_eq!(mounted.glass_effect, crate::GlassEffect::Regular);
+    assert!(!mounted.effects.unwrap().backdrop_filters.is_empty());
+}
+
+#[test]
 fn classes_style_views_and_inline_styles_win() {
     let mut c = core();
     view_with_classes(&mut c, 2, "w-20 h-10 p-2 bg-blue-500 rounded-lg");

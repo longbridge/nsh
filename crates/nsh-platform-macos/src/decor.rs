@@ -102,11 +102,12 @@ struct Shape {
     tint: Option<Color>,
     outline: nsh_core::Outline,
     effects: Option<std::sync::Arc<nsh_core::Effects>>,
-    /// The glass effect, its tint, and `macos={{ backdrop }}`: a change
-    /// redraws the backdrop (its material, style or tint), which no other
-    /// entry of the shape covers.
+    /// The glass effect, its tint, interactivity, and `macos={{ backdrop }}`:
+    /// a change redraws the backdrop (its material, style, tint or
+    /// interactivity), which no other entry of the shape covers.
     glass: nsh_core::GlassEffect,
     glass_tint: Option<Color>,
+    glass_interactive: bool,
     backdrop: Option<nsh_core::MacOsBackdrop>,
     /// It shows a shader's frames ([`crate::shader`]).
     shader: bool,
@@ -162,6 +163,12 @@ pub(crate) struct Decor {
 }
 
 impl Decor {
+    /// The `NSGlassEffectView.contentView` container when this decoration hosts
+    /// active interactive Liquid Glass (macOS 27+).
+    pub(crate) fn interactive_glass_content(&self) -> Option<&objc2_app_kit::NSView> {
+        self.visual.as_ref()?.interactive_glass_content()
+    }
+
     /// The image layer of an image view, made on first use (clipped on its
     /// own, so the view's layer can cast an unclipped shadow), with the
     /// picture layer inside it.
@@ -797,12 +804,7 @@ pub(crate) fn apply(view: &NshView) {
     };
     // Move the children while both parents are still in the window: tearing
     // down an outgoing backdrop first resigns a descendant field's editor.
-    if view.has_glass_content() && {
-        let state = view.state();
-        !state.clips()
-            || state.style.glass_effect == Default::default()
-            || state.style.macos_backdrop.is_some()
-    } {
+    if view.has_glass_content() && !crate::visual::uses_glass_content(&view.state()) {
         quiet(|| view.set_glass_content(None));
     }
     let kind = Kind::of(&view.state());
@@ -856,7 +858,8 @@ pub(crate) fn apply(view: &NshView) {
     state.decor.blend = blend;
     // Reparent only when AppKit actually gained or lost glass. Moving a view
     // can call its window hooks, so release the state borrow before doing it.
-    let glass = if reshape && state.clips() && !view.has_glass_content() {
+    let glass = if reshape && !view.has_glass_content() && crate::visual::uses_glass_content(state)
+    {
         state
             .decor
             .visual
@@ -975,6 +978,7 @@ fn shape_of(s: &ViewState, kind: Kind) -> Shape {
         effects: style.effects.clone(),
         glass: style.glass_effect,
         glass_tint: style.glass_tint_color,
+        glass_interactive: style.glass_interactive,
         backdrop: style.macos_backdrop,
         shader: s.shader.as_ref().is_some_and(|s| s.fills()),
         gpu: s.gpu.is_some(),

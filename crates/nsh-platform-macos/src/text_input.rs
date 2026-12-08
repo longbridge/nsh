@@ -4796,7 +4796,7 @@ fn lifted(view: &NshView, host: NshView, anchor: NshView) -> Option<Lifted> {
             break;
         }
         let s = v.state();
-        if s.clips() {
+        if s.clips() || v.has_glass_content() {
             let c = map_of(&v, &host)?;
             if c[0][2].abs() > 1e-6 || c[1][2].abs() > 1e-6 || c[2][2].abs() < 1e-9 {
                 return None;
