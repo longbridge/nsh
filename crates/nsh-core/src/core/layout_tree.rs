@@ -15,13 +15,18 @@
 //! - **no rounding**: [`LayoutTree::unrounded_layout`] is what the
 //!   algorithms computed.
 //! - **relayout boundaries.** A change inside a node whose size its content
-//!   cannot change (fixed points both ways, in a flex container, not
-//!   shrinking nor aligned by its baseline: [`LayoutTree::is_boundary`])
-//!   dirties nothing above it: [`LayoutTree::relayout_boundaries`] lays its
-//!   subtree out again with what its parent gave it last time, and only
-//!   when what it gives back differs (its overflow, say) is its parent laid
-//!   out again. A large page with values changing often costs what changes,
-//!   not what the page is.
+//!   cannot change (out-of-flow with definite size/insets, or an in-flow flex
+//!   item whose main and cross sizes do not depend on its descendants — fixed
+//!   points, percentages of a definite ancestor, `flex-1` / definite flex basis
+//!   with non-content minimum, or stretched cross size in a single-line
+//!   definite flex container, without baseline alignment or aspect ratio:
+//!   [`LayoutTree::is_boundary`]) dirties nothing above it:
+//!   [`LayoutTree::relayout_boundaries`] lays its subtree out again with what
+//!   its parent gave it last time, updates its own scrollable overflow when
+//!   overflow is contained on that axis (a scroll view or `overflow: hidden`),
+//!   and only when what its parent reads differs is its parent laid out again.
+//!   A large page with values changing often costs what changes, not what the
+//!   page is.
 //! - **leaves that measure as before.** A leaf whose content changed (its
 //!   text) dirties nothing when it measures the same for every input the
 //!   layout asked of it since its cache was last cleared
@@ -955,49 +960,98 @@ impl<C> LayoutTree<C> {
     }
 
     /// Whether what changes inside `node` cannot change what its parent's
-    /// layout takes from it, so that layout stands: it is placed absolutely
-    /// at a size of fixed points both ways, or it has a size of fixed
-    /// points both ways in a flex container, and everything the flex
-    /// algorithm takes from an item follows from that size alone. Its flex
-    /// basis is `auto`, its main size (a percentage basis against a parent
-    /// of no definite size, or another length under a content-based
-    /// automatic minimum, would follow its content); it does not shrink (its
-    /// automatic minimum, its content's, is never above its size, so it
-    /// only matters to shrinking); growing takes the free space its parent
-    /// and siblings leave; it is not aligned by its baseline; its intrinsic
-    /// contributions are its size. And its parent laid it out before. What
-    /// it gives back that the size does not fix (overflow, margins) is
-    /// compared after ([`LayoutTree::relayout_boundaries`]).
+    /// layout takes from it, so that layout stands:
+    ///
+    /// - Out of flow (`position: absolute` / `fixed`) with definite size or
+    ///   opposite insets on both axes and non-intrinsic min/max bounds.
+    /// - In flow (`position: relative`, so it is a containing block for any
+    ///   absolute descendants) in a flex container (`Display::Flex`), with no
+    ///   `aspect_ratio` and no ancestor reading its baseline (`Aligned::Edges`),
+    ///   where neither axis reads its descendants:
+    ///   - Main axis: `flex_basis: auto` with definite `size` (or definite
+    ///     `flex_basis`, such as `flex-1`'s `0`, when its parent has a definite
+    ///     box), non-intrinsic `max_size`, and a non-content `min_size`
+    ///     (definite length/percentage, scroll/hidden overflow, or unused
+    ///     `auto` when `flex_shrink == 0`, `max_size: auto`, `flex_basis: auto`,
+    ///     and definite `size`).
+    ///   - Cross axis: definite `size`, or stretched (`align: stretch`/`normal`,
+    ///     `size: auto`, non-auto cross margins) inside a single-line (`NoWrap`)
+    ///     flex container with a definite box, plus non-intrinsic min/max bounds.
+    ///
+    /// Percentages, definite non-auto bases (`flex-1`), and stretched cross
+    /// sizes require the parent (inductively up to a fixed-size ancestor or
+    /// definite root) to have a definite box on both axes so it is never
+    /// measured intrinsically (`ComputeSize`) from its children. What `node`
+    /// gives back that its outer size does not fix (propagated overflow,
+    /// baselines, margins) is checked after ([`LayoutTree::relayout_boundaries`]).
     pub(crate) fn is_boundary(&self, node: NodeId) -> bool {
         // A terminal's sizes follow content, explicit or not.
         if self.grid().is_some() {
             return false;
         }
         let n = &self.nodes[key(node)];
-        let Some(parent) = self.layout_parent(node) else {
+        if n.last.is_none() || n.aligned != Aligned::Edges || self.through(node) {
+            return false;
+        }
+        // Roots are laid out by their own root pass, not as boundaries.
+        if self.layout_parent(node).is_none() {
+            return false;
+        }
+        self.has_definite_box(node, MAX_DEFINITE_DEPTH)
+    }
+
+    /// Whether `node`'s border-box size on both axes is completely determined
+    /// without reading `node`'s descendants (and without an ancestor measuring
+    /// `node`'s intrinsic size from its descendants).
+    fn has_definite_box(&self, node: NodeId, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let n = &self.nodes[key(node)];
+        let style = &n.style;
+        let Some((input, _)) = &n.last else {
             return false;
         };
-        let fixed = |d: taffy::Dimension| d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG;
-        let (style, parent) = (&n.style, &self.nodes[key(parent)].style);
-        // Placed out of flow at a size of fixed points: its parent takes
-        // nothing from its content, whatever its parent's layout (the
-        // cells of a table, rows of a list placed by their offsets).
-        if n.last.is_some()
-            && style.position == taffy::Position::Absolute
-            && style.display != Display::None
-            && fixed(style.size.width)
-            && fixed(style.size.height)
-        {
+        if style.display == Display::None || style.aspect_ratio.is_some() {
+            return false;
+        }
+        let Some(parent) = self.layout_parent(node) else {
+            // Layout root (`ROOT`, `Screen`, `Modal`, `Overlay`, `Cell`, etc.):
+            // definite on each axis when its own size is fixed points, or a
+            // percentage against definite available space from its root layout.
+            let def_w = matches!(input.available_space.width, AvailableSpace::Definite(_));
+            let def_h = matches!(input.available_space.height, AvailableSpace::Definite(_));
+            return is_definite_dim(style.size.width.into_raw(), def_w)
+                && is_definite_dim(style.size.height.into_raw(), def_h)
+                && is_non_intrinsic_bound(style.min_size.width.into_raw(), def_w)
+                && is_non_intrinsic_bound(style.min_size.height.into_raw(), def_h)
+                && is_non_intrinsic_bound(style.max_size.width.into_raw(), def_w)
+                && is_non_intrinsic_bound(style.max_size.height.into_raw(), def_h);
+        };
+        // Out of flow (`position: absolute` or `fixed`): does not participate
+        // in its containing block's intrinsic sizing.
+        if style.position.is_out_of_flow() {
+            return is_definite_oof(style);
+        }
+        // In flow: require `position: relative` so `node` is a containing block
+        // for any `position: absolute` descendants (`position: static` would
+        // trap dirty marks of absolute descendants laid out by an ancestor).
+        if style.position != taffy::Position::Relative {
+            return false;
+        }
+        let parent_style = &self.nodes[key(parent)].style;
+        if parent_style.display != Display::Flex {
+            return false;
+        }
+        // Fast path 1: fixed points both ways without walking ancestors.
+        if is_definite_in_flex(style, parent_style, false) {
             return true;
         }
-        n.last.is_some()
-            && parent.display == Display::Flex
-            && style.display != Display::None
-            && fixed(style.size.width)
-            && fixed(style.size.height)
-            && style.flex_shrink == 0.0
-            && style.flex_basis == taffy::Dimension::auto()
-            && n.aligned == Aligned::Edges
+        // Fast path 2: cannot be definite even with a definite parent.
+        if !is_definite_in_flex(style, parent_style, true) {
+            return false;
+        }
+        self.has_definite_box(parent, depth - 1)
     }
 
     /// What measures the leaf `node` changed (its text, say): whether it
@@ -1070,11 +1124,13 @@ impl<C> LayoutTree<C> {
     }
 
     /// Lays out the boundaries a change inside made dirty, each with what
-    /// its parent gave it last time; one that gives back what it gave
-    /// before (its size, overflow, baselines, margins) leaves its parent's
-    /// layout standing, another dirties its parent, as a change of its own
-    /// would. Returns the tags of those laid out on their own: their
-    /// subtrees' frames are new, nothing else's is.
+    /// its parent gave it last time; one whose parent-visible output stands
+    /// ([`boundary_output_stands`]: size, baselines, margins, and any
+    /// propagated scrollable overflow) updates its own `scrollable_overflow_rect`
+    /// and leaves its parent's layout standing, another dirties its parent, as
+    /// a change of its own would. Returns the tags of those laid out on their
+    /// own: their subtrees' frames (and scroll content sizes) are new, nothing
+    /// else's is.
     pub(crate) fn relayout_boundaries<M>(&mut self, measure: M) -> Vec<u32>
     where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
@@ -1101,7 +1157,17 @@ impl<C> LayoutTree<C> {
             }
             let (input, before) = view.tree.nodes[key(node)].last.clone().expect("laid out");
             let after = view.compute_child_layout(node, input, None);
-            if after == before {
+            if boundary_output_stands(&before, &after, &input, &view.tree.nodes[key(node)].style) {
+                if view.tree.nodes[key(node)]
+                    .unrounded
+                    .scrollable_overflow_rect
+                    != after.scrollable_overflow_rect
+                {
+                    view.tree.nodes[key(node)]
+                        .unrounded
+                        .scrollable_overflow_rect = after.scrollable_overflow_rect;
+                    view.tree.mark_stale(node);
+                }
                 relaid.extend(view.tree.nodes[key(node)].tag);
             } else if let Some(parent) = parent {
                 view.tree.mark_dirty(parent);
@@ -1354,6 +1420,199 @@ fn answers_alike(
             && o.bottom() + border.top <= size.height
     };
     inside(was.scrollable_overflow_rect) && inside(now.scrollable_overflow_rect)
+}
+
+/// Maximum ancestor hops [`LayoutTree::has_definite_box`] walks when resolving
+/// percentage, `flex-1` or stretched sizes against definite ancestors.
+const MAX_DEFINITE_DEPTH: usize = 64;
+
+fn is_length(v: taffy::CompactLength) -> bool {
+    v.tag() == taffy::CompactLength::LENGTH_TAG
+}
+
+fn is_percent(v: taffy::CompactLength) -> bool {
+    v.tag() == taffy::CompactLength::PERCENT_TAG
+}
+
+fn is_auto(v: taffy::CompactLength) -> bool {
+    v.tag() == taffy::CompactLength::AUTO_TAG
+}
+
+fn is_definite_dim(v: taffy::CompactLength, parent_definite: bool) -> bool {
+    is_length(v) || (is_percent(v) && parent_definite)
+}
+
+fn is_non_intrinsic_bound(v: taffy::CompactLength, parent_definite: bool) -> bool {
+    is_auto(v) || is_definite_dim(v, parent_definite)
+}
+
+fn is_stretch(align: taffy::AlignItems) -> bool {
+    matches!(
+        align.keyword(),
+        taffy::AlignItemsKeyword::Stretch | taffy::AlignItemsKeyword::Normal
+    )
+}
+
+/// Whether an out-of-flow node (`position: absolute` or `fixed`) has a
+/// definite border-box size on both axes against its containing block.
+fn is_definite_oof(style: &Style) -> bool {
+    let w = style.size.width.into_raw();
+    let h = style.size.height.into_raw();
+    let x_def = is_definite_dim(w, true)
+        || (is_auto(w)
+            && is_definite_dim(style.inset.left.into_raw(), true)
+            && is_definite_dim(style.inset.right.into_raw(), true));
+    let y_def = is_definite_dim(h, true)
+        || (is_auto(h)
+            && is_definite_dim(style.inset.top.into_raw(), true)
+            && is_definite_dim(style.inset.bottom.into_raw(), true));
+    x_def
+        && y_def
+        && is_non_intrinsic_bound(style.min_size.width.into_raw(), true)
+        && is_non_intrinsic_bound(style.min_size.height.into_raw(), true)
+        && is_non_intrinsic_bound(style.max_size.width.into_raw(), true)
+        && is_non_intrinsic_bound(style.max_size.height.into_raw(), true)
+}
+
+/// Whether an in-flow flex item styled `style` inside a flex container styled
+/// `parent` has its size and flex contributions on both axes determined without
+/// reading its descendants, given whether `parent` has a definite box on both
+/// axes (`parent_definite`).
+fn is_definite_in_flex(style: &Style, parent: &Style, parent_definite: bool) -> bool {
+    let vertical = matches!(
+        parent.flex_direction,
+        FlexDirection::Column | FlexDirection::ColumnReverse
+    );
+    let (size_main, size_cross) = if vertical {
+        (style.size.height.into_raw(), style.size.width.into_raw())
+    } else {
+        (style.size.width.into_raw(), style.size.height.into_raw())
+    };
+    let (min_main, min_cross) = if vertical {
+        (
+            style.min_size.height.into_raw(),
+            style.min_size.width.into_raw(),
+        )
+    } else {
+        (
+            style.min_size.width.into_raw(),
+            style.min_size.height.into_raw(),
+        )
+    };
+    let (max_main, max_cross) = if vertical {
+        (
+            style.max_size.height.into_raw(),
+            style.max_size.width.into_raw(),
+        )
+    } else {
+        (
+            style.max_size.width.into_raw(),
+            style.max_size.height.into_raw(),
+        )
+    };
+    let overflow_main = if vertical {
+        style.overflow.y
+    } else {
+        style.overflow.x
+    };
+    let basis = style.flex_basis.into_raw();
+
+    // Main axis: flex base size, min-size (CSS Flexbox §4.5 automatic minimum
+    // size), and max-size must not read the item's descendants.
+    let basis_ok = if is_auto(basis) {
+        is_definite_dim(size_main, parent_definite)
+    } else {
+        // A non-auto basis (e.g. `flex-1`'s `0` or a percentage basis) is safe
+        // when the parent's own box is definite, so the parent is never
+        // measured under `MaxContent`/`MinContent` where `flex-grow`/`shrink`
+        // would inspect content sizes.
+        parent_definite && is_definite_dim(basis, true)
+    };
+    if !basis_ok || !is_non_intrinsic_bound(max_main, parent_definite) {
+        return false;
+    }
+    let min_main_explicit = is_definite_dim(min_main, parent_definite)
+        || (is_auto(min_main)
+            && matches!(
+                overflow_main,
+                taffy::Overflow::Hidden | taffy::Overflow::Scroll
+            ));
+    // Under CSS Flexbox §4.5, automatic minimum size is capped at the specified
+    // main size (`flex_basis: auto` + definite `size_main`), so it cannot clamp
+    // an item that neither shrinks nor has a `max-size` below that size.
+    let min_main_unused = is_auto(min_main)
+        && style.flex_shrink == 0.0
+        && is_auto(max_main)
+        && is_auto(basis)
+        && is_definite_dim(size_main, parent_definite);
+    if !(min_main_explicit || min_main_unused) {
+        return false;
+    }
+
+    // Cross axis: definite length/percentage, or stretched in a single-line
+    // flex container with a definite cross size and non-auto cross margins.
+    if !is_non_intrinsic_bound(min_cross, parent_definite)
+        || !is_non_intrinsic_bound(max_cross, parent_definite)
+    {
+        return false;
+    }
+    if is_definite_dim(size_cross, parent_definite) {
+        return true;
+    }
+    let cross_margins_fixed = if vertical {
+        !is_auto(style.margin.left.into_raw()) && !is_auto(style.margin.right.into_raw())
+    } else {
+        !is_auto(style.margin.top.into_raw()) && !is_auto(style.margin.bottom.into_raw())
+    };
+    parent_definite
+        && parent.flex_wrap == FlexWrap::NoWrap
+        && is_auto(size_cross)
+        && is_stretch(style.align_self.unwrap_or(parent.align_items))
+        && cross_margins_fixed
+}
+
+/// Whether a boundary that gave `was` to its parent's last full layout and now
+/// gives `now` leaves its parent's layout standing: every field its parent reads
+/// matches, and on each axis where its overflow propagates (`Overflow::Visible`),
+/// its scrollable overflow either did not change or stayed inside its border box
+/// both times.
+fn boundary_output_stands(
+    was: &LayoutOutput,
+    now: &LayoutOutput,
+    input: &LayoutInput,
+    style: &Style,
+) -> bool {
+    if was == now {
+        return true;
+    }
+    let mut same = now.clone();
+    same.scrollable_overflow_rect = was.scrollable_overflow_rect;
+    if same != *was {
+        return false;
+    }
+    let was_o = was.scrollable_overflow_rect;
+    let now_o = now.scrollable_overflow_rect;
+    if was_o.is_reversed() != now_o.is_reversed() {
+        return false;
+    }
+    use taffy::ResolveOrZero as _;
+    let border = style
+        .border
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let size = now.size;
+    let x_stands = style.overflow.x != taffy::Overflow::Visible
+        || (was_o.left() == now_o.left() && was_o.right() == now_o.right())
+        || (was_o.left() + border.left >= 0.0
+            && was_o.right() + border.left <= size.width
+            && now_o.left() + border.left >= 0.0
+            && now_o.right() + border.left <= size.width);
+    let y_stands = style.overflow.y != taffy::Overflow::Visible
+        || (was_o.top() == now_o.top() && was_o.bottom() == now_o.bottom())
+        || (was_o.top() + border.top >= 0.0
+            && was_o.bottom() + border.top <= size.height
+            && now_o.top() + border.top >= 0.0
+            && now_o.bottom() + border.top <= size.height);
+    x_stands && y_stands
 }
 
 /// Whether `style` is a view's that nothing styles: React Native's
