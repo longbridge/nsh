@@ -13,10 +13,14 @@ use nsh_core::{
     Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, FontSmoothing,
     Point, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
 };
-use nsh_platform_apple::core_text::{
-    background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
-    run_visual_span, slant_fallbacks, strikethrough_key, stroke_decoration, truncated_line_growth,
-    underline_key, with_weights,
+use nsh_platform_apple::{
+    core_text::{
+        background_key, decoration_key, ellipsis_key, ends_paragraph, flush_factor, italic,
+        italic_face, line_ends_paragraph, reaches_past, run_visual_span, slant_fallbacks,
+        starts_rtl, strikethrough_key, stroke_decoration, truncated_line_growth, underline_key,
+        with_weights,
+    },
+    generations::Generations,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -40,7 +44,6 @@ use objc2_core_text::{
     kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
     kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
 };
-use rustc_hash::FxHashMap;
 
 mod raster;
 
@@ -59,35 +62,31 @@ type FontKey = (
     nsh_core::FontFeatureSettings,
 );
 
-/// Caches fonts. Bounded: an app animating `fontSize` would otherwise grow
-/// it without limit.
+/// Caches fonts, two generations of 64 ([`Generations`]): an app animating
+/// `fontSize` would otherwise grow it without limit, and clearing it when
+/// full would make the fonts every other text uses again.
 #[derive(Default)]
 struct FontCache {
-    fonts: RefCell<FxHashMap<FontKey, CFRetained<CTFont>>>,
+    fonts: RefCell<Generations<FontKey, CFRetained<CTFont>, 64>>,
 }
 
 impl FontCache {
-    const MAX: usize = 64;
-
-    fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
-        let key = (
+    /// The key of `style`'s font.
+    fn key(style: &ResolvedTextStyle) -> FontKey {
+        (
             style.font_size.0.to_bits(),
             style.font_weight,
             style.font_family,
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
-        );
-        let mut fonts = self.fonts.borrow_mut();
-        if let Some(font) = fonts.get(&key) {
-            return font.clone();
-        }
-        if fonts.len() >= Self::MAX {
-            fonts.clear();
-        }
-        let font = make_font(style);
-        fonts.insert(key, font.clone());
-        font
+        )
+    }
+
+    fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
+        self.fonts
+            .borrow_mut()
+            .get_or_insert_with(Self::key(style), || make_font(style))
     }
 
     fn clear(&self) {
@@ -980,23 +979,14 @@ fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
 /// so texts on any thread may share one. Bounded like [`FontCache`].
 #[derive(Default)]
 struct ParagraphStyles {
-    styles: RefCell<FxHashMap<ParagraphKey, CFRetained<CTParagraphStyle>>>,
+    styles: RefCell<Generations<ParagraphKey, CFRetained<CTParagraphStyle>, 64>>,
 }
 
 impl ParagraphStyles {
-    const MAX: usize = 64;
-
     fn get(&self, key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
-        let mut styles = self.styles.borrow_mut();
-        if let Some(style) = styles.get(&key) {
-            return style.clone();
-        }
-        if styles.len() >= Self::MAX {
-            styles.clear();
-        }
-        let style = paragraph_style(key);
-        styles.insert(key, style.clone());
-        style
+        self.styles
+            .borrow_mut()
+            .get_or_insert_with(key, || paragraph_style(key))
     }
 }
 
@@ -1205,13 +1195,6 @@ impl Prepared {
     }
 }
 
-/// Whether a UTF-16 unit ends a paragraph (bidi class B: `\n`, `\r`,
-/// U+2029, ...; all in the BMP, so one unit each).
-fn ends_paragraph(unit: u16) -> bool {
-    char::from_u32(unit.into())
-        .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
-}
-
 /// The paragraph of a text `len` UTF-16 units long, read a unit at a time
 /// by `unit`, that holds `at`: from after the paragraph separator before
 /// it to the next separator (not included) or the text's end.
@@ -1372,15 +1355,6 @@ fn prepare_options(
             && text.writing_direction != Some(true)
             && !text.text.chars().any(starts_rtl),
     }
-}
-
-/// A strong right-to-left character (Hebrew, Arabic and the scripts near
-/// them), or one in a block that may hold one: a paragraph it starts lays
-/// out right to left.
-fn starts_rtl(c: char) -> bool {
-    matches!(c as u32,
-        0x0590..=0x08FF | 0x200F | 0x202B | 0x202E | 0x2067 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
-            | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
 }
 
 impl TextEngine for CoreTextEngine {
@@ -2596,18 +2570,6 @@ impl<'a> LineBox<'a> {
 /// The lines of `layout` in its content box.
 fn line_boxes(layout: &CoreTextLayout) -> impl Iterator<Item = LineBox<'_>> {
     layout.lines.iter().map(|l| LineBox::of(layout, l))
-}
-
-/// Whether the characters `range` of `string` end with a paragraph
-/// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
-/// its paragraph).
-fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
-    let end = range.location + range.length;
-    end > range.location.max(0)
-        && string.string().is_some_and(|chars| {
-            // SAFETY: an index within the string.
-            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
-        })
 }
 
 /// How many UTF-16 units of a hard line break (`\n`, `\r\n`, ...) end the
@@ -6543,5 +6505,78 @@ mod frame_measure {
         // Left-aligned text not cut by `numberOfLines` takes the measured
         // frame.
         assert!(reused * 5 > cases * 3, "{reused} of {} boxes", cases * 3);
+    }
+}
+
+#[cfg(test)]
+mod font_cache {
+    use std::time::Instant;
+
+    use rustc_hash::FxHashMap;
+
+    use super::*;
+
+    /// Fonts asked for every frame beside one whose `fontSize` animates (a
+    /// new font every frame), through a cache cleared when full (as it was)
+    /// and through two generations (as it is): how many fonts each makes,
+    /// and in how long.
+    ///
+    /// `cargo test --release -p nsh-platform-macos --lib bench_font_cache -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_font_cache_with_an_animated_font_size() {
+        let steady: Vec<ResolvedTextStyle> = (0..24)
+            .map(|i| ResolvedTextStyle {
+                font_size: Points(10.0 + i as f32),
+                font_weight: if i % 2 == 0 { 400 } else { 700 },
+                ..Default::default()
+            })
+            .collect();
+        let frames: u32 = 2000;
+        let animated = |frame: u32| ResolvedTextStyle {
+            font_size: Points(40.0 + frame as f32 * 0.01),
+            ..Default::default()
+        };
+
+        let start = Instant::now();
+        let mut cleared: FxHashMap<FontKey, CFRetained<CTFont>> = FxHashMap::default();
+        let mut cleared_made = 0;
+        for frame in 0..frames {
+            let moving = animated(frame);
+            for style in steady.iter().chain(std::iter::once(&moving)) {
+                let key = FontCache::key(style);
+                if !cleared.contains_key(&key) {
+                    if cleared.len() >= 64 {
+                        cleared.clear();
+                    }
+                    cleared.insert(key, make_font(style));
+                    cleared_made += 1;
+                }
+                std::hint::black_box(&cleared[&key]);
+            }
+        }
+        let cleared_time = start.elapsed();
+
+        let start = Instant::now();
+        let mut generations: Generations<FontKey, CFRetained<CTFont>, 64> = Generations::default();
+        let mut generations_made = 0;
+        for frame in 0..frames {
+            let moving = animated(frame);
+            for style in steady.iter().chain(std::iter::once(&moving)) {
+                std::hint::black_box(generations.get_or_insert_with(FontCache::key(style), || {
+                    generations_made += 1;
+                    make_font(style)
+                }));
+            }
+        }
+        let generations_time = start.elapsed();
+
+        println!(
+            "{frames} frames of {} steady fonts and an animated size: cleared when full, \
+             {cleared_made} fonts made in {cleared_time:?}; two generations, \
+             {generations_made} made in {generations_time:?}",
+            steady.len()
+        );
+        assert!(generations_made < cleared_made);
     }
 }

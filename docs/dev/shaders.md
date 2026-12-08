@@ -221,9 +221,10 @@ each platform that draws them does it; the others ignore `MountItem::ShaderTrans
 macOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (`NshView::changed`, `moved`, `redraw_rect`, a scroll view's offset), at most once
 per frame, and only those its program reads (`ShaderState::reads_children`: a screen effect that never calls
-`sample_content` does not picture the surface again when a view in it moves); a transition pictures its children (or its
-running frame) as its `from` when it starts and takes `to` again as its children change. Each picture draws into a
-bitmap context it keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
+`sample_content` does not picture the surface again when a view in it moves; one already due, like an overlay's `Mark`
+already set, takes no walk up from the view that changed); a transition pictures its children (or its running frame) as
+its `from` when it starts and takes `to` again as its children change. Each picture draws into a bitmap context it
+keeps (`Canvas`), made again only when its size changes. A page's or a dialog's overlay (`NavOverlay`)
 pictures both sides on its first display frame; its live side (the upper one coming, the lower going) again on the next
 three, while AppKit lays out and draws what navigation just showed, and after that only when a view under its host
 changed (`Mark`, set by `ui_changed`, which looks only at the surface the changed view is in). Its run is the shader's
@@ -245,9 +246,10 @@ leaves the change to its own `animation`.
 iOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
 the platform changed a view in them (animated values, scrolling, image loads), at most once per frame, and only those
 its program reads (`reads_children`: a screen effect that never calls `sample_content` does not picture the root again
-when a view in it changes); a transition pictures its children (or its running frame) as its `from` when it starts
-and takes `to` again as its children change. Each picture draws into a bitmap context it keeps (`Canvas`), made again
-only when its size changes. `renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
+pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
+Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
+`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
