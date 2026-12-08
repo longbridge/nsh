@@ -503,7 +503,9 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
-  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. The threaded
+  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. It goes round
+  four times at most, and each round handles only what was queued when it began, then turns: input that keeps
+  coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses

@@ -2704,10 +2704,15 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // Bounded: messages sent while handling (a task waking another)
         // are handled in the same call, a loop that never settles is not.
+        // A round handles what was queued when it began, then turns: what
+        // comes meanwhile (input that keeps coming, a listener that sends
+        // more) waits for the next round, so it cannot hold off the
+        // timers and the commit.
         for _ in 0..4 {
             with_autorelease_pool(|| {
                 let started = self.driver.state.perf.is_some().then(Instant::now);
-                while let Ok(message) = self.rx.try_recv() {
+                let queued = self.rx.len();
+                for message in self.rx.try_iter().take(queued) {
                     self.driver.handle(message, &self.rx);
                 }
                 self.driver.turn();
@@ -4084,7 +4089,8 @@ impl Net {
         self.tasks = tasks;
         let Some(script) = script else { return };
         script.take_network(&mut self.queue);
-        for (id, op) in std::mem::take(&mut self.queue.ops) {
+        let mut ops = std::mem::take(&mut self.queue.ops);
+        for (id, op) in ops.drain(..) {
             let who = Requester::Js(id);
             match op {
                 FetchOp::Start(request) => {
@@ -4110,6 +4116,8 @@ impl Net {
                 FetchOp::Cancel => self.cancel(who),
             }
         }
+        // Its capacity serves the next pump's ops.
+        self.queue.ops = ops;
     }
 
     /// Aborts `who`'s request.
@@ -4495,7 +4503,10 @@ impl<M: TextEngine> State<M> {
             return;
         }
         self.mouse_moved = Some(nsh_core::time::now());
-        for (id, payload) in std::mem::take(&mut self.mouse_moves) {
+        // Drained in place, its capacity kept for the next frame's moves:
+        // only input (`handle`) queues one, never their listeners.
+        let mut moves = std::mem::take(&mut self.mouse_moves);
+        for (id, payload) in moves.drain(..) {
             if self
                 .core
                 .component_event(id, EventKind::MouseMove, &payload)
@@ -4506,6 +4517,7 @@ impl<M: TextEngine> State<M> {
                 script.dispatch_event(id, EventKind::MouseMove, &payload);
             }
         }
+        self.mouse_moves = moves;
     }
 
     /// When a throttled `onScroll` is due.
@@ -4707,7 +4719,9 @@ impl<M: TextEngine> State<M> {
     }
 
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
-        let start = Instant::now();
+        // Timed for the performance monitor and the trace only. The paced
+        // binds below keep their own clock: it bounds them.
+        let start = (self.perf.is_some() || self.trace).then(Instant::now);
         let mut merged: Option<MountBatch> = None;
         let mut commits = 0;
         let mut op_count = 0;
@@ -4725,7 +4739,7 @@ impl<M: TextEngine> State<M> {
         }
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
-            let js_start = Instant::now();
+            let js_start = start.is_some().then(Instant::now);
             // Without JS, lists bind nowhere (Rust components' lists bind in
             // the core).
             let binds = self.binds.drain(..);
@@ -4769,7 +4783,9 @@ impl<M: TextEngine> State<M> {
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
-            js += js_start.elapsed();
+            if let Some(js_start) = js_start {
+                js += js_start.elapsed();
+            }
             op_count += self.ops.len();
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
@@ -4866,13 +4882,19 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
-        if self.perf.is_some() && (op_count > 0 || merged.is_some()) {
+        if let Some(start) = start
+            && self.perf.is_some()
+            && (op_count > 0 || merged.is_some())
+        {
             let c = &mut self.perf_commit;
             c.layout += start.elapsed().saturating_sub(js);
             c.ops += op_count as u32;
             c.items += merged.as_ref().map_or(0, |b| b.items.len() as u32);
         }
-        if self.trace && (op_count > 0 || merged.is_some()) {
+        if let Some(start) = start
+            && self.trace
+            && (op_count > 0 || merged.is_some())
+        {
             log::info!(
                 target: "nsh::perf",
                 "commit: {op_count} ops, {}µs (list js {}µs), {} mount items, {} nodes",
