@@ -468,7 +468,7 @@ impl SurfacePicture {
     }
 
     /// Materializes an independent `CGImage` copy of this surface for
-    /// secondary consumers (filters, canvas, menu icons, tint masks).
+    /// secondary consumers (filters, canvas, menu icons).
     fn to_cg_image(&self) -> Option<CFRetained<CGImage>> {
         let width = self.surface.width();
         let height = self.surface.height();
@@ -3150,8 +3150,9 @@ mod tests {
         let icon_img = picture.cg_image().unwrap();
         assert_eq!(CGImage::width(Some(&icon_img)), 16);
 
-        // Tint mask test (CALayer.mask.contents = CGImage materialized from IOSurface):
-        // paints solid green where image alpha=255 and clear where alpha=0.
+        // Tint mask test (CALayer.mask.contents = the picture's own IOSurface, as
+        // `Decor::show_contents` sets it): paints solid green where image
+        // alpha=255 and clear where alpha=0.
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(16.0, 16.0));
         let tint_layer = CALayer::new();
         tint_layer.setFrame(rect);
@@ -3159,8 +3160,9 @@ mod tests {
             .setBackgroundColor(crate::decor::cg_color(nsh_core::Color(0x00ff_00ff)).as_deref());
         let mask = CALayer::new();
         mask.setFrame(rect);
-        let mask_obj = crate::decor::image_object(&picture.cg_image().unwrap());
-        // SAFETY: CGImage is a valid mask contents object.
+        assert!(picture.is_surface());
+        let mask_obj = picture.contents_object();
+        // SAFETY: an IOSurface is a valid mask contents object.
         unsafe { mask.setContents(Some(&mask_obj)) };
         // SAFETY: fresh mask layer owned by tint_layer.
         unsafe { tint_layer.setMask(Some(&mask)) };

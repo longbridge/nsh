@@ -73,8 +73,8 @@
   single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
   reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
   filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
-  Animation's display copy, a conservative estimate, not a process footprint cap); secondary consumers (filters, canvas,
-  menu icons, tint masks) materialize a `CGImage` on demand;
+  Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
+  secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
   grows; it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the

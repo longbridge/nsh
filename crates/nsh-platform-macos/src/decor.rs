@@ -238,24 +238,19 @@ impl Decor {
     /// Puts the image into the picture layer, or into the tint mask.
     fn show_contents(&self) {
         let Some(layer) = &self.picture else { return };
-        let (target, for_mask) = match &self.tint {
+        let target = match &self.tint {
             Some((_, tint)) => {
                 // SAFETY: clearing the contents.
                 unsafe { layer.setContents(None) };
                 match tint.mask() {
-                    Some(mask) => (mask, true),
+                    Some(mask) => mask,
                     None => return,
                 }
             }
-            None => (layer.clone(), false),
+            None => layer.clone(),
         };
-        let contents = self.contents.as_ref().and_then(|(d, _)| {
-            if for_mask {
-                d.cg_image().map(|img| image_object(&img))
-            } else {
-                Some(d.contents_object())
-            }
-        });
+        // The mask shares the picture's own store too: no per-view copy.
+        let contents = self.contents.as_ref().map(|(d, _)| d.contents_object());
         // SAFETY: a CGImage or IOSurface is a valid `contents` object.
         unsafe { target.setContents(contents.as_deref()) };
     }
