@@ -86,7 +86,7 @@ pub(crate) enum Platform {
 }
 
 impl Platform {
-    fn dir(self) -> &'static str {
+    pub(crate) fn dir(self) -> &'static str {
         match self {
             Platform::IphoneOs => "ios/iphoneos",
             Platform::IphoneSimulator => "ios/iphonesimulator",

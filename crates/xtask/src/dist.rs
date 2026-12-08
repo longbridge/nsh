@@ -10,6 +10,7 @@
 //! dist/nsh/runtime/linux/{nsh-linux-host,nsh-linux-app}        development host, packaged app runner
 //! dist/nsh/runtime/linux/nsh-linux-app.link/                   the runner's link kit (x86_64), linker/ its linker
 //! dist/nsh/runtime/windows/{nsh-windows-host,nsh-windows-app}.exe  development host, packaged app runner
+//! dist/nsh/runtime/windows/dxcompiler.dll                     the DirectX Shader Compiler (shader views)
 //! dist/nsh/runtime/windows/nsh-windows-app.link/               the runner's link kit (x86_64), bin/ld.lld.exe its linker
 //! dist/nsh/runtime/gpui/nsh-gpui-host[.exe]                   development host (GPUI; apps embed it, never package it)
 //! dist/nsh/runtime/tui/nsh-tui-host[.exe]                     development host (the terminal, `nsh run --target tui`)
@@ -149,6 +150,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
             &out.join("runtime/windows").join(exe(package)),
         )?;
         windows_runner(&root, &release, &out.join("runtime/windows"))?;
+        dxc(&release, &out.join("runtime/windows"))?;
     }
 
     // GPUI is the backend for embedding in GPUI apps: its development
@@ -860,6 +862,85 @@ fn copy_executable(from: &Path, to: &Path) -> anyhow::Result<()> {
         term::run(Command::new("strip").arg("--strip-all").arg(to))?;
     }
     Ok(())
+}
+
+/// The DirectX Shader Compiler release `dxc` puts in the Windows runtime.
+const DXC_URL: &str = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip";
+/// The SHA-256 of [`DXC_URL`].
+const DXC_SHA256: &str = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113";
+
+/// `dxcompiler.dll` and its licences, into the Windows runtime: wgpu takes
+/// a `dxcompiler.dll` next to the executable over Windows' own FXC, which
+/// compiles a shader's pipeline about ten times slower (seconds for a
+/// large one, #4763). The development host loads it from there; `nsh
+/// package` copies it next to an app that keeps the `shader` feature.
+fn dxc(release: &Path, runtime: &Path) -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    let step = term::Step::start("adding the DirectX Shader Compiler");
+    let zip = release
+        .join("dxc")
+        .join(DXC_URL.rsplit('/').next().unwrap_or("dxc.zip"));
+    let current =
+        fs::read(&zip).is_ok_and(|bytes| hex(&sha2::Sha256::digest(&bytes)) == DXC_SHA256);
+    if !current {
+        if let Some(dir) = zip.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // curl.exe comes with Windows 10 and later.
+        term::run(
+            Command::new("curl")
+                .args([
+                    "--fail",
+                    "--location",
+                    "--silent",
+                    "--show-error",
+                    "--output",
+                ])
+                .arg(&zip)
+                .arg(DXC_URL),
+        )
+        .context("download the DirectX Shader Compiler")?;
+        let got = hex(&sha2::Sha256::digest(fs::read(&zip)?));
+        anyhow::ensure!(
+            got == DXC_SHA256,
+            "{DXC_URL} has SHA-256 {got}, not {DXC_SHA256}"
+        );
+    }
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let wanted = [
+        (format!("bin/{arch}/dxcompiler.dll"), "dxcompiler.dll"),
+        ("LICENSE-LLVM.txt".to_owned(), "dxcompiler.LICENSE-LLVM.txt"),
+        ("LICENCE-MIT.txt".to_owned(), "dxcompiler.LICENSE-MIT.txt"),
+        ("LICENSE-MS.txt".to_owned(), "dxcompiler.LICENSE-MS.txt"),
+    ];
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip)?)?;
+    let mut found = 0;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        // The release's names use `\` as the separator.
+        let name = file.name()?.replace('\\', "/");
+        let Some((_, to)) = wanted.iter().find(|(entry, _)| *entry == name) else {
+            continue;
+        };
+        let mut out = fs::File::create(runtime.join(to))?;
+        std::io::copy(&mut file, &mut out)?;
+        found += 1;
+    }
+    anyhow::ensure!(
+        found == wanted.len(),
+        "{} lacks files nsh ships from it",
+        zip.display()
+    );
+    step.done("added the DirectX Shader Compiler (dxcompiler.dll)");
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub(crate) fn copy(from: &Path, to: &Path) -> anyhow::Result<()> {
