@@ -137,6 +137,16 @@ final class Native {
 
     static native void destroy(long handle);
 
+    /**
+     * A handle of its own to the surface of {@code handle} (0 for 0), for work off the UI thread that may outlive
+     * {@link NshView#destroy}: the work passes it where it would pass the view's handle, and gives it back with
+     * {@link #release} after its last use, never with {@link #destroy}. Taken on the UI thread, where destroy runs.
+     */
+    static native long retain(long handle);
+
+    /** Gives back a handle from {@link #retain} (0: none), once, after its last use. Any thread. */
+    static native void release(long handle);
+
     /** What loaded apps are granted at most (capabilities JSON; null: no ceiling); false if invalid. */
     static native boolean setGranted(long handle, String capabilities);
 
