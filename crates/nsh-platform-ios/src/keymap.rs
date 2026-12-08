@@ -461,7 +461,10 @@ mod tests {
         assert_eq!(keystroke_of(89, "1", none), parse("1"));
         assert_eq!(keystroke_of(88, "\r", none), parse("enter"));
         assert_eq!(keystroke_of(45, "-", none), parse("minus"));
-        let shift = Modifiers { shift: true, ..none };
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
         assert_eq!(keystroke_of(46, "=", shift), parse("shift+="));
     }
 
