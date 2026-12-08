@@ -1440,8 +1440,22 @@ fn trusted_directory(path: Option<std::path::PathBuf>) -> Option<std::path::Path
 
 /// Native hosts choose these anchors before any application JavaScript runs
 /// (the VM's `fs/promises` and the core's media files read under them).
-fn bundle_system_paths(bundle: &Bundle) -> nsh_core::access::TrustedPaths {
-    system_paths(bundle.system_paths.clone(), !bundle.policy.harden)
+fn bundle_system_paths(config: &EngineConfig, bundle: &Bundle) -> nsh_core::access::TrustedPaths {
+    let mut paths = system_paths(bundle.system_paths.clone(), !bundle.policy.harden);
+    paths.cache_dir = app_cache_dir(config);
+    paths
+}
+
+/// The app's cache directory, as [`nsh_core::cache_dir`] reports it, for
+/// `${cacheDir}`; `None` on the web and with disk caching off.
+fn app_cache_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return config.cache.app_dir(config.app.app_id());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = config;
+        None
+    }
 }
 
 /// `paths` with the anchors checked and the home directory filled in; in
@@ -1544,7 +1558,7 @@ fn app_context(config: &EngineConfig) -> EngineContext {
     {
         let mut dirs = nsh_core::element::AppDirs::default();
         dirs.data_dir = data_dir(config);
-        dirs.cache_dir = config.cache.app_dir(config.app.app_id());
+        dirs.cache_dir = app_cache_dir(config);
         config.context.clone().with(dirs)
     }
     #[cfg(target_arch = "wasm32")]
@@ -3076,7 +3090,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         asset_base: config.assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
-                        paths: bundle_system_paths(bundle),
+                        paths: bundle_system_paths(&config, bundle),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
                         }),
@@ -5473,13 +5487,17 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
         App::Js(bundle) => nsh_core::access::MediaFiles::new(
             access,
             data_dir(config).as_deref(),
-            &bundle_system_paths(bundle),
+            &bundle_system_paths(config, bundle),
             nsh_core::access::native_files(config.environment.os),
         ),
         App::Rust(root) if root.capabilities_ref().is_some() => nsh_core::access::MediaFiles::new(
             access,
             data_dir(config).as_deref(),
-            &system_paths(nsh_core::access::TrustedPaths::default(), false),
+            &{
+                let mut paths = system_paths(nsh_core::access::TrustedPaths::default(), false);
+                paths.cache_dir = app_cache_dir(config);
+                paths
+            },
             nsh_core::access::native_files(config.environment.os),
         ),
         App::Rust(_) => nsh_core::access::MediaFiles::default(),
