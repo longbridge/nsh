@@ -278,12 +278,12 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
         if !super::Owner::current_or_detached().is_live() {
             return (r.f)(&value);
         }
-        let content = {
+        let (content, root) = {
             let mut made = r.made.borrow_mut();
             match made.get_mut(&key) {
                 Some(m) if m.value == value && m.root.is_live() => {
                     m.uses += 1;
-                    m.content
+                    (m.content, m.root)
                 }
                 _ => {
                     // Made outside the borrow: the closure may render
@@ -311,7 +311,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     if let Some(replaced) = replaced {
                         replaced.root.dispose();
                     }
-                    content
+                    (content, root)
                 }
             }
         };
@@ -328,7 +328,12 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                 UNPLACED.with(|u| u.borrow_mut().push((r, key)));
             }
         });
-        AnyElement(content.get().0)
+        let el = content.get().0;
+        // The content's components and regions are made under the
+        // placement, after the closure ran: they see what it provided only
+        // if the placement does, as when the closure ran under it.
+        super::reactive::provide_context_of(&content, root);
+        AnyElement(el)
     }
 
     /// `el` (a view with no children of its own) holding what the renderer
