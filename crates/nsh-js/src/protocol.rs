@@ -181,6 +181,7 @@ pub(crate) fn decode_command<'js>(
         "injectJavaScript" => Command::InjectJavaScript(string(&arg)?),
         "postMessage" => Command::PostMessage(string(&arg)?),
         "insertText" => Command::InsertText(string(&arg)?),
+        "commitComposition" => Command::CommitComposition,
         "sendInput" => match web_input(&arg) {
             Some(input) => Command::SendInput(input),
             None => return Ok(None),

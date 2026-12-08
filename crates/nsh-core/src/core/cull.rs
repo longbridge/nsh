@@ -34,6 +34,13 @@
 //! and those made ([`Column`]). What may move the content or make views
 //! elsewhere (an op, a layout, a frame set) raises `cull_epoch`, and the
 //! columns are found again.
+//!
+//! Culled views have frames as made ones do, which `onLayout` and
+//! `measure()` read, and keep them as made ones do while nothing in them is
+//! laid out anew and they move by whole device pixels
+//! ([`Core::cull_frames_in`]): a row that grows at the end of a long
+//! document (a reply streamed in) lays the column out again, not the
+//! frames of every row before it.
 
 use taffy::Position;
 
@@ -133,7 +140,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::sync_culled`] never comes back to).
     pub(super) fn never_culled(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.follow.is_some()
+        node.rare().follow.is_some()
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
@@ -150,7 +157,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
         use crate::{animation::AnimationProp, transform::TransformKind};
         let node = &self.nodes[key as usize];
-        if node.sticky.is_some() {
+        if node.rare().sticky.is_some() {
             return None;
         }
         let ops = node.view_style.transform.ops();
@@ -160,6 +167,7 @@ impl<M: TextEngine> Core<M> {
         let (mut x, mut y) = (0.0f32, 0.0f32);
         for (i, op) in ops.iter().enumerate() {
             let animated = node
+                .rare()
                 .animated
                 .iter()
                 .find(|(prop, _)| *prop == AnimationProp::Transform(i as u8))
@@ -215,11 +223,22 @@ impl<M: TextEngine> Core<M> {
     /// The frame of culled `key` and its subtree's, as
     /// [`Core::emit_frames_in`] gives made views theirs, with no mount
     /// items: what `onLayout`, `measure()` and [`Core::sync_culled`] read.
+    ///
+    /// A subtree whose frames stand ([`Core::frames_stand`]) is not walked
+    /// again: a row that grows at the end of a long document (a reply
+    /// streamed in) lays its column out again each time, and the culled
+    /// rows before it keep their frames.
     pub(super) fn cull_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
         let node = &mut self.nodes[key as usize];
         node.culled = true;
         let Some(layout) = node.layout else { return };
         let hidden = hidden || self.layout.displays_none(layout);
+        let ratio = self.frame_ratio();
+        if !hidden && self.frames_stand(key, layout, origin, ratio) {
+            self.nodes[key as usize].emitted = Some((origin, ratio));
+            return;
+        }
+        self.framing_culled();
         let unrounded = *self.layout.unrounded_layout(layout);
         // Placed in a containing block further up, as `emit_frames_in`
         // places it.
@@ -235,7 +254,6 @@ impl<M: TextEngine> Core<M> {
         } else {
             origin
         };
-        let ratio = self.frame_ratio();
         let frame = if hidden {
             Bounds::default()
         } else {
@@ -271,8 +289,6 @@ impl<M: TextEngine> Core<M> {
             frame
         };
         let node = &mut self.nodes[key as usize];
-        // Laid out again whenever it is made.
-        node.emitted = None;
         if node.frame != frame {
             node.frame = frame;
             self.cull_epoch += 1;
@@ -285,26 +301,32 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.layout.emitted(layout);
+        let mut escapes = escaping;
         let node = &self.nodes[key as usize];
-        if !node.kind.is_container() || node.kind == Kind::List {
-            return;
-        }
-        let inner = Origin::of(
-            taffy::Point {
-                x: containing.at.x + unrounded.location.x,
-                y: containing.at.y + unrounded.location.y,
-            },
-            unrounded.size,
-            ratio,
-        );
-        let children = std::mem::take(&mut self.nodes[key as usize].children);
-        for &child in &children {
-            let c = &self.nodes[child as usize];
-            if !c.is_layout_root() && !c.created {
-                self.cull_frames_in(child, hidden, inner);
+        if node.kind.is_container() && node.kind != Kind::List {
+            let inner = Origin::of(
+                taffy::Point {
+                    x: containing.at.x + unrounded.location.x,
+                    y: containing.at.y + unrounded.location.y,
+                },
+                unrounded.size,
+                ratio,
+            );
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            for &child in &children {
+                let c = &self.nodes[child as usize];
+                if !c.is_layout_root() && !c.created {
+                    self.cull_frames_in(child, hidden, inner);
+                    escapes |= self.nodes[child as usize].escapes;
+                }
             }
+            self.nodes[key as usize].children = children;
         }
-        self.nodes[key as usize].children = children;
+        let node = &mut self.nodes[key as usize];
+        node.escapes = escapes;
+        // Laid out again when it is shown, and when it is made
+        // (`Core::mount_state`).
+        node.emitted = (!hidden).then_some((origin, ratio));
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
@@ -383,6 +405,15 @@ impl<M: TextEngine> Core<M> {
             return (false, true);
         }
         let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
+        // In a subtree hidden with `display: none` (itself or a view around
+        // it), it shows none of its content: the subtree is laid out at zero
+        // frames, and its culled views would all count as empty, so as
+        // showing, and be made at once (thousands of them in a long list,
+        // given up again once it shows). What it culls waits, as it does
+        // far away; shown again, a relayout looks again.
+        if self.displays_none(scope) {
+            return (false, true);
+        }
         let (x, y) = scroll.offset;
         // Each reaches ahead of a scroll as far as its next frames take it.
         let ahead = scroll.lead(w, h, LEAD_STEPS);
@@ -558,9 +589,9 @@ impl<M: TextEngine> Core<M> {
             let plain = c.layout.is_some()
                 && !c.is_layout_root()
                 && !c.is_overlay()
-                && c.follow.is_none()
+                && c.rare().follow.is_none()
                 && !c.decoration
-                && c.sticky.is_none()
+                && c.rare().sticky.is_none()
                 && c.view_style.transform.ops().is_empty()
                 && f.origin.x.0.is_finite()
                 && t.is_finite()
@@ -703,7 +734,7 @@ impl<M: TextEngine> Core<M> {
         // out again for each row a scroll makes. Attachments are placed by
         // a final layout, laid out again with the rest.
         let attachments =
-            !cx.alignments.is_empty() || !self.nodes[key as usize].attached.is_empty();
+            !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
         let measure = super::leaf_measure(&self.text_engine, &mut self.measure_cache);
         if attachments || !self.layout.measures_as_before(layout, measure) {
             self.layout.mark_dirty(layout);
@@ -775,9 +806,9 @@ impl<M: TextEngine> Core<M> {
                     | Kind::List
                     | Kind::Stack
             ) || node.kind.is_root()
-                || node.component.is_some()
+                || node.rare().component.is_some()
                 // Its animation bindings go with its view.
-                || !node.animated.is_empty()
+                || !node.rare().animated.is_empty()
                 || node.states & live != 0
                 || node.layout.is_some() && self.never_culled(k)
                 || holders.contains(&k);
@@ -812,7 +843,7 @@ impl<M: TextEngine> Core<M> {
             node.created = false;
             node.culled = true;
             node.emitted = None;
-            node.overflow = None;
+            node.set_rare(None, |r| &mut r.overflow);
             let (id, layout, text) = (node.id, node.layout, node.kind == Kind::Text);
             self.mount.push(MountItem::Delete { id });
             if text
@@ -835,7 +866,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.placeholder = true;
-        self.placeholders.push((key, node.id));
+        self.placeholders.push((key, node.id, None));
         if let Some(layout) = node.layout {
             let mut style = self.layout.style(layout).clone();
             style.size.height = taffy::Dimension::length(PLACEHOLDER_HEIGHT);
@@ -843,30 +874,71 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Asks JS to render the row of placeholder `key` (once).
+    /// Asks JS (or the Rust `each` it stands in for) to render the row of
+    /// placeholder `key` (once).
     pub(super) fn ask_row(&mut self, key: Key) {
         let node = &mut self.nodes[key as usize];
         if !node.row_asked {
             node.row_asked = true;
-            self.asked_rows.push(node.id);
+            match self.rust_rows.remove(&node.id) {
+                Some(row) => self.rust_asked.push(row),
+                None => self.asked_rows.push(node.id),
+            }
         }
+    }
+
+    /// View `id`, new, stands in for a row of a Rust `each` that `row`
+    /// makes (`ElKind::RowPlaceholder`).
+    pub(super) fn row_placeholder(&mut self, id: crate::NodeId, row: std::rc::Rc<dyn Fn()>) {
+        match self.key(id) {
+            Ok(key) if self.nodes[key as usize].kind == Kind::View => {
+                self.placeholder(key);
+                self.rust_rows.insert(id, row);
+            }
+            // Not a view that can wait: its row is made now.
+            _ => self.rust_asked.push(row),
+        }
+    }
+
+    /// Makes the Rust rows asked for ([`Core::ask_row`]): their `each`s
+    /// queue them as patches, applied with the views'.
+    pub(super) fn make_rust_rows(&mut self) {
+        if self.rust_asked.is_empty() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rust_asked);
+        let _entered = self.components.runtime.enter();
+        crate::element::batch(|| {
+            for row in rows {
+                row();
+            }
+        });
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
     /// average (as lists estimate rows not measured); whether any changed
     /// (then laid out again).
+    ///
+    /// Rows that share the room their placeholders leave them (a row of
+    /// views that grow into it) are sized by them in turn: sized 8, the
+    /// placeholders leave their rows 7, and sized 7, 8. A placeholder that
+    /// would go back to the size it had before, without settling in
+    /// between, keeps the one it has, or it would be sized again at every
+    /// layout, and culling, which waits for placeholders to settle
+    /// (`Core::commit_round`), would never look.
     pub(super) fn size_placeholders(&mut self) -> bool {
         let mut sizes: Vec<(Key, Option<(f32, f32)>)> = Vec::new();
         let mut changed = false;
         let mut i = 0;
         while i < self.placeholders.len() {
-            let (key, id) = self.placeholders[i];
+            let (key, id, before) = self.placeholders[i];
             // Released (its key may be another node's now).
             if !self
                 .nodes
                 .get(key as usize)
                 .is_some_and(|n| n.id == id && n.placeholder)
             {
+                self.rust_rows.remove(&id);
                 self.placeholders.swap_remove(i);
                 continue;
             }
@@ -889,9 +961,18 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let style = self.layout.style(layout);
-            if near(style.size.width, width) && near(style.size.height, height) {
+            let settled = |size: taffy::Size<taffy::Dimension>| {
+                near(size.width, width) && near(size.height, height)
+            };
+            if settled(style.size) {
+                // Settled, it may go back for good later.
+                self.placeholders[i - 1].2 = None;
                 continue;
             }
+            if before.is_some_and(settled) {
+                continue;
+            }
+            self.placeholders[i - 1].2 = Some(style.size);
             let mut style = style.clone();
             style.size = taffy::Size {
                 width: taffy::Dimension::length(width),

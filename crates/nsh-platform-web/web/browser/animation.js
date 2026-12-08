@@ -137,7 +137,7 @@ export function createAnimation(invoke, live, wake, environment) {
         const spec = config && typeof config === "object" && base ? {...base,...config} : value;
         return composite({type:"motion",nodes:channels.map(channel=>idOf(motion[channel])),motion:spec,reduced},channels.map(channel=>motion[channel]));
       },
-      play(value,config) { return rejecting(() => this.animation(value,config).start()); },
+      play(value,config) { return rejecting(() => motion.animation(value,config).start()); },
       stop() { for(const channel of channels) send(5,idOf(motion[channel])); },
       reset() { for(const channel of channels) motion[channel].set(identity(channel)); },
     });

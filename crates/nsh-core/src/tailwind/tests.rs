@@ -212,7 +212,7 @@ fn widths_without_a_color_are_current_color() {
         let mut style = Style::default();
         list.apply_with(
             &cx,
-            &no_data,
+            &NO_TREE,
             &theme,
             current,
             DEFAULT_CH,
@@ -556,6 +556,16 @@ fn typography() {
     );
     assert_eq!(s.text.decoration_color, Some(Color(0xfb2c_36ff)));
     assert_eq!(s.text.text_align, Some(crate::style::TextAlign::Center));
+    // Tailwind's CSS: `-webkit-font-smoothing: antialiased`, and `auto`
+    // for `subpixel-antialiased`.
+    assert_eq!(
+        styled("antialiased").text.font_smoothing,
+        Some(crate::FontSmoothing::Antialiased)
+    );
+    assert_eq!(
+        styled("subpixel-antialiased").text.font_smoothing,
+        Some(crate::FontSmoothing::Auto)
+    );
     assert!(
         s.text
             .font_variant
@@ -856,6 +866,24 @@ fn corner_shapes() {
 }
 
 #[test]
+fn glass() {
+    use crate::GlassEffect;
+    assert_eq!(styled("glass").view.glass_effect, GlassEffect::Regular);
+    assert_eq!(styled("glass-clear").view.glass_effect, GlassEffect::Clear);
+    assert_eq!(
+        styled("glass glass-none").view.glass_effect,
+        GlassEffect::None
+    );
+    // A dialog's panel: the glass with its blur for other systems.
+    assert_eq!(
+        styled("rounded-2xl glass backdrop-blur-xl")
+            .view
+            .glass_effect,
+        GlassEffect::Regular
+    );
+}
+
+#[test]
 fn effects_and_interaction() {
     let s = styled(
         "blur-sm brightness-125 backdrop-blur-md mix-blend-multiply outline-2 outline-offset-2 outline-blue-500 invisible cursor-pointer",
@@ -943,18 +971,24 @@ fn effects_and_interaction() {
 }
 
 #[test]
-fn diagonal_resize_cursors_keep_their_axes() {
+fn resize_cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
         ("nwse-resize", Cursor::NwseResize),
-        ("nw-resize", Cursor::NwseResize),
-        ("se-resize", Cursor::NwseResize),
+        ("nw-resize", Cursor::NwResize),
+        ("se-resize", Cursor::SeResize),
         ("nesw-resize", Cursor::NeswResize),
-        ("ne-resize", Cursor::NeswResize),
-        ("sw-resize", Cursor::NeswResize),
-        ("ew-resize", Cursor::ColResize),
-        ("ns-resize", Cursor::RowResize),
+        ("ne-resize", Cursor::NeResize),
+        ("sw-resize", Cursor::SwResize),
+        ("col-resize", Cursor::ColResize),
+        ("row-resize", Cursor::RowResize),
+        ("ew-resize", Cursor::EwResize),
+        ("ns-resize", Cursor::NsResize),
+        ("n-resize", Cursor::NResize),
+        ("e-resize", Cursor::EResize),
+        ("s-resize", Cursor::SResize),
+        ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
     ] {
         let mut inline = Style::default();
@@ -1286,6 +1320,17 @@ fn variants() {
     };
     let (s, _) = styled_with("pt-1 ios:pt-3 web:pt-5", web, (390.0, 844.0), 0);
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(20.0));
+    let other = ClassEnvironment {
+        platform: Platform::Other,
+        ..ClassEnvironment::default()
+    };
+    let (s, _) = styled_with(
+        "pt-1 ios:pt-3 android:pt-5 web:pt-6",
+        other,
+        (390.0, 844.0),
+        0,
+    );
+    assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(4.0));
     let (s, _) = styled_with(
         "w-screen h-screen",
         ClassEnvironment::default(),
@@ -1449,9 +1494,14 @@ fn styled_data(classes: &str, own: &[&str], group: &[&str], states: u16) -> Styl
         position: 0,
         group: &groups,
     };
+    let container = |_: &str| None;
+    let tree = Tree {
+        data: &data,
+        container: &container,
+    };
     list.apply_with(
         &context,
-        &data,
+        &tree,
         &theme,
         CurrentColor::default(),
         DEFAULT_CH,
@@ -1748,7 +1798,8 @@ fn classes_without_a_native_meaning_are_unknown() {
         "p-1/2 p-full px-1/3 m-full m-1/2 -m-full mt-1/4 gap-1/2 gap-full gap-x-full space-y-1/2",
     );
     all_unknown("z-1.5 z-[1.5] -z-auto inset-shadow");
-    // What stays: rendering hints, negatives and fractions Tailwind has.
+    // What stays: rendering hints, `antialiased` / `subpixel-antialiased`
+    // (`fontSmoothing`), negatives and fractions Tailwind has.
     assert_eq!(
         unknown(
             "antialiased subpixel-antialiased box-border isolation-auto appearance-none appearance-auto will-change-transform will-change-[opacity] md:antialiased"
@@ -2285,6 +2336,67 @@ fn env_in_arbitrary_spacing() {
     assert_eq!(list.unknown().len(), 5, "{:?}", list.unknown());
 }
 
+/// `var()` of a design token inside an arbitrary value, which Tailwind CSS
+/// writes through to CSS and CSS resolves: the same as the `(--name)`
+/// shorthand Tailwind defines as `[var(--name)]`.
+#[test]
+fn var_of_a_token_in_an_arbitrary_value() {
+    let mut tokens = ui_theme();
+    tokens.set_number("press", 0.97);
+    tokens.set_number("ring-width", 3.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let same = |written: &str, shorthand: &str| {
+        let (a, b) = (styled_in(&theme, written), styled_in(&theme, shorthand));
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "{written} vs {shorthand}"
+        );
+    };
+    same("rounded-[var(--radius)]", "rounded-(--radius)");
+    same("bg-[var(--primary)]", "bg-(--primary)");
+    same("bg-[color:var(--primary)]", "bg-(color:--primary)");
+    same("scale-[var(--press)]", "scale-(--press)");
+    same("-scale-x-[var(--press)]", "-scale-x-(--press)");
+    same(
+        "ring-[length:var(--ring-width)]",
+        "ring-(length:--ring-width)",
+    );
+    same("scale-[number:var(--press)]", "scale-(number:--press)");
+    let radius = tokens.number("radius").unwrap();
+    assert_eq!(
+        styled_in(&theme, "rounded-[var(--radius)]")
+            .view
+            .border_radius,
+        px(radius)
+    );
+    // Two tokens in one value, inside a function that stays as written.
+    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap().light).0);
+    same(
+        "bg-[linear-gradient(90deg,var(--primary),var(--muted))]",
+        &format!(
+            "bg-[linear-gradient(90deg,{},{})]",
+            hex("primary"),
+            hex("muted")
+        ),
+    );
+    // It follows the tokens, as the shorthand does; a value naming none
+    // doesn't.
+    let list = parse(&theme, "rounded-[var(--radius)]");
+    assert_ne!(list.deps() & deps::THEME, 0);
+    let list = parse(&theme, "w-[nope(1px)] rounded-[myvar(--radius)]");
+    assert_eq!(list.deps() & deps::THEME, 0);
+    assert_eq!(list.unknown().len(), 2, "{:?}", list.unknown());
+    // A token there is not, a fallback, or a hint the token can't take
+    // stays unknown.
+    let list = parse(
+        &theme,
+        "rounded-[var(--nope)] rounded-[var(--radius,_4px)] bg-[image:var(--primary)]",
+    );
+    assert_eq!(list.unknown().len(), 3, "{:?}", list.unknown());
+}
+
 /// `bg-[image:…]`: Tailwind's type hint for an arbitrary background image.
 /// The gradient after it is drawn as the one written without the hint.
 mod bg_image_hint {
@@ -2606,4 +2718,80 @@ fn set_theme_reparses_cached_tokens() {
     assert!(tailwind.token_cache.entries.is_empty());
     let after = tailwind.get("p-4").0;
     assert_ne!(before, after);
+}
+
+#[test]
+fn container_queries_parse_as_tailwind_4() {
+    let theme = themed();
+    assert_eq!(parse(&theme, "@container").containers(), &["".into()]);
+    assert_eq!(
+        parse(&theme, "@container/side flex").containers(),
+        &["side".into()]
+    );
+    for classes in [
+        "@md:p-8",
+        "@max-md:p-8",
+        "@min-md:p-8",
+        "@[480px]:p-8",
+        "@max-[30rem]:p-8",
+        "@md/side:p-8",
+        "@[480px]/side:p-8",
+        "@sm:@max-lg:flex-row",
+    ] {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}");
+        assert_ne!(list.deps() & deps::CONTAINER, 0, "{classes}");
+    }
+    // Unknown sizes, two containers at once, a name in brackets.
+    for classes in ["@huge:p-8", "@md/a:@lg/b:p-2", "@:p-2", "@md/[x]:p-2"] {
+        assert_eq!(parse(&theme, classes).unknown().len(), 1, "{classes}");
+    }
+}
+
+#[test]
+fn container_queries_compare_the_container_width() {
+    let theme = themed();
+    let resolve = |classes: &str, width: Option<f32>| {
+        let list = parse(&theme, classes);
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(1024.0, 768.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let data = |_: Option<&str>, _: &str| false;
+        let container = |name: &str| if name == "side" { Some(100.0) } else { width };
+        let tree = Tree {
+            data: &data,
+            container: &container,
+        };
+        let mut style = Style::default();
+        list.apply_with(
+            &cx,
+            &tree,
+            &theme,
+            CurrentColor::default(),
+            DEFAULT_CH,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        style.layout.padding.left
+    };
+    let p = |n: f32| taffy::LengthPercentage::length(n);
+    // `@md` is 28rem: 448 points, inclusive as `min-width`.
+    assert_eq!(resolve("p-2 @md:p-8", Some(447.0)), p(8.0));
+    assert_eq!(resolve("p-2 @md:p-8", Some(448.0)), p(32.0));
+    assert_eq!(resolve("p-2 @md:p-8", None), p(8.0));
+    // `@max-md` below 448; after `@md` in the string, ordered first.
+    assert_eq!(resolve("@max-md:p-1 p-2", Some(447.0)), p(4.0));
+    assert_eq!(resolve("@max-md:p-1 p-2", Some(448.0)), p(8.0));
+    // Arbitrary widths, ordered narrowest first whatever the string.
+    assert_eq!(resolve("@[600px]:p-4 @[300px]:p-8", Some(700.0)), p(16.0));
+    // A named query reads its own container.
+    assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
+    assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
 }

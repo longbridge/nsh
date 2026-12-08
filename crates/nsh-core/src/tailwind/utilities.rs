@@ -194,6 +194,20 @@ impl Decl {
         matches!(self, Decl::Default(..) | Decl::CurrentColor(_))
     }
 
+    /// Whether this declaration writes native stacking (`zIndex` or
+    /// `position`). Even a zero or non-sticky value can take part in a
+    /// conditional cascade whose winner changes after a row joins its parent.
+    pub(crate) fn affects_stack_rank(&self) -> bool {
+        let affects = |key: &StyleKey| matches!(key, StyleKey::ZIndex | StyleKey::Position);
+        match self {
+            Decl::Set(key, _) | Decl::Default(key, _) | Decl::Style(StyleDecl::Set(key, _)) => {
+                affects(key)
+            }
+            Decl::Adaptive(key, _) => affects(key),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(crate) fn needs_parts(&self) -> bool {
         matches!(
@@ -1555,6 +1569,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         // Corner shapes: the names of `corner-shape`'s keywords.
         "corner-squircle" => sets(K::BorderCurve, "continuous"),
         "corner-round" => sets(K::BorderCurve, "circular"),
+        // Liquid Glass behind the view (`glassEffect`), as SwiftUI's
+        // `.glassEffect()`: regular by default, `clear`, or none.
+        "glass" => sets(K::GlassEffect, "regular"),
+        "glass-clear" => sets(K::GlassEffect, "clear"),
+        "glass-none" => sets(K::GlassEffect, "none"),
         // Flexbox.
         "flex-row" => sets(K::FlexDirection, "row"),
         "flex-row-reverse" => sets(K::FlexDirection, "row-reverse"),
@@ -1749,6 +1768,9 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "decoration-dotted" => sets(K::TextDecorationStyle, "dotted"),
         "decoration-dashed" => sets(K::TextDecorationStyle, "dashed"),
         "decoration-wavy" => sets(K::TextDecorationStyle, "wavy"),
+        "antialiased" => sets(K::FontSmoothing, "antialiased"),
+        // Tailwind's `-webkit-font-smoothing: auto`.
+        "subpixel-antialiased" => sets(K::FontSmoothing, "auto"),
         "decoration-auto" | "decoration-from-font" => sets(K::TextDecorationThickness, "auto"),
         "underline-offset-auto" => sets(K::TextUnderlineOffset, "auto"),
         "uppercase" => sets(K::TextTransform, "uppercase"),

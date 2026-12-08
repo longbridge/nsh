@@ -38,6 +38,8 @@ NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- 
 NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
+NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
@@ -401,7 +403,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 | Input | `input.rs`, `nsh_core::input` | The root's `hitTest:` takes every mouse event inside it, and NSH picks the view itself (transforms inverted, `overflow`, `pointerEvents`, hit slop, hidden screens, views animating out); a hosted view gets the event from AppKit only where NSH's picking lands on it, even below `pointerEvents: none` overlays (`native_at`): AppKit's own picking would give a web view the clicks on what NSH draws over it (a menu outside its parent's frame, transformed views) and on web views that are hidden, animating out or under `pointerEvents: none`. Touches for the responder system, `panActivation` gates, presses, long presses, pressed and hovered states, `onMouseEnter` / `onMouseLeave` / `onMouseMove`, cursors (`NSCursor`), native pans, trackpad pinch and rotation (Control + wheel pinches), the mouse's back button goes back; the decisions over plain data (a press's events, `panActivation` gates, hover changes, hit areas, wheel latching) are `nsh_core::input`'s, shared with the other desktop backends |
 | Keyboard | `keyboard.rs`, `keymap.rs`, `input.rs` | One local monitor per surface (`addLocalMonitorForEventsMatchingMask:`) sees `KeyDown`, `KeyUp` and `FlagsChanged` before AppKit dispatches them: the app's keymap match first, then the focused custom view's raw event and its mounted capture rules, then the menus and the responder's defaults (see "Keyboard"); interest and capture follow the logical keyboard ancestry (`ViewProps::key_parent` for a portaled `Overlay`), not the native insert parent; the first responder's `keyDown:` / `keyUp:` / `flagsChanged:` report raw events too when AppKit or a host hands a key to a view directly (the same event is not reported twice); a left press focuses the innermost `focusable={true}` view |
 | Text inputs | `text_input.rs` | `NSTextField` / `NSSecureTextField`, multiline `NSTextView` in an `NSScrollView` (it bounces only while its text overflows), hosted at the content box in a view that fills the input (`InputPad`: a click on the padding, or beside a field's line, goes to the editor at the nearest point; hidden while the input or its content box has no area, as in a `display: none` subtree, since it does not clip), borderless (the view draws the decoration); edit counts drop stale JS values; offsets are `NSString`'s UTF-16; a click outside a field that edits ends the editing (`input::down`: the root, or the `focusable` view clicked, takes the focus; a click that starts a text selection keeps the field), as `blur()` and Escape do; return does what `submitBehavior` says (see "Keyboard") |
-| Navigation | `navigation.rs` | The decisions shared with the other desktops (`nsh_core::navigation`: the screens a stack shows and the user popped, transitions' timing, easing and offsets, what going back acts on); pages are child views, only the top one (and the one below during a transition) visible; NSH draws no header: a page's `header` (the app's view) is a child of the page that the core places at its top, as wide as the page, with the content below it and kept above it (the system header's items of iOS and Android stay hidden); each page has an opaque backdrop in the window's color under the app's content; a page the app removes leaves as an image (`renderInContext`), since the core empties it in the next batches, and so does a dialog; the rendering has no web page or video in it (other processes draw them), so their live views are lent to the image where they were, clipped to a rectangle (`native::lend`), and given back or let go when it is gone; a stack the app deletes lets go of its state at once (its pages, the image of a page leaving, a running transition, which stops where it ends without settling it or telling the app), and so do the pages deleted with their parent: the pages of a navigator taken away whole are never detached from it, and the mounter frees deleted views only once nothing holds them (a page deleted from a stack that stays is forgotten when the stack is reconciled, after it read the page's animation and `transitionShader`); Escape (unless a field or a web view has the focus: then it hands the keyboard to the root), Option+Left, Cmd+[ and the mouse's back button send `onBackPress` to the top page when the app listens and pop natively unless its `popOnBack` is false (a stack inside the newest dialog first, else that dialog gets the close attempt, `"cancel"`, and closes when `closeOnEscape`; without a dialog, the app's back listeners hear it before the stacks, and `Command::Back` goes on when none takes it); a focused page sees these keys first, and they reach the root only when it does not use them (WebKit sends unused keys up the responder chain) |
+| Navigation | `navigation.rs` | The decisions shared with the other desktops (`nsh_core::navigation`: the screens a stack shows and the user popped, transitions' timing, easing and offsets, what going back acts on); pages are child views, only the top one (and the one below during a transition) visible; NSH draws no header: a page's `header` (the app's view) is a child of the page that the core places at its top, as wide as the page, with the content below it and kept above it (the system header's items of iOS and Android stay hidden); each page has an opaque backdrop in the window's color under the app's content; a page the app removes leaves as an image (`renderInContext`), since the core empties it in the next batches, and so does a dialog; the rendering has no web page or video in it (other processes draw them), so their live views are lent to the image where they were, clipped to a rectangle (`native::lend`), and given back or let go when it is gone; a stack the app deletes lets go of its state at once (its pages, the image of a page leaving, a running transition, which stops where it ends without settling it or telling the app), and so do the pages deleted with their parent: the pages of a navigator taken away whole are never detached from it, and the mounter frees deleted views only once nothing holds them (a page deleted from a stack that stays is forgotten when the stack is reconciled, after it read the page's animation and `transitionShader`); Escape (unless a field or a web view has the focus: in a window without `closeOnEscape`, an unused Escape then hands the keyboard to the root; with `closeOnEscape`, it still goes back or closes the window), Option+Left, Cmd+[ and the mouse's back button send `onBackPress` to the top page when the app listens and pop natively unless its `popOnBack` is false (a stack inside the newest dialog first, else that dialog gets the close attempt, `"cancel"`, and closes when `closeOnEscape`; without a dialog, the app's back listeners hear it before the stacks, and `Command::Back` goes on when none takes it); a focused page sees these keys first, and they reach the root only when it does not use them (WebKit sends unused keys up the responder chain) |
 | Dialogs (`Dialog`) | `navigation.rs` | Children of the root above the app's views, at the size of the surface, sliding up or fading in: transparent layers with no look of their own, showing only the app's popup and backdrop (`presentation` is ignored) |
 | Shaders | `shader.rs` | `Shader` frames as a sublayer's IOSurface (the GPU renders into it; a `CGImage` read back without Metal) under the children; effects and transitions draw their children through the shader from `renderInContext:` pictures of their container, masked while the frames show over it; a page's or a dialog's `transitionShader` as a layer over the stack or the root (`NavOverlay`); see [shaders.md](shaders.md) |
 | GPU views | `gpu_view.rs` | `gpuView` frames rendered by the app's wgpu renderer on the surface's render thread (`nsh_engine::gpu::GpuViews`), each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill by `decor.rs` (rounded and continuous corners), without a copy; a frame without a surface is read back as a `CGImage`; the display link's draw callback asks for frames only while a view wants one, and a view out of sight renders nothing until `Mounter::revisit` shows it; see [gpu-views.md](gpu-views.md) |
@@ -528,6 +530,7 @@ The event's values are the source's, never invented:
 | `modifiers` | `modifierFlags`: Control, Option (`alt`), Shift, Command (`cmd`), after the transition |
 | `repeat` | `isARepeat`, on a press |
 | `default_prevented` | the mounted capture rule's decision for this transition (below) |
+| `timestamp` | `NSEvent.timestamp` in milliseconds (`input::event_time`, time since startup), the clock of the mouse's touches; a modifier key's `flagsChanged` event too |
 
 The capture rules are read from the mounted `ViewProps` of the focused view and its ancestors when the key arrives;
 nothing waits for JS and no per-key string is parsed on the platform. `KeyCapture::All` takes every key, modifier keys
@@ -584,7 +587,7 @@ The paths below keep their existing behavior:
   marked text only commits the composition), Option+Return and Ctrl+Return (a `\n` in a multiline input, nothing in
   a single line; `insertLineBreak:` alone would insert U+2028), Option+Tab (a tab character in a multiline input
   only), Tab / Shift+Tab / Ctrl+Tab (`tab`: the next field or pressable view on screen within the newest dialog, skipping the clip view
-  of a text view, which hands the focus back to it) and Escape (leaves the field). Keys a field uses never reach the
+  of a text view, which hands the focus back to it) and Escape (cancels IME composition, else goes back or closes a `closeOnEscape` window, else leaves the field). Keys a field uses never reach the
   root, so Option+Left moves the caret and Cmd+[ does nothing there.
 - **Input method compositions** (`text_input.rs` `Ctx::composition_changed`): the editing view's marked text is
   followed after each change, selection change and unmark, and reported as `onCompositionChange` (as it starts and
@@ -659,8 +662,8 @@ application's queue (`synth.rs`), so it takes the path real ones take (and becom
 made active first (WebKit takes left clicks only in the active app); a scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,
-as real keys, so key monitors see them; back is Escape, twice when a text field is focused (the first only leaves
-it); a dialog's answer presses the `NSAlert`'s button with that title or closes it without one (ends the sheet, or stops
+as real keys, so key monitors see them; back is Escape, twice when a text field is focused in a window without
+`closeOnEscape` (where the first only leaves it); a dialog's answer presses the `NSAlert`'s button with that title or closes it without one (ends the sheet, or stops
 the modal loop of an alert shown on its own), and posts an event after either for an alert on its own, whose loop ends
 only at the next event. Pointer input goes to the window
 the agent targets (the main one or a window of the app's own), keys to the window that has the keyboard (an app run in
@@ -747,7 +750,10 @@ password required right after sleep) to run tests that way.
   `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter); before,
   the `backdropFilter: blur()` blur stands in (an `NSVisualEffectView` with the popover material and withinWindow
   blending, whose radius AppKit picks, or a radius-exact `PlainBlur` under a mask), and glass alone draws
-  nothing. The effect views are the view's first subview and refuse `hitTest:`, so they never take input. A material
+  nothing. When `ViewState::clips()` is true, AppKit's glass `contentView` holds NSH's painting and subviews, including any
+  scrolling or clipping container. The host clips the glass to the current frame during layout animations.
+  Its hit test passes through empty glass and accepts mounted descendants. Overflow-visible glass keeps its content
+  above the effect as siblings so descendants can paint beyond its rounded shape. A material
   blending `behindWindow` shows what is behind the window only where the window is nonopaque:
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;
@@ -1067,28 +1073,37 @@ taken only when what they show changed:
 
 ## File drag metadata
 
-`file_drop.rs` retains the pasteboard file URLs from entry through target changes and
-sends them with `onFileDragEnter`. Finder file references are resolved with `filePathURL`
-so apps can preview filenames. Drop reads the pasteboard again and sends the URLs with
-`draggingLocation` converted to the event root, as mouse events convert `locationInWindow`
-(`pagePosition`, `EventPayload::FileDropAt`); clearing the drag releases
-the offered list. This reads URL metadata, not file contents.
+`file_drop.rs` registers for `public.url` alongside file URL, file promise and image
+types. It uses `nsh_core::platform::web_link` on the `public.url` flavour to accept
+absolute HTTP(S) links. Plain text remains a text drag. The backend keeps the offered
+URLs and MIME types from entry through target changes and sends them with
+`onFileDragEnter`. Finder file references are resolved with `filePathURL` so apps can
+preview filenames. Drop uses the same classifier and converts `draggingLocation` to
+the event root for `pagePosition`, as mouse events convert `locationInWindow`.
 
-Each pasteboard item drops as one `Offer` (`file_drop::offer`), decided as a paste decides
-(`system::paste_item`): its local file when the app can read it where it is (`prefer_file_url`;
-a directory counts), when the item has no picture of `system::IMAGE_TYPES`, or when Finder put
-it there (its picture is the file's icon); else its pictures, the first of their types with data
-dropping. The file is probed only when the
-item also carries a picture, so a Finder drag opens no files. Chat apps and similar sources drag
-a picture as data alone, or beside the URL of a file in their own container that other apps cannot
-read. When every item is a file, the drag drops its `uris`; else promised files (a page's image
-may carry its picture too, but the promise keeps the file's name and format); else the items drop as
-contents (`drop_contents`). The drop copies the pictures' data from the pasteboard on the main
-thread (`take`, no more pictures than a drop holds), then on a global queue reads the files where
-they are and makes TIFF and BMP pictures PNG (`system::to_png`, `contents_of`), stopping once the
-drop holds as many files as a pick does; only regular files are read (a directory, a pipe or a
-device is left out: reading a pipe may never end). `onFileDrop` comes after, on the main thread.
-Entry reports the pictures' types without reading
-their data. The drop operation is a copy, or the generic operation when the source offers no copy,
-which those sources often do (`drop_operation`); a move or a link is refused, at
-`prepareForDragOperation:` too.
+A drag carrying links uses `FileContents` for both entry and drop, with local file
+URLs in `uris` and normalized web URLs in `links`. Each pasteboard item contributes
+one representation, preferring a local file URL, then a file promise, then an inline
+image, then a web link. Each field preserves the order of its items. On entry, promised
+files and inline images advertise their MIME types through `FileContents`, and their
+bytes arrive on drop. An input inside a drop destination routes a link drag to
+the destination, and an input outside one uses AppKit's usual text handling.
+
+For file and picture items, `file_drop::offer` uses the same preference as
+`system::paste_item`. It keeps the local file URL when the file is readable (a
+directory counts), the item has no picture, or Finder supplied its icon as the picture.
+Other items use the first picture type with data, which can come beside the URL of a
+file in another app's container. The app probes file readability only when it needs to
+choose between the file and the picture. When all accepted items are local file URLs,
+entry uses `FileDrop` and drop uses `FileDropAt`. In other file-only drags, a file
+promise takes precedence over inline pictures and keeps the source's filename and format.
+If AppKit's receivers cannot be matched to pasteboard items, drag-wide
+promise precedence delivers the usable promises alongside independent web links.
+
+The drop copies inline picture data on the main thread (`take`). A background queue
+reads regular files and converts TIFF and BMP pictures to PNG (`contents_of`), with the
+same file limit as a file pick. Pipes and devices are excluded because reading
+them may never end. The backend requests promised files on drop and delivers the
+event once those files and any inline pictures have been read. The drop operation
+prefers Copy and falls back to Generic if the source offers it (`drop_operation`).
+Move and Link operations are refused, including at `prepareForDragOperation:`.

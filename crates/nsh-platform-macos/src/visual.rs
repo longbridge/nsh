@@ -49,7 +49,7 @@ use objc2_quartz_core::{
 
 use crate::{
     decor::{cg_color, inset, rounded},
-    view::NshView,
+    view::{Container, NshView, ViewState},
 };
 
 /// Backdrop blurs sit below the background.
@@ -130,6 +130,8 @@ pub(crate) struct Visual {
 enum BackdropKind {
     /// `NSGlassEffectView`, where AppKit has it (macOS 26 and later).
     Glass,
+    /// A glass surface that clips and hosts the element content.
+    ClippedGlass,
     /// `NSVisualEffectView`: an explicit macOS material, or a blur the
     /// material tints.
     Material,
@@ -262,27 +264,42 @@ impl MaterialBackdrop {
 }
 
 define_class!(
-    /// Holds a glass view (looked up at run time) and never takes input:
-    /// the app's views above it take the event.
+    /// Clips the possibly oversized glass at the current animated box.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Option<Retained<Container>>]
     #[name = "NshGlassBackdrop"]
     struct GlassBackdrop;
 
     unsafe impl NSObjectProtocol for GlassBackdrop {}
 
     impl GlassBackdrop {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            // The content uses NSH's top-left coordinates, including while
+            // the native glass is taller than its animated host.
+            self.ivars().is_some()
+        }
+
         #[unsafe(method_id(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
-            None
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            self.ivars().as_ref().and_then(|content| {
+                // SAFETY: NSView's hit test on the main thread.
+                let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+                hit.filter(|v| v.isDescendantOf(content) && v.downcast_ref::<Container>().is_none())
+            })
         }
     }
 );
 
 impl GlassBackdrop {
-    fn new(frame: CGRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
-        // SAFETY: NSView's `initWithFrame:`, on an allocated view.
+    fn new(
+        frame: CGRect,
+        content: Option<Retained<Container>>,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(content);
+        // SAFETY: NSView's designated initializer on the main thread.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -602,6 +619,21 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
 }
 
 impl Visual {
+    /// The flipped NSH content container, only for glass with clipped children.
+    pub(crate) fn glass_content(&self) -> Option<&NSView> {
+        let backdrop = self.backdrop.as_ref()?;
+        if backdrop.kind != BackdropKind::ClippedGlass {
+            return None;
+        }
+        Some(
+            backdrop
+                .view
+                .downcast_ref::<GlassBackdrop>()?
+                .ivars()
+                .as_deref()?,
+        )
+    }
+
     /// It holds no layer, as a new one.
     pub(crate) fn is_empty(&self) -> bool {
         let Self {
@@ -639,7 +671,7 @@ impl Visual {
         &mut self,
         view: &NshView,
         layer: &CALayer,
-        style: &ViewStyle,
+        state: &ViewState,
         local: CGRect,
         radii: CornerRadii,
         kind: crate::decor::Kind,
@@ -648,6 +680,7 @@ impl Visual {
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
+        let style = &state.style;
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
         self.set_foreground_blur(Some(view), layer, style, kind);
@@ -674,13 +707,15 @@ impl Visual {
         // effects inside the box would cover it.
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
-        self.set_insets(layer, inner, local, radii, border);
+        let glass_layer = view.glass_layer();
+        let paint = glass_layer.as_deref().unwrap_or(layer);
+        self.set_insets(paint, inner, local, radii, border);
         let gradients = if text {
             &[][..]
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(layer, gradients, local, radii);
+        self.set_gradients(paint, gradients, local, radii);
         self.set_outline(layer, style, local, radii);
         let brightness = layer_brightness(style, kind);
         // AppKit applies a layer's Core Image filters only when its view
@@ -707,7 +742,11 @@ impl Visual {
                 .sum::<f32>()
         });
         let masked = effects.is_some_and(|e| !e.mask_images.is_empty());
-        self.set_backdrop(view, style, blur, masked, local, radii, heading);
+        let mut backdrop = backdrop_kind(style, blur, masked, glass_class().is_some());
+        if backdrop == Some(BackdropKind::Glass) && state.clips() {
+            backdrop = Some(BackdropKind::ClippedGlass);
+        }
+        self.set_backdrop(view, style, blur, backdrop, local, radii, heading);
         // Last: the masks cover everything above, the backdrop's view
         // included.
         self.set_masks(
@@ -1236,12 +1275,11 @@ impl Visual {
         view: &NshView,
         style: &ViewStyle,
         radius: f32,
-        masked: bool,
+        kind: Option<BackdropKind>,
         local: CGRect,
         radii: CornerRadii,
         heading: Option<CGSize>,
     ) {
-        let kind = backdrop_kind(style, radius, masked, glass_class().is_some());
         if self.backdrop.as_ref().is_some_and(|b| Some(b.kind) != kind) {
             self.backdrop = None;
         }
@@ -1279,7 +1317,7 @@ impl Visual {
                     b.material = material;
                 }
             }
-            BackdropKind::Glass => {
+            BackdropKind::Glass | BackdropKind::ClippedGlass => {
                 if let Some(glass) = &b.glass {
                     if b.glass_style != style.glass_effect {
                         set_glass_style(glass, style.glass_effect);
@@ -1332,7 +1370,14 @@ impl Visual {
                 layer.setMasksToBounds(false);
                 let mask = mask_layer(&layer);
                 mask.setFrame(local);
-                mask.setPath(Some(&rounded(local, radii)));
+                // rounded() places the top corners at minY. For the unflipped
+                // glass host, minY is the visual bottom.
+                let mut mask_radii = radii;
+                if kind == BackdropKind::Glass {
+                    std::mem::swap(&mut mask_radii.top_left, &mut mask_radii.bottom_left);
+                    std::mem::swap(&mut mask_radii.top_right, &mut mask_radii.bottom_right);
+                }
+                mask.setPath(Some(&rounded(local, mask_radii)));
             }
         }
     }
@@ -1382,10 +1427,18 @@ fn new_backdrop(
                 shape: None,
             }
         }
-        BackdropKind::Glass => {
+        BackdropKind::Glass | BackdropKind::ClippedGlass => {
             // Sized by `set_backdrop`, not by its host's autoresizing.
             let glass = new_glass(style.glass_effect, CGRect::new(CGPoint::ZERO, local.size))?;
-            let host = GlassBackdrop::new(local, view.mtm());
+            let content = (kind == BackdropKind::ClippedGlass).then(|| {
+                let content = Container::new(view.mtm(), local);
+                content.setWantsLayer(true);
+                // SAFETY: new_glass returned an NSGlassEffectView. AppKit clips
+                // contentView in the render server even when its own flags are off.
+                let _: () = unsafe { msg_send![&*glass, setContentView: &*content] };
+                content
+            });
+            let host = GlassBackdrop::new(local, content, view.mtm());
             host.setAutoresizesSubviews(false);
             host.addSubview(&glass);
             Backdrop {

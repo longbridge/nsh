@@ -108,18 +108,20 @@ pub use nsh_macros::{
 };
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
-#[allow(deprecated)]
-pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
+#[cfg(test)]
+pub(crate) use self::system::{listener_task, started_task};
+#[doc(hidden)]
+pub use self::tokens::resolve_color_vars;
 #[allow(deprecated)]
-pub use self::virtual_list::{VirtualList, virtual_list};
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
+    system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
         NotificationAction,
@@ -170,7 +172,8 @@ pub use self::{
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
-        TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
+        WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{

@@ -180,6 +180,48 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
 }
 
+/// The window F11 takes to full screen or back: the one the key went to
+/// (the window of the surface's input root, or the main window `host` for
+/// the surface's own root), if it can ([`full_screen_eligible`]). Never
+/// another window: F11 in a dialog toggles neither its parent nor a
+/// sibling.
+pub(crate) fn full_screen_target(surface: &Surface, host: HWND) -> Option<HWND> {
+    let id = surface.input_root().id();
+    let hwnd = if id == ROOT_ID {
+        host
+    } else {
+        hwnd_of(surface, id)?
+    };
+    full_screen_eligible(hwnd).then_some(hwnd)
+}
+
+/// Whether F11 or the menu's full screen item
+/// ([`MenuRole::ToggleFullScreen`](nsh_core::desktop::MenuRole)) may take
+/// `hwnd` to full screen: an enabled, shown top-level
+/// window the app lets be resized and maximized (not a dialog, a panel or
+/// a popup, unless the app made it maximizable, nor a window a modal one
+/// disabled). One already in full screen and still shown may always go
+/// back.
+pub(crate) fn full_screen_eligible(hwnd: HWND) -> bool {
+    // SAFETY: plain queries; a window that is gone is neither.
+    let shown = unsafe {
+        IsWindowEnabled(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    };
+    if !shown {
+        return false;
+    }
+    if crate::window::is_full_screen(hwnd) {
+        return true;
+    }
+    crate::window_state::top_level(hwnd)
+        && crate::window::shell(hwnd).is_none_or(|shell| {
+            let attrs = shell.attrs();
+            attrs.resizable && attrs.maximizable && attrs.focusable
+        })
+}
+
 /// Every native window the app currently has open on `surface`.
 pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()
@@ -385,6 +427,7 @@ pub(crate) fn command(
                 .chrome
                 .app_popup(items.clone(), at.map(|p| (p.x.0, p.y.0))),
         ),
+        DesktopCommand::ClosePopupMenu => crate::chrome::close_app_popup(surface),
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
@@ -414,7 +457,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     };
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     let composed = resolved.transparent
-        || resolved.backdrop != Backdrop::None
+        || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
     let hwnd = match crate::window::create_app_window(
@@ -820,7 +863,9 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     };
     let attrs = crate::window::shell(window.hwnd).map(|s| s.attrs());
     let clear = window.composition.is_some()
-        && attrs.is_some_and(|a| a.transparent || a.backdrop != Backdrop::None);
+        && attrs.is_some_and(|a| {
+            a.transparent || crate::shell::system_backdrop(a.backdrop) != Backdrop::None
+        });
     if clear {
         Color::TRANSPARENT
     } else if crate::shell::dark(surface, window.hwnd) {
@@ -896,7 +941,7 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
 }
 
 /// Prepare the newly exposed pixels before the window bounds grow.
-pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
+pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, frameless: bool) {
     let Some(window) = get(surface, id) else {
         return;
     };
@@ -908,7 +953,15 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
     if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
         return;
     }
-    // A normal frameless window's proposed outer rectangle is its client area.
+    if !frameless {
+        // WM_SIZING proposes the outer rectangle. Match the client size
+        // that WM_SIZE will report for the window's current frame.
+        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
+        rect.left += left;
+        rect.top += top;
+        rect.right -= right;
+        rect.bottom -= bottom;
+    }
     let pixels = rect_pixels(rect);
     let current = window.pixels.get();
     if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
@@ -1969,6 +2022,87 @@ mod tests {
         hwnd_of(surface, id).unwrap()
     }
 
+    /// F11 toggles the window the key went to, and only it: the main
+    /// window while another of the app's is open, that other window, and
+    /// in a dialog nothing (the key goes on to the app), not the dialog's
+    /// disabled parent nor a sibling.
+    #[test]
+    fn f11_toggles_the_window_the_key_went_to() {
+        check_f11(false);
+    }
+
+    /// The same with a menu whose full screen item has F11 too: it does not
+    /// take the key the window's shortcut left to the app.
+    #[test]
+    fn f11_in_a_dialog_is_not_the_menus_either() {
+        check_f11(true);
+    }
+
+    fn check_f11(menu: bool) {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        crate::app::install_shortcuts(&app);
+        let surface = app.surface();
+        if menu {
+            use nsh_core::desktop::{Key, MenuRole, Shortcut};
+            set_menu(
+                surface,
+                "View",
+                MenuRole::ToggleFullScreen,
+                Shortcut::key(Key::F(11)),
+            );
+        }
+        let host = app.hwnd();
+        let other = open_test_window(surface, 7, None);
+        let parent = open_test_window(surface, 8, None);
+        let dialog = open_test_window(surface, 9, Some(8));
+        for hwnd in [host, other, parent, dialog] {
+            // SAFETY: the test's own windows.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let f11 = || crate::input::KeyEvent {
+            vk: 0x7A,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let full = |hwnds: &[HWND]| -> Vec<bool> {
+            hwnds
+                .iter()
+                .map(|&h| crate::window::is_full_screen(h))
+                .collect()
+        };
+        let all = [host, other, parent, dialog];
+        // In the main window (the surface's own root).
+        let main_in = (crate::input::key(surface, f11()), full(&all));
+        let main_out = (crate::input::key(surface, f11()), full(&all));
+        // In another of the app's windows.
+        let (other_in, other_out) = {
+            let _input = enter(surface, 7).unwrap();
+            let other_in = (crate::input::key(surface, f11()), full(&all));
+            (other_in, (crate::input::key(surface, f11()), full(&all)))
+        };
+        // In a dialog, which cannot go full screen.
+        let in_dialog = {
+            let _input = enter(surface, 9).unwrap();
+            let target = full_screen_target(surface, host);
+            // Unhandled: it goes on to the app.
+            (target, crate::input::key(surface, f11()), full(&all))
+        };
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(host) };
+        assert_eq!(main_in, (true, vec![true, false, false, false]));
+        assert_eq!(main_out, (true, vec![false; 4]));
+        assert_eq!(other_in, (true, vec![false, true, false, false]));
+        assert_eq!(other_out, (true, vec![false; 4]));
+        assert_eq!(in_dialog, (None, false, vec![false; 4]));
+    }
+
     #[test]
     fn removing_a_modal_window_reenables_its_parent() {
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
@@ -2373,34 +2507,47 @@ mod tests {
     /// The application menu of `surface`: a File menu whose one item is
     /// Close, with Ctrl+W.
     fn set_file_menu(surface: &Rc<Surface>) {
+        use nsh_core::desktop::{Key, MenuRole, Shortcut};
+        let ctrl_w = Shortcut {
+            ctrl: true,
+            ..Shortcut::key(Key::Char('w'))
+        };
+        set_menu(surface, "File", MenuRole::Close, ctrl_w);
+    }
+
+    /// The application menu of `surface`: a menu `label` whose one item has
+    /// `role` and `shortcut`.
+    fn set_menu(
+        surface: &Rc<Surface>,
+        label: &str,
+        role: nsh_core::desktop::MenuRole,
+        shortcut: nsh_core::desktop::Shortcut,
+    ) {
         use nsh_core::{
-            desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut},
+            desktop::{MenuAction, MenuItem},
             keymap::When,
         };
-        let close = MenuItem::Action(MenuAction {
+        let item = MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: Some(Shortcut {
-                ctrl: true,
-                ..Shortcut::key(Key::Char('w'))
-            }),
+            shortcut: Some(shortcut),
             enabled: true,
             checked: None,
-            role: Some(MenuRole::Close),
+            role: Some(role),
             when: When::Auto,
             icon: None,
             symbol: None,
             destructive: false,
         });
-        let file = MenuItem::Submenu {
-            label: "File".into(),
+        let menu = MenuItem::Submenu {
+            label: label.into(),
             enabled: true,
-            items: vec![close],
+            items: vec![item],
             icon: None,
             symbol: None,
             inline: false,
         };
-        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![file].into())));
+        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![menu].into())));
     }
 
     /// The menu bar `hwnd` shows (null for none).
@@ -2520,6 +2667,7 @@ mod tests {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             };
             assert!(crate::chrome::shortcut(surface, &ctrl_w));
         }
@@ -2653,6 +2801,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
         let scrolled = {
             let _input = enter(surface, 7);
@@ -2872,6 +3021,7 @@ mod tests {
     #[test]
     fn window_frame_releases_swap_borrow_before_items_placed() {
         use std::rc::Weak;
+
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 
         struct ProbeHosted {

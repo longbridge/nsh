@@ -205,7 +205,7 @@ public class NshView extends FrameLayout {
         TextLayouts.cacheDir = context.getCacheDir();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
-        mounter = new Mounter(this, new Images(this::readAsset));
+        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);
@@ -933,26 +933,16 @@ public class NshView extends FrameLayout {
         if (handle == 0) return;
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
-            int barsTop, barsRight, barsBottom, barsLeft, keyboardBottom = 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                barsTop = bars.top;
-                barsRight = bars.right;
-                barsBottom = bars.bottom;
-                barsLeft = bars.left;
-                keyboardBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
-            } else {
-                barsTop = insets.getSystemWindowInsetTop();
-                barsRight = insets.getSystemWindowInsetRight();
-                barsBottom = insets.getSystemWindowInsetBottom();
-                barsLeft = insets.getSystemWindowInsetLeft();
-            }
+            int[] bars = SafeInsets.from(insets);
+            int keyboardBottom = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                    : 0;
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
-            top = Math.max(0, barsTop - gapTop);
-            right = Math.max(0, barsRight - gapRight);
-            bottom = Math.max(0, barsBottom - gapBottom);
-            left = Math.max(0, barsLeft - gapLeft);
+            top = Math.max(0, bars[0] - gapTop);
+            right = Math.max(0, bars[1] - gapRight);
+            bottom = Math.max(0, bars[2] - gapBottom);
+            left = Math.max(0, bars[3] - gapLeft);
             // How far the keyboard reaches into the view (like UIKit: the
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
@@ -1061,6 +1051,10 @@ public class NshView extends FrameLayout {
     private void activityState(Activity activity, int state) {
         if (activity != activity(getContext())) return;
         activityLifecycle = state;
+        if (state != 2 && jsFrameHeld) {
+            jsFrameHeld = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
         updateLifecycle();
     }
 
@@ -1366,24 +1360,79 @@ public class NshView extends FrameLayout {
     private boolean ticking;
     private final Choreographer.FrameCallback frame = this::onFrame;
 
+    /**
+     * The window shows (not stopped in the background, not hidden). The
+     * Choreographer keeps its display frames coming to a window that does
+     * not, so while it does not, the frames asked for wait here
+     * ({@link #framesParked}, {@link #jsFrameParked}) and come once it shows
+     * again: nothing animates, renders a shader or runs a
+     * `requestAnimationFrame` callback for a window no one sees. A view
+     * detached from its window counts as not shown (it hears GONE) until it
+     * is attached to a shown one again.
+     */
+    private boolean windowShown = true;
+    private boolean framesParked;
+    private boolean jsFrameParked;
+
     private void onFrame(long nanos) {
         ticking = false;
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
     }
 
     /** Keeps frames coming while animated values animate. */
     void requestFrames() {
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (!ticking) {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
         }
     }
 
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowShown = visibility == VISIBLE;
+        if (!windowShown) return;
+        if (framesParked) {
+            framesParked = false;
+            requestFrames();
+        }
+        if (jsFrameParked) {
+            jsFrameParked = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    }
+
     // --- Called by libnsh (any thread) ----------------------------------------------
 
     private final Choreographer.FrameCallback jsFrame = nanos -> {
-        if (handle != 0) Native.frame(handle);
+        if (handle == 0) return;
+        if (activityLifecycle == 2) {
+            // Stopped since it was registered: held as well.
+            jsFrameHeld = true;
+            return;
+        }
+        if (!windowShown) {
+            jsFrameParked = true;
+            return;
+        }
+        Native.frame(handle);
     };
+
+    /**
+     * JS asked for a frame while the activity was stopped: it waits until the activity starts again, as
+     * `requestAnimationFrame` waits on the other platforms while the app is out of sight (iOS and macOS fire no
+     * display link then, a browser no animation frame). Choreographer keeps sending a stopped activity's process
+     * vsyncs, so a loop on `next_frame()` would go on drawing what nobody sees.
+     */
+    private boolean jsFrameHeld;
 
     /** Where a shader's frames show. */
     interface ShaderFrames {
@@ -1434,9 +1483,24 @@ public class NshView extends FrameLayout {
         super.dispatchDraw(canvas);
     }
 
-    /** JS waits for a display frame (`requestAnimationFrame`). */
+    private final Runnable postJsFrame = () -> {
+        if (activityLifecycle == 2) {
+            jsFrameHeld = true;
+        } else {
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    };
+
+    /**
+     * JS waits for a display frame (`requestAnimationFrame`). The request is an
+     * asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until the next traversal, so a
+     * plain post would register the callback one vsync late and drop a frame.
+     */
     void requestJsFrame() {
-        main.post(() -> Choreographer.getInstance().postFrameCallback(jsFrame));
+        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
@@ -1551,25 +1615,13 @@ public class NshView extends FrameLayout {
      * them, without the host's additional insets.
      */
     private int[] barsInView(WindowInsets insets) {
-        int top, right, bottom, left;
-        if (Build.VERSION.SDK_INT >= 30) {
-            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            top = bars.top;
-            right = bars.right;
-            bottom = bars.bottom;
-            left = bars.left;
-        } else {
-            top = insets.getSystemWindowInsetTop();
-            right = insets.getSystemWindowInsetRight();
-            bottom = insets.getSystemWindowInsetBottom();
-            left = insets.getSystemWindowInsetLeft();
-        }
+        int[] bars = SafeInsets.from(insets);
         int[] gaps = gaps();
         return new int[] {
-            Math.max(0, top - gaps[1]),
-            Math.max(0, right - gaps[2]),
-            Math.max(0, bottom - gaps[3]),
-            Math.max(0, left - gaps[0]),
+            Math.max(0, bars[0] - gaps[1]),
+            Math.max(0, bars[1] - gaps[2]),
+            Math.max(0, bars[2] - gaps[3]),
+            Math.max(0, bars[3] - gaps[0]),
         };
     }
 

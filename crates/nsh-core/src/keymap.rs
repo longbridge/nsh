@@ -119,6 +119,12 @@ impl Key {
             0x41..=0x5A => Key::Char(char::from(vk as u8).to_ascii_lowercase()),
             // The keypad's digits.
             0x60..=0x69 => Key::Char(char::from(b'0' + (vk - 0x60) as u8)),
+            // The keypad's operators and decimal point.
+            0x6A => Key::Char('*'),
+            0x6B => Key::Char('+'),
+            0x6D => Key::Char('-'),
+            0x6E => Key::Char('.'),
+            0x6F => Key::Char('/'),
             // F1 to F24.
             0x70..=0x87 => Key::F((vk - 0x6F) as u8),
             _ => {
@@ -1171,15 +1177,30 @@ mod tests {
         let table = typed_table();
         let none = Modifiers::default();
         let focus = KeyFocus::default();
-        assert_eq!(table.find_typed(7, "A", none, focus, false, false), KeyMatch::Fire(2));
-        assert_eq!(table.find_typed(9, "é", none, focus, false, false), KeyMatch::Fire(1));
-        assert_eq!(table.find_typed(9, "ж", none, focus, true, false), KeyMatch::Held);
-        assert_eq!(table.find_typed(7, "ж", none, focus, true, false), KeyMatch::Fire(2));
+        assert_eq!(
+            table.find_typed(7, "A", none, focus, false, false),
+            KeyMatch::Fire(2)
+        );
+        assert_eq!(
+            table.find_typed(9, "é", none, focus, false, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_typed(9, "ж", none, focus, true, false),
+            KeyMatch::Held
+        );
+        assert_eq!(
+            table.find_typed(7, "ж", none, focus, true, false),
+            KeyMatch::Fire(2)
+        );
         let editing = KeyFocus {
             editing: true,
             ..KeyFocus::default()
         };
-        assert_eq!(table.find_typed(7, "a", none, editing, false, false), KeyMatch::None);
+        assert_eq!(
+            table.find_typed(7, "a", none, editing, false, false),
+            KeyMatch::None
+        );
         assert_eq!(
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
@@ -1370,7 +1391,13 @@ mod tests {
         assert_eq!(Key::from_virtual_key(0xBF), Some(Key::Char('/')));
         assert_eq!(Key::from_virtual_key(0x62), Some(Key::Char('2')));
         assert_eq!(Key::from_virtual_key(0x10), None);
-        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x69).contains(vk)) {
+        assert_eq!(Key::from_virtual_key(0x6B), Some(Key::Char('+')));
+        assert_eq!(Key::from_virtual_key(0x6D), Some(Key::Char('-')));
+        assert_eq!(Key::from_virtual_key(0x6A), Some(Key::Char('*')));
+        assert_eq!(Key::from_virtual_key(0x6F), Some(Key::Char('/')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x6F).contains(vk)) {
             if let Some(key) = Key::from_virtual_key(vk) {
                 assert_eq!(key.virtual_key(), Some(vk), "{key:?}");
             }

@@ -45,7 +45,7 @@ pub(crate) fn start_with(
 }
 
 /// The engine's configuration of [`start_with`]'s app.
-fn app_config(
+pub(crate) fn app_config(
     app: &str,
     environment: Environment,
     capabilities: Option<&str>,
@@ -1273,6 +1273,47 @@ mount(() => (
 ));
 void detached;
 "#;
+
+const MEASURE_IN_SEQUENCE: &str = r#"import { mount, signal, View, Text, type ViewRef } from "nsh";
+
+const shown = signal("waiting");
+const boxes: ViewRef[] = [];
+setTimeout(async () => {
+  let answered = 0;
+  for (let i = 0; i < 40; i++) {
+    if (await boxes[0].measure()) answered++;
+  }
+  const all = await Promise.all(boxes.map((b) => b.measure()));
+  shown.set(`sequence ${answered} all ${all.filter((m) => m).length}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Text>{shown()}</Text>
+    {[0, 1, 2, 3, 4].map((i) => (
+      <View ref={(n: ViewRef) => (boxes[i] = n)} style={{ width: 30, height: 16 }} />
+    ))}
+  </View>
+));
+"#;
+
+/// `ref.measure()` awaited one after another in an otherwise idle app
+/// answers every call: an answer that queues the next call past a turn's
+/// rounds runs in a turn of its own, without waiting for another event
+/// (#4762). Awaiting them all at once still answers in one go.
+#[test]
+fn measure_awaited_in_sequence_answers_every_call() {
+    let (_engine, rx) = start(MEASURE_IN_SEQUENCE);
+    let batches = until(&rx, |batch| {
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("sequence ")),
+        )
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, "sequence 40 all 5")),
+        "the calls were not all answered"
+    );
+}
 
 /// `ref.measure()` answers after layout, with the frame in the parent and
 /// the position in the root view, following the scroll view's offset.
@@ -2973,12 +3014,14 @@ fn tray_clicks_report_the_icons_bounds() {
         panic!("the tray set again: {set_again:?}");
     };
     assert_ne!(second.click, first.click);
-    // The first tray's click is gone: had it run, `null` would show twice.
+    // The replaced tray's click still runs once, for a click queued against
+    // it before the tray was set again (#4667).
     click(first.click, None);
+    wait("1200,0 30x24 | open 0 | null | null");
     click(second.click, Some(frame));
-    wait("1200,0 30x24 | open 0 | null | replaced");
+    wait("1200,0 30x24 | open 0 | null | null | replaced");
     click(item(second, "Remove"), None);
-    let removed = wait("1200,0 30x24 | open 0 | null | replaced | removed");
+    let removed = wait("1200,0 30x24 | open 0 | null | null | replaced | removed");
     assert_eq!(trays(&removed), [None]);
 }
 
@@ -3413,6 +3456,48 @@ fn locale_and_font_scale_follow_the_environment() {
     engine.control().set_environment(environment);
     let after = until(&rx, |b| shows(b, "de-DE 1.234,5 1.5"));
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
+}
+
+/// Persian's data, as the bundle of an app listing it carries it: numbers
+/// and dates in its own digits, which `resolvedOptions()` names. The date
+/// is written in UTC, so the test holds in every machine's zone.
+const PERSIAN: &str = r#"import { mount, Text } from "nsh";
+import { locale } from "nsh";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ languages: { fa: PERSIAN } }));
+
+const date = new Date(Date.UTC(2026, 9, 16));
+
+mount(() => (
+  <Text>{`${locale()} ${new Intl.NumberFormat().resolvedOptions().numberingSystem} ${new Intl.NumberFormat().format(1234.5)} ${new Intl.DateTimeFormat("fa", { year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC" }).format(date)}`}</Text>
+));
+"#;
+
+#[test]
+fn persian_data_writes_its_own_digits() {
+    let app = PERSIAN.replace("PERSIAN", nsh_i18n::language_data("fa").unwrap());
+    let (engine, rx) = start(&app);
+    // The device's language is not Persian's: Latin digits, as before.
+    let first = until(&rx, |b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        first
+            .iter()
+            .any(|b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"))
+    );
+    let mut environment = Environment::default();
+    nsh_engine::HostEnvironment {
+        locale: nsh_engine::Locale::parse("fa-IR"),
+        font_scale: None,
+    }
+    .apply(&mut environment);
+    engine.control().set_environment(environment);
+    let after = until(&rx, |b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        after
+            .iter()
+            .any(|b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"))
+    );
 }
 
 const BASE_BUTTON: &str = r#"import { mount, signal, Text } from "nsh";

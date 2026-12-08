@@ -538,6 +538,13 @@ impl Native for MacNative {
             .unwrap_or_else(|| Err("the window is gone".to_owned()))
     }
 
+    fn system_menu_open(&self) -> bool {
+        // An input's edit menu (`Command::OpenEditMenu`): an `NSMenu` the
+        // app's model does not hold.
+        self.on_main(|_, _| crate::edit_menu::is_open())
+            .unwrap_or(false)
+    }
+
     fn close_menu(&self) -> Result<(), String> {
         self.on_main(|_, _| crate::chrome::close_open_menu())
             .unwrap_or_else(|| Err("the window is gone".to_owned()))
@@ -573,7 +580,6 @@ impl Native for MacNative {
     }
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
-        let (x, y) = (at.x.0, at.y.0);
         let target = self.target();
         let dropped = self.on_target(move |surface, _| {
             let root = (target != ROOT_ID)
@@ -584,13 +590,14 @@ impl Native for MacNative {
             // is picked again where the pointer is (a hover in this window
             // included), not in the main window.
             let pointer = crate::input::enter(surface, root);
-            let dropped = crate::file_drop::drop_uris(surface, x, y, uris);
+            let dropped = crate::file_drop::drop_test_urls(surface, at, uris);
             crate::input::enter(surface, pointer);
             dropped
         });
         match dropped {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => Err("no view there listens to `onFileDrop`".into()),
+            Some(Err(error)) => Err(error),
             None => Err("the window is gone".into()),
         }
     }
@@ -645,15 +652,20 @@ impl Native for MacNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // Escape, as a user goes back: in a focused field it only leaves
-        // it, so then once more.
+        // Escape, as a user goes back: in a focused field of a window without
+        // `closeOnEscape`, the first Escape only leaves the field, so send a
+        // second one if—and only if—the first actually ended editing (not when
+        // IME composition or a key binding consumed Escape and kept focus).
         self.on_key(|surface, window| {
             // The field of the window the keys go to: the input's window is
             // where the pointer last was (a hover elsewhere included).
-            if crate::text_input::editing_in(&crate::input::root_in(surface, window)) {
+            let root = crate::input::root_in(surface, window);
+            let blur_only = crate::text_input::editing_in(&root)
+                && !crate::window::closes_on_escape(surface, &root);
+            synth::key(surface, window, "Escape");
+            if blur_only && !crate::text_input::editing_in(&root) {
                 synth::key(surface, window, "Escape");
             }
-            synth::key(surface, window, "Escape");
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }

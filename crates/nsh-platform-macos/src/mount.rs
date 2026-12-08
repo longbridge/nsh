@@ -111,7 +111,10 @@ impl Mounter {
         // Already waiting: it was out of sight, and anything that could
         // show it since (a move, a batch) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
+        // No picture waits for it: one kept would hold its whole atlas
+        // until the view shows, if ever.
         if view.is_stale() {
+            crate::text::drop_raster(view);
             return;
         }
         // A batch's texts change by the hundred (a table's quotes): each
@@ -135,6 +138,10 @@ impl Mounter {
                 Damage::Rect(r) => view.redraw_rect(r),
                 _ => view.redraw(),
             }
+            // A picture the redraw did not show (a part redrawn in Core
+            // Animation's backing store, no content layer yet) is of no use
+            // to a later one: only a text's first drawing may show it.
+            crate::text::drop_raster(view);
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);
@@ -181,6 +188,7 @@ impl Mounter {
         for (view, damage, shown) in decided {
             // Put off by an earlier change of the same batch.
             if view.is_stale() {
+                crate::text::drop_raster(&view);
                 continue;
             }
             self.draw_or_wait(&view, damage, shown);
@@ -322,6 +330,25 @@ impl Mounter {
                 }
             }
         });
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                let (id, view) = match item {
+                    MountItem::Events { id, events } => (id, *events != Default::default()),
+                    MountItem::TrackStates { id, states } => (id, *states != 0),
+                    MountItem::ViewProps { id, props } => (id, {
+                        let mut props = (**props).clone();
+                        props.accessibility = Default::default();
+                        props.test_id = None;
+                        props != Default::default()
+                    }),
+                    _ => continue,
+                };
+                if view {
+                    ids.insert(*id);
+                }
+            }
+        });
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -334,6 +361,13 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        // Texts the batch left alone, painted again out of sparse atlases.
+        for (id, moved, from) in self.rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();
@@ -358,9 +392,32 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        // A plain view is made with no backing layer (#2066). Items that
+        // write only to its view, its state, its frame or its leaves' box
+        // can come before it has one; any other item about it gets it its
+        // layer first. Items about no view only reach views that already
+        // have their layer, or write state that `ensure_backed` reads.
+        if !matches!(
+            item,
+            MountItem::Create { .. }
+                | MountItem::Insert { .. }
+                | MountItem::Remove { .. }
+                | MountItem::Delete { .. }
+                | MountItem::Frame { .. }
+                | MountItem::ViewStyle { .. }
+                | MountItem::Text { .. }
+                | MountItem::Events { .. }
+                | MountItem::TrackStates { .. }
+                | MountItem::ViewProps { .. }
+                | MountItem::AccessibilityLabel { .. }
+                | MountItem::Overflow { .. }
+        ) && let Some(view) = item.view().and_then(|id| self.views.get(&id))
+        {
+            view.ensure_backed();
+        }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::new(surface.mtm, *id, *kind);
+                let view = NshView::mounted(surface.mtm, *id, *kind);
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
@@ -550,6 +607,11 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                // A decoration a box cannot draw (a border, a shadow,
+                // effects) needs its layer.
+                if !crate::decor::boxable(&view.state()) {
+                    view.ensure_backed();
+                }
                 if old.hidden != style.hidden {
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.
@@ -817,6 +879,11 @@ impl Mounter {
                     crate::text_input::insert_text(view, text);
                 }
             }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
+                }
+            }
             Command::ScrollTo { y, animated, .. }
                 if view.is_some_and(|v| v.kind() == ViewKind::Input) =>
             {
@@ -837,6 +904,12 @@ impl Mounter {
                     crate::access::focus(view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::edit_menu::open(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::edit_menu::close(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             // A window of the app's own (`Window.open`) shows dialog root
             // `id`.

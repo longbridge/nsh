@@ -43,15 +43,26 @@ final class Decor extends Drawable {
     private final RectF clipRect = new RectF();
     private final float[] clipRadii = new float[8];
 
+    /**
+     * The view that draws {@link #of}'s decoration: a screen's root box (the
+     * screen itself draws the theme's background), else the view itself. A
+     * change to the decoration invalidates this view: invalidating a parent
+     * does not record its children's display lists again, so a screen's root
+     * kept drawing its old background.
+     */
+    static View owner(View v) {
+        return v instanceof StackBox.ScreenBox ? ((StackBox.ScreenBox) v).root : v;
+    }
+
     /** The decoration of a view NSH styles, or null. */
     static Decor of(View v) {
-        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).root.decor;
-        if (v instanceof StackBox) return ((StackBox) v).decor;
-        if (v instanceof Box) return ((Box) v).decor;
-        if (v instanceof TextBox) return ((TextBox) v).decor;
-        if (v instanceof ImageBox) return ((ImageBox) v).decor;
-        if (v instanceof ScrollBox) return ((ScrollBox) v).decor;
-        if (v instanceof InputBox) return ((InputBox) v).decor;
+        View o = owner(v);
+        if (o instanceof StackBox) return ((StackBox) o).decor;
+        if (o instanceof Box) return ((Box) o).decor;
+        if (o instanceof TextBox) return ((TextBox) o).decor;
+        if (o instanceof ImageBox) return ((ImageBox) o).decor;
+        if (o instanceof ScrollBox) return ((ScrollBox) o).decor;
+        if (o instanceof InputBox) return ((InputBox) o).decor;
         return null;
     }
 
@@ -124,16 +135,30 @@ final class Decor extends Drawable {
     }
 
     /**
+     * The view {@link Backdrop} draws with `View.draw` itself, outside its
+     * render node, or null.
+     */
+    static View drawnWithoutNode;
+
+    private final Path outlineShape = new Path();
+
+    /**
      * Runs {@code draw} (a view's whole `draw`: its background, shadows,
-     * content and children) clipped to the view's clip path, if any.
+     * content and children) clipped to the view's clip path, if any, and to
+     * its rounded shape where its outline does not clip it.
      */
     void drawClipped(Canvas canvas, View v, Runnable draw) {
-        if (clipPath == null) {
+        // The outline clips (`clip`) only as a property of the view's render node. A backdrop
+        // draws the views behind it without that node: on a software canvas (its picture),
+        // where every view draws without one, or with `View.draw` for the views it draws itself.
+        boolean outline = v.getClipToOutline() && (!canvas.isHardwareAccelerated() || v == drawnWithoutNode);
+        if (clipPath == null && !outline) {
             draw.run();
             return;
         }
         int save = canvas.save();
-        canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
+        if (clipPath != null) canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
+        if (outline) canvas.clipPath(shape(new Rect(0, 0, v.getWidth(), v.getHeight()), 0, outlineShape));
         draw.run();
         canvas.restoreToCount(save);
     }
@@ -143,6 +168,7 @@ final class Decor extends Drawable {
     private final Path inner = new Path();
     private final Path side = new Path();
     private final RectF rect = new RectF();
+    private final RectF borderInner = new RectF();
     private final float[] corners = new float[8];
 
     /** True if an outer box shadow draws outside the box. */
@@ -166,12 +192,15 @@ final class Decor extends Drawable {
 
     /**
      * Whether this decoration draws at most one non-overlapping primitive (only a
-     * solid fill, or only a uniform border, with no gradients, shadows, outline,
+     * solid fill, a single gradient, or only a uniform border, with no shadows, outline,
      * mask, or backdrop): alpha can apply directly without an offscreen layer.
      */
     boolean hasSingleDecoration() {
-        if (gradients.length > 0 || backdrop != null || masks.length > 0 || boxShadows.length > 0 || outlineWidth > 0) {
+        if (backdrop != null || masks.length > 0 || boxShadows.length > 0 || outlineWidth > 0) {
             return false;
+        }
+        if (gradients.length > 0) {
+            return gradients.length == 1 && Color.alpha(fill) == 0 && !hasBorder();
         }
         if (Color.alpha(fill) > 0 && hasBorder()) return false;
         return !hasBorder() || uniformBorder();
@@ -1089,7 +1118,18 @@ final class Decor extends Drawable {
         }
         // Sides differ: fill the ring between the outer and inner edges, each
         // color within its sides' parts of the box.
-        ring(b);
+        float width = borderWidths[0];
+        boolean circularRing = Build.VERSION.SDK_INT >= 29 && borderStyle == 0 && uniformRadius()
+                && width > 0 && borderWidths[1] == width && borderWidths[2] == width && borderWidths[3] == width
+                && b.width() > 2 * width && b.height() > 2 * width;
+        float radius = 0;
+        if (circularRing) {
+            radius = fit(b)[0];
+            rect.set(b);
+            borderInner.set(b.left + width, b.top + width, b.right - width, b.bottom - width);
+        } else {
+            ring(b);
+        }
         paint.setStyle(Paint.Style.FILL);
         int done = 0;
         for (int i = 0; i < 4; i++) {
@@ -1110,14 +1150,18 @@ final class Decor extends Drawable {
                 if (borderWidths[j] > 0) whole = false;
             }
             paint.setColor(borderColors[i]);
-            if (whole) {
-                canvas.drawPath(path, paint);
-                continue;
+            if (!whole) {
+                canvas.save();
+                canvas.clipPath(side);
             }
-            canvas.save();
-            canvas.clipPath(side);
-            canvas.drawPath(path, paint);
-            canvas.restore();
+            if (circularRing) {
+                // Keep the same diagonal joins; only the outer-minus-inner shape changes.
+                float innerRadius = Math.max(0, radius - width);
+                canvas.drawDoubleRoundRect(rect, radius, radius, borderInner, innerRadius, innerRadius, paint);
+            } else {
+                canvas.drawPath(path, paint);
+            }
+            if (!whole) canvas.restore();
         }
     }
 

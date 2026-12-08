@@ -10,7 +10,7 @@ use nsh_core::{
 use nsh_platform_apple::core_text::{
     background_key, decoration_key, ellipsis_key, italic, italic_face, paragraph_is_rtl,
     reaches_past, slant_fallbacks, strikethrough_key, truncated_line_growth, truncated_line_x,
-    underline_key,
+    underline_key, with_weights,
 };
 use objc2::rc::Retained;
 use objc2_core_foundation::{
@@ -80,7 +80,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
         .font_family
         .and_then(|family| listed_fonts(&family.name(), size, style.font_weight))
         .unwrap_or_else(|| (system_font(size, style.font_weight), Vec::new()));
-    let (font, fallbacks) = if style.italic {
+    let (font, mut fallbacks) = if style.italic {
         // The listed families' italic faces. A family without one leans
         // ([`italic`]); as a fallback it stays upright here, where CoreText
         // would ignore the lean, and `slant_fallbacks` leans its runs.
@@ -92,6 +92,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
     } else {
         (font, fallbacks)
     };
+    let font = with_weights(font, &mut fallbacks, style.font_weight);
     with_cascade(with_features(font, style.font_variant), &fallbacks)
 }
 
@@ -821,16 +822,28 @@ impl CoreTextEngine {
             unsafe { kCTParagraphStyleAttributeName },
             paragraph.as_ref(),
         );
+        // Only where the language changes the glyphs or line breaking:
+        // CoreText opens a line break iterator per line in tagged text
+        // (`nsh_platform_apple::core_text::language_ranges`).
         if let Some(locale) = text.locale {
             let language = CFString::from_str(locale.as_str());
-            set(
-                CFRange {
-                    location: 0,
-                    length,
-                },
-                unsafe { kCTLanguageAttributeName },
-                language.as_ref(),
-            );
+            for range in
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
+            {
+                let end = (range.end as CFIndex).min(length);
+                let location = range.start as CFIndex;
+                if location >= end {
+                    break;
+                }
+                set(
+                    CFRange {
+                        location,
+                        length: end - location,
+                    },
+                    unsafe { kCTLanguageAttributeName },
+                    language.as_ref(),
+                );
+            }
         }
         for span in &text.spans {
             let range = CFRange {

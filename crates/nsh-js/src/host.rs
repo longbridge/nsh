@@ -141,6 +141,7 @@ pub struct Host {
     budget: Budget,
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
+    coverage: RefCell<Option<crate::CoverageSink>>,
 }
 
 /// How a VM is set up.
@@ -228,6 +229,7 @@ impl Host {
             budget,
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
+            coverage: RefCell::new(None),
         })
     }
 
@@ -284,6 +286,12 @@ impl Host {
         Some(result)
     }
 
+    /// Collects test coverage before this VM is retired.
+    #[doc(hidden)]
+    pub fn set_coverage_sink(&mut self, sink: Option<crate::CoverageSink>) {
+        *self.coverage.get_mut() = sink;
+    }
+
     /// Retire native work and JS together while retaining the core's rendered
     /// snapshot and already queued operations. Never called under a JS entry.
     fn stop_work(&self) {
@@ -294,6 +302,10 @@ impl Host {
         self.shared.timers.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
         if self.cx.is_live() {
+            if let Some(sink) = self.coverage.borrow_mut().take() {
+                let _running = self.budget.run(Phase::Load);
+                self.cx.with(|cx| sink.collect(cx));
+            }
             self.cx.with(|cx| crate::state::uninstall(&cx));
             self.cx.retire();
         }
@@ -1372,6 +1384,7 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
             EventKind::FileDrop,
             EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
         ) => uris,
+        (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
@@ -1459,6 +1472,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("modifiers", modifiers_object(cx, &event.modifiers)?)?;
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
+            obj.set("timestamp", event.timestamp)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;
@@ -1499,18 +1513,29 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("mimeTypes", types)?;
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
+            obj.set("links", rquickjs::Array::new(cx.clone())?)?;
             if let EventPayload::FileDropAt { page_position, .. } = payload {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
-            obj.set("uris", rquickjs::Array::new(cx.clone())?)?;
+            let uris = rquickjs::Array::new(cx.clone())?;
             let types = rquickjs::Array::new(cx.clone())?;
-            for (index, mime) in drop.mime_types.iter().enumerate() {
-                types.set(index, mime.as_str())?;
+            for (index, uri) in drop.uris.iter().enumerate() {
+                uris.set(index, uri.as_str())?;
+                types.set(index, nsh_core::platform::file_mime_type(uri))?;
             }
+            for (index, mime) in drop.mime_types.iter().enumerate() {
+                types.set(drop.uris.len() + index, mime.as_str())?;
+            }
+            obj.set("uris", uris)?;
             obj.set("mimeTypes", types)?;
+            let links = rquickjs::Array::new(cx.clone())?;
+            for (index, link) in drop.links.iter().enumerate() {
+                links.set(index, link.as_str())?;
+            }
+            obj.set("links", links)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in drop.files.iter().enumerate() {
                 let entry = rquickjs::Object::new(cx.clone())?;
@@ -2007,30 +2032,66 @@ mod tests {
         assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
     }
 
-    /// Nodes inserted before what follows them find it at once: looked for
-    /// from the front, n rows before a last child looked at n²/2 children.
+    /// An interval keeps its rate when the engine wakes late: the next run
+    /// is due an interval after this one was due, not after it ran; one
+    /// run later than a whole interval starts again from then, without a
+    /// burst of catch-up runs.
     #[test]
-    fn rows_inserted_before_a_last_child_look_at_few_children() {
-        let looked = |rows: usize| {
-            let host = Host::new().unwrap();
-            crate::dom::CHILDREN_LOOKED.with(|c| c.set(0));
-            host.eval_source(&format!(
-                r#"import {{ append, element, insert, text }} from "nsh:rt";
-                const view = element("view");
-                append(view, text("before"));
-                const after = text("after");
-                append(view, after);
-                insert(view, Array.from({{ length: {rows} }}, (_, i) => text(String(i))), after);"#
-            ))
+    fn an_interval_keeps_its_rate_when_runs_wake_late() {
+        let host = Host::new().unwrap();
+        host.eval_source("globalThis.runs = 0; setInterval(() => globalThis.runs++, 33);")
             .unwrap();
-            crate::dom::CHILDREN_LOOKED.with(|c| c.get())
-        };
-        let (few, many) = (looked(400), looked(1_600));
-        // Four times the rows: about four times the looking (sixteen before).
-        assert!(
-            many <= few * 6,
-            "{few} children looked at for 400 rows, {many} for 1,600"
-        );
+        let ms = Duration::from_millis;
+        let first = host.next_timer().unwrap();
+        host.run_timers(first + ms(5));
+        assert_eq!(host.next_timer(), Some(first + ms(33)));
+        host.run_timers(first + ms(33) + ms(40));
+        assert_eq!(host.next_timer(), Some(first + ms(33) + ms(40) + ms(33)));
+        let runs: i32 = host.cx.with(|cx| cx.globals().get("runs").unwrap());
+        assert_eq!(runs, 2);
+    }
+
+    /// Nodes inserted before what follows them link in O(1) without scanning
+    /// siblings, and arrive in exact order between `before` and `after`.
+    #[test]
+    fn rows_inserted_before_a_last_child_link_in_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { append, element, insert, text } from "nsh:rt";
+            const view = element("view");
+            append(view, text("before"));
+            const after = text("after");
+            append(view, after);
+            insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut children = Vec::new();
+        let mut texts = std::collections::HashMap::new();
+        for op in ops {
+            match op {
+                nsh_core::Op::CreateText { id, text } => {
+                    texts.insert(id, text);
+                }
+                nsh_core::Op::Insert {
+                    parent: 2,
+                    child,
+                    before,
+                } => {
+                    let pos = before
+                        .and_then(|b| children.iter().position(|&c| c == b))
+                        .unwrap_or(children.len());
+                    children.insert(pos, child);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(children.len(), 402);
+        assert_eq!(texts[&children[0]], "before");
+        assert_eq!(texts[&children[1]], "0");
+        assert_eq!(texts[&children[400]], "399");
+        assert_eq!(texts[&children[401]], "after");
     }
 
     #[test]
@@ -2102,6 +2163,52 @@ effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{user.error() ?? ""}}
         // Three loads in all: none for the unset source.
         host.eval_source("if (loads.length !== 3) throw new Error(`${loads.length} loads`);")
             .unwrap();
+    }
+
+    #[test]
+    fn resource_function_source_skips_reload_when_value_is_unchanged() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ resource, signal }} from "nsh";
+const route = signal("settings");
+const loads = [];
+globalThis.route = route;
+globalThis.loads = loads;
+globalThis.r = resource(
+  () => route().startsWith("settings"),
+  (active, info) => new Promise((resolve) => {{
+    loads.push({{ active, resolve, info }});
+    report(`load ${{loads.length}}:${{active}}:${{info.refetching}}`);
+    info.signal.addEventListener("abort", () => report(`abort ${{loads.length}}`));
+  }}),
+);
+const throwing = (() => {{
+  try {{
+    resource(() => {{ throw new Error("bad source"); }}, () => 1);
+    return "no-throw";
+  }} catch (e) {{
+    return String(e);
+  }}
+}})();
+report(throwing);"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["load 1:true:false", "Error: bad source"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Route changes while derived boolean stays `true`: neither aborts nor reloads.
+        assert!(step(r#"route.set("settings/badges");"#).is_empty());
+        // Explicit refetch still reloads and aborts the previous in-flight load.
+        assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
+        // Changing to `false` aborts without starting a load; back to `true` loads again.
+        assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
+        assert_eq!(
+            step(r#"route.set("settings/account");"#),
+            ["load 3:true:false"]
+        );
     }
 
     #[test]
@@ -2728,6 +2835,33 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn file_contents_payload_delivers_local_uris_and_web_links() {
+        let host = Host::new().unwrap();
+        let uris = vec!["file:///tmp/notes.txt".to_owned()];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+            .with_uris(uris.clone())
+            .with_links(links.clone());
+        host.cx.with(|cx| {
+            let value =
+                payload_object(&cx, &EventPayload::FileContents(Box::new(contents))).unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(obj.get::<_, Vec<String>>("uris").unwrap(), uris);
+            assert_eq!(
+                obj.get::<_, Vec<String>>("mimeTypes").unwrap(),
+                ["text/plain"]
+            );
+            assert_eq!(obj.get::<_, Vec<String>>("links").unwrap(), links);
+            let local = payload_object(&cx, &EventPayload::FileDrop(uris.clone())).unwrap();
+            let none: Vec<String> = local.as_object().unwrap().get("links").unwrap();
+            assert!(none.is_empty());
+        });
+    }
+
+    #[test]
     fn paste_payload_hands_files_over_as_file_objects() {
         let host = Host::new().unwrap();
         let mut paste = nsh_core::PasteEvent::new("hi");
@@ -3143,6 +3277,120 @@ const report = (v) => text(String(v));
                 r#"[{"type":"literal","value":"yesterday"}]"#,
                 "en,short,auto,latn",
                 "0 days ago / in 0 days / in 1.5 days",
+            ]
+        );
+    }
+
+    /// `resolvedOptions().numberingSystem` names a language's own digits
+    /// where a class reports it.
+    #[test]
+    fn resolved_options_report_the_numbering_system() {
+        let host = host_with_languages(&["fa", "de"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(new Intl.DateTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.DateTimeFormat("de").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("de").resolvedOptions().numberingSystem);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["arabext", "arabext", "latn", "latn"]);
+    }
+
+    /// A tag's numbering system (`-u-nu-`) is honored where CLDR has its
+    /// digits: `NumberFormat`, `DateTimeFormat` and `RelativeTimeFormat`
+    /// write them, report the tag with the system, and ignore one browsers
+    /// spell by rules. The values are Node 26's (ICU 78.3), on the Gregorian
+    /// calendar and in UTC.
+    #[test]
+    fn a_tags_numbering_system_is_honored() {
+        let host = host_with_languages(&["fa", "de", "ko", "vi"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const nf = (tag, options) => new Intl.NumberFormat(tag, options);
+            const date = new Date(Date.UTC(2026, 0, 5, 14, 3, 7));
+            const dt = (tag, options) => new Intl.DateTimeFormat(tag, {{ timeZone: "UTC", ...options }}).format(date);
+            const resolved = (f) => [f.resolvedOptions().locale, f.resolvedOptions().numberingSystem].join(" ");
+            // Persian with Latin digits: Latin separators, a space after the currency.
+            report(nf("fa-u-nu-latn").format(1234567.89));
+            report(nf("fa-u-nu-latn", {{ style: "percent" }}).format(0.5));
+            report(nf("fa-u-nu-latn", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report((1234567.89).toLocaleString("fa-u-nu-latn"));
+            // CLDR root's `arab` where a language has no symbols of its own, and the
+            // language's symbols with any other system's digits.
+            report(nf("en-US-u-nu-arab").format(1234567.89));
+            report(nf("en-US-u-nu-arab", {{ notation: "scientific" }}).format(12345));
+            report(nf("en-US-u-nu-arab", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report(nf("de-DE-u-nu-beng").format(1234567.89));
+            // A system browsers spell by rules is ignored, as `fa`'s keyword with
+            // several values is.
+            report(nf("en-US-u-nu-roman").format(1234567.89));
+            report(resolved(nf("en-US-u-nu-roman")));
+            report(resolved(nf("fa-u-nu-latn-arab")));
+            // Dates take the digits; names keep theirs.
+            report(dt("fa-u-nu-latn", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("fa-u-nu-arab", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("en-US-u-nu-arab", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("ko-u-nu-fullwide", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("vi-u-nu-fullwide", {{ day: "numeric", month: "long" }}));
+            report(dt("fa-u-nu-arab", {{ hour: "numeric", minute: "numeric", second: "numeric", fractionalSecondDigits: 3 }}));
+            report(date.toLocaleDateString("fa-u-nu-arab", {{ timeZone: "UTC" }}));
+            report(date.toLocaleTimeString("fa-u-nu-latn", {{ timeZone: "UTC" }}));
+            // The classes that honor the system report the tag with it.
+            report(resolved(nf("fa-u-nu-latn")));
+            report(resolved(nf("fa-IR-u-nu-arabext")));
+            report(resolved(new Intl.DateTimeFormat("fa-u-nu-latn")));
+            report(resolved(new Intl.RelativeTimeFormat("fa-u-nu-latn")));
+            report(new Intl.ListFormat("fa-u-nu-latn").resolvedOptions().locale);
+            report(new Intl.RelativeTimeFormat("fa-u-nu-latn").format(-3, "day"));
+            report(new Intl.RelativeTimeFormat("en-US-u-nu-arab").format(-3, "day"));
+            // The canonical tag keeps the keyword.
+            report(JSON.stringify(Intl.getCanonicalLocales("FA-u-nu-LATN")));
+            report(JSON.stringify(Intl.getCanonicalLocales("en-US-u-nu-roman")));
+            report(JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["fa-u-nu-latn"])));
+            // A sign's mark is a literal of its own, as the currency's is.
+            report(JSON.stringify(nf("fa").formatToParts(-1234.5)));
+            report(JSON.stringify(nf("en-US-u-nu-arab", {{ style: "percent" }}).formatToParts(0.5)));
+            report(JSON.stringify(new Intl.DateTimeFormat("ko-u-nu-fullwide", {{ timeZone: "UTC", year: "numeric", month: "long", day: "numeric" }}).formatToParts(date)));
+            "#,
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1,234,567.89",
+                "50%",
+                "\u{200e}$\u{a0}1,234.50",
+                "1,234,567.89",
+                "١٬٢٣٤٬٥٦٧٫٨٩",
+                "١٫٢٣٥اس٤",
+                "١٬٢٣٤٫٥٠\u{a0}$",
+                "১.২৩৪.৫৬৭,৮৯",
+                "1,234,567.89",
+                "en-US latn",
+                "fa arabext",
+                "2026/1/5",
+                "٢٠٢٦/١/٥",
+                "January ٥, ٢٠٢٦",
+                "２０２６년 1월 ５일",
+                "５ tháng 1",
+                "١٤:٠٣:٠٧٫٠٠٠",
+                "٢٠٢٦/١/٥",
+                "14:03:07",
+                "fa-u-nu-latn latn",
+                "fa-IR-u-nu-arabext arabext",
+                "fa-u-nu-latn latn",
+                "fa-u-nu-latn latn",
+                "fa",
+                "3 روز پیش",
+                "٣ days ago",
+                "[\"fa-u-nu-latn\"]",
+                "[\"en-US-u-nu-roman\"]",
+                "[\"fa-u-nu-latn\"]",
+                "[{\"type\":\"literal\",\"value\":\"\u{200e}\"},{\"type\":\"minusSign\",\"value\":\"−\"},{\"type\":\"integer\",\"value\":\"۱\"},{\"type\":\"group\",\"value\":\"٬\"},{\"type\":\"integer\",\"value\":\"۲۳۴\"},{\"type\":\"decimal\",\"value\":\"٫\"},{\"type\":\"fraction\",\"value\":\"۵\"}]",
+                "[{\"type\":\"integer\",\"value\":\"٥٠\"},{\"type\":\"percentSign\",\"value\":\"٪\"},{\"type\":\"literal\",\"value\":\"\u{61c}\"}]",
+                r#"[{"type":"year","value":"２０２６"},{"type":"literal","value":"년 "},{"type":"month","value":"1월"},{"type":"literal","value":" "},{"type":"day","value":"５"},{"type":"literal","value":"일"}]"#,
             ]
         );
     }

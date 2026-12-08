@@ -19,7 +19,7 @@ class FakeTarget {
   }
 }
 
-let focused: FakeButton | null = null;
+let focused: FakeTarget | null = null;
 
 class FakeButton extends FakeTarget {
   dataset: { demoLayout: 'mobile' | 'desktop' };
@@ -69,15 +69,62 @@ class FakeDemo extends FakeTarget {
   }
 }
 
-function makeRoot(demos: FakeDemo[]) {
+class FakeTab extends FakeTarget {
+  dataset: { demoView: 'preview' | 'source' };
+  tabIndex: number;
+  private attrs = new Map<string, string>();
+  constructor(view: 'preview' | 'source', selected: boolean) {
+    super();
+    this.dataset = { demoView: view };
+    this.tabIndex = selected ? 0 : -1;
+    this.attrs.set('aria-selected', String(selected));
+    this.attrs.set('aria-controls', `demo-${view}`);
+  }
+  setAttribute(name: string, value: string) {
+    this.attrs.set(name, value);
+  }
+  getAttribute(name: string) {
+    return this.attrs.get(name) ?? null;
+  }
+  focus() {
+    focused = this;
+  }
+}
+
+class FakeViewDemo extends FakeTarget {
+  dataset: { view: 'preview' | 'source' };
+  preview: FakeTab;
+  source: FakeTab;
+  constructor(view: 'preview' | 'source' = 'preview') {
+    super();
+    this.dataset = { view };
+    this.preview = new FakeTab('preview', view === 'preview');
+    this.source = new FakeTab('source', view === 'source');
+  }
+  querySelectorAll(selector: string) {
+    if (selector === '[data-demo-view]') return [this.preview, this.source];
+    return [];
+  }
+}
+
+class FakePanel {
+  active = true;
+  toggleAttribute(name: string, force?: boolean) {
+    if (name === 'data-active' && force !== undefined) this.active = force;
+  }
+}
+
+function makeRoot(demos: FakeDemo[], views: FakeViewDemo[] = []) {
   return {
     querySelectorAll(selector: string) {
-      return selector === '.demo[data-layout]' ? demos : [];
+      if (selector === '.demo[data-layout]') return demos;
+      if (selector === '.demo[data-view]') return views;
+      return [];
     },
   } as unknown as ParentNode;
 }
 
-function keydown(button: FakeButton, key: string, modifiers = {}) {
+function keydown(button: FakeTarget, key: string, modifiers = {}) {
   let defaultPrevented = false;
   button.dispatchEvent({
     type: 'keydown',
@@ -106,6 +153,8 @@ const fakeStorage = {
   clear: () => storage.clear(),
 };
 
+const panels = new Map<string, FakePanel>();
+
 const globals = globalThis as unknown as Record<string, unknown>;
 let original: Record<string, unknown>;
 let initDemos: (root?: ParentNode) => void;
@@ -121,6 +170,7 @@ beforeAll(async () => {
   globals.document = {
     documentElement: { classList: { contains: () => false } },
     addEventListener() {},
+    getElementById: (id: string) => panels.get(id) ?? null,
   };
   globals.MutationObserver = FakeObserver;
   globals.ResizeObserver = FakeObserver;
@@ -141,6 +191,9 @@ afterAll(() => {
 beforeEach(() => {
   storage.clear();
   focused = null;
+  panels.clear();
+  panels.set('demo-preview', new FakePanel());
+  panels.set('demo-source', new FakePanel());
 });
 
 test('ArrowRight on Mobile chooses Desktop, moves aria-checked and tabIndex, focuses it, and prevents default', () => {
@@ -244,4 +297,65 @@ test('a click still chooses a layout', () => {
   expect(first.mobile.tabIndex).toBe(-1);
   expect(storage.get('nsh-demo-layout')).toBe('desktop');
   expect(second.dataset.layout).toBe('desktop');
+});
+
+test('an arrow with Alt, Ctrl or Cmd leaves the selected tab as it is and keeps its default action', () => {
+  const demo = new FakeViewDemo();
+  initDemos(makeRoot([], [demo]));
+
+  for (const key of ['ArrowLeft', 'ArrowRight']) {
+    for (const modifier of ['altKey', 'ctrlKey', 'metaKey']) {
+      expect(keydown(demo.preview, key, { [modifier]: true })).toBe(false);
+      expect(demo.dataset.view).toBe('preview');
+      expect(demo.preview.getAttribute('aria-selected')).toBe('true');
+      expect(demo.preview.tabIndex).toBe(0);
+      expect(demo.source.getAttribute('aria-selected')).toBe('false');
+      expect(demo.source.tabIndex).toBe(-1);
+      expect(focused).toBeNull();
+    }
+  }
+});
+
+test('ArrowRight alone selects and focuses the next tab, wrapping from the last to the first', () => {
+  const demo = new FakeViewDemo();
+  initDemos(makeRoot([], [demo]));
+
+  expect(keydown(demo.preview, 'ArrowRight')).toBe(true);
+  expect(demo.dataset.view).toBe('source');
+  expect(demo.source.getAttribute('aria-selected')).toBe('true');
+  expect(demo.source.tabIndex).toBe(0);
+  expect(demo.preview.getAttribute('aria-selected')).toBe('false');
+  expect(demo.preview.tabIndex).toBe(-1);
+  expect(focused).toBe(demo.source);
+  expect(panels.get('demo-source')!.active).toBe(true);
+  expect(panels.get('demo-preview')!.active).toBe(false);
+
+  expect(keydown(demo.source, 'ArrowRight')).toBe(true);
+  expect(demo.dataset.view).toBe('preview');
+  expect(demo.preview.getAttribute('aria-selected')).toBe('true');
+  expect(demo.preview.tabIndex).toBe(0);
+  expect(demo.source.getAttribute('aria-selected')).toBe('false');
+  expect(demo.source.tabIndex).toBe(-1);
+  expect(focused).toBe(demo.preview);
+});
+
+test('ArrowLeft alone selects and focuses the previous tab, wrapping from the first to the last', () => {
+  const demo = new FakeViewDemo();
+  initDemos(makeRoot([], [demo]));
+
+  expect(keydown(demo.preview, 'ArrowLeft')).toBe(true);
+  expect(demo.dataset.view).toBe('source');
+  expect(demo.source.getAttribute('aria-selected')).toBe('true');
+  expect(demo.source.tabIndex).toBe(0);
+  expect(demo.preview.getAttribute('aria-selected')).toBe('false');
+  expect(demo.preview.tabIndex).toBe(-1);
+  expect(focused).toBe(demo.source);
+
+  expect(keydown(demo.source, 'ArrowLeft')).toBe(true);
+  expect(demo.dataset.view).toBe('preview');
+  expect(demo.preview.getAttribute('aria-selected')).toBe('true');
+  expect(demo.preview.tabIndex).toBe(0);
+  expect(demo.source.getAttribute('aria-selected')).toBe('false');
+  expect(demo.source.tabIndex).toBe(-1);
+  expect(focused).toBe(demo.preview);
 });

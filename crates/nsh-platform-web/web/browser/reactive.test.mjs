@@ -13,6 +13,7 @@ import { createHot } from "./hot.js";
 import { createKeymap } from "./keymap.js";
 import { createEnvironment } from "./environment.js";
 import { createComponents } from "./components.js";
+import { createLists } from "./list.js";
 
 const path = process.env.NSH_BROWSER_WASM;
 
@@ -146,7 +147,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -699,6 +700,68 @@ test("virtualized lists recycle owners and preserve the last item while data shr
   close();
 });
 
+test("virtualized lists make no new cell for a row past the end after data shrinks", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const calls = [];
+  const invoke = (op, args) => calls.push([op, args]);
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), rows = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) {
+      const row = { id: item().id };
+      rows.push(row);
+      return row.id;
+    },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1"]);
+
+  data.set(all.slice(0, 2));
+  assert.doesNotThrow(() => lists.bind(id, [[2, 4]]));
+  assert.equal(rows.length, 2);
+  lists.bind(id, [[1, 1]]);
+  assert.equal(rows.length, 2);
+
+  data.set(all);
+  lists.bind(id, [[2, 4]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close } = await fixture();
@@ -808,6 +871,59 @@ test("list reads props.each once per reactive change across empty, separator and
   close();
 });
 
+test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as changes", () => {
+  const splicesOnRebuild = (keyExtractor, nextIds = ["a", "b", "c", "d"]) => {
+    const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+    const effects = [], setProps = [];
+    let nextNodeId = 0;
+    const reactive = {
+      getOwner: () => null,
+      cleanup() {},
+      untracked: f => f(),
+      batch: f => f(),
+      runWithOwner: (owner, f) => f(),
+      root: f => f(() => {}),
+      signal(value) {
+        const get = () => value;
+        get.set = next => { value = next; };
+        return get;
+      },
+      computed(fn) {
+        let previous;
+        return () => { previous = fn(previous); return previous; };
+      },
+      renderEffect(fn) { effects.push(fn); fn(); },
+    };
+    const dom = {
+      rt: {
+        element(kind) {
+          const node = { kind };
+          nextNodeId += 2;
+          values.nodeIds.set(node, nextNodeId);
+          return node;
+        },
+        prop(node, key, value) { setProps.push([key, value]); },
+        append() {},
+        insert() {},
+      },
+      listen() {},
+    };
+    const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
+    const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
+    lists.render({ get each() { return data(); }, keyExtractor, children: () => null });
+    data.set(nextIds.map(id => ({ id })));
+    for (const effect of effects) effect();
+    return setProps.filter(([key]) => key === "splice").map(([, value]) => value);
+  };
+
+  assert.deepEqual(splicesOnRebuild(item => item.id), [[3, 0, 1]]);
+  assert.deepEqual(splicesOnRebuild(), [[0, 3, 4]]);
+  assert.deepEqual(splicesOnRebuild(item => {
+    if (item.id === "b") throw new Error("missing key");
+    return item.id;
+  }, ["a", "b", "c"]), [[1, 1, 1]]);
+});
+
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
   const { createResource } = await import("./resource.js");
   const { api, invoke, close } = await fixture();
@@ -857,6 +973,282 @@ test("list binding continues after a row failure and teardown finishes after cle
   close();
 });
 
+test("readonly list sources bind lazily, replace without scanning keys, and support spliceFrom and viewability", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const reads = [];
+  const makeSource = (prefix, len, spliceFrom) => ({
+    length: len,
+    at(i) {
+      reads.push(`${prefix}:${i}`);
+      return { id: `${prefix}-${i}`, label: `${prefix}:${i}` };
+    },
+    ...(spliceFrom ? { spliceFrom } : {}),
+  });
+  const first = makeSource("v1", 100000);
+  const data = api.signal(first);
+  const tick = api.signal(0);
+  const shown = [], reports = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    node = lists.render({
+      get each() { tick(); return data(); },
+      keyExtractor: item => item.id,
+      onViewableItemsChange: info => reports.push(info),
+      children(item) { return () => { const v = item().label; shown.push(v); return v; }; },
+    });
+  });
+  const id = values.nodeIds.get(node);
+  assert.deepEqual(reads, []);
+  lists.bind(id, [[0, 0], [1, 99999]]);
+  assert.deepEqual(reads, ["v1:0", "v1:99999"]);
+  assert.deepEqual(shown, ["v1:0", "v1:99999"]);
+  // Same-identity re-evaluation short-circuits without reading rows.
+  tick.set(1);
+  assert.deepEqual(reads, ["v1:0", "v1:99999"]);
+  // Full replacement reads only bound cells, never scanning 100,000 keys.
+  const second = makeSource("v2", 100000);
+  data.set(second);
+  assert.deepEqual(reads, ["v1:0", "v1:99999", "v2:0", "v2:99999"]);
+  // Prepend via spliceFrom shifts bound indices cleanly.
+  const third = {
+    length: 100001,
+    at(i) { reads.push(`v3:${i}`); return { id: `v3-${i}`, label: i === 0 ? "prepended" : `v2:${i - 1}` }; },
+    spliceFrom(prev) { if (prev === second) return [0, 0, 1]; },
+  };
+  data.set(third);
+  assert.deepEqual(reads.slice(-2).sort(), ["v3:1", "v3:100000"]);
+  // [0, 0, 0] refreshes bound cells without structural splice.
+  const fourth = {
+    length: 100001,
+    at(i) { reads.push(`v4:${i}`); return { id: `v4-${i}`, label: `v4:${i}` }; },
+    spliceFrom(prev) { if (prev === third) return [0, 0, 0]; },
+  };
+  data.set(fourth);
+  assert.deepEqual(shown.slice(-2).sort(), ["v4:1", "v4:100000"]);
+  // Viewability reads each newly viewable row once and recovers after a thrown read.
+  const beforeView = reads.length;
+  dom.event(id, "onViewableItemsChange", { first: 5, last: 6 });
+  assert.deepEqual(reads.slice(beforeView), ["v4:5", "v4:6"]);
+  assert.equal(reports.length, 1);
+  assert.deepEqual(reports[0].viewableItems.map(t => t.key), ["v4-5", "v4-6"]);
+  let failRow = true;
+  data.set({
+    length: 100001,
+    at(i) {
+      if (failRow && i === 8) throw new Error("view boom");
+      return { id: `v5-${i}`, label: `v5:${i}` };
+    },
+  });
+  assert.throws(() => dom.event(id, "onViewableItemsChange", { first: 7, last: 8 }), /view boom/);
+  assert.equal(reports.length, 1);
+  failRow = false;
+  dom.event(id, "onViewableItemsChange", { first: 7, last: 8 });
+  assert.equal(reports.length, 2);
+  assert.deepEqual(reports[1].viewableItems.map(t => t.key), ["v5-7", "v5-8"]);
+  // Validation rejects missing at, invalid length, non-function spliceFrom, and invalid splice tuple.
+  assert.throws(() => lists.render({ each: { length: 1 }, children: () => null }), TypeError);
+  assert.throws(() => lists.render({ each: { length: 4194305, at: () => 0 }, children: () => null }), RangeError);
+  assert.throws(() => lists.render({ each: { length: 1, at: () => 0, spliceFrom: 123 }, children: () => null }), TypeError);
+  assert.throws(() => data.set({ length: 100001, at: i => i, spliceFrom: () => [0, 1] }), RangeError);
+  assert.throws(() => lists.render({ each: new Proxy([], { get(t, p, r) { return p === "length" ? 4294967296 : Reflect.get(t, p, r); } }), children: () => null }), RangeError);
+  // Atomic multi-slot recycle: cross-row observer runs once with [2, 3], never torn [2, 1].
+  const idxGetters = [], seenPairs = [];
+  let aNode, aDispose;
+  api.root(stop => {
+    aDispose = stop;
+    aNode = lists.render({
+      each: { length: 6, at: i => "a-" + i },
+      children: (item, idx) => { idxGetters.push(idx); return () => item(); },
+    });
+  });
+  const aId = values.nodeIds.get(aNode);
+  lists.bind(aId, [[0, 0], [1, 1]]);
+  let wDispose;
+  api.root(stop => {
+    wDispose = stop;
+    api.effect(() => { seenPairs.push(idxGetters[0]() + "," + idxGetters[1]()); });
+  });
+  assert.deepEqual(seenPairs, ["0,1"]);
+  lists.bind(aId, [[0, 2], [1, 3]]);
+  assert.deepEqual(seenPairs, ["0,1", "2,3"]);
+  wDispose();
+  aDispose();
+  // Throwing onViewableItemsChange getter must not consume the range.
+  let failGetter = true;
+  const getterReports = [];
+  let gNode, gDispose;
+  api.root(stop => {
+    gDispose = stop;
+    gNode = lists.render({
+      each: { length: 4, at: i => ({ id: `g-${i}` }) },
+      children: () => null,
+      get onViewableItemsChange() {
+        if (failGetter) throw new Error("getter boom");
+        return info => getterReports.push(info.viewableItems.map(t => t.key));
+      },
+    });
+  });
+  const gId = values.nodeIds.get(gNode);
+  assert.throws(() => dom.event(gId, "onViewableItemsChange", { first: 1, last: 2 }), /getter boom/);
+  assert.equal(getterReports.length, 0);
+  failGetter = false;
+  dom.event(gId, "onViewableItemsChange", { first: 1, last: 2 });
+  assert.deepEqual(getterReports, [["g-1", "g-2"]]);
+  gDispose();
+  // Disposing the list from an empty snapshot's length getter must not mount the empty slot.
+  let emptyRenders = 0, eDispose;
+  const eSrc = api.signal({ length: 1, at: () => "x" });
+  api.root(stop => {
+    eDispose = stop;
+    lists.render({
+      get each() { return eSrc(); },
+      empty: () => { emptyRenders++; return "empty"; },
+      children: () => null,
+    });
+  });
+  let eLenReads = 0;
+  eSrc.set({
+    get length() {
+      eLenReads++;
+      if (eLenReads === 3) eDispose();
+      return 0;
+    },
+    at: () => "x",
+  });
+  assert.equal(eLenReads, 3);
+  assert.equal(emptyRenders, 0);
+  // Disposing the list from a snapshot's length getter inside a bound cell's separator effect must not call the separator factory.
+  let sepRenders = 0, sepDispose;
+  const sepSrc = api.signal({ length: 1, at: () => "only" });
+  let sepNode;
+  api.root(stop => {
+    sepDispose = stop;
+    sepNode = lists.render({
+      get each() { return sepSrc(); },
+      separator: () => { sepRenders++; return "sep"; },
+      children: item => () => item(),
+    });
+  });
+  lists.bind(values.nodeIds.get(sepNode), [[0, 0]]);
+  assert.equal(sepRenders, 0);
+  let sepLenReads = 0;
+  sepSrc.set({
+    get length() {
+      sepLenReads++;
+      // 1: items memo, 2: splice/count effect, 3: bound cell item memo, 4: separator effect.
+      if (sepLenReads === 4) sepDispose();
+      return 2;
+    },
+    at: i => "row-" + i,
+  });
+  assert.equal(sepLenReads, 4);
+  assert.equal(sepRenders, 0);
+  // A spliceFrom callable with a shadowed non-function .call property still runs with next as receiver.
+  const cFirst = { length: 2, at: i => "c" + i };
+  const cSrc = api.signal(cFirst);
+  let cReceiver, cNode, cDispose;
+  api.root(stop => {
+    cDispose = stop;
+    cNode = lists.render({
+      get each() { return cSrc(); },
+      children: item => () => item(),
+    });
+  });
+  const cSplice = function(prev) { cReceiver = this; return prev === cFirst ? [0, 0, 1] : undefined; };
+  cSplice.call = 123;
+  const cSecond = { length: 3, at: i => "c" + i, spliceFrom: cSplice };
+  cSrc.set(cSecond);
+  assert.equal(cReceiver, cSecond);
+  cDispose();
+  // Viewability keyExtractor and onViewableItemsChange preserve props as their `this` receiver.
+  const receivers = [];
+  let rProps, rNode, rDispose;
+  api.root(stop => {
+    rDispose = stop;
+    rProps = {
+      each: ["x", "y"],
+      children: () => null,
+      keyExtractor(item, i) { receivers.push(["key", this === rProps, this.each[i]]); return item; },
+      onViewableItemsChange(info) { receivers.push(["view", this === rProps, info.viewableItems.length]); },
+    };
+    rNode = lists.render(rProps);
+  });
+  dom.event(values.nodeIds.get(rNode), "onViewableItemsChange", { first: 0, last: 0 });
+  assert.deepEqual(receivers, [["key", true, "x"], ["view", true, 1]]);
+  rDispose();
+  // Replacing a closed source (length/at throw) or a revoked Proxy source must not freeze the list.
+  const recSplices = [], recCounts = [];
+  const recDom = {
+    ...dom,
+    rt: {
+      ...dom.rt,
+      prop(target, key, value) {
+        if (key === "splice") recSplices.push(value);
+        if (key === "count") recCounts.push(value);
+        return dom.rt.prop(target, key, value);
+      },
+    },
+  };
+  const recLists = createLists(invoke, values, api, recDom, () => true, () => {});
+  let closed = false;
+  const closedPrev = {
+    get length() { if (closed) throw new Error("source closed"); return 2; },
+    at(i) { if (closed) throw new Error("source closed"); return i === 0 ? "old0" : "old1"; },
+  };
+  const recoverySrc = api.signal(closedPrev);
+  const recoverySeen = [];
+  let recNode, recDispose;
+  api.root(stop => {
+    recDispose = stop;
+    recNode = recLists.render({
+      get each() { return recoverySrc(); },
+      children: (item, index) => {
+        api.renderEffect(() => { recoverySeen.push(index() + ":" + item()); });
+        return null;
+      },
+    });
+  });
+  const recId = values.nodeIds.get(recNode);
+  recLists.bind(recId, [[0, 0]]);
+  assert.equal(recoverySeen.at(-1), "0:old0");
+  // Rejected spliceFrom keeps previous length/kind intact.
+  assert.throws(() => recoverySrc.set({ length: 5, at: i => "bad" + i, spliceFrom() { throw new Error("splice boom"); } }), /splice boom/);
+  recSplices.length = 0;
+  recCounts.length = 0;
+  closed = true;
+  recoverySrc.set(["a"]);
+  assert.deepEqual(recSplices, [[0, 2, 1]]);
+  assert.deepEqual(recCounts, [1]);
+  assert.equal(recoverySeen.at(-1), "0:a");
+  recSplices.length = 0;
+  recCounts.length = 0;
+  recoverySrc.set(["a", "b", "c"]);
+  assert.deepEqual(recSplices, [[1, 0, 2]]);
+  assert.deepEqual(recCounts, [3]);
+  // Revoked Proxy previous source recovers cleanly including spliceFrom cell shift.
+  const { proxy: revProxy, revoke: revokeSrc } = Proxy.revocable({ length: 2, at: i => i === 0 ? "p0" : "p1" }, {});
+  recoverySrc.set(revProxy);
+  assert.equal(recoverySeen.at(-1), "0:p0");
+  recSplices.length = 0;
+  recCounts.length = 0;
+  revokeSrc();
+  const prepended = ["n0", "n1", "p0", "p1"];
+  recoverySrc.set({
+    length: prepended.length,
+    at: i => prepended[i],
+    spliceFrom(prev) { return prev === revProxy ? [0, 0, 2] : undefined; },
+  });
+  assert.deepEqual(recSplices, [[0, 0, 2]]);
+  assert.deepEqual(recCounts, [4]);
+  assert.equal(recoverySeen.at(-1), "2:p0");
+  recDispose();
+  dispose();
+  close();
+});
+
 test("standard utilities retain Buffer, hash, compression, and virtual path behavior", { skip: !path }, async () => {
   const { createStandard } = await import("./standard.js");
   const { invoke, close } = await fixture();
@@ -872,7 +1264,7 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   for (const [compress, decompress] of [["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"], ["brotliCompress", "brotliDecompress"], ["zstdCompress", "zstdDecompress"]]) {
     assert.equal(zlib[decompress + "Sync"](zlib[compress + "Sync"](bytes)).toString(), "Native Shell");
   }
-  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), /output exceeds/);
+  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
   assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
@@ -1109,6 +1501,16 @@ test("native touch payloads keep each point's pointer type, pressure and tilt", 
   } finally { f.close(); }
 });
 
+test("a key's payload carries the native host's fields, its time included", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    assert.deepEqual(f.keyEvent(), {
+      key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
+      modifiers: { control: false, alt: false, shift: false, platform: false },
+    });
+  } finally { f.close(); }
+});
+
 test("touch handlers see the pointer fields on the event, touches and changedTouches", { skip: !path }, async () => {
   const f=await fixture();const gestures=createGestures(f.invoke,f.values,f.api,f.dom,()=>!f.values.closed,()=>{});f.dom.setTouches(gestures);
   const seen=[];let view,dispose;
@@ -1127,14 +1529,22 @@ test("touch handlers see the pointer fields on the event, touches and changedTou
   dispose();f.close();
 });
 
-test("native file drops preserve URIs and optional page position", { skip: !path }, async () => {
+test("native file drops preserve URIs, links and optional page position", { skip: !path }, async () => {
   const f = await fixture();
   try {
     const uris = ["file:///tmp/hello.txt", "file:///tmp/world.txt"];
     const mimeTypes = ["text/plain", "text/plain"];
     assert.deepEqual(f.fileDropEvents(), [
-      { uris, mimeTypes, files: [] },
-      { uris, mimeTypes, files: [], pagePosition: { x: 30, y: 40 } },
+      { uris, mimeTypes, files: [], links: [] },
+      { uris, mimeTypes, files: [], links: [], pagePosition: { x: 30, y: 40 } },
+      {
+        uris: ["file:///tmp/notes.pdf"],
+        mimeTypes: ["application/pdf", "image/png"],
+        files: [],
+        links: ["https://example.com/a.png", "http://example.org/page"],
+        pagePosition: { x: 12, y: 34 },
+      },
+      { uris: [], mimeTypes: ["text/plain"], files: [], links: [] },
     ]);
   } finally { f.close(); }
 });
@@ -1170,9 +1580,146 @@ test("what a component's children read runs them alone, never the expression tha
   dispose(); close();
 });
 
+test("nested dynamic arrays isolate sibling memos and prevent effect-driven remount loops", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  let mounts = 0, siblingRuns = 0, dispose;
+  let trigger = null;
+  let cached = null;
+  const UsageWidget = () => {
+    mounts++;
+    const obs = api.signal(null);
+    api.effect(() => {
+      if (cached !== null && mounts < 5) obs.set(cached);
+      trigger = value => { cached = value; obs.set(value); };
+    });
+    return dom.rt.cond(() => obs() !== null, () => dom.rt.text("ok:" + obs()));
+  };
+  const slots = api.signal(["other", "usage"]);
+  api.root(stop => {
+    dispose = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, [
+      dom.rt.cond(() => false, () => dom.rt.element("view")),
+      dom.rt.cond(() => true, () => [
+        dom.rt.element("view"),
+        dom.rt.cond(() => true, () =>
+          dom.rt.each(slots, item => item() === "usage"
+            ? dom.rt.cond(() => true, () => () => dom.rt.component(UsageWidget, {}))
+            : dom.rt.element("view"), item => item),
+        ),
+        dom.rt.cond(() => false, () => dom.rt.element("view"), () => () => { siblingRuns++; return dom.rt.element("view"); }),
+      ]),
+    ]);
+  });
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("ready");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("updated");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  slots.set(["usage"]);
+  const mountsAfterResize = mounts;
+  trigger(null);
+  trigger("single-slot");
+  assert.equal(mounts, mountsAfterResize);
+  assert.equal(siblingRuns, 1);
+
+  // Directly nested arrays inside insert() also isolate dynamic siblings.
+  const nestedA = api.signal("a0");
+  let nestedARuns = 0, nestedBRuns = 0;
+  let disposeNested;
+  api.root(stop => {
+    disposeNested = stop;
+    dom.rt.insert(dom.rt.element("view"), [
+      [() => { nestedARuns++; return nestedA(); }, () => { nestedBRuns++; return "b"; }],
+      dom.rt.element("view"),
+    ]);
+  });
+  assert.equal(nestedARuns, 1);
+  assert.equal(nestedBRuns, 1);
+  nestedA.set("a1");
+  assert.equal(nestedARuns, 2);
+  assert.equal(nestedBRuns, 1);
+  disposeNested();
+  dispose(); close();
+});
+
+test("item memo does not swallow in-place array updates notified via equals: false signals", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  const contains = (p, c) => Boolean(invoke(313, [values.nodeIds.get(p), values.nodeIds.get(c)]));
+  for (const withSibling of [false, true]) {
+    let dispose;
+    const parent = dom.rt.element("view");
+    const a = dom.rt.element("view");
+    const b = dom.rt.element("view");
+    const footer = dom.rt.element("view");
+    const items = [a];
+    const children = api.signal(items, { equals: false });
+    api.root(stop => {
+      dispose = stop;
+      dom.rt.insert(parent, withSibling ? [children, footer] : [children]);
+    });
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), false);
+    items.push(b);
+    children.set(items);
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), true);
+    if (withSibling) assert.equal(contains(parent, footer), true);
+    dispose();
+  }
+  close();
+});
+
 test("native video loads nest their size as the native JS host does", { skip: !path }, async () => {
   const f = await fixture();
   try {
     assert.deepEqual(f.videoLoadEvent(), { duration: 12.5, size: { width: 1920, height: 1080 } });
   } finally { f.close(); }
+});
+
+test("released DOM nodes and disposed row lists reject stale operations including re-entrant dispose", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  let disposedRows = 0;
+  let stopInner = null;
+  const items = api.signal(["a", "b"]);
+  api.root(stop => {
+    stopInner = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, dom.rt.each(items, item => {
+      api.cleanup(() => disposedRows++);
+      if (item() === "dispose-now") stopInner();
+      return dom.rt.text(item());
+    }, item => item));
+  });
+  assert.equal(disposedRows, 0);
+  // Trigger re-entrant disposal mid-update: both previous and newly created rows must dispose cleanly.
+  items.set(["a", "dispose-now"]);
+  assert.equal(disposedRows, 3);
+
+  // Explicitly create and dispose row lists; slot reuse bumps generation so
+  // stale handles fail cleanly and never alias a newly allocated list.
+  const listId = invoke(310, []);
+  invoke(312, [listId]);
+  const reusedListId = invoke(310, []);
+  assert.notEqual(reusedListId, listId);
+  assert.throws(() => invoke(311, [listId, ["x"], () => ({ output: null, dispose() {} }), null]), /row list disposed/);
+  invoke(312, [reusedListId]);
+
+  // Creating, populating, and releasing nodes drops them from the active table and rejects stale ops.
+  const released = [];
+  for (let i = 0; i < 64; i++) {
+    const parent = dom.rt.element("view");
+    const child = dom.rt.text("row-" + i);
+    dom.rt.append(parent, child);
+    const parentId = values.nodeIds.get(parent);
+    const childId = values.nodeIds.get(child);
+    invoke(307, [parentId]);
+    invoke(307, [childId]);
+    released.push(parent);
+  }
+  assert.throws(() => dom.rt.prop(released[0], "testID", "stale"), /released node/);
+  close();
 });

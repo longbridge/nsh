@@ -394,7 +394,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     if !c.standalone.get()
         && !matches!(
             command,
-            DesktopCommand::PopupMenu { .. } | DesktopCommand::SetMenuLabels(_)
+            DesktopCommand::PopupMenu { .. }
+                | DesktopCommand::ClosePopupMenu
+                | DesktopCommand::SetMenuLabels(_)
         )
     {
         return;
@@ -438,6 +440,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             };
             menus::open(surface, menus::Kind::App, items.clone(), anchor, false);
         }
+        // The owner that showed it went (#4484): it closes, nothing chosen.
+        DesktopCommand::ClosePopupMenu => menus::close_app(surface),
         // The host app owns the tray and global shortcuts.
         DesktopCommand::SetTray(_)
         | DesktopCommand::RegisterGlobalShortcut { .. }

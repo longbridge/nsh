@@ -122,16 +122,25 @@ works and its runner only needs GTK.
 ## File drop destinations
 
 Views listening to `onFileDrop` install a root `GtkDropTarget` for `GdkFileList`
+and a private `text/x-moz-url` boxed type (`GdkFileList` first; never `text/plain`)
 while at least one enabled destination is mounted. The controller negotiates
 Copy, uses NSH hit testing to choose the closest destination within its modal,
 and emits entry/leave as that destination changes. Entry carries the preloaded file URLs;
 `notify::value` finishes a pending entry even while the pointer is stationary. Leave and
 reset discard the pending position, and notifications from a removed controller are ignored.
-Dropped `GFile`s with absolute
-local paths are delivered as file URLs, preserving filename escaping, with the
-drop point in the window's coordinates (`pagePosition`, `EventPayload::FileDropAt`). Removing
-the last destination removes the controller; disabling or deleting the current
-target clears its drag state. The implementation lives in `file_drop.rs`.
+Dropped `GFile`s whose URI passes `nsh_core::platform::web_link` go to `links`;
+other `GFile`s with absolute local paths (including GVfs FUSE mounts) are delivered as
+file URLs in `uris`, preserving filename escaping, with the drop point in the window's
+coordinates (`pagePosition`, `EventPayload::FileDropAt`). Browser anchor drags that offer
+only `text/x-moz-url` (UTF-16 `url\ntitle`, as Chromium sends on X11 and Wayland) are
+decoded by the registered deserializer and classified through `web_link` into `links`;
+other schemes are dropped. Drags with links send `EventPayload::FileContents` on entry
+and drop (carrying any local `uris` beside `links`), while local-file-only drags keep
+`FileDrop` / `FileDropAt` and a preloaded drag with neither local files nor web links is
+refused. GTK takes no picture data or file promises, so an image dragged out of a browser
+arrives as its link (`links`) rather than as a file there. Removing the last destination
+removes the controller; disabling or deleting the current target clears its drag state.
+The implementation lives in `file_drop.rs`.
 
 ## Keyboard
 
@@ -153,8 +162,9 @@ bubble back up. What NSH adds:
   Ctrl+Return submits, Shift+Return and Alt+Return reach the text view and insert a line break. That return goes to
   the input method first (`TextView::im_context_filter_keypress`): one that commits a composition submits nothing. A
   single line submits from `gtk::Text`'s `activate`, which GTK emits only after the input method passed on the return.
-- **At the window**, keys nothing focused used: going back (`navigation::key_pressed`: Escape, which leaves a focused
-  field instead; Alt+Left and the Back key, also from a field, which does not use them), scrolling (`scroll.rs`, not
+- **At the window**, keys nothing focused used: going back (`navigation::key_pressed`: Escape, which cancels an active
+  composition first, then leaves a focused field unless the window enables `closeOnEscape`, in which case it goes back
+  or closes the window; Alt+Left and the Back key, also from a field, which does not use them), scrolling (`scroll.rs`, not
   while a field has the focus) and the mouse's back button. A selectable text with a selection takes Ctrl+A / Ctrl+C
   / Escape (`text.rs`), and so does a selectable view with one (`selectable_view.rs`, above); without one Escape goes on.
 - **The app's shortcuts** (`nsh`'s `keymap`, `keymap.rs`): the mounted table becomes a global-scope, capture-phase
@@ -194,7 +204,10 @@ restores `KeyCapture::None`.
 
 The logical key comes from GDK's keyval, so Shift's case (`"K"`) and a non-US layout's character are reported as the
 source gives them. Enter, arrows and common media, volume and browser keys use UI Events spellings
-(`"Enter"`, `"ArrowLeft"`, `"MediaPlayPause"`, `"AudioVolumeUp"`, `"BrowserBack"`). `KeyEvent::code` is the
+(`"Enter"`, `"ArrowLeft"`, `"MediaPlayPause"`, `"AudioVolumeUp"`, `"BrowserBack"`). `KeyEvent::timestamp` is GDK's
+event time, a `u32` of milliseconds, unwrapped as the pointer's touch times are (`input::event_time`): the first
+near GLib's monotonic clock, each later one counted on from the last, so it keeps counting past the wrap after
+49.7 days. `KeyEvent::code` is the
 DOM `KeyboardEvent.code` of GDK's hardware keycode: the key's physical place by the XKB keycode (the X11 keycode,
 the evdev code plus 8 on Wayland), so the A key is `"KeyA"` on an AZERTY or Cyrillic layout even though it types `q`
 or `ф` there, keypad keys keep `"Numpad1"` / `"NumpadEnter"`, and the sides are `"ShiftLeft"` / `"ShiftRight"` and
@@ -264,7 +277,8 @@ implements `nsh_testing::agent::Native`, each call on the GTK main thread (`Main
   ignored, so the user's mouse moving over the window or resting on it never changes what a test hovers or presses;
   `input::simulate` records where the agent's pointer is (`last_pointer`), and the keyboard scrolls the view under it,
   not under the real one. Keys still reach the app;
-- back is Escape (`navigation::key_pressed`), twice when a field has the focus (the first only leaves it);
+- back is Escape (`navigation::key_pressed` / `window::press_key`), twice when a field has the focus in a window
+  without `closeOnEscape` (the first leaves it);
 - a dialog's button is the `GtkButton` with that label, clicked; closing it without one is its dismissal (a click
   outside the card);
 - a screenshot renders the window's content offscreen at its scale after the next frame is painted

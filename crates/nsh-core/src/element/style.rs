@@ -795,6 +795,14 @@ impl Entries {
         Rc::make_mut(self.0.get_or_insert_default())
     }
 
+    /// Gives back the room a builder reserved past its declarations, when
+    /// this is the only copy.
+    fn shrink_to_fit(&mut self) {
+        if let Some(v) = self.0.as_mut().and_then(Rc::get_mut) {
+            v.shrink_to_fit();
+        }
+    }
+
     fn into_vec(self) -> Vec<(Variant, Declaration)> {
         self.0.map(Rc::unwrap_or_clone).unwrap_or_default()
     }
@@ -1000,10 +1008,26 @@ impl StyleRefinement {
         out
     }
 
+    /// Whether it holds the same declarations as `other`, not a copy.
+    #[cfg(test)]
+    pub(crate) fn shares_declarations(&self, other: &Self) -> bool {
+        matches!((&self.entries.0, &other.entries.0), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+    }
+
+    /// Itself with no room kept past its declarations: what a view keeps of
+    /// an element for as long as the element lives.
+    pub(crate) fn shrunk(mut self) -> Self {
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self
+    }
+
     pub(crate) fn push(&mut self, decl: Declaration) {
-        // Elements take several declarations: no regrowth for the first.
+        // Room for a few declarations, what most elements take. A style lives as
+        // long as its element, so a larger first reserve is kept unused by
+        // every short one (a text label in a long list).
         if self.entries.capacity() == 0 {
-            self.entries.reserve(8);
+            self.entries.reserve(4);
         }
         self.entries.push((Variant::default(), decl));
     }
@@ -2949,7 +2973,7 @@ pub trait Styled: Sized {
     /// values create no binding.
     /// `.mask_linear(deg(90.0), [transparent_black(), black(), transparent_black()])`.
     /// An empty stop vector clears the mask reactively. Includes backdrop filters.
-    /// Not drawn on Windows and GPUI.
+    /// Not drawn on GPUI.
     fn mask_linear(
         mut self,
         angle: impl IntoReactive<Radians>,
@@ -4188,6 +4212,17 @@ pub trait Styled: Sized {
     /// a line. A view's reaches the texts in it.
     fn text_pretty(mut self) -> Self {
         self.style().push(Declaration::Pretty);
+        self
+    }
+
+    /// How its texts' glyph edges are smoothed (`fontSmoothing`; classes
+    /// `antialiased` / `subpixel-antialiased`). A view's reaches the texts
+    /// in it.
+    fn font_smoothing(mut self, smoothing: crate::FontSmoothing) -> Self {
+        self.style().value(
+            StyleKey::FontSmoothing,
+            PropertyValue::FontSmoothing(Some(smoothing)),
+        );
         self
     }
 

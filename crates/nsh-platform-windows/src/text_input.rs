@@ -113,19 +113,20 @@ use windows::{
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
+                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
                 CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
                 EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
-                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
-                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
-                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
-                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_USECTF, TM_MULTICODEPAGE,
-                TM_MULTILEVELUNDO, TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL,
-                TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
-                TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
+                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
+                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY,
+                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
+                TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
+                TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -1071,12 +1072,14 @@ impl InputState {
                     | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
-                    | CFM_BOLD
                     | CFM_ITALIC
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
                 cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                // The weight alone: with CFM_BOLD in the mask too, RichEdit
+                // takes the bold effect over wWeight, and no CFE_BOLD meant
+                // every weight drew at 400 (#4715).
                 cf.wWeight = style.font_weight;
                 cf.Base.dwEffects = if style.italic {
                     CFE_ITALIC
@@ -1130,6 +1133,21 @@ impl InputState {
         if self.use_gdi.get() == resolved.gdi_custom {
             self.font_generation.set(generation);
         }
+        // RichEdit blends an acetate selection (its default) from
+        // COLOR_HIGHLIGHT, so an explicit `selectionColor` would never show
+        // as set: turn acetate off for it, and restore it when the color
+        // goes away or is transparent (fields that draw their own
+        // selection, such as OTP boxes, set a transparent color).
+        let acetate_off = config.selection_color.is_some_and(|c| alpha(c) > 0.0);
+        e.send(
+            EM_SETEDITSTYLEEX,
+            if acetate_off {
+                SES_EX_NOACETATESELECTION as usize
+            } else {
+                0
+            },
+            SES_EX_NOACETATESELECTION as isize,
+        );
         // Spelling (and the touch keyboard's suggestions) where the app
         // wants corrections: never in a password, shown or not.
         let spell =
@@ -1980,6 +1998,31 @@ fn update_ime(surface: &Surface) {
     }
 }
 
+/// `Command::CommitComposition`: the IME finishes what it composes, as when
+/// the field loses the focus, and the end applies a value JS wrote during
+/// the composition. With such a value it drops it instead (`CPS_CANCEL`) and
+/// the value replaces it: the commit would be a newer edit, which leaves the
+/// value stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if !input.is_composing() {
+        return;
+    }
+    let Some(surface) = surface_of(view) else {
+        return;
+    };
+    let action = if input.pending.borrow().is_some() {
+        CPS_CANCEL
+    } else {
+        CPS_COMPLETE
+    };
+    notify_composition(&surface, action);
+    process(&surface, view, &input);
+    view.changed();
+}
+
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
 /// composes.
 fn notify_composition(surface: &Surface, action: NOTIFY_IME_INDEX) {
@@ -2770,6 +2813,62 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     {
         report_caret(&surface, view, &input);
     }
+}
+
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
+
+    use crate::chrome::{Action, LocalItem};
+    crate::chrome::close_edit_menu(surface);
+    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+        .into_iter()
+        .filter(|a| actions.contains(a))
+        .map(|a| {
+            let role = match a {
+                A::Cut => MenuRole::Cut,
+                A::Copy => MenuRole::Copy,
+                A::Paste => MenuRole::Paste,
+                _ => MenuRole::SelectAll,
+            };
+            let target = view.clone();
+            let action: Action = Rc::new(move |s: &Rc<Surface>| {
+                if a == A::Paste {
+                    if let Some(input) = input_of(&target) {
+                        paste(s, &target, &input);
+                    }
+                    return;
+                }
+                s.event(
+                    target.state().id,
+                    EventKind::EditAction,
+                    EventPayload::Map(vec![("action", PayloadValue::Str(a.js_name().into()))]),
+                );
+            });
+            LocalItem::Item {
+                role: Some(role),
+                label: String::new(),
+                enabled: true,
+                action,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    // The menus are placed from the main window; an app window is a
+    // top-level window of its own.
+    let at = crate::keyboard::in_main_window(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
+    crate::chrome::popup_edit_menu(surface, items, at);
 }
 
 /// A right click on field `view`, or the Menu key or Shift+F10 in it: it
@@ -4453,6 +4552,33 @@ mod tests {
         );
         value(&view, text, 1);
         (view, input, cfg)
+    }
+
+    /// An explicit opaque `selectionColor` turns acetate selection off, so
+    /// RichEdit paints it as set instead of blending it toward the system
+    /// window color; without one (or a transparent one, as OTP fields set)
+    /// acetate keeps its default.
+    #[test]
+    fn an_explicit_selection_color_turns_acetate_selection_off() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETEDITSTYLEEX;
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) = make_input_with_family(&surface, 505, "Segoe UI", "ab");
+        let acetate_off = |input: &InputState| {
+            editor(input).send(EM_GETEDITSTYLEEX, 0, 0).0.0 as u32 & SES_EX_NOACETATESELECTION != 0
+        };
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x4772_b3ff));
+        config(&surface, &view, &cfg);
+        assert!(acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x0000_0000));
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = None;
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
     }
 
     #[test]

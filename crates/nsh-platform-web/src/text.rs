@@ -124,12 +124,7 @@ impl WebTextEngine {
         if let Some(&m) = self.metrics.borrow().get(font) {
             return m;
         }
-        let (ascent, descent) = ffi::font_metrics(font);
-        let m = if ascent > 0.0 {
-            (ascent, descent)
-        } else {
-            (size * 0.93, size * 0.24)
-        };
+        let m = line_extents(font, size);
         self.metrics.borrow_mut().insert(font.clone(), m);
         m
     }
@@ -208,6 +203,9 @@ impl WebTextEngine {
                         },
                     );
                 }
+                if let Some(t) = &line.trailing {
+                    hit::push_space_stops(&mut stops, t.x, t.start, &t.widths);
+                }
                 stops
             })
             .as_slice()
@@ -241,7 +239,8 @@ impl RunStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AtomKind {
-    /// Text; the line may break after it.
+    /// Text; the line may break after it where the characters on either
+    /// side allow ([`wrap::breaks_between`]).
     Text,
     /// Spaces (do not count at the end of a line).
     Space,
@@ -264,6 +263,8 @@ struct Atom {
     /// UTF-16 offsets in the text.
     start: u32,
     end: u32,
+    /// A character of a word wider than a line ([`wrap::Item::in_wide_word`]).
+    in_wide_word: bool,
 }
 
 /// What [`WebTextEngine::prepare`] makes.
@@ -339,9 +340,28 @@ pub(crate) struct WebLayout {
     /// `lines`.
     hit: Vec<HitLine>,
     attachments: Vec<Option<(f32, f32)>>,
+    /// `numberOfLines` cut lines off (the last one shown ends in `…`
+    /// unless the text clips): the runs hold less than the text.
+    cut: bool,
 }
 
 impl WebLayout {
+    /// What `text` is named by when this layout cut it: all of it but its
+    /// hidden runs and attachments (which the runs never hold), as iOS and
+    /// macOS name theirs, not the lines left and the `…`. `None` when
+    /// nothing was cut, where the runs say it all.
+    pub(crate) fn spoken_label(&self, text: &AttributedText) -> Option<String> {
+        self.cut.then(|| {
+            let mut s: String = text
+                .visible_text()
+                .chars()
+                .filter(|&c| c != nsh_core::ATTACHMENT_CHAR)
+                .collect();
+            s.truncate(s.trim_end().len());
+            s
+        })
+    }
+
     /// Where a copy of the text puts the attachment at UTF-16 offset
     /// `index` among the runs, which hold no attachments: after the
     /// characters of run `r` (`false`: before the line's break after them)
@@ -384,7 +404,26 @@ impl WebLayout {
 #[derive(Debug)]
 struct HitLine {
     parts: Vec<HitPart>,
+    /// The spaces that end its paragraph, which are not drawn.
+    trailing: Option<TrailingSpaces>,
     stops: OnceLock<Vec<Stop>>,
+}
+
+/// Spaces at the end of a paragraph's last line (before a hard break or at
+/// the end of the text): not drawn, but the caret after each stands past
+/// it, as on CoreText and Pango, so a space typed at the end of a line
+/// moves the caret. A soft wrap's spaces are not kept: they take no room.
+/// Only for left-aligned left-to-right lines, where the spaces hang past the
+/// drawn end inside the box; right, centered and RTL lines keep them out.
+#[derive(Debug)]
+struct TrailingSpaces {
+    /// Where the drawn text ends.
+    x: f32,
+    /// The offset of the first space.
+    start: u32,
+    /// Each space's width; a space atom holds only `' '` and `'\t'`, one
+    /// UTF-16 unit each.
+    widths: Vec<f32>,
 }
 
 /// A piece of a line as laid out, without the ellipsis (never selected).
@@ -428,6 +467,10 @@ impl wrap::Item for Atom {
 
     fn text(&self) -> &str {
         &self.text
+    }
+
+    fn in_wide_word(&self) -> bool {
+        self.in_wide_word
     }
 }
 
@@ -705,6 +748,7 @@ impl WebTextEngine {
                     kind,
                     start,
                     end,
+                    in_wide_word: false,
                 });
             };
             // Walk by extended grapheme clusters (with a byte fast path on
@@ -936,13 +980,9 @@ impl WebTextEngine {
         if let Some(broken) = p.lines.borrow().iter().find(|b| b.key == key) {
             return Rc::clone(broken);
         }
-        let wide = max.is_some_and(|max| {
-            p.atoms
-                .iter()
-                .any(|a| a.kind == AtomKind::Text && a.width > max + 0.01)
-        });
-        let broken = Rc::new(if wide {
-            self.break_split(p, max, key)
+        let wide = max.map_or_else(Vec::new, |max| wrap::wide_words(&p.atoms, max));
+        let broken = Rc::new(if !wide.is_empty() {
+            self.break_split(p, max, key, &wide)
         } else {
             Broken {
                 key,
@@ -1006,14 +1046,22 @@ impl WebTextEngine {
         lines
     }
 
-    /// The lines of `p` with words wider than a line split into
-    /// characters.
-    fn break_split(&self, p: &Prepared, max: Option<f32>, key: Option<u32>) -> Broken {
+    /// The lines of `p` with its words wider than a line (`wide`, ranges
+    /// of atoms) split into characters.
+    fn break_split(
+        &self,
+        p: &Prepared,
+        max: Option<f32>,
+        key: Option<u32>,
+        wide: &[Range<usize>],
+    ) -> Broken {
         // Words wider than a line are split into characters first.
         let mut atoms: Vec<Atom> = Vec::with_capacity(p.atoms.len());
-        for atom in p.atoms.iter() {
-            match max {
-                Some(max) if atom.kind == AtomKind::Text && atom.width > max + 0.01 => {
+        let mut wide = wide.iter().peekable();
+        for (i, atom) in p.atoms.iter().enumerate() {
+            while wide.next_if(|w| w.end <= i).is_some() {}
+            match wide.peek() {
+                Some(w) if w.contains(&i) => {
                     let run = &p.styles[atom.style as usize];
                     let mut at = atom.start;
                     let mut from = 0;
@@ -1031,6 +1079,7 @@ impl WebTextEngine {
                             kind: AtomKind::Text,
                             start: at,
                             end: at + len,
+                            in_wide_word: true,
                         });
                         at += len;
                         from = to;
@@ -1268,16 +1317,31 @@ impl TextEngine for WebTextEngine {
         let lines = &lines[..shown];
         let mut width = lines.iter().fold(0.0f32, |w, l| w.max(l.width + l.indent));
         // A clamp's last line inside its paragraph holds the rest of it,
-        // cut at the box (`layout`).
+        // cut at the box (`layout`). One that ends its paragraph (lines
+        // follow after a break, the only way lines end without a width)
+        // is whole, but `layout` still ends it with an ellipsis: the box
+        // has room for it, or the ellipsis would cut into the line's own
+        // words.
         if shown < broken.lines.len()
             && prepared.ellipsize != EllipsizeMode::Clip
-            && let (Some(max), Some(last)) = (max_width, lines.last())
-            && broken
-                .atoms(prepared)
-                .get(last.end)
-                .is_some_and(|a| a.kind != AtomKind::Newline)
+            && let Some(last) = lines.last()
         {
-            width = max;
+            let atoms = broken.atoms(prepared);
+            if let Some(max) = max_width
+                && atoms
+                    .get(last.end)
+                    .is_some_and(|a| a.kind != AtomKind::Newline)
+            {
+                width = max;
+            } else {
+                let style = last
+                    .end
+                    .checked_sub(1)
+                    .and_then(|i| atoms.get(i))
+                    .map_or(0, |a| a.style);
+                let ellipsis = self.run_width(&prepared.styles[style as usize], "…");
+                width = width.max(last.width + last.indent + ellipsis);
+            }
         }
         let height: f32 = lines.iter().map(|l| l.height).sum();
         let width = match max_width {
@@ -1587,8 +1651,29 @@ impl TextEngine for WebTextEngine {
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
             });
+            let ends_paragraph = matches!(
+                atoms.get(line.end).map(|a| a.kind),
+                None | Some(AtomKind::Newline)
+            );
+            let keep_spaces = ends_paragraph
+                && !clamped
+                && !prepared.rtl
+                && matches!(align, TextAlign::Left)
+                && end < line.end;
+            let trailing = keep_spaces.then(|| TrailingSpaces {
+                x,
+                start: atoms[end].start,
+                widths: atoms[end..line.end]
+                    .iter()
+                    .flat_map(|a| {
+                        let count = a.text.len();
+                        std::iter::repeat_n(a.width / count as f32, count)
+                    })
+                    .collect(),
+            });
             hit_lines.push(HitLine {
                 parts: hit_parts,
+                trailing,
                 stops: OnceLock::new(),
             });
             y += line.height;
@@ -1611,6 +1696,7 @@ impl TextEngine for WebTextEngine {
             lines: text_lines,
             hit: hit_lines,
             attachments,
+            cut: truncated,
         }))
     }
 
@@ -1669,6 +1755,24 @@ pub(crate) fn canvas_width(font: &nsh_core::canvas::CanvasFont, text: &str) -> f
     match css::font_variant_numeric(font.variant) {
         Some(numeric) => ffi::measure_numeric_text(&css, &numeric, text),
         None => ffi::measure_text(&css, text),
+    }
+}
+
+/// Canvas `measureText`'s font box: the ascent and descent of `font`'s line,
+/// as text lays it out.
+#[cfg(feature = "browser-core")]
+pub(crate) fn canvas_extent(font: &nsh_core::canvas::CanvasFont) -> (f32, f32) {
+    line_extents(&crate::canvas::font(font), font.size.0)
+}
+
+/// The ascent and descent of a line in the CSS `font` of `size`: the
+/// browser's, or a share of the size while it has none (the face not loaded).
+fn line_extents(font: &str, size: f32) -> (f32, f32) {
+    let (ascent, descent) = ffi::font_metrics(font);
+    if ascent > 0.0 {
+        (ascent, descent)
+    } else {
+        (size * 0.93, size * 0.24)
     }
 }
 

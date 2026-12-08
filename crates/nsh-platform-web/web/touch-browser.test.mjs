@@ -442,7 +442,7 @@ test('a view takes presses in its hit slop, outside its parent and under the vie
         // A box that clips its overflow, holding the same key.
         p.op_css(['css', 'clip', 'overflow:hidden']);
         view(6, null, [0, 100, 300, 40], false);
-        p.op_s(['s', 6, 'clip', null, null]);
+        p.op_s(['s', 6, 'clip', null, null, null]);
         view(7, 6, [140, 10, 20, 20], true);
         slop(7, [15, 15, 15, 15]);
 

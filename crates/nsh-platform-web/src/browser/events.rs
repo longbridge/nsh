@@ -139,6 +139,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("modifiers", modifiers(&event.modifiers)?),
             ("repeat", boolean(event.repeat)),
             ("defaultPrevented", boolean(event.default_prevented)),
+            ("timestamp", number(event.timestamp)),
         ])?,
         EventPayload::Wheel(w) => {
             let (dx, dy) = w.delta.xy();
@@ -167,6 +168,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("uris", strings(uris)?),
             ("mimeTypes", strings(&file_mime_types(uris))?),
             ("files", Value::array(Vec::new())?),
+            ("links", Value::array(Vec::new())?),
         ])?,
         EventPayload::FileDropAt {
             uris,
@@ -175,6 +177,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("uris", strings(uris)?),
             ("mimeTypes", strings(&file_mime_types(uris))?),
             ("files", Value::array(Vec::new())?),
+            ("links", Value::array(Vec::new())?),
             ("pagePosition", point(*page_position)?),
         ])?,
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
@@ -201,10 +204,13 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                     ),
                 ])?);
             }
+            let mut mime_types = file_mime_types(&drop.uris);
+            mime_types.extend(drop.mime_types.iter().cloned());
             let out = object([
-                ("uris", strings(&[])?),
-                ("mimeTypes", strings(&drop.mime_types)?),
+                ("uris", strings(&drop.uris)?),
+                ("mimeTypes", strings(&mime_types)?),
                 ("files", Value::array(files)?),
+                ("links", strings(&drop.links)?),
             ])?;
             if let Some(at) = drop.page_position {
                 out.set("pagePosition", &point(at)?)?;
@@ -219,9 +225,8 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         EventPayload::Paste(paste) => {
             let mut files = Vec::new();
             for file in &paste.files {
-                let data = nsh_core::ImageData::new(file.data.clone());
                 files.push(Value(
-                    host.new_file(&data, &file.mime, &file.name, None)?.0[0] as u32,
+                    host.file(&file.data, &file.mime, &file.name, None)?.0[0] as u32,
                 ));
             }
             let too_large = paste

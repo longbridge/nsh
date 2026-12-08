@@ -12,10 +12,12 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, px, size},
     ops::{EventMask, NodeId},
     style::{
-        Color, DecorationStyle, EllipsizeMode, FontFamily, FontVariant, TextAlign, TextDecoration,
-        TextShadow, TextStyle, TextTransform, VerticalAlign,
+        Color, DecorationStyle, EllipsizeMode, FontFamily, FontSmoothing, FontVariant, TextAlign,
+        TextDecoration, TextShadow, TextStyle, TextTransform, VerticalAlign,
     },
 };
+
+pub mod woff;
 
 /// Fully resolved character style of a text run.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,6 +53,8 @@ pub struct ResolvedTextStyle {
     pub transform: TextTransform,
     /// OpenType features (`fontVariant`).
     pub font_variant: FontVariant,
+    /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
+    pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
     pub background: Option<TextBackground>,
     /// Hidden but laid out (`visibility: "hidden"` on the nested text this
@@ -197,6 +201,7 @@ impl Default for ResolvedTextStyle {
             line_height_multiple: 0.0,
             transform: TextTransform::None,
             font_variant: FontVariant(0),
+            font_smoothing: None,
             background: None,
             hidden: false,
         }
@@ -248,6 +253,7 @@ impl ResolvedTextStyle {
             underline_offset: style.underline_offset.or(self.underline_offset),
             transform: style.transform.unwrap_or(self.transform),
             font_variant: style.font_variant.unwrap_or(self.font_variant),
+            font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
         }
@@ -2368,35 +2374,16 @@ impl MeasureCache {
     }
 }
 
-/// The most a WOFF file's tables may declare they hold: what `wuff` lets a
-/// WOFF2 file hold, which it checks itself before it decompresses.
-const MAX_WOFF_TABLES: u64 = 128 * 1024 * 1024;
-
 /// The TrueType or OpenType data of a font file, which the text engines
 /// register: `data` itself, or what a WOFF or WOFF2 file holds,
 /// decompressed (WOFF2's transformed glyph tables rebuilt).
 pub fn font_data(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    let unwrapped = match data.get(..4) {
-        Some(b"wOFF") => {
-            // `wuff` reserves the size each table declares before inflating
-            // it, so a few bytes could otherwise ask for gigabytes; and it
-            // copies a table that is not smaller compressed at its compressed
-            // size, so tables sharing one block of data could copy it past
-            // what their sizes add up to.
-            if let Some(size) = woff_tables_size(data)?.filter(|&size| size > MAX_WOFF_TABLES) {
-                return Err(format!(
-                    "the WOFF font's tables declare {size} bytes, more than a font may hold \
-                     ({MAX_WOFF_TABLES})"
-                ));
-            }
-            wuff::decompress_woff1(data)
-        }
-        Some(b"wOF2") => wuff::decompress_woff2(data),
-        _ => return Ok(std::borrow::Cow::Borrowed(data)),
-    };
-    unwrapped
-        .map(std::borrow::Cow::Owned)
-        .map_err(|e| format!("the WOFF font does not decompress: {e:?}"))
+    if !woff::is_woff(data) {
+        return Ok(std::borrow::Cow::Borrowed(data));
+    }
+    // A web runtime has the decoder once its gate ran ([`woff`]).
+    let decode = woff::decoder().ok_or("this web runtime's WOFF decoder did not load")?;
+    decode(data).map(std::borrow::Cow::Owned)
 }
 
 /// Keeps a font file a host registers, once: `false` when `fonts` holds the
@@ -2407,33 +2394,6 @@ pub fn keep_font(fonts: &mut Vec<Vec<u8>>, data: &[u8]) -> bool {
     }
     fonts.push(data.to_vec());
     true
-}
-
-/// The sizes a WOFF file's table directory declares, summed (`None` for a
-/// directory cut short, which `wuff` rejects): after the 44-byte header,
-/// 20 bytes a table, its `compLength` at 8 and `origLength` at 12. A table
-/// larger compressed than it is, which the format does not allow, is an
-/// error.
-fn woff_tables_size(data: &[u8]) -> Result<Option<u64>, String> {
-    let field = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
-    let Some(tables) = data.get(12..14) else {
-        return Ok(None);
-    };
-    let mut size = 0;
-    for table in 0..usize::from(u16::from_be_bytes([tables[0], tables[1]])) {
-        let at = 44 + table * 20;
-        let (Some(compressed), Some(length)) = (field(at + 8), field(at + 12)) else {
-            return Ok(None);
-        };
-        if compressed > length {
-            return Err(format!(
-                "the WOFF font's table {table} is larger compressed ({compressed} bytes) than it is \
-                 ({length})"
-            ));
-        }
-        size += u64::from(length);
-    }
-    Ok(Some(size))
 }
 
 /// The family name a font registers under, which `fontFamily` names: its
@@ -3031,8 +2991,13 @@ mod tests {
         );
     }
 
+    // Without `woff-gate` every target links the decoder: a runtime that
+    // never sets one (a wasm32 host other than the web runtime too)
+    // decodes WOFF and WOFF2.
+    #[cfg(not(feature = "woff-gate"))]
     #[test]
     fn woff_and_woff2_fonts_decompress_to_the_font_they_hold() {
+        assert!(woff::decoder().is_some(), "the decoder is linked");
         let ttf: &[u8] =
             include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
         let face = |data: &[u8]| {
@@ -3105,7 +3070,7 @@ mod tests {
         let error = font_data(&forged_woff(1024)).expect_err("refused");
         assert!(error.contains("does not decompress"), "{error}");
         // So does a directory cut short, for `wuff` to report.
-        assert!(matches!(woff_tables_size(&forged[..56]), Ok(None)));
+        assert!(matches!(woff::woff_tables_size(&forged[..56]), Ok(None)));
         assert!(font_data(&forged[..56]).is_err());
     }
 

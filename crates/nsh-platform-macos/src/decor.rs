@@ -56,7 +56,7 @@ use crate::{
 /// border always is.
 pub(crate) const BEHIND: CGFloat = -1024.0;
 const BORDER_BEHIND: CGFloat = BEHIND + 1.0;
-const IN_FRONT: CGFloat = 1024.0;
+pub(crate) const IN_FRONT: CGFloat = 1024.0;
 
 /// What a view is, as far as decoration goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -395,6 +395,8 @@ impl Decor {
         let raw = style.radii();
         let radii = shape.radii;
         let borders = s.borders();
+        let glass_layer = view.glass_layer();
+        let paint = glass_layer.as_deref().unwrap_or(layer);
         let clips = shape.clips;
         // Sides that differ are drawn as rings; equal sides by the layer's
         // border or a stroke.
@@ -449,7 +451,7 @@ impl Decor {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
-                layer.insertSublayer_atIndex(&f, 0);
+                paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
             }
@@ -471,7 +473,7 @@ impl Decor {
             (true, None) => {
                 let st = CAShapeLayer::new();
                 st.setFillColor(None);
-                layer.addSublayer(&st);
+                paint.addSublayer(&st);
                 self.stroke = Some(st);
             }
             (false, Some(st)) => {
@@ -495,7 +497,7 @@ impl Decor {
             st.setLineWidth(bw as CGFloat);
             set_dashes(st, borders.style, bw);
         }
-        self.set_ring(layer, ring.then_some(&borders), local, radii, border_behind);
+        self.set_ring(paint, ring.then_some(&borders), local, radii, border_behind);
         let ca_border = border && !stroke;
         let width = if ca_border { bw as CGFloat } else { 0.0 };
         let border_layer = container.unwrap_or(layer);
@@ -558,7 +560,7 @@ impl Decor {
             }
             if image.superlayer().is_none() {
                 image.setZPosition(BEHIND + 0.5);
-                layer.addSublayer(image);
+                paint.addSublayer(image);
             }
             self.fit_contents();
         }
@@ -582,7 +584,7 @@ impl Decor {
                 unsafe { l.setMask(Some(&m)) };
             }
             if l.superlayer().is_none() {
-                layer.addSublayer(l);
+                paint.addSublayer(l);
             }
         }
 
@@ -627,7 +629,7 @@ impl Decor {
             Some(visual) => visual.apply(
                 view,
                 layer,
-                style,
+                s,
                 local,
                 radii,
                 kind,
@@ -641,7 +643,7 @@ impl Decor {
                 visual.apply(
                     view,
                     layer,
-                    style,
+                    s,
                     local,
                     radii,
                     kind,
@@ -816,6 +818,16 @@ pub(crate) fn apply(view: &NshView) {
     let Some(layer) = view.ns().layer() else {
         return;
     };
+    // Move the children while both parents are still in the window: tearing
+    // down an outgoing backdrop first resigns a descendant field's editor.
+    if view.has_glass_content() && {
+        let state = view.state();
+        !state.clips()
+            || state.style.glass_effect == Default::default()
+            || state.style.macos_backdrop.is_some()
+    } {
+        quiet(|| view.set_glass_content(None));
+    }
     let kind = Kind::of(&view.state());
     // A view that clips its children and draws outside its box (a shadow,
     // an outline) clips them in a container instead; so does one with a
@@ -865,7 +877,22 @@ pub(crate) fn apply(view: &NshView) {
     state.decor.shape = Some(Box::new(shape));
     state.decor.colors = Some(colors);
     state.decor.blend = blend;
+    // Reparent only when AppKit actually gained or lost glass. Moving a view
+    // can call its window hooks, so release the state borrow before doing it.
+    let glass = if reshape && state.clips() && !view.has_glass_content() {
+        state
+            .decor
+            .visual
+            .as_ref()
+            .and_then(|v| v.glass_content())
+            .map(Retained::from)
+    } else {
+        None
+    };
     drop(guard);
+    if let Some(content) = glass {
+        quiet(|| view.set_glass_content(Some(content)));
+    }
     // Text leaves in a box that gained a backdrop become views above it
     // (`NshView::takes_leaves`).
     if reshape && view.has_leaves() && view.has_backdrop() {
@@ -897,18 +924,13 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && s.gpu.is_none()
 }
 
-/// [`bare`] but for a clip to its rectangle (no radii), which a cell
-/// leaf's box does itself (#2066).
-pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
+/// [`bare`] but for what a leaf's box draws itself (#2066): a clip, a
+/// solid background and corners sharing one radius, which its `CALayer`
+/// carries as `masksToBounds`, `backgroundColor` and `cornerRadius`
+/// ([`box_paint`]). Borders, shadows, gradients and the rest need its view.
+pub(crate) fn boxable(s: &ViewState) -> bool {
     let style = &s.style;
-    let rect = {
-        let r = style.radii();
-        r.top_left.0 <= 0.0
-            && r.top_right.0 <= 0.0
-            && r.bottom_left.0 <= 0.0
-            && r.bottom_right.0 <= 0.0
-    };
-    rect && s.background().is_transparent()
+    shared(&style.radii()).is_some()
         && !s.borders().is_visible()
         && style.outline.width.0 <= 0.0
         && style.effects.is_none()
@@ -921,6 +943,40 @@ pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
         && s.anim.border_color.is_none()
         && s.shader.is_none()
         && s.gpu.is_none()
+}
+
+/// What a leaf's box shows of a [`boxable`] view `w` × `h` points large:
+/// its background and its corner radius, circular or continuous, as
+/// [`Decor::shape`] sets them on a view's own layer.
+pub(crate) fn box_paint(s: &ViewState, w: f32, h: f32) -> BoxPaint {
+    let raw = s.style.radii();
+    let half = w.min(h).max(0.0) / 2.0;
+    let r = shared(&raw).map_or(0.0, |r| r.min(half).max(0.0));
+    BoxPaint {
+        background: s.style.background_color,
+        radius: r,
+        continuous: raw.continuous && r * 1.528 <= half,
+    }
+}
+
+/// What [`box_paint`] gives a box (a new layer shows the default: nothing).
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub(crate) struct BoxPaint {
+    pub(crate) background: Color,
+    pub(crate) radius: f32,
+    pub(crate) continuous: bool,
+}
+
+impl BoxPaint {
+    /// Sets what changed from `old` on `layer`.
+    pub(crate) fn write(self, old: BoxPaint, layer: &CALayer) {
+        if self.background != old.background {
+            layer.setBackgroundColor(cg_color(self.background).as_deref());
+        }
+        if self.radius != old.radius || self.continuous != old.continuous {
+            set_corners(layer, self.radius as CGFloat, self.continuous);
+        }
+    }
 }
 
 /// What shapes `s`'s layers.

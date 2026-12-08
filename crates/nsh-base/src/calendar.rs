@@ -480,6 +480,35 @@ impl JsValue for Matcher {
     }
 }
 
+/// A month of a calendar, as a date in it (TS: an ISO date,
+/// `"2026-12-01"`; the day is not used).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarMonth(pub NaiveDate);
+
+impl From<NaiveDate> for CalendarMonth {
+    fn from(date: NaiveDate) -> Self {
+        Self(date)
+    }
+}
+
+impl JsValue for CalendarMonth {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "string".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        value
+            .as_string()
+            .and_then(|s| parse_date(&s))
+            .map(Self)
+            .ok_or_else(|| value.expected("an ISO date (`2026-12-01`)"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        iso(self.0).to_js(host)
+    }
+}
+
 /// The years a calendar's year view pages through (TS `[start, end]`):
 /// `start` included, `end` not (`gpui-base`'s `year_range`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -595,6 +624,9 @@ pub struct CalendarProps {
     /// The value at first, while `value` is not set.
     #[prop(default)]
     pub default_value: Prop<Date>,
+    /// The month the calendar shows at first while it has no value, as a
+    /// date in it (default: today's month). A value's month comes first.
+    pub default_month: Prop<Option<CalendarMonth>>,
     /// Pick a range: the first press starts it, the second ends it.
     #[prop(default)]
     pub range: Prop<bool>,
@@ -739,6 +771,7 @@ pub(crate) fn today() -> NaiveDate {
 /// `DatePicker` passes on.
 #[derive(Clone, Copy)]
 pub(crate) struct Config {
+    pub(crate) default_month: Prop<Option<CalendarMonth>>,
     pub(crate) number_of_months: Prop<u32>,
     pub(crate) first_day_of_week: Prop<u32>,
     pub(crate) disabled_matcher: Prop<Option<Matcher>>,
@@ -823,7 +856,13 @@ impl Grid {
     pub(crate) fn new(config: Config, value: impl Fn() -> Date + 'static) -> Self {
         let today = today();
         let start = untracked(&value);
-        let shown_month = start.start().unwrap_or(today).with_day(1).unwrap_or(today);
+        // Read once: the month is where the calendar starts, and the
+        // header's turns are the user's from then on.
+        let first = start
+            .start()
+            .or_else(|| config.default_month.get_untracked().map(|month| month.0))
+            .unwrap_or(today);
+        let shown_month = first.with_day(1).unwrap_or(first);
         let grid = Self {
             config,
             shown: signal(start),
@@ -2266,6 +2305,7 @@ pub fn Calendar(props: CalendarProps, cx: Scope<CalendarEvent>) -> impl IntoElem
         .shaped(props.range.get())
     };
     let config = Config {
+        default_month: props.default_month,
         number_of_months: props.number_of_months,
         first_day_of_week: props.first_day_of_week,
         disabled_matcher: props.disabled_matcher,

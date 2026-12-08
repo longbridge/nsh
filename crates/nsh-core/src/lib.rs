@@ -9,6 +9,7 @@
 //! on the engine thread, between the JS host and the platform backend.
 
 mod byte_size;
+mod chunked_slab;
 pub use byte_size::ByteSize;
 pub mod access;
 pub mod actions;
@@ -115,6 +116,10 @@ extern crate self as nsh_core;
 pub use serde_json::Value as JsonValue;
 #[doc(hidden)]
 pub use text::ApproxPrepared;
+/// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
+/// of its own.
+#[doc(hidden)]
+pub use text::woff;
 
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
@@ -163,10 +168,10 @@ pub use crate::{
     },
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
-        FamilyName, FontFamily, FontVariant, GridTemplateValue, LineHeight, ObjectPosition,
-        PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl, StyleError, StyleKey,
-        StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle,
-        TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
+        FamilyName, FontFamily, FontSmoothing, FontVariant, GridTemplateValue, LineHeight,
+        ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl, StyleError,
+        StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration, TextShadow,
+        TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
         css_font_families, font_families, for_each_font_family,
     },
     text::{

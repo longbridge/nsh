@@ -148,6 +148,10 @@ thread_local! {
     static CURRENT: Cell<*mut r::Graph<Rust>> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+/// Unwinds a computation that was disposed while it ran ([`Handle::expect`]):
+/// its result is no one's, so it stops quietly rather than as a failure.
+struct DisposedRun;
+
 // SAFETY: the graph is the one entered on this thread; the graph's
 // functions and the handles here take only short borrows of it.
 unsafe impl r::Host for Rust {
@@ -203,6 +207,9 @@ unsafe impl r::Host for Rust {
     fn call(self, f: &Func, prev: Value) -> Option<Value> {
         match std::panic::catch_unwind(AssertUnwindSafe(|| f.run(prev))) {
             Ok(value) => Some(value),
+            // The run was let go: `run_computation` discards whatever it
+            // returns.
+            Err(panic) if panic.is::<DisposedRun>() => None,
             Err(panic) => {
                 let message = super::component::panic_message(panic);
                 // SAFETY: a short borrow.
@@ -369,10 +376,15 @@ impl Handle {
     /// The node, or a panic naming where the handle was made.
     #[track_caller]
     fn expect(self, what: &str) -> u32 {
-        assert!(
-            self.live(),
-            "{what} read or written after its owner was disposed"
-        );
+        if !self.live() {
+            // A read in a computation that a read before it disposed (a list
+            // letting the row go while one of the row's memos catches up):
+            // its sibling handles are gone with it. The run stops, unseen.
+            if graph().running_disposed() {
+                std::panic::resume_unwind(Box::new(DisposedRun));
+            }
+            panic!("{what} read or written after its owner was disposed");
+        }
         self.id
     }
 }
@@ -420,8 +432,38 @@ impl Node {
     /// unless the signal finds it equal.
     #[track_caller]
     pub(crate) fn set<T: 'static>(self, value: T) {
-        r::write(Rust, self.0.expect("a prop"), Some(Rc::new(value)));
+        self.0.expect("a prop");
+        write_signal(self.0, value);
     }
+}
+
+fn write_signal<T: 'static>(handle: Handle, value: T) -> bool {
+    let id = handle.id;
+    if let Some(equal) = graph().custom_equals(id).copied() {
+        let old = graph().value(id).clone();
+        let unchanged = old.as_deref().is_some_and(|old| equal(old, &value));
+        drop(old);
+        // Equality and dropping the old value may have disposed the owner.
+        if !handle.live() {
+            return false;
+        }
+        if unchanged {
+            return true;
+        }
+    }
+    let current = graph().value_mut(id);
+    if let Some(slot) = current
+        .as_mut()
+        .and_then(Rc::get_mut)
+        .and_then(|v| v.downcast_mut::<T>())
+    {
+        let old = std::mem::replace(slot, value);
+        r::finish_write(Rust, id, || drop(old));
+    } else {
+        let old = current.replace(Rc::new(value));
+        r::finish_write(Rust, id, || drop(old));
+    }
+    true
 }
 
 fn read_value<T: 'static, R>(id: u32, tracked: bool, f: impl FnOnce(&T) -> R) -> R {
@@ -732,7 +774,8 @@ impl<T: 'static> Signal<T> {
     /// to the current value.
     #[track_caller]
     pub fn set(&self, value: T) {
-        r::write(Rust, self.handle.expect("a signal"), Some(Rc::new(value)));
+        self.handle.expect("a signal");
+        write_signal(self.handle, value);
     }
 
     /// Writes `value`; false (and nothing written) once the signal's owner
@@ -741,8 +784,7 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
-        r::write(Rust, self.handle.id, Some(Rc::new(value)));
-        true
+        write_signal(self.handle, value)
     }
 
     /// Changes the value in place and writes it: every update notifies.
@@ -755,12 +797,13 @@ impl<T: 'static> Signal<T> {
     {
         let id = self.handle.expect("a signal");
         let taken = graph().replace_value(id, None);
-        let shared = taken
+        let mut shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        let mut value = Rc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
-        f(&mut value);
-        r::write(Rust, id, Some(Rc::new(value)));
+        f(Rc::make_mut(&mut shared));
+        if self.handle.live() {
+            r::write(Rust, id, Some(shared));
+        }
     }
 
     /// Its node.

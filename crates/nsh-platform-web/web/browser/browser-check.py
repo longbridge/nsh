@@ -189,6 +189,21 @@ const first=hint('first hint'),second=hint('second hint');const shown=signal(fir
 prop(trigger,'tooltip',()=>shown());
 append(root,trigger);return root;});
 ''')
+        (root / "values.js").write_text('''import {mount,signal} from 'nsh';
+import {element,prop,bindProp,append,text} from 'nsh:rt';
+mount(()=>{const root=element('view');
+const control=(props,says)=>{const v=element('view');prop(v,'focusable',true);prop(v,'style',{width:160,height:24});
+for(const [k,x] of Object.entries(props)) prop(v,k,x);
+if(says!=null){const words=element('text');append(words,text(says));append(v,words);}append(root,v);return v;};
+// A date picker whose trigger doesn't show the date, a select's that shows its choice, and a slider.
+const picked=signal('2026/03/04');window.clearDate=()=>picked.set(null);
+const picker=control({role:'combobox',accessibilityLabel:'Due'},'Pick a date');
+bindProp(picker,'accessibilityValue',()=>picked()?{text:picked()}:undefined);
+control({role:'combobox',accessibilityLabel:'Size',accessibilityValue:{text:'Large'}},'Large');
+control({role:'combobox',accessibilityLabel:'Hinted',accessibilityHint:'Opens a calendar',accessibilityValue:{text:'2026/07/08'}},'Pick another date');
+control({role:'adjustable',accessibilityLabel:'Volume',accessibilityValue:{min:0,max:100,now:40,text:'40 percent'}});
+return root;});
+''')
         (root / "touch.js").write_text('''import {mount} from 'nsh';
 import {element,prop} from 'nsh:rt';
 const fields=({pointerType,pressure,tiltX,tiltY})=>[pointerType,pressure,tiltX,tiltY];
@@ -198,6 +213,19 @@ mount(()=>{
   prop(view,'testID','touch-area');
   prop(view,'style',{width:240,height:120});
   prop(view,'onTouchMove',e=>parent.touchMoves.push([fields(e),e.touches.map(fields),e.changedTouches.map(fields)]));
+  return view;
+});
+''')
+        (root / "file-drop.js").write_text('''import {mount} from 'nsh';
+import {element,prop} from 'nsh:rt';
+parent.fileDrops=[];
+mount(()=>{
+  const view=element('view');
+  prop(view,'testID','drop-area');
+  prop(view,'style',{width:240,height:120});
+  prop(view,'onFileDragEnter',e=>parent.fileDrops.push({kind:'enter',uris:e.uris,mimeTypes:e.mimeTypes,files:e.files.map(f=>f.name),links:e.links}));
+  prop(view,'onFileDragLeave',()=>parent.fileDrops.push({kind:'leave'}));
+  prop(view,'onFileDrop',e=>parent.fileDrops.push({kind:'drop',uris:e.uris,mimeTypes:e.mimeTypes,files:e.files.map(f=>f.name),links:e.links,pagePosition:e.pagePosition}));
   return view;
 });
 ''')
@@ -391,6 +419,56 @@ async def check_tooltip_function(page):
     await page.evaluate("player.stop()")
 
 
+async def check_value_descriptions(page):
+    """A combo box's value is read as its description where its content doesn't show it, never twice; a range
+    widget's stays its aria-value*."""
+    await page.evaluate("errors.length=0; player.options.onError=e=>errors.push(e); player.runModule('./values.js')")
+    await page.locator("[aria-label=Volume]").wait_for(state="attached")
+    cdp = await page.context.new_cdp_session(page)
+
+    async def read():
+        nodes = (await cdp.send("Accessibility.getFullAXTree"))["nodes"]
+        value = lambda prop: (prop or {}).get("value") or None
+        seen = {}
+        for name in ["Due", "Size", "Hinted", "Volume"]:
+            node = next((n for n in nodes if not n.get("ignored") and value(n.get("name")) == name), None)
+            seen[name] = node and {key: value(node.get(key)) for key in ["role", "description", "value"]}
+        seen["aria-value*"] = await page.evaluate('''() => [...document.querySelectorAll('[aria-label]')]
+          .filter(e => [...e.attributes].some(a => a.name.startsWith('aria-value')))
+          .map(e => e.getAttribute('aria-label'))''')
+        return seen
+
+    seen = {"picked": await read()}
+    node = await page.evaluate("document.querySelector('[aria-label=Due]').getAttribute('aria-describedby')")
+    await page.evaluate("document.querySelector('iframe').contentWindow.clearDate()")
+    try:
+        await page.wait_for_function("!document.querySelector('[aria-label=Due]').hasAttribute('aria-describedby')", timeout=3000)
+    except TimeoutError:
+        pass
+    seen["cleared"] = await read()
+    seen["Due's node left"] = await page.evaluate("id => !!id && !!document.getElementById(id)", node)
+    # Chromium reads a combo box's content as its value.
+    assert seen == {
+        "picked": {
+            "Due": {"role": "combobox", "description": "2026/03/04", "value": "Pick a date"},
+            "Size": {"role": "combobox", "description": None, "value": "Large"},
+            "Hinted": {"role": "combobox", "description": "2026/07/08, Opens a calendar", "value": "Pick another date"},
+            "Volume": {"role": "slider", "description": None, "value": 40},
+            "aria-value*": ["Volume"],
+        },
+        "cleared": {
+            "Due": {"role": "combobox", "description": None, "value": "Pick a date"},
+            "Size": {"role": "combobox", "description": None, "value": "Large"},
+            "Hinted": {"role": "combobox", "description": "2026/07/08, Opens a calendar", "value": "Pick another date"},
+            "Volume": {"role": "slider", "description": None, "value": 40},
+            "aria-value*": ["Volume"],
+        },
+        "Due's node left": False,
+    }, seen
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
 async def check_touch_pointer_fields(page):
     """Pointer events keep their metadata through Wasm and the realm bootstrap."""
     await page.evaluate("player.runModule('./touch.js')")
@@ -437,6 +515,94 @@ async def check_touch_pointer_fields(page):
                              (pen, ["pen", 0.25, 30, -15]),
                              (touch, ["touch", 0.75, 0, 0])]:
         assert actual == [expected, [expected], [expected]], (expected, actual)
+    await page.evaluate("player.stop()")
+
+
+async def check_file_drop(page):
+    """Web links and files dragged onto a receiver cross Wasm with the per-item rule."""
+    await page.evaluate("player.runModule('./file-drop.js')")
+    target = page.locator("[data-testid=drop-area]")
+    await target.wait_for()
+    got = await page.evaluate('''async () => {
+      const target = document.querySelector('[data-testid=drop-area]');
+      const fire = (type, dt) => {
+        const e = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, clientX: 40, clientY: 50 });
+        target.dispatchEvent(e);
+        return e.defaultPrevented;
+      };
+      const uriList = (text) => {
+        const dt = new DataTransfer();
+        dt.setData('text/uri-list', text);
+        return dt;
+      };
+      const textDt = new DataTransfer();
+      textDt.setData('text/plain', 'https://example.com/plain');
+      const plainOver = fire('dragover', textDt);
+      const plainDrop = fire('drop', textDt);
+
+      const linksText = '# heading\\r\\nhttps://example.com/cat.png\\r\\njavascript:alert(1)\\r\\nhttp://example.org/page\\r\\n';
+      const enterPrevented = fire('dragenter', uriList(linksText));
+      const overPrevented = fire('dragover', uriList(linksText));
+      const linkDropPrevented = fire('drop', uriList(linksText));
+
+      for (const rejected of ['# only a comment\\r\\n\\r\\n', 'javascript:alert(1)', 'ftp://example.com/a']) {
+        fire('dragenter', uriList(rejected));
+        fire('dragover', uriList(rejected));
+        fire('drop', uriList(rejected));
+      }
+      const unenteredDropPrevented = fire('drop', uriList('javascript:alert(1)'));
+
+      fire('dragenter', uriList('https://example.com/after'));
+      fire('drop', uriList('https://example.com/after'));
+      const beforeBoth = fileDrops.length;
+
+      const bothDt = new DataTransfer();
+      bothDt.items.add(new File(['img'], 'cat.png', { type: 'image/png' }));
+      bothDt.setData('text/uri-list', 'https://example.com/cat.png');
+      const bothDropPrevented = fire('drop', bothDt);
+
+      for (let i = 0; i < 200 && fileDrops.length < beforeBoth + 1; i++) await new Promise(r => setTimeout(r, 10));
+      return { plainOver, plainDrop, enterPrevented, overPrevented, linkDropPrevented, unenteredDropPrevented, bothDropPrevented, events: fileDrops };
+    }''')
+    assert not got["plainOver"] and not got["plainDrop"], got
+    assert got["enterPrevented"] and got["overPrevented"] and got["linkDropPrevented"], got
+    assert got["unenteredDropPrevented"] and got["bothDropPrevented"], got
+    enter = {"kind": "enter", "uris": [], "mimeTypes": [], "files": [], "links": []}
+    leave = {"kind": "leave"}
+    assert got["events"] == [
+        enter,
+        {
+            "kind": "drop",
+            "uris": [],
+            "mimeTypes": [],
+            "files": [],
+            "links": ["https://example.com/cat.png", "http://example.org/page"],
+            "pagePosition": {"x": 40, "y": 50},
+        },
+        enter,
+        leave,
+        enter,
+        leave,
+        enter,
+        leave,
+        enter,
+        {
+            "kind": "drop",
+            "uris": [],
+            "mimeTypes": [],
+            "files": [],
+            "links": ["https://example.com/after"],
+            "pagePosition": {"x": 40, "y": 50},
+        },
+        {
+            "kind": "drop",
+            "uris": [],
+            "mimeTypes": ["image/png"],
+            "files": ["cat.png"],
+            "links": [],
+            "pagePosition": {"x": 40, "y": 50},
+        },
+    ], got
     await page.evaluate("player.stop()")
 
 
@@ -869,9 +1035,11 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                             ("platform-props", check_platform_props),
                             ("pointer-styles", check_state_styles),
                             ("touch-pointer-fields", check_touch_pointer_fields),
+                            ("file-drop", check_file_drop),
                             ("state-styles", check_other_states),
                             ("tooltip", check_tooltip_function),
                             ("scroll-content", check_scroll_content),
+                            ("value-descriptions", check_value_descriptions),
                         ]]
                     passed = [await run_case(browser, url, directory, *case) for case in cases]
                     summary.update(passed=sum(passed), total=len(passed), status="passed" if all(passed) else "failed")

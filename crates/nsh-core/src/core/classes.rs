@@ -10,11 +10,11 @@
 //! its parent's children did not move since (`known_position`).
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
-use crate::geometry::Corners;
 use crate::{
     element::JsEvent,
-    geometry::{Points, Size},
+    geometry::{Corners, Points, Size},
     mount::MountItem,
+    ops::Command,
     ops::{EventKind, EventPayload, NodeId, ResizeMode},
     platform::{Appearance, ColorScheme, InputModality},
     props::PointerEvents,
@@ -85,6 +85,19 @@ impl ResolvedKey {
             },
         }
     }
+}
+
+/// An `@container` view ([`Core::sync_containers`]).
+pub(super) struct Container {
+    pub(super) key: Key,
+    /// Its id, so a reused key is not taken for it.
+    pub(super) id: NodeId,
+    /// The content width its descendants were resolved at (`NaN`: not yet).
+    pub(super) width: f32,
+    /// The widths it was resolved at in this commit.
+    pub(super) seen: Vec<f32>,
+    /// A width it came back to in a commit: left as it is.
+    pub(super) stuck: Option<f32>,
 }
 
 /// Cached resolved style fields ready to apply via [`Core::apply_resolved_style`].
@@ -677,6 +690,17 @@ impl<M: TextEngine> Core<M> {
                 k = node.parent;
             }
         }
+        // The focus inside a subtree taken out of the window but kept (a
+        // ref holds it): no platform reports it left, as it reports only
+        // another view taking it, so the core blurs it here (#4757).
+        if let (Some((key, id)), Some(&(top, top_id))) = (focus, chain.last())
+            && top != self.root
+            && !self.windows.contains_key(&top_id)
+        {
+            chain.clear();
+            self.focus = None;
+            self.blur_detached_focus(key, id);
+        }
         if chain == self.focus_chain {
             self.focus_scratch = chain;
             return;
@@ -715,6 +739,23 @@ impl<M: TextEngine> Core<M> {
         }
         self.focus_scratch = old;
         self.focus_within_changed = true;
+    }
+
+    /// View `key` (`id`) had the keyboard focus as its subtree was taken
+    /// out of the window: off its `focus:` state, its `onBlur` heard as a
+    /// platform reports it, and the platform told to drop it.
+    fn blur_detached_focus(&mut self, key: Key, id: NodeId) {
+        let node = &mut self.nodes[key as usize];
+        let hears = node.events.contains(EventKind::Blur);
+        if node.states & state::FOCUSED != 0 {
+            node.states &= !state::FOCUSED;
+            self.states_changed(key);
+        }
+        if hears {
+            self.events
+                .push(JsEvent::Event(id, EventKind::Blur, EventPayload::None));
+        }
+        self.commands.push((id, Command::Blur));
     }
 
     /// Whether the keyboard focus is on view `id` or a view inside it
@@ -884,10 +925,10 @@ impl<M: TextEngine> Core<M> {
     /// classes read none sends nothing.
     pub(super) fn set_projected_data(&mut self, key: Key, data: Box<[&'static str]>) {
         let node = &mut self.nodes[key as usize];
-        if node.data == data {
+        if node.rare().data == data {
             return;
         }
-        node.data = data;
+        node.set_rare(data, |r| &mut r.data);
         let Some(classes) = node.classes.clone() else {
             return;
         };
@@ -907,7 +948,10 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         let has = node.parent != NO_KEY
             && !node.inline
-            && self.nodes[node.parent as usize].child_perspective.is_some()
+            && self.nodes[node.parent as usize]
+                .rare()
+                .child_perspective
+                .is_some()
             && node.view_style.transform.ops().iter().any(|op| {
                 matches!(
                     op.kind,
@@ -923,6 +967,13 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if !node.is_overlay()
+            && node
+                .layout
+                .is_some_and(|l| self.layout.style(l).display == taffy::Display::None)
+        {
+            style.hidden = true;
+        }
         if self.focus_ring_clipped(key, &style) {
             super::focus_ring::draw_inside(&mut style);
         }
@@ -930,7 +981,7 @@ impl<M: TextEngine> Core<M> {
         if parent == NO_KEY || node.inline {
             return style;
         }
-        if node.parent_corners {
+        if node.rare().parent_corners {
             let (corners, continuous) = self.inner_corners(node.parent);
             style.corner_radius = Corners {
                 top_left: Some(corners.top_left),
@@ -942,6 +993,7 @@ impl<M: TextEngine> Core<M> {
         }
         let parent = &self.nodes[parent as usize];
         let Some(distance) = parent
+            .rare()
             .child_perspective
             .filter(|_| self.perspective_steps(key) > 0)
         else {
@@ -1277,15 +1329,33 @@ impl<M: TextEngine> Core<M> {
             .classes
             .as_ref()
             .is_some_and(|c| !c.groups().is_empty());
+        let containers = |c: &Option<std::rc::Rc<ClassList>>| {
+            c.as_ref()
+                .map(|c| c.containers().to_vec())
+                .unwrap_or_default()
+        };
+        let had_containers = containers(&node.classes);
         node.classes = classes;
         let has_groups = node
             .classes
             .as_ref()
             .is_some_and(|c| !c.groups().is_empty());
+        let containers_changed = had_containers != containers(&node.classes);
         self.update_tracking(key);
         self.restyle(key);
         if had_groups || has_groups {
             self.restyle_subtree(key, deps::GROUP);
+        }
+        // It became or stopped being a container: what `@md:` reads moved.
+        if containers_changed {
+            if self.nodes[key as usize]
+                .classes
+                .as_ref()
+                .is_some_and(|c| !c.containers().is_empty())
+            {
+                self.register_container(key);
+            }
+            self.restyle_subtree(key, deps::CONTAINER);
         }
     }
 
@@ -1524,7 +1594,7 @@ impl<M: TextEngine> Core<M> {
                 return;
             }
             let n = &self.nodes[k as usize];
-            if (n.states | n.projected != 0 || n.passed_hover || !n.data.is_empty())
+            if (n.states | n.projected != 0 || n.passed_hover || !n.rare().data.is_empty())
                 && n.classes.as_ref().is_some_and(|c| !c.groups().is_empty())
             {
                 break;
@@ -1780,6 +1850,121 @@ impl<M: TextEngine> Core<M> {
         0
     }
 
+    /// The nearest ancestor of `key` that is `@container` `name` (`""`:
+    /// any container).
+    fn container_of(&self, key: Key, name: &str) -> Option<Key> {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.classes.as_ref().is_some_and(|c| {
+                let containers = c.containers();
+                if name.is_empty() {
+                    !containers.is_empty()
+                } else {
+                    containers.iter().any(|n| **n == *name)
+                }
+            }) {
+                return Some(k);
+            }
+            k = node.parent;
+        }
+        None
+    }
+
+    /// `key`'s content width (CSS's content box: less its borders and
+    /// padding) as last laid out; `None` without a layout node.
+    fn content_width(&self, key: Key) -> Option<f32> {
+        let l = self
+            .layout
+            .unrounded_layout(self.nodes[key as usize].layout?);
+        let w = l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right;
+        Some(w.max(0.0))
+    }
+
+    /// The content width of the nearest ancestor of `key` that is
+    /// `@container` `name` (`""`: any container): what its `@md:` classes
+    /// compare; `None` without one, or while it has no layout node.
+    fn container_width(&self, key: Key, name: &str) -> Option<f32> {
+        self.content_width(self.container_of(key, name)?)
+    }
+
+    /// `key` was inserted: its classes and those under it were resolved
+    /// where it was (detached, before the insert, no container around), so
+    /// those reading a container now in an `@container` resolve again.
+    pub(super) fn container_moved(&mut self, key: Key) {
+        if self.container_of(key, "").is_none() {
+            return;
+        }
+        if self.nodes[key as usize]
+            .classes
+            .as_ref()
+            .is_some_and(|c| c.deps() & deps::CONTAINER != 0)
+        {
+            self.restyle(key);
+        }
+        self.restyle_subtree(key, deps::CONTAINER);
+    }
+
+    /// Registers `key` as an `@container` when its classes make it one:
+    /// [`Self::sync_containers`] resolves what is in it after its layout.
+    fn register_container(&mut self, key: Key) {
+        let id = self.nodes[key as usize].id;
+        if !self.containers.iter().any(|c| c.key == key && c.id == id) {
+            self.containers.push(Container {
+                key,
+                id,
+                width: f32::NAN,
+                seen: Vec::new(),
+                stuck: None,
+            });
+        }
+    }
+
+    /// Resolves again the `@md:` classes in the containers whose content
+    /// width, as just laid out, differs from the one their descendants were
+    /// resolved at; the commit lays them out again in another round, so no
+    /// frame shows the old style. The cycle rule: a container whose width
+    /// comes back to one it was already resolved at in this commit (it is
+    /// as wide as its content, which its own queries resize) keeps the last
+    /// resolve until its width changes otherwise, where CSS's
+    /// `container-type: inline-size` forbids the loop instead. Returns
+    /// whether any was resolved again.
+    pub(super) fn sync_containers(&mut self) -> bool {
+        let mut any = false;
+        let mut i = 0;
+        while i < self.containers.len() {
+            let Container { key, id, .. } = self.containers[i];
+            let live = self.nodes.get(key as usize).is_some_and(|n| {
+                n.id == id
+                    && n.classes
+                        .as_ref()
+                        .is_some_and(|c| !c.containers().is_empty())
+            });
+            if !live {
+                self.containers.swap_remove(i);
+                continue;
+            }
+            i += 1;
+            let Some(width) = self.content_width(key) else {
+                continue;
+            };
+            let c = &mut self.containers[i - 1];
+            if c.width == width || c.stuck == Some(width) {
+                continue;
+            }
+            if c.seen.contains(&width) {
+                c.stuck = Some(width);
+                continue;
+            }
+            c.seen.push(width);
+            c.width = width;
+            c.stuck = None;
+            self.restyle_subtree(key, deps::CONTAINER);
+            any = true;
+        }
+        any
+    }
+
     /// The `data-*` attributes of the nearest ancestor of `key` that is
     /// group `name`.
     fn group_data(&self, key: Key, name: &str) -> &[&'static str] {
@@ -1791,7 +1976,7 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .is_some_and(|c| c.groups().iter().any(|g| **g == *name))
             {
-                return &node.data;
+                return &node.rare().data;
             }
             k = node.parent;
         }
@@ -1866,10 +2051,10 @@ impl<M: TextEngine> Core<M> {
     fn finish_restyle_metadata(&mut self, key: Key, pos: u8, positional: bool) {
         let node = &mut self.nodes[key as usize];
         node.spaced = false;
-        node.color_used = node.inherited_color;
+        node.color_used = node.inherits.color;
         let cleared_ch = node.reads_ch;
         node.reads_ch = false;
-        node.resting_fill = None;
+        node.set_rare(None, |r| &mut r.resting_fill);
         node.position_used = if positional { pos } else { 0 };
         let parent = node.parent;
         if cleared_ch {
@@ -1892,9 +2077,9 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &self.nodes[key as usize];
         if key == self.root
-            || !node.inline_style.is_empty()
+            || !node.rare().inline_style.is_empty()
             || node.direction.is_some()
-            || node.insets.is_some()
+            || node.rare().insets.is_some()
             || node.kind == Kind::Input
         {
             return false;
@@ -1903,7 +2088,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let d = classes.deps();
-        if d & (deps::GROUP | deps::DATA | deps::CH) != 0 {
+        if d & (deps::GROUP | deps::DATA | deps::CH | deps::CONTAINER) != 0 {
             return false;
         }
         if self.space_of(key).is_some() {
@@ -1924,7 +2109,7 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &self.nodes[key as usize];
         let positional = pos != 0 && node.parent != NO_KEY;
-        let inherited_color = node.inherited_color;
+        let inherited_color = node.inherits.color;
         let rtl = self.resolved_rtl(key);
         let cache_key = ResolvedKey::new(
             &classes,
@@ -1951,7 +2136,7 @@ impl<M: TextEngine> Core<M> {
             let mut props = ClassProps::default();
             classes.apply_with_current(
                 &cx,
-                &crate::tailwind::no_data,
+                &crate::tailwind::NO_TREE,
                 self.tailwind.theme(),
                 crate::tailwind::CurrentColor {
                     inherited: inherited_color,
@@ -2048,7 +2233,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.spaced = spaced;
         // The color it is styled with (`currentColor`, `sync_colors`).
-        node.color_used = node.inherited_color;
+        node.color_used = node.inherits.color;
         // CSS's `ch` (`max-w-prose`): the `0` of the font it inherits, or of
         // its own once its classes set one.
         let reads_ch = self.nodes[key as usize]
@@ -2111,7 +2296,7 @@ impl<M: TextEngine> Core<M> {
                 rest.view.background_color
             })
             .filter(|&fill| fill != style.view.background_color);
-        self.nodes[key as usize].resting_fill = resting;
+        self.nodes[key as usize].set_rare(resting, |r| &mut r.resting_fill);
         style.node_props(&mut props);
         self.set_class_props(key, props);
         let id = self.nodes[key as usize].id;
@@ -2159,7 +2344,7 @@ impl<M: TextEngine> Core<M> {
         self.ch_styled.clear();
     }
 
-    /// The nodes queued by [`Self::inherit_color`] are styled again where
+    /// The nodes queued by [`Self::inherit`] are styled again where
     /// the text color they inherit is not the one they were styled with.
     pub(super) fn sync_colors(&mut self) {
         if self.color_changed.is_empty() {
@@ -2173,7 +2358,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             node.color_queued = false;
-            if node.inherited_color != node.color_used {
+            if node.inherits.color != node.color_used {
                 self.restyle(key);
             }
         }
@@ -2230,8 +2415,13 @@ impl<M: TextEngine> Core<M> {
         if let Some(classes) = node.classes.clone() {
             let group = |name: &str| self.group_states(key, name);
             let data = |group: Option<&str>, name: &str| match group {
-                None => node.data.contains(&name),
+                None => node.rare().data.contains(&name),
                 Some(group) => self.group_data(key, group).contains(&name),
+            };
+            let container = |name: &str| self.container_width(key, name);
+            let data = crate::tailwind::Tree {
+                data: &data,
+                container: &container,
             };
             let pos = if classes.deps() & deps::POSITION != 0 {
                 position.unwrap_or_else(|| self.known_position(key))
@@ -2251,10 +2441,10 @@ impl<M: TextEngine> Core<M> {
                 position: pos,
                 group: &group,
             };
-            let inline = &node.inline_style;
+            let inline = &node.rare().inline_style;
             let has_inline = !inline.is_empty();
             let current = crate::tailwind::CurrentColor {
-                inherited: node.inherited_color,
+                inherited: node.inherits.color,
                 inline: if has_inline {
                     inline_color(inline)
                 } else {
@@ -2308,57 +2498,14 @@ impl<M: TextEngine> Core<M> {
             // at before are no longer kept up to date (`known_position`).
             self.nodes[key as usize].position_used = 0;
             let node = &self.nodes[key as usize];
-            let current = inline_color(&node.inline_style)
-                .or(node.inherited_color)
+            let current = inline_color(&node.rare().inline_style)
+                .or(node.inherits.color)
                 .unwrap_or(Color::BLACK);
-            node.inline_style.apply_defaults(style, current);
-            node.inline_style.apply(style);
+            node.rare().inline_style.apply_defaults(style, current);
+            node.rare().inline_style.apply(style);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));
-            }
-        }
-    }
-
-    /// `key`'s children inherit text color `color` (`None`: React Native's
-    /// black) from it: those whose `currentColor` it changes are styled
-    /// again, and the change goes on below those that set no color of their
-    /// own.
-    pub(super) fn inherit_color(&mut self, key: Key, color: Option<Color>) {
-        let stack = self.nodes[key as usize].children.clone();
-        self.pass_color(stack, color);
-    }
-
-    /// [`Self::inherit_color`] for `key` itself, which joined a parent
-    /// passing `color`.
-    pub(super) fn inherit_color_from(&mut self, key: Key, color: Option<Color>) {
-        self.pass_color(vec![key], color);
-    }
-
-    fn pass_color(&mut self, mut stack: Vec<Key>, color: Option<Color>) {
-        while let Some(k) = stack.pop() {
-            let node = &mut self.nodes[k as usize];
-            if node.inherited_color == color {
-                continue;
-            }
-            node.inherited_color = color;
-            // Styled again as the commit starts, where the color it was
-            // styled with is not the one it inherits then (a subtree built
-            // from the inside out passes through several).
-            if !node.color_queued
-                && (node.inline_style.reads_current_color()
-                    || node
-                        .classes
-                        .as_ref()
-                        .is_some_and(|c| c.deps() & deps::CURRENT_COLOR != 0))
-            {
-                node.color_queued = true;
-                let id = node.id;
-                self.color_changed.push((k, id));
-            }
-            let node = &self.nodes[k as usize];
-            if node.text_style.color.is_none() {
-                stack.extend_from_slice(&node.children);
             }
         }
     }
@@ -2568,13 +2715,13 @@ impl<M: TextEngine> Core<M> {
         if paragraph && kind == Kind::Text {
             self.mark_text_block(key);
         }
-        if (old.no_wrap != props.no_wrap
+        if old.no_wrap != props.no_wrap
             || old.selectable != props.selectable
             || selection
-            || old.pretty != props.pretty)
-            && kind != Kind::Text
+            || old.pretty != props.pretty
         {
-            // The texts inside inherit them.
+            // The texts inside inherit them (a text's, those inside its
+            // attachments).
             self.mark_inheriting_text(key);
         }
         if pointer {
@@ -2608,7 +2755,7 @@ impl<M: TextEngine> Core<M> {
     fn inner_corners(&self, key: Key) -> (Corners<Points>, bool) {
         let node = &self.nodes[key as usize];
         let view = &node.view_style;
-        let (radii, continuous) = if node.parent_corners && node.parent != NO_KEY {
+        let (radii, continuous) = if node.rare().parent_corners && node.parent != NO_KEY {
             self.inner_corners(node.parent)
         } else {
             let c = view.corner_radius;
@@ -2628,7 +2775,7 @@ impl<M: TextEngine> Core<M> {
         let padding = node
             .layout
             .map(|l| self.layout.style(l).padding)
-            .or_else(|| node.base_layout.as_deref().map(|s| s.padding));
+            .or_else(|| node.rare().base_layout.as_deref().map(|s| s.padding));
         let w = view.borders.widths;
         let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
             border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))

@@ -25,6 +25,19 @@ impl Views {
         self.0.borrow().get(&id).cloned()
     }
 
+    /// The live shader views (including the root for a screen effect) at
+    /// device readiness. None if an outer callback still borrows the tree;
+    /// the caller installs nothing until the whole snapshot can be taken.
+    pub(crate) fn try_shader_views(&self) -> Option<Vec<NshView>> {
+        let mut shaders = Vec::new();
+        for view in self.0.try_borrow().ok()?.values() {
+            if view.try_state_mut()?.shader.is_some() {
+                shaders.push(view.clone());
+            }
+        }
+        Some(shaders)
+    }
+
     fn insert(&self, id: NodeId, view: NshView) {
         self.0.borrow_mut().insert(id, view);
     }
@@ -502,6 +515,11 @@ impl Mounter {
                     crate::text_input::insert_text(view, text);
                 }
             }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
+                }
+            }
             Command::ScrollTo { y, .. } if view.is_some_and(|v| v.kind() == ViewKind::Input) => {
                 crate::text_input::scroll_to(view.expect("an input"), *y);
             }
@@ -520,6 +538,12 @@ impl Mounter {
                     crate::access::focus(surface, view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::text_input::open_edit_menu(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, id, command);
