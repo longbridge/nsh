@@ -52,7 +52,8 @@
   component's own props (`AnimationProp::ComponentSlot(slot)`, `docs/dev/embedding.md`: the component is handed the value,
   a number or an ARGB color, on the frames it changes). iOS shapes the decoration with a bound
   border color (and the layers for it even while it is transparent: `bound_style`), then sets the colors on those
-  layers each frame; Android and web get them as properties. Driven on the main thread by `CADisplayLink`,
+  layers each frame; Android and web get them as properties, and a bound value shows over the view's own style
+  motion (a transition's or keyframes' frames, a layout animation). Driven on the main thread by `CADisplayLink`,
   paused while nothing animates.
 - **Deadlines** (frames draw, time ends): every driver is a function of the time elapsed, so what an animation's end
   does (its `{ finished }` to JS, a transition detaching a view, a screen transition settling and sending `Dismiss` /

@@ -166,8 +166,8 @@ impl UiAnimation {
             }
             MountItem::ViewStyle { id, style } => {
                 self.statics.insert(id, style.transform);
-                // Java's `applyDynamic` resets look and transform properties to
-                // the static style on `VIEW_STYLE`, so bound values must follow.
+                // A new static transform changes the one composed with the
+                // bound entries: the view's bound values go again.
                 self.sent.remove(&id);
             }
             MountItem::Gestures { id, values } => {
