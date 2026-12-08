@@ -131,9 +131,9 @@ final class ImageBox extends View implements Node {
 
     private int tint;
     /** What is shown: a Bitmap or an animated Drawable. */
-    private Object content;
+    private Images.Image current;
     /** What it fades in over (a placeholder). */
-    private Object previous;
+    private Images.Image previous;
     /**
      * The size {@code center} shows an SVG's bitmap at, in pixels: its intrinsic size at the display's density, bounded by the decoded raster (0:
      * a bitmap, shown a pixel per pixel).
@@ -149,23 +149,27 @@ final class ImageBox extends View implements Node {
         PorterDuffColorFilter filter = (color >>> 24) == 0 ? null : new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
         paint.setColorFilter(filter);
         previousPaint.setColorFilter(filter);
-        if (content instanceof Drawable) ((Drawable) content).setColorFilter(filter);
+        if (current != null && current.content instanceof Drawable) ((Drawable) current.content).setColorFilter(filter);
         invalidate();
     }
 
     /** Shows {@code decoded} (a Bitmap or an animated Drawable, or nothing), fading in over {@code fadeMs}. */
     void setImage(Images.Image decoded, int fadeMs) {
         Object image = decoded == null ? null : decoded.content;
+        Object content = current == null ? null : current.content;
         if (content instanceof Drawable && content != image) {
             Drawable old = (Drawable) content;
             if (old instanceof Animatable) ((Animatable) old).stop();
             old.setCallback(null);
         }
-        previous = fadeMs > 0 && content instanceof Bitmap ? content : null;
+        Images.Image next = decoded == null ? null : decoded.retain();
+        if (previous != null) previous.release();
+        previous = fadeMs > 0 && content instanceof Bitmap ? current : null;
+        if (previous == null && current != null) current.release();
+        current = next;
         previousWidth = contentWidth;
         previousHeight = contentHeight;
-        previousPaint.setShader(previous == null ? null : shader((Bitmap) previous));
-        content = image;
+        previousPaint.setShader(previous == null ? null : shader((Bitmap) previous.content));
         boolean vector = decoded != null && decoded.vector;
         float density = getResources().getDisplayMetrics().density;
         contentWidth = vector ? decoded.intrinsicWidth * density : 0;
@@ -188,19 +192,19 @@ final class ImageBox extends View implements Node {
 
     @Override
     protected boolean verifyDrawable(Drawable who) {
-        return who == content || super.verifyDrawable(who);
+        return (current != null && who == current.content) || super.verifyDrawable(who);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
-        if (content instanceof Animatable) ((Animatable) content).stop();
+        if (current != null && current.content instanceof Animatable) ((Animatable) current.content).stop();
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (content instanceof Animatable) ((Animatable) content).start();
+        if (current != null && current.content instanceof Animatable) ((Animatable) current.content).start();
     }
 
     @Override
@@ -212,12 +216,13 @@ final class ImageBox extends View implements Node {
             if (alpha < 1) postInvalidateOnAnimation();
             else {
                 // The fade is over: its shader would keep the old bitmap.
+                if (previous != null) previous.release();
                 previous = null;
                 previousPaint.setShader(null);
             }
         }
-        if (previous != null) draw(canvas, previous, previousWidth, previousHeight, previousPaint, 255);
-        if (content != null) draw(canvas, content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
+        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint, 255);
+        if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
         decor.drawBorders(canvas);
     }
 

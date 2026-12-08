@@ -122,6 +122,10 @@ final class Native {
      */
     static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
 
+    static native Images.Image cachedImage(String key);
+    static native long holdImage(String key, Images.Image image, int bytes);
+    static native void releaseImage(long lease);
+
     /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
     static native void trimCaches();
 
