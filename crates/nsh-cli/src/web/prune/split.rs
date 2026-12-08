@@ -1222,6 +1222,38 @@ fn owners(
 
 #[cfg(test)]
 mod tests {
+    /// The main module of a stock TSX page never lays out the surface in terminal cells.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn published_page_leaves_out_terminal_cell_layout() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable browser runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        assert!(
+            module
+                .exports
+                .iter()
+                .any(|e| e.name == "nsh_browser_initialize")
+        );
+        let roots = module
+            .exports
+            .iter()
+            .filter(|e| e.kind == super::ExternalKind::Func && !crate::web::is_gate(e.name))
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(roots, Vec::new()).unwrap();
+        // The linking section keeps the mangled names after the debug names are stripped.
+        assert!(
+            !module.func_names.iter().any(|&(func, name)| {
+                live.funcs[func as usize] && name.contains("terminal_layout7compute")
+            }),
+            "the page still reaches terminal_layout::compute"
+        );
+    }
+
     /// Splits the checkout's linkable runtime (built by `nsh package`) and
     /// prints the sizes: `cargo test -p nsh-cli split_the_runtime -- --ignored --nocapture`.
     #[test]

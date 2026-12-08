@@ -321,14 +321,14 @@ impl<C> LayoutTree<C> {
 
     /// The Cell grid of a terminal surface, if it is one.
     pub(crate) fn grid(&self) -> Option<Grid> {
-        self.grid
+        self.grid.filter(|_| Grid::SUPPORTED)
     }
 
     /// Whether `node`'s last layout in a terminal laid it out as its
     /// accessibility label in place of its content (an icon button whose
     /// icon is left out), and how; `No` off a terminal.
     pub(crate) fn labelled(&self, node: NodeId) -> terminal_layout::Labelled {
-        if self.grid.is_some() {
+        if self.grid().is_some() {
             self.nodes[key(node)]
                 .terminal
                 .as_ref()
@@ -359,7 +359,7 @@ impl<C> LayoutTree<C> {
     /// its indicator, as a scroll view's content does
     /// ([`terminal_layout::bar_room`]); none elsewhere.
     pub(crate) fn list_bar_room(&self, node: NodeId, horizontal: bool) -> f32 {
-        let Some(grid) = self.grid else {
+        let Some(grid) = self.grid() else {
             return 0.0;
         };
         let n = &self.nodes[key(node)];
@@ -375,12 +375,15 @@ impl<C> LayoutTree<C> {
     /// control has no border and what a terminal cannot show is left out.
     /// Returns whether its layout changed.
     pub(crate) fn set_role(&mut self, node: NodeId, role: Role) -> bool {
+        if !Grid::SUPPORTED {
+            return false;
+        }
         let n = &mut self.nodes[key(node)];
         if n.role() == role {
             return false;
         }
         n.role = role;
-        if self.grid.is_none() {
+        if self.grid().is_none() {
             return false;
         }
         // A role decides its parent's borders too (a box of text).
@@ -442,7 +445,7 @@ impl<C> LayoutTree<C> {
     pub(crate) fn displays_none(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
         n.style.display == Display::None
-            || (self.grid.is_some() && terminal_layout::left_out(&n.style, n.role().left_out))
+            || (self.grid().is_some() && terminal_layout::left_out(&n.style, n.role().left_out))
     }
 
     /// `node`'s style.
@@ -902,7 +905,7 @@ impl<C> LayoutTree<C> {
     /// compared after ([`LayoutTree::relayout_boundaries`]).
     pub(crate) fn is_boundary(&self, node: NodeId) -> bool {
         // A terminal's sizes follow content, explicit or not.
-        if self.grid.is_some() {
+        if self.grid().is_some() {
             return false;
         }
         let n = &self.nodes[key(node)];
@@ -967,7 +970,7 @@ impl<C> LayoutTree<C> {
     where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
     {
-        let plain = self.grid.is_some();
+        let plain = self.grid().is_some();
         let n = &mut self.nodes[key(node)];
         let Some(measured) = &n.measured else {
             return false;
@@ -1379,7 +1382,7 @@ where
     /// parent's size only (a terminal's layout reads all of it). It is laid
     /// out with all of it.
     fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
-        if self.tree.grid.is_none() {
+        if self.tree.grid().is_none() {
             let reads = self.node(node).reads_parent;
             if !reads.width {
                 input.parent_size.width = None;
@@ -1407,7 +1410,7 @@ where
         let keyed = self.keyed(node, inputs);
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
             view.tree.computed += 1;
-            if let Some(grid) = view.tree.grid {
+            if let Some(grid) = view.tree.grid() {
                 return if view.tree.displays_none(node) {
                     compute_hidden_layout(view, node)
                 } else {
@@ -1505,7 +1508,7 @@ where
     }
 
     fn page(&self) -> crate::Color {
-        self.tree.grid.map_or(crate::Color::BLACK, |g| g.page)
+        self.tree.grid().map_or(crate::Color::BLACK, |g| g.page)
     }
 
     fn backdrop(&self, node: NodeId) -> Option<crate::Color> {

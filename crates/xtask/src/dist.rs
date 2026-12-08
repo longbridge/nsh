@@ -391,7 +391,7 @@ fn wasm_compiles(compiler: &OsStr, run: impl Fn(&mut Command) -> bool) -> bool {
 fn web_runtimes(root: &Path, out: &Path, release: &Path) -> anyhow::Result<()> {
     for (features, file) in [
         (
-            &["--no-default-features", "--features", "browser,linkable"][..],
+            &["--no-default-features", "--features", "published-page"][..],
             "nsh-browser.wasm",
         ),
         (
