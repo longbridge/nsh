@@ -226,6 +226,10 @@ fn start_session(
 ) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
+        // Time moves only as the test waits: the sink's caret waits for its
+        // text for a while (`SINK_TEXT_WAIT`), and on the real clock a busy
+        // machine can let that pass before the text's event arrives.
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         // Made in the engine, so its keymaps are the platform's the engine
         // says, not the machine's.
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
