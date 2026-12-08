@@ -1778,6 +1778,148 @@ test("browser DOM child insertion, reorder, and removal stay linear across the v
   } finally { f.close(); }
 });
 
+test("browser DOM sibling list handles cross-parent moves, subtree moves, and releasing linked parents", { skip: !path }, async () => {
+  const f = await fixture();
+  const { dom, invoke, values } = f;
+  const contains = (parent, child) => Boolean(invoke(313, [values.nodeIds.get(parent), values.nodeIds.get(child)]));
+  const assertInPlaceOrder = (parent, expected) => {
+    // Calling op 308 twice with prev === next: the second call always hits
+    // `all_in_place`, so matching bridge call counts verify the first call
+    // already saw every child's `parent` and `next_sibling` linked in order.
+    f.resetValueCalls();
+    invoke(308, [parent, expected, expected, null]);
+    const first = f.valueCalls;
+    f.resetValueCalls();
+    invoke(308, [parent, expected, expected, null]);
+    const second = f.valueCalls;
+    assert.equal(first, second, "expected children to already be linked in order");
+  };
+  try {
+    // 1. Cross-parent move of a middle child.
+    const p1 = dom.rt.element("view"), p2 = dom.rt.element("view");
+    const a = dom.rt.element("view"), b = dom.rt.element("view"), c = dom.rt.element("view");
+    const x = dom.rt.element("view"), y = dom.rt.element("view");
+    dom.rt.append(p1, a);
+    dom.rt.append(p1, b);
+    dom.rt.append(p1, c);
+    dom.rt.append(p2, x);
+    dom.rt.append(p2, y);
+
+    invoke(302, [p2, b, y]);
+    assert.equal(contains(p1, b), false);
+    assert.equal(contains(p2, b), true);
+    assert.throws(() => invoke(302, [p1, dom.rt.element("view"), b]), /insertion anchor has another parent/);
+    assertInPlaceOrder(p1, [a, c]);
+    assertInPlaceOrder(p2, [x, b, y]);
+    // Inserting before `c` exercises `c.prev_sibling` (relinked to `a`), and
+    // inserting before `b` and `y` exercises `b`'s new sibling links under `p2`.
+    const m = dom.rt.element("view"), n = dom.rt.element("view"), k = dom.rt.element("view");
+    invoke(302, [p1, m, c]);
+    invoke(302, [p2, n, b]);
+    invoke(302, [p2, k, y]);
+    assertInPlaceOrder(p1, [a, m, c]);
+    assertInPlaceOrder(p2, [x, n, b, k, y]);
+
+    // 2. Moving a parent that still has children into another parent.
+    const src = dom.rt.element("view"), dst = dom.rt.element("view");
+    const sub = dom.rt.element("view"), s1 = dom.rt.element("view");
+    const c1 = dom.rt.element("view"), c2 = dom.rt.element("view");
+    const t1 = dom.rt.element("view"), t2 = dom.rt.element("view");
+    dom.rt.append(sub, c1);
+    dom.rt.append(sub, c2);
+    dom.rt.append(src, sub);
+    dom.rt.append(src, s1);
+    dom.rt.append(dst, t1);
+    dom.rt.append(dst, t2);
+
+    invoke(302, [dst, sub, t2]);
+    assert.equal(contains(src, sub), false);
+    assert.equal(contains(src, c1), false);
+    assert.equal(contains(src, c2), false);
+    assert.equal(contains(src, s1), true);
+    assert.equal(contains(dst, sub), true);
+    assert.equal(contains(dst, c1), true);
+    assert.equal(contains(dst, c2), true);
+    assert.equal(contains(sub, c1), true);
+    assert.equal(contains(sub, c2), true);
+    assert.throws(() => invoke(302, [c1, dst, null]), /cannot insert a node into its descendant/);
+    assertInPlaceOrder(src, [s1]);
+    assertInPlaceOrder(dst, [t1, sub, t2]);
+    assertInPlaceOrder(sub, [c1, c2]);
+    // Mutating `src`, `sub`, and `dst` exercises updated head and sibling links.
+    const s0 = dom.rt.element("view"), cMid = dom.rt.element("view"), tMid = dom.rt.element("view");
+    invoke(302, [src, s0, s1]);
+    invoke(302, [sub, cMid, c2]);
+    invoke(302, [dst, tMid, t2]);
+    assertInPlaceOrder(src, [s0, s1]);
+    assertInPlaceOrder(sub, [c1, cMid, c2]);
+    assertInPlaceOrder(dst, [t1, sub, tMid, t2]);
+
+    // 3. Op 307 releasing a parent while its children are still linked, followed
+    // by inserting before its former sibling (middle and head) and at the tail.
+    const root = dom.rt.element("view");
+    const headParent = dom.rt.element("view"), midParent = dom.rt.element("view"), tailParent = dom.rt.element("view");
+    const sib1 = dom.rt.element("view"), sib2 = dom.rt.element("view");
+    const hChild = dom.rt.element("view");
+    const mChild1 = dom.rt.element("view"), mChild2 = dom.rt.element("view");
+    const tChild = dom.rt.element("view");
+    dom.rt.append(headParent, hChild);
+    dom.rt.append(midParent, mChild1);
+    dom.rt.append(midParent, mChild2);
+    dom.rt.append(tailParent, tChild);
+    dom.rt.append(root, headParent);
+    dom.rt.append(root, sib1);
+    dom.rt.append(root, midParent);
+    dom.rt.append(root, sib2);
+    dom.rt.append(root, tailParent);
+
+    invoke(307, [values.nodeIds.get(midParent)]);
+    assert.equal(contains(root, midParent), false);
+    assert.equal(contains(root, mChild1), false);
+    assert.equal(contains(root, mChild2), false);
+    assert.equal(contains(midParent, mChild1), false);
+    assert.equal(contains(midParent, mChild2), false);
+    assertInPlaceOrder(root, [headParent, sib1, sib2, tailParent]);
+    // Inserting before `sib2` would trap in `link_child_before` if `sib2.prev_sibling`
+    // still pointed at the released `midParent`.
+    const beforeSib2 = dom.rt.element("view");
+    invoke(302, [root, beforeSib2, sib2]);
+    assertInPlaceOrder(root, [headParent, sib1, beforeSib2, sib2, tailParent]);
+
+    // Releasing the head parent with a linked child clears `sib1.prev_sibling`.
+    invoke(307, [values.nodeIds.get(headParent)]);
+    assert.equal(contains(root, hChild), false);
+    assert.equal(contains(headParent, hChild), false);
+    assertInPlaceOrder(root, [sib1, beforeSib2, sib2, tailParent]);
+    const beforeSib1 = dom.rt.element("view");
+    invoke(302, [root, beforeSib1, sib1]);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, sib2, tailParent]);
+
+    // Releasing the tail parent with a linked child updates `root.last_child` so append does not trap.
+    invoke(307, [values.nodeIds.get(tailParent)]);
+    assert.equal(contains(root, tChild), false);
+    assert.equal(contains(tailParent, tChild), false);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, sib2]);
+    const atTail = dom.rt.element("view");
+    invoke(302, [root, atTail, null]);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, sib2, atTail]);
+
+    // Reference tracing sees no mirrors for released parents, and detached children
+    // can be re-inserted cleanly without stale parent or sibling links.
+    values.collect(values.trace);
+    assert.equal(values.mirrors.get(headParent), undefined);
+    assert.equal(values.mirrors.get(midParent), undefined);
+    assert.equal(values.mirrors.get(tailParent), undefined);
+    assert.equal(values.mirrors.get(root)?.includes(midParent), false);
+    assert.equal(values.mirrors.get(root)?.includes(beforeSib2), true);
+    invoke(302, [root, mChild2, sib2]);
+    invoke(302, [root, mChild1, mChild2]);
+    assert.equal(contains(root, mChild1), true);
+    assert.equal(contains(root, mChild2), true);
+    assertInPlaceOrder(root, [beforeSib1, sib1, beforeSib2, mChild1, mChild2, sib2, atTail]);
+  } finally { f.close(); }
+});
+
 test("keyed rows skip unchanged index writes and structure-preserving churn while tracking moves and errors", { skip: !path }, async () => {
   const { api, dom, invoke, close } = await fixture();
   try {
