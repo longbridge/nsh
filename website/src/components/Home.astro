@@ -727,6 +727,9 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   h1, h2, h3, h4 { font-family: var(--font-display); text-wrap: balance; }
   html[lang^="zh"] h2 { letter-spacing: 0; line-height: 1.2; word-break: keep-all; overflow-wrap: anywhere; }
   .head { max-width: 40rem; margin-bottom: 3.25rem; }
+  /* The section's mark: a short citrus rule, the logo's tube in a line. */
+  .head::before { content: ""; display: block; width: 28px; height: 3px; margin-bottom: 1.25rem; border-radius: 2px; background: var(--citrus); }
+  :global(html.light) .head::before { background: #a7cf3f; }
   .head--wide { max-width: 48rem; }
   .head h2, .closing h2 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); font-weight: 600; line-height: 1.06; letter-spacing: -0.03em; }
   .head p { margin: 1.1rem 0 0; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; }

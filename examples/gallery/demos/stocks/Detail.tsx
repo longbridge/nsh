@@ -364,7 +364,7 @@ export function StockView(props: { market: Market; stock: Stock; wide?: boolean;
         }
       >
         <Scroll style={{ flex: 1 }}>
-          <Text style={{ paddingHorizontal: terminal ? TERMINAL_COLUMN : 16, paddingTop: terminal ? 0 : 14, fontSize: 22, fontWeight: "700", letterSpacing: -0.3, color: colors.text }}>{props.stock.code}</Text>
+          <Text style={{ paddingHorizontal: terminal ? TERMINAL_COLUMN : 16, paddingTop: terminal ? 0 : 14, fontSize: 22, fontWeight: "600", letterSpacing: -0.3, color: colors.text }}>{props.stock.code}</Text>
           <View style={{ flexDirection: split() ? "row" : "column", alignItems: split() ? "flex-start" : "stretch" }}>
             <View style={{ flex: split() ? 1 : undefined, minWidth: 0 }}>
               <Quote market={props.market} stock={props.stock} />

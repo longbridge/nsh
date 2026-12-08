@@ -791,7 +791,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .doc-header { margin-bottom: 1.25rem; }
 .doc-header__kicker {
   margin: 0 0 0.75rem;
-  color: var(--faint);
+  color: var(--citrus);
   font: 600 0.68rem/1 var(--font-mono);
   letter-spacing: 0.12em;
   text-transform: uppercase;
