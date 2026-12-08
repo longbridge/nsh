@@ -29,6 +29,10 @@ use crate::sink_text::{sink_edit, utf16_to_byte};
 /// is in progress).
 const SINK_LIMIT: usize = 256;
 
+/// How many reported texts an echo of the app's `value` is looked for in
+/// (`State::unechoed`).
+const UNECHOED_LIMIT: usize = 64;
+
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
 const SINK_TEXT_WAIT: Duration = Duration::from_millis(50);
@@ -448,12 +452,29 @@ impl Ed {
                 .as_ref()
                 .is_some_and(|(v, text)| *v == version && text.as_ref() == value)
             {
+                st.unechoed.clear();
+                // Its own text passed back at mount is no echo.
+                st.echoes |= st.reported_pending;
+                st.reported_pending = false;
                 return;
             }
+            // A text reported before the last one, from an app that passes
+            // `onChange` back: an older report, the newer ones on their way.
+            // (An app that does not pass reports back sets its own texts.)
+            if let Some(i) = st
+                .unechoed
+                .iter()
+                .position(|t| st.echoes && t.as_ref() == value)
+            {
+                st.unechoed.drain(..=i);
+                return;
+            }
+            st.unechoed.clear();
             let before = st.selections.clone();
             let changes = st.buffer.set_text(value, &before, &before);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
+            st.reported_pending = false;
             changes
         };
         if !changes.is_empty() {
@@ -1146,13 +1167,13 @@ impl Ed {
                 }
                 n if n >= 3 => {
                     let line = st.buffer.line_of(offset);
-                    let range = super::movement::lines_range(&st.buffer, line, line);
+                    let start = st.buffer.line_start(line);
                     let end = if line + 1 < st.buffer.line_count() {
                         st.buffer.line_start(line + 1)
                     } else {
                         st.buffer.len()
                     };
-                    Selection::new(range.start.min(st.buffer.line_start(line)), end)
+                    Selection::new(start, end)
                 }
                 _ => Selection::caret(offset),
             };
@@ -1584,7 +1605,20 @@ impl Ed {
                 return;
             }
             let text = SharedString::from(st.buffer.text());
-            st.reported = Some((version, text.clone()));
+            // Only a report not passed back yet awaits its echo: a text the
+            // app has passed back, then passes again, is the app's answer
+            // to the newer report (a filter turning the keystroke down).
+            if let Some((_, last)) = st.reported.replace((version, text.clone()))
+                && std::mem::replace(&mut st.reported_pending, true)
+            {
+                // Bounded: an app that never passes the text back keeps no
+                // long history.
+                if st.unechoed.len() == UNECHOED_LIMIT {
+                    st.unechoed.pop_front();
+                }
+                st.unechoed.push_back(last);
+            }
+            st.reported_pending = true;
             text
         };
         self.cx.emit(EditorEvent::Change(text));

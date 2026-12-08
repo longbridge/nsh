@@ -603,6 +603,11 @@ final class Decor extends Drawable {
                 }
             };
 
+    /** Drops the shadow bitmaps ({@link Caches}): the next draw of each box bakes its own again. */
+    static void clearCaches() {
+        SHADOWS.evictAll();
+    }
+
     /**
      * The outer or inset shadows of `b`, drawn in software into a bitmap of
      * the smallest box that has the same corners, then stretched to `b` in

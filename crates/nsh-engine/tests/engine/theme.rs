@@ -704,3 +704,75 @@ mount(() => (
     radii.dedup();
     assert_eq!(radii, [4.0, 12.0]);
 }
+
+#[test]
+fn arbitrary_calc_classes_follow_runtime_theme_overrides_and_set_theme() {
+    let source = r##"import { mount, setTheme, signal, Text, View } from "nsh";
+const status = signal("start");
+setTimeout(() => {
+  setTheme({
+    cssVars: {
+      theme: {
+        "radius-ui": "15px",
+      },
+    },
+  });
+  status.set("updated");
+}, 100);
+mount(() => (
+  <View>
+    <View class="h-4 w-4 rounded-[calc(var(--radius-ui)*0.8)]" />
+    <Text>{status()}</Text>
+  </View>
+));
+"##;
+    let config = r##"{ "theme": { "cssVars": { "theme": { "radius-ui": "10px" } } } }"##;
+    let (engine, rx) =
+        crate::components::start_with(source, Environment::default(), None, Some(config));
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, "updated"));
+    let mut radii: Vec<f32> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } if style.border_radius.0 > 0.0 => {
+                Some(style.border_radius.0)
+            }
+            _ => None,
+        })
+        .collect();
+    radii.dedup();
+    assert_eq!(radii, [8.0, 12.0]);
+
+    // Host theme overrides also re-evaluate `calc(var(--radius-ui)*0.8)`.
+    engine.control().set_tokens(Some(
+        nsh_base::theme_overrides(r##"{ "cssVars": { "theme": { "radius-ui": "20px" } } }"##)
+            .unwrap(),
+    ));
+    let mut host_radii = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && style.border_radius.0 > 0.0
+            {
+                host_radii.push(style.border_radius.0);
+            }
+        }
+    }
+    host_radii.dedup();
+    assert_eq!(host_radii, [16.0]);
+
+    // Clearing host overrides returns to the active `setTheme` value (15px * 0.8 = 12px).
+    engine.control().set_tokens(None);
+    let mut restored_radii = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && style.border_radius.0 > 0.0
+            {
+                restored_radii.push(style.border_radius.0);
+            }
+        }
+    }
+    restored_radii.dedup();
+    assert_eq!(restored_radii, [12.0]);
+}

@@ -62,6 +62,12 @@ impl Default for AppleMinimums {
     }
 }
 
+impl std::fmt::Display for AppleMinimums {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "iOS {}, macOS {}", self.ios, self.macos)
+    }
+}
+
 impl AppleMinimums {
     /// The minimums of the app whose `nsh.json` is `config`. A minimum the
     /// app sets is checked as packages check it; a section of another form

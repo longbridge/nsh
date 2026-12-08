@@ -1277,14 +1277,18 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     false
 }
 
+/// An unraised pad stays in the input's own content, including glass content.
+fn pad_is_home(input: &NshView, pad: &NSView) -> bool {
+    input.with_body(|body| crate::view::superview(pad).as_deref() == Some(body))
+}
+
 /// The input whose pad `view` is in (or is), when that pad is raised away
 /// from the input ([`place_pad`]).
 fn raised_input(view: &NSView) -> Option<NshView> {
     let mut at = Some(Retained::from(view));
     while let Some(ns) = at {
         if let Some(input) = pad_owner(&ns) {
-            let home = crate::view::superview(&ns).is_some_and(|s| *s == *input.ns());
-            return (!home).then_some(input);
+            return (!pad_is_home(&input, &ns)).then_some(input);
         }
         if crate::view::is_ours(&ns) {
             return None;
@@ -1299,7 +1303,7 @@ fn raised_input(view: &NSView) -> Option<NshView> {
 fn raised_editor(view: &NSView) -> Option<(NshView, Retained<NSView>)> {
     let input = NshView::from_ns(view)?;
     let pad = input.state().input.as_ref()?.pad.clone();
-    if crate::view::superview(&pad).is_some_and(|s| *s == *input.ns()) {
+    if pad_is_home(&input, &pad) {
         return None;
     }
     let editor = accessibility_element(&input);
@@ -3280,6 +3284,7 @@ impl InputState {
 
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
+    warm_later(surface);
     let mtm = surface.mtm;
     let input = Rc::new_cyclic(|weak| {
         let cx = Ctx {
@@ -3627,13 +3632,16 @@ thread_local! {
 }
 
 /// Warms AppKit's text system once per process, a while after `surface`
-/// first showed and when it does not animate
+/// mounted its first input and when it does not animate
 /// ([`crate::surface::when_idle`]): the first `NSTextView` (and
 /// `NSScrollView`) of a process sets up TextKit (its classes, the system
 /// font's cascade, the layout machinery), about 10 ms of the main thread
 /// that would otherwise hold the frame that mounts the first multi-line
-/// input. Nearly every app has inputs, so this is paid by an idle moment
-/// instead of a page's first frame. Process-wide, as what it warms is.
+/// input, or the one that focuses the first field (its field editor).
+/// TextKit stays loaded once set up (about 1.2 MB of footprint and 8 MB of
+/// RSS at rest, with the system's text input UI it brings), so an app that
+/// never shows an input does not pay for it. Process-wide, as what it
+/// warms is.
 pub(crate) fn warm_later(surface: &Surface) {
     thread_local! {
         static SCHEDULED: Cell<bool> = const { Cell::new(false) };
@@ -4979,7 +4987,7 @@ fn place_pad(
             }
         } else {
             let frame = input.pad.frame();
-            let placed = crate::view::superview(&input.pad).as_deref() == Some(view.ns())
+            let placed = pad_is_home(view, &input.pad)
                 && frame.origin.x == bounds.origin.x.0 as CGFloat
                 && frame.origin.y == bounds.origin.y.0 as CGFloat
                 && frame.size.width == bounds.size.width.0 as CGFloat

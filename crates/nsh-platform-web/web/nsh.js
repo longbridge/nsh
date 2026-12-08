@@ -38,7 +38,9 @@
 // pointer and the viewport suggest), `dialogs` ("viewport": `Dialog`,
 // `Sheet` and `AlertDialog` cover the whole window, in the browser's top layer, rather
 // than the container, which they cover by default and in browsers without
-// popovers), `overlay` (false: no error box), `onError`, `onLog`, `host`
+// popovers), `embedded` (true: the page embeds the player in part of
+// itself, and swipes the app does not take scroll the page; by default
+// only in an iframe), `overlay` (false: no error box), `onError`, `onLog`, `host`
 // (the functions `nsh/host`'s `host.call(name, args)` reaches: an object
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
@@ -284,8 +286,8 @@ const KEYFRAMES = `
 }
 @keyframes nsh-spinner { to { transform: rotate(360deg); } }
 /* Reduced motion: style transitions and keyframes do not run, as on the
-   native backends. */
-.nsh-reduce .nsh-v { transition: none !important; animation: none !important; }
+   native backends; nor does the drawn scroll bar's fade (showBar). */
+.nsh-reduce .nsh-v, .nsh-reduce .nsh-bar > div { transition: none !important; animation: none !important; }
 /* Touches pan only scroll views (the page neither scrolls, zooms nor
    refreshes under the app, and pans and presses get no pointercancel);
    overflow is clipped, never hidden, so that the browser cannot scroll a
@@ -305,7 +307,8 @@ const KEYFRAMES = `
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
-/* In an iframe, swipes the app does not take scroll the embedding page. */
+/* Embedded (createPlayer's embedded, by default in an iframe), swipes the
+   app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
 /* Views with native pans: none, or the other axis's scrolling. */
 .nsh-pan { touch-action: none; }
@@ -348,6 +351,7 @@ const KEYFRAMES = `
    textUnderlineOffset (its style class) replaces the offset. */
 .nsh-run { position: absolute; white-space: pre; text-decoration-skip-ink: none;
   text-underline-offset: 0.2em; }
+.nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
 .nsh-border { position: absolute; inset: 0; pointer-events: none; }
 /* A view of no size (\`display: none\` lays it out at none) draws nothing of
@@ -1055,16 +1059,15 @@ function textCaretAt(text, x, y) {
   const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
   const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
   // The line: the nearest run's (the first, the upper one, of two as
-  // near), its runs left to right.
+  // near), its runs in the text's order and left to right.
   const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
-  const line = boxes
-    .filter(([, box]) => box.top < near.bottom && near.top < box.bottom)
-    .sort((a, b) => a[1].left - b[1].left);
-  const [first, firstBox] = line[0];
-  const [last, lastBox] = line[line.length - 1];
-  const rtl = getComputedStyle(first).direction === "rtl";
-  if (x <= firstBox.left) return rtl ? runEdge(first, true) : runEdge(first, false);
-  if (x >= lastBox.right) return rtl ? runEdge(last, false) : runEdge(last, true);
+  const logical = boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
+  const line = [...logical].sort((a, b) => a[1].left - b[1].left);
+  // The line's direction is the text's: a run's own may differ (`nsh-rtl`).
+  const rtl = getComputedStyle(text).direction === "rtl";
+  const edge = (end) => runEdge(logical[end ? logical.length - 1 : 0][0], end);
+  if (x <= line[0][1].left) return edge(rtl);
+  if (x >= line[line.length - 1][1].right) return edge(!rtl);
   // Over the line, above or below its runs: the character at `x` on it.
   const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
   const middle = (box.top + box.bottom) / 2;
@@ -1072,7 +1075,7 @@ function textCaretAt(text, x, y) {
   if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
   const range = document.caretRangeFromPoint?.(x, middle);
   if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
-  return runEdge(run, x - box.left > box.right - x);
+  return runEdge(run, (x - box.left > box.right - x) !== (getComputedStyle(run).direction === "rtl"));
 }
 
 /** The runs of the paragraph `run` is in: from the run after the last hard
@@ -1215,19 +1218,23 @@ function measureDrawnText(font, numeric, text) {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges) {
+function textClusterBoxes(font, numeric, spacing, text, ranges, rtl = false) {
   measureDrawnText(font, numeric || "normal", text);
-  measureSpan.style.direction = "ltr";
+  measureSpan.style.direction = rtl ? "rtl" : "ltr";
+  measureSpan.style.unicodeBidi = rtl ? "bidi-override" : "normal";
   measureSpan.style.letterSpacing = `${spacing}px`;
   const origin = measureSpan.getBoundingClientRect().left;
   const node = measureSpan.firstChild;
   const range = document.createRange();
-  return ranges.map(([start, end]) => {
+  const boxes = ranges.map(([start, end]) => {
     range.setStart(node, start);
     range.setEnd(node, end);
     const box = range.getBoundingClientRect();
     return [box.left - origin, box.right - origin];
   });
+  measureSpan.style.direction = "ltr";
+  measureSpan.style.unicodeBidi = "normal";
+  return boxes;
 }
 
 /** Whether `locale`'s script is written right to left. */
@@ -1423,8 +1430,12 @@ class Player {
     if (!document[RUNTIME_SHEET]) {
       Object.defineProperty(document, RUNTIME_SHEET, { value: runtimeSheet("nsh-style", KEYFRAMES) });
     }
+    // The page embeds the player in part of itself: swipes the app does not
+    // take scroll the page (the root's `nsh-embedded`), and the page keeps
+    // its own overscroll (no `nsh-page`). By default only in an iframe.
+    const embedded = options.embedded ?? window.top !== window;
     this.root = document.createElement("div");
-    this.root.className = window.top === window ? "nsh-root" : "nsh-root nsh-embedded";
+    this.root.className = embedded ? "nsh-root nsh-embedded" : "nsh-root";
     // Its size is in the class: the core styles the root too (a
     // right-to-left layout), which replaces its inline style.
     container.append(this.root);
@@ -1489,7 +1500,7 @@ class Player {
     }
     // Host events sent before the app runs (`begin`).
     this.hostEvents = [];
-    if (window.top === window) document.documentElement.classList.add("nsh-page");
+    if (!embedded) document.documentElement.classList.add("nsh-page");
   }
 
   async load(url) {
@@ -1540,10 +1551,10 @@ class Player {
         },
         measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
-        text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
+        text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges);
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, rtl);
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
@@ -1698,7 +1709,8 @@ class Player {
     // What side modules import (`main`): the instance's own exports.
     this.mainExports = instance.exports;
     this.sideLoads = new Map();
-    // Side modules compiled ahead (`prefetchSides`), by name.
+    // Side modules compiled ahead (`prefetchSides`) or kept by a load
+    // whose needs failed (`instantiateSide`), by name.
     this.sideModules = new Map();
     this.trapped = false;
     // The glue's own setup (its view of the memory, wasm-bindgen's tables)
@@ -1729,9 +1741,10 @@ class Player {
   /**
    * Loads the side modules `names` (as `nsh package --target web` maps
    * them per chunk: the parts of `nsh/base`, standard modules and features
-   * the main module was published without) in parallel, each after the
-   * side modules it imports from, and calls each gate once. `table` is the
-   * page's `sides`: by name, `{ url, gate?, needs, onDemand? }` (`onDemand`:
+   * the main module was published without) in parallel: each downloads
+   * and compiles right away, and is instantiated after the side modules it
+   * imports from; each gate is called once. `table` is the page's `sides`:
+   * by name, `{ url, gate?, needs, onDemand? }` (`onDemand`:
    * only a load that needs it, a chunk's or `loadData`'s, fetches it;
    * `nsh package` marks every side module it writes so). A page awaits it
    * before a chunk that needs them runs (its `prepareChunk`).
@@ -1806,12 +1819,28 @@ class Player {
 
   async instantiateSide(name, { url, gate, needs }, table) {
     const imports = { main: this.mainExports };
-    const from = await Promise.all((needs ?? []).map((need) => this.loadSide(need, table)));
-    (needs ?? []).forEach((need, i) => { imports[need] = from[i]; });
-    // Compiled ahead when it was prefetched; else now, at full priority.
+    // Compiled ahead when it was prefetched or kept by an earlier load;
+    // else now, at full priority, while the side modules it needs load:
+    // only its instance waits for theirs.
     const ahead = this.sideModules.get(name);
     this.sideModules.delete(name);
-    const module = await (ahead?.catch(() => null) ?? null) ?? await this.compileSide(url);
+    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? this.compileSide(url)) : this.compileSide(url);
+    // A failure is the load's, once the side modules it needs are in; until
+    // then it is not unhandled.
+    compiled.catch(() => {});
+    let from;
+    try {
+      from = await Promise.all((needs ?? []).map((need) => this.loadSide(need, table)));
+    } catch (err) {
+      // Kept for the load that tries again, as a prefetched one is.
+      this.sideModules.set(name, compiled);
+      compiled.catch(() => {
+        if (this.sideModules.get(name) === compiled) this.sideModules.delete(name);
+      });
+      throw err;
+    }
+    (needs ?? []).forEach((need, i) => { imports[need] = from[i]; });
+    const module = await compiled;
     const instance = await WebAssembly.instantiate(module, imports);
     if (gate) {
       const register = instance.exports[gate];
@@ -3645,10 +3674,10 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
-      const className = name ? `nsh-run ${name}` : "nsh-run";
+      const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       this.placeRun(span, name, cx + x, cy + y, height);
       if (span.firstChild.data !== text) span.firstChild.data = text;
@@ -3706,10 +3735,10 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
-      span.className = name ? `nsh-run ${name}` : "nsh-run";
+      span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       this.placeRun(span, name, cx + x, cy + y, height);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).

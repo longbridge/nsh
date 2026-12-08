@@ -267,6 +267,11 @@ pub(crate) struct Surface {
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
     testing: Cell<bool>,
+    /// How far the animation clock is from the time since the surface was
+    /// made: what the test's holds of the app's clock leave behind, so that
+    /// the animations go on from where they stood ([`Surface::clock`]).
+    #[cfg(feature = "dev")]
+    held_by: Cell<f64>,
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
@@ -391,6 +396,8 @@ impl Surface {
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
+            #[cfg(feature = "dev")]
+            held_by: Cell::new(0.0),
             now: Cell::new(0.0),
             key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
@@ -599,9 +606,53 @@ impl Surface {
         self.now.get()
     }
 
-    /// Seconds since the surface was made (the animation clock).
+    /// Seconds since the surface was made (the animation clock). While a test
+    /// holds the app's clock (`nsh test`'s `clock.pause()`,
+    /// [`Surface::held_clock`]), it is the engine's clock from where it was
+    /// held: the animations stand still until the test moves the clock, and
+    /// go on from where they stood once it lets go, the real time that
+    /// passed meanwhile not counting ([`Surface::held_by`]).
     pub(crate) fn clock(&self) -> f64 {
-        self.epoch.elapsed().as_secs_f64()
+        let real = self.epoch.elapsed().as_secs_f64();
+        #[cfg(not(feature = "dev"))]
+        {
+            real
+        }
+        #[cfg(feature = "dev")]
+        {
+            let model = self.test_model.borrow();
+            if let Some(model) = model.as_ref() {
+                if let Some(held) = self.held_clock(model) {
+                    return held;
+                }
+                if let Some(released) = model.take_release() {
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    // (All that ended since this clock was last read with no
+                    // hold on: one that began before that does not lose it.)
+                    self.held_by.set(self.held_by.get() + released.by());
+                }
+            }
+            real + self.held_by.get()
+        }
+    }
+
+    /// The animation clock while a test holds the app's manual clock
+    /// (`model`): where this one stood when the hold began, on
+    /// [`Surface::held_by`]'s clock, plus what the engine's clock did since,
+    /// which is only what the test moved it (`clock.runFor`), so a frame it
+    /// runs comes out at that time. Where this one stood includes what the
+    /// holds before it left, which no frame has taken yet: a hold can begin
+    /// before one reads this clock without a hold on. `None` when no test
+    /// holds it.
+    #[cfg(feature = "dev")]
+    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
+        let held = model.hold()?;
+        let then = held.at.saturating_duration_since(self.epoch).as_secs_f64()
+            + self.held_by.get()
+            + model.release_by();
+        let now = model.clock()?.now();
+        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
     }
 
     /// When a key message posted at `time` (`GetMessageTime`,
@@ -1046,6 +1097,7 @@ impl Surface {
         if let Some(c) = self.composition() {
             c.release_surfaces();
         }
+        crate::render::clear_surface_motion_caches(self.key());
         self.damage.whole();
         self.invalid.set(false);
         self.repaint.set(false);
@@ -1414,6 +1466,9 @@ impl Surface {
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
         if !finished.is_empty() {
+            if !self.anim.borrow().animating() {
+                crate::render::drop_anim_motion_caches(self.key());
+            }
             self.control(|c| c.animations_finished(finished));
         }
     }
@@ -1512,6 +1567,25 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn has_frame_deadline_for_test(&self) -> bool {
         self.deadline(self.clock()).is_some()
+    }
+
+    /// Steps all registered frame clients at a deterministic timestamp `now`
+    /// (seconds), for unit tests verifying transitions without sleeping.
+    #[cfg(test)]
+    pub(crate) fn step_frame_clients_at(self: &Rc<Self>, now: f64) {
+        self.now.set(now);
+        let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.retain_mut(|(f, deadline)| {
+            *deadline = match f(self, now) {
+                Next::Done => return false,
+                Next::Frame => None,
+                Next::At(at) => Some(at),
+            };
+            true
+        });
+        let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.append(&mut added);
+        *self.frame_clients.borrow_mut() = clients;
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1668,6 +1742,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::render::clear_surface_motion_caches(key);
         crate::canvas::cancel_offscreen(key);
         crate::text::clear_selected_for(key);
         crate::selectable_view::clear_for(key);

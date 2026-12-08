@@ -363,6 +363,18 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The texts reported before `reported` that the app has not passed
+    /// back as `value` yet, oldest first: `onChange` round trips through
+    /// the app, so a busy app passes back a text the user has typed past.
+    /// Such a `value` is an echo, not an edit (taking it would undo the
+    /// newer keystrokes and type them again where the caret went).
+    pub(crate) unechoed: std::collections::VecDeque<nsh_core::element::SharedString>,
+    /// The app has passed a reported text back as `value` (it is
+    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    pub(crate) echoes: bool,
+    /// `reported` is a text `onChange` reported (not the app's `value`)
+    /// that the app has not passed back yet.
+    pub(crate) reported_pending: bool,
     /// The selections last reported (`onSelectionChange`).
     pub(crate) reported_selections: Vec<EditorSelection>,
     /// What a search in the selection searches, carried through edits
@@ -436,6 +448,9 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            unechoed: std::collections::VecDeque::new(),
+            echoes: false,
+            reported_pending: false,
             reported_selections: Vec::new(),
             search_scope: None,
         }

@@ -473,9 +473,9 @@ fn side_urls(sides: &serde_json::Map<String, serde_json::Value>, names: &[String
 /// imported later (`chunkSides`, the page's `prepareChunk`) or the first
 /// formula (`loadData("math")`) needs: every one is `onDemand`, which
 /// `prefetchSides` and `preloadSides` leave alone, and is fetched by the
-/// load that needs it, after the side modules it `needs`. In a shared
-/// runtime the entry's gates are side modules too, which the page loads
-/// before the app starts (`entrySides`).
+/// load that needs it, with the side modules it `needs` (it is instantiated
+/// after them). In a shared runtime the entry's gates are side modules too,
+/// which the page loads before the app starts (`entrySides`).
 fn side_entry(side: &prune::split::Side, url: &str) -> serde_json::Value {
     let mut entry = serde_json::json!({ "url": url, "needs": side.needs, "onDemand": true });
     if let Some(gate) = &side.gate {

@@ -29,7 +29,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
     RichEditorScrollOptions, RichEditorSelection, RichEditorUnreadFile,
-    geometry::{DOC, Geometry, Hit, Shifts, slot_id},
+    geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, slot_id},
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
@@ -170,6 +170,11 @@ pub(crate) struct ActiveBlocks {
 pub(crate) struct SelRects {
     signals: rustc_hash::FxHashMap<u64, Signal<BlockRects>>,
     active: rustc_hash::FxHashSet<u64>,
+    /// The part of the selection each active block's boxes were found for
+    /// ([`Geometry::selection_key`]): a block whose part did not change,
+    /// as one wholly inside a dragged selection, keeps its boxes. A new
+    /// layout of a block drops its key.
+    keys: rustc_hash::FxHashMap<u64, SelectionKey>,
 }
 
 /// The content's offset from the page (content less page) and the scroll
@@ -775,6 +780,10 @@ impl Rv {
             .take()
             .is_some_and(|own| own.doc().ptr_eq(state.doc()) && same_selection(&own, &state));
         if selection_changed {
+            if doc_changed {
+                // Boxes found for the old content are not reused.
+                self.sel_rects.borrow_mut().keys.clear();
+            }
             self.sel_rev.update(|r| *r += 1);
             self.sync_active_blocks();
             self.sync_selection_rects();
@@ -1001,6 +1010,7 @@ impl Rv {
             let mut sr = rects.borrow_mut();
             sr.signals.remove(&id);
             sr.active.remove(&id);
+            sr.keys.remove(&id);
         });
         sig.read_only()
     }
@@ -1012,6 +1022,7 @@ impl Rv {
                 if sr.active.is_empty() {
                     return;
                 }
+                sr.keys.clear();
                 let active = std::mem::take(&mut sr.active);
                 active
                     .into_iter()
@@ -1023,38 +1034,18 @@ impl Rv {
             }
             return;
         };
-        let computed: Vec<(u64, Vec<Bounds<Points>>)> = {
-            let geo = self.geo.borrow();
-            geo.text_ids_in(from, to)
-                .into_iter()
-                .map(|id| (id, geo.text_range_rects(id, from, to)))
-                .collect()
-        };
         let updates: Vec<(Signal<BlockRects>, BlockRects)> = {
+            let geo = self.geo.borrow();
             let mut sr = self.sel_rects.borrow_mut();
-            let mut next_active = rustc_hash::FxHashSet::default();
-            let mut seen = rustc_hash::FxHashSet::default();
-            let mut out = Vec::new();
-            for (id, rects) in computed {
-                seen.insert(id);
-                if !rects.is_empty() {
-                    next_active.insert(id);
-                }
-                if (!rects.is_empty() || sr.active.contains(&id))
-                    && let Some(&sig) = sr.signals.get(&id)
-                {
-                    out.push((sig, rects));
-                }
-            }
-            for &old_id in &sr.active {
-                if !seen.contains(&old_id)
-                    && let Some(&sig) = sr.signals.get(&old_id)
-                {
-                    out.push((sig, Vec::new()));
-                }
-            }
-            sr.active = next_active;
-            out
+            let SelRects {
+                signals,
+                active,
+                keys,
+            } = &mut *sr;
+            selection_rect_updates(&geo, from, to, active, keys, |id| signals.contains_key(&id))
+                .into_iter()
+                .filter_map(|(id, rects)| Some((*signals.get(&id)?, rects)))
+                .collect()
         };
         for (sig, rects) in updates {
             sig.set(rects);
@@ -1068,6 +1059,7 @@ impl Rv {
         let rects = self.geo.borrow().text_range_rects(id, from, to);
         let sig = {
             let mut sr = self.sel_rects.borrow_mut();
+            sr.keys.remove(&id);
             let was_active = sr.active.contains(&id);
             if rects.is_empty() && !was_active {
                 return;
@@ -4984,9 +4976,202 @@ fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
     Some(TextSelection::between(&anchor, &head, None))
 }
 
+/// The boxes to give the mounted textblocks for selection `from..to`:
+/// each mounted block in it whose part of it changed, and each block no
+/// longer in it with boxes drawn, with `active` (the blocks with boxes)
+/// and their `keys` brought up to date. Only the mounted blocks draw boxes
+/// (a block mounting later finds its own), and a block whose part of the
+/// selection is the one its boxes were found for keeps them: dragging
+/// across many blocks finds boxes for the two ends, not for every block
+/// between, and leaves the blocks between as they are.
+fn selection_rect_updates(
+    geo: &Geometry,
+    from: usize,
+    to: usize,
+    active: &mut FxHashSet<u64>,
+    keys: &mut FxHashMap<u64, SelectionKey>,
+    mounted: impl Fn(u64) -> bool,
+) -> Vec<(u64, BlockRects)> {
+    let mut next_active = FxHashSet::default();
+    let mut out = Vec::new();
+    for id in geo.text_ids_in(from, to) {
+        if !mounted(id) {
+            continue;
+        }
+        let Some(key) = geo.selection_key(id, from, to) else {
+            continue;
+        };
+        if active.contains(&id) && keys.get(&id) == Some(&key) {
+            next_active.insert(id);
+            continue;
+        }
+        let rects = geo.text_range_rects(id, from, to);
+        if rects.is_empty() {
+            keys.remove(&id);
+            if active.contains(&id) {
+                out.push((id, rects));
+            }
+        } else {
+            next_active.insert(id);
+            keys.insert(id, key);
+            out.push((id, rects));
+        }
+    }
+    for id in std::mem::replace(active, next_active) {
+        if !active.contains(&id) {
+            keys.remove(&id);
+            if mounted(id) {
+                out.push((id, Vec::new()));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `n` paragraphs of 120 characters in three lines of 40, one under
+    /// another, each its own textblock (ids from 1).
+    fn paragraphs(n: usize) -> Geometry {
+        use super::super::geometry::{InlineMap, Run, TextGeo};
+        let mut geo = Geometry::default();
+        for i in 0..n {
+            let id = i as u64 + 1;
+            let start = 1 + i * 122;
+            let frame = Bounds::new(
+                Point::new(px(0.0), px(i as f32 * 60.0)),
+                Size::new(px(400.0), px(60.0)),
+            );
+            geo.frames.insert(id, (Some(DOC), frame));
+            let lines = (0..3)
+                .map(|l| nsh_core::TextLine {
+                    start: l * 40,
+                    end: l * 40 + 40,
+                    y: px(l as f32 * 20.0),
+                    width: px(400.0),
+                    height: px(20.0),
+                    ..nsh_core::TextLine::default()
+                })
+                .collect();
+            geo.texts.insert(
+                id,
+                TextGeo {
+                    start,
+                    map: InlineMap {
+                        runs: vec![Run {
+                            doc: 0,
+                            doc_len: 120,
+                            text: 0,
+                            text_len: 120,
+                            side: 0,
+                        }],
+                        size: 120,
+                        len: 120,
+                    },
+                    lines,
+                    frame: Bounds::new(Point::default(), frame.size),
+                    owner: Some(id),
+                    ..TextGeo::default()
+                },
+            );
+            geo.text_order.push((start, id));
+        }
+        geo
+    }
+
+    /// The boxes each mounted block shows after a drag that grows and
+    /// shrinks across many blocks: those of its part of the selection,
+    /// found afresh, whether or not they were kept from before.
+    #[test]
+    fn kept_selection_boxes_match_boxes_found_afresh() {
+        let geo = paragraphs(60);
+        // Blocks 10..=50 are mounted.
+        let mounted = |id: u64| (10..=50).contains(&id);
+        let mut shown: FxHashMap<u64, BlockRects> = FxHashMap::default();
+        let (mut active, mut keys) = (FxHashSet::default(), FxHashMap::default());
+        let anchor = 1 + 5 * 122 + 17;
+        let mut heads: Vec<usize> = (0..60).map(|i| 1 + i * 122 + (i * 37) % 120).collect();
+        heads.extend((0..60).rev().map(|i| 1 + i * 122 + (i * 13) % 121));
+        for head in heads {
+            let (from, to) = (anchor.min(head), anchor.max(head));
+            if from == to {
+                continue;
+            }
+            for (id, rects) in
+                selection_rect_updates(&geo, from, to, &mut active, &mut keys, mounted)
+            {
+                assert!(mounted(id));
+                shown.insert(id, rects);
+            }
+            for id in 10..=50 {
+                let fresh = geo.text_range_rects(id, from, to);
+                assert_eq!(
+                    shown.get(&id).cloned().unwrap_or_default(),
+                    fresh,
+                    "block {id} for {from}..{to}"
+                );
+            }
+        }
+    }
+
+    /// Times one drag move across 400 of 500 paragraphs, the boxes kept
+    /// against all found again: `cargo test -p nsh-base --release
+    /// selection_rects_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn selection_rects_timing() {
+        let geo = paragraphs(500);
+        let anchor = 1 + 50 * 122 + 3;
+        let moves: Vec<usize> = (0..200).map(|k| 1 + 450 * 122 + k % 120).collect();
+        // Every block mounted (a short document), or a screenful of 30.
+        for (name, mounted) in [
+            (
+                "all mounted",
+                Box::new(|_| true) as Box<dyn Fn(u64) -> bool>,
+            ),
+            ("30 mounted", Box::new(|id| (430..460).contains(&id))),
+        ] {
+            let (mut active, mut keys) = (FxHashSet::default(), FxHashMap::default());
+            selection_rect_updates(&geo, anchor, moves[0], &mut active, &mut keys, &mounted);
+            let start = std::time::Instant::now();
+            let mut sets = 0;
+            for &head in &moves {
+                sets +=
+                    selection_rect_updates(&geo, anchor, head, &mut active, &mut keys, &mounted)
+                        .len();
+            }
+            let kept = start.elapsed() / moves.len() as u32;
+            // Before: every block in the selection found and set again.
+            let start = std::time::Instant::now();
+            let mut all_sets = 0;
+            for &head in &moves {
+                let computed: Vec<(u64, BlockRects)> = geo
+                    .text_ids_in(anchor, head)
+                    .into_iter()
+                    .map(|id| (id, geo.text_range_rects(id, anchor, head)))
+                    .collect();
+                all_sets += computed
+                    .iter()
+                    .filter(|(id, r)| !r.is_empty() && mounted(*id))
+                    .count();
+                std::hint::black_box(computed);
+            }
+            let all = start.elapsed() / moves.len() as u32;
+            println!(
+                "{name}: per move kept {kept:?} ({} signal sets), found again {all:?} ({} signal sets)",
+                sets as f32 / moves.len() as f32,
+                all_sets as f32 / moves.len() as f32
+            );
+        }
+        // Hit testing the pointer over the same document.
+        let start = std::time::Instant::now();
+        for k in 0..2000 {
+            std::hint::black_box(geo.hit(Point::new(px(100.0), px((k * 13 % 30000) as f32))));
+        }
+        println!("hit over 500 paragraphs: {:?}", start.elapsed() / 2000);
+    }
 
     #[test]
     fn reveal_offset_keeps_the_scroll_margin() {

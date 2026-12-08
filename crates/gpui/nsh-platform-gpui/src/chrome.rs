@@ -1890,17 +1890,15 @@ mod tests {
 
         let (surface, target, other, _app) = cx.update(|cx| {
             let app = crate::rt::init_test_app(cx);
-            let target = cx
-                .open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
-                .unwrap();
-            let other = cx
-                .open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
-                .unwrap();
-            other
-                .update(cx, |_, window, _| window.activate_window())
-                .unwrap();
+            let target = cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty));
+            let other = cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty));
             (Surface::new(Default::default()), target, other, app)
         });
+        let target = cx.foreground_executor().block_test(target).unwrap();
+        let other = cx.foreground_executor().block_test(other).unwrap();
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
         cx.run_until_parked();
         command(
             &surface,

@@ -1695,7 +1695,7 @@ final class Mounter {
         float d = density;
         Native.mouse(handle(), id, kind, e.getX() / d, e.getY() / d,
                 (e.getX() + at[0] - rootAt[0]) / d, (e.getY() + at[1] - rootAt[1]) / d,
-                modifiers(e.getMetaState()));
+                modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
     }
 
     /**

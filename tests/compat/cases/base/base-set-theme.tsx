@@ -44,6 +44,7 @@ function BaseSetTheme() {
       <Text>{`theme radius-card ${token("radius-card")}`}</Text>
       <Text>{`theme result ${result()}`}</Text>
       <View testID="themed" class="h-4 bg-up rounded-(--radius)" />
+      <View testID="themed-calc" class="h-4 rounded-[calc(var(--radius)*0.5)]" />
       <NavStack state={pages} style={{ height: 40 }}>
         {() => (
           <NavPage {...{ testID: "page" }} title="Themed page" headerClass="bg-up">
