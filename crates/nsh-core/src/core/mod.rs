@@ -12232,11 +12232,12 @@ impl<M: TextEngine> Core<M> {
             } else {
                 content_box(&self.rounded_layout(layout))
             };
-            // The width Taffy measured its lines in, before its box was
-            // rounded to device pixels (none on a grid, whose Cells hold
-            // whole characters).
-            let measured_width = (!hidden && self.layout.grid().is_none())
-                .then(|| content_box(self.layout.unrounded_layout(layout)).size.width);
+            // The box Taffy measured its lines in, before it was rounded to
+            // device pixels (none on a grid, whose Cells hold whole
+            // characters).
+            let unrounded = (!hidden && self.layout.grid().is_none())
+                .then(|| content_box(self.layout.unrounded_layout(layout)).size);
+            let measured_width = unrounded.map(|size| size.width);
             let ratio = self.frame_ratio().width;
             let engine = &self.text_engine;
             let cache = &mut self.measure_cache;
@@ -12369,7 +12370,11 @@ impl<M: TextEngine> Core<M> {
                 });
                 continue;
             }
-            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), size.height) {
+            // Whether its lines are taller than the box is asked of the box
+            // before rounding: rounding its edges to device pixels can take
+            // most of a pixel off a box as tall as its lines.
+            let box_height = unrounded.map_or(size.height, |u| size.height.max(u.height));
+            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), box_height) {
                 // A box shorter than its lines (a fixed height, no or a
                 // larger `numberOfLines`): the lines that fit, the last one
                 // cut as the text says (an ellipsis by default, `text-clip`
