@@ -10423,6 +10423,76 @@ fn view_with_classes(c: &mut Core<FakeEngine>, id: NodeId, classes: &str) {
     );
 }
 
+/// A text without a `transition` of its own eases the color it inherits
+/// with the view that sets it, as CSS's inherited `color` follows its
+/// parent's animated value (#5076); its own transition, or a nearer view
+/// setting the color without one, wins.
+#[test]
+fn a_text_eases_its_inherited_color_with_the_view_that_sets_it() {
+    use crate::TransitionProps;
+    let text = |id: NodeId, raw: NodeId, parent: NodeId| {
+        vec![
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: raw,
+                text: "Hello".into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut c = core();
+    view_with_classes(
+        &mut c,
+        2,
+        "text-red-600 transition-colors duration-[10000] ease-linear",
+    );
+    apply(&mut c, text(3, 4, 2));
+    // A nearer view sets the color with no transition: the color snaps.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "text-blue-600"),
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    apply(&mut c, text(6, 7, 5));
+    // Its own transition wins.
+    apply(&mut c, text(8, 9, 2));
+    apply(&mut c, vec![class_op(8, "transition-opacity")]);
+    let batch = c.commit().unwrap();
+    let t = view_style_of(&batch, 3)
+        .and_then(|s| s.transition)
+        .expect("the inherited color transition");
+    assert_eq!(t.properties, TransitionProps(TransitionProps::COLORS));
+    assert_eq!(t.duration, 10000.0);
+    assert!(view_style_of(&batch, 6).is_none_or(|s| s.transition.is_none()));
+    let own = view_style_of(&batch, 8).and_then(|s| s.transition).unwrap();
+    assert_eq!(own.properties, TransitionProps(TransitionProps::OPACITY));
+
+    // The view drops its transition: the text follows.
+    apply(&mut c, vec![class_op(2, "text-blue-600")]);
+    let batch = c.commit().unwrap();
+    let s = view_style_of(&batch, 3).expect("the text's style is sent again");
+    assert!(s.transition.is_none());
+}
+
 /// A JS value for the host decoders in these tests, with the shapes they
 /// read: objects of fields, arrays, strings, numbers, booleans and null.
 #[derive(Clone, Debug, PartialEq)]
