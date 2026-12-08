@@ -2476,8 +2476,8 @@ impl<M: TextEngine> Core<M> {
                 self.update_user_class(id);
                 Ok(None)
             }
-            // The root listens to the back button while JS or a component
-            // does.
+            // The root listens to the back button while JS, a component or
+            // an overlay does.
             Op::Listen {
                 id: crate::ROOT_ID,
                 event: EventKind::BackPress,
@@ -2488,7 +2488,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::BackPress,
-                    enabled: enabled || rust,
+                    enabled: enabled || rust || self.overlay_state.back,
                 }))
             }
             // The root listens to the back gesture's steps while JS or a
@@ -9058,8 +9058,9 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The root listens to the back button while JS or a component does:
-    /// follows the components' listeners coming and going.
+    /// The root listens to the back button while JS, a component or an
+    /// overlay does: follows the components' listeners and the overlays
+    /// coming and going.
     pub(super) fn sync_back(&mut self) {
         let rust = {
             let mut back = self.components.executor.back.borrow_mut();

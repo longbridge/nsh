@@ -467,8 +467,9 @@ mounts the page, it would hold that frame, so it is paid elsewhere:
   while the surface moves (`Surface::moving`), at most half a second (`LOAD_WAIT`), so it does not land in the page's
   transition. It is not moved to idle moments: those processes (about 35 MB) would run in apps that never show a
   page.
-- AppKit's text system is warmed once per process a while after the first batch (`text_input::warm_later`): one
-  throwaway `NSTextView` in an `NSScrollView`, laid out.
+- AppKit's text system is warmed once per process a while after the first input mounts (`text_input::warm_later`):
+  one throwaway `NSTextView` in an `NSScrollView`, laid out. Not after the first batch: TextKit and the text input UI
+  it loads stay resident (about 1.2 MB footprint, 8 MB RSS), which an app without inputs would pay for nothing.
 - Idle moments (`surface::when_idle`) are when nothing on the surface moves (`Surface::moving`): no batch waits, no
   frame JS asked for, no animation of the graph or the platform (transitions, navigation, scroll glides, keyframes),
   no mouse button held; the per-frame steps of native views being made do not count
@@ -742,7 +743,10 @@ password required right after sleep) to run tests that way.
   `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter); before,
   the `backdropFilter: blur()` blur stands in (an `NSVisualEffectView` with the popover material and withinWindow
   blending, whose radius AppKit picks, or a radius-exact `PlainBlur` under a mask), and glass alone draws
-  nothing. The effect views are the view's first subview and refuse `hitTest:`, so they never take input. A material
+  nothing. When `ViewState::clips()` is true, AppKit's glass `contentView` holds NSH's painting and subviews, including any
+  scrolling or clipping container. The host clips the glass to the current frame during layout animations.
+  Its hit test passes through empty glass and accepts mounted descendants. Overflow-visible glass keeps its content
+  above the effect as siblings so descendants can paint beyond its rounded shape. A material
   blending `behindWindow` shows what is behind the window only where the window is nonopaque:
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;

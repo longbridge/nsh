@@ -4,6 +4,43 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Cross-platform selection `reading_order`, `unit_at` and `copy_offset` (`nsh-core` `selection.rs`, `text.rs`,
+`core/selection_ends.rs`, 2026-12-07, Linux x86_64, Ryzen 9 7950X, release, against `f0cfb158c`). Three hot paths
+scaled quadratically or allocated whole copied strings on selection gestures and `onSelectionChange`:
+
+- `reading_order` checked vertical stacking with an all-pairs `runs[i + 1..].iter().all(...)` loop, running
+  `N(N - 1)/2` comparisons on every pointer drag, click and copy in vertically stacked documents, lists and chats
+  (where non-overlapping intervals never short-circuit). It now takes a zero-allocation O(N) fast path that returns
+  `None` immediately on already-ordered stacked runs or adjacent overlapping rows, and otherwise sorts by `top` in
+  O(M log M) and verifies non-overlap in a single O(M) sweep (keeping the exact pairwise fallback for degenerate
+  NaN/negative-height frames).
+- `unit_at` recomputed `utf16_len(&line)` from byte 0 on every `continues` segment (`O(L²)`), and allocated a `String`
+  and `Vec` even for single-text lines. It now tracks a running UTF-16 offset in O(L) with a zero-allocation fast path
+  when `first == last`.
+- `copy_offset` built `SelectionModel::ranges`, `rows`, joined `String`s and ran a second `own.text()` pass at
+  `pos.offset == 0` just to count UTF-16 code units. It now streams the UTF-16 length in O(1) memory and measures
+  `AttributedText` runs directly via `AttributedText::copied_utf16_len` (including `CellTexts` in
+  `Core::name_selection_ends`).
+
+`cargo test --release -p nsh-core --lib selection::tests::bench_selection_hot_paths -- --ignored --nocapture`
+(three alternating rounds of the saved baseline and optimized binaries, min–max µs):
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| `reading_order` stacked in order (500 / 2,000 / 5,000 / 20,000) | 33.2–35.4 / 580.6–587.6 / 3,599.5–3,783.0 / 60,588.7–62,012.6 µs | 0.44 / 1.72–1.84 / 4.35–4.49 / 17.5–18.3 µs | 79× / 331× / 852× / 3,448× |
+| `reading_order` stacked recycled (500 / 2,000 / 5,000 / 20,000) | 46.4–47.3 / 754.2–769.3 / 4,468.3–4,511.6 / 71,030.5–73,449.0 µs | 3.16–3.26 / 12.6–12.9 / 31.5–32.7 / 124.1–129.7 µs | 14× / 60× / 143× / 552× |
+| `reading_order` horizontal row (500 / 2,000 / 20,000) | 0.71–0.73 / 2.52–2.68 / 22.5–23.7 µs | 0.003–0.004 µs | 240× / 851× / 7,534× |
+| `unit_at` single text / 200 / 1,000 / 4,000 `continues` segments | 0.24–0.25 / 119.8–122.4 / 2,829.4–2,899.7 / 45,018.8–46,863.6 µs | 0.18–0.20 / 4.40–4.71 / 21.3–22.1 / 84.8–89.9 µs | 1.2× / 26× / 131× / 535× |
+| `copy_offset` attributed ASCII start (500 / 2,000 / 5,000) | 134.5–140.0 / 541.3–585.7 / 1,424.6–1,499.4 µs | 3.84–3.98 / 17.3–17.8 / 40.2–46.5 µs | 35× / 31× / 35× |
+| `copy_offset` attributed CJK+emoji start / mid (2,000) | 634.9–652.2 / 634.3–661.4 µs | 82.8–83.4 / 80.7–83.8 µs | 7.7× / 7.6× |
+| `copy_offset` non-attributed fallback start / mid (2,000) | 452.4–473.8 / 457.3–460.8 µs | 249.6–251.6 / 252.9–262.9 µs | 1.8× / 1.8× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 614 µs). `reading_order_matches_pairwise_reference_across_edge_cases`,
+`unit_at_matches_across_continued_segments_and_unicode`, `copied_utf16_len_matches_copied_text` and
+`copy_offset_matches_model_text_across_layouts_and_rich_texts` pin exact equivalence across degenerate frames,
+continued lines, surrogate pairs, hidden runs, attachments and mixed row layouts.
+
 Intrusive DOM child links, Rust-side `ShownData` and O(1) lazy `<Each>` rendering (`nsh-js` `dom.rs`, 2026-12-07,
 Linux x86_64, Ryzen 9 7950X, release, against `5de1af80a`). Three bottlenecks compounded on long `<Each>` lists:
 

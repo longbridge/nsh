@@ -56,7 +56,7 @@ use crate::{
 /// border always is.
 pub(crate) const BEHIND: CGFloat = -1024.0;
 const BORDER_BEHIND: CGFloat = BEHIND + 1.0;
-const IN_FRONT: CGFloat = 1024.0;
+pub(crate) const IN_FRONT: CGFloat = 1024.0;
 
 /// What a view is, as far as decoration goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -392,6 +392,8 @@ impl Decor {
         let raw = style.radii();
         let radii = shape.radii;
         let borders = s.borders();
+        let glass_layer = view.glass_layer();
+        let paint = glass_layer.as_deref().unwrap_or(layer);
         let clips = shape.clips;
         // Sides that differ are drawn as rings; equal sides by the layer's
         // border or a stroke.
@@ -446,7 +448,7 @@ impl Decor {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
-                layer.insertSublayer_atIndex(&f, 0);
+                paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
             }
@@ -468,7 +470,7 @@ impl Decor {
             (true, None) => {
                 let st = CAShapeLayer::new();
                 st.setFillColor(None);
-                layer.addSublayer(&st);
+                paint.addSublayer(&st);
                 self.stroke = Some(st);
             }
             (false, Some(st)) => {
@@ -492,7 +494,7 @@ impl Decor {
             st.setLineWidth(bw as CGFloat);
             set_dashes(st, borders.style, bw);
         }
-        self.set_ring(layer, ring.then_some(&borders), local, radii, border_behind);
+        self.set_ring(paint, ring.then_some(&borders), local, radii, border_behind);
         let ca_border = border && !stroke;
         let width = if ca_border { bw as CGFloat } else { 0.0 };
         let border_layer = container.unwrap_or(layer);
@@ -555,7 +557,7 @@ impl Decor {
             }
             if image.superlayer().is_none() {
                 image.setZPosition(BEHIND + 0.5);
-                layer.addSublayer(image);
+                paint.addSublayer(image);
             }
             self.fit_contents();
         }
@@ -579,7 +581,7 @@ impl Decor {
                 unsafe { l.setMask(Some(&m)) };
             }
             if l.superlayer().is_none() {
-                layer.addSublayer(l);
+                paint.addSublayer(l);
             }
         }
 
@@ -621,14 +623,12 @@ impl Decor {
             .and_then(|l| l.frame_target())
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
-            Some(visual) => visual.apply(
-                view, layer, style, local, radii, kind, covered, corner, heading,
-            ),
+            Some(visual) => {
+                visual.apply(view, layer, s, local, radii, kind, covered, corner, heading)
+            }
             None => {
                 let mut visual = crate::visual::Visual::default();
-                visual.apply(
-                    view, layer, style, local, radii, kind, covered, corner, heading,
-                );
+                visual.apply(view, layer, s, local, radii, kind, covered, corner, heading);
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
                 }
@@ -795,6 +795,16 @@ pub(crate) fn apply(view: &NshView) {
     let Some(layer) = view.ns().layer() else {
         return;
     };
+    // Move the children while both parents are still in the window: tearing
+    // down an outgoing backdrop first resigns a descendant field's editor.
+    if view.has_glass_content() && {
+        let state = view.state();
+        !state.clips()
+            || state.style.glass_effect == Default::default()
+            || state.style.macos_backdrop.is_some()
+    } {
+        quiet(|| view.set_glass_content(None));
+    }
     let kind = Kind::of(&view.state());
     // A view that clips its children and draws outside its box (a shadow,
     // an outline) clips them in a container instead; so does one with a
@@ -844,7 +854,22 @@ pub(crate) fn apply(view: &NshView) {
     state.decor.shape = Some(Box::new(shape));
     state.decor.colors = Some(colors);
     state.decor.blend = blend;
+    // Reparent only when AppKit actually gained or lost glass. Moving a view
+    // can call its window hooks, so release the state borrow before doing it.
+    let glass = if reshape && state.clips() && !view.has_glass_content() {
+        state
+            .decor
+            .visual
+            .as_ref()
+            .and_then(|v| v.glass_content())
+            .map(Retained::from)
+    } else {
+        None
+    };
     drop(guard);
+    if let Some(content) = glass {
+        quiet(|| view.set_glass_content(Some(content)));
+    }
     // Text leaves in a box that gained a backdrop become views above it
     // (`NshView::takes_leaves`).
     if reshape && view.has_leaves() && view.has_backdrop() {

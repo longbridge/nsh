@@ -2397,6 +2397,136 @@ fn var_of_a_token_in_an_arbitrary_value() {
     assert_eq!(list.unknown().len(), 3, "{:?}", list.unknown());
 }
 
+#[test]
+fn calc_in_arbitrary_length() {
+    let mut tokens = ui_theme();
+    tokens.set_number("radius-ui", 10.0);
+    tokens.set_number("text-ui", 13.0);
+    tokens.set_number("x", 20.0);
+    tokens.set_number("a", 10.0);
+    tokens.set_number("b", 4.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+
+    // Control group: plain var() and shorthand resolve to 10px.
+    for control in ["rounded-[var(--radius-ui)]", "rounded-(--radius-ui)"] {
+        let list = parse(&theme, control);
+        assert!(list.unknown().is_empty(), "{control}: {:?}", list.unknown());
+        assert_ne!(list.deps() & deps::THEME, 0, "{control}");
+        assert_eq!(styled_in(&theme, control).view.border_radius, px(10.0));
+    }
+
+    // Scaling by unitless factors and length addition / subtraction.
+    for (class, expected) in [
+        ("rounded-[calc(var(--radius-ui)*0.8)]", 8.0),
+        ("rounded-[calc(0.8*var(--radius-ui))]", 8.0),
+        ("rounded-[calc(10px*0.8)]", 8.0),
+        ("rounded-[calc(var(--radius-ui)+4px)]", 14.0),
+        ("rounded-[calc(var(--radius-ui)-2px)]", 8.0),
+        ("rounded-[calc(1rem+4px)]", 20.0),
+        ("rounded-[calc(var(--a)+var(--b))]", 14.0),
+        ("rounded-[calc(var(--radius-ui)_+_4px)]", 14.0),
+        ("rounded-[calc(var(--radius-ui)_-_2px)]", 8.0),
+        ("rounded-[calc(var(--radius-ui)_*_0.8)]", 8.0),
+    ] {
+        assert_eq!(
+            styled_in(&theme, class).view.border_radius,
+            px(expected),
+            "{class}"
+        );
+    }
+    assert_eq!(
+        styled_in(&theme, "h-[calc(var(--x)*2)]").layout.size.height,
+        taffy::Dimension::length(40.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "text-[length:calc(var(--text-ui)*14/13)]")
+            .text
+            .font_size,
+        Some(px(14.0))
+    );
+    let spaced_text = styled_in(&theme, "text-[length:calc(var(--text-ui)_*_14_/_13)]/6");
+    assert_eq!(spaced_text.text.font_size, Some(px(14.0)));
+    assert_eq!(spaced_text.text.line_height, Some(px(24.0)));
+
+    // Custom `theme.rem` and theme dependency tracking.
+    let mut custom_rem = theme.clone();
+    custom_rem.rem = 20.0;
+    assert_eq!(
+        styled_in(&custom_rem, "rounded-[calc(1rem+4px)]")
+            .view
+            .border_radius,
+        px(24.0)
+    );
+    assert_ne!(
+        parse(&theme, "rounded-[calc(var(--radius-ui)*0.8)]").deps() & deps::THEME,
+        0
+    );
+    assert_eq!(
+        parse(&theme, "rounded-[calc(10px*0.8)]").deps() & deps::THEME,
+        0
+    );
+
+    // Live token updates through `Tailwind::set_tokens`.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let before = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
+    assert!(before.unknown().is_empty(), "{:?}", before.unknown());
+    assert_eq!(
+        applied(tailwind.theme(), &before, false).view.border_radius,
+        px(8.0)
+    );
+    tokens.set_number("radius-ui", 15.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let after = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
+    assert!(after.unknown().is_empty(), "{:?}", after.unknown());
+    assert_eq!(
+        applied(tailwind.theme(), &after, false).view.border_radius,
+        px(12.0)
+    );
+
+    // Representative rejections: unknown token, division by zero, illegal dimensions,
+    // unsupported units, and forms outside the restricted grammar.
+    for bad in [
+        "rounded-[calc(var(--nope)*0.8)]",
+        "rounded-[calc(var(--radius-ui)/0)]",
+        "rounded-[calc(10px/0)]",
+        "rounded-[calc(10px*2px)]",
+        "rounded-[calc(10px/2px)]",
+        "rounded-[calc(10px+2)]",
+        "rounded-[calc(2+10px)]",
+        "rounded-[calc(2/10px)]",
+        "w-[calc(100%-20px)]",
+        "rounded-[calc(10em+2px)]",
+        "w-[calc((var(--a)+var(--b))*2)]",
+        "rounded-[calc(calc(10px+4px))]",
+        "rounded-[calc(2*4)]",
+        "w-[calc(10px+2px*3)]",
+        "w-[calc(10px*2+4px)]",
+        "rounded-[calc(10px_-4px)]",
+        "rounded-[calc(1e38px*10)]",
+        "rounded-[calc()]",
+        "rounded-[calc(10px+4px]",
+        "rounded-[calc(10px+4px))]",
+        "rounded-[calc(var(--primary)*2)]",
+        "rounded-[calc(2px-10px)]",
+    ] {
+        let list = parse(&theme, bad);
+        assert_eq!(list.unknown().len(), 1, "expected unknown: {bad}");
+    }
+
+    // Regression: `calc(env(...))` on spacing utilities stays intact.
+    let env_s = styled_in(&theme, "pt-[calc(env(safe-area-inset-top)+var(--a))]");
+    assert_eq!(
+        env_s.pending.env.padding[0],
+        Some(crate::style::EnvVar::SafeAreaInsetTop)
+    );
+    assert_eq!(
+        env_s.layout.padding.top,
+        taffy::LengthPercentage::length(10.0)
+    );
+}
+
 /// `bg-[image:…]`: Tailwind's type hint for an arbitrary background image.
 /// The gradient after it is drawn as the one written without the hint.
 mod bg_image_hint {

@@ -206,15 +206,10 @@ impl Sdk {
                 &clang,
             )
             .env(format!("BINDGEN_EXTRA_CLANG_ARGS_{env_triple}"), extra);
-        // Use the NDK's own libclang when it carries one (r27+ do not);
-        // setting LIBCLANG_PATH otherwise would cut clang-sys's discovery off.
-        let ndk_libclang = bin.join(if cfg!(windows) {
-            "libclang.dll"
-        } else {
-            "libclang.so"
-        });
-        if ndk_libclang.exists() {
-            cmd.env("LIBCLANG_PATH", &bin);
+        // Use the NDK's own libclang when it carries one; setting
+        // LIBCLANG_PATH otherwise would cut clang-sys's discovery off.
+        if let Some(dir) = ndk_libclang_dir(&toolchain) {
+            cmd.env("LIBCLANG_PATH", dir);
         }
         Ok(cmd)
     }
@@ -268,6 +263,22 @@ impl Sdk {
         }
         self.build_tools.join(name)
     }
+}
+
+/// The directory of the NDK's own libclang (for bindgen's `LIBCLANG_PATH`),
+/// when the NDK carries one: in `bin` on Windows, in `lib` elsewhere.
+fn ndk_libclang_dir(toolchain: &Path) -> Option<PathBuf> {
+    let library = if cfg!(windows) {
+        "libclang.dll"
+    } else if cfg!(target_os = "macos") {
+        "libclang.dylib"
+    } else {
+        "libclang.so"
+    };
+    ["bin", "lib"]
+        .into_iter()
+        .map(|dir| toolchain.join(dir))
+        .find(|dir| dir.join(library).exists())
 }
 
 fn newest(dir: &Path) -> Option<PathBuf> {
@@ -2003,6 +2014,37 @@ mod tests {
         assert!(root.ends_with(expected), "{}", root.display());
     }
     use super::{AdbDevice, Chosen, Wanted, choose_device, dev_start, parse_devices};
+
+    /// The NDK's libclang is in `lib` (Linux and macOS, as of NDK 27) or in
+    /// `bin`; an NDK without one leaves bindgen's own discovery alone.
+    #[test]
+    fn the_ndk_libclang_is_found_in_lib_or_bin() {
+        let library = if cfg!(windows) {
+            "libclang.dll"
+        } else if cfg!(target_os = "macos") {
+            "libclang.dylib"
+        } else {
+            "libclang.so"
+        };
+        let toolchain =
+            std::env::temp_dir().join(format!("nsh-cli-libclang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&toolchain);
+        for dir in ["bin", "lib"] {
+            std::fs::create_dir_all(toolchain.join(dir)).unwrap();
+        }
+        assert_eq!(super::ndk_libclang_dir(&toolchain), None);
+        std::fs::write(toolchain.join("lib").join(library), "").unwrap();
+        assert_eq!(
+            super::ndk_libclang_dir(&toolchain),
+            Some(toolchain.join("lib"))
+        );
+        std::fs::write(toolchain.join("bin").join(library), "").unwrap();
+        assert_eq!(
+            super::ndk_libclang_dir(&toolchain),
+            Some(toolchain.join("bin"))
+        );
+        let _ = std::fs::remove_dir_all(&toolchain);
+    }
 
     fn devices(list: &[(&str, &str)]) -> Vec<AdbDevice> {
         list.iter()

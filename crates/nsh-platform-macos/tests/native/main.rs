@@ -117,6 +117,8 @@ mod press_momentum;
 #[cfg(target_os = "macos")]
 mod quit_requests;
 #[cfg(target_os = "macos")]
+mod raised_input_tab;
+#[cfg(target_os = "macos")]
 mod raised_input_unmount;
 #[cfg(target_os = "macos")]
 mod refresh_dismiss;
@@ -289,6 +291,8 @@ fn main() {
                 input_tab_stops::run();
             } else if std::env::var_os("NSH_DISABLED_REGION_TAB_CHECK_ONLY").is_some() {
                 disabled_region_tab::run();
+            } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
+                raised_input_tab::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -414,6 +418,7 @@ fn main() {
                 input_hidden::run();
                 input_tab_stops::run();
                 disabled_region_tab::run();
+                raised_input_tab::run();
                 input_clip::run();
                 image_filter_transition::run();
                 image_natural_size::run();

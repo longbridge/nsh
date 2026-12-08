@@ -1215,38 +1215,99 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
     // A window that recalculates its loop does so only in its own
     // `selectNextKeyView:`: the views' links are empty until then.
     window.recalculateKeyViewLoop();
-    let mut at: Retained<NSView> = Retained::from(from);
+    // An editor whose pad is raised above transformed views (`place_pad`)
+    // sits in the loop beside the highest of them, away from its input:
+    // the loop is walked from the input's place, and a raised editor is
+    // taken at its input's place, so Tab keeps the order of the views. An
+    // input is no key view itself, so the walk follows every view's link,
+    // not only the valid ones, and asks each view whether it can take the
+    // focus.
+    let start: Retained<NSView> = match raised_input(from) {
+        Some(input) => Retained::from(input.ns()),
+        None => Retained::from(from),
+    };
+    let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
-    for _ in 0..512 {
+    for _ in 0..1 << 16 {
         // SAFETY: plain getters of the key view loop, on the main thread.
         let next = unsafe {
             if backward {
-                at.previousValidKeyView()
+                at.previousKeyView()
             } else {
-                at.nextValidKeyView()
+                at.nextKeyView()
             }
         };
         let Some(next) = next else {
             return false;
         };
-        if &*next == from {
+        if next == start || &*next == from {
             return false;
         }
+        if raised_input(&next).is_some() {
+            at = next;
+            continue;
+        }
+        let (target, stop) = match raised_editor(&next) {
+            Some((input, editor)) => {
+                let stop = input.seen_by_keys() && held_stop(&editor);
+                (editor, stop)
+            }
+            None if crate::view::is_ours(&next) => {
+                let stop =
+                    NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view));
+                (next.clone(), stop)
+            }
+            None => {
+                let stop = held_seen(&next) && held_stop(&next);
+                (next.clone(), stop)
+            }
+        };
+        let stop = stop && target.canBecomeKeyView();
         // A text view's clip view comes right before it in the loop and
         // gives the focus back to it: skip the views around `from`.
-        if next.isDescendantOf(&scope)
-            && (if crate::view::is_ours(&next) {
-                NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view))
-            } else {
-                held_seen(&next) && held_stop(&next)
-            })
+        if stop
+            && next.isDescendantOf(&scope)
             && !from.isDescendantOf(&next)
+            && !start.isDescendantOf(&next)
         {
-            return crate::popup::make_first_responder(&window, Some(&next));
+            return crate::popup::make_first_responder(&window, Some(&target));
         }
         at = next;
     }
     false
+}
+
+/// An unraised pad stays in the input's own content, including glass content.
+fn pad_is_home(input: &NshView, pad: &NSView) -> bool {
+    input.with_body(|body| crate::view::superview(pad).as_deref() == Some(body))
+}
+
+/// The input whose pad `view` is in (or is), when that pad is raised away
+/// from the input ([`place_pad`]).
+fn raised_input(view: &NSView) -> Option<NshView> {
+    let mut at = Some(Retained::from(view));
+    while let Some(ns) = at {
+        if let Some(input) = pad_owner(&ns) {
+            return (!pad_is_home(&input, &ns)).then_some(input);
+        }
+        if crate::view::is_ours(&ns) {
+            return None;
+        }
+        at = crate::view::superview(&ns);
+    }
+    None
+}
+
+/// For an input of ours whose pad is raised away from it ([`place_pad`]):
+/// the input and the editor that takes the focus for it.
+fn raised_editor(view: &NSView) -> Option<(NshView, Retained<NSView>)> {
+    let input = NshView::from_ns(view)?;
+    let pad = input.state().input.as_ref()?.pad.clone();
+    if pad_is_home(&input, &pad) {
+        return None;
+    }
+    let editor = accessibility_element(&input);
+    Some((input, editor))
 }
 
 /// Whether a view of the key view loop that is not ours (an input's field,
@@ -3223,6 +3284,7 @@ impl InputState {
 
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
+    warm_later(surface);
     let mtm = surface.mtm;
     let input = Rc::new_cyclic(|weak| {
         let cx = Ctx {
@@ -3570,13 +3632,16 @@ thread_local! {
 }
 
 /// Warms AppKit's text system once per process, a while after `surface`
-/// first showed and when it does not animate
+/// mounted its first input and when it does not animate
 /// ([`crate::surface::when_idle`]): the first `NSTextView` (and
 /// `NSScrollView`) of a process sets up TextKit (its classes, the system
 /// font's cascade, the layout machinery), about 10 ms of the main thread
 /// that would otherwise hold the frame that mounts the first multi-line
-/// input. Nearly every app has inputs, so this is paid by an idle moment
-/// instead of a page's first frame. Process-wide, as what it warms is.
+/// input, or the one that focuses the first field (its field editor).
+/// TextKit stays loaded once set up (about 1.2 MB of footprint and 8 MB of
+/// RSS at rest, with the system's text input UI it brings), so an app that
+/// never shows an input does not pay for it. Process-wide, as what it
+/// warms is.
 pub(crate) fn warm_later(surface: &Surface) {
     thread_local! {
         static SCHEDULED: Cell<bool> = const { Cell::new(false) };
@@ -4922,7 +4987,7 @@ fn place_pad(
             }
         } else {
             let frame = input.pad.frame();
-            let placed = crate::view::superview(&input.pad).as_deref() == Some(view.ns())
+            let placed = pad_is_home(view, &input.pad)
                 && frame.origin.x == bounds.origin.x.0 as CGFloat
                 && frame.origin.y == bounds.origin.y.0 as CGFloat
                 && frame.size.width == bounds.size.width.0 as CGFloat

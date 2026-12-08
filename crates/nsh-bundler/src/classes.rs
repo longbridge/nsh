@@ -6,8 +6,8 @@ use nsh_core::tailwind::{Theme, parse};
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        Expression, JSXAttribute, JSXAttributeName, JSXAttributeValue, ObjectPropertyKind,
-        PropertyKey,
+        Expression, JSXAttribute, JSXAttributeName, JSXAttributeValue, LogicalOperator,
+        ObjectPropertyKind, PropertyKey,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -36,6 +36,26 @@ pub(crate) fn check(source: &str, source_type: SourceType, theme: &Theme) -> Vec
     v.found
 }
 
+/// Yields `(byte_offset, token)` for each ASCII-whitespace-separated token in
+/// `classes`, matching `str::split_ascii_whitespace`.
+fn class_tokens(classes: &str) -> impl Iterator<Item = (usize, &str)> {
+    let bytes = classes.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        Some((start, &classes[start..i]))
+    })
+}
+
 struct Checker<'s> {
     source: &'s str,
     theme: &'s Theme,
@@ -46,9 +66,12 @@ impl Checker<'_> {
     /// Checks the classes of the string at byte `offset` of the source.
     fn classes(&mut self, classes: &str, offset: u32) {
         let list = parse(self.theme, classes);
+        let mut tokens = class_tokens(classes);
         for unknown in list.unknown() {
-            // The class's own position within the string, if found.
-            let at = classes.find(&**unknown).unwrap_or(0) as u32;
+            // `parse` records unknown classes in `split_ascii_whitespace` order.
+            let at = tokens
+                .find_map(|(start, token)| (token == &**unknown).then_some(start))
+                .unwrap_or(0) as u32;
             let (line, column) = crate::compile::position(self.source, offset + at);
             self.found.push(UnknownClass {
                 line,
@@ -59,7 +82,8 @@ impl Checker<'_> {
     }
 
     /// Strings an expression can evaluate to statically: literals, both
-    /// sides of conditionals and `&&` / `||`, the parts of templates.
+    /// branches of conditionals, both sides of `||` / `??` and the right
+    /// side of `&&`, and the parts of templates.
     fn expression(&mut self, e: &Expression<'_>) {
         match e {
             Expression::StringLiteral(s) => self.classes(&s.value, s.span.start + 1),
@@ -75,7 +99,7 @@ impl Checker<'_> {
                         start = raw.find(char::is_whitespace).unwrap_or(raw.len());
                     }
                     if i < last && !raw.ends_with(char::is_whitespace) {
-                        end = raw.rfind(char::is_whitespace).map_or(0, |e| e + 1);
+                        end = raw.rfind(char::is_whitespace).unwrap_or(0);
                     }
                     if start < end {
                         self.classes(&raw[start..end], q.span.start + start as u32);
@@ -89,7 +113,12 @@ impl Checker<'_> {
                 self.expression(&c.consequent);
                 self.expression(&c.alternate);
             }
-            Expression::LogicalExpression(l) => self.expression(&l.right),
+            Expression::LogicalExpression(l) => {
+                if matches!(l.operator, LogicalOperator::Or | LogicalOperator::Coalesce) {
+                    self.expression(&l.left);
+                }
+                self.expression(&l.right);
+            }
             Expression::ParenthesizedExpression(p) => self.expression(&p.expression),
             _ => {}
         }
@@ -180,5 +209,93 @@ export function A(p: { on: boolean }) {
         )
         .unwrap();
         assert!(check(source, SourceType::tsx(), &themed(theme)).is_empty());
+    }
+
+    #[test]
+    fn logical_expressions_check_left_for_or_and_coalesce() {
+        let source = r#"
+export function A(p: { on: boolean }) {
+  return (
+    <View>
+      <View class={"bad-or-left" || "bad-or-right"} />
+      <View class={"bad-coalesce-left" ?? "bad-coalesce-right"} />
+      <View class={(p.on ? "bad-tern-or" : "") || "p-4"} />
+      <View class={(p.on ? "bad-tern-null" : undefined) ?? "flex"} />
+      <View class={("bad-paren-or") || "p-4"} />
+      <View class={("bad-paren-null") ?? "p-4"} />
+      <View class={"not-a-class" && "p-4"} />
+      <View class={(p.on ? "ignored-left" : "") && "bad-and-right"} />
+    </View>
+  );
+}
+"#;
+        let found = check(source, SourceType::tsx(), &Theme::default());
+        let names: Vec<&str> = found.iter().map(|u| u.class.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "bad-or-left",
+                "bad-or-right",
+                "bad-coalesce-left",
+                "bad-coalesce-right",
+                "bad-tern-or",
+                "bad-tern-null",
+                "bad-paren-or",
+                "bad-paren-null",
+                "bad-and-right",
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_class_columns_match_whole_tokens() {
+        let source = r#"
+<View>
+  <View class="bg-red-500 bg-red" />
+  <Text class="text-lg text" />
+  <View class="bg-red-500 bg-red p-4 bg-red" />
+</View>
+"#;
+        let found = check(source, SourceType::tsx(), &Theme::default());
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("bg-red", 3, 27),
+                ("text", 4, 24),
+                ("bg-red", 5, 27),
+                ("bg-red", 5, 38),
+            ]
+        );
+    }
+
+    #[test]
+    fn template_literal_multibyte_whitespace_before_interpolation() {
+        let source = concat!(
+            "\n",
+            "<View>\n",
+            "  <View class={`bad-cls\u{3000}bg-${x}`} />\n",
+            "  <View class={`p-4 bad-nbsp\u{00A0}bg-${x}`} />\n",
+            "  <View class={`\u{3000}bg-${x}`} />\n",
+            "  <View class={`bg-${x}-500\u{3000}bg-${y}`} />\n",
+            "  <View class={`bg-${x}-\u{00E9} bad-after`} />\n",
+            "</View>\n",
+        );
+        let found = check(source, SourceType::tsx(), &Theme::default());
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("bad-cls", 3, 17),
+                ("bad-nbsp", 4, 21),
+                ("bad-after", 7, 27),
+            ]
+        );
     }
 }
