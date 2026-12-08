@@ -251,6 +251,7 @@ fn runner_features(platform: &str) -> &'static [&'static str] {
         "svg",
         "net",
         "sound",
+        "webp",
     ];
     const WINDOWS: &[&str] = &[
         "js",
@@ -281,8 +282,8 @@ fn runner_features(platform: &str) -> &'static [&'static str] {
 
 /// The cargo arguments of a release runner of `platform`: its features
 /// when [`set_runner_features`] chose some, each the runner's crate has
-/// (`net` is not macOS's, `sound` only Linux's, `media` and `webp` only
-/// Windows').
+/// (`net` is not macOS's, `sound` only Linux's, `media` only Windows',
+/// `webp` only Linux's and Windows').
 fn runner_feature_args(platform: &str) -> Vec<String> {
     let Some(chosen) = RUNNER_FEATURES
         .lock()
@@ -475,7 +476,7 @@ pub(crate) fn set_rust_kept_features(features: Vec<String>) {
 /// package only those `code` says its Rust code may need
 /// ([`rust_code_features`]; Linux's `sound` when it may load one,
 /// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]), and
-/// Windows' `webp`, since an image's format comes from data and the crates
+/// Linux's and Windows' `webp`, since an image's format comes from data and the crates
 /// of an app written before the feature do not name it. An app whose crates name the platform crate with
 /// only a few features (the `nsh init` template, [`rust_template_platform`])
 /// thus packages only what it uses.
@@ -1397,7 +1398,7 @@ pub(crate) const RUST_APP_PLATFORM: &str = ", default-features = false, features
 /// The features [`rust_app_platform`] names for `platform`.
 fn rust_app_platform_features(platform: &str) -> Vec<&'static str> {
     let own: &[&str] = match platform {
-        "nsh-platform-linux" => &["net", "sound"],
+        "nsh-platform-linux" => &["net", "sound", "webp"],
         "nsh-platform-windows" => &["net", "webp"],
         _ => &[],
     };
@@ -1430,13 +1431,14 @@ pub(crate) fn rust_template_platform(platform: &str) -> String {
 /// [`RUST_APP_PLATFORM`] for the platform crate `platform` (Linux, macOS,
 /// Windows, iOS, Android), with the features only it has: `net` (HTTP on
 /// ureq) on Linux and Windows, whose `fetch` and remote images are not the
-/// system's, Linux's `sound` (GStreamer) and Windows' `webp` (image-webp).
+/// system's, as is not their `webp` (image-webp), and Linux's `sound`
+/// (GStreamer).
 /// Cargo resolves a workspace's
 /// dependencies for every target, so a feature named on a crate that lacks
 /// it fails every build of the generated workspace, a web one included.
 pub(crate) fn rust_app_platform(platform: &str) -> String {
     let own = match platform {
-        "nsh-platform-linux" => ", \"net\", \"sound\"]",
+        "nsh-platform-linux" => ", \"net\", \"sound\", \"webp\"]",
         "nsh-platform-windows" => ", \"net\", \"webp\"]",
         _ => return RUST_APP_PLATFORM.to_owned(),
     };
@@ -6696,7 +6698,11 @@ mod tests {
         );
         assert!(dev[1].contains("nsh-platform-macos/editor"), "{dev:?}");
         let linux = super::rust_runner_features(Platform::Linux, false, unused);
-        assert!(linux[1].ends_with("nsh-platform-linux/net,nsh-platform-linux/sound"));
+        assert!(
+            linux[1].ends_with(
+                "nsh-platform-linux/net,nsh-platform-linux/sound,nsh-platform-linux/webp"
+            )
+        );
         let windows = super::rust_runner_features(Platform::Windows, false, unused);
         assert!(windows[1].ends_with("nsh-platform-windows/net,nsh-platform-windows/webp"));
         // A package: only what the code uses, of what the crate has.
@@ -6713,9 +6719,16 @@ mod tests {
         );
         assert_eq!(
             super::rust_runner_features(Platform::Linux, true, || (vec![], true)),
-            ["--features", "nsh-platform-linux/sound"]
+            [
+                "--features",
+                "nsh-platform-linux/sound,nsh-platform-linux/webp"
+            ]
         );
-        // Windows' WebP decoder whatever the code spells: data names it.
+        // The WebP decoder whatever the code spells: data names it.
+        assert_eq!(
+            super::rust_runner_features(Platform::Linux, true, || (vec![], false)),
+            ["--features", "nsh-platform-linux/webp"]
+        );
         assert_eq!(
             super::rust_runner_features(Platform::Windows, true, || (vec![], false)),
             ["--features", "nsh-platform-windows/webp"]
