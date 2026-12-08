@@ -18,6 +18,9 @@
 //! the pointer changes the screen gives clean samples; animations elsewhere
 //! answer moves early.
 //!
+//! `NSH_POINTER_LATENCY=2` also prints every sample as `nsh::latency-sample
+//! deliver engine commit total shown` (ms), for percentiles over a whole run.
+//!
 //! `NSH_MOUSE_COALESCING=0` turns AppKit's mouse coalescing off at launch
 //! (`+[NSEvent setMouseCoalescingEnabled:NO]`): every move is delivered.
 //!
@@ -30,9 +33,17 @@ use objc2_app_kit::NSEvent;
 
 const REPORT_EVERY: usize = 200;
 
+fn level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("NSH_POINTER_LATENCY").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NSH_POINTER_LATENCY").is_ok_and(|v| v == "1"))
+    level() > 0
 }
 
 /// Applies `NSH_MOUSE_COALESCING=0` (call once, at launch).
@@ -110,6 +121,16 @@ pub(crate) fn committed(target: f64) {
     PENDING.with(|p| p.set(None));
     let committed = now();
     let ms = |a: f64, b: f64| (b - a) * 1000.0;
+    if level() == 2 {
+        eprintln!(
+            "nsh::latency-sample {:.3} {:.3} {:.3} {:.3} {:.3}",
+            ms(event, handled),
+            ms(handled, applied),
+            ms(applied, committed),
+            ms(event, committed),
+            ms(event, target)
+        );
+    }
     SAMPLES.with_borrow_mut(|s| {
         s.deliver.push(ms(event, handled));
         s.engine.push(ms(handled, applied));
