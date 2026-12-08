@@ -414,13 +414,13 @@ fn element_key(id: u64, i: usize) -> SharedString {
 /// Keeps a row's elements, of the keys `elements`, where they are, in
 /// `out`. Out of line, as [`show_row`]: [`Rows::update`] is made for every
 /// item and key type.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn keep_row(out: &mut Vec<RegionElement>, elements: &[SharedString]) {
     out.extend(elements.iter().cloned().map(RegionElement::Kept));
 }
 
 /// Adds the elements a new row `id`, of `owner`, made to `out`; their keys.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn show_row(
     out: &mut Vec<RegionElement>,
     id: u64,
@@ -443,7 +443,7 @@ fn show_row(
 /// like the rows made beside it (`ElKind::RowPlaceholder`), of a key of its
 /// own so that the row's elements replace it. No region per row: the
 /// [`each`] makes the row in its next update.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 fn placeholder_row(
     out: &mut Vec<RegionElement>,
     id: u64,
