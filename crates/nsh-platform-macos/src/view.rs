@@ -1522,11 +1522,11 @@ define_class!(
             }
         }
 
-        // The view it controls ([`crate::access::controlled`]).
+        // The views it controls ([`crate::access::controlled`]).
         #[unsafe(method_id(accessibilityLinkedUIElements))]
         fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
             match crate::access::controlled(&NshView(self.retain())) {
-                Some(view) => Some(NSArray::from_retained_slice(&[view])),
+                Some(linked) => Some(linked),
                 // SAFETY: NSView's own answer.
                 None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
             }
@@ -1776,8 +1776,21 @@ impl ViewObj {
         }
         let outer = superview(self);
         let p = self.convertPoint_fromView(point, outer.as_deref());
-        let Some(native) = crate::input::native_at(&root, p.x as f32, p.y as f32) else {
-            return me();
+        let native = match crate::input::hit_target(&root, p.x as f32, p.y as f32) {
+            Some(crate::input::HitTarget::Native(native)) => native,
+            Some(crate::input::HitTarget::InteractiveGlass(content)) => {
+                // Interactive Liquid Glass reacts only when AppKit's hit view is
+                // a descendant of `NSGlassEffectView`. Returning its `contentView`
+                // on primary presses (and direct hitTest:/sendEvent:) keeps NSH's
+                // picking authoritative over children and padding alike.
+                if interactive_glass_event(self.mtm())
+                    && content.window().as_deref() == self.window().as_deref()
+                {
+                    return content;
+                }
+                return me();
+            }
+            None => return me(),
         };
         // A web view that does not scroll leaves wheels to the app's
         // scroll views (an embedded page in a scrolling screen).
@@ -1879,6 +1892,20 @@ pub(crate) struct ContainerIvars {
     /// As [`Ivars`]'s `foreign`: a subview that may not stay ours can have
     /// come in since a scan last found none ([`first_foreign`]).
     foreign: Cell<bool>,
+    /// True when this container is an `NSGlassEffectView.contentView`: when
+    /// interactive glass is active, `root_hit` / `PopupHost::hit` returns it
+    /// to AppKit and it forwards pointer events to its enclosing root or popup
+    /// host so NSH handles each press once.
+    glass_content: bool,
+    /// `(surface_key, root_id)` remembered while any mouse button press is in
+    /// flight on a `glass_content` container, so matching drags and releases
+    /// still reach the root if interactive `glassEffect` turns off or the glass view
+    /// (or its popover) detaches mid-press.
+    press_root: Cell<Option<(u64, NodeId)>>,
+    /// Bitmask of mouse buttons currently held (`1 << 0` left, `1 << 1` right,
+    /// `1 << 2` other) so releasing a secondary button never clears
+    /// `press_root` while the primary button is still held.
+    press_buttons: Cell<usize>,
 }
 
 define_class!(
@@ -1905,6 +1932,80 @@ define_class!(
 
         #[unsafe(method(updateLayer))]
         fn update_layer(&self) {}
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
+            if self.ivars().glass_content {
+                true
+            } else {
+                // SAFETY: NSView's default acceptsFirstMouse:.
+                unsafe { msg_send![super(self), acceptsFirstMouse: event] }
+            }
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            if self.ivars().glass_content {
+                false
+            } else {
+                // SAFETY: NSView's default mouseDownCanMoveWindow.
+                unsafe { msg_send![super(self), mouseDownCanMoveWindow] }
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), mouseDown: event] });
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), mouseDragged: event] });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), mouseUp: event] });
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), rightMouseDown: event] });
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), rightMouseDragged: event] });
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), rightMouseUp: event] });
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), otherMouseDown: event] });
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), otherMouseDragged: event] });
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            // SAFETY: the fallback calls NSView's inherited mouse handler.
+            self.route_pointer(event, || unsafe { msg_send![super(self), otherMouseUp: event] });
+        }
 
         // As [`ViewObj`]'s: what comes into its subviews.
         #[unsafe(method(didAddSubview:))]
@@ -1937,11 +2038,98 @@ impl Container {
     /// backdrop, `crate::navigation`). Its subviews are not known to be all
     /// ours until a first scan ([`first_foreign`]).
     pub(crate) fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Container> {
+        Self::create(mtm, frame, false)
+    }
+
+    /// A new, empty container mounted as an `NSGlassEffectView.contentView`.
+    pub(crate) fn new_glass_content(mtm: MainThreadMarker, frame: NSRect) -> Retained<Container> {
+        Self::create(mtm, frame, true)
+    }
+
+    fn create(mtm: MainThreadMarker, frame: NSRect, glass_content: bool) -> Retained<Container> {
         let this = mtm.alloc::<Container>().set_ivars(ContainerIvars {
             foreign: Cell::new(true),
+            glass_content,
+            press_root: Cell::new(None),
+            press_buttons: Cell::new(0),
         });
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// The owning root `NshView` (for a main window, `<Window>`, embedded
+    /// `AppView`, or `PopupHost` overlay panel) that handles pointer events
+    /// for this glass content container.
+    fn glass_root(&self) -> Option<(NshView, (u64, NodeId))> {
+        if let Some((surface_key, root_id)) = self.ivars().press_root.get() {
+            let surface = Surface::with_key(surface_key)?;
+            return Some((
+                crate::window::root_view(&surface, root_id)?,
+                (surface_key, root_id),
+            ));
+        }
+        let mut parent = superview(self);
+        while let Some(view) = parent {
+            if let Some(obj) = view.downcast_ref::<ViewObj>()
+                && let Some(surface) = obj.content_surface()
+            {
+                let root = NshView(obj.retain());
+                let key = (surface.key(), root.id());
+                return Some((root, key));
+            }
+            if let Some(popup) = view.downcast_ref::<crate::popup::PopupHost>() {
+                let root = popup.root()?;
+                return Some((root, popup.root_key()));
+            }
+            parent = superview(&view);
+        }
+        None
+    }
+
+    /// Forwards a mouse event directly to the owning root's `pointer` handler
+    /// (reusing the exact same path as root `ViewObj` and `PopupHost`) while
+    /// pinning the owning root across all held mouse buttons in case
+    /// interactive `glassEffect` turns off or the glass view (or its popover)
+    /// detaches mid-press.
+    fn route_pointer(&self, event: &NSEvent, inherited: impl FnOnce()) {
+        if !self.ivars().glass_content {
+            return inherited();
+        }
+        // A constructed NSEvent can report buttonNumber 0 even for rightMouseUp:.
+        // Use its type for left and right and its number for additional buttons.
+        let other = || {
+            1usize
+                .checked_shl(event.buttonNumber().max(2) as u32)
+                .unwrap_or(0)
+        };
+        let (down_bit, up_bit) = match event.r#type() {
+            NSEventType::LeftMouseDown => (1, 0),
+            NSEventType::RightMouseDown => (2, 0),
+            NSEventType::OtherMouseDown => (other(), 0),
+            NSEventType::LeftMouseUp => (0, 1),
+            NSEventType::RightMouseUp => (0, 2),
+            NSEventType::OtherMouseUp => (0, other()),
+            _ => (0, 0),
+        };
+        let target = self.glass_root();
+        let ivars = self.ivars();
+        if down_bit != 0 {
+            ivars
+                .press_buttons
+                .set(ivars.press_buttons.get() | down_bit);
+            if let Some((_, key)) = target {
+                ivars.press_root.set(Some(key));
+            }
+        } else if up_bit != 0 {
+            let remaining = ivars.press_buttons.get() & !up_bit;
+            ivars.press_buttons.set(remaining);
+            if remaining == 0 {
+                ivars.press_root.set(None);
+            }
+        }
+        if let Some((root, _)) = target {
+            root.0.pointer(event);
+        }
     }
 }
 
@@ -2141,6 +2329,26 @@ pub(crate) fn left_pressing(mtm: MainThreadMarker) -> bool {
 /// Whether the event AppKit handles is a mouse wheel or trackpad scroll.
 fn scrolling(mtm: MainThreadMarker) -> bool {
     scroll_event(mtm).is_some()
+}
+
+/// Whether the current AppKit event (or a direct `hitTest:` / `sendEvent:` with
+/// no `currentEvent`) should return an interactive glass `contentView` so
+/// AppKit drives its press feedback, leaving scrolls, secondary clicks and
+/// gestures on the root directly.
+pub(crate) fn interactive_glass_event(mtm: MainThreadMarker) -> bool {
+    let ty = SCRIPTED
+        .with_borrow(|e| e.as_ref().map(|e| e.r#type()))
+        .or_else(|| {
+            objc2_app_kit::NSApplication::sharedApplication(mtm)
+                .currentEvent()
+                .map(|e| e.r#type())
+        });
+    matches!(
+        ty,
+        None | Some(
+            NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged | NSEventType::LeftMouseUp
+        )
+    )
 }
 
 /// The event AppKit handles, when it is a mouse wheel or trackpad scroll.
@@ -2454,6 +2662,15 @@ impl NshView {
 
     pub(crate) fn has_glass_content(&self) -> bool {
         self.ivars().glass_content.borrow().is_some()
+    }
+
+    /// The `NSGlassEffectView.contentView` container when this view hosts
+    /// active interactive Liquid Glass (macOS 27+).
+    pub(crate) fn interactive_glass_content(&self) -> Option<Retained<NSView>> {
+        self.state()
+            .decor
+            .interactive_glass_content()
+            .map(Retained::from)
     }
 
     /// The layer for paint that belongs between the glass and its children.
@@ -4563,7 +4780,7 @@ impl NshView {
     pub(crate) fn sight_content(&self) -> ((f32, f32), f32, bool) {
         let clips = {
             let s = self.state();
-            s.clips() || s.id == ROOT_ID
+            s.clips() || self.has_glass_content() || s.id == ROOT_ID
         };
         (
             crate::scroll::bounds_origin(self),

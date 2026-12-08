@@ -578,6 +578,8 @@ export interface KeyEvent {
   defaultPrevented: boolean;
   /** When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran, so `up.timestamp - down.timestamp` is how long the key was held. On the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). The terminal, GPUI and synthetic input give the time the host received the key: a delay before that is not taken out, a wait for JS after it still is. */
   timestamp: number;
+  /** Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` or `onBackCancelled`). Always `false` on `onKeyDown`. */
+  cancelled: boolean;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -1087,7 +1089,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`); it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
     ),
     (
         EventKind::CompositionChange,

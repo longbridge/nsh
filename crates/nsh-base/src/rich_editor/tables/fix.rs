@@ -1,7 +1,8 @@
 //! Repairing tables, after prosemirror-tables' `fixtables.ts`: rows
 //! missing cells get empty ones, cells overlapping others or spanning
 //! past the table's end are cut, cells disagreeing with their columns'
-//! widths take them, and empty tables are deleted.
+//! widths take them, and empty tables are deleted. A table too large to
+//! map is left as it is.
 //!
 //! Ported from prosemirror-tables (MIT, © Marijn Haverbeke and others).
 
@@ -83,7 +84,7 @@ pub fn fix_table(
     tr: Option<Transaction>,
 ) -> Option<Transaction> {
     let map = state.table_map(table);
-    if map.problems.is_empty() {
+    if map.problems.is_empty() || map.problems == [TableProblem::TooLarge] {
         return tr;
     }
     let mut tr = tr.unwrap_or_else(|| state.tr());
@@ -137,6 +138,8 @@ pub fn fix_table(
                 let at = tr.mapping.map(table_pos, 1);
                 let _ = tr.delete(at, at + table.node_size());
             }
+            // Its map is empty: nothing to repair against.
+            TableProblem::TooLarge => {}
         }
     }
     let first = must_add.iter().position(|n| *n > 0);

@@ -3201,10 +3201,14 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere.
-    fn glass_effect(mut self, glass: crate::GlassEffect) -> Self {
-        self.style()
-            .value(StyleKey::GlassEffect, PropertyValue::GlassEffect(glass));
+    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
+    /// on macOS 27 and later (`"regular interactive"`).
+    fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
+        self.style().value(
+            StyleKey::GlassEffect,
+            PropertyValue::GlassEffect(glass.into()),
+        );
         self
     }
 

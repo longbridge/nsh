@@ -222,8 +222,10 @@ impl WebTextEngine {
                     let mut boxes = vec![[0.0; 2]; ranges.len()];
                     ffi::text_cluster_boxes(
                         &run.font,
-                        run.numeric.as_deref().unwrap_or(""),
-                        run.style.font_feature_settings.css(),
+                        (
+                            run.numeric.as_deref().unwrap_or(""),
+                            run.style.font_feature_settings.css(),
+                        ),
                         run.style.letter_spacing.0,
                         &drawn.text,
                         drawn.rtl,

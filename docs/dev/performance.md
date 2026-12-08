@@ -371,6 +371,20 @@ and 975 nodes. `a_long_document_is_as_high_before_it_scrolls_as_after` keeps the
 frames as they are first measured, and `a_long_document_of_tables_mounts_the_blocks_scrolled_to` keeps it following
 the scroll.
 
+RichEditor scroll geometry and navigation (#3951, 2026-12-07, Linux x86-64, Ryzen 7 7800X3D, debug, against
+`b96c9d601`). The window takes top-level frames together after layout so estimates use frames from the same layout.
+`nsh test examples/bench/RichEditorLongDocument.tsx --trace` with a 3,000-point scroll, three alternating runs each,
+put the first commit at 185.7–192.8 → 199.0–199.4 ms and 7,912 → 7,913 mount items. The slowest commit after
+the first went from 26.5–27.7 to 22.9–23.0 ms. Those commits sent 1,983–1,993 mount items in total before the
+change and 1,986 after. The counter keeps its 50 mount items. `examples/bench/jank/jank.py --runs 3` under Xvfb
+passed before and after. Median startup was 377 → 365 ms, scroll frame p95 was 2.05 → 2.15 ms, and scroll gap p95
+was 17.12 → 17.09 ms.
+
+The review revision preserved mount counts against the first PR head (`ee02d06`) in three alternating runs of
+the same trace, with 7,913 mount items on the first commit and 1,986 in the rest. First commits were
+206.7–243.9 → 207.6–219.0 ms and the slowest later commits were 24.8–25.5 → 24.6–25.9 ms. Both Xvfb jank runs
+passed with 377 ms median startup. Scroll frame p95 was 2.20 → 2.23 ms and scroll gap p95 was 17.42 → 17.10 ms.
+
 Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
 macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
 again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated

@@ -299,22 +299,22 @@ pub(crate) struct State {
     /// A decoration sets a font.
     has_fonts: bool,
     pub(crate) diagnostics: Vec<Mark<EditorDiagnostic>>,
-    /// The longest diagnostic's bytes: a row looks for the diagnostics
-    /// over it among those starting this far before it.
-    tag_reach: usize,
+    /// Which diagnostics are long: a row looks for the short ones over it
+    /// by start, through the long ones one by one.
+    tag_reach: app_highlight::Reach,
     /// The decorations' ranges, each carrying its index in `decoration_items`.
     pub(crate) decorations: Vec<Mark<usize>>,
     /// The decorations as the app gave them (classes and styles by index).
     pub(crate) decoration_items: Vec<EditorDecoration>,
-    /// The longest decoration's bytes: a row looks for the decorations
-    /// over it among those starting this far before it, not among all.
-    decoration_reach: usize,
+    /// Which decorations are long: a row looks for the short ones over it
+    /// by start, through the long ones one by one, not among all.
+    decoration_reach: app_highlight::Reach,
     /// The decorations with a `label` (replacing decorations), carried
     /// through edits as `decorations` are, each with its index in
     /// `decoration_items`.
     labeled: Vec<Mark<usize>>,
-    /// The longest labeled decoration's bytes.
-    label_reach: usize,
+    /// Which labeled decorations are long.
+    label_reach: app_highlight::Reach,
     /// Each decoration's label look (its label, classes and style) as a
     /// key of `label_widths`; 0 without a label.
     pub(crate) label_keys: Vec<u64>,
@@ -423,12 +423,12 @@ impl State {
             measure_font,
             has_fonts: false,
             diagnostics: Vec::new(),
-            tag_reach: 0,
+            tag_reach: app_highlight::Reach::default(),
             decorations: Vec::new(),
             decoration_items: Vec::new(),
-            decoration_reach: 0,
+            decoration_reach: app_highlight::Reach::default(),
             labeled: Vec::new(),
-            label_reach: 0,
+            label_reach: app_highlight::Reach::default(),
             label_keys: Vec::new(),
             laid_labels: FxHashMap::default(),
             label_widths: FxHashMap::default(),
@@ -586,8 +586,7 @@ impl State {
         if changes.is_empty() {
             return;
         }
-        self.decoration_reach =
-            diagnostics::adjust(&mut self.decorations, self.decoration_reach, changes);
+        self.decoration_reach.adjust(&mut self.decorations, changes);
         // The fonts' runs move with the text as the decorations do; the
         // lines the edit touched are laid out again with them.
         if self.has_fonts {
@@ -600,7 +599,7 @@ impl State {
         // The labels move with their text before the lines are laid out
         // again; which show is worked out once the selections are known.
         if !self.labeled.is_empty() || !self.display.replaced().is_empty() {
-            self.label_reach = diagnostics::adjust(&mut self.labeled, self.label_reach, changes);
+            self.label_reach.adjust(&mut self.labeled, changes);
             self.display.adjust_replaced(changes);
             self.labels_dirty = true;
         }
@@ -632,7 +631,7 @@ impl State {
             }
             None => self.relayout(),
         }
-        self.tag_reach = diagnostics::adjust(&mut self.diagnostics, self.tag_reach, changes);
+        self.tag_reach.adjust(&mut self.diagnostics, changes);
         if let Some(scope) = &mut self.search_scope {
             diagnostics::adjust(scope, usize::MAX, changes);
         }
@@ -709,10 +708,13 @@ impl State {
         }
     }
 
-    /// The match the primary selection is on.
+    /// The match the primary selection is on. The matches are sorted and
+    /// do not overlap, so this is a binary search.
     pub(crate) fn current_match(&self) -> Option<usize> {
         let primary = self.selections.primary().range();
-        self.matches.iter().position(|m| *m == primary)
+        self.matches
+            .binary_search_by(|m| (m.start, m.end).cmp(&(primary.start, primary.end)))
+            .ok()
     }
 
     pub(crate) fn search_result(&self) -> EditorSearchResult {
@@ -1091,7 +1093,7 @@ impl State {
         }
         let decorations: Vec<(usize, Range<usize>)> = app_highlight::near(
             &self.decorations,
-            self.decoration_reach,
+            &self.decoration_reach,
             info.range.start,
             info.range.end,
         )
@@ -1108,7 +1110,7 @@ impl State {
         }
         let tagged: Vec<(SpanTags, Range<usize>)> = app_highlight::near(
             &self.diagnostics,
-            self.tag_reach,
+            &self.tag_reach,
             info.range.start,
             info.range.end,
         )
@@ -1251,14 +1253,16 @@ impl State {
             && self.row_is_last_of_line(row);
         let line_decorations = app_highlight::near(
             &self.decorations,
-            self.decoration_reach,
+            &self.decoration_reach,
             line_start,
             self.buffer.line_end(info.line),
         )
         .map(|(_, m)| m)
         .filter(|m| {
+            // A range ending at the next line's start (after this line's
+            // break) styles this line only, as its gutter and ruler marks.
             let first = self.buffer.line_of(m.range.start);
-            let last = self.buffer.line_of(m.range.end);
+            let last = self.last_line_of(&m.range);
             info.line >= first && info.line <= last
         })
         .map(|m| m.item)
@@ -1324,19 +1328,19 @@ impl State {
         (at, span)
     }
 
-    /// The diagnostics that can overlap bytes `low..=high`, by start: those
-    /// starting from the longest one's bytes before `low` up to `high`.
+    /// The diagnostics that can overlap bytes `low..=high`, by start
+    /// ([`app_highlight::near`]).
     pub(crate) fn diagnostics_near(
         &self,
         low: usize,
         high: usize,
     ) -> impl Iterator<Item = &Mark<EditorDiagnostic>> {
-        app_highlight::near(&self.diagnostics, self.tag_reach, low, high).map(|(_, mark)| mark)
+        app_highlight::near(&self.diagnostics, &self.tag_reach, low, high).map(|(_, mark)| mark)
     }
 
     /// Sets the diagnostics, resolved.
     pub(crate) fn set_diagnostics(&mut self, marks: Vec<Mark<EditorDiagnostic>>) {
-        self.tag_reach = app_highlight::reach(&marks);
+        self.tag_reach = app_highlight::Reach::of(&marks);
         self.diagnostics = marks;
     }
 
@@ -1346,7 +1350,7 @@ impl State {
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
     ) {
-        self.decoration_reach = app_highlight::reach(&marks);
+        self.decoration_reach = app_highlight::Reach::of(&marks);
         // A labeled decoration the app gives again (its range and look)
         // keeps the width its box was laid out at.
         let laid: FxHashMap<(usize, usize, u64), (LabelKey, f32)> = self
@@ -1363,7 +1367,7 @@ impl State {
             .filter(|m| items[m.item].label.is_some())
             .cloned()
             .collect();
-        self.label_reach = app_highlight::reach(&self.labeled);
+        self.label_reach = app_highlight::Reach::of(&self.labeled);
         self.label_keys = items.iter().map(label_key).collect();
         self.laid_labels = if laid.is_empty() {
             FxHashMap::default()
@@ -1525,7 +1529,7 @@ impl State {
         for s in self.selections.all() {
             let (start, end) = (s.start(), s.end());
             touched.extend(
-                app_highlight::near(&self.labeled, self.label_reach, start, end)
+                app_highlight::near(&self.labeled, &self.label_reach, start, end)
                     .filter(|(_, m)| m.range.start <= end && m.range.end >= start)
                     .map(|(i, _)| i),
             );
@@ -1670,7 +1674,7 @@ impl State {
         .max(line + 1);
         let low = self.buffer.line_start(line);
         let high = self.buffer.line_end(end_line - 1);
-        app_highlight::near(&self.decorations, self.decoration_reach, low, high)
+        app_highlight::near(&self.decorations, &self.decoration_reach, low, high)
             .map(|(_, m)| m)
             .filter_map(|m| {
                 let gutter = self.decoration_items[m.item].gutter.as_ref()?;
@@ -2796,6 +2800,28 @@ mod tests {
         // Edits keep the window right: a line inserted above shifts all.
         insert(&mut st, 0, "\n");
         assert_eq!(spans(&st, 1201)[0], ("line".to_owned(), None, 1));
+    }
+
+    #[test]
+    fn a_whole_line_range_ending_at_the_next_lines_start_styles_that_line_only() {
+        let mut st = state("a\nb\nc\n");
+        let line = |from: (u32, u32), to: (u32, u32)| EditorDecoration {
+            line_class: Some("bg-muted".into()),
+            ..marked(from, to)
+        };
+        // Line 1 with its break, as a whole-line selection reports it; an
+        // empty range at line 2's start is on line 2.
+        decorate(&mut st, vec![line((1, 0), (2, 0)), line((2, 0), (2, 0))]);
+        let lines = |l: usize| {
+            st.row_content(st.display.line_row(l), None)
+                .line_decorations
+        };
+        assert!(lines(0).is_empty());
+        assert_eq!(lines(1), vec![0]);
+        assert_eq!(lines(2), vec![1]);
+        // Its gutter marks agree: line 1 alone.
+        assert_eq!(gutter_places(&st, 1), vec![(0, GutterPlace::Row)]);
+        assert_eq!(gutter_places(&st, 2), vec![(1, GutterPlace::Row)]);
     }
 
     fn marked(from: (u32, u32), to: (u32, u32)) -> EditorDecoration {

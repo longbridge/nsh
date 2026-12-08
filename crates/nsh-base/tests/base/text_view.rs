@@ -2634,9 +2634,9 @@ fn AlignedImages() -> impl IntoElement {
 
 #[test]
 fn images_line_up_as_their_block_aligns() {
-    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
-        AlignedImages,
-    >()))
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AlignedImages>(),
+    ))
     .unwrap();
     app.wait_for("label:Start").unwrap();
     let x = |selector: &str| {
@@ -2752,5 +2752,226 @@ fn a_checked_tasks_style_stays_on_its_own_text() {
         let s = style(text);
         assert!(s.decoration.line_through, "{text} is not struck through");
         assert_eq!(s.color, done.color, "{text} is not muted");
+    }
+}
+
+mod narrow_updates {
+    //! A streamed reply leaves its footnotes as they were made, and a plain
+    //! `selectedText` is the selection the platform reported, read without
+    //! the document.
+
+    use std::{
+        cell::Cell,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use nsh_base::{
+        MarkdownOptions, TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi,
+        TextViewSelectionEvent, text_view,
+    };
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size,
+        platform::{Idiom, Os},
+        prelude::*,
+    };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{DragOptions, Headless};
+
+    thread_local! {
+        /// How many times the footnote's image was made.
+        static NOTE_RENDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The average time of a plain `selectedText` call and the text it
+    /// gave, measured by [`LargeSelectable`] on the engine's thread.
+    static PLAIN_CALL: Mutex<Option<(Duration, String)>> = Mutex::new(None);
+
+    /// A reply whose last paragraph grows by a word with each press, with
+    /// a footnote whose image counts the times it is made.
+    #[component]
+    fn StreamedWithNote() -> impl IntoElement {
+        let words = signal(0usize);
+        view()
+            .flex_1()
+            .on_press(move || words.update(|n| *n += 1))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let mut md = String::from(
+                            "[^n]: The note ![pic](https://example.com/n.png)\n\nIntro[^n] and",
+                        );
+                        for _ in 0..words.get() {
+                            md.push_str(" word");
+                        }
+                        Some(SharedString::from(md))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    })
+                    .render_image(
+                        |InContext(image, _): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            NOTE_RENDERS.set(NOTE_RENDERS.get() + 1);
+                            view()
+                                .test_id(&format!("image:{}", image.alt))
+                                .w(px(10.0))
+                                .h(px(10.0))
+                        },
+                    ),
+            )
+    }
+
+    /// Tokens appended to the body leave the footnotes alone: the view's
+    /// footnotes depend on the footnotes and the task count, not on every
+    /// block of the document.
+    #[test]
+    fn footnotes_are_not_made_again_for_tokens_outside_them() {
+        NOTE_RENDERS.set(0);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root_with::<StreamedWithNote>(|| ()));
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        let first = NOTE_RENDERS.get();
+        assert!(first >= 1, "the footnote's image was not made");
+        for _ in 0..8 {
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            core.commit();
+        }
+        assert_eq!(
+            NOTE_RENDERS.get(),
+            first,
+            "the footnotes were made again for tokens outside them"
+        );
+    }
+
+    /// A selectable view reporting, at each selection, whether its plain
+    /// `selectedText` (the default format and `plain` given) is the text
+    /// the event carries.
+    #[component]
+    fn PlainSelection() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let log = signal(String::new());
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                text_view()
+                    .component_ref(&doc_ref)
+                    .selectable(true)
+                    .markdown("# Title\n\nQuote **this** part, with a [link](https://x.y).")
+                    .on_selection_change(move |e: &TextViewSelectionEvent| {
+                        let (default, plain) = doc_ref
+                            .api::<TextViewApi>()
+                            .map(|r| {
+                                (
+                                    r.selected_text(None),
+                                    r.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Plain,
+                                    ))),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let same = default == e.text.as_str() && plain == e.text.as_str();
+                        log.set(format!("{}|{same}", e.text));
+                    }),
+            )
+            .child(text(move || format!("Plain {}", log.get())))
+    }
+
+    #[test]
+    fn plain_selected_text_is_the_reported_selection() {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<PlainSelection>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Title").unwrap();
+        app.drag("Title", point(px(120.0), px(40.0)), DragOptions::default())
+            .unwrap();
+        let line = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Plain "))
+            .expect("the log")
+            .to_owned();
+        let (selected, same) = line.rsplit_once('|').expect("a selection was reported");
+        assert!(!selected.is_empty(), "nothing was selected: {line:?}");
+        assert_eq!(same, "true", "selectedText differs from {selected:?}");
+    }
+
+    /// A long selectable document whose first selection times plain
+    /// `selectedText` calls ([`PLAIN_CALL`]).
+    #[component]
+    fn LargeSelectable() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let mut md = String::from("# Title\n\n");
+        for n in 0..4000 {
+            md.push_str(&format!(
+                "Paragraph {n} with **bold**, `code` and a [link](https://example.com/{n}).\n\n"
+            ));
+        }
+        let md = SharedString::from(md);
+        view().flex_1().items_start().child(
+            text_view()
+                .component_ref(&doc_ref)
+                .selectable(true)
+                .markdown(move || Some(md.clone()))
+                .on_selection_change(move |e: &TextViewSelectionEvent| {
+                    if e.text.is_empty() || PLAIN_CALL.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let Some(api) = doc_ref.api::<TextViewApi>() else {
+                        return;
+                    };
+                    const CALLS: u32 = 10_000;
+                    let start = Instant::now();
+                    let mut text = String::new();
+                    for _ in 0..CALLS {
+                        text = std::hint::black_box(api.selected_text(None));
+                    }
+                    *PLAIN_CALL.lock().unwrap() = Some((start.elapsed() / CALLS, text));
+                }),
+        )
+    }
+
+    /// `cargo test --release -p nsh-base --test base bench_plain_selected_text
+    /// -- --ignored --nocapture`: a plain `selectedText` of a 4000-block
+    /// document costs a copy of the selection, not of the document.
+    #[test]
+    #[ignore]
+    fn bench_plain_selected_text() {
+        *PLAIN_CALL.lock().unwrap() = None;
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<LargeSelectable>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Title").unwrap();
+        app.drag("Title", point(px(200.0), px(60.0)), DragOptions::default())
+            .unwrap();
+        let (per_call, text) = PLAIN_CALL
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a selection was reported");
+        println!(
+            "plain selectedText of a 4000-block document: {:.3} µs per call ({} bytes selected)",
+            per_call.as_secs_f64() * 1e6,
+            text.len()
+        );
     }
 }

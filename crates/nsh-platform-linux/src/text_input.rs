@@ -1187,7 +1187,7 @@ pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
 }
 
 /// `Input`.
-pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
@@ -1202,7 +1202,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
-        crate::access::editor_replaced(view, &editor.widget());
+        crate::access::editor_replaced(surface, view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
         if focused {
@@ -1283,7 +1283,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
         *input.css.borrow_mut() = css;
     }
     *input.config.borrow_mut() = config.clone();
-    report_scroll(_surface, view, &input);
+    report_scroll(surface, view, &input);
     input.update_placeholder();
     let first = !input.configured.replace(true);
     if first && config.auto_focus {

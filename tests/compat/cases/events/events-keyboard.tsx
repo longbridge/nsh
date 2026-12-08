@@ -8,6 +8,7 @@ export default function KeyboardEvents() {
   const hear = (name: string) => route.update((items) => [...items, name]);
   const down = signal(0);
   const held = signal("none");
+  const cancelled = signal("none");
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
       <View onKeyDown={() => hear("outer-down")} onKeyUp={() => hear("outer-up")}>
@@ -22,6 +23,7 @@ export default function KeyboardEvents() {
           onKeyUp={(e) => {
             hear("target-up");
             held.set(`${e.timestamp - down()} ms`);
+            cancelled.set(String(e.cancelled));
           }}
         />
         <View
@@ -32,6 +34,7 @@ export default function KeyboardEvents() {
       </View>
       <Text>{`Key route: ${route().join(" ") || "none"}`}</Text>
       <Text>{`Key held: ${held()}`}</Text>
+      <Text>{`Key cancelled: ${cancelled()}`}</Text>
     </View>
   );
 }

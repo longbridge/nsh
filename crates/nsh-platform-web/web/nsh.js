@@ -623,6 +623,22 @@ function navigationIndex() {
   return Number.isInteger(index) && index >= 0 ? index : null;
 }
 
+/** How far back a traversal of the page's own may go from the entry at
+ * `from` (`delta` < 0) without leaving the document: no further than the
+ * document's first entry in the tab's history (`sameDocument` among the
+ * Navigation API's entries). A tab whose history is full drops the oldest
+ * entries a page pushed with no user action to make room for new ones, so
+ * the page can have fewer entries than it pushed. `delta` itself where the
+ * browser has no Navigation API. */
+function stepWithinDocument(delta, from) {
+  const navigation = globalThis.navigation;
+  if (delta >= 0 || from == null || typeof navigation?.entries !== "function") return delta;
+  const entries = navigation.entries();
+  let first = Math.min(from, entries.length - 1);
+  while (first > 0 && entries[first - 1]?.sameDocument) first--;
+  return Math.max(delta, first - from);
+}
+
 /** The offset of local time at `ms` (since the epoch) in seconds east of UTC. */
 function localOffset(ms) {
   return 0 - new Date(ms).getTimezoneOffset() * 60;
@@ -2401,6 +2417,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.relating = null;
     root._id = ROOT_ID;
     root._kind = "root";
     root._events = new Set();
@@ -3009,6 +3026,13 @@ class Player {
     return `${this.classPrefix}v${id}`;
   }
 
+  relationId(source, id) {
+    const target = this.view(id);
+    if (target) return target.id || (target.id = this.domId(id));
+    (this.relating ??= new Set()).add(source);
+    return "";
+  }
+
   /** The views that name others (`aria-activedescendant`,
    * `aria-controls`, `aria-describedby`) point at them by DOM id, after
    * the batch made them: a row may be made after the field naming it. A
@@ -3019,20 +3043,26 @@ class Player {
     const pending = this.relating;
     this.relating = null;
     for (const el of pending) {
-      if (el.isConnected === false) continue;
+      // Skip deleted views, not detached-but-live ones (e.g. a closed overlay):
+      // clearing or updating their attributes while detached keeps them in sync
+      // when they are re-inserted without a new ViewProps.
+      if (el._id != null && this.view(el._id) !== el) continue;
       const p = el._props ?? {};
       // The element that keeps the focus: an input's field.
       const focused = el._field ?? el;
-      for (const [name, id] of [
+      for (const [name, target] of [
         ["aria-activedescendant", p.activeDescendant],
         ["aria-controls", p.controls],
         ["aria-describedby", p.describedBy],
       ]) {
         if (focused !== el) el.removeAttribute(name);
-        const target = id == null ? null : this.view(id);
-        if (target && !target.id) target.id = this.domId(id);
-        if (id != null && !target) (this.relating ??= new Set()).add(el);
-        const ids = [target?.id, name === "aria-describedby" && this.valueNode(el)?.id].filter(Boolean);
+        const ids = Array.isArray(target)
+          ? target.map(id => this.relationId(el, id)).filter(Boolean)
+          : target == null ? [] : [this.relationId(el, target)].filter(Boolean);
+        if (name === "aria-describedby") {
+          const valueId = this.valueNode(el)?.id;
+          if (valueId) ids.push(valueId);
+        }
         if (ids.length) focused.setAttribute(name, ids.join(" "));
         else focused.removeAttribute(name);
       }
@@ -7593,11 +7623,21 @@ class Player {
   }
 
   /** A traversal of the player's own (`watchLeaving` tells its `navigate`
-   * from the user's). */
+   * from the user's). One the browser dropped the page's entries for stops
+   * at the page's first (`stepWithinDocument`), and that entry takes the
+   * place of the one it was for once it lands (`popState`). */
   goOwn(delta) {
+    const step = stepWithinDocument(delta, this.ownIndex());
+    if (step !== delta) this.shortStep = true;
+    if (!step) {
+      // Already at the page's first entry: `history.go(0)` would reload
+      // the page. It lands where it is.
+      setTimeout(() => this.popState({ state: history.state }), 0);
+      return;
+    }
     // With the API's entries unavailable no `navigate` comes either.
-    if (navigationIndex() != null) this.ownSteps?.push(delta);
-    history.go(delta);
+    if (navigationIndex() != null) this.ownSteps?.push(step);
+    history.go(step);
   }
 
   /** Goes `delta` entries through the history, its `popstate` ignored;
@@ -8037,6 +8077,13 @@ class Player {
         this.ignoredPops++;
         this.goOwn(delta);
         return;
+      }
+      if (this.shortStep) {
+        // It stopped short of the entry it was for (`goOwn`): the entry it
+        // landed on becomes that one, with its depth and address.
+        this.shortStep = false;
+        const index = this.historyIndex;
+        history.replaceState(this.historyState(this.historyDepths[index] ?? 0), "", this.historyUrls[index]);
       }
       // A traversal of the player's own landed: the address waiting for it
       // goes to the entry, or the core takes the entry's (the app did not

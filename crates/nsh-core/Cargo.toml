@@ -85,6 +85,8 @@ websocket = [
 # dictionary out of its main module. Only the web runtime turns it on;
 # without it every target, wasm32 included, links the decoder.
 woff-gate = []
+# The stock TSX page always lays out in CSS pixels. Other hosts can supply a cell grid.
+web-page-layout = []
 # App self-updates (`nsh/updater`, on nsh-updater). Without it a check finds
 # nothing and downloads, installs and package restarts reject.
 updater = ["dep:nsh-updater"]
@@ -121,6 +123,7 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",

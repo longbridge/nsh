@@ -138,7 +138,8 @@ is emitted whether or not the app listens; an event with no handler is dropped b
 
 Revisions (`Signal<u64>` in `Ed`) keep a change to the parts that depend on it: `text_rev` (the text or its layout),
 `hl_rev` (highlighting progressed), `sel_rev` (selections), `marks_rev` (diagnostics, decorations, matches),
-`composition_rev` (what an input method composes). `composing` holds where a composition shows; each row and mark
+`current_match_rev` (the search's current match after a caret move, read by the matches' layer alone, so a move
+does not lay out every row in view again), `composition_rev` (what an input method composes). `composing` holds where a composition shows; each row and mark
 painter reads that, so a composing keystroke recomputes only the composing row's content. The state
 itself lives in an `Rc<RefCell<State>>` outside the reactive graph.
 
@@ -362,11 +363,15 @@ the linter has not answered yet. A diagnostic underlines its text with a 1 point
 Kit draws it: the spans are cut at its bounds and carry the most serious severity over them (`SpanTags`), so the text
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
-bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text, its `fontFamily` / `fontSize` the font
+bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
 the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
-classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations by two
-binary searches over the marks (sorted by start): those starting from the longest mark's length before the row
-(`decoration_reach`) up to its end, so thousands of short ones (semantic tokens) cost a row only its own.
+classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
+buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
+marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before
+those (`decoration_reach`, their indexes, carried through edits with the marks) one by one, so thousands of short
+ones (semantic tokens) cost a row only its own, and a whole-file mark does not make every row look through them all,
+as one reach of the longest mark's length would.
 
 A decoration's `gutter` and `overviewRuler` marks follow GPUI Kit's gutter and overview ruler decorations (#3704) on
 the decorations NSH already has, as Monaco puts both on one decoration: one list keeps one place for a range and its
@@ -403,8 +408,8 @@ the text. Ranges over a line break, empty ones and ones overlapping an earlier l
 A diagnostic is LSP's `Diagnostic` with names for its enums: `codeDescription` and `relatedInformation` are data the
 hover hands back (related ranges as the app gave them, as they may be in other documents), and `tags` style its text.
 A tagged diagnostic's text is cut into spans as a decoration's is, in the same pass of `State::row_content`: the row
-finds the tagged diagnostics over it by the same two binary searches (`app_highlight::near`, with `tag_reach`, the
-longest tagged diagnostic's length, kept with the marks), and each span carries the union of their tags
+finds the tagged diagnostics over it by the same lookup (`app_highlight::near`, with `tag_reach`, the long
+diagnostics' indexes, kept with the marks), and each span carries the union of their tags
 (`SpanTags`). The view gives an `unnecessary` span `muted-foreground` and a `deprecated` one a line through, then the
 `unnecessaryText` / `deprecatedText` parts' classes and styles and the span's decorations' over them: one text run
 per span, no view per diagnostic. A hint with a tag draws no mark under it, as language clients show such hints in

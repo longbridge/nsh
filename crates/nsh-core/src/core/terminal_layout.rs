@@ -135,8 +135,15 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    /// The stock browser page always supplies a pixel surface, including when it mounts `Terminal`.
+    pub(super) const SUPPORTED: bool =
+        !cfg!(all(target_arch = "wasm32", feature = "web-page-layout"));
+
     /// The grid of `cell`, if its sides are finite and above 0.
     pub(crate) fn new(cell: crate::Size<crate::Points>) -> Option<Grid> {
+        if !Self::SUPPORTED {
+            return None;
+        }
         let (width, height) = (cell.width.0, cell.height.0);
         (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0).then_some(Grid {
             width,

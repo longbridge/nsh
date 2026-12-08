@@ -329,6 +329,28 @@ the window's content behind it. The classes `glass`, `glass-clear` and `glass-no
 `"clear"`, `"none"`). Leave the panel's background transparent or lightly translucent: an opaque fill is drawn over
 the glass and hides it.
 
+Add `interactive` after the material (`"regular interactive"`, `"clear interactive"`) to let the glass react to
+presses on macOS 27 and later: it swells and its highlight follows the pointer. Interactive glass clips its content
+to the glass shape even with `overflow: "visible"`. Elsewhere it is the plain material. In Rust, pass
+`GlassEffect::Regular.interactive()`.
+
+```tsx tabs
+<View onPress={onAction} style={{ height: 36, paddingHorizontal: 18, borderRadius: 18, backdropFilter: "blur(20px)", glassEffect: "regular interactive" }}>
+  <Text>Share</Text>
+</View>
+```
+
+```rust tabs
+view()
+    .h(px(36.0))
+    .px(px(18.0))
+    .rounded(px(18.0))
+    .backdrop_blur(px(20.0))
+    .glass_effect(GlassEffect::Regular.interactive())
+    .on_press(on_action)
+    .child(text("Share"))
+```
+
 ```tsx
 <Sheet open={open()} onOpenChange={(e) => open.set(e.open)} popupClass="rounded-t-3xl glass backdrop-blur-xl p-6">
   <Text>Shared with 3 people</Text>

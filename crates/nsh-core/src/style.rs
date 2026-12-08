@@ -763,6 +763,8 @@ pub struct ViewStyle {
     pub glass_effect: GlassEffect,
     /// `glassTintColor`: the tint of `glassEffect`'s native material.
     pub glass_tint_color: Option<Color>,
+    /// `glassEffect`'s `interactive`: lets the native material react to presses.
+    pub glass_interactive: bool,
     /// The macOS backdrop from `macos={{ backdrop }}`, projected at mount time.
     pub macos_backdrop: Option<MacOsBackdrop>,
     /// The Windows backdrop from `windows={{ backdrop }}`, projected at
@@ -1000,7 +1002,8 @@ impl std::fmt::Display for ObjectPosition {
 }
 
 /// CSS OpenType feature settings, interned so text styles stay cheap to copy
-/// and hash. The empty list (`normal`) resets inherited settings.
+/// and hash. The empty list (`normal`) resets inherited settings. Tag lookup,
+/// effective features and CSS serialization are backend SPI, not app API.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FontFeatureSettings(u32);
 
@@ -1174,6 +1177,7 @@ impl FontFeatureSettings {
     }
 
     /// The explicit value for a tag, if set (without applying `fontVariant`).
+    #[doc(hidden)]
     pub fn get(self, tag: [u8; 4]) -> Option<u32> {
         let entries = self.entries();
         entries
@@ -1183,6 +1187,7 @@ impl FontFeatureSettings {
     }
 
     /// Effective OpenType tags and values, with explicit settings overriding variants.
+    #[doc(hidden)]
     pub fn effective(self, variant: FontVariant) -> impl Iterator<Item = ([u8; 4], u32)> {
         let entries = self.entries();
         variant
@@ -1198,6 +1203,7 @@ impl FontFeatureSettings {
     }
 
     /// Canonical CSS representation, including explicit zero values.
+    #[doc(hidden)]
     pub fn css(self) -> &'static str {
         if self.0 == 0 {
             return "normal";
@@ -1333,6 +1339,7 @@ impl ViewStyle {
         backdrop_material: BackdropMaterial::UltraThin,
         glass_effect: GlassEffect::None,
         glass_tint_color: None,
+        glass_interactive: false,
         macos_backdrop: None,
         windows_backdrop: None,
         outline: Outline::NONE,
@@ -2119,7 +2126,7 @@ style_keys! {
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
-    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to.",
+    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on macOS 27 and later (it swells and highlights under the pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
@@ -2376,7 +2383,7 @@ pub enum PropertyValue {
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
     /// `glassEffect`.
-    GlassEffect(GlassEffect),
+    GlassEffect(crate::Glass),
     /// `mixBlendMode`.
     BlendMode(BlendMode),
     /// `cursor`.
@@ -2507,7 +2514,7 @@ impl std::hash::Hash for PropertyValue {
             V::Gradients(l) => l.len().hash(state),
             V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
             V::Filters(l) => l.len().hash(state),
-            V::GlassEffect(g) => discriminant(g).hash(state),
+            V::GlassEffect(g) => (discriminant(&g.effect), g.interactive).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
             V::Cursor(c) => discriminant(c).hash(state),
             V::TransitionProps(p) => p.0.hash(state),
@@ -3829,8 +3836,8 @@ impl StyleKey {
                     .collect(),
             }),
             K::GlassEffect => PropertyValue::GlassEffect(match keyword(value)? {
-                None => GlassEffect::None,
-                Some(s) => GlassEffect::parse(s).ok_or(StyleError::InvalidValue)?,
+                None => crate::Glass::default(),
+                Some(s) => crate::Glass::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
             K::MixBlendMode => PropertyValue::BlendMode(match keyword(value)? {
                 None => BlendMode::Normal,
@@ -4513,7 +4520,10 @@ impl Style {
                 let list = list.iter().map(|(f, _)| *f).collect();
                 self.edit_effects(|e| e.backdrop_filters = list);
             }
-            (K::GlassEffect, V::GlassEffect(v)) => self.view.glass_effect = *v,
+            (K::GlassEffect, V::GlassEffect(v)) => {
+                self.view.glass_effect = v.effect;
+                self.view.glass_interactive = v.interactive;
+            }
             (K::MixBlendMode, V::BlendMode(v)) => self.view.blend_mode = *v,
             (K::OutlineWidth, V::Points(width)) => {
                 self.pending.outline_width = *width;
@@ -6077,6 +6087,41 @@ mod tests {
             s.set("glassEffect", StyleValue::Number(1.0)),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn glass_effect_interactive_parses_and_resets() {
+        let mut s = Style::default();
+        assert!(!s.view.glass_interactive);
+        s.set("glassEffect", StyleValue::Str("regular interactive"))
+            .unwrap();
+        assert_eq!(s.view.glass_effect, GlassEffect::Regular);
+        assert!(s.view.glass_interactive);
+        s.set("glassEffect", StyleValue::Str("clear  interactive"))
+            .unwrap();
+        assert_eq!(s.view.glass_effect, GlassEffect::Clear);
+        assert!(s.view.glass_interactive);
+        // The plain material, `none` and null all turn it off.
+        s.set("glassEffect", StyleValue::Str("clear")).unwrap();
+        assert!(!s.view.glass_interactive);
+        s.set("glassEffect", StyleValue::Str("regular interactive"))
+            .unwrap();
+        s.set("glassEffect", StyleValue::Null).unwrap();
+        assert_eq!(s.view.glass_effect, GlassEffect::None);
+        assert!(!s.view.glass_interactive);
+        for bad in [
+            "none interactive",
+            "interactive",
+            "interactive regular",
+            "regular interactive interactive",
+            "regular pressed",
+        ] {
+            assert_eq!(
+                s.set("glassEffect", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

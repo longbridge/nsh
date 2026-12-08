@@ -429,11 +429,8 @@ impl Term {
     }
 
     fn paste(&self, text: &str) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        match self.emu.borrow().modes().bracketed_paste {
-            true => self.send(&format!("\x1b[200~{text}\x1b[201~")),
-            false => self.send(&text),
-        }
+        let bracketed = self.emu.borrow().modes().bracketed_paste;
+        self.send(&keys::encode_paste(text, bracketed));
     }
 
     fn bind_keys(&self) {

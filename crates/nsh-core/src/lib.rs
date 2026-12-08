@@ -130,7 +130,7 @@ pub use crate::{
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
-        GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
+        Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
         MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
         Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
         compose_color_matrices,

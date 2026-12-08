@@ -99,6 +99,36 @@ pub(crate) struct InputIvars {
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// A change of the text area's width that its text is not laid out
+    /// for yet ([`Area::will_resize`]).
+    resize: Cell<Option<Resize>>,
+    /// How deep the text area's `setFrame:` / `setBounds:` calls are nested:
+    /// UIKit's `setFrame:` sets the bounds too.
+    resizing: Cell<u32>,
+}
+
+/// A change of a text area's width that its text is not laid out for yet,
+/// with what its viewport showed ([`Area::will_resize`]).
+#[derive(Clone, Copy)]
+struct Resize {
+    /// What the viewport showed: `None` at the top of the text.
+    anchor: Option<ScrollAnchor>,
+    /// The text's length and its selection then: an edit or a selection
+    /// since moves what the viewport shows (UIKit scrolls to the caret).
+    text: (usize, Option<(u32, u32)>),
+}
+
+/// A character of a text area's text and where its line was in the
+/// viewport, which a change of the area's width keeps
+/// ([`Area::will_resize`]).
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    /// The character, in UTF-16 units from the start of the text.
+    index: isize,
+    /// How far below the viewport's top its line was.
+    below_top: CGFloat,
+    /// The character is at the caret, which stays in the viewport.
+    caret: bool,
 }
 
 impl Default for InputIvars {
@@ -128,6 +158,8 @@ impl Default for InputIvars {
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
             focus_when_shown: Cell::new(false),
+            resize: Cell::new(None),
+            resizing: Cell::new(0),
         }
     }
 }
@@ -365,6 +397,295 @@ impl Area {
         }
         if let Some(target) = self.ivars().target.borrow().load() {
             target.input_scrolled(self.as_ref());
+        }
+    }
+
+    /// Before the view's frame or bounds change (`width_changes`: their
+    /// width). A TextKit 2 text view (UIKit's default, which NSH keeps)
+    /// scrolls back to its first line whenever its text container takes a
+    /// new width, focused or not: a text area that narrows or widens as an
+    /// app lays it out (a button showing beside it, the keyboard's layout
+    /// animation, a rotation) would leave the user at the top of a long
+    /// text. What the viewport shows is anchored first, and kept once the
+    /// container has the new width ([`Area::did_resize`],
+    /// [`Area::laid_out`]).
+    fn will_resize(&self, width_changes: bool) {
+        let ivars = self.ivars();
+        // A sink holds only part of an editor's text, which the editor
+        // scrolls itself.
+        if width_changes
+            && !ivars.sink.get()
+            && ivars.resize.get().is_none_or(|r| self.moved_since(r))
+        {
+            ivars.resize.set(Some(self.anchored()));
+        }
+        ivars.resizing.set(ivars.resizing.get() + 1);
+    }
+
+    /// After the view's frame or bounds changed (`width_changed`: their
+    /// width). The outermost call keeps what the viewport showed once the
+    /// container has the new width: UIKit's `setFrame:` sets the bounds
+    /// too, and the text view scrolls back once that inner call returned.
+    ///
+    /// When the change is part of a UIKit animation, the text view resizes
+    /// its container only as a view animation completes, and either kind's
+    /// completion scrolls to an offset of the text view's own, with no
+    /// layout after it: these calls keep the anchor too while it is held
+    /// ([`Area::laid_out`]). A scroll the user makes meanwhile, an edit or
+    /// a new selection is what the viewport shows now, and anchored again;
+    /// at the old width still while the container waits.
+    fn did_resize(&self, width_changed: bool) {
+        let ivars = self.ivars();
+        if ivars.resizing.get() == 1
+            && let Some(resize) = ivars.resize.get()
+        {
+            if self.text_fits_width() && (width_changed || !self.moved_since(resize)) {
+                if let Some(anchor) = resize.anchor {
+                    // Still nested: the scroll this makes sets the bounds
+                    // again.
+                    self.restore_scroll(anchor);
+                }
+                // A layout lets the anchor go, and none follows an
+                // animation's completion on its own.
+                self.setNeedsLayout();
+            } else if !width_changed {
+                ivars.resize.set(Some(self.anchored()));
+            }
+        }
+        ivars.resizing.set(ivars.resizing.get() - 1);
+    }
+
+    /// After the view laid out: the anchor is kept once more, and let go
+    /// unless an animation of the view's frame, whose completion scrolls
+    /// once more, is still to end. A scroll of the user's, an edit or a new
+    /// selection meanwhile is what the viewport shows now: the text view's
+    /// own (UIKit scrolls to an edit's caret), and anchored again while that
+    /// completion is to come.
+    fn laid_out(&self) {
+        let ivars = self.ivars();
+        let Some(resize) = ivars.resize.get() else {
+            return;
+        };
+        if ivars.resizing.get() > 0 || !self.text_fits_width() {
+            return;
+        }
+        let animates = self.animates_frame();
+        if self.moved_since(resize) {
+            ivars.resize.set(animates.then(|| self.anchored()));
+            return;
+        }
+        if let Some(anchor) = resize.anchor {
+            self.restore_scroll(anchor);
+        }
+        if !animates {
+            ivars.resize.set(None);
+        }
+    }
+
+    /// What the viewport shows now, as a change of width keeps it.
+    fn anchored(&self) -> Resize {
+        Resize {
+            anchor: self.scroll_anchor(),
+            text: self.text_state(),
+        }
+    }
+
+    /// Whether what the viewport shows moved since `resize` anchored it,
+    /// other than by UIKit's layout: the user scrolls, or the text or its
+    /// selection changed (an edit, which UIKit scrolls to; the app's value
+    /// or selection).
+    fn moved_since(&self, resize: Resize) -> bool {
+        self.isTracking() || self.isDecelerating() || self.text_state() != resize.text
+    }
+
+    /// The text's length and the selection.
+    fn text_state(&self) -> (usize, Option<(u32, u32)>) {
+        (self.textStorage().length(), selection(self.as_ref()))
+    }
+
+    /// Whether a UIKit animation moves or resizes the view (its layer's
+    /// geometry animations, which it keeps until their completion ran).
+    fn animates_frame(&self) -> bool {
+        self.layer().animationKeys().is_some_and(|keys| {
+            keys.iter().any(|key| {
+                let key = key.to_string();
+                key.starts_with("bounds") || key.starts_with("position")
+            })
+        })
+    }
+
+    /// Whether the text container has the view's width, as it follows it
+    /// (`widthTracksTextView`, which NSH keeps).
+    fn text_fits_width(&self) -> bool {
+        let inset = self.textContainerInset();
+        let width = self.bounds().size.width - inset.left - inset.right;
+        (self.textContainer().size().width - width).abs() < 0.5
+    }
+
+    /// What the viewport shows: the caret if its middle is in view (a caret
+    /// UIKit scrolled to the bottom edge reaches below the text's end), else
+    /// the first character of the top line; `None` at the top of the text,
+    /// which a change of width keeps on its own.
+    fn scroll_anchor(&self) -> Option<ScrollAnchor> {
+        if self.text().length() == 0 {
+            return None;
+        }
+        let inset = self.adjustedContentInset();
+        let top = self.contentOffset().y + inset.top;
+        if top <= 0.5 {
+            return None;
+        }
+        let height = self.bounds().size.height - inset.top - inset.bottom;
+        // SAFETY: UITextView adopts UITextInput; `nshCaretRectForPosition:`
+        // is the caret's rect even when it is not drawn.
+        unsafe {
+            let begin: Retained<AnyObject> = msg_send![self, beginningOfDocument];
+            let range: Option<Retained<AnyObject>> = msg_send![self, selectedTextRange];
+            if let Some(range) = range {
+                let end: Retained<AnyObject> = msg_send![&range, end];
+                let caret: CGRect = msg_send![self, nshCaretRectForPosition: &*end];
+                let middle = caret.origin.y + caret.size.height / 2.0;
+                if middle >= top && middle <= top + height {
+                    let index: isize =
+                        msg_send![self, offsetFromPosition: &*begin, toPosition: &*end];
+                    return Some(ScrollAnchor {
+                        index,
+                        below_top: caret.origin.y - top,
+                        caret: true,
+                    });
+                }
+            }
+            let point = CGPoint::new(
+                self.textContainerInset().left + self.textContainer().lineFragmentPadding(),
+                top + 1.0,
+            );
+            let first: Option<Retained<AnyObject>> = msg_send![self, closestPositionToPoint: point];
+            let first = first?;
+            let rect: CGRect = msg_send![self, nshCaretRectForPosition: &*first];
+            let index: isize = msg_send![self, offsetFromPosition: &*begin, toPosition: &*first];
+            Some(ScrollAnchor {
+                index,
+                below_top: rect.origin.y - top,
+                caret: false,
+            })
+        }
+    }
+
+    /// Scrolls `anchor`'s line back to where it was in the viewport, within
+    /// what the text can scroll; the caret stays in view.
+    ///
+    /// After a change of width, TextKit 2 has laid out only the lines at the
+    /// top, and the content's height covers only them: a line beyond is
+    /// where TextKit 2 estimates it, and moves as the text before it is laid
+    /// out, which a scroll does a viewport at a time. The text is laid out
+    /// up to the anchor first, so its line stays where it is, and the
+    /// viewport's layout sets the content's height from it.
+    fn restore_scroll(&self, anchor: ScrollAnchor) {
+        self.lay_out_text_to(anchor.index);
+        self.lay_out_viewport();
+        let Some(offset) = self.anchor_offset(anchor) else {
+            return;
+        };
+        if (offset.y - self.contentOffset().y).abs() < 0.5 {
+            return;
+        }
+        // Not animated by a UIKit animation the resize may be part of.
+        let scroll = block2::RcBlock::new(|| self.setContentOffset_animated(offset, false));
+        UIView::performWithoutAnimation(&scroll, self.mtm());
+    }
+
+    /// The offset that shows `anchor`'s line where it was in the viewport,
+    /// within what the text can scroll; `None` once the text is shorter
+    /// than the anchor's character.
+    fn anchor_offset(&self, anchor: ScrollAnchor) -> Option<CGPoint> {
+        // SAFETY: as in `scroll_anchor`.
+        let rect: CGRect = unsafe {
+            let begin: Retained<AnyObject> = msg_send![self, beginningOfDocument];
+            let at: Option<Retained<AnyObject>> =
+                msg_send![self, positionFromPosition: &*begin, offset: anchor.index];
+            let at = at?;
+            msg_send![self, nshCaretRectForPosition: &*at]
+        };
+        let inset = self.adjustedContentInset();
+        let size = self.bounds().size;
+        let below_top = match anchor.caret {
+            true => {
+                let height = size.height - inset.top - inset.bottom;
+                anchor
+                    .below_top
+                    .clamp(0.0, (height - rect.size.height).max(0.0))
+            }
+            false => anchor.below_top,
+        };
+        let lowest = -inset.top;
+        let highest = (self.contentSize().height + inset.bottom - size.height).max(lowest);
+        Some(CGPoint::new(
+            self.contentOffset().x,
+            (rect.origin.y - below_top - inset.top).clamp(lowest, highest),
+        ))
+    }
+
+    /// Lays TextKit 2's text out from its start to the character at
+    /// `index`. A text view that went back to TextKit 1 lays its text out
+    /// whole.
+    fn lay_out_text_to(&self, index: isize) {
+        // SAFETY: `textLayoutManager` is checked for first (iOS 16), and is
+        // `nil` in TextKit 1; its content manager's
+        // `locationFromLocation:withOffset:` is `nil` beyond the text, and
+        // `NSTextRange`'s initializer `nil` for locations out of order.
+        unsafe {
+            let known: bool = msg_send![self, respondsToSelector: sel!(textLayoutManager)];
+            if !known {
+                return;
+            }
+            let manager: Option<Retained<AnyObject>> = msg_send![self, textLayoutManager];
+            let Some(manager) = manager else {
+                return;
+            };
+            let content: Option<Retained<AnyObject>> = msg_send![&manager, textContentManager];
+            let Some(content) = content else {
+                return;
+            };
+            let document: Retained<AnyObject> = msg_send![&manager, documentRange];
+            let start: Retained<AnyObject> = msg_send![&document, location];
+            let at: Option<Retained<AnyObject>> =
+                msg_send![&content, locationFromLocation: &*start, withOffset: index];
+            let Some(at) = at else {
+                return;
+            };
+            let Some(class) = AnyClass::get(c"NSTextRange") else {
+                return;
+            };
+            let range: Allocated<AnyObject> = msg_send![class, alloc];
+            let range: Option<Retained<AnyObject>> =
+                msg_send![range, initWithLocation: &*start, endLocation: &*at];
+            let Some(range) = range else {
+                return;
+            };
+            let _: () = msg_send![&manager, ensureLayoutForRange: &*range];
+        }
+    }
+
+    /// Lays the text out in the viewport where it is now, as the text
+    /// view's next layout would, which sets the content's height from it:
+    /// TextKit 2 (iOS 16), whose `textLayoutManager` is `nil` in a text view
+    /// that went back to TextKit 1, which lays its text out whole.
+    fn lay_out_viewport(&self) {
+        // SAFETY: `textLayoutManager` is checked for first (iOS 16), and is
+        // `nil` in TextKit 1; `layoutViewport` calls back the text view,
+        // its viewport layout controller's delegate, which places the
+        // fragments and sets its content size.
+        unsafe {
+            let known: bool = msg_send![self, respondsToSelector: sel!(textLayoutManager)];
+            if !known {
+                return;
+            }
+            let manager: Option<Retained<AnyObject>> = msg_send![self, textLayoutManager];
+            let Some(manager) = manager else {
+                return;
+            };
+            let viewport: Retained<AnyObject> = msg_send![&manager, textViewportLayoutController];
+            let _: () = msg_send![&viewport, layoutViewport];
         }
     }
 
@@ -636,7 +957,31 @@ define_class!(
         fn layout_subviews(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            self.laid_out();
             self.scroll_changed();
+        }
+
+        /// A change of width keeps what the viewport shows
+        /// ([`Area::will_resize`]); the input's autoresizing sets the frame
+        /// as its container resizes.
+        #[unsafe(method(setFrame:))]
+        fn set_frame(&self, frame: CGRect) {
+            let changes = (frame.size.width - self.frame().size.width).abs() > 0.5;
+            self.will_resize(changes);
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), setFrame: frame] };
+            self.did_resize(changes);
+        }
+
+        /// Also called by every scroll: a comparison of widths only, unless
+        /// a change of width waits for the text's layout.
+        #[unsafe(method(setBounds:))]
+        fn set_bounds(&self, bounds: CGRect) {
+            let changes = (bounds.size.width - self.bounds().size.width).abs() > 0.5;
+            self.will_resize(changes);
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
+            self.did_resize(changes);
         }
 
         #[unsafe(method(deleteBackward))]
@@ -1846,7 +2191,14 @@ impl Input {
             view.contentOffset().x,
             (y.0 as CGFloat).clamp(-inset.top, max),
         );
+        // A change of width the text is not laid out for yet keeps where
+        // the app scrolls to; an animated scroll goes through offsets it
+        // would take back.
+        let resizing = view.ivars().resize.take().is_some();
         view.setContentOffset_animated(offset, animated);
+        if resizing && !animated {
+            view.ivars().resize.set(Some(view.anchored()));
+        }
     }
 
     /// The input accessory view this input names, if mounted.

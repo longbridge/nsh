@@ -23,10 +23,12 @@ signed packages, hardening and VM limits are the native hosts' (`sandbox.md`).
 
 | Artifact | Feature | Purpose |
 |---|---|---|
-| `nsh-browser.wasm` | `browser,linkable` | What `nsh package` links each published TSX app's runtime from; never served as it is |
+| `nsh-browser.wasm` | `published-page` | What `nsh package` links each published TSX app's runtime from; never served as it is |
 | `play/nsh.wasm` | `browser` (the default) | The website's demos: every part |
 | `nsh-dev.wasm` | `dev` | The development host: hot updates, `nsh test --target web` |
 | `nsh-playground.wasm` | `compiler` | The playground: also compiles TSX in the page |
+
+The stock `published-page` runtime lays out its surface in CSS pixels. Its main module leaves out the TUI cell-layout algorithm. The `Terminal` component uses the same web views and text as the rest of the page. A custom Rust runtime can still supply a cell grid to its own core.
 
 Without `browser-core` the module runs a Rust app only (`nsh_start_rust`, `rust_app!`).
 
@@ -175,7 +177,7 @@ The standard module `zlib` links zstd's C library, so the build needs a clang th
 `Dev`): `runtime/web/nsh-browser.wasm`, `nsh-dev.wasm`, `browser/` and `nsh.js` in the distribution (`cargo xtask dist` puts them there);
 in a checkout it builds `nsh-platform-web` with `--profile web --target wasm32-unknown-unknown` whatever its own
 profile (a debug build is several times larger and slower; `AR_wasm32_unknown_unknown` defaults to `llvm-ar`), with
-`--no-default-features --features browser` for the published one and `--no-default-features --features dev` for the development host's, copies the result to `nsh-browser.wasm` / `nsh-dev.wasm` next to it (both
+`--no-default-features --features published-page` for the published one and `--no-default-features --features dev` for the development host's, copies the result to `nsh-browser.wasm` / `nsh-dev.wasm` next to it (both
 build to the same file) and takes `nsh.js` from the crate.
 
 - **`nsh package --target web`** writes a static site. Every file but `index.html` and `manifest.webmanifest` is

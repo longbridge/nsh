@@ -1158,6 +1158,99 @@ test("a combo box's field names its highlighted row and its list by DOM id", () 
   assert.equal(field.attrs.get("aria-expanded"), "false");
 });
 
+test("Projects and Docs each control just their direct rows", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "tree-";
+  const make = (id, controls) => ({
+    id,
+    _props: { controls },
+    attrs: new Map(),
+    setAttribute(name, value) { this.attrs.set(name, value); },
+    removeAttribute(name) { this.attrs.delete(name); },
+  });
+  const projects = make("Projects", [4, 6]);
+  const design = make("Design");
+  const docs = make("Docs", 8);
+  const api = make("API");
+  const views = new Map([[2, projects], [4, design], [6, docs], [8, api]]);
+  player.view = (id) => views.get(id);
+  player.relating = new Set([projects, docs]);
+  player.linkRelations();
+  assert.equal(docs.attrs.get("aria-controls"), "API");
+  assert.equal(projects.attrs.get("aria-controls"), "Design Docs");
+});
+
+test("detached live controllers still clear and update aria-controls while deleted ones are skipped", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  const make = (id, extra = {}) => {
+    const attrs = new Map();
+    return {
+      _id: id,
+      id: "",
+      isConnected: true,
+      attrs,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+      ...extra,
+    };
+  };
+  const ctrl = make(4, { _props: { controls: [6, 8] } });
+  const design = make(6);
+  const docs = make(8);
+  const removed = make(10, { _props: { controls: [99] } });
+  const views = new Map([[4, ctrl], [6, design], [8, docs]]);
+  player.views = views;
+  player.view = (id) => views.get(id);
+
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.get("aria-controls"), "nsh-p1-v6 nsh-p1-v8");
+
+  // Overlay closes: controller is detached in the same batch its controls clear.
+  ctrl.isConnected = false;
+  ctrl._props = {};
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.has("aria-controls"), false);
+
+  // Updated while detached: attributes are ready when re-inserted.
+  ctrl._props = { controls: [8, 6] };
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.get("aria-controls"), "nsh-p1-v8 nsh-p1-v6");
+
+  // A deleted view is skipped and not re-queued when its target is absent.
+  player.relating = new Set([removed]);
+  player.linkRelations();
+  assert.equal(removed.attrs.has("aria-controls"), false);
+  assert.equal(player.relating, null);
+});
+
+test("reset clears pending relation links from the replaced app", () => {
+  const { player } = fakePlayer();
+  resettable(player);
+  const attrs = new Map();
+  const pending = {
+    _id: 4,
+    id: "",
+    isConnected: true,
+    _props: { controls: [99] },
+    attrs,
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  player.views.set(4, pending);
+  player.updateAria(pending);
+  player.linkRelations();
+  assert.equal(player.relating?.has(pending), true);
+
+  player.reset();
+  assert.equal(player.relating, null);
+});
+
 test("a field names the line describing it by DOM id, followed as it comes and goes", () => {
   const { player } = fakePlayer();
   player.classPrefix = "nsh-p1-";
@@ -5623,8 +5716,12 @@ test("a forward the app shows goes on from the entry the browser is at", () => {
  * the app's back depth; `calls` what reaches the history and the core. */
 /** `before`: the page's own state-less entries before the app's first (a
  * `#fragment` followed while the app loaded, the host page's `pushState`).
- * `navigation`: whether the browser has the Navigation API. */
-function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigation = true } = {}) {
+ * `earlier`: entries of another document before those (a page the tab was
+ * on before this one); a traversal onto one leaves the page (`left`).
+ * `navigation`: whether the browser has the Navigation API. `drop(i)`
+ * takes entry `i` out of the history, as a browser whose tab history is
+ * full does. */
+function historyPlayer(t, { href = "https://a.test/inbox", before = [], earlier = [], navigation = true } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls = [];
   const saved = {
@@ -5635,10 +5732,19 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     navigation: globalThis.navigation,
   };
   t.after(() => Object.assign(globalThis, saved));
-  const entries = [...before.map((url) => ({ state: null, url })), { state: null, url: href }];
+  const entries = [
+    ...earlier.map((url) => ({ state: null, url, other: true })),
+    ...before.map((url) => ({ state: null, url })),
+    { state: null, url: href },
+  ];
   globalThis.document = { baseURI: href };
   let at = entries.length - 1;
-  globalThis.navigation = navigation ? { get currentEntry() { return { index: at }; } } : undefined;
+  globalThis.navigation = navigation
+    ? {
+        get currentEntry() { return { index: at }; },
+        entries: () => entries.map((e, index) => ({ index, url: e.url, sameDocument: !e.other })),
+      }
+    : undefined;
   globalThis.location = { href, origin: "https://a.test" };
   globalThis.window = { addEventListener() {} };
   const land = () => {
@@ -5661,7 +5767,8 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     go(n) {
       calls.push(["go", n]);
       at += n;
-      land();
+      if (entries[at].other) calls.push(["left", entries[at].url]);
+      else land();
     },
   };
   const app = { depth: 0, lets: true };
@@ -5685,8 +5792,52 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     entries.push({ state: null, url });
     land();
   };
-  return { player, calls, app, user, type, entries: () => entries, at: () => at };
+  const drop = (i) => {
+    entries.splice(i, 1);
+    if (i < at) at--;
+  };
+  return { player, calls, app, user, type, drop, entries: () => entries, at: () => at };
 }
+
+test("the app's own back stops at the page's first entry when the browser dropped some of the page's entries", (t) => {
+  // A tab whose history is full drops the oldest entries a page pushed
+  // with no user action to make room: the page has fewer entries than the
+  // app's pages, and a back by their count would go past its first one.
+  const { player, calls, app, drop, entries, at } = historyPlayer(t, {
+    earlier: ["https://a.test/elsewhere", "https://a.test/elsewhere#2"],
+  });
+  app.depth = 3;
+  player.syncHistory();
+  drop(2);
+  drop(2);
+  calls.splice(0);
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), [["go", -1]]);
+  // The entry it lands on takes the place of the app's first.
+  assert.equal(at(), 2);
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.equal(player.historyIndex, 0);
+  assert.equal(player.historyDepth, 0);
+});
+
+test("the app's own back stays put when the browser kept only the current entry of the page's", (t) => {
+  const { player, calls, app, drop, entries, at } = historyPlayer(t, { earlier: ["https://a.test/elsewhere"] });
+  app.depth = 2;
+  player.syncHistory();
+  drop(1);
+  drop(1);
+  calls.splice(0);
+  app.depth = 0;
+  player.syncHistory();
+  t.mock.timers.tick(0);
+  // No traversal (`history.go(0)` would reload the page).
+  assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), []);
+  assert.equal(at(), 1);
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.equal(player.historyIndex, 0);
+  assert.equal(player.ignoredPops, 0);
+});
 
 test("an address the user types is an entry of the app's, and back and forward between such entries move the app (change)", (t) => {
   const { player, calls, user, type } = historyPlayer(t);

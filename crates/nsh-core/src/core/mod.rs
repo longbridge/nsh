@@ -1116,6 +1116,14 @@ impl Node {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
+        if self
+            .root
+            .as_ref()
+            .and_then(|r| r.overlay.as_deref())
+            .is_some_and(|s| s.closing)
+        {
+            events.set(EventKind::PressOutside, false);
+        }
         if self.overlay_watched != 0 {
             events.set(EventKind::Touch, true);
         }
@@ -1705,6 +1713,9 @@ pub struct Core<M: TextEngine> {
     /// with where it is in the scroll view's content and how far the
     /// transforms around it may move it (`cull.rs`).
     cull_scratch: Vec<(Key, f32, f32, f32, f32)>,
+    /// The walk of `Core::reclaimable`, kept for its buffer: it runs for
+    /// every made view far away on each scroll (`cull.rs`).
+    reclaim_scratch: Vec<Key>,
     /// The walk of `queue_overlays_in`, kept for its buffer.
     overlay_scratch: Vec<Key>,
     /// Raised by whatever may move a scroll view's content or change which
@@ -2227,6 +2238,7 @@ impl<M: TextEngine> Core<M> {
             cull_made: false,
             cells_framed: false,
             cull_scratch: Vec::new(),
+            reclaim_scratch: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
             cull_walking: false,
@@ -3095,18 +3107,21 @@ impl<M: TextEngine> Core<M> {
 
     /// Hands out up to `cells` of the overscan cells waiting to bind, one
     /// per list in turn (a nested list is not starved by its parent), each
-    /// list's nearest its leading edge first. What a list assigns now is
-    /// what waits: cells it left or whose items went are never handed out.
+    /// list's nearest its leading edge first. The lists served last wait
+    /// behind the others for the next call, so a budget smaller than the
+    /// busy lists still reaches each in turn. What a list assigns now is
+    /// what waits: cells it left or whose items went are never handed out,
+    /// and lists gone or with nothing waiting are dropped.
     pub fn take_paced_list_binds(&mut self, cells: usize, out: &mut Vec<ListBind>) {
         let mut left = cells;
         let mut lists = std::mem::take(&mut self.paced_lists);
         let mut one = std::mem::take(&mut self.paced_scratch);
         let start = out.len();
+        // The lists the last pass served and kept: the front of `lists`.
+        let mut served = 0;
         while left > 0 && !lists.is_empty() {
+            served = 0;
             lists.retain(|&id| {
-                if left == 0 {
-                    return true;
-                }
                 let Some(list) = self
                     .key(id)
                     .ok()
@@ -3114,6 +3129,9 @@ impl<M: TextEngine> Core<M> {
                 else {
                     return false;
                 };
+                if left == 0 {
+                    return list.has_paced();
+                }
                 one.clear();
                 left -= list.take_paced(1, &mut one);
                 if let Some((slot, index)) = one.pop() {
@@ -3125,9 +3143,13 @@ impl<M: TextEngine> Core<M> {
                         }),
                     }
                 }
-                list.has_paced()
+                let keep = list.has_paced();
+                served += usize::from(keep);
+                keep
             });
         }
+        // Those not reached this time go first next time.
+        lists.rotate_left(served);
         self.paced_lists = lists;
         self.paced_scratch = one;
     }
@@ -4277,6 +4299,13 @@ impl<M: TextEngine> Core<M> {
         if self.sync_quit_requests() {
             self.commit_round();
         }
+        // Settle relations after late culling, list parking, or overlay unmounts.
+        if !self.relators.is_empty() {
+            self.sync_relations();
+            if !self.queue.is_empty() {
+                self.flush_dirty();
+            }
+        }
         self.pair_shared_elements();
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
@@ -5231,7 +5260,9 @@ impl<M: TextEngine> Core<M> {
     /// Tells the layout what its grid takes from node `key`
     /// ([`Self::grid_role`]).
     fn sync_grid_role(&mut self, key: Key) {
-        if let Some(layout) = self.nodes[key as usize].layout {
+        if terminal_layout::Grid::SUPPORTED
+            && let Some(layout) = self.nodes[key as usize].layout
+        {
             let role = self.grid_role(key);
             if self.layout.set_role(layout, role) {
                 self.needs_layout = true;
@@ -7232,8 +7263,8 @@ impl<M: TextEngine> Core<M> {
                 self.set_relation(key, relations::Relation::ActiveDescendant, target);
                 return Ok(());
             }
-            Prop::Accessibility(AccessibilityProp::Controls(target)) => {
-                self.set_relation(key, relations::Relation::Controls, target);
+            Prop::Accessibility(AccessibilityProp::Controls(targets)) => {
+                self.set_controls(key, targets);
                 return Ok(());
             }
             Prop::Accessibility(AccessibilityProp::DescribedBy(target)) => {
@@ -8214,6 +8245,12 @@ impl<M: TextEngine> Core<M> {
                     && state.closing != closing
                 {
                     state.closing = closing;
+                    if self.nodes[key as usize]
+                        .events
+                        .contains(EventKind::PressOutside)
+                    {
+                        self.mark(key, dirty::EVENTS);
+                    }
                     self.dirty_overlay_listeners();
                 }
                 return Ok(());

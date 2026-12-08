@@ -222,6 +222,7 @@ shortcuts use `on_key` / `on_key_with`; text editing uses `Input`, and terminal 
 | `repeat` | An auto-repeat of a held key. |
 | `defaultPrevented` | The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observable as the DOM's `defaultPrevented` is, not a veto a listener casts. |
 | `timestamp` | When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran. `up.timestamp - down.timestamp` is how long the key was held, however late the events reach JS. A busy device can still tell a tap from a hold, such as a remote's OK held for options. It uses the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). Terminals, GPUI and synthetic input record no time: there it is when the host received the key, so a delay before that stays in it. |
+| `cancelled` | Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` when a system gesture or long-press took over the key, or `onBackCancelled`, while the window stayed active). Always `false` on `onKeyDown` and on platforms that do not report cancelled key releases. When `cancelled` is `true`, clear held state and skip the release action (do not treat it as a completed tap or hold). |
 
 On Linux, common media, volume and browser keys use UI Events names such as `"MediaPlayPause"`, `"AudioVolumeUp"` and
 `"BrowserBack"`.
