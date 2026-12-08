@@ -7,7 +7,7 @@
 use std::{
     cell::{Cell, RefCell},
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::BinaryHeap,
     time::Duration,
 };
 
@@ -16,24 +16,42 @@ use nsh_core::{
     js::host::HostInput,
     time::{Clock, Instant},
 };
+use rustc_hash::FxHashMap;
 
 use super::values::{Value, invoke};
 
-struct Timer {
+/// Stale heap entries tolerated before a compaction is considered: below
+/// this, skipping them on pop is cheaper than rebuilding the heap.
+pub(super) const MIN_STALE: usize = 64;
+
+/// Upper bound on a single timer delay so finite `f64` values like `1e308`
+/// cannot panic `Duration::from_secs_f64` or overflow `Instant`.
+pub(super) const MAX_DELAY: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+fn delay_from_ms(ms: f64) -> Duration {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Duration::ZERO;
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).map_or(MAX_DELAY, |d| d.min(MAX_DELAY))
+}
+
+pub(super) struct Timer {
     callback: Value,
     interval: Option<Duration>,
 }
 
 /// Deadlines live in a min-heap; cancelled timers leave stale entries
-/// that are skipped on pop.
+/// that are skipped on pop, and the heap is compacted once those
+/// outnumber the live timers well (an app cancelling far-off timers
+/// would otherwise grow it without bound).
 #[derive(Default)]
 pub(super) struct Timers {
     clock: RefCell<Clock>,
     /// `performance.now()`'s zero: the clock's time when the app started.
     origin: Cell<Option<Instant>>,
     next: Cell<u32>,
-    heap: RefCell<BinaryHeap<Reverse<(Instant, u32)>>>,
-    timers: RefCell<HashMap<u32, Timer>>,
+    pub(super) heap: RefCell<BinaryHeap<Reverse<(Instant, u32)>>>,
+    pub(super) timers: RefCell<FxHashMap<u32, Timer>>,
     next_frame: Cell<u32>,
     frames: RefCell<Vec<(u32, Value)>>,
 }
@@ -60,11 +78,7 @@ impl Timers {
             1003 => {
                 let callback = args.index(0)?;
                 let ms = args.index(1)?.as_number().unwrap_or(0.0);
-                let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                    ms / 1000.0
-                } else {
-                    0.0
-                });
+                let delay = delay_from_ms(ms);
                 let repeat = args.index(2)?.truthy();
                 let id = self.next.get().wrapping_add(1).max(1);
                 self.next.set(id);
@@ -82,7 +96,7 @@ impl Timers {
             }
             1004 => {
                 let id = args.index(0)?.as_number().unwrap_or(0.0) as u32;
-                self.timers.borrow_mut().remove(&id);
+                self.cancel(id);
                 Ok(Value(0))
             }
             1005 => {
@@ -98,6 +112,21 @@ impl Timers {
                 Ok(Value(0))
             }
             _ => Err(PropError("unknown timer operation".into())),
+        }
+    }
+
+    fn cancel(&self, id: u32) {
+        let mut timers = self.timers.borrow_mut();
+        if timers.remove(&id).is_none() {
+            return;
+        }
+        let mut heap = self.heap.borrow_mut();
+        // Each live timer has exactly one heap entry, so the rest are stale.
+        let stale = heap.len().saturating_sub(timers.len());
+        if stale > MIN_STALE && stale > 2 * timers.len() {
+            // The order is the entries' own `(deadline, id)`, so a rebuilt
+            // heap runs equal deadlines in the same order.
+            heap.retain(|Reverse((_, id))| timers.contains_key(id));
         }
     }
 
