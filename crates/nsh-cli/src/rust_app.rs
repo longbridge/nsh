@@ -5600,14 +5600,17 @@ struct Build<'a> {
 }
 
 /// Link arguments belong to the final cdylib, so apps' Android runtimes
-/// need the same 16 KB alignment as `nsh-platform-android`'s `build.rs`.
-const ANDROID_BUILD_RS: &str = r#"//! Android's shared runtime supports both 4 KB and 16 KB page sizes.
+/// need the same ones as `nsh-platform-android`'s `build.rs`: 16 KB
+/// alignment and packed relocations.
+const ANDROID_BUILD_RS: &str = r#"//! Android's shared runtime supports both 4 KB and 16 KB page sizes, and
+//! packs its dynamic relocations.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,common-page-size=16384");
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--pack-dyn-relocs=android");
     }
 }
 "#;
@@ -6509,6 +6512,31 @@ mod tests {
     use super::{
         AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write,
     };
+
+    /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
+    /// generated Android build script passes the same cdylib link arguments
+    /// as `nsh-platform-android`'s, packed relocations among them.
+    #[test]
+    fn android_runtimes_link_as_nsh_s_own() {
+        let link_args = |script: &str| -> Vec<String> {
+            script
+                .lines()
+                .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        let generated = link_args(super::ANDROID_BUILD_RS);
+        assert_eq!(
+            generated,
+            link_args(include_str!("../../nsh-platform-android/build.rs"))
+        );
+        assert!(
+            generated
+                .iter()
+                .any(|arg| arg.contains("-Wl,--pack-dyn-relocs=android\")")),
+            "{generated:?}"
+        );
+    }
 
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
