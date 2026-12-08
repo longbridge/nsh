@@ -771,16 +771,14 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         options.transparent = true;
     }
     // A backdrop shows through a window without a redirection bitmap,
-    // which only a window being made can drop. A development host's
-    // options come with its app, after the window is made: it is composed
-    // in case they bring a backdrop, and draws its opaque background until
-    // they do ([`crate::surface::Surface::transparent`]).
+    // which only a window being made can drop. The app's `<Window
+    // id="main" backdrop>` comes after the window is made (a development
+    // host's whole options do too): where the system draws backdrops the
+    // main window is composed in case one comes, and draws its opaque
+    // background until it does ([`crate::surface::Surface::transparent`]).
     let composed = options.transparent
         || held
-        || launch
-            .attributes
-            .backdrop
-            .is_some_and(|b| crate::shell::system_backdrop(b) != Backdrop::None);
+        || crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
     let kept = match app {

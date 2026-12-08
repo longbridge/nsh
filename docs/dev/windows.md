@@ -607,6 +607,12 @@ bottom visual of the tree, below web views and their layers, and frames clear
 to transparent instead of the window background. Web views reuse that
 composition, and only such a window shows `windows={{ backdrop }}` (Architecture). Example: `cargo run -p nsh-platform-windows --example transparent`.
 
+`run_app` also makes the main window composed (with its frame) wherever the system
+draws backdrops (Windows 11 22H2, build 22621, and later), and in a development host:
+a `<Window id="main" backdrop>` arrives after the window is made, and only a window
+being made can drop its redirection bitmap. Until a backdrop comes it draws its opaque
+background (`Surface::transparent`).
+
 ## Local file drops
 
 Views listening to `onFileDrop` register an OLE `IDropTarget` for their surface

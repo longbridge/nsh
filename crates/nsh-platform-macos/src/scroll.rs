@@ -2094,7 +2094,7 @@ fn overlay_layer(
             let host: Retained<Overlay> =
                 unsafe { msg_send![Overlay::alloc(view.mtm()), initWithFrame: view.ns().bounds()] };
             host.setWantsLayer(true);
-            view.ns().addSubview(&host);
+            view.with_body(|body| body.addSubview(&host));
             let host = Retained::into_super(host);
             *overlay = Some(host.clone());
             host
