@@ -4128,7 +4128,7 @@ final class Mounter {
      */
     boolean keyCaptured(int focused, int window, android.view.KeyEvent e) {
         int key = KeyCaptures.eventKey(e.getKeyCode(), e.getUnicodeChar(0));
-        int modifiers = KeyCaptures.modifiers(e.getMetaState());
+        int modifiers = KeyCaptures.eventModifiers(e.getKeyCode(), e.getUnicodeChar(0), e.getMetaState());
         boolean system = e.isSystem();
         int id = focused;
         while (id > 0) {
