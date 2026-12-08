@@ -718,6 +718,15 @@ fn apps_run_under_the_capabilities_their_nsh_json_declares() {
 }
 
 #[test]
+fn download_update_reads_an_abort_signal() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/updater-abort");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn a_stubbed_body_comes_in_parts_on_the_clock_and_stays_open_until_aborted() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/stream");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
