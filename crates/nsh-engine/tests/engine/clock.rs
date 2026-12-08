@@ -422,3 +422,62 @@ fn a_task_woken_on_the_way_runs_at_the_time_it_was_woken() {
     advance(&engine, 300);
     assert_eq!(shown(&rx, &mut last), "done");
 }
+
+/// A Rust root whose view's layout listener changes its height, which
+/// changes the layout it hears, for good (a measured size fed back into a
+/// position that snaps it to the other pixel), beside a task that waits on
+/// the clock.
+#[component]
+fn Unsettled() -> impl IntoElement {
+    let height = signal(10.0f32);
+    let done = signal("waiting");
+    spawn(async move {
+        timer(Duration::from_millis(500)).await;
+        done.set("done");
+    });
+    view()
+        .child(
+            view()
+                .h(move || px(height.get()))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    height.set(if bounds.size.height.0 < 10.5 {
+                        11.0
+                    } else {
+                        10.0
+                    });
+                }),
+        )
+        .child(text(move || done.get().to_string()))
+}
+
+#[test]
+fn layout_that_never_settles_goes_on_once_a_frame_and_lets_the_clock_move() {
+    // Each commit runs out of rounds with the next layout event left over.
+    // It goes on in a turn at once a few times, then once a display frame:
+    // turn after turn at the same time would hold a manual clock where it
+    // is (a headless run's `advance` never returned) and keep a real
+    // display's engine from ever idling.
+    let config = EngineConfig {
+        clock: Clock::manual(start_time()).with_frames(),
+        ..EngineConfig::new(App::Rust(Root::new::<Unsettled>(|| ())))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    advance(&engine, 1000);
+    let batches: Vec<MountBatch> = rx.try_iter().collect();
+    let mut last = String::new();
+    for batch in &batches {
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item {
+                last.clone_from(&text.text);
+            }
+        }
+    }
+    assert_eq!(last, "done", "the task's timer came due on the way");
+    // About a turn a frame for the second, after the turns at once.
+    assert!(
+        batches.len() < 200,
+        "{} batches in a second of the app's time",
+        batches.len()
+    );
+}

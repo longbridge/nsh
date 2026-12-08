@@ -444,6 +444,19 @@ pub enum DecorationStyle {
     Wavy,
 }
 
+/// How glyph edges are smoothed (`fontSmoothing`, CSS's
+/// `-webkit-font-smoothing`). Only macOS smooths fonts, so elsewhere both
+/// values draw alike, as in browsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum FontSmoothing {
+    /// The platform's text rendering (default), including macOS's stem darkening.
+    #[default]
+    Auto,
+    /// Grayscale antialiasing without stem darkening: lighter strokes on macOS.
+    Antialiased,
+}
+
 /// Case changes applied to text (`textTransform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextTransform {
@@ -1192,6 +1205,8 @@ pub struct TextStyle {
     pub shadow_radius: Option<Points>,
     /// `fontVariant`.
     pub font_variant: Option<FontVariant>,
+    /// `fontSmoothing`.
+    pub font_smoothing: Option<FontSmoothing>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
     /// from the content (`None`, `auto`).
     pub writing_direction: Option<bool>,
@@ -1235,6 +1250,7 @@ impl TextStyle {
         shadow_offset: None,
         shadow_radius: None,
         font_variant: None,
+        font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
         placeholder_color: None,
@@ -1905,6 +1921,7 @@ style_keys! {
     TextDecorationStyle = "textDecorationStyle": Text "\"solid\" | \"double\" | \"dotted\" | \"dashed\" | \"wavy\"",
     TextDecorationThickness = "textDecorationThickness": Text "number | \"auto\" | \"from-font\"",
     TextUnderlineOffset = "textUnderlineOffset": Text "number | \"auto\"",
+    FontSmoothing = "fontSmoothing": Text "\"auto\" | \"antialiased\"" "How glyph edges are smoothed (CSS's `-webkit-font-smoothing`, classes `antialiased` / `subpixel-antialiased`). The default is `\"auto\"`, which uses the platform's own text rendering. `\"antialiased\"` uses grayscale antialiasing with lighter strokes on macOS.",
     GridTemplateColumns = "gridTemplateColumns": Layout "string" "CSS grid tracks: `\"repeat(3, 1fr)\"`, `\"200px 1fr\"`, `minmax()`, `auto-fill` / `auto-fit`, line names (`\"[full-start] 1fr [content-start] 2fr [content-end full-end]\"`).",
     GridTemplateRows = "gridTemplateRows": Layout "string",
     GridAutoColumns = "gridAutoColumns": Layout "string" "Tracks of implicitly created columns.",
@@ -2170,6 +2187,8 @@ pub enum PropertyValue {
     PointerEvents(Option<crate::props::PointerEvents>),
     /// `textDecorationStyle`.
     DecorationStyle(Option<DecorationStyle>),
+    /// `fontSmoothing`.
+    FontSmoothing(Option<FontSmoothing>),
     /// `gridTemplateColumns`, `gridTemplateRows`.
     GridTemplate(GridTemplateValue),
     /// `gridAutoColumns`, `gridAutoRows`.
@@ -2286,6 +2305,7 @@ impl std::hash::Hash for PropertyValue {
             V::TextOverflow(m) => m.hash(state),
             V::PointerEvents(p) => p.as_ref().map(discriminant).hash(state),
             V::DecorationStyle(s) => s.hash(state),
+            V::FontSmoothing(s) => s.hash(state),
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
@@ -3631,6 +3651,12 @@ impl StyleKey {
                 Some("wavy") => Some(DecorationStyle::Wavy),
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::FontSmoothing => PropertyValue::FontSmoothing(match keyword(value)? {
+                None => None,
+                Some("auto") => Some(FontSmoothing::Auto),
+                Some("antialiased") => Some(FontSmoothing::Antialiased),
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::TextDecorationThickness => PropertyValue::OptPoints(match value {
                 StyleValue::Null | StyleValue::Str("auto") | StyleValue::Str("from-font") => None,
                 v => Some(px(length_value(v, 1.0)?.max(0.0))),
@@ -4337,6 +4363,7 @@ impl Style {
                 }
             }
             (K::TextDecorationStyle, V::DecorationStyle(v)) => self.text.decoration_style = *v,
+            (K::FontSmoothing, V::FontSmoothing(v)) => self.text.font_smoothing = *v,
             (K::TextDecorationThickness, V::OptPoints(v)) => self.text.decoration_thickness = *v,
             (K::TextUnderlineOffset, V::OptPoints(v)) => self.text.underline_offset = *v,
 

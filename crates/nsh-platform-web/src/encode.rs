@@ -12,10 +12,10 @@
 use std::{cell::RefCell, fmt::Write as _};
 
 use nsh_core::{
-    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, Gradient, GradientKind,
-    GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition, MountItem,
-    NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior, Transform,
-    TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
+    GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
+    MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
+    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     element::PropEnum,
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
 };
@@ -757,6 +757,14 @@ fn text_css(
     if style.font_variant.0 & nsh_core::FontVariant::SMALL_CAPS != 0 {
         css.push_str("font-variant-caps:small-caps;");
     }
+    // An explicit reset also overrides smoothing inherited from the host page.
+    css.push_str(match style.font_smoothing {
+        Some(FontSmoothing::Auto) => "-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;",
+        Some(FontSmoothing::Antialiased) => {
+            "-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;"
+        }
+        _ => "",
+    });
     if let Some(s) = shadow
         && !s.color.is_transparent()
     {
@@ -2066,6 +2074,33 @@ mod tests {
     use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
 
     use super::*;
+
+    #[test]
+    fn a_runs_font_smoothing_is_css_webkit_font_smoothing() {
+        let css = |font_smoothing| {
+            text_css(
+                &nsh_core::ResolvedTextStyle {
+                    font_smoothing,
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+        };
+        assert!(
+            css(Some(FontSmoothing::Antialiased))
+                .contains("-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;")
+        );
+        assert!(
+            css(Some(FontSmoothing::Auto))
+                .contains("-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto;")
+        );
+        assert!(!css(None).contains("font-smoothing"));
+        assert_eq!(
+            text_css(&nsh_core::ResolvedTextStyle::default(), None, false),
+            css(None),
+        );
+    }
 
     #[test]
     fn a_clip_path_is_css_clip_path_and_transitions_by_name() {

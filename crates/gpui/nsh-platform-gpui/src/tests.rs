@@ -259,9 +259,10 @@ mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexSh
     }
 
     let (done, settled) = std::sync::mpsc::channel();
-    let window = cx.update(|cx| {
-        crate::open_app_window(crate::AppSource::Bundle(bundle), inline_options(), cx).unwrap()
+    let opening = cx.update(|cx| {
+        crate::open_app_window(crate::AppSource::Bundle(bundle), inline_options(), cx)
     });
+    let window = cx.foreground_executor().block_test(opening).unwrap();
     window
         .update(cx, |view, _, _| acknowledge_mount(view, done))
         .unwrap();

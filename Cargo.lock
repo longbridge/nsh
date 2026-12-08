@@ -3792,6 +3792,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-icon"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c00d480508e25545d1ca6bd0e629cf2a334479108089da7a28d8330ccc5d5b28"
+dependencies = [
+ "nsh-core",
+]
+
+[[package]]
 name = "nsh-ios-app"
 version = "0.8.0"
 dependencies = [
@@ -3873,6 +3882,8 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-icon",
  "nsh-platform-apple",
  "nsh-platform-macos",
  "serde_json",
@@ -3884,8 +3895,11 @@ version = "0.8.0"
 dependencies = [
  "log",
  "nsh-base",
+ "nsh-core",
  "nsh-dev",
  "nsh-engine",
+ "nsh-extra",
+ "nsh-icon",
  "nsh-platform-macos",
 ]
 

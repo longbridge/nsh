@@ -1746,6 +1746,14 @@ pub struct HotUpdate {
 /// leftovers continue next frame.
 const MAX_LIST_ROUNDS: usize = 8;
 
+/// Turns in a row that may go on at once after a commit ran out of
+/// [`MAX_LIST_ROUNDS`] with work left ([`State::leftover_turns`]). A chain of
+/// answers that asks again settles within them; work that never settles (a
+/// layout listener whose change moves its own view back and forth) goes on
+/// once a display frame after that, instead of turn after turn at the same
+/// time.
+const MAX_LEFTOVER_TURNS: u32 = 16;
+
 /// The overscan a turn binds: cells until their ops reach this many (about
 /// as many mount items, which the main thread applies in one go) or their
 /// JS takes [`PACED_BIND_TIME`], at least one. A fast scroll asks for a
@@ -2959,6 +2967,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             published_content_height: None,
             js_tokens,
             frame_requested: false,
+            leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
@@ -3211,8 +3220,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.state.window_state.settles,
             // A commit that ran out of rounds with work left (an answer
             // whose continuation asked again, #4762) goes on in a turn now:
-            // nothing else may come to run it.
-            (self.state.rounds_left_over() || self.script.as_ref().is_some_and(Script::has_posted))
+            // nothing else may come to run it. Past a few such turns in a
+            // row it waits for a frame (`request_frame`), or the clock
+            // would never move on.
+            (self.state.work_left_over(self.script.as_ref())
+                && self.state.leftover_turns <= MAX_LEFTOVER_TURNS)
                 .then(|| self.clock.now()),
         ]
         .into_iter()
@@ -3692,6 +3704,9 @@ struct State<M: TextEngine> {
     app_locale: Option<nsh_core::platform::Locale>,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
+    /// Commits in a row that ended with work left over
+    /// ([`State::work_left_over`]); 0 once one ends with none.
+    leftover_turns: u32,
     /// This turn handled a display frame: it makes a slice of the paced
     /// remainder (views and overscan binds waiting), other turns leave it.
     frame_turn: bool,
@@ -4386,21 +4401,25 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// Asks the platform for a frame when JS or a component's task waits
-    /// for one.
     /// Whether the last commit stopped at [`MAX_LIST_ROUNDS`] with events
     /// (calls' answers among them) or posts still to run, which the next
     /// round would have run. Posts are the script's; lists' binds left
     /// over wait for a frame.
-    fn rounds_left_over(&self) -> bool {
-        !self.events.is_empty() || self.core.has_due_answers()
+    fn work_left_over(&self, script: Option<&Script>) -> bool {
+        !self.events.is_empty()
+            || self.core.has_due_answers()
+            || script.is_some_and(Script::has_posted)
     }
 
+    /// Asks the platform for a frame when JS or a component's task waits
+    /// for one, or work a commit left over waits for one
+    /// ([`MAX_LEFTOVER_TURNS`]).
     fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
         if !self.frame_requested
             && (script.is_some_and(Script::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
+                || self.work_left_over(script)
                 || (script.is_some()
                     && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
         {
@@ -4658,6 +4677,11 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.leftover_turns = if self.work_left_over(script) {
+            self.leftover_turns.saturating_add(1)
+        } else {
+            0
+        };
         if commits > 1
             && let Some(batch) = &mut merged
         {
@@ -4985,6 +5009,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     return true;
                 }
             }
+            // A built-in menu yields to the app's around it, to a JS
+            // listener as to a Rust one.
+            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.
@@ -5261,26 +5288,34 @@ impl PacedBinds {
     }
 }
 
-/// Appends a commit's items to the frame's. A scroll view's content size
-/// that the frame already sets is updated to the later size (unless the
-/// view scrolls in between): a row relaid over two commits must not send
-/// the platform a transient size, which clamps the offset before the
-/// content grows back (a list jumping when a row expands).
+/// Appends a commit's items to the frame's. Every content size the frame
+/// sets for a scroll view takes the view's latest one, back to the view's
+/// last scroll (a scroll keeps the size it scrolled against): a row relaid
+/// over several commits must not send the platform a transient size, which
+/// clamps the offset before the content grows back (a list jumping when a
+/// row expands). Items keep their order; only sizes change.
 fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::MountItem>) {
     use nsh_core::MountItem;
     let start = frame.len();
     frame.extend(items);
-    for k in start..frame.len() {
-        let MountItem::ScrollContent { id, size } = frame[k] else {
-            continue;
-        };
-        let earlier = frame[..k].iter().rposition(|m| {
-            matches!(m, MountItem::ScrollContent { id: e, .. } | MountItem::ScrollBy { id: e, .. } if *e == id)
-        });
-        if let Some(j) = earlier
-            && let MountItem::ScrollContent { size: s, .. } = &mut frame[j]
-        {
-            *s = size;
+    // Every earlier extension left each view's sizes between its scrolls
+    // equal, so only a new size can change any.
+    if !frame[start..]
+        .iter()
+        .any(|m| matches!(m, MountItem::ScrollContent { .. }))
+    {
+        return;
+    }
+    // One pass from the end: each view's latest size since the scroll
+    // reached last, if any.
+    let mut latest = FxHashMap::default();
+    for item in frame.iter_mut().rev() {
+        match item {
+            MountItem::ScrollContent { id, size } => *size = *latest.entry(*id).or_insert(*size),
+            MountItem::ScrollBy { id, .. } => {
+                latest.remove(id);
+            }
+            _ => {}
         }
     }
 }
@@ -5396,8 +5431,9 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 mod tests {
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
-        use super::{Environment, Os};
         use nsh_core::tailwind::Platform;
+
+        use super::{Environment, Os};
         // iOS covers Mac Catalyst (it runs as `Os::Ios`).
         for (os, expected) in [
             (Os::Ios, Platform::Ios),
@@ -5637,6 +5673,70 @@ mod tests {
         ];
         super::extend_frame(&mut frame, vec![content(Points(544.0))]);
         assert_eq!(heights(&frame), [313.0, 544.0]);
+    }
+
+    #[test]
+    fn a_frame_sends_each_scroll_views_latest_content_size_between_scrolls() {
+        let content = |id, height| MountItem::ScrollContent {
+            id,
+            size: Size::new(Points(390.0), Points(height)),
+        };
+        let scroll = |id| MountItem::ScrollBy {
+            id,
+            dx: Points(0.0),
+            dy: Points(10.0),
+        };
+        // Each item as (scroll?, view, height), in order.
+        let items = |frame: &[MountItem]| -> Vec<(bool, nsh_core::NodeId, f32)> {
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::ScrollContent { id, size } => Some((false, *id, size.height.0)),
+                    MountItem::ScrollBy { id, .. } => Some((true, *id, 0.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A row of view 2 shrinks and grows back over three commits, with
+        // view 3 relaid in between: no transient size of either is sent.
+        let mut frame = vec![content(2, 900.0), content(3, 100.0)];
+        super::extend_frame(&mut frame, vec![content(2, 300.0), content(3, 200.0)]);
+        super::extend_frame(&mut frame, vec![content(2, 900.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+            ]
+        );
+        // View 2 scrolls: its sizes before keep what it scrolled against,
+        // while view 3's sizes still all take its latest.
+        super::extend_frame(
+            &mut frame,
+            vec![scroll(2), content(2, 500.0), content(3, 250.0)],
+        );
+        super::extend_frame(&mut frame, vec![content(2, 700.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (true, 2, 0.0),
+                (false, 2, 700.0),
+                (false, 3, 250.0),
+                (false, 2, 700.0),
+            ]
+        );
+        // A commit without content sizes changes none.
+        super::extend_frame(&mut frame, vec![scroll(3)]);
+        assert_eq!(items(&frame).len(), 10);
+        assert_eq!(items(&frame)[1], (false, 3, 250.0));
     }
 
     #[test]

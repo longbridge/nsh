@@ -674,7 +674,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   pause), as on Linux, not from the last two events.
 - **Images** with `fadeDuration` fade in linearly, and only when they had to load (not from the cache).
 - **Reduced motion** (`prefers-reduced-motion`): no layout animations, style transitions or keyframes (root class
-  `nsh-reduce`), pages fade.
+  `nsh-reduce`), and the drawn scroll bar shows and hides without its fade; pages fade.
 
 A split bundle's chunks (`native-pipeline.md`) are ES modules the browser imports itself: the app realm's import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
@@ -791,7 +791,9 @@ returning to it removes an earlier hint. The browser decides which autofill sugg
 `nsh.js` turns browser input into what the desktop backends report (`docs/dev/linux.md` is the reference), and phone
 browsers' touches into what phones report:
 
-- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` in an iframe, `nsh-embedded`,
+- **Embedded players**: `createPlayer`'s `embedded` (by default only in an iframe) decides whether the player is
+  embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
+- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
   pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
   the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch
@@ -972,7 +974,18 @@ browsers' touches into what phones report:
   as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
   the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
-  to the first entry. Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
+  to the first entry. Those steps (`stepHistory`) wait while the page is leaving for another document, since a
+  traversal asked for after that navigation started cancels it (a host page sends the page elsewhere as the app closes
+  a dialog): from the navigation's `navigate` event (Navigation API; not a download, a link to a scheme another app
+  takes such as `mailto:` or `tel:`, nor one the page cancels) the entry they go to is kept (`owedTo`) and their
+  `popstate` stays counted. They are taken when the page shows again from the back / forward cache, or when the user
+  presses or types on it: a navigation that ends without leaving (a 204, a downloaded response) has no event, so the
+  next press or key ends the wait whether or not a step waits. Entries for pages that come meanwhile are pushed once
+  the step lands. A traversal of the user's meanwhile cancels the navigation: its `popstate` is the steps' when it
+  lands on their entry, the rest goes after it when it lands above (`settleStep`); the player's own steps still on
+  their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
+  press. Without the Navigation API the steps go at once.
+  Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
@@ -1059,6 +1072,16 @@ browsers' touches into what phones report:
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
+- **File and link drops** (`installFileDrop`, `nsh_file_drop`, `event::file_drop`): drags whose `DataTransfer.types`
+  include `Files` or `text/uri-list` (never plain text alone) are accepted with `dropEffect = "copy"` over the nearest
+  `onFileDrop` destination. Because browsers hide drag data until the drop, hover acceptance of `text/uri-list` is
+  provisional and `onFileDragEnter` reports only file item MIME types and no links. A drop carrying `Files` takes the
+  file path and delivers files only (no links), because `DataTransfer` ties no URL to a file (an image dragged out of a
+  page can offer both its `File` and URL); a drop without `Files` forwards non-comment lines of `text/uri-list` to
+  Rust, where `event::file_drop` classifies them with `nsh_core::platform::web_link`. When a `text/uri-list` drop
+  yields no acceptable link (comment-only, `javascript:`, `ftp:`), no `onFileDrop` fires and an entered destination
+  hears `onFileDragLeave`. `browser/events.rs` carries `links` on every file drag/drop event and prepends `uris`'
+  name-derived MIME types before `files`' types on `FileContents`, matching `nsh-js`.
 - **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
   CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
   and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show

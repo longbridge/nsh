@@ -838,7 +838,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `TooltipDefaults` grace period, Radix's `skipDelayDuration`): `onMouseLeave` of an anchor whose hint the pointer
   showed, in the view, starts the grace period (`Overlays::grace_from`, on the engine's clock), and `onMouseEnter`
   within the grace period (`HINT_GRACE_PERIOD`, 300 ms, fixed), or while another hint the pointer showed is
-  still in the view (an anchor inside another), shows it at once instead of starting the task (`Core::hint_skips_delay`).
+  still in the view (an anchor inside another), shows it at once instead of starting the task (`Core::hint_skips_delay`), asking with `HintReason::Instant` so its
+  owner skips its entrance too (`Tooltip` mounts in its look, without its starting look: Radix's `instant-open`).
   A touch down on an anchor or Escape ends the period (acting on the anchor, as `gpui-component`'s press hides its
   tooltip with none); hints the focus or the owner showed start none. A hint whose delay never ends (`HINT_ENDLESS`,
   `Tooltip`'s `delay` of `Infinity`) takes no part and still waits. In every idiom the focus the keyboard moved shows it too (WAI-ARIA's tooltip

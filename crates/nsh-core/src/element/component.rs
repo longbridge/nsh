@@ -406,8 +406,8 @@ pub struct ComponentSpec {
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
 /// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
-/// file drop, mouse and context menu events, and the actions assistive
-/// technologies perform.
+/// file drop, mouse and context menu events, the actions assistive
+/// technologies perform, and the platform-only props (`android={{ ripple }}`).
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -446,6 +446,12 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseUp",
     "onContextMenu",
     "onAccessibilityAction",
+    "ios",
+    "android",
+    "macos",
+    "windows",
+    "desktop",
+    "web",
 ];
 
 /// What makes a component's props', events' and methods' specs.

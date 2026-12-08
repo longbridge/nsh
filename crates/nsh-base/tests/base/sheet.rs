@@ -1222,6 +1222,8 @@ struct Replica {
     graph: nsh_core::animation::Graph,
     /// The panel: the view that drags.
     panel: Option<nsh_core::NodeId>,
+    /// The value a drag of the panel sets: how far below its top it stands.
+    pan: Option<nsh_core::NodeId>,
     translations: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId>,
     heights: std::collections::HashMap<nsh_core::NodeId, f32>,
     /// Each view's laid-out frame, its parent, and the translation of
@@ -1305,6 +1307,7 @@ fn replicate(app: &mut Headless) -> Replicated {
                 }
                 MountItem::Gestures { id, values } if values.pan_y.is_some() => {
                     replica.panel = Some(*id);
+                    replica.pan = values.pan_y;
                 }
                 MountItem::AnimationBindings { id, bindings } => {
                     for (prop, node) in bindings {
@@ -1432,6 +1435,35 @@ fn a_drag_up_moves_the_sheet_to_the_larger_detent() {
     app.wait_for("text:picked:Large").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 0.0);
+}
+
+#[test]
+fn a_drag_up_past_the_largest_detent_follows_with_resistance() {
+    let (_app, replica) = detent_app(DetentProps {
+        start: Some(nsh_base::SheetDetent::Large),
+        ..MEDIUM
+    });
+    let mut replica = replica.lock().unwrap();
+    replica.rest();
+    let pan = replica
+        .pan
+        .expect("the settled sheet mounts native dragging");
+    let mut stretch = |pull: f32| {
+        replica.graph.set(pan, -pull, &mut Vec::new());
+        -replica.now().0
+    };
+    let (a, b, c) = (stretch(30.0), stretch(150.0), stretch(600.0));
+    assert!(a > 0.0 && a < 30.0, "follows less than the finger: {a}");
+    assert!(b > a && b < 150.0 * 0.5, "tightens: {b}");
+    assert!(c > b && c < 48.0, "never past the rubber band's reach: {c}");
+    let far = stretch(5000.0);
+    assert!(
+        far < 60.0,
+        "stays near it however far the finger goes: {far}"
+    );
+    // Below the largest detent the panel still follows the finger.
+    replica.graph.set(pan, 100.0, &mut Vec::new());
+    assert!((replica.now().0 - 100.0).abs() < 0.5);
 }
 
 #[test]

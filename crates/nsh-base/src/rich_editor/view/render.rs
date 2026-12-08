@@ -205,6 +205,7 @@ fn content(rv: Rv) -> impl IntoElement {
     let (down, tap, mov, up, end) = (rv.clone(), rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let (long, lift, armed, sweep) = (rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let over = rv.clone();
+    let secondary = rv.clone();
     let hovered = rv.hovered_table_cell;
     let dropped = rv.clone();
     let claim = rv.clone();
@@ -258,6 +259,15 @@ fn content(rv: Rv) -> impl IntoElement {
         if hovered.get_untracked().is_some() {
             hovered.set(None);
         }
+    })
+    // A right click opens the edit menu at the pointer (the desktops).
+    // An app's own menu around the editor (a `ContextMenu`, an
+    // `onContextMenu`) takes it first.
+    .when(desktop, |v| {
+        v.__context_menu_fallback(true)
+            .on_context_menu(move |e: &ContextMenuEvent| {
+                secondary.secondary_press(e.position, e.page_position)
+            })
     })
     .on(EventKind::Press, move |p: &EventPayload| {
         if desktop {
@@ -2865,8 +2875,7 @@ impl Rv {
             tr
         };
         tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
-        if let Err(e) = self.session.dispatch(tr) {
-            log::warn!("RichEditor: a transaction was refused: {e}");
+        if !self.dispatch_own(tr) {
             return;
         }
         // The caret moved with no edit: the sink holds the text before it in
@@ -2890,9 +2899,7 @@ impl Rv {
             .is_ok()
         {
             tr.set_origin(crate::rich_editor::state::TransactionOrigin::User);
-            if let Err(e) = self.session.dispatch(tr) {
-                log::warn!("RichEditor: a transaction was refused: {e}");
-            }
+            self.dispatch_own(tr);
         }
     }
 

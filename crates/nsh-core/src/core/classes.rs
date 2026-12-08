@@ -87,6 +87,19 @@ impl ResolvedKey {
     }
 }
 
+/// An `@container` view ([`Core::sync_containers`]).
+pub(super) struct Container {
+    pub(super) key: Key,
+    /// Its id, so a reused key is not taken for it.
+    pub(super) id: NodeId,
+    /// The content width its descendants were resolved at (`NaN`: not yet).
+    pub(super) width: f32,
+    /// The widths it was resolved at in this commit.
+    pub(super) seen: Vec<f32>,
+    /// A width it came back to in a commit: left as it is.
+    pub(super) stuck: Option<f32>,
+}
+
 /// Cached resolved style fields ready to apply via [`Core::apply_resolved_style`].
 pub(super) struct ResolvedClassStyle {
     /// The classes resolved: kept so that [`ResolvedKey::classes`], their
@@ -954,6 +967,13 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if !node.is_overlay()
+            && node
+                .layout
+                .is_some_and(|l| self.layout.style(l).display == taffy::Display::None)
+        {
+            style.hidden = true;
+        }
         if self.focus_ring_clipped(key, &style) {
             super::focus_ring::draw_inside(&mut style);
         }
@@ -1309,15 +1329,33 @@ impl<M: TextEngine> Core<M> {
             .classes
             .as_ref()
             .is_some_and(|c| !c.groups().is_empty());
+        let containers = |c: &Option<std::rc::Rc<ClassList>>| {
+            c.as_ref()
+                .map(|c| c.containers().to_vec())
+                .unwrap_or_default()
+        };
+        let had_containers = containers(&node.classes);
         node.classes = classes;
         let has_groups = node
             .classes
             .as_ref()
             .is_some_and(|c| !c.groups().is_empty());
+        let containers_changed = had_containers != containers(&node.classes);
         self.update_tracking(key);
         self.restyle(key);
         if had_groups || has_groups {
             self.restyle_subtree(key, deps::GROUP);
+        }
+        // It became or stopped being a container: what `@md:` reads moved.
+        if containers_changed {
+            if self.nodes[key as usize]
+                .classes
+                .as_ref()
+                .is_some_and(|c| !c.containers().is_empty())
+            {
+                self.register_container(key);
+            }
+            self.restyle_subtree(key, deps::CONTAINER);
         }
     }
 
@@ -1812,6 +1850,121 @@ impl<M: TextEngine> Core<M> {
         0
     }
 
+    /// The nearest ancestor of `key` that is `@container` `name` (`""`:
+    /// any container).
+    fn container_of(&self, key: Key, name: &str) -> Option<Key> {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.classes.as_ref().is_some_and(|c| {
+                let containers = c.containers();
+                if name.is_empty() {
+                    !containers.is_empty()
+                } else {
+                    containers.iter().any(|n| **n == *name)
+                }
+            }) {
+                return Some(k);
+            }
+            k = node.parent;
+        }
+        None
+    }
+
+    /// `key`'s content width (CSS's content box: less its borders and
+    /// padding) as last laid out; `None` without a layout node.
+    fn content_width(&self, key: Key) -> Option<f32> {
+        let l = self
+            .layout
+            .unrounded_layout(self.nodes[key as usize].layout?);
+        let w = l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right;
+        Some(w.max(0.0))
+    }
+
+    /// The content width of the nearest ancestor of `key` that is
+    /// `@container` `name` (`""`: any container): what its `@md:` classes
+    /// compare; `None` without one, or while it has no layout node.
+    fn container_width(&self, key: Key, name: &str) -> Option<f32> {
+        self.content_width(self.container_of(key, name)?)
+    }
+
+    /// `key` was inserted: its classes and those under it were resolved
+    /// where it was (detached, before the insert, no container around), so
+    /// those reading a container now in an `@container` resolve again.
+    pub(super) fn container_moved(&mut self, key: Key) {
+        if self.container_of(key, "").is_none() {
+            return;
+        }
+        if self.nodes[key as usize]
+            .classes
+            .as_ref()
+            .is_some_and(|c| c.deps() & deps::CONTAINER != 0)
+        {
+            self.restyle(key);
+        }
+        self.restyle_subtree(key, deps::CONTAINER);
+    }
+
+    /// Registers `key` as an `@container` when its classes make it one:
+    /// [`Self::sync_containers`] resolves what is in it after its layout.
+    fn register_container(&mut self, key: Key) {
+        let id = self.nodes[key as usize].id;
+        if !self.containers.iter().any(|c| c.key == key && c.id == id) {
+            self.containers.push(Container {
+                key,
+                id,
+                width: f32::NAN,
+                seen: Vec::new(),
+                stuck: None,
+            });
+        }
+    }
+
+    /// Resolves again the `@md:` classes in the containers whose content
+    /// width, as just laid out, differs from the one their descendants were
+    /// resolved at; the commit lays them out again in another round, so no
+    /// frame shows the old style. The cycle rule: a container whose width
+    /// comes back to one it was already resolved at in this commit (it is
+    /// as wide as its content, which its own queries resize) keeps the last
+    /// resolve until its width changes otherwise, where CSS's
+    /// `container-type: inline-size` forbids the loop instead. Returns
+    /// whether any was resolved again.
+    pub(super) fn sync_containers(&mut self) -> bool {
+        let mut any = false;
+        let mut i = 0;
+        while i < self.containers.len() {
+            let Container { key, id, .. } = self.containers[i];
+            let live = self.nodes.get(key as usize).is_some_and(|n| {
+                n.id == id
+                    && n.classes
+                        .as_ref()
+                        .is_some_and(|c| !c.containers().is_empty())
+            });
+            if !live {
+                self.containers.swap_remove(i);
+                continue;
+            }
+            i += 1;
+            let Some(width) = self.content_width(key) else {
+                continue;
+            };
+            let c = &mut self.containers[i - 1];
+            if c.width == width || c.stuck == Some(width) {
+                continue;
+            }
+            if c.seen.contains(&width) {
+                c.stuck = Some(width);
+                continue;
+            }
+            c.seen.push(width);
+            c.width = width;
+            c.stuck = None;
+            self.restyle_subtree(key, deps::CONTAINER);
+            any = true;
+        }
+        any
+    }
+
     /// The `data-*` attributes of the nearest ancestor of `key` that is
     /// group `name`.
     fn group_data(&self, key: Key, name: &str) -> &[&'static str] {
@@ -1935,7 +2088,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let d = classes.deps();
-        if d & (deps::GROUP | deps::DATA | deps::CH) != 0 {
+        if d & (deps::GROUP | deps::DATA | deps::CH | deps::CONTAINER) != 0 {
             return false;
         }
         if self.space_of(key).is_some() {
@@ -1983,7 +2136,7 @@ impl<M: TextEngine> Core<M> {
             let mut props = ClassProps::default();
             classes.apply_with_current(
                 &cx,
-                &crate::tailwind::no_data,
+                &crate::tailwind::NO_TREE,
                 self.tailwind.theme(),
                 crate::tailwind::CurrentColor {
                     inherited: inherited_color,
@@ -2264,6 +2417,11 @@ impl<M: TextEngine> Core<M> {
             let data = |group: Option<&str>, name: &str| match group {
                 None => node.rare().data.contains(&name),
                 Some(group) => self.group_data(key, group).contains(&name),
+            };
+            let container = |name: &str| self.container_width(key, name);
+            let data = crate::tailwind::Tree {
+                data: &data,
+                container: &container,
             };
             let pos = if classes.deps() & deps::POSITION != 0 {
                 position.unwrap_or_else(|| self.known_position(key))

@@ -3563,6 +3563,46 @@ fn a_base_button_has_behavior_and_no_look() {
     );
 }
 
+const BASE_PLATFORM_HOST_PROPS: &str = r#"import { mount, Text } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <Button testID="save" android={{ ripple: { borderless: true } }}>
+    <Text>Save</Text>
+  </Button>
+));
+"#;
+
+/// A component's host takes the platform-only props of a view: a `Button`
+/// ripples on Android and is left as it was elsewhere.
+#[test]
+fn a_component_host_takes_the_platform_props_of_a_view() {
+    let ripple = |os| {
+        let (_engine, rx) = start_in(
+            BASE_PLATFORM_HOST_PROPS,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some("save") => {
+                    Some(props.ripple)
+                }
+                _ => None,
+            })
+            .expect("the button's view")
+    };
+    assert!(ripple(nsh_engine::Os::Android).is_some_and(|r| r.borderless));
+    assert!(ripple(nsh_engine::Os::Ios).is_none());
+}
+
 const BASE_ACCESSIBILITY_HOST_PROPS: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 
@@ -7586,9 +7626,9 @@ function App() {
   return (
     <TabBar
       items={[
-        { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
-        { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
+        { title: "Records", icon: "list.bullet", selectedIcon: "list.bullet.circle.fill" },
+        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, selectedIcon: <Icon symbol="chart.bar.fill" svg="<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>" />, badge: "3" },
+        { title: "Search", icon: <Icon symbol="magnifyingglass" />, selectedIcon: <Icon svg="<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>" /> },
         { title: "Brain", badge: "" },
       ]}
       selectedIndex={selected()}
@@ -7606,7 +7646,8 @@ fn is_tab_bar(item: &MountItem) -> bool {
 }
 
 /// `nsh/mobile`'s `TabBar` is the system's component on iOS and Android,
-/// given the tabs as the app wrote them, including SVG icons and badges.
+/// given the tabs as the app wrote them, including SVG icons, selected
+/// icons and badges; a tab without a selected icon sends none.
 #[test]
 fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
     use nsh_core::platform::Os;
@@ -7636,14 +7677,78 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
         assert_eq!(
             value("items"),
             Some(serde_json::json!([
-                { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
-                { "title": "Search", "icon": "magnifyingglass" },
+                { "title": "Records", "icon": "list.bullet", "selectedIcon": "list.bullet.circle.fill" },
+                {
+                    "title": "Stats",
+                    "icon": "chart.bar",
+                    "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>",
+                    "selectedIcon": "chart.bar.fill",
+                    "selectedSvg": "<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>",
+                    "badge": "3",
+                },
+                {
+                    "title": "Search",
+                    "icon": "magnifyingglass",
+                    "selectedSvg": "<svg viewBox='0 0 24 24'><path d='M2 2h20v20H2z'/></svg>",
+                },
                 { "title": "Brain", "badge": "" },
             ])),
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+    }
+}
+
+/// Choosing a tab sends the bar only its new `selectedIndex`: the tabs,
+/// whose selected icons the bar swaps in itself, are not sent again, so the
+/// platforms keep their items.
+#[test]
+fn choosing_a_tab_sends_only_the_selection() {
+    use nsh_core::platform::Os;
+
+    let props_named = |batches: &[MountBatch], key: &str| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ComponentProps { props, .. } => Some(props),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(name, _)| &**name == key)
+            .map(|(_, value)| value.clone())
+            .collect::<Vec<_>>()
+    };
+    for os in [Os::Ios, Os::Android] {
+        let (engine, rx) = start_in(
+            TAB_BAR,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let bar = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar");
+        engine.control().dispatch_event(
+            bar,
+            EventKind::NativeEvent,
+            EventPayload::Native {
+                name: "change".into(),
+                data: serde_json::json!(1),
+            },
+        );
+        let updates = until(&rx, |batch| {
+            props_named(std::slice::from_ref(batch), "selectedIndex")
+                == [Some(serde_json::json!(1))]
+        });
+        assert!(props_named(&updates, "items").is_empty(), "{os:?}");
     }
 }
 

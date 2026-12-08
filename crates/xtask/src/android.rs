@@ -85,6 +85,22 @@ impl Sdk {
     }
 }
 
+/// The directory of the NDK's own libclang (for bindgen's `LIBCLANG_PATH`),
+/// when the NDK carries one: in `bin` on Windows, in `lib` elsewhere.
+fn ndk_libclang_dir(toolchain: &Path) -> Option<PathBuf> {
+    let library = if cfg!(windows) {
+        "libclang.dll"
+    } else if cfg!(target_os = "macos") {
+        "libclang.dylib"
+    } else {
+        "libclang.so"
+    };
+    ["bin", "lib"]
+        .into_iter()
+        .map(|dir| toolchain.join(dir))
+        .find(|dir| dir.join(library).exists())
+}
+
 /// The highest version-named subdirectory of `dir`.
 fn newest(dir: &Path) -> Option<PathBuf> {
     let mut versions: Vec<PathBuf> = fs::read_dir(dir)
@@ -286,16 +302,10 @@ fn ndk_cargo(sdk: &Sdk, triple: &str, subcommand: &str) -> Command {
         );
     // The C dependencies' bindgen runs against the NDK's own libclang,
     // rather than against whichever libclang the machine answers with
-    // first — but newer NDKs ship no libclang at all (r27 dropped it),
-    // and setting LIBCLANG_PATH cuts clang-sys's own discovery off. Only
-    // point it here when this NDK actually carries the library.
-    let ndk_libclang = bin.join(if cfg!(windows) {
-        "libclang.dll"
-    } else {
-        "libclang.so"
-    });
-    if ndk_libclang.exists() {
-        cmd.env("LIBCLANG_PATH", &bin);
+    // first. Setting LIBCLANG_PATH cuts clang-sys's own discovery off, so
+    // only point it here when this NDK actually carries the library.
+    if let Some(dir) = ndk_libclang_dir(&toolchain) {
+        cmd.env("LIBCLANG_PATH", dir);
     }
     // bindgen splits this variable like a shell: quoted, with forward slashes,
     // so that the backslashes and spaces of a Windows path survive.
