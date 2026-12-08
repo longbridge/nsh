@@ -3862,15 +3862,19 @@ strip = true
 # incremental cache. It is a fraction of `dev`'s size and rebuilds after
 # an edit as fast. It inherits `release`, for which nothing here names a
 # package: a profile inheriting `dev` would take `dev`'s package tables
-# (optimized dependencies, the app's crates with full debug info). `lto`
-# and `codegen-units` are pinned; other `release` settings in the app's
-# Cargo config (`panic`, `strip`, package tables) still apply, and the
+# (optimized dependencies, the app's crates with full debug info). `lto`,
+# `codegen-units` and `strip` are pinned (`strip = \"none\"` avoids Cargo's
+# automatic `strip = \"debuginfo\"` for `debug = false` and any `strip = true`
+# in the app's `release` profile, which wastes link time on this throwaway
+# binary and invokes `rust-objcopy` on macOS); other `release` settings in
+# the app's Cargo config (`panic`, package tables) still apply, and the
 # program depends on none of them. Its assertions stay as in `dev`, so it
 # describes the same.
 [profile.{DESCRIBE_PROFILE}]
 inherits = \"release\"
 opt-level = 0
 debug = false
+strip = \"none\"
 debug-assertions = true
 overflow-checks = true
 lto = false
@@ -9611,6 +9615,7 @@ mod tests {
                 "inherits = \"release\"",
                 "opt-level = 0",
                 "debug = false",
+                "strip = \"none\"",
                 "debug-assertions = true",
                 "overflow-checks = true",
                 "lto = false",
