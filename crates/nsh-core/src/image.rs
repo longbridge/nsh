@@ -37,6 +37,8 @@ mod cache;
 pub use cache::{CacheHeaders, DEFAULT_DISK_CACHE_SIZE, DiskCache, Fetched, Lookup, Validators};
 #[cfg(not(target_arch = "wasm32"))]
 mod decoded;
+#[doc(hidden)]
+pub mod header;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
 mod memory;

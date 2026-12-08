@@ -510,6 +510,9 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";
+/// Image header inspection (`imagesize`, `nsh_core::image_header`), which
+/// `<Image>`, `Image.getSize`, `Picker`, and `onFileDrop` need.
+const IMAGESIZE_GATE: &str = "nsh_feature_imagesize";
 /// `EmojiPicker`'s emoji, which the page fetches for the first picker.
 const EMOJI_FILE: &str = "nsh-emoji.bin";
 
@@ -1276,9 +1279,11 @@ impl GatePlan {
 /// The gates ([`is_gate`]) a runtime linked for an app that uses `uses` of
 /// the native modules keeps: `nsh/base`'s core, the part of each other
 /// name it imports from `nsh/base` (`nsh/base/plot` is the plot part's),
-/// `zlib`'s operations when it imports `zlib`, and shaders when it may
+/// `zlib`'s operations when it imports `zlib`, shaders when it may
 /// make a shader or GPU view (`NativeUse::shader`, or an import of one of
-/// [`SHADER_EXPORTS`]). What the bundler cannot tell apart (no analysis,
+/// [`SHADER_EXPORTS`]), and image header inspection (`IMAGESIZE_GATE`) when
+/// it may render images, pick files, or handle file drops. What the bundler
+/// cannot tell apart (no analysis,
 /// `import * as` of a namespace used other than by reading its members by
 /// name, an `import()` of a computed specifier) keeps everything,
 /// so a runtime never lacks what an app needs.
@@ -1524,6 +1529,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
         gates.push("nsh_std_url".into());
         gates.push("nsh_feature_shader".into());
         gates.push(WOFF_GATE.into());
+        gates.push(IMAGESIZE_GATE.into());
         gates.extend(app_sets.iter().flat_map(AppSet::every_gate));
         gates
     };
@@ -1541,6 +1547,9 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
     if uses.shader {
         gates.push("nsh_feature_shader".into());
     }
+    if uses.image_header {
+        gates.push(IMAGESIZE_GATE.into());
+    }
     let mut add = |gate: String| {
         if !gates.contains(&gate) {
             gates.push(gate);
@@ -1552,12 +1561,21 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             "crypto" | "node:crypto" => add("nsh_std_crypto".into()),
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
-            // Shaders and GPU views are `nsh`'s elements.
+            // Shaders, GPU views, `Image`, and `Picker` are `nsh`'s exports.
             "nsh" => match imported {
-                nsh_bundler::Imported::All => add("nsh_feature_shader".into()),
+                nsh_bundler::Imported::All => {
+                    add("nsh_feature_shader".into());
+                    add(IMAGESIZE_GATE.into());
+                }
                 nsh_bundler::Imported::Names(names) => {
                     if names.iter().any(|n| SHADER_EXPORTS.contains(&n.as_str())) {
                         add("nsh_feature_shader".into());
+                    }
+                    if names
+                        .iter()
+                        .any(|n| matches!(n.as_str(), "Image" | "Picker"))
+                    {
+                        add(IMAGESIZE_GATE.into());
                     }
                 }
             },
@@ -1566,8 +1584,14 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
             nsh_base::SPECIFIER => {
                 if let nsh_bundler::Imported::Names(names) = imported {
                     for name in names {
+                        if name == "Avatar" {
+                            add(IMAGESIZE_GATE.into());
+                        }
                         if let Some(part) = part_of(name) {
                             add(format!("nsh_part_{part}"));
+                            if matches!(part, "rich_editor" | "text_view") {
+                                add(IMAGESIZE_GATE.into());
+                            }
                         }
                     }
                 }
@@ -1577,6 +1601,7 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     for gate in set.gates_of(module, imported) {
                         add(gate);
                     }
+                    add(IMAGESIZE_GATE.into());
                 }
             }
         }
@@ -2697,6 +2722,101 @@ mod tests {
     }
 
     #[test]
+    fn imagesize_is_linked_only_for_apps_that_use_images_pickers_or_file_drop() {
+        let wasm = prune::tests::module_named(IMAGESIZE_GATE, "nsh_core::image::header::read_size");
+        let exports = prune::exports(&wasm).unwrap();
+        let split = |built: &Built| {
+            let (keep, lazy) = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            (
+                keep.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                lazy.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            )
+        };
+        let blank = || {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.assets.clear();
+            built.entry_native_use = Some(uses(&[("nsh", Some(&["Text", "View"]))]));
+            built.native_use = built.entry_native_use.clone();
+            built
+        };
+        let none: (Vec<String>, Vec<String>) = (vec!["a".into()], Vec::new());
+        let linked: (Vec<String>, Vec<String>) =
+            (vec![IMAGESIZE_GATE.into(), "a".into()], Vec::new());
+        let on_demand: (Vec<String>, Vec<String>) = (vec!["a".into()], vec![IMAGESIZE_GATE.into()]);
+
+        // A blank app leaves `imagesize` out completely.
+        assert_eq!(split(&blank()), none);
+
+        // Entry uses `<Image>` / `onFileDrop`, `Image`, `Picker`, `Avatar`,
+        // `RichEditor`, `TextView`, or `"nsh"` whole: linked in main.
+        let mut with_tag = blank();
+        with_tag.entry_native_use.as_mut().unwrap().image_header = true;
+        with_tag.native_use = with_tag.entry_native_use.clone();
+        assert_eq!(split(&with_tag), linked);
+
+        for entry in [
+            uses(&[("nsh", Some(&["Image"]))]),
+            uses(&[("nsh", Some(&["Picker"]))]),
+            uses(&[("nsh", None)]),
+            uses(&[("nsh/base", Some(&["Avatar"]))]),
+            uses(&[("nsh/base", Some(&["RichEditor"]))]),
+            uses(&[("nsh/base", Some(&["TextView"]))]),
+        ] {
+            let mut built = blank();
+            built.entry_native_use = Some(entry.clone());
+            built.native_use = Some(entry);
+            assert_eq!(split(&built), linked);
+        }
+
+        // Only a lazy chunk uses images/pickers/file drop: split into a side module.
+        let mut built = blank();
+        let mut later = chunk("Gallery.js", "");
+        let mut later_use = uses(&[("nsh", Some(&["View"]))]);
+        later_use.image_header = true;
+        later.native_use = Some(later_use);
+        built.chunks.push(later);
+        let plan = GatePlan::of(&built);
+        assert_eq!(plan.chunks["Gallery.js"], [IMAGESIZE_GATE]);
+        assert_eq!(split(&built), on_demand);
+
+        // If the entry statically imports that chunk, `imagesize` is linked in main.
+        built.entry_imports.push("Gallery.js".into());
+        assert_eq!(split(&built), linked);
+
+        // A shared runtime splits the gate as a side module and lists it in
+        // `entrySides` when the entry uses it.
+        let (keep, lazy) = shared_split(&exports);
+        assert_eq!((keep, lazy), (vec!["a"], vec![IMAGESIZE_GATE]));
+        let published = BTreeSet::from([IMAGESIZE_GATE.to_owned()]);
+        assert_eq!(
+            GatePlan::of(&with_tag).entry_sides(&published, false),
+            [IMAGESIZE_GATE]
+        );
+        assert!(
+            GatePlan::of(&blank())
+                .entry_sides(&published, false)
+                .is_empty()
+        );
+
+        // A Rust app keeps `imagesize` in main (`unused_gates` does not drop it).
+        let mut rust_app = crate::build::rust_root();
+        rust_app.assets.clear();
+        assert_eq!(split(&rust_app), linked);
+
+        // Importing an app UI set keeps `imagesize`.
+        let set = AppSet {
+            specifier: "app/media".into(),
+            parts: Vec::new(),
+            linked_with_set: Vec::new(),
+            split_changes: false,
+            foreign: false,
+        };
+        let gates = linked_gates_of(Some(&uses(&[("app/media", Some(&["PhotoCard"]))])), &[set]);
+        assert!(gates.iter().any(|g| g == IMAGESIZE_GATE));
+    }
+
+    #[test]
     fn names_carry_the_digest_of_the_content() {
         let a = hashed_name("assets/img/logo@2x.png", b"one");
         assert!(a.starts_with("assets/img/logo@2x."), "{a}");
@@ -3389,7 +3509,12 @@ mod tests {
                 ("nsh/base", Some(&["TextView"])),
                 ("zlib", Some(&["gzipSync"]))
             ]),
-            ["nsh_part_core", "nsh_part_text_view", "nsh_std_zlib"]
+            [
+                "nsh_feature_imagesize",
+                "nsh_part_core",
+                "nsh_part_text_view",
+                "nsh_std_zlib"
+            ]
         );
         assert_eq!(
             gates(&[("nsh/base/plot", Some(&["Plot"]))]),
@@ -3404,9 +3529,9 @@ mod tests {
             gates(&[("nsh", Some(&["mount", "gpuView"]))]),
             ["nsh_feature_shader"]
         );
-        // The parts, the three standard modules, shaders and the WOFF
-        // decoder.
-        let every = nsh_base::parts::ALL.len() + 5;
+        // The parts, the three standard modules, shaders, the WOFF decoder,
+        // and image header inspection (`imagesize`).
+        let every = nsh_base::parts::ALL.len() + 6;
         assert_eq!(gates(&[("nsh/base", None)]).len(), every);
         let mut computed = uses(&[]);
         computed.computed_import = true;
@@ -3497,14 +3622,20 @@ mod tests {
                     "Docs.js".to_owned(),
                     vec![
                         "nsh_part_editor".to_owned(),
-                        "nsh_part_text_view".to_owned()
+                        "nsh_part_text_view".to_owned(),
+                        "nsh_feature_imagesize".to_owned(),
                     ]
                 ),
             ])
         );
         assert_eq!(
             plan.lazy(),
-            ["nsh_feature_math", "nsh_part_editor", "nsh_part_text_view"]
+            [
+                "nsh_feature_imagesize",
+                "nsh_feature_math",
+                "nsh_part_editor",
+                "nsh_part_text_view",
+            ]
         );
         // The page's map: only gates with a published side module.
         let published = BTreeSet::from(["nsh_part_editor".to_owned()]);
