@@ -31,8 +31,8 @@ export default function App() {
         }}><Text>Read offset</Text></View>
         <View onPress={() => height.set(156)}><Text>Resize editor</Text></View>
         <View onPress={() => ref.setScrollOffset({ x: 50, y: 96 })}><Text>Restore offset</Text></View>
-        <View onPress={() => ref.scrollToPos(pos, { block: "center" })}><Text>Jump to heading</Text></View>
-        <View onPress={() => ref.scrollToPos(pos, { animated: false })}><Text>Nearest heading</Text></View>
+        <View onPress={() => ref.scrollToPosition(pos, { block: "center" })}><Text>Jump to heading</Text></View>
+        <View onPress={() => ref.scrollToPosition(pos, { animated: false })}><Text>Nearest heading</Text></View>
         <View onPress={async () => {
           result.set("Checking heading");
           const offset = await ref.scrollOffset();

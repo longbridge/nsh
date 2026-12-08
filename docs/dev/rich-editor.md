@@ -183,8 +183,8 @@ scrollable content size, and viewport once laid out and whenever they change. Th
 content box's padding and minimum viewport height.
 
 `RichEditorApi` addresses one view even when multiple views show the same session. `set_scroll_offset` queues an offset
-and `scroll_to_pos` queues a document position. Both use the same post-layout scheduling as caret reveal.
-`scroll_to_pos` uses the line or node's bounds. Outside the render window it starts with the top-level block's
+and `scroll_to_position` queues a document position. Both use the same post-layout scheduling as caret reveal.
+`scroll_to_position` uses the line or node's bounds. Outside the render window it starts with the top-level block's
 estimated bounds and corrects the alignment after layout. The internal estimate uses the virtual spacers' pitches
 and the document wrapper's inset. At a shared block boundary, a position jump targets the next block's start.
 Selection reveal uses the preceding block's end, where a node selection's head can fall.

@@ -246,7 +246,7 @@ impl RichEditorSelection {
     }
 }
 
-/// How [`RichEditorApi::scroll_to_pos`] places a document position.
+/// How [`RichEditorApi::scroll_to_position`] places a document position.
 #[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 #[prop(exact)]
@@ -375,9 +375,9 @@ impl RichEditorApi {
     /// Scrolls the editor to document position `pos` without changing the selection.
     /// Text positions use their line and block starts use the block's bounds.
     /// Positions outside the document's range log a warning.
-    pub fn scroll_to_pos(&self, pos: u32, options: Option<RichEditorScrollOptions>) {
+    pub fn scroll_to_position(&self, pos: u32, options: Option<RichEditorScrollOptions>) {
         self.rv
-            .scroll_to_pos(pos as usize, options.unwrap_or_default());
+            .scroll_to_position(pos as usize, options.unwrap_or_default());
     }
 
     /// Replaces the document with `doc` (ProseMirror's JSON), as a change

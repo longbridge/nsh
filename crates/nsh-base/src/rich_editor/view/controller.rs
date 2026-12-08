@@ -3826,11 +3826,11 @@ impl Rv {
         self.request_scroll(ScrollTarget::Offset(y.max(Points::ZERO)));
     }
 
-    pub(super) fn scroll_to_pos(&self, pos: usize, options: RichEditorScrollOptions) {
+    pub(super) fn scroll_to_position(&self, pos: usize, options: RichEditorScrollOptions) {
         let size = self.session.state().doc().content().size();
         if pos > size {
             log::warn!(
-                "RichEditor.scrollToPos: {pos} out of range (the document's positions are 0 to {size})"
+                "RichEditor.scrollToPosition: {pos} out of range (the document's positions are 0 to {size})"
             );
             return;
         }
