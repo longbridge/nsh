@@ -38,6 +38,8 @@ The TypeScript declarations of all of these are generated into `.nsh/types/nsh/g
 
 Native hosts also provide `Buffer`, `crypto`, `process` and `WebSocket`; see [Standard modules](./standard-modules.md) for their modules, permissions and resource limits.
 
+NSH does not provide `structuredClone`. Apps that need it can import a polyfill such as [`@ungap/structured-clone`](https://www.npmjs.com/package/@ungap/structured-clone).
+
 ## Console and timing
 
 ```ts

@@ -38,6 +38,8 @@ NSH 应用无需 import 就能使用一组标准全局对象。它们用 Rust �
 
 原生宿主还提供 `Buffer`、`crypto`、`process` 和 `WebSocket`；其模块、授权和资源限制见[标准模块](./standard-modules.md)。
 
+NSH 不内置 `structuredClone`。应用需要时可以引入 polyfill，例如 [`@ungap/structured-clone`](https://www.npmjs.com/package/@ungap/structured-clone)。
+
 ## 控制台与计时
 
 ```ts
