@@ -1116,6 +1116,14 @@ impl Node {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
+        if self
+            .root
+            .as_ref()
+            .and_then(|r| r.overlay.as_deref())
+            .is_some_and(|s| s.closing)
+        {
+            events.set(EventKind::PressOutside, false);
+        }
         if self.overlay_watched != 0 {
             events.set(EventKind::Touch, true);
         }
@@ -8235,6 +8243,12 @@ impl<M: TextEngine> Core<M> {
                     && state.closing != closing
                 {
                     state.closing = closing;
+                    if self.nodes[key as usize]
+                        .events
+                        .contains(EventKind::PressOutside)
+                    {
+                        self.mark(key, dirty::EVENTS);
+                    }
                     self.dirty_overlay_listeners();
                 }
                 return Ok(());

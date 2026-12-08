@@ -24,8 +24,8 @@ use std::{
 };
 
 use nsh_base::{
-    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, TooltipEvent, button, menu,
-    menu_item, popover, submenu, tooltip,
+    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, TooltipEvent, button, context_menu,
+    menu, menu_item, popover, submenu, tooltip,
 };
 use nsh_core::{
     MountItem, NodeId, Size,
@@ -529,6 +529,161 @@ fn a_menu_on_its_way_out_leaves_escape_to_the_popover_under_it() {
     app.app.press_key("escape").unwrap();
     app.app.run_for(Duration::from_millis(300)).unwrap();
     assert!(!app.app.shows("Body"), "the popover took the Escape");
+}
+
+/// Two rows, each with a `ContextMenu` fading for 120 ms on its way out,
+/// reporting the items chosen.
+#[component]
+fn ClosingContextMenusScreen() -> impl IntoElement {
+    let chose = signal(Vec::<&'static str>::new());
+    let row_menu = move |id: &'static str, title: &'static str, item_label: &'static str| {
+        context_menu()
+            .popup_class("transition-opacity duration-120")
+            .popup_ending_class("opacity-0")
+            .trigger(
+                view()
+                    .test_id(id)
+                    .w(px(160.0))
+                    .h(px(32.0))
+                    .child(text(title)),
+            )
+            .child(
+                menu_item()
+                    .accessibility_label(item_label)
+                    .on_select(move || chose.update(|c| c.push(item_label)))
+                    .child(text(item_label)),
+            )
+    };
+    view()
+        .pt(px(80.0))
+        .pl(px(40.0))
+        .gap(px(12.0))
+        .child(row_menu("row-a", "Row A", "Action A"))
+        .child(row_menu("row-b", "Row B", "Action B"))
+        .child(text(move || {
+            chose.with(|c| format!("chose:[{}]", c.join(",")))
+        }))
+}
+
+#[test]
+fn a_context_menu_on_its_way_out_lets_a_secondary_click_open_a_menu() {
+    let mut app = start(
+        nsh_testing::windowed_root::<ClosingContextMenusScreen>(),
+        false,
+    );
+    // Open Row A's context menu, pick an item so it starts its 120 ms exit.
+    app.app.right_click("id:row-a").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Action A").unwrap();
+    app.app.press("Action A").unwrap();
+    app.app.wait_for("text:chose:[Action A]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Action A"), "kept while it goes");
+
+    // A right click on Row B while Row A's menu is fading out opens Row B's
+    // menu instead of being swallowed as a dismiss of Row A's closing menu.
+    app.app.right_click("id:row-b").unwrap();
+    app.app.wait_for("Action B").unwrap();
+
+    // Pick Action B so Row B's menu fades out, then right-click Row B's own
+    // trigger during its exit: it opens again and stays open past the exit.
+    app.app.press("Action B").unwrap();
+    app.app.wait_for("text:chose:[Action A,Action B]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Action B"), "kept while it goes");
+    app.app.right_click("id:row-b").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(
+        app.app.shows("Action B"),
+        "reopened on its own trigger during its exit"
+    );
+}
+
+/// A popover holding a `ContextMenu` fading for 120 ms on its way out, with
+/// another `ContextMenu` outside the popover.
+#[component]
+fn ContextMenuInPopoverScreen() -> impl IntoElement {
+    let chose = signal(Vec::<&'static str>::new());
+    let row_menu = move |id: &'static str, title: &'static str, item_label: &'static str| {
+        context_menu()
+            .popup_class("transition-opacity duration-120")
+            .popup_ending_class("opacity-0")
+            .trigger(
+                view()
+                    .test_id(id)
+                    .w(px(160.0))
+                    .h(px(32.0))
+                    .child(text(title)),
+            )
+            .child(
+                menu_item()
+                    .accessibility_label(item_label)
+                    .on_select(move || chose.update(|c| c.push(item_label)))
+                    .child(text(item_label)),
+            )
+    };
+    view()
+        .pt(px(80.0))
+        .pl(px(40.0))
+        .gap(px(12.0))
+        .child(
+            popover()
+                .trigger(
+                    view()
+                        .test_id("open-popover")
+                        .w(px(120.0))
+                        .h(px(30.0))
+                        .child(text("Details")),
+                )
+                .child(view().child(text("Popover Body")).child(row_menu(
+                    "inner-row",
+                    "Inner Row",
+                    "Inner Action",
+                ))),
+        )
+        .child(row_menu("outer-row", "Outer Row", "Outer Action"))
+        .child(text(move || {
+            chose.with(|c| format!("chose:[{}]", c.join(",")))
+        }))
+}
+
+#[test]
+fn a_context_menu_on_its_way_out_leaves_secondary_clicks_to_the_popover_under_it() {
+    let mut app = start(
+        nsh_testing::windowed_root::<ContextMenuInPopoverScreen>(),
+        false,
+    );
+    app.app.press("id:open-popover").unwrap();
+    app.app.wait_for("Popover Body").unwrap();
+    app.app.right_click("id:inner-row").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Inner Action").unwrap();
+    app.app.press("Inner Action").unwrap();
+    app.app.wait_for("text:chose:[Inner Action]").unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.app.shows("Inner Action"), "kept while it goes");
+
+    // Right-clicking the inner row while its menu fades out reopens it inside
+    // the still-open popover.
+    app.app.right_click("id:inner-row").unwrap();
+    app.app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(app.app.shows("Popover Body"), "popover stays open");
+    assert!(app.app.shows("Inner Action"), "inner menu reopened");
+
+    // Choose again so the inner menu fades out, then right-click outside the
+    // popover: the open popover still dismisses without opening the outer menu.
+    app.app.press("Inner Action").unwrap();
+    app.app
+        .wait_for("text:chose:[Inner Action,Inner Action]")
+        .unwrap();
+    app.app.run_for(Duration::from_millis(16)).unwrap();
+    app.app.right_click("id:outer-row").unwrap();
+    app.app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!app.app.shows("Popover Body"), "popover dismissed");
+    assert!(
+        !app.app.shows("Outer Action"),
+        "dismiss click opened no outer menu"
+    );
 }
 
 /// A menu whose `open` the app controls, its trigger a view around a

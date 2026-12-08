@@ -180,7 +180,7 @@ pub(super) struct OverlayState {
     /// open, so a secondary click outside it is not only its.
     pub(super) stays_open: bool,
     /// Internal (`OverlayProp::Closing`): on its way out, it takes no
-    /// Escape or back.
+    /// Escape, back or presses outside.
     pub(super) closing: bool,
     /// Internal (`OverlayProp::EscapeOnly`): its `onCancel` hears Escape,
     /// not the back button.
@@ -906,7 +906,8 @@ impl<M: TextEngine> Core<M> {
         let mut back = false;
         let dialogs = self.shown_dialogs();
         let watching = self.overlay_state.near.iter().any(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
+            self.overlay(k)
+                .is_some_and(|s| s.host.is_some() && !s.closing)
                 && self.nodes[k as usize]
                     .events
                     .contains(EventKind::PressOutside)
@@ -928,7 +929,7 @@ impl<M: TextEngine> Core<M> {
             // Every shown overlay, so a press in one inside a watching one
             // tells where it is.
             watched.push((key, node.id));
-            if node.events.contains(EventKind::PressOutside) {
+            if node.events.contains(EventKind::PressOutside) && !state.closing {
                 if !state.stays_open
                     && let Ok(k) = self.key(host)
                 {
@@ -1808,7 +1809,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// A press outside shown overlay `id` closes it: it hears
-    /// `onPressOutside` and is no `Popover` a press outside leaves open
+    /// `onPressOutside`, is not on its way out (`OverlayProp::Closing`)
+    /// and is no `Popover` a press outside leaves open
     /// (`OverlayProp::StaysOpen`). A secondary click that only reached
     /// such overlays still opens its menu.
     #[doc(hidden)]
@@ -1817,7 +1819,9 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize]
                 .events
                 .contains(EventKind::PressOutside)
-                && self.overlay(key).is_some_and(|s| !s.stays_open)
+                && self
+                    .overlay(key)
+                    .is_some_and(|s| !s.stays_open && !s.closing)
         })
     }
 
@@ -1923,7 +1927,10 @@ impl<M: TextEngine> Core<M> {
             let Some(state) = self.overlay(key) else {
                 continue;
             };
-            if state.host.is_none() || !node.events.contains(EventKind::PressOutside) {
+            if state.host.is_none()
+                || state.closing
+                || !node.events.contains(EventKind::PressOutside)
+            {
                 continue;
             }
             if root.is_some_and(|root| state.host != Some(root)) {

@@ -67051,6 +67051,111 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
 }
 
 #[test]
+fn an_overlay_on_its_way_out_leaves_presses_outside_and_secondary_clicks() {
+    use StyleValue::Number;
+    // A popup closing over another (its exit running) is still shown, but it
+    // neither hears `onPressOutside` nor turns a secondary click outside it
+    // into a dismiss; with both closing, the root drops `onPressOutside` and
+    // touches too.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 3, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    add(&mut c, 6, Tag::Overlay, 4, &[]);
+    let anchored = |id| {
+        overlay_prop(
+            id,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )
+    };
+    let press_outside = |id| Op::Listen {
+        id,
+        event: EventKind::PressOutside,
+        enabled: true,
+    };
+    let closing = |id, closing| overlay_prop(id, crate::OverlayProp::Closing(closing));
+    let events_for = |batch: &crate::mount::MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Events { id, events } if *id == target => Some(*events),
+            _ => None,
+        })
+    };
+    let click = crate::ContextMenuEvent::new(
+        point(px(10.0), px(10.0)),
+        point(px(10.0), px(60.0)),
+        Default::default(),
+        Some(crate::PointerType::Mouse),
+    );
+    apply(
+        &mut c,
+        vec![anchored(4), press_outside(4), anchored(6), press_outside(6)],
+    );
+    let batch = c.commit().unwrap();
+    assert!(events_for(&batch, ROOT_ID).is_some_and(|e| e.contains(EventKind::PressOutside)));
+    assert!(c.closes_on_press_outside(4));
+    assert!(c.closes_on_press_outside(6));
+
+    apply(&mut c, vec![closing(6, true)]);
+    let batch = c.commit();
+    assert!(
+        !c.closes_on_press_outside(6),
+        "closing overlay does not dismiss"
+    );
+    assert!(
+        c.closes_on_press_outside(4),
+        "open overlay under it still dismisses"
+    );
+    let batch = batch.expect("closing overlay updates its mounted events");
+    assert!(
+        events_for(&batch, 6).is_some_and(|e| !e.contains(EventKind::PressOutside)),
+        "closing overlay drops mounted PressOutside"
+    );
+    assert!(
+        events_for(&batch, ROOT_ID).is_none_or(|e| e.contains(EventKind::PressOutside)),
+        "root still watches for the open overlay"
+    );
+    let pressed = c.context_menu_presses_outside(3, &click);
+    assert_eq!(
+        pressed.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        vec![4],
+        "only the open overlay hears a secondary click outside"
+    );
+
+    apply(&mut c, vec![closing(4, true)]);
+    let batch = c.commit().unwrap();
+    assert!(!c.closes_on_press_outside(4));
+    assert!(
+        events_for(&batch, ROOT_ID).is_some_and(|e| !e.contains(EventKind::PressOutside)),
+        "both leaving: root drops PressOutside"
+    );
+    assert!(
+        events_for(&batch, ROOT_ID).is_some_and(|e| !e.contains(EventKind::Touch)),
+        "both leaving: root drops Touch"
+    );
+    assert!(
+        c.context_menu_presses_outside(3, &click).is_empty(),
+        "both leaving: secondary click is no press outside"
+    );
+    js_events(&mut c);
+    c.component_event(ROOT_ID, EventKind::Touch, &touch_down(vec![3, ROOT_ID]));
+    assert!(
+        js_events(&mut c).is_empty(),
+        "both leaving: primary touch raises no PressOutside"
+    );
+
+    apply(&mut c, vec![closing(6, false)]);
+    let batch = c.commit().unwrap();
+    assert!(c.closes_on_press_outside(6), "taken back");
+    assert!(events_for(&batch, 6).is_some_and(|e| e.contains(EventKind::PressOutside)));
+    assert!(events_for(&batch, ROOT_ID).is_some_and(|e| e.contains(EventKind::PressOutside)));
+    let pressed = c.context_menu_presses_outside(3, &click);
+    assert_eq!(
+        pressed.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        vec![6]
+    );
+}
+
+#[test]
 fn a_focus_outside_the_overlay_does_not_take_its_escape() {
     use crate::{KeyCapture, keymap::Keystroke, tailwind::state::FOCUSED};
     let mut c = core();

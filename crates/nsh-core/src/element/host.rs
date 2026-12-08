@@ -1466,8 +1466,9 @@ impl Overlay {
     }
 
     /// Internal (components): while `closing` (a popup on its way out),
-    /// [`Self::on_cancel`] hears no Escape or back: they go to what is
-    /// under it, as if it were gone.
+    /// [`Self::on_cancel`] hears no Escape or back and
+    /// [`Self::on_press_outside`] hears no presses outside: they go to
+    /// what is under it, as if it were gone.
     #[doc(hidden)]
     pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
         self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
