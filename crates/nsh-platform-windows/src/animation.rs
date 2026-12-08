@@ -58,23 +58,73 @@ impl UiAnimation {
 
     /// Writes every bound property's current value into its view.
     pub(crate) fn write(&mut self, mounter: &Mounter) {
+        enum AnimChange {
+            None,
+            PureTranslation,
+            Moved,
+            Changed,
+        }
+
         self.0.write(
             |id| mounter.views.get(id),
             |view, values, canvas| {
                 let view = &view;
-                let moved = {
+                let change = {
                     let mut s = view.state_mut();
-                    let moved = s.anim.transform != values.transform;
-                    let changed = moved || s.anim != values;
+                    let transform_changed = s.anim.transform != values.transform;
+                    let other_changed = s.anim.opacity != values.opacity
+                        || s.anim.background != values.background
+                        || s.anim.border_color != values.border_color
+                        || s.anim.color != values.color;
+                    let old_pure = !other_changed
+                        && transform_changed
+                        && s.transform().is_none_or(|m| m.is_pure_translation());
                     s.anim = values;
-                    changed.then_some(moved)
+                    if !transform_changed && !other_changed {
+                        AnimChange::None
+                    } else if other_changed {
+                        AnimChange::Changed
+                    } else if old_pure && s.transform().is_none_or(|m| m.is_pure_translation()) {
+                        AnimChange::PureTranslation
+                    } else {
+                        AnimChange::Moved
+                    }
                 };
-                match moved {
-                    Some(true) => view.moved(),
-                    Some(false) => view.changed(),
-                    None => {}
-                }
-                if moved.is_some() {
+                let any_changed = match change {
+                    AnimChange::PureTranslation => {
+                        view.set_anim_translating(2);
+                        view.moved_translation_only();
+                        true
+                    }
+                    AnimChange::Moved => {
+                        view.set_anim_translating(0);
+                        if view.has_motion_cache() {
+                            crate::render::drop_view_motion_cache(view);
+                        }
+                        view.moved();
+                        true
+                    }
+                    AnimChange::Changed => {
+                        view.set_anim_translating(0);
+                        if view.has_motion_cache() {
+                            crate::render::drop_view_motion_cache(view);
+                        }
+                        view.changed();
+                        true
+                    }
+                    AnimChange::None => {
+                        let rem = view.anim_translating();
+                        if rem > 0 {
+                            let next = rem - 1;
+                            view.set_anim_translating(next);
+                            if next == 0 && view.has_motion_cache() {
+                                crate::render::drop_view_motion_cache(view);
+                            }
+                        }
+                        false
+                    }
+                };
+                if any_changed {
                     crate::text_input::animated(view);
                 }
                 // Only the area the changed slots paint is drawn again.

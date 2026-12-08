@@ -329,9 +329,53 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, st
     cx.pop();
 }
 
+/// True when `state` has at least one visible outer `boxShadow`.
+pub(crate) fn has_outer_shadows(state: &ViewState) -> bool {
+    state
+        .style
+        .effects
+        .as_deref()
+        .is_some_and(|e| e.box_shadows.iter().any(|b| !b.inset && b.is_visible()))
+}
+
+/// Draws only the view's outer `boxShadow` layers (outside its box bounds).
+pub(crate) fn draw_outer_shadows(cx: &mut DrawCx<'_>, state: &ViewState) {
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let Some(e) = state.style.effects.as_deref() else {
+        return;
+    };
+    let radii = state.radii();
+    // CSS lists the top layer first.
+    for b in e.box_shadows.iter().rev() {
+        if !b.inset && b.is_visible() {
+            #[cfg(test)]
+            probe::count(state.id, |counts| counts.shadows += 1);
+            let spec = ShadowSpec {
+                dx: b.offset_x.0,
+                dy: b.offset_y.0,
+                spread: b.spread.0,
+                blur: b.blur.0.max(0.0),
+                color: b.color,
+                cut: true,
+            };
+            outer_shadow(cx, w, h, radii, &spec);
+        }
+    }
+}
+
 /// Draws the view's shadows, background color, gradients and inset
 /// shadows, under its content.
 pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
+    draw_outer_shadows(cx, state);
+    draw_background_interior(cx, state);
+}
+
+/// Draws the view's interior background color, gradients, and inset shadows
+/// (without outer `boxShadow` layers).
+pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     #[cfg(test)]
     probe::count(state.id, |counts| counts.backgrounds += 1);
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
@@ -340,25 +384,6 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
     let radii = state.radii();
     let effects = state.style.effects.as_deref();
-
-    if let Some(e) = effects {
-        // CSS lists the top layer first.
-        for b in e.box_shadows.iter().rev() {
-            if !b.inset && b.is_visible() {
-                #[cfg(test)]
-                probe::count(state.id, |counts| counts.shadows += 1);
-                let spec = ShadowSpec {
-                    dx: b.offset_x.0,
-                    dy: b.offset_y.0,
-                    spread: b.spread.0,
-                    blur: b.blur.0.max(0.0),
-                    color: b.color,
-                    cut: true,
-                };
-                outer_shadow(cx, w, h, radii, &spec);
-            }
-        }
-    }
 
     let bg = state.background();
     let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
@@ -425,7 +450,7 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
 /// edge, and the two partial coverages stacked let the background show
 /// outside the border at the corners. Anything else is filled to the
 /// border box, as CSS's `background-clip: border-box`.
-fn under_border(state: &ViewState) -> f32 {
+pub(crate) fn under_border(state: &ViewState) -> f32 {
     if !state.radii().iter().any(|&r| r > 0.0) {
         return 0.0;
     }
