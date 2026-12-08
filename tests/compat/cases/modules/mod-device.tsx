@@ -1,10 +1,10 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `nsh/device`
 // as the headless runtime reports it (iOS, a phone, 1 pixel per point, the
-// script's viewport; mobile, so `platform.desktop` is false; the app in use; no wake from sleep yet; a network of a kind the runtime does not know, which counts as online; the locale settings of en-US in UTC; `Intl` formats local time in the zone it names), the color scheme an app sets and
+// script's viewport; a device that does not fold, in no known orientation; mobile, so `platform.desktop` is false; the app in use; no wake from sleep yet; a network of a kind the runtime does not know, which counts as online; the locale settings of en-US in UTC; `Intl` formats local time in the zone it names), the color scheme an app sets and
 // `openUrl`: a promise for a URL it opens (the headless runtime answers none), one rejected with a `TypeError` for
 // a URL it never opens (it never throws). Its script checks each.
 import { Text, View, signal } from "nsh";
-import { horizontalSizeClass, verticalSizeClass, colorScheme, fontScale, lifecycle, localeSettings, network, openUrl, pixelRatio, platform, setColorScheme, wakeCount, windowSize } from "nsh";
+import { horizontalSizeClass, verticalSizeClass, colorScheme, fontScale, foldState, foldable, lifecycle, orientation, localeSettings, network, openUrl, pixelRatio, platform, setColorScheme, wakeCount, windowSize } from "nsh";
 
 // Whether `Intl`'s local time is in the zone it names: formatting in that zone
 // writes what local time does (in 1970, a summer and a winter), on a machine in
@@ -23,6 +23,8 @@ function App() {
       <Text>{`Platform: ${platform.name}`}</Text>
       <Text>{`OS: ${platform.os}`}</Text>
       <Text>{`Idiom: ${platform.idiom}`}</Text>
+      <Text>{`Device class: ${platform.deviceClass}`}</Text>
+      <Text>{`Fold: ${foldState()} ${foldable()} ${orientation()}`}</Text>
       <Text>{`Desktop: ${platform.desktop}`}</Text>
       <Text>{`Catalyst: ${platform.catalyst}`}</Text>
       <Text>{`Version: ${platform.version}`}</Text>

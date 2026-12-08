@@ -240,6 +240,8 @@ tap id:case-mod-device
 expect Platform: ios
 expect OS: ios
 expect Idiom: phone
+expect Device class: phone
+expect Fold: none false unknown
 expect Desktop: false
 expect Catalyst: false
 expect Version: 0.0
@@ -275,6 +277,9 @@ covers [nsh] colorScheme
 covers [nsh] setColorScheme
 covers [nsh] fontScale
 covers [nsh] windowSize
+covers [nsh] foldState
+covers [nsh] foldable
+covers [nsh] orientation
 covers [nsh] horizontalSizeClass
 covers [nsh] verticalSizeClass
 covers [nsh] lifecycle
