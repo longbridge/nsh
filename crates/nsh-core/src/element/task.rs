@@ -295,7 +295,7 @@ pub(crate) enum Action {
     /// Hovers what a pointer at the event's page position would inside
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
-    HoverAt(NodeId, Option<crate::MouseEvent>),
+    HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
