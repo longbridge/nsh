@@ -2689,15 +2689,13 @@ mod frame_measure {
                                         for size in boxes {
                                             engine.measure(&p, width);
                                             reused +=
-                                                p.typesetting.borrow().as_ref().is_some_and(
-                                                    |m| {
-                                                        m.fits(
-                                                            size.width.0 as CGFloat,
-                                                            size.height.0 as CGFloat,
-                                                            p.flush_left,
-                                                        )
-                                                    },
-                                                )
+                                                p.typesetting.borrow().as_ref().is_some_and(|m| {
+                                                    m.fits(
+                                                        size.width.0 as CGFloat,
+                                                        size.height.0 as CGFloat,
+                                                        p.flush_left,
+                                                    )
+                                                })
                                                     as usize;
                                             let laid = shown(&engine.layout(&p, size));
                                             *p.typesetting.borrow_mut() = None;

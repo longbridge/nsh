@@ -3886,12 +3886,16 @@ mod tests {
     /// (including partial source repaints and clipping against B's client rect).
     #[test]
     fn items_placed_qualifies_hides_by_owner_hwnd() {
-        use windows::Win32::Graphics::Gdi::MapWindowPoints;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, IsWindowVisible,
-            WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+        use windows::{
+            Win32::{
+                Graphics::Gdi::MapWindowPoints,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, IsWindowVisible,
+                    WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+                },
+            },
+            core::w,
         };
-        use windows::core::w;
 
         // 1. Verify `items_placed` drops `placed.borrow_mut()` before calling
         //    `placed_in` so re-entrant teardown clearing `placed` never panics,

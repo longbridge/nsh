@@ -3357,7 +3357,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::ShaderPipelineRefused(id, revision) | Message::ShaderFirstFrame(id, revision) => {
+            Message::ShaderPipelineRefused(id, revision)
+            | Message::ShaderFirstFrame(id, revision) => {
                 let ready = matches!(message, Message::ShaderFirstFrame(..));
                 // A preceding handler may have replaced the source in this same
                 // turn. Apply its JS ops and Rust bindings before checking the result.

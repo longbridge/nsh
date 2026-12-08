@@ -167,10 +167,14 @@ enum Submit {
 /// once, wgpu takes the Vulkan adapter where the driver has one, and its
 /// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
 /// every backend at once, as before, for a machine whose only Direct3D 12
-/// adapter is the software one ([`takes`]).
+/// adapter is the software one ([`takes`]). Android asks for Vulkan alone
+/// first and then for OpenGL ES, so that a Vulkan adapter [`takes`] turns
+/// down still leaves OpenGL ES its turn.
 pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(all(target_os = "linux", not(target_os = "android"))) {
         vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
+    } else if cfg!(target_os = "android") {
+        vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
     } else if cfg!(windows) {
         vec![
             wgpu::Backends::DX12,
@@ -181,13 +185,37 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
-/// Whether the renderer tries an adapter of `device_type` found by an entry
-/// of [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
+/// Whether the renderer tries `adapter`, found by an entry of
+/// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
 /// from the last entry, which offers every backend, so that a hardware
-/// adapter of another one sorts ahead of it.
-pub(crate) fn takes(device_type: wgpu::DeviceType, last_entry: bool) -> bool {
-    last_entry || !cfg!(windows) || device_type != wgpu::DeviceType::Cpu
+/// adapter of another one sorts ahead of it. On Android never a Vulkan
+/// adapter whose driver crashes the app ([`vulkan_driver_crashes`]).
+pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
+    if cfg!(target_os = "android")
+        && vulkan_driver_crashes(adapter.backend, adapter.vendor, &adapter.name)
+    {
+        log::info!(
+            "shaders: not using {} on Vulkan, whose driver crashes on submit; trying OpenGL ES",
+            adapter.name
+        );
+        return false;
+    }
+    last_entry || !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
+}
+
+/// Whether a Vulkan adapter's driver is known to crash the process. The
+/// Android Vulkan drivers of Imagination's PowerVR Rogue GPUs (GE8320 and
+/// GE8322 in MediaTek Helio P35 and Unisoc SC9863A phones, among others)
+/// open a device and then dereference a null pointer inside
+/// `vkQueueSubmit`: the device opens, so there is no error to fall back
+/// from, and the crash takes the app down. Other engines turn Vulkan off on
+/// these parts too. Matched by the family name, not Imagination's vendor id
+/// alone: the newer PowerVR D-Series (Pixel 10) runs Vulkan well.
+fn vulkan_driver_crashes(backend: wgpu::Backend, vendor: u32, name: &str) -> bool {
+    /// Imagination Technologies' PCI vendor id.
+    const IMAGINATION: u32 = 0x1010;
+    backend == wgpu::Backend::Vulkan && vendor == IMAGINATION && name.contains("PowerVR Rogue")
 }
 
 impl Renderer {
@@ -226,9 +254,9 @@ impl Renderer {
                         continue;
                     }
                 };
-            if !takes(adapter.get_info().device_type, i + 1 == order.len()) {
+            if !takes(&adapter.get_info(), i + 1 == order.len()) {
                 log::debug!(
-                    "shaders: only a software adapter on {backends:?}; trying the next backends"
+                    "shaders: passing over the adapter on {backends:?}; trying the next backends"
                 );
                 continue;
             }
@@ -2486,23 +2514,65 @@ mod tests {
         assert!(view.wants_frame(), "its time still runs");
     }
 
+    fn adapter(device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: String::new(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: false,
+        }
+    }
+
     #[test]
     fn a_software_adapter_is_tried_only_from_the_last_backends() {
-        assert_eq!(takes(wgpu::DeviceType::Cpu, false), !cfg!(windows));
-        assert!(takes(wgpu::DeviceType::Cpu, true));
+        let cpu = adapter(wgpu::DeviceType::Cpu);
+        assert_eq!(takes(&cpu, false), !cfg!(windows));
+        assert!(takes(&cpu, true));
         for hardware in [
             wgpu::DeviceType::DiscreteGpu,
             wgpu::DeviceType::IntegratedGpu,
             wgpu::DeviceType::VirtualGpu,
             wgpu::DeviceType::Other,
         ] {
-            assert!(takes(hardware, false), "{hardware:?}");
+            assert!(takes(&adapter(hardware), false), "{hardware:?}");
         }
         if cfg!(windows) {
             assert_eq!(
                 backend_order().last(),
                 Some(&(wgpu::Backends::PRIMARY | wgpu::Backends::GL)),
                 "the last entry offers every backend"
+            );
+        }
+    }
+
+    #[test]
+    fn powervr_rogue_vulkan_drivers_are_passed_over_for_opengl_es() {
+        use wgpu::Backend::{Gl, Vulkan};
+        // The adapters of the phones whose driver crashes in `vkQueueSubmit`.
+        for name in ["PowerVR Rogue GE8320", "PowerVR Rogue GE8322"] {
+            assert!(vulkan_driver_crashes(Vulkan, 0x1010, name), "{name}");
+            // Their OpenGL ES driver is the fallback.
+            assert!(!vulkan_driver_crashes(Gl, 0x1010, name), "{name}");
+        }
+        // Imagination's newer D-Series (Pixel 10) keeps Vulkan.
+        assert!(!vulkan_driver_crashes(
+            Vulkan,
+            0x1010,
+            "PowerVR D-Series DXT-48-1536 MC1"
+        ));
+        assert!(!vulkan_driver_crashes(Vulkan, 0x5143, "Adreno (TM) 740"));
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                backend_order(),
+                [wgpu::Backends::PRIMARY, wgpu::Backends::GL],
+                "OpenGL ES gets a turn of its own after Vulkan"
             );
         }
     }

@@ -1367,8 +1367,10 @@ mod tests {
     }
 
     fn deferred_source_change_and_placeholder_epoch_races_inner() {
-        use nsh_core::image::{Budget, MemoryCache};
-        use nsh_core::{MountItem, ViewKind};
+        use nsh_core::{
+            MountItem, ViewKind,
+            image::{Budget, MemoryCache},
+        };
 
         let surface = crate::gtk_test::surface();
         crate::gtk_test::apply(

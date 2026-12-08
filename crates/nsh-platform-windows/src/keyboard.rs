@@ -1132,12 +1132,11 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
 mod tests {
     use nsh_core::{
         EventMask, MountItem, ROOT_ID, ViewProps,
-        keymap::{Keystroke, Modifiers as CoreModifiers},
+        keymap::{Key, Keystroke, Modifiers as CoreModifiers},
     };
 
     use super::*;
     use crate::{geom::rect, input::Modifiers};
-    use nsh_core::keymap::Key;
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
         for item in items {

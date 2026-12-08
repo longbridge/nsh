@@ -457,11 +457,7 @@ fn format_number(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
         (nf.locale.clone(), nf.format.clone())
     };
     let value = number_value(cx, value)?;
-    Ok(number::format(
-        &value,
-        &format,
-        &locale.numbers,
-    ))
+    Ok(number::format(&value, &format, &locale.numbers))
 }
 
 native!(

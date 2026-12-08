@@ -2848,8 +2848,9 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
 mod tests {
     #[test]
     fn slash_is_every_local_drive_on_windows() {
-        use super::{TrustedPaths, inside};
         use std::path::Path;
+
+        use super::{TrustedPaths, inside};
         let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
         let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
         if cfg!(windows) {
