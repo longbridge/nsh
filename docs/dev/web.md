@@ -674,7 +674,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   pause), as on Linux, not from the last two events.
 - **Images** with `fadeDuration` fade in linearly, and only when they had to load (not from the cache).
 - **Reduced motion** (`prefers-reduced-motion`): no layout animations, style transitions or keyframes (root class
-  `nsh-reduce`), pages fade.
+  `nsh-reduce`), and the drawn scroll bar shows and hides without its fade; pages fade.
 
 A split bundle's chunks (`native-pipeline.md`) are ES modules the browser imports itself: the app realm's import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
