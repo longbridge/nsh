@@ -211,50 +211,41 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                 let value = total
                     .filter(|t| *t > 0)
                     .map(|t| received as f32 / t as f32 * 100.0);
-                // Two rows, what and how far, then the bar beside Cancel:
-                // the notes keep the room.
                 view()
-                    .gap_1()
+                    .gap_2()
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .child(
-                                text("Downloading update\u{2026}")
-                                    .flex_1()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text(progress_label(received, total))
-                                    // Digits of one width: the label does not jitter as bytes arrive.
-                                    .tabular_nums()
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            ),
+                        text("Downloading update\u{2026}")
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        progress()
+                            .value(value.unwrap_or(0.0))
+                            .indeterminate(value.is_none())
+                            .track_style(|s| s.h(px(6.0)).rounded_full().overflow_hidden())
+                            // Unknown size (before the first response): an empty track, not
+                            // Progress's full-width indicator.
+                            .indicator_style(move |s| match value {
+                                Some(_) => s.h_full().rounded_full(),
+                                None => s.h_full().rounded_full().w(px(0.0)),
+                            })
+                            // The border's tone: `muted` is the background's in a light
+                            // theme and near black in a dark one.
+                            .track_class("bg-border")
+                            .indicator_class("bg-primary"),
                     )
                     .child(
                         view()
                             .flex_row()
                             .items_center()
-                            .gap_3()
                             .child(
-                                progress()
+                                text(progress_label(received, total))
                                     .flex_1()
-                                    .value(value.unwrap_or(0.0))
-                                    .indeterminate(value.is_none())
-                                    .track_style(|s| s.h(px(4.0)).rounded_full().overflow_hidden())
-                                    // Unknown size (before the first response): an empty track, not
-                                    // Progress's full-width indicator.
-                                    .indicator_style(move |s| match value {
-                                        Some(_) => s.h_full().rounded_full(),
-                                        None => s.h_full().rounded_full().w(px(0.0)),
-                                    })
-                                    // The border's tone: `muted` is the background's in a light
-                                    // theme and near black in a dark one.
-                                    .track_class("bg-border")
-                                    .indicator_class("bg-primary"),
+                                    // Digits of one width: the label does not jitter as bytes arrive.
+                                    .tabular_nums()
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
                             )
                             .child(action("Cancel", false, close.clone())),
                     )
