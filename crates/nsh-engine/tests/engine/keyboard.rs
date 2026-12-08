@@ -28,9 +28,11 @@ function App() {
       testID="outer"
       captureKeys={["mod+k"]}
       onKeyDown={(e) =>
-        note(`outer down ${e.key} ${e.code} ${e.defaultPrevented}`)
+        note(`outer down ${e.key} ${e.code} ${e.defaultPrevented} ${e.cancelled}`)
       }
-      onKeyUp={(e) => note(`outer up ${e.key} ${e.defaultPrevented} ${e.timestamp}`)}
+      onKeyUp={(e) =>
+        note(`outer up ${e.key} ${e.defaultPrevented} ${e.cancelled} ${e.timestamp}`)
+      }
     >
       <View testID="mid" onKeyDown={(e) => note(`mid down ${e.key}`)}>
         <View
@@ -141,7 +143,7 @@ fn one_key_event_bubbles_once_with_its_capture() {
     // log would repeat a view that heard it twice.
     until_log(
         &rx,
-        "log inner down k at 1000.5|mid down k|outer down k KeyK true",
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false",
     );
 
     let mut up = KeyEvent::default();
@@ -153,6 +155,18 @@ fn one_key_event_bubbles_once_with_its_capture() {
     control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(up));
     until_log(
         &rx,
-        "log inner down k at 1000.5|mid down k|outer down k KeyK true|inner up k|outer up k true 1250.5",
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false|inner up k|outer up k true false 1250.5",
+    );
+
+    let mut cancelled = KeyEvent::default();
+    cancelled.key = "k".into();
+    cancelled.code = "KeyK".into();
+    cancelled.modifiers = modifiers;
+    cancelled.cancelled = true;
+    cancelled.timestamp = 1500.0;
+    control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(cancelled));
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false|inner up k|outer up k true false 1250.5|inner up k|outer up k false true 1500",
     );
 }
