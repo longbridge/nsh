@@ -7418,6 +7418,42 @@ test("a gate that runs after the engine trapped does not enter it", async () => 
   assert.equal(entered, 0);
 });
 
+test("an embedded player lets swipes the app does not take scroll the page; by default only in an iframe", () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  // A player made in a top-level page or an iframe: its root's classes and
+  // those it gives `<html>`.
+  const made = (options, iframe) => {
+    const page = {};
+    page.top = iframe ? {} : page;
+    const html = [];
+    globalThis.window = page;
+    globalThis.document = {
+      baseURI: "https://example.com/",
+      createElement: (tag) => ({ tag, className: "", getContext: () => ({}) }),
+      head: { append() {} },
+      documentElement: { classList: { add: (name) => html.push(name) } },
+    };
+    const player = new Player({ append() {} }, { dark: false, ...options });
+    return { root: player.root.className, html };
+  };
+  try {
+    const page = { root: "nsh-root", html: ["nsh-page"] };
+    const embedded = { root: "nsh-root nsh-embedded", html: [] };
+    assert.deepEqual(made({}, false), page, "the default in a top-level page");
+    assert.deepEqual(made({}, true), embedded, "the default in an iframe");
+    assert.deepEqual(made({ embedded: true }, false), embedded, "embedded: true in a top-level page");
+    assert.deepEqual(made({ embedded: false }, false), page, "embedded: false in a top-level page");
+    assert.deepEqual(made({ embedded: true }, true), embedded, "embedded: true in an iframe");
+    assert.deepEqual(made({ embedded: false }, true), page, "embedded: false in an iframe");
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+    else delete globalThis.window;
+    if (savedDocument) Object.defineProperty(globalThis, "document", savedDocument);
+    else delete globalThis.document;
+  }
+});
+
 /** A minimal DOM parent with ordered children, recording every node moved. */
 function fakeHost() {
   const host = { kids: [], moved: [] };
