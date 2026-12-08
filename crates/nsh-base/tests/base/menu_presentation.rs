@@ -191,7 +191,11 @@ fn a_press_outside_an_ipads_popup_only_closes_it() {
     app.wait_for("Side: Some(Bottom)").unwrap();
     // The popup's own press outside goes on to what is under it on the
     // desktops; here it closes nothing.
-    app.press("id:other").unwrap();
+    let error = app.press("id:other").unwrap_err();
+    assert!(
+        error.starts_with("`id:other` is covered:"),
+        "the backdrop covers it: {error}"
+    );
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(
         app.shows("New"),

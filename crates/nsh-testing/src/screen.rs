@@ -2693,18 +2693,21 @@ impl Screen {
     /// `target`: one drawn over it there, neither in it nor around it.
     /// `None` when the pointer reaches `target` (or a view in it), only
     /// views around it (a target scrolled out of view or of no size, which
-    /// a press still reaches as before), or a view that handles presses or
-    /// touches itself.
+    /// a press still reaches as before), or, for a target no pointer can
+    /// reach, a view that handles presses or touches itself.
     pub(crate) fn covering(&self, target: NodeId, at: Point<Points>) -> Option<NodeId> {
         let hit = self.hit_pointer(at, self.window_of(target));
         let reaches = hit == target || self.is_inside(hit, target) || self.is_inside(target, hit);
         if reaches {
             return None;
         }
-        // A view over the target that hears presses or touches itself (a
-        // data table's or an editor's input layer) takes the press and
-        // places it as the app wants; only one that hears neither swallows
-        // it.
+        if self.receives_pointer(target) {
+            return Some(hit);
+        }
+        // When the target takes no pointer, a view over it that hears
+        // presses or touches itself (a data table's or an editor's input
+        // layer) takes the press and places it as the app wants; only one
+        // that hears neither swallows it.
         let mut id = hit;
         loop {
             if id == target || self.is_inside(target, id) {
@@ -3880,6 +3883,37 @@ impl nsh_core::selection::TextTree for AreaViews<'_> {
 mod tests {
     use super::*;
 
+    /// A target of `kind` in a `pointerEvents: none` container, with a
+    /// pressable hit layer drawn over it.
+    fn hit_layer_screen(kind: ViewKind) -> Screen {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, kind),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 40.0),
+            frame(6, 20.0, 20.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(1, 6),
+        ]));
+        screen.nodes.get_mut(&2).unwrap().pointer_events = PointerEvents::None;
+        screen
+            .nodes
+            .get_mut(&4)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        screen
+    }
+
     /// A canvas over a pressable pad, both inside a plain container.
     fn canvas_screen() -> Screen {
         let mut screen = Screen::default();
@@ -3911,6 +3945,109 @@ mod tests {
             .test_id("cell")],
         );
         screen
+    }
+
+    #[test]
+    fn a_pointer_receiving_target_is_covered_by_an_interactive_view() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 40.0),
+            frame(6, 20.0, 20.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+        ]));
+        screen
+            .nodes
+            .get_mut(&4)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        let at = Point::new(Points(70.0), Points(40.0));
+        for kind in [EventKind::Press, EventKind::Touch] {
+            let events = &mut screen.nodes.get_mut(&6).unwrap().events;
+            events.set(EventKind::Press, false);
+            events.set(EventKind::Touch, false);
+            events.set(kind, true);
+            assert_eq!(screen.covering(4, at), Some(6), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn covering_ignores_views_inside_or_around_the_target() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            create(8, ViewKind::View),
+            frame(2, 0.0, 0.0, 300.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 40.0),
+            frame(6, 0.0, 0.0, 100.0, 40.0),
+            frame(8, 140.0, 20.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 6),
+            insert(2, 8),
+        ]));
+        for id in [4, 8] {
+            screen
+                .nodes
+                .get_mut(&id)
+                .unwrap()
+                .events
+                .set(EventKind::Press, true);
+        }
+        // At view 4's center the pointer reaches its child 6.
+        assert_eq!(
+            screen.covering(4, Point::new(Points(70.0), Points(40.0))),
+            None
+        );
+        // View 8 takes no pointer of its own, so there it reaches their
+        // parent 2.
+        screen.nodes.get_mut(&8).unwrap().pointer_events = PointerEvents::BoxNone;
+        assert_eq!(
+            screen.covering(8, Point::new(Points(190.0), Points(40.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_hit_layer_routes_a_press_for_a_target_that_takes_no_pointer() {
+        let screen = hit_layer_screen(ViewKind::View);
+        let at = Point::new(Points(70.0), Points(40.0));
+        assert!(!screen.receives_pointer(4));
+        assert_eq!(
+            screen.routed_press(4, at),
+            Some((6, Point::new(Points(50.0), Points(20.0))))
+        );
+        assert_eq!(screen.covering(4, at), None);
+    }
+
+    #[test]
+    #[cfg(feature = "agent")]
+    fn input_cover_keeps_the_hit_layer_carve_out_for_a_target_that_takes_no_pointer() {
+        let mut screen = hit_layer_screen(ViewKind::Input);
+        assert!(!screen.receives_pointer(4));
+        assert_eq!(screen.input_cover(4), None);
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Press, false);
+        assert_eq!(screen.input_cover(4), Some(6));
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Touch, true);
+        assert_eq!(screen.input_cover(4), None);
     }
 
     #[test]
