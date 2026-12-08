@@ -753,15 +753,16 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .hero__readout { min-height: 3em; max-width: 32rem; margin: 0.6rem 0 0; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.5; }
   .hero__lead { max-width: 33rem; margin: 0.75rem 0 0; font-size: 1.08rem; line-height: 1.6; }
   .hero__actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }
-  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 2.25rem; margin: 2rem 0 0; }
+  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 0; margin: 2.25rem 0 0; }
+  .hero__stats div + div { margin-left: 1.75rem; padding-left: 1.75rem; border-left: 1px solid var(--border); }
   .hero__stats div { display: flex; flex-direction: column-reverse; gap: 0.1rem; }
-  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 1.75rem; font-weight: 500; line-height: 1.1; letter-spacing: -0.02em; }
-  .hero__stats dt { color: var(--muted-foreground); font-size: 0.82rem; }
+  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 2rem; font-weight: 500; line-height: 1.05; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; }
+  .hero__stats dt { margin-top: 0.3rem; color: var(--muted-foreground); font-size: 0.875rem; }
 
   /* The numbers: large, on hairlines, then TSX against Rust. */
   .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem 2rem; margin: 0; }
   .stats div { padding-top: 1.1rem; border-top: 1px solid var(--border); }
-  .stats dd { margin: 0; font-family: var(--font-display); font-size: clamp(2.4rem, 4.6vw, 3.75rem); font-weight: 500; line-height: 1; letter-spacing: -0.035em; white-space: nowrap; }
+  .stats dd { margin: 0; font-family: var(--font-display); font-size: clamp(2.4rem, 4.6vw, 3.75rem); font-weight: 500; line-height: 1; letter-spacing: -0.035em; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .stats dt { max-width: 22rem; margin-top: 0.6rem; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.5; }
   .compare { margin-top: 4rem; overflow-x: auto; }
   .compare table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.95rem; }

@@ -459,9 +459,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   padding: 0 calc(0.65rem - 1px);
   border: 1px solid transparent;
   border-radius: 8px;
-  color: var(--muted-foreground);
-  font-size: 0.8125rem;
-  font-weight: 520;
+  color: color-mix(in srgb, var(--foreground) 72%, var(--muted-foreground));
+  font-size: 0.875rem;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
   text-decoration: none;
@@ -1386,3 +1386,6 @@ html[lang^="zh"] .page-head h1 { letter-spacing: 0; line-height: 1.2; }
 @media (max-width: 900px) {
   .page-head::before { right: 0; width: 100%; }
 }
+
+/* Figures line up across rows and stay put when a value changes. */
+.prose td, .prose th, table td { font-variant-numeric: tabular-nums; }
