@@ -28,8 +28,6 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -1555,14 +1553,7 @@ public class NshView extends FrameLayout {
             String http = assetHttp;
             File dir = assetDir;
             String apk = assetApk;
-            if (http != null) {
-                HttpURLConnection c = (HttpURLConnection) new URL(http + path).openConnection();
-                try {
-                    return Net.readAll(c.getInputStream());
-                } finally {
-                    c.disconnect();
-                }
-            }
+            if (http != null) return Net.readDevServer(http + path);
             if (dir != null) {
                 try (InputStream in = new FileInputStream(new File(dir, path))) {
                     return Net.readAll(in);
