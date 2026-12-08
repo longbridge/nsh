@@ -376,6 +376,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | `onLinkPress(url)` | `onLinkPress({ url })` | Payloads | |
 | `caret` (a slot: the streaming reply's caret) | `streamingCaret` | States | Input's boolean `caret` is the part's switch; `cursor` is a style key. Rust `streaming_caret` |
 | `codeBlockScrollIndicator`, `tableScrollIndicator` | `codeBlockScrollbar`, `tableScrollbar` (default `true`) | States | As `scrollbar`. Rust `code_block_scrollbar`, `table_scrollbar` |
+| `RichEditor` viewport scrolling (#3951) | `onScroll`, `scrollOffset()`, `setScrollOffset(offset)`, `scrollToPosition(pos, { block?, animated? })` | Geometry | The event and offset methods follow `Editor` and `DiffView`. `scrollToPosition` follows `scrollToLine` and uses the ProseMirror position vocabulary from `coordsAtPos`. `block` aligns the vertical target as in `scrollIntoView`, with NSH's `ScrollAlignment`. |
 | **`nsh/desktop`** | | | |
 | `MenuItem.enabled` | `MenuItem.disabled` | States | |
 | `Window.setTitleBar(style, height?)` | `WindowRef.set({ titleBar: { style, height? } })` (`TitleBarOptions`) | Shapes that can grow | 2026-10-28: options that may grow are one object; 2026-11-06: an attribute of `set` |
