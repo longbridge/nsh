@@ -416,6 +416,7 @@ mod transform_part {
     pub(super) const ROTATE: u8 = 2;
     pub(super) const SCALE: u8 = 4;
     pub(super) const TRANSFORM: u8 = 8;
+    pub(super) const PERSPECTIVE: u8 = 16;
 }
 
 /// Accumulated [`Part`]s of the matching rules, later ones winning.
@@ -516,6 +517,7 @@ impl Parts {
             RotateX(_) | RotateY(_) | RotateZ(_) | SkewX(_) | SkewY(_) | TransformNone => {
                 transform_part::TRANSFORM
             }
+            Perspective(_) => transform_part::PERSPECTIVE,
             _ => 0,
         };
         match part {
@@ -644,7 +646,9 @@ impl Parts {
             // its own).
             // `perspective-*` is CSS's `perspective` property: depth for the
             // children, not a step of the view's own transform.
-            style.perspective = self.perspective.flatten().map(px);
+            if self.transform_parts & transform_part::PERSPECTIVE != 0 {
+                style.perspective = self.perspective.flatten().map(px);
+            }
             let step = |kind, v| (kind, v, None);
             if self.transform_parts & transform_part::TRANSLATE != 0 {
                 let mut steps = Vec::new();
@@ -3465,5 +3469,59 @@ mod tests {
                 "{utility}"
             );
         }
+    }
+
+    #[test]
+    fn transform_utilities_preserve_untouched_perspective() {
+        let theme = Theme::default();
+        let group = |_: &str| 0;
+        let context = super::super::Context {
+            env: super::super::ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let apply = |classes: &str, inline_perspective: Option<f32>| {
+            let list = super::super::parse(&theme, classes);
+            assert!(
+                list.unknown().is_empty(),
+                "unknown classes: {:?}",
+                list.unknown()
+            );
+            let mut style = Style::default();
+            let mut props = ClassProps::default();
+            list.apply(&context, &theme, &mut style, &mut props, |s| {
+                if let Some(p) = inline_perspective {
+                    s.perspective = Some(px(p));
+                }
+            });
+            style
+        };
+
+        // An important transform utility must not wipe inline `perspective`.
+        let s = apply("!scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+        assert_eq!(s.view.transform.ops().len(), 1);
+
+        // A non-important `perspective-*` must not overwrite inline `perspective`
+        // when a separate important transform utility runs in the second pass.
+        let s = apply("perspective-near !scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+
+        // Non-important transform utility keeps inline `perspective`.
+        let s = apply("scale-110", Some(800.0));
+        assert_eq!(s.perspective, Some(px(800.0)));
+
+        // Important `perspective-*` and `!perspective-none` still override inline `perspective`.
+        assert_eq!(
+            apply("perspective-near !perspective-distant", Some(800.0)).perspective,
+            Some(px(1200.0))
+        );
+        assert_eq!(
+            apply("perspective-near !perspective-none", Some(800.0)).perspective,
+            None
+        );
     }
 }
