@@ -557,8 +557,16 @@ impl Dom {
                     EventKind::from_prop(&name)
                 } else {
                     EventKind::from_handler(&name)
-                }
-                .ok_or_else(|| PropError(format!("unknown event name {name}")))?;
+                };
+                // An `on*` name NSH does not know (a typo, `onDoubleClick`
+                // carried over from the DOM) is reported and skipped, as
+                // QuickJS' renderer does, instead of failing the mount.
+                let Some(event) = event else {
+                    self.warnings
+                        .borrow_mut()
+                        .warn(format!("unsupported prop `{name}`"));
+                    return Ok(Value(0));
+                };
                 self.bindings.ops.borrow_mut().push(Op::Listen {
                     id,
                     event,
