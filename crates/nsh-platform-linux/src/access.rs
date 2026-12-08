@@ -1144,7 +1144,9 @@ mod tests {
                 let views = &s.mounter.borrow().views;
                 let ptr = |id| views[&id].upcast_ref::<gtk::Accessible>().as_ptr();
                 // SAFETY: GTK reads a NULL-terminated list of live GtkAccessible pointers.
-                let check = |src, a, b| unsafe {
+                let check = |src: *mut gtk::ffi::GtkAccessible,
+                             a: *mut gtk::ffi::GtkAccessible,
+                             b: *mut gtk::ffi::GtkAccessible| unsafe {
                     let rel = gtk::ffi::GTK_ACCESSIBLE_RELATION_CONTROLS;
                     let end = std::ptr::null::<gtk::ffi::GtkAccessible>();
                     let res = gtk::ffi::gtk_test_accessible_check_relation(src, rel, a, b, end);

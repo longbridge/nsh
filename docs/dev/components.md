@@ -855,7 +855,7 @@ declaration omits it from `ComponentHostProps`): `DataTable`'s and `Editor`'s `o
 or a text position. A Rust view gives a nested component's element the
 same through `ComponentBuilder` (`test_id`, `tooltip`, `focusable`, `accessibility_label`, `accessibility_description`,
 `accessibility_value`, `accessibility_actions`, `accessibility_active_descendant`, `accessibility_controls`,
-`accessibility_control_targets`, `on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
+`on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
 instance's `given_handlers` and run by the view that gave them). Rust takes the part of `ComponentHostProps` that says
 how an app uses a control (its id, tooltip, focus stop, name, description, value, actions and related elements); for
 the rest (hint, role, state, described-by, live region, level, hidden) a component declares a prop where it fits

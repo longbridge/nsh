@@ -530,7 +530,7 @@ mod macos {
                 view()
                     .test_id("Projects")
                     .role(R::Button)
-                    .accessibility_control_targets(vec![design, docs])
+                    .accessibility_controls(vec![design, docs])
                     .on_press(move || open.set(!open.get())),
             )
             .child(
@@ -541,7 +541,7 @@ mod macos {
                     .default_value("Jump")
                     .w(px(200.0))
                     .h(px(30.0))
-                    .accessibility_control_targets(vec![design, docs]),
+                    .accessibility_controls(vec![design, docs]),
             )
             .child(when(open, move || {
                 view()

@@ -514,7 +514,7 @@ fn ControlTargetsHost() -> impl IntoElement {
     let (outer, inner, second) = (element_ref(), element_ref(), element_ref());
     ALIASED_INNER_REF.with(|r| r.set(Some(inner)));
     view()
-        .child(owns_row().accessibility_control_targets(vec![outer, inner, second]))
+        .child(owns_row().accessibility_controls(vec![outer, inner, second]))
         .child(
             view()
                 .label("inner-only")
@@ -542,4 +542,111 @@ fn control_targets_replace_root_and_dedup_aliased_component_refs() {
     let inner_only = props_of(&c, labeled(&c, "inner-only")).accessibility;
     assert_eq!(inner_only.active_descendant, Some(native_row));
     assert_eq!(inner_only.controls, [native_row]);
+}
+
+#[component]
+fn ControlsFormsHost() -> impl IntoElement {
+    let (first, second) = (element_ref(), element_ref());
+    let single_sig = crate::element::signal(Some(first));
+    let list_sig = crate::element::signal(vec![second, first]);
+    let slice = [first, second];
+    view()
+        .child(view().label("first").element_ref(&first))
+        .child(view().label("second").element_ref(&second))
+        .child(view().label("single").accessibility_controls(first))
+        .child(view().label("some").accessibility_controls(Some(second)))
+        .child(view().label("none").accessibility_controls(None))
+        .child(view().label("empty").accessibility_controls([]))
+        .child(
+            view()
+                .label("vec")
+                .accessibility_controls(vec![first, second]),
+        )
+        .child(
+            view()
+                .label("array")
+                .accessibility_controls([second, first]),
+        )
+        .child(view().label("slice").accessibility_controls(&slice[..]))
+        .child(
+            view()
+                .label("opt-closure")
+                .accessibility_controls(move || Some(first)),
+        )
+        .child(
+            view()
+                .label("vec-closure")
+                .accessibility_controls(move || vec![first, second]),
+        )
+        .child(
+            view()
+                .label("opt-signal")
+                .accessibility_controls(single_sig),
+        )
+        .child(view().label("vec-signal").accessibility_controls(list_sig))
+}
+
+#[test]
+fn accessibility_controls_accepts_single_optional_list_and_reactive_inputs() {
+    let mut c = core();
+    c.mount_root(&Root::new::<ControlsFormsHost>(|| ()));
+    c.commit().unwrap();
+    let first = labeled(&c, "first");
+    let second = labeled(&c, "second");
+    assert_eq!(
+        props_of(&c, labeled(&c, "single")).accessibility.controls,
+        [first]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "some")).accessibility.controls,
+        [second]
+    );
+    assert!(
+        props_of(&c, labeled(&c, "none"))
+            .accessibility
+            .controls
+            .is_empty()
+    );
+    assert!(
+        props_of(&c, labeled(&c, "empty"))
+            .accessibility
+            .controls
+            .is_empty()
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "vec")).accessibility.controls,
+        [first, second]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "array")).accessibility.controls,
+        [second, first]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "slice")).accessibility.controls,
+        [first, second]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "opt-closure"))
+            .accessibility
+            .controls,
+        [first]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "vec-closure"))
+            .accessibility
+            .controls,
+        [first, second]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "opt-signal"))
+            .accessibility
+            .controls,
+        [first]
+    );
+    assert_eq!(
+        props_of(&c, labeled(&c, "vec-signal"))
+            .accessibility
+            .controls,
+        [second, first]
+    );
 }
