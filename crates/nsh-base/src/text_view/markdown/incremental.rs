@@ -96,7 +96,9 @@ use markdown::mdast::Node;
 use nsh_core::element::SharedString;
 
 use super::{
-    Converter, Tree, is_element, latex, matching_close, parse_whole_in,
+    Converter, Tree,
+    container::{fence_closes, is_blank_line},
+    is_element, latex, matching_close, parse_whole_in,
     streaming::{blank_lines, repair_tail},
     tree, unclosed_element,
 };
@@ -955,7 +957,7 @@ impl CodePrefix {
         for part in suffix.split_inclusive('\n') {
             let line = part.strip_suffix('\n').unwrap_or(part);
             if scan_closed {
-                if !blank(line) {
+                if !is_blank_line(line) {
                     return None;
                 }
             } else if fence_closes(line, self.marker, self.fence) {
@@ -972,7 +974,7 @@ impl CodePrefix {
             let line = &suffix[at..end];
             let mut stripped = None;
             if closed {
-                if !blank(line) {
+                if !is_blank_line(line) {
                     return None;
                 }
             } else if fence_closes(line, self.marker, self.fence) {
@@ -1030,26 +1032,6 @@ impl CodePrefix {
         }
         Some(block)
     }
-}
-
-/// Whether `line` closes a fence of `len` characters `ch`: up to three
-/// spaces, the same character at least `len` times, then spaces or tabs only.
-/// A tab before the sequence expands past three spaces, so the line is
-/// content.
-fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
-    let bytes = line.as_bytes();
-    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
-    if indent > 3 || bytes.get(indent) != Some(&ch) {
-        return false;
-    }
-    let rest = &bytes[indent..];
-    let run = rest.iter().take_while(|&&b| b == ch).count();
-    run >= len && rest[run..].iter().all(|&b| matches!(b, b' ' | b'\t'))
-}
-
-/// Whether `line` is blank in Markdown: spaces and tabs at most.
-fn blank(line: &str) -> bool {
-    line.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 /// Whether `text` holds a numeric character reference that Markdown decodes
@@ -1759,8 +1741,8 @@ fn boundary(
         // start of what it parses, so cutting there would change the line.
         let end = at + tail[at..].find('\n')?;
         let line = &tail[at..end];
-        if !blank.trim().is_empty()
-            || line.trim().is_empty()
+        if !is_blank_line(blank)
+            || is_blank_line(line)
             || line.starts_with('\u{feff}')
             || end >= unchanged
         {
@@ -1914,7 +1896,7 @@ fn table_reaches(text: &str, at: usize, before: usize) -> bool {
     while at < before && at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
         let line = &text[at..end];
-        if blank(line) || !line.starts_with('|') {
+        if is_blank_line(line) || !line.starts_with('|') {
             return false;
         }
         at = (end + 1).min(text.len());
@@ -1948,7 +1930,7 @@ fn block_probe(text: &str, from: usize, before: usize) -> Option<usize> {
             }
             fence = Some((open, opener_next));
         }
-        if blank(line) {
+        if is_blank_line(line) {
             blank_before = true;
             at = next;
             continue;
@@ -2603,6 +2585,8 @@ mod tests {
             "\u{feff}```rust\na\n```\n",
             "```rust\r\na\r\n b\r\n```\r\n",
             "```rust\na\n```\n\u{00a0}\n",
+            "```\na\n```\u{a0}\n\\(x\\) **b\n```\n",
+            "```\na\n```\u{3000}\n\\(x\\) **b\n```\n",
         ];
         for source in cases {
             for streaming in [false, true] {

@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 use super::{
     cjk::is_cjk,
-    container::{fence_closes, fence_opens, strip_containers},
+    container::{fence_closes, fence_opens, is_blank_line, strip_containers},
 };
 
 /// `source` with the syntax its last block leaves open closed.
@@ -134,7 +134,7 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
             .is_some_and(|rest| !rest.contains('$'))
         {
             math = true;
-        } else if line.trim().is_empty() && !open_end {
+        } else if is_blank_line(line) && !open_end {
             // Markers alone on the last line (`- `) are no blank line yet.
             tail = next;
             blank(next);
@@ -151,7 +151,7 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
 /// Whether `line` is the start of a closing fence of `len` characters
 /// `ch`, fewer of them so far.
 fn closer_typed(line: &str, ch: u8, len: usize) -> bool {
-    let rest = line.trim_end();
+    let rest = line.trim_end_matches([' ', '\t']);
     !rest.is_empty() && rest.len() < len && rest.bytes().all(|b| b == ch)
 }
 
