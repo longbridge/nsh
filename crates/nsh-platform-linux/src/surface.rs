@@ -76,19 +76,36 @@ const LATE: f64 = 0.05;
 /// input came since its last frame.
 type AnsweredClock = (glib::WeakRef<gdk::FrameClock>, Rc<Cell<bool>>);
 
+/// How long a frame with refresh interval `refresh_us` waits for the engine's
+/// answer to input ([`Surface::answer_before_paint`]).
+///
+/// While animations or scroll glides are ticking (`animating`), the wait stays
+/// tight (at most 3 ms and 40% of the refresh) so the frame still makes its
+/// refresh. When the window is idle, waiting up to 75% of the refresh
+/// (clamped to 4–6 ms) lets single-shot click/key responses land in the same
+/// frame instead of spilling into the next.
+fn answer_budget_for(refresh_us: u64, animating: bool) -> Duration {
+    if animating {
+        let budget = Duration::from_millis(3);
+        if refresh_us == 0 {
+            return budget;
+        }
+        return budget.min(Duration::from_micros(refresh_us * 2 / 5));
+    }
+    if refresh_us == 0 {
+        return Duration::from_millis(6);
+    }
+    Duration::from_micros((refresh_us * 3 / 4).clamp(4_000, 6_000))
+}
+
 /// How long a frame of `clock` waits for the engine's answer to input
-/// ([`Surface::answer_before_paint`]): 3 ms, at most 40% of the display's
-/// refresh, so a frame that waits still makes its refresh.
-fn answer_budget(clock: &gdk::FrameClock) -> Duration {
-    let budget = Duration::from_millis(3);
+/// ([`Surface::answer_before_paint`]).
+fn answer_budget(clock: &gdk::FrameClock, animating: bool) -> Duration {
     let refresh = clock
         .current_timings()
         .map_or(0, |t| t.refresh_interval())
         .max(0) as u64;
-    if refresh == 0 {
-        return budget;
-    }
-    budget.min(Duration::from_micros(refresh * 2 / 5))
+    answer_budget_for(refresh, animating)
 }
 
 /// Forwards batches from the engine thread to the main thread.
@@ -636,7 +653,10 @@ impl Surface {
             }),
             None => return,
         }
-        if rx.recv_timeout(answer_budget(clock)).is_err() {
+        if rx
+            .recv_timeout(answer_budget(clock, self.wants_frames()))
+            .is_err()
+        {
             // The callback clears it once the engine gets there.
             self.answer_late.store(true, Ordering::Release);
             if rx.try_recv().is_err() {
@@ -1987,5 +2007,30 @@ mod tests {
                 "accessibility focus on an editor takes physical focus"
             );
         });
+    }
+
+    #[test]
+    fn answer_budget_gives_idle_windows_more_headroom_than_animating_ones() {
+        // 144 Hz (6_944 us): animating stays at 40% (2_777 us); idle gets 75% (~5_208 us).
+        assert_eq!(
+            answer_budget_for(6_944, true),
+            Duration::from_micros(6_944 * 2 / 5)
+        );
+        assert_eq!(
+            answer_budget_for(6_944, false),
+            Duration::from_micros(6_944 * 3 / 4)
+        );
+        // 60 Hz (16_667 us): animating caps at 3 ms; idle caps at 6 ms.
+        assert_eq!(answer_budget_for(16_667, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(16_667, false), Duration::from_millis(6));
+        // 240 Hz (4_167 us): animating stays at 40%; idle floors at 4 ms.
+        assert_eq!(
+            answer_budget_for(4_167, true),
+            Duration::from_micros(4_167 * 2 / 5)
+        );
+        assert_eq!(answer_budget_for(4_167, false), Duration::from_millis(4));
+        // Unknown refresh (0): 3 ms animating, 6 ms idle.
+        assert_eq!(answer_budget_for(0, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(0, false), Duration::from_millis(6));
     }
 }
