@@ -689,7 +689,8 @@ impl State {
 
     // Search.
 
-    /// Finds the search's matches again.
+    /// Finds the search's matches again: after an edit only on the lines it
+    /// changed when no match can hold a line break (`search::find_all`).
     pub(crate) fn find(&mut self) {
         self.matches.clear();
         self.search_error = None;
@@ -698,12 +699,12 @@ impl State {
             return;
         }
         match search::find_all(&self.buffer, search, &mut self.compiled, MATCH_LIMIT) {
-            Ok(matches) => {
-                self.matches = match &self.search_scope {
-                    Some(scope) => search::within(matches, scope.iter().map(|m| &m.range)),
-                    None => matches,
+            Ok(found) => match &self.search_scope {
+                Some(scope) => {
+                    self.matches = search::within(found, scope.iter().map(|m| &m.range));
                 }
-            }
+                None => self.matches.extend_from_slice(found),
+            },
             Err(error) => self.search_error = Some(error),
         }
     }

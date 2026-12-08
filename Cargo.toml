@@ -165,6 +165,10 @@ url = "2.5"
 ureq = { version = "~3.5.2", features = ["platform-verifier", "socks-proxy"] }
 ring = "0.17"
 regex = "1"
+# The search of `nsh-base`'s `Editor`: `regex`'s engine reading the rope's chunks
+# where they lie, and the syntax tree that tells whether a match can hold a line break.
+regex-cursor = "0.1.5"
+regex-syntax = "0.8"
 # The text of `nsh-base`'s `Editor`: a rope, and its grapheme and word boundaries.
 ropey = "1.6"
 unicode-segmentation = "1.13"
@@ -688,6 +692,9 @@ opt-level = 3
 [profile.dev.package.regex-automata]
 opt-level = 3
 [profile.dev.package.regex-syntax]
+opt-level = 3
+# The Editor's search (`regex`'s engine reading its rope).
+[profile.dev.package.regex-cursor]
 opt-level = 3
 [profile.dev.package.objc2]
 opt-level = 3
