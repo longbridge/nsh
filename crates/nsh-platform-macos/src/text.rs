@@ -1898,7 +1898,7 @@ pub(crate) fn set(
         .as_ref()
         .filter(|o| o.text.text == text.text)
         .and_then(|o| o.area_range.get());
-    let selection = match old {
+    let selection = match old.map(|b| *b) {
         Some(DrawnText {
             text: old,
             selection: Some(s),
@@ -1913,7 +1913,7 @@ pub(crate) fn set(
         _ if text.is_selectable() => Some(Selection::default()),
         _ => None,
     };
-    view.state_mut().text = Some(DrawnText {
+    view.state_mut().text = Some(Box::new(DrawnText {
         text: text.clone(),
         layout: layout.clone(),
         content,
@@ -1921,7 +1921,7 @@ pub(crate) fn set(
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
-    });
+    }));
     if was != text.is_selectable() {
         // The I-beam.
         crate::input::cursor_changed(surface);
@@ -2116,7 +2116,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         .as_ref()
         .is_none_or(|s| s.range.get().is_none())
         && drawn.area_range.get().is_none()
-        && state.anim.color.is_none()
+        && state.anim().color.is_none()
         && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
         return false;
@@ -2171,7 +2171,7 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
     let range = drawn.selection.as_ref().and_then(|s| s.range.get());
     // An animated color, or a transition of the text's color.
     let color = state
-        .anim
+        .anim()
         .color
         .or_else(|| state.live.as_ref()?.text_color());
     paint(
@@ -3305,7 +3305,7 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     menu.addItem(&holder);
     // The app's items (`selectionMenu`), built as its menus are: chosen,
     // each reports its id as the root's `Menu` event.
-    let items = area.map(|a| a.state().props.selection_menu.clone());
+    let items = area.map(|a| a.state().props().selection_menu.clone());
     let mut loads = Vec::new();
     if let Some(items) = items.filter(|items| !items.is_empty()) {
         let app = crate::chrome::menu(surface, "", &items, &mut loads);
@@ -5077,7 +5077,7 @@ mod tests {
         let size = engine.measure(&prepared, Some(Points(200.0)));
         let layout = engine.layout(&prepared, size);
         let mut state = crate::view::ViewState::new(1, ViewKind::Text);
-        state.text = Some(super::DrawnText {
+        state.text = Some(Box::new(super::DrawnText {
             text,
             layout,
             content: Bounds::new(Point::default(), size),
@@ -5085,7 +5085,7 @@ mod tests {
             selection: None,
             area_range: Cell::new(None),
             raster: Cell::new(None),
-        });
+        }));
 
         // Draws in a layer of `w` by `h`; `dirty` is the height a partial
         // redraw (`setNeedsDisplayInRect`) clips to.

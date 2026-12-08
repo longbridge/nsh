@@ -572,7 +572,7 @@ fn set_fade(view: &NshView, fade: f32) {
 /// How far below the window `view` must go to be out of sight with its
 /// shadow.
 fn shadow_room(view: &NshView) -> f32 {
-    if crate::visual::draws_outside(&view.state().style) {
+    if crate::visual::draws_outside(view.state().style()) {
         SHADOW_ROOM
     } else {
         0.0
@@ -911,7 +911,7 @@ impl Nav {
                 ..
             } => {
                 view.unparent();
-                view.state_mut().props.pointer_events = pointer_events;
+                view.state_mut().props_mut().pointer_events = pointer_events;
                 view.state_mut().modal_exiting = false;
                 set_fade(&view, 1.0);
                 if let Some(id) = dismiss {
@@ -1303,7 +1303,7 @@ impl Nav {
             // It has left the input scope, even while AppKit composites
             // its glass and backdrop. Restore this prop if it is reused.
             let pointer_events = std::mem::replace(
-                &mut view.state_mut().props.pointer_events,
+                &mut view.state_mut().props_mut().pointer_events,
                 nsh_core::PointerEvents::None,
             );
             self.start(

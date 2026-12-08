@@ -68,8 +68,8 @@ impl UiAnimation {
             |view, values, canvas| {
                 let update = {
                     let mut s = view.state_mut();
-                    let update = Update::between(&s.anim, &values);
-                    s.anim = values;
+                    let update = Update::between(s.anim(), &values);
+                    s.set_anim(values);
                     update
                 };
                 match update {

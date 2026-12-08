@@ -606,7 +606,12 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
-                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                let next =
+                    (**style != *crate::view::ViewState::default_style()).then(|| style.clone());
+                let old = std::mem::replace(&mut view.state_mut().style, next);
+                let old = old
+                    .as_deref()
+                    .unwrap_or(crate::view::ViewState::default_style());
                 // A decoration a box cannot draw (a border, a shadow,
                 // effects) needs its layer.
                 if !crate::decor::boxable(&view.state()) {
@@ -620,13 +625,13 @@ impl Mounter {
                     }
                     view.sync_hidden();
                 }
-                crate::input::style_changed(surface, view, &old);
-                crate::transition::style_changed(surface, view, &old);
+                crate::input::style_changed(surface, view, old);
+                crate::transition::style_changed(surface, view, old);
                 view.moved();
-                crate::decor::style_changed(view, &old);
+                crate::decor::style_changed(view, old);
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
-                crate::access::style_changed(view, &old);
+                crate::access::style_changed(view, old);
             }
             MountItem::Text {
                 id,
@@ -701,7 +706,7 @@ impl Mounter {
             MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = self.get(*id) {
-                    view.state_mut().overflow = *extent;
+                    view.state_mut().overflow = extent.map(Box::new);
                 }
             }
             MountItem::Appearance { appearance } => {
@@ -768,9 +773,14 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                let old = std::mem::replace(&mut view.state_mut().props, props.clone());
+                let next =
+                    (**props != *crate::view::ViewState::default_props()).then(|| props.clone());
+                let old = std::mem::replace(&mut view.state_mut().props, next);
+                let old = old
+                    .as_deref()
+                    .unwrap_or(crate::view::ViewState::default_props());
                 view.settle_leaf();
-                crate::input::props_changed(surface, view, &old);
+                crate::input::props_changed(surface, view, old);
                 crate::access::props_changed(view);
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
