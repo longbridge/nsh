@@ -64796,6 +64796,9 @@ mod reconciliation_cleanup;
 #[path = "component_host_tests.rs"]
 mod component_host;
 
+#[path = "host_children_tests.rs"]
+mod host_children;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;
