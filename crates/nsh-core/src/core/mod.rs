@@ -8761,6 +8761,257 @@ impl<M: TextEngine> Core<M> {
         Ok(())
     }
 
+    /// Replaces an uncreated `RowPlaceholder` node (`old_id`) in `parent_id`
+    /// with a single detached node (`new_id`) at the same slot in both
+    /// `parent.children` and `layout.children` in O(1), without shifting child
+    /// vectors or deferring a detach compaction. Returns `false` when any
+    /// precondition does not hold so the caller falls back to general insert
+    /// and release.
+    pub(super) fn replace_placeholder_node_in_place(
+        &mut self,
+        parent_id: NodeId,
+        old_id: NodeId,
+        new_id: NodeId,
+        slot: usize,
+        parent_offset: &mut usize,
+    ) -> bool {
+        let (Ok(parent), Ok(old_key), Ok(new_key)) =
+            (self.key(parent_id), self.key(old_id), self.key(new_id))
+        else {
+            return false;
+        };
+        if old_key == self.root || new_key == self.root {
+            return false;
+        }
+        self.flush_detached_node(parent);
+        if (!self.runs.is_empty() || !self.folded.is_empty())
+            && (self.folded.contains_key(&parent)
+                || self.runs.contains_key(&old_id)
+                || self.runs.contains_key(&new_id))
+        {
+            return false;
+        }
+        let parent_layout = {
+            let p = &self.nodes[parent as usize];
+            if p.kind == Kind::Text
+                || p.list.is_some()
+                || p.rare().shader.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.role,
+                        crate::shader::ShaderRole::Screen
+                            | crate::shader::ShaderRole::ScreenTransition
+                    )
+                })
+            {
+                return false;
+            }
+            let Some(layout) = p.layout else {
+                return false;
+            };
+            layout
+        };
+        let old_layout = {
+            let old = &self.nodes[old_key as usize];
+            if old.parent != parent
+                || !old.placeholder
+                || old.kind != Kind::View
+                || old.created
+                || old.inline
+                || old.is_layout_root()
+                || old.is_overlay()
+                || old.stack_rank() != (0, false)
+                || !old.children.is_empty()
+                || old.rare.is_some()
+                || old.root.is_some()
+                || old.scroll.is_some()
+                || old.list.is_some()
+                || old.input.is_some()
+                || old.class_props.is_some()
+                || old.reads_ch
+                || old.states != 0
+            {
+                return false;
+            }
+            let Some(layout) = old.layout else {
+                return false;
+            };
+            layout
+        };
+        let new_layout = {
+            let new = &self.nodes[new_key as usize];
+            if new.parent != NO_KEY
+                || new.created
+                || new.inline
+                || new.is_layout_root()
+                || new.is_overlay()
+                || new.stack_rank() != (0, false)
+                || matches!(
+                    new.kind,
+                    Kind::InputAccessory | Kind::HeaderItem | Kind::Modal | Kind::RawText
+                )
+            {
+                return false;
+            }
+            let Some(layout) = new.layout else {
+                return false;
+            };
+            layout
+        };
+        let Some(depth) = self.depth_outside(new_key, parent) else {
+            return false;
+        };
+        let max = MAX_TREE_DEPTH as u32;
+        if depth + self.nodes[new_key as usize].height > max
+            && depth + self.count_heights(new_key) > max
+        {
+            return false;
+        }
+        let pos = {
+            let children = &self.nodes[parent as usize].children;
+            let hint = slot.saturating_add(*parent_offset);
+            if children.get(hint) == Some(&old_key) {
+                hint
+            } else if let Some((found, looked)) = position_from_ends(children, &old_key) {
+                self.placing(looked);
+                *parent_offset = found.saturating_sub(slot);
+                found
+            } else {
+                return false;
+            }
+        };
+        let layout_pos = {
+            let layout_children = self.layout.children(parent_layout);
+            if layout_children.get(pos) == Some(&old_layout) {
+                pos
+            } else if let Some((found, looked)) = position_near(layout_children, &old_layout, pos) {
+                self.placing(looked);
+                found
+            } else {
+                return false;
+            }
+        };
+
+        // Tear down the replaced placeholder without deferring a detach pass.
+        let old_row_asked = self.nodes[old_key as usize].row_asked;
+        self.resize_settling |= old_row_asked;
+        if !self.shared.views.is_empty() {
+            self.shared_leaving(old_key);
+        }
+        if !self.pictured.is_empty() {
+            self.unlinked_from.push(parent_id);
+        }
+        if !self.overlay_state.tooltips.is_empty() {
+            self.tooltip_released(old_id);
+        }
+        if !self.shared.views.is_empty()
+            || !self.shared.zooming.is_empty()
+            || !self.shared.lifted.is_empty()
+        {
+            self.shared_released(old_key);
+        }
+        if !self.relators.is_empty() {
+            self.release_relator(old_key);
+        }
+        if self
+            .shared_passes
+            .as_ref()
+            .is_some_and(|(k, ..)| *k == old_key)
+        {
+            self.shared_passes = None;
+        }
+        self.dirty_overlay_listeners();
+        self.rust_rows.remove(&old_id);
+        self.nodes[old_key as usize].parent = NO_KEY;
+
+        // Swap the slot in place in both logical and layout child vectors.
+        self.cull_epoch += 1;
+        self.nodes[parent as usize].children[pos] = new_key;
+        self.nodes[new_key as usize].parent = parent;
+        self.layout
+            .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
+        self.needs_layout = true;
+
+        let _ = self.nodes.remove(old_key as usize);
+        self.slots.remove(old_id as usize);
+        self.layout.remove(old_layout);
+        self.components.owners.remove(&old_id);
+        self.forget_node_extras(old_id);
+
+        // Apply the new child's attachment bookkeeping (mirroring `insert_with_mode`).
+        self.set_hidden_in_text(new_key, false);
+        if let Some(retags) = self.retags.as_deref_mut() {
+            retags.invalidate_parent(parent);
+        }
+        self.dirty_overlays();
+        self.raise_heights(new_key);
+        self.key_content_changed(parent);
+        self.sync_rank(new_key, Some(pos));
+        self.tree_order_changed |= self.track_tree_order;
+        self.tab_places_stale = true;
+        if self.nodes[new_key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
+            self.focus_moved = true;
+        }
+        self.ch_changed(new_key);
+        self.status_bars_moved |= !self.status_bar_nodes.is_empty();
+        self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
+        self.sticky_changed |= !self.sticky_nodes.is_empty();
+        self.update_direction(new_key);
+        if self.nodes[parent as usize]
+            .rare()
+            .child_perspective
+            .is_some()
+        {
+            self.mark(new_key, dirty::VIEW | dirty::ANIMATION);
+        }
+        self.take_from(new_key, parent);
+        self.groups_changed(new_key, parent);
+        if !self.containers.is_empty() {
+            self.container_moved(new_key);
+        }
+        let child_node = &self.nodes[new_key as usize];
+        if child_node
+            .classes
+            .as_ref()
+            .is_some_and(|c| c.deps() & crate::tailwind::deps::POSITION != 0)
+            || (child_node.positional.has(Positional::PASS)
+                && child_node.positional.has(Positional::CHILDREN))
+        {
+            self.reads_positions(parent);
+        }
+        if self.nodes[parent as usize]
+            .positional
+            .has(Positional::CHILDREN)
+        {
+            self.queue_positions(parent);
+        }
+        self.spacing_changed(parent, new_key);
+        if self.pointer_none_classes > 0 {
+            self.pointer_events_moved(parent);
+        }
+        if self.nodes[parent as usize].created
+            && !{
+                let scope = self.cull_scope(parent);
+                self.hold_back(scope, new_key)
+            }
+        {
+            self.ensure_created(new_key);
+            self.note_created_child(parent, new_key, pos);
+            let before = self.native_before_at(parent, new_key, pos);
+            self.mount.push(MountItem::Insert {
+                parent: parent_id,
+                child: new_id,
+                before,
+            });
+            if let Some(root) = self.nodes[new_key as usize].root.as_mut() {
+                root.held = false;
+            }
+        }
+        if self.nodes[new_key as usize].rare().parent_corners {
+            self.mark(new_key, dirty::VIEW);
+        }
+        true
+    }
+
     fn insert_with_mode<const IN_REORDER_BATCH: bool>(
         &mut self,
         parent_id: NodeId,

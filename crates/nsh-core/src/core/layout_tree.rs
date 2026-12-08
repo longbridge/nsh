@@ -755,6 +755,37 @@ impl<C> LayoutTree<C> {
         self.mark_stale(child);
     }
 
+    /// Replaces `old_child` at `index` in `parent` with detached `new_child`
+    /// in place without shifting `parent`'s children vector.
+    pub(crate) fn replace_child_at_index(
+        &mut self,
+        parent: NodeId,
+        index: usize,
+        old_child: NodeId,
+        new_child: NodeId,
+    ) {
+        debug_assert!(!self.nodes[key(parent)].detached_children);
+        debug_assert_eq!(self.nodes[key(parent)].children[index], old_child);
+        let was_through = self.baseline_nodes > 0 && self.through(parent);
+        self.nodes[key(old_child)].parent = Link::NONE;
+        self.nodes[key(new_child)].parent = Link::to(parent);
+        self.nodes[key(parent)].children[index] = new_child;
+        if self.nodes[key(old_child)].aligned == Aligned::Baseline
+            || (self.baseline_nodes > 0 && self.through(old_child))
+        {
+            self.sync_aligned(old_child);
+        }
+        if self.baseline_nodes > 0 {
+            if was_through || self.through(parent) {
+                self.sync_children_aligned(parent);
+            } else {
+                self.sync_aligned(new_child);
+            }
+        }
+        self.mark_dirty(parent);
+        self.mark_stale(new_child);
+    }
+
     /// Replaces `parent`'s children with `children`, already the ones it
     /// has in another order plus detached ones joining it. One dirty mark
     /// covers the reorder; the children joining it are made stale as they
