@@ -20,7 +20,7 @@ The large optional parts of a native runtime are Cargo features of the platform 
 | `net` | ureq and rustls: `fetch` and remote images (Linux, Windows, TUI, GPUI; macOS, iOS and Android use the system's HTTP) | `fetch` rejects; `<Image>` shows files, assets and inline data only |
 | `sound` | GStreamer (Linux only: `nsh-platform-linux`, `nsh-linux-app`; the other platforms play sounds with the system's audio) | `Sound.load` rejects with `not-supported`, naming the feature; `AudioPlayer` and `Video` play as before, through GTK |
 | `webview` | WebKitGTK (Linux), WebView2 (Windows) | A web view fails at once, as on a platform that shows none |
-| `webp` | image-webp, the decoder of WebP images (Windows only: `nsh-platform-windows`, `nsh-windows-app`; about 350 kB) | Only WIC reads a WebP: where Windows has a codec for it an image shows and an animation shows its first frame; elsewhere its load fails naming the feature |
+| `webp` | image-webp, the decoder of WebP images (Windows only: `nsh-platform-windows`, `nsh-windows-app`; about 350 kB, saved only with `svg` off too, since resvg decodes the WebP images an SVG embeds with the same crate) | Only WIC reads a WebP: where Windows has a codec for it an image shows and an animation shows its first frame; elsewhere its load fails naming the feature |
 | `media` | Media Foundation and XAudio2 (Windows only: `nsh-platform-windows`, `nsh-windows-app`) | A `Video` shows nothing and a warning naming the feature is logged once; `Sound.load` and `AudioPlayer` fail with `not-supported`, naming the feature |
 
 An app turns them off with `default-features = false` on the platform crate and names what it keeps. A direct dependency
