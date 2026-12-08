@@ -58,7 +58,8 @@ crate-type = ["cdylib", "rlib"]
 # `imagesize-gate`: `imagesize` comes from the gate `nsh_feature_imagesize`.
 # `fs-gate`: `fs/promises` comes from the gate `nsh_std_fs`.
 # `audio-gate`: `Sound` and `AudioPlayer` come from `nsh_feature_audio`.
-nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate", "audio-gate"] }
+# `webview-no-downloads`: browser `<iframe>` web views never report or stage native downloads.
+nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate", "audio-gate", "webview-no-downloads"] }
 nsh-engine.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { workspace = true, optional = true }
