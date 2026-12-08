@@ -80,6 +80,26 @@ mount(() => (
 
 `onContentSizeChange={({ contentSize }) => …}` 与 `Input` 的同名事件一样，在已排版文档的尺寸变化时报告，每帧最多一次。`contentSize` 是完整内容流的尺寸，单位为点，包含视口外的块，不含 `content` 部件的内边距，且独立于固定的视口高度。滚动不会触发该事件，滚动偏移请用 `onScroll`。
 
+### 滚动
+
+`onScroll={({ offset, contentSize, size }) => …}` 报告文档滚动到的位置，键与 [`Scroll`](./scroll.md) 的 `onScroll` 相同：`offset` 是可见部分在内容中的位置（`{ x: 0, y }`，文档只向下滚动），`contentSize` 是滚动经过的内容尺寸（与视口同宽、与内容盒同高），`size` 是视口的尺寸。编辑器完成布局时报告一次，之后其中任何一项变化时再次报告，包括编辑器自身的滚动（按键、保持光标可见）和内容增高。
+
+视图的 ref 读取和设置滚动偏移，并把文档中的某个位置滚入视野而不移动选区：
+
+| 方法 | 作用 |
+| --- | --- |
+| `scrollOffset()` | `Promise<Point>`：文档向下滚动的距离（即 `onScroll` 的 `offset`）。 |
+| `setScrollOffset(offset)` | 滚动到 `offset.y`（负数按 0 处理，`x` 被忽略）。 |
+| `revealPosition(position, center)` | 把文档位置滚入视野；`center` 为真时置于视口中间。首次布局之前调用时，等编辑器有了尺寸再滚动。 |
+
+```tsx
+<RichEditor ref={r => (rich = r)} editor={editor} onScroll={({ offset }) => outline.set(offset.y)} />
+```
+
+```tsx
+rich.revealPosition(headingPos, true);
+```
+
 ### 触摸选区
 
 在 iOS 和 Android 上，编辑器像平台自己的文本视图一样选择文本。长按选中手指下的词，之后移动手指按整词扩展选区；在空白处长按则放置光标。双击选中一个词，三击选中整段。触摸产生的选区两端各有一个手柄（`selectionHandle`，主题 `primary` 色的圆点；在 iOS 上圆点连着一条同色的竖线，沿那一端所在的行），手指拖动手柄即可移动那一端。手指抬起时，系统编辑菜单在选区上方打开，提供剪切、拷贝、粘贴和全选；点按选区会再次打开它，点按光标则打开粘贴和全选。菜单只提供适用的操作：全部选中后不再提供全选，只读编辑器只提供拷贝和全选。每个操作都是编辑器的事务，因此工具栏的 `isActive` 跟随选区，`toggleMark` 作用于它，撤销可以撤回剪切或粘贴。在 iOS 17 及更高版本上，键盘的触控板（按住空格键，或在 iPad 的键盘上用两指）像在文本视图中一样移动光标：沿着一行移动，也能移到上一行或下一行，并滚动以让光标保持可见。点按、键盘、输入法和鼠标的选择方式不变。

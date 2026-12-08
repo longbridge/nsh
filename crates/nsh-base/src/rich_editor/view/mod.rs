@@ -277,6 +277,14 @@ pub enum RichEditorEvent {
         /// The full flow extent in points.
         content_size: Size<Points>,
     },
+    /// The document scrolled, or the viewport or the content changed size
+    /// (a resize, an edit, a node view growing): the offset, the content's
+    /// size and the viewport's, as a `Scroll`'s `onScroll` gives them, when
+    /// one differs from those reported last (first once the editor is laid
+    /// out). The offset is `scrollOffset()`'s: the document scrolls down
+    /// only, so `offset.x` is 0 and the content is as wide as the viewport.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
     /// A table moved inside its horizontal viewport. Content overlays may need to reposition.
     TableScroll,
     /// The document changed.
@@ -361,6 +369,24 @@ impl RichEditorApi {
     /// valid place where they are no text positions).
     pub fn set_selection(&self, anchor: u32, head: u32) {
         self.rv.select_range(anchor as usize, head as usize);
+    }
+
+    /// How far the document is scrolled down (`onScroll`'s `offset`).
+    pub fn scroll_offset(&self) -> Point<Points> {
+        self.rv.scroll_offset()
+    }
+
+    /// Scrolls the document to `offset`: its `y` (a negative one is 0);
+    /// `x` is ignored, the document scrolls down only.
+    pub fn set_scroll_offset(&self, offset: Point<Points>) {
+        self.rv.set_scroll_offset(offset);
+    }
+
+    /// Scrolls document position `position` into view, without moving the
+    /// selection, in the middle of the viewport with `center`; before the
+    /// first layout, once the editor has a size.
+    pub fn reveal_position(&self, position: u32, center: bool) {
+        self.rv.reveal_position(position as usize, center);
     }
 }
 

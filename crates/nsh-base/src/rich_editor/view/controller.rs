@@ -463,6 +463,9 @@ pub(crate) struct Rv {
     pub(crate) content_height: Signal<Points>,
     /// Intrinsic flow extent, without the content box's minimum viewport height.
     pub(crate) document_size: Signal<Size<Points>>,
+    /// A `revealPosition` asked for before the viewport was laid out: the
+    /// document position and whether to center it.
+    pending_reveal: Rc<Cell<Option<(usize, bool)>>>,
     /// A drag scrolling on its own past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
     /// Pending scroll-to-selection state and in-flight slot measurement count.
@@ -548,6 +551,7 @@ impl Rv {
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
             document_size: signal(Size::default()),
+            pending_reveal: Rc::default(),
             autoscroll: Rc::default(),
             scroll_wait: Rc::default(),
             scroll_owner: Owner::current(),
@@ -704,6 +708,16 @@ impl Rv {
                 rv.schedule_scroll(false);
             }
         });
+        // Makes a reveal asked for before the first layout, once the
+        // viewport and the geometry can place it.
+        let rv = self.clone();
+        effect(move || {
+            rv.layout_rev.get();
+            rv.viewport.get();
+            if rv.pending_reveal.get().is_some() && rv.laid_out() {
+                rv.reveal_after_layout();
+            }
+        });
         let rv = self.clone();
         effect(move || {
             rv.focused.get();
@@ -739,6 +753,7 @@ impl Rv {
                 })
             });
         });
+        self.report_scroll();
     }
 
     /// Renders `state`: the blocks when the document changed, the
@@ -3711,6 +3726,129 @@ impl Rv {
             sel.from()
         };
         self.node_box(pos)
+    }
+
+    // Scrolling.
+
+    /// How far the document is scrolled down (`onScroll`'s `offset`).
+    pub(crate) fn scroll_offset(&self) -> Point<Points> {
+        Point::new(px(0.0), self.scroll_y.get_untracked())
+    }
+
+    /// Scrolls the document to `offset`'s `y` (a negative one is 0),
+    /// dropping a reveal still waiting for the first layout: the last
+    /// scroll asked for wins. The document does not scroll sideways.
+    pub(crate) fn set_scroll_offset(&self, offset: Point<Points>) {
+        self.pending_reveal.set(None);
+        let y = offset.y.max(px(0.0));
+        self.scroll_y.set(y);
+        self.scroll.scroll_to(Point::new(px(0.0), y), false);
+    }
+
+    /// The viewport has a size: a reveal can scroll.
+    fn laid_out(&self) -> bool {
+        self.viewport.get_untracked().height > px(0.0)
+    }
+
+    /// Scrolls document position `pos` into view (`center`: to the middle
+    /// of the viewport) without moving the selection; before the first
+    /// layout, once the viewport has a size.
+    pub(crate) fn reveal_position(&self, pos: usize, center: bool) {
+        self.pending_reveal.set(Some((pos, center)));
+        if self.laid_out() {
+            self.reveal_after_layout();
+        }
+    }
+
+    /// Tries the reveal waiting for a placement, and asks for one more
+    /// attempt after this frame's layout when the block's box is not
+    /// measured yet (a view just rendered).
+    fn reveal_after_layout(&self) {
+        self.reveal_pending();
+        if self.pending_reveal.get().is_none() {
+            return;
+        }
+        let rv = self.clone();
+        nsh_core::element::after_render(move || {
+            // The editor can be taken down in the same update.
+            if rv.viewport.try_get().is_some() {
+                rv.reveal_pending();
+            }
+        });
+    }
+
+    /// Makes the reveal asked for, once the geometry can place it.
+    fn reveal_pending(&self) {
+        let Some((pos, center)) = self.pending_reveal.get() else {
+            return;
+        };
+        if self.reveal_pos(pos, center) {
+            self.pending_reveal.set(None);
+        }
+    }
+
+    /// [`Self::reveal_position`] with a viewport: whether it placed `pos`.
+    fn reveal_pos(&self, pos: usize, center: bool) -> bool {
+        let height = self.viewport.get_untracked().height;
+        if height <= px(0.0) {
+            return false;
+        }
+        let top = self.scroll_y.get_untracked();
+        let margin = self.props.scroll_margin.get_untracked();
+        let target = if let Some((y, h)) = super::render::unmounted_block_span(self, pos) {
+            if center {
+                Some((y + h / 2.0 - height / 2.0).max(px(0.0)))
+            } else {
+                reveal_offset(top, height, y, h, margin.top, margin.bottom)
+            }
+        } else {
+            let rect = self
+                .node_box(pos)
+                .or_else(|| self.geo.borrow().caret_rect(pos, Affinity::Downstream));
+            let Some(rect) = rect else { return false };
+            if center {
+                Some((rect.origin.y + rect.size.height / 2.0 - height / 2.0).max(px(0.0)))
+            } else {
+                reveal_offset(
+                    top,
+                    height,
+                    rect.origin.y,
+                    rect.size.height,
+                    margin.top,
+                    margin.bottom,
+                )
+            }
+        };
+        if let Some(y) = target {
+            self.scroll
+                .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
+        }
+        true
+    }
+
+    /// Reports the offset, the content's size and the viewport's
+    /// (`onScroll`) once laid out, and again whenever one of them changes.
+    /// An event no handler waits for is dropped before it reaches JS, so
+    /// the per-frame report of a scroll costs an app that does not listen
+    /// nothing there.
+    fn report_scroll(&self) {
+        let rv = self.clone();
+        let reported = Cell::<Option<(Point<Points>, Size<Points>, Size<Points>)>>::new(None);
+        effect(move || {
+            let viewport = rv.viewport.get();
+            let height = rv.content_height.get();
+            if viewport == Size::default() || height <= px(0.0) {
+                return;
+            }
+            let now = (
+                Point::new(px(0.0), rv.scroll_y.get()),
+                Size::new(viewport.width, height),
+                viewport,
+            );
+            if reported.replace(Some(now)) != Some(now) {
+                rv.cx.emit(RichEditorEvent::Scroll(now.0, now.1, now.2));
+            }
+        });
     }
 
     fn scroll_selected_cell(&self, state: &EditorState, caret: Bounds<Points>) {

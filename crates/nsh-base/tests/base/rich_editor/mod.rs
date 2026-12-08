@@ -2,7 +2,8 @@
 //! splits a block and Backspace joins them back (the base keymap), Mod-b
 //! toggles bold (the starter's keymap), a press places the caret, Markdown
 //! pastes as blocks, a node view renders an atom, undo takes typing
-//! back, and lists' items show their markers.
+//! back, and lists' items show their markers. The view reports where it is
+//! scrolled, scrolls to an offset, and reveals a document position.
 
 mod accessibility;
 mod code_highlight;
@@ -16,6 +17,7 @@ mod extensions;
 mod layout_hits;
 mod marks_clipboard_history;
 mod node_view_presses;
+mod scroll;
 mod selection;
 mod sizing;
 mod structure;

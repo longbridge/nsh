@@ -179,6 +179,16 @@ Scrolling does not report (`onScroll` does). The event stops at idle and its pen
 Rust uses `RichEditor::on_content_size_change`, whose listener receives
 `RichEditorEvent::ContentSizeChange { content_size }`.
 
+The view also tracks the scroll view's offset (`scroll_y`, set from its `on_scroll`), the viewport's size and the
+content box's height. `scroll` (`onScroll`, `RichEditorEvent::Scroll`) reports the offset and the two sizes once the
+view is laid out and whenever one changes: the content is as wide as the viewport (the document scrolls down only)
+and as tall as the content box. The ref reads the offset (`scrollOffset`, `scroll_offset`), scrolls to one
+(`setScrollOffset`, `set_scroll_offset`; a negative `y` is 0 and `x` is ignored) and reveals a document position
+without moving the selection (`revealPosition(position, center)`, `reveal_position`), by the block's or the caret's
+box, the window's estimate for an unmounted block and the `scroll_margin`; before the first layout it waits for one,
+as the code `Editor`'s reveal does, and a later `setScrollOffset` drops it. An unmounted block's box remains a query
+of its own (`node_rect` answers only for blocks that have been measured).
+
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
 (`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's

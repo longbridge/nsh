@@ -119,6 +119,30 @@ document scrolls in. A chat composer is an editor with a `maxHeight` and no heig
 the viewport and excluding the `content` part's padding. It stays independent of a fixed viewport height.
 Scrolling does not report a change; use `onScroll` for the offset.
 
+### Scrolling
+
+`onScroll={({ offset, contentSize, size }) => …}` reports where the document is scrolled, with the keys
+[`Scroll`](./scroll.md)'s `onScroll` gives: `offset` is the visible part's position in the content (`{ x: 0, y }`:
+the document scrolls down only), `contentSize` what it scrolls over (as wide as the viewport, as tall as the
+content box) and `size` the viewport's. It reports once the editor is laid out, and again whenever one of them
+changes, including scrolls the editor makes itself (keys, keeping the caret in view) and content that grows.
+
+The view's ref reads and sets the offset and reveals a document position without moving the selection:
+
+| Method | What it does |
+| --- | --- |
+| `scrollOffset()` | `Promise<Point>`: how far the document is scrolled down (`onScroll`'s `offset`). |
+| `setScrollOffset(offset)` | Scrolls to `offset.y` (a negative one is 0; `x` is ignored). |
+| `revealPosition(position, center)` | Scrolls a document position into view, in the middle of the viewport with `center`. Before the first layout, once the editor has a size. |
+
+```tsx
+<RichEditor ref={r => (rich = r)} editor={editor} onScroll={({ offset }) => outline.set(offset.y)} />
+```
+
+```tsx
+rich.revealPosition(headingPos, true);
+```
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the

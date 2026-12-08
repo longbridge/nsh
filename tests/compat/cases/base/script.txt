@@ -5693,6 +5693,25 @@ expect Width: true
 covers [events] onContentSizeChange
 covers [nsh/base] createRichEditor
 
+# base-rich-editor-scroll
+# The scroll event reports the offset, the content's size and the
+# viewport's; the ref reads the offset, scrolls to one and reveals a
+# document position.
+tap id:case-base-rich-editor-scroll
+expect At: 0
+expect Extent: true true
+expect Viewport: 360 120
+tap id:scroll-to
+expect At: 300
+tap id:scroll-read
+expect Read: 300
+tap id:scroll-reveal
+expect Line 60
+tap id:scroll-reveal-check
+expect Moved: true
+covers [events] onScroll
+covers [nsh/base] createRichEditor
+
 # base-dock-tab-scroll
 # The tabs do not fit the bar: they are in a scroll view as wide as the
 # bar, and the tab the ref displays stays the displayed one.
