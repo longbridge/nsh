@@ -26,7 +26,6 @@ pub mod desktop;
 mod effects;
 pub mod element;
 pub mod fake;
-mod fenwick;
 pub mod file_dialog;
 pub mod file_type;
 pub mod filesystem;

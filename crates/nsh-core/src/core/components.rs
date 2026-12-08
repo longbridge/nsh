@@ -831,6 +831,21 @@ impl Expanded {
             children: Vec::new(),
         }
     }
+
+    /// Whether this expanded element is a bare view node with no children,
+    /// text, or ref (as every `RowPlaceholder` is).
+    pub(super) fn is_plain_placeholder(&self) -> bool {
+        self.part == Part::Node
+            && self.tag == Tag::View
+            && self.children.is_empty()
+            && self.text.is_none()
+            && self
+                .attrs
+                .rare
+                .as_ref()
+                .and_then(|r| r.element_ref.as_ref())
+                .is_none()
+    }
 }
 
 #[cfg(test)]
@@ -1469,7 +1484,7 @@ pub(super) struct Components {
     pub(super) presses: Vec<(NodeId, crate::PressEvent, AnswerSlot<bool>)>,
     /// Pointers to pass on inside elements as the next commit starts
     /// ([`crate::element::ElementRef::hover_at`]); `None`: it left.
-    pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>)>,
+    pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>)>,
     /// The web views' downloads ([`crate::webview::downloads`]): the
     /// sessions, their files and the platform's replies.
     pub(super) downloads: crate::webview::downloads::Downloads,
@@ -2288,6 +2303,16 @@ impl<M: TextEngine> Core<M> {
     /// of (their timers, IO and background work run on it).
     pub fn set_task_runtime(&mut self, runtime: tokio::runtime::Handle) {
         self.components.executor.set_runtime(runtime);
+    }
+
+    /// Like [`Self::set_task_runtime`], deferring runtime creation until a
+    /// component task is first polled or a blocking task starts.
+    #[doc(hidden)]
+    pub fn set_task_runtime_lazy(
+        &mut self,
+        init: impl FnOnce() -> tokio::runtime::Handle + 'static,
+    ) {
+        self.components.executor.set_lazy_runtime(init);
     }
 
     /// When the components' soonest timer is due ([`crate::element::timer`]):
@@ -3329,7 +3354,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Node `id` goes: what the views' renders and the app's classes knew
     /// of it goes too.
-    fn forget_node_extras(&mut self, id: NodeId) {
+    pub(super) fn forget_node_extras(&mut self, id: NodeId) {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
         }
@@ -5573,7 +5598,7 @@ impl<M: TextEngine> Core<M> {
     /// content of the nested component hosted by `nested`: it leaves the
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
-    fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
+    pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
         if self.components.slot_names.remove(&child).is_some() {
             self.unslot(child);
             return;
@@ -8119,7 +8144,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
-            Action::HoverAt(id, mouse) => self.components.hovers.push((id, mouse)),
+            Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
             Action::ImageInfo(uri, answer) => {
                 let id = self.components.next_image_info;
                 self.components.next_image_info += 1;

@@ -597,7 +597,7 @@ pub(crate) fn decode_prop<'js>(
         }));
     }
     if name == "style" {
-        let (style, patch) = style_declarations(&value, warnings)?;
+        let (style, patch, _) = decode_style_prop(&value, warnings)?;
         return Ok(Some(Op::SetStyle { id, style, patch }));
     }
     let mut cx = tag.map_or_else(HostCx::default, HostCx::for_element);
@@ -642,20 +642,42 @@ pub(crate) fn style_patch<'js>(
     value: &Value<'js>,
     warnings: &mut Warnings,
 ) -> rquickjs::Result<StylePatch> {
-    Ok(style_declarations(value, warnings)?.1)
+    let mut budget = MAX_ARRAY_ITEMS;
+    let mut entries = StyleEntries::default();
+    style_entries(value, &mut entries, 0, &mut budget)?;
+    if entries.list.is_empty() {
+        return Ok(StylePatch::default());
+    }
+    // Stack-allocated scratch style: avoids a throwaway heap `Box<Style>`.
+    let mut style = Style::default();
+    decode_style(entries.list, &mut style, warnings, &mut budget, None)
 }
 
 /// Style `value` decoded, the items of all its arrays (nested styles,
 /// shadows, transforms, ...) read within one budget of
-/// [`MAX_ARRAY_ITEMS`]: more throws a `RangeError`.
-fn style_declarations<'js>(
+/// [`MAX_ARRAY_ITEMS`]: more throws a `RangeError`. Returns the resolved
+/// style, its patch, and only the animated-value JS objects referenced by
+/// its declarations (empty for plain styles).
+pub(crate) fn decode_style_prop<'js>(
     value: &Value<'js>,
     warnings: &mut Warnings,
-) -> rquickjs::Result<(Box<Style>, StylePatch)> {
+) -> rquickjs::Result<(Box<Style>, StylePatch, Vec<Value<'js>>)> {
     let mut budget = MAX_ARRAY_ITEMS;
     let mut entries = StyleEntries::default();
     style_entries(value, &mut entries, 0, &mut budget)?;
-    decode_style(entries.list, warnings, &mut budget)
+    let mut style = Box::<Style>::default();
+    let mut animated = Vec::new();
+    if entries.list.is_empty() {
+        return Ok((style, StylePatch::default(), animated));
+    }
+    let patch = decode_style(
+        entries.list,
+        &mut style,
+        warnings,
+        &mut budget,
+        Some(&mut animated),
+    )?;
+    Ok((style, patch, animated))
 }
 
 /// A style's properties in the order they were first set, the last value
@@ -731,13 +753,16 @@ fn style_entries<'js>(
     Ok(())
 }
 
-/// Style `entries` decoded, the items of their arrays taken from `budget`.
+/// Style `entries` decoded into `style`, the items of their arrays taken
+/// from `budget`. When `animated` is `Some`, collects every animated-value
+/// JS object referenced by a recorded declaration.
 fn decode_style<'js>(
     entries: Vec<(String, Value<'js>)>,
+    style: &mut Style,
     warnings: &mut Warnings,
     budget: &mut u32,
-) -> rquickjs::Result<(Box<Style>, StylePatch)> {
-    let mut style = Box::<Style>::default();
+    mut animated: Option<&mut Vec<Value<'js>>>,
+) -> rquickjs::Result<StylePatch> {
     let mut patch = StylePatch::default();
     for (key, value) in entries {
         // `undefined` sets nothing (`color: active ? c : undefined`): the
@@ -752,7 +777,7 @@ fn decode_style<'js>(
             let len = take_len(layers, budget)?;
             match shadow_list(&key, layers, len) {
                 Ok(css) => {
-                    if let Err(e) = patch.set(&mut style, &key, StyleValue::Str(&css)) {
+                    if let Err(e) = patch.set(style, &key, StyleValue::Str(&css)) {
                         warnings.warn(format!("style `{key}`: {e:?}"));
                     }
                 }
@@ -766,29 +791,51 @@ fn decode_style<'js>(
             // The list of steps, which CSS's string cannot hold with
             // animated values.
             let len = take_len(items, budget)?;
-            decode_transform_list(items, len, &mut style, &mut patch, warnings)?;
+            decode_transform_list(
+                items,
+                len,
+                style,
+                &mut patch,
+                warnings,
+                animated.as_deref_mut(),
+            )?;
             continue;
         }
         if let Some((property, axes)) = transform_property(&key) {
             // `[x, y]`, or an animated value: the bridge's forms, which CSS's
             // string cannot hold.
+            let mut step_animated = Vec::new();
             let steps = match value.as_array() {
                 Some(items) => {
-                    match transform_axes(&key, items, take_len(items, budget)?, axes, warnings)? {
+                    let collect = animated.is_some().then_some(&mut step_animated);
+                    match transform_axes(
+                        &key,
+                        items,
+                        take_len(items, budget)?,
+                        axes,
+                        warnings,
+                        collect,
+                    )? {
                         Some(steps) => Some(steps),
                         None => continue,
                     }
                 }
-                None => animated_value(&value)
-                    .map(|node| vec![(axes[0], axes[0].identity(), Some(node))]),
+                None => animated_value(&value).map(|node| {
+                    if animated.is_some() {
+                        step_animated.push(value.clone());
+                    }
+                    vec![(axes[0], axes[0].identity(), Some(node))]
+                }),
             };
             if let Some(steps) = steps {
                 let decl = StyleDecl::SetTransform(property, steps.into());
-                if patch.push(&mut style, decl).is_err() {
+                if patch.push(style, decl).is_err() {
                     warnings.warn(format!(
                         "too many transforms (at most {})",
                         nsh_core::MAX_TRANSFORMS
                     ));
+                } else if let Some(out) = animated.as_deref_mut() {
+                    out.extend(step_animated);
                 }
                 continue;
             }
@@ -807,7 +854,7 @@ fn decode_style<'js>(
                 }
             }
             let joined = words.join(" ");
-            if let Err(e) = patch.set(&mut style, &key, StyleValue::Str(&joined)) {
+            if let Err(e) = patch.set(style, &key, StyleValue::Str(&joined)) {
                 warnings.warn(format!("style `{key}`: {e:?}"));
             }
             continue;
@@ -815,7 +862,11 @@ fn decode_style<'js>(
         if let Some(node) = animated_value(&value) {
             match AnimationProp::from_name(&key) {
                 Some(prop) => {
-                    let _ = patch.push(&mut style, StyleDecl::Animated(prop, node));
+                    if patch.push(style, StyleDecl::Animated(prop, node)).is_ok()
+                        && let Some(out) = animated.as_deref_mut()
+                    {
+                        out.push(value);
+                    }
                 }
                 None => warnings.warn(format!("style `{key}` cannot be animated natively")),
             }
@@ -836,7 +887,7 @@ fn decode_style<'js>(
                 continue;
             }
         };
-        match patch.set(&mut style, &key, v) {
+        match patch.set(style, &key, v) {
             Ok(()) => {}
             Err(StyleError::UnknownProperty) => {
                 warnings.warn(format!("unsupported style property `{key}`"))
@@ -846,7 +897,7 @@ fn decode_style<'js>(
             }
         }
     }
-    Ok((style, patch))
+    Ok(patch)
 }
 
 /// `boxShadow` / `textShadow` as a list of layers (`{ x, y, blur, spread,
@@ -934,12 +985,13 @@ fn transform_property(key: &str) -> Option<(TransformProperty, [TransformKind; 2
 
 /// `translate: [x, y]` / `scale: [x, y]`: numbers, CSS strings or animated
 /// values per axis (`translate: [x]` is x alone, `scale: [k]` both).
-fn transform_axes(
+fn transform_axes<'js>(
     key: &str,
-    items: &rquickjs::Array<'_>,
+    items: &rquickjs::Array<'js>,
     len: u32,
     axes: [TransformKind; 2],
     warnings: &mut Warnings,
+    mut animated: Option<&mut Vec<Value<'js>>>,
 ) -> rquickjs::Result<Option<TransformSteps>> {
     let translate = key == "translate";
     let len = len as usize;
@@ -958,6 +1010,9 @@ fn transform_axes(
             (false, _, _) => axes[1],
         };
         if let Some(node) = animated_value(&item) {
+            if let Some(out) = animated.as_deref_mut() {
+                out.push(item);
+            }
             steps.push((kind, kind.identity(), Some(node)));
             continue;
         }
@@ -995,14 +1050,16 @@ type TransformSteps = Vec<(TransformKind, f32, Option<nsh_core::animation::NodeI
 
 /// `transform: [{ perspective: 800 }, { rotateY: animatedValue }]`: steps
 /// whose amounts may be animated values, in `transform`'s place.
-fn decode_transform_list(
-    items: &rquickjs::Array<'_>,
+fn decode_transform_list<'js>(
+    items: &rquickjs::Array<'js>,
     len: u32,
     style: &mut Style,
     patch: &mut StylePatch,
     warnings: &mut Warnings,
+    animated: Option<&mut Vec<Value<'js>>>,
 ) -> rquickjs::Result<()> {
     let mut steps = Vec::new();
+    let mut step_animated = Vec::new();
     for i in 0..len as usize {
         for entry in items.get::<Object>(i)?.props::<String, Value>() {
             let (key, value) = entry?;
@@ -1013,7 +1070,12 @@ fn decode_transform_list(
             // Animated entries keep their place in the list; the animated
             // value replaces the placeholder amount.
             let (amount, node) = match animated_value(&value) {
-                Some(node) => (Some(kind.identity()), Some(node)),
+                Some(node) => {
+                    if animated.is_some() {
+                        step_animated.push(value);
+                    }
+                    (Some(kind.identity()), Some(node))
+                }
                 None => (
                     match value.as_string() {
                         Some(s) if kind.is_angle() => parse_angle(&s.to_string()?),
@@ -1035,6 +1097,8 @@ fn decode_transform_list(
             "too many transforms (at most {})",
             nsh_core::MAX_TRANSFORMS
         ));
+    } else if let Some(out) = animated {
+        out.extend(step_animated);
     }
     Ok(())
 }
@@ -1532,9 +1596,7 @@ mod tests {
     /// The declarations a style applies over class styles.
     fn style(source: &str) -> StylePatch {
         with_value(source, |v| {
-            style_declarations(&v.value, &mut Warnings::default())
-                .unwrap()
-                .1
+            style_patch(&v.value, &mut Warnings::default()).unwrap()
         })
     }
 

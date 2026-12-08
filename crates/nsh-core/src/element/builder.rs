@@ -762,6 +762,7 @@ crate::static_reactive!(AccessibilityState: AccessibilityState);
 crate::static_reactive!(EdgeInsets: EdgeInsets);
 crate::static_reactive!(Style: Style);
 crate::static_reactive!(PointerEvents: PointerEvents);
+crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.

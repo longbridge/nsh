@@ -12,6 +12,7 @@
 //! their order are [`DiffRun::Kept`] and the others [`DiffRun::Moved`].
 
 use std::{
+    cell::RefCell,
     hash::{BuildHasher, Hash},
     rc::Rc,
     sync::OnceLock,
@@ -99,6 +100,10 @@ struct Matched {
     /// when asked for ([`ListDiff::of_keys`]): where a few rows went is
     /// found without pairing every row.
     keys: Option<Keys>,
+    /// Cached [`ListDiff::new_indices_of`] results for lazy key diffs so
+    /// multiple callers (e.g. cell signal updates and `ListState::reorder`)
+    /// reuse one sparse scan instead of repeating it.
+    sparse_cache: RefCell<FxHashMap<u32, Option<u32>>>,
 }
 
 /// A list's keys, old and new.
@@ -174,6 +179,7 @@ impl ListDiff {
                 end: end as u32,
                 sources: OnceLock::from(sources),
                 keys: None,
+                sparse_cache: RefCell::default(),
             }),
             runs: OnceLock::new(),
         })
@@ -206,6 +212,7 @@ impl ListDiff {
                 end: end as u32,
                 sources: OnceLock::new(),
                 keys: Some((old, new)),
+                sparse_cache: RefCell::default(),
             }),
             runs: OnceLock::new(),
         })
@@ -359,6 +366,7 @@ impl ListDiff {
                     end: m.end + after,
                     sources: OnceLock::from(sources),
                     keys: None,
+                    sparse_cache: RefCell::default(),
                 }),
                 runs: OnceLock::new(),
             };
@@ -424,6 +432,24 @@ impl ListDiff {
         }
     }
 
+    /// O(1) splice check when either side of the changed middle is empty
+    /// (pure insert or pure delete), without touching keys or pairing rows.
+    pub(crate) fn as_trivial_splice(&self) -> Option<(u32, u32, u32)> {
+        let m = self.matched.as_ref()?;
+        let removed = self.old_len - m.start - m.end;
+        let inserted = self.new_len - m.start - m.end;
+        (removed == 0 || inserted == 0).then_some((m.start, removed, inserted))
+    }
+
+    /// Shorter side of the changed middle for a key-matched diff, or `0`.
+    pub(crate) fn middle_min_len(&self) -> u32 {
+        self.matched.as_ref().map_or(0, |m| {
+            let removed = self.old_len - m.start - m.end;
+            let inserted = self.new_len - m.start - m.end;
+            removed.min(inserted)
+        })
+    }
+
     /// The change as one splice, `(at, removed, inserted)`, when it is one
     /// (no row moved, and one stretch of rows changed).
     pub fn as_splice(&self) -> Option<(u32, u32, u32)> {
@@ -433,15 +459,36 @@ impl ListDiff {
             // changes, or a move.
             let removed = self.old_len - m.start - m.end;
             let inserted = self.new_len - m.start - m.end;
+            if removed == 0 || inserted == 0 {
+                return Some((m.start, removed, inserted));
+            }
             if m.lazy()
                 && let Some((old, new)) = &m.keys
             {
                 // One key on both sides past the rows that stayed is no
-                // splice: the first new row's, or (a row moved to the end)
-                // the last one's, found by one scan without a table.
+                // splice: probe O(1) endpoints/midpoints first (catches
+                // reversals and rotations without a linear scan), then scan
+                // `middle_old` for the first/last new key without a table.
                 let (s, e) = (m.start as usize, m.end as usize);
                 let middle_old = &old[s..old.len() - e];
                 let middle_new = &new[s..new.len() - e];
+                let probes_new = [
+                    middle_new.first(),
+                    middle_new.last(),
+                    middle_new.get(middle_new.len() / 2),
+                ];
+                let probes_old = [
+                    middle_old.first(),
+                    middle_old.last(),
+                    middle_old.get(middle_old.len() / 2),
+                ];
+                if probes_new
+                    .iter()
+                    .flatten()
+                    .any(|k| probes_old.iter().flatten().any(|o| o == k))
+                {
+                    return None;
+                }
                 if [middle_new.first(), middle_new.last()]
                     .into_iter()
                     .flatten()
@@ -523,8 +570,9 @@ impl ListDiff {
 
     /// [`Self::new_index`] of each of `olds`, without whether it moved:
     /// one pass over the rows' stretches for them all, O(stretches × log
-    /// olds), without working out the runs.
-    pub(crate) fn new_indices_of(&self, olds: &[u32]) -> Vec<Option<u32>> {
+    /// olds), without working out the runs. For lazy key diffs, resolves
+    /// only the requested rows and caches the answers across calls.
+    pub fn new_indices_of(&self, olds: &[u32]) -> Vec<Option<u32>> {
         let mut out = vec![None; olds.len()];
         if olds.is_empty() {
             return out;
@@ -533,7 +581,40 @@ impl ListDiff {
             && m.lazy()
             && let Some((old, new)) = &m.keys
         {
-            sparse_new_indices(m.start, m.end, old, new, olds, &mut out);
+            let mut missing = Vec::new();
+            let mut missing_pos: Vec<(u32, usize)> = Vec::new();
+            {
+                let cache = m.sparse_cache.borrow();
+                for (n, &i) in olds.iter().enumerate() {
+                    if i >= self.old_len {
+                        continue;
+                    }
+                    if i < m.start {
+                        out[n] = Some(i);
+                    } else if i >= self.old_len - m.end {
+                        out[n] = Some(i + self.new_len - self.old_len);
+                    } else if let Some(&cached) = cache.get(&i) {
+                        out[n] = cached;
+                    } else {
+                        missing.push(i);
+                        missing_pos.push((i, n));
+                    }
+                }
+            }
+            if missing.is_empty() {
+                return out;
+            }
+            missing.sort_unstable();
+            missing.dedup();
+            let mut resolved = vec![None; missing.len()];
+            sparse_new_indices(m.start, m.end, old, new, &missing, &mut resolved);
+            let mut cache = m.sparse_cache.borrow_mut();
+            for (&i, &to) in missing.iter().zip(&resolved) {
+                cache.insert(i, to);
+            }
+            for (i, n) in missing_pos {
+                out[n] = cache.get(&i).copied().flatten();
+            }
             return out;
         }
         let mut sorted: Vec<(u32, usize)> = olds.iter().copied().zip(0..).collect();
@@ -558,8 +639,10 @@ impl ListDiff {
 /// [`ListDiff::new_indices_of`] from the keys, for `olds` rows: for each of
 /// them, which occurrence of its key it is in the old rows past the `start`
 /// that stayed, then where that occurrence is in the new rows. Two passes
-/// over the keys, looking each up in a table of only `olds`' keys (which
-/// stays in the caches), in place of pairing every row.
+/// over the keys (stopping Pass 1 at the largest asked old row and Pass 2
+/// once every wanted occurrence is found), looking each up in a table of
+/// only `olds`' keys (which stays in the caches), in place of pairing every
+/// row.
 fn sparse_new_indices(
     start: u32,
     end: u32,
@@ -572,6 +655,7 @@ fn sparse_new_indices(
     // Of each key asked for: the rows asked (`(old row, olds index)`,
     // sorted), and the occurrence each is.
     let mut asked: FxHashMap<u64, Vec<(u32, usize)>> = FxHashMap::default();
+    let mut max_old = start;
     for (n, &i) in olds.iter().enumerate() {
         if i >= old_len {
             continue;
@@ -581,6 +665,7 @@ fn sparse_new_indices(
         } else if i >= old_len - end {
             out[n] = Some(i + new_len - old_len);
         } else {
+            max_old = max_old.max(i);
             asked.entry(old[i as usize]).or_default().push((i, n));
         }
     }
@@ -591,10 +676,12 @@ fn sparse_new_indices(
         rows.sort_unstable();
     }
     // (rows seen, rows asked passed) per key, then the occurrence wanted
-    // of each asked row: `(key, occurrence, olds index)`.
+    // of each asked row: `(key, occurrence, olds index)`. Rows after
+    // `max_old` cannot change any asked row's occurrence count.
     let mut seen: FxHashMap<u64, (u32, usize)> = FxHashMap::default();
     let mut wanted: FxHashMap<u64, Vec<(u32, usize)>> = FxHashMap::default();
-    for i in start..old_len - end {
+    let mut remaining = 0usize;
+    for i in start..=max_old {
         let k = old[i as usize];
         let Some(rows) = asked.get(&k) else {
             continue;
@@ -606,8 +693,12 @@ fn sparse_new_indices(
         {
             wanted.entry(k).or_default().push((*count, n));
             *passed += 1;
+            remaining += 1;
         }
         *count += 1;
+    }
+    if remaining == 0 {
+        return;
     }
     // Each wanted occurrence among the new rows (in order, as found).
     let mut seen: FxHashMap<u64, (u32, usize)> = FxHashMap::default();
@@ -622,6 +713,10 @@ fn sparse_new_indices(
         {
             out[n] = Some(j);
             *passed += 1;
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            break;
         }
         *count += 1;
     }
@@ -1092,5 +1187,44 @@ mod tests {
             }
             assert_eq!(d.clone().widened(2, 3), runs.clone().widened(2, 3));
         }
+    }
+
+    #[test]
+    fn lazy_new_indices_of_caches_and_handles_overlapping_queries() {
+        let old: Vec<u64> = vec![10, 20, 30, 20, 40, 50, 60, 70, 80, 90];
+        let new: Vec<u64> = vec![10, 80, 20, 999, 50, 20, 30, 70, 90];
+        let full = ListDiff::new(&old, &new).unwrap();
+        let lazy = ListDiff::of_keys(old.into(), new.into()).unwrap();
+        // First query resolves a subset (simulating `move_rows`).
+        let first = [0, 1, 2, 3, 4, 8, 9, 1, 99];
+        assert_eq!(lazy.new_indices_of(&first), full.new_indices_of(&first));
+        assert!(lazy.is_lazy());
+        // Exact repeat is served entirely from `sparse_cache`.
+        assert_eq!(lazy.new_indices_of(&first), full.new_indices_of(&first));
+        // Overlapping query mixing cached, uncached, removed, prefix/suffix, and duplicate rows.
+        let second = [3, 5, 6, 4, 7, 5, 0, 9, 100];
+        assert_eq!(lazy.new_indices_of(&second), full.new_indices_of(&second));
+        assert!(lazy.is_lazy());
+    }
+
+    #[test]
+    fn lazy_trivial_splice_and_reversal_avoid_pairing_every_row() {
+        let len = 50_000u64;
+        let old: Vec<u64> = (0..len).collect();
+        // Pure insert at middle stays lazy in `as_splice` and `as_trivial_splice`.
+        let mut inserted = old.clone();
+        inserted.splice(1000..1000, [u64::MAX - 1, u64::MAX]);
+        let d = ListDiff::of_keys(old.clone().into(), inserted.into()).unwrap();
+        assert_eq!(d.as_trivial_splice(), Some((1000, 0, 2)));
+        assert_eq!(d.as_splice(), Some((1000, 0, 2)));
+        assert!(d.is_lazy());
+
+        // Full reversal returns `None` from `as_splice` via O(1) endpoint probe, staying lazy.
+        let rev: Vec<u64> = old.iter().rev().copied().collect();
+        let d = ListDiff::of_keys(old.into(), rev.into()).unwrap();
+        assert_eq!(d.as_trivial_splice(), None);
+        assert_eq!(d.middle_min_len(), len as u32);
+        assert_eq!(d.as_splice(), None);
+        assert!(d.is_lazy());
     }
 }

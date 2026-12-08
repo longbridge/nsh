@@ -292,7 +292,8 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+definition anywhere in the document. Export writes their destinations and optional titles inline.
 
 ## Commands
 

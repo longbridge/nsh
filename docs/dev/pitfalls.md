@@ -525,6 +525,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
+- **Android, the native handle and `NshView.destroy`**: `destroy` frees the handle on the UI thread, and a view still
+  attached keeps getting input after it, so UI-thread callers check `handle() != 0` before a `Native` call. No other
+  thread reads `NshView.handle` unguarded: long work (an image download, a pick being read) takes a handle of its own
+  on the UI thread (`Native.retain`) and gives it back after its last use (`Native.release`), so `destroy` never
+  frees one it holds; a short call from any thread (`send`, a component's `emit` / `setSize`) reads and uses the
+  handle under `NshView.hostLock`, which `destroy` holds while it clears the handle.
 - **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it

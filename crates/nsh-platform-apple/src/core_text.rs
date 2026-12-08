@@ -418,6 +418,34 @@ pub fn paragraph_is_rtl(writing_direction: Option<bool>, text: &str, utf16_offse
     writing_direction.unwrap_or_else(|| natural_rtl_at(text, utf16_offset))
 }
 
+/// Whether a UTF-16 unit ends a paragraph (bidi class B: `\n`, `\r`,
+/// U+2029, ...; all in the BMP, so one unit each).
+pub fn ends_paragraph(unit: u16) -> bool {
+    char::from_u32(unit.into())
+        .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
+}
+
+/// Whether the characters `range` of `string` end with a paragraph
+/// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
+/// its paragraph).
+pub fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
+    let end = range.location + range.length;
+    end > range.location.max(0)
+        && string.string().is_some_and(|chars| {
+            // SAFETY: an index within the string.
+            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
+        })
+}
+
+/// A strong right-to-left character (Hebrew, Arabic and the scripts near
+/// them), or one in a block that may hold one: a paragraph it starts lays
+/// out right to left.
+pub fn starts_rtl(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x08FF | 0x200F | 0x202B | 0x202E | 0x2067 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
 /// CoreText flush factor matching `CTParagraphStyle`'s alignment and writing
 /// direction for a line (in particular, a truncated last line).
 pub fn flush_factor(align: TextAlign, layout_rtl: bool, paragraph_rtl: bool) -> CGFloat {

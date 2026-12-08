@@ -1291,9 +1291,9 @@ fn flush() {
         for uri in app.inline_images.prune() {
             ffi::release_image(&uri);
         }
-        // Bound properties follow the styles just applied: all of them, so
-        // what the batch inserted gets its values.
-        app.animation.outputs(&mut out, true);
+        // Bound properties follow the styles just applied: only changed,
+        // newly bound, restyled, or re-inserted views emit outputs.
+        app.animation.outputs(&mut out, false);
         if !out.is_empty() {
             ffi::submit(&out.finish());
         }

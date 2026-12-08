@@ -4,9 +4,12 @@
 //!
 //! Ported from prosemirror-tables (MIT, © Marijn Haverbeke and others).
 
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::cell::Cell;
+use std::sync::Arc;
 
 use nsh_core::prelude::{Points, px};
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 use super::{TableRole, table_role};
@@ -103,10 +106,10 @@ pub struct TableMap {
     pub problems: Vec<TableProblem>,
 }
 
-// Maps of the tables used last: views and commands ask for the same
-// tables again and again, and nodes never change.
-const CACHE_SIZE: usize = 16;
-static CACHE: Mutex<Vec<(Node, Arc<TableMap>)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+thread_local! {
+    static COMPUTED: Cell<usize> = const { Cell::new(0) };
+}
 
 impl TableMap {
     /// The most slots a map holds (`width` × `height`). A grid past it
@@ -114,24 +117,30 @@ impl TableMap {
     /// JSON), and allocating it could exhaust memory.
     pub const MAX_SLOTS: usize = 1 << 20;
 
-    /// The map of `table` (a node whose type's `tableRole` is `table`),
-    /// cached for the tables used last.
+    /// The map of `table` (a node whose type's `tableRole` is `table`).
+    ///
+    /// Computes the map on every call so no table subtrees or schemas are
+    /// kept alive by a global cache. Model callers share per-`EditorState`
+    /// maps via `EditorState::table_map`, and the view memoizes per drawn
+    /// table (`view/table.rs`).
     pub fn get(table: &Node) -> Arc<TableMap> {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = cache.iter().position(|(node, _)| node.ptr_eq(table)) {
-            let entry = cache.remove(i);
-            let map = entry.1.clone();
-            cache.insert(0, entry);
-            return map;
-        }
-        let map = Arc::new(Self::compute(table));
-        cache.insert(0, (table.clone(), map.clone()));
-        cache.truncate(CACHE_SIZE);
-        map
+        Arc::new(Self::compute(table))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compute_count() -> usize {
+        COMPUTED.with(Cell::get)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_compute_count() {
+        COMPUTED.with(|n| n.set(0));
     }
 
     /// The map of `table`, computed (prosemirror-tables' `computeMap`).
     pub fn compute(table: &Node) -> TableMap {
+        #[cfg(test)]
+        COMPUTED.with(|n| n.set(n.get() + 1));
         let width = find_width(table);
         let height = table.child_count();
         let Some(slots) = width
@@ -243,7 +252,7 @@ impl TableMap {
     // prosemirror-tables' `findBadColWidths`: the cells whose `colwidth`
     // disagrees with their columns' widths.
     fn find_bad_col_widths(&mut self, col_widths: &[Option<(f64, usize)>], table: &Node) {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut found = Vec::new();
         for i in 0..self.map.len() {
             let pos = self.map[i];
@@ -364,7 +373,7 @@ impl TableMap {
     /// reading order.
     pub fn cells_in_rect(&self, rect: Rect) -> Vec<usize> {
         let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         for row in rect.top..rect.bottom {
             for col in rect.left..rect.right {
                 let index = row * self.width + col;
@@ -412,16 +421,29 @@ impl TableMap {
     /// view lays a table's grid out with.
     pub fn cells(&self) -> Vec<(usize, Rect)> {
         let mut cells: Vec<(usize, Rect)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for &pos in &self.map {
+        let mut seen = FxHashSet::default();
+        // A cell's first slot in reading order is its top left corner, as
+        // `try_find_cell` finds it; spreading from there, rather than
+        // searching the map again for each cell, keeps this linear in the
+        // slots.
+        for (i, &pos) in self.map.iter().enumerate() {
             if pos == 0 || !seen.insert(pos) {
                 continue;
             }
-            if let Some(rect) = self.try_find_cell(pos) {
-                cells.push((pos, rect));
+            let (left, top) = (i % self.width, i / self.width);
+            let mut right = left + 1;
+            let mut bottom = top + 1;
+            while right < self.width && self.map[i + (right - left)] == pos {
+                right += 1;
             }
+            while bottom < self.height && self.map[i + self.width * (bottom - top)] == pos {
+                bottom += 1;
+            }
+            cells.push((pos, Rect::new(left, top, right, bottom)));
         }
-        crate::sort::sort_by_key(&mut cells, |(pos, _)| *pos);
+        if !cells.windows(2).all(|w| w[0].0 < w[1].0) {
+            crate::sort::sort_by_key(&mut cells, |(pos, _)| *pos);
+        }
         cells
     }
 }
@@ -509,24 +531,22 @@ pub(crate) fn width_json(width: f64) -> Value {
     }
 }
 
-/// The widths of `table`'s columns as its cells' `colwidth`s give them
-/// (the width most cells of a column agree on), none for a column no
-/// cell gives a width.
-pub fn column_widths(table: &Node) -> Vec<Option<Points>> {
-    let map = TableMap::get(table);
+/// The widths of `table`'s columns from a precomputed `map`.
+pub(crate) fn column_widths_in(map: &TableMap, table: &Node) -> Vec<Option<Points>> {
     let mut widths: Vec<Option<Points>> = vec![None; map.width];
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     for (i, &pos) in map.map.iter().enumerate() {
-        if !seen.insert(pos) {
+        if pos == 0 || !seen.insert(pos) {
             continue;
         }
         let Some(cell) = table.node_at(pos) else {
             continue;
         };
-        let Some(colwidth) = colwidth(&cell) else {
+        let Some(colwidth) = cell.attrs().get("colwidth").and_then(Value::as_array) else {
             continue;
         };
-        for (j, width) in colwidth.into_iter().enumerate() {
+        for (j, value) in colwidth.iter().enumerate() {
+            let width = value.as_f64().unwrap_or(0.0);
             let col = (i + j) % map.width.max(1);
             if width > 0.0 && col < widths.len() && widths[col].is_none() {
                 widths[col] = Some(px(width as f32));
@@ -534,6 +554,13 @@ pub fn column_widths(table: &Node) -> Vec<Option<Points>> {
         }
     }
     widths
+}
+
+/// The widths of `table`'s columns as its cells' `colwidth`s give them
+/// (the width most cells of a column agree on), none for a column no
+/// cell gives a width.
+pub fn column_widths(table: &Node) -> Vec<Option<Points>> {
+    column_widths_in(&TableMap::get(table), table)
 }
 
 /// Whether `node` is a table (its type's `tableRole` is `table`).

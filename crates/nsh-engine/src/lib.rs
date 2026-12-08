@@ -251,6 +251,9 @@ pub struct Bundle {
     pub code: BundleCode,
     /// Source map (JSON) used to show app source locations in stack traces.
     pub source_map: Option<Arc<str>>,
+    /// Path to a sibling `bundle.js.map` recorded by [`Bundle::read_trusted`]
+    /// and read lazily only if stack trace symbolication needs it.
+    pub(crate) source_map_path: Option<std::path::PathBuf>,
     /// What the code may do.
     pub policy: Policy,
     /// What relative request URLs resolve against (the page's URL on the
@@ -430,6 +433,7 @@ impl Bundle {
         Self {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
+            source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -451,6 +455,7 @@ impl Bundle {
         Self {
             code: BundleCode::Source(code),
             source_map: None,
+            source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -532,6 +537,7 @@ impl Bundle {
     /// Attaches a source map.
     pub fn with_source_map(mut self, map: impl Into<Arc<str>>) -> Self {
         self.source_map = Some(map.into());
+        self.source_map_path = None;
         self
     }
 
@@ -557,9 +563,10 @@ impl Bundle {
     }
 
     /// Reads a JS source bundle written by `nsh build` (`bundle.js`), plus
-    /// `bundle.js.map`, the app's `capabilities.json`, its id and the
-    /// schemes it claims (`app.json` `"id"` and `"schemes"`) next to it
-    /// if present. Bytecode (`bundle.nshc`) is refused: files can be replaced, and
+    /// `capabilities.json`, its id and the schemes it claims (`app.json` `"id"`
+    /// and `"schemes"`) next to it if present. A sibling `bundle.js.map` is
+    /// recorded by path and read on demand only when stack-trace symbolication
+    /// runs. Bytecode (`bundle.nshc`) is refused: files can be replaced, and
     /// only [`Bundle::read_trusted`] (the app's own resources) or a verified
     /// package may load bytecode.
     pub fn read(path: &std::path::Path) -> io::Result<Bundle> {
@@ -580,16 +587,25 @@ impl Bundle {
     /// inside the app's own signed bundle).
     pub unsafe fn read_trusted(path: &std::path::Path) -> io::Result<Bundle> {
         let bytes = std::fs::read(path)?;
-        let bundle = if path.extension().is_some_and(|e| e == "nshc") {
+        let mut bundle = if path.extension().is_some_and(|e| e == "nshc") {
             // SAFETY: guaranteed by the caller.
             unsafe { Bundle::bytecode(bytes) }
         } else {
             Bundle::source(String::from_utf8(bytes).map_err(io::Error::other)?)
         };
-        let mut bundle = match std::fs::read_to_string(path.with_file_name("bundle.js.map")) {
-            Ok(map) if !map.is_empty() => bundle.with_source_map(map),
-            _ => bundle,
-        };
+        // Defer reading `bundle.js.map` (often several megabytes) until an
+        // exception actually needs stack-trace symbolication.
+        let map_path = path.with_file_name("bundle.js.map");
+        if std::fs::metadata(&map_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let map_path = if map_path.is_absolute() {
+                map_path
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&map_path))
+                    .unwrap_or(map_path)
+            };
+            bundle.source_map_path = Some(map_path);
+        }
         if let Ok(json) = std::fs::read_to_string(path.with_file_name("capabilities.json")) {
             bundle.policy.declared = Some(parse_capabilities(&json).map_err(io::Error::other)?);
         }
@@ -1667,6 +1683,7 @@ enum Message {
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
     ShaderPipelineRefused(NodeId, u64),
+    ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
@@ -1699,16 +1716,20 @@ enum Message {
     FontsChanged,
     Remount,
     /// An event of a request (by the hop it is for: events of a hop the
-    /// engine left are dropped).
-    Fetch(Requester, u64, FetchEvent),
-    /// Hop `.1` of the request `.2` for a bundled file read it on a
-    /// blocking thread ([`Net::asset`]): its bytes, or why there are none.
+    /// engine left are dropped). Boxed so `FetchEvent::Head(HttpHead)` does
+    /// not inflate every message in the channel.
+    Fetch(Requester, u64, Box<FetchEvent>),
+    /// Hop `hop` of `request` for a bundled file read it on a blocking thread
+    /// ([`Net::asset`]): its bytes, or why there are none. Boxed so
+    /// `HttpRequest` does not inflate every message in the channel.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    AssetRead(Requester, u64, HttpRequest, Result<Vec<u8>, String>),
-    Hot(HotUpdate),
+    AssetRead(Box<AssetRead>),
+    /// Boxed: development-only and larger than common UI messages.
+    Hot(Box<HotUpdate>),
     /// A chunk [`MountSink::load_chunk`] was asked for, or why it could
-    /// not be loaded (its id and the message).
-    Chunk(Result<Chunk, (String, String)>),
+    /// not be loaded (its id and the message). Boxed because chunks load
+    /// rarely and carry `BundleCode` + `source_map`.
+    Chunk(Box<Result<Chunk, (String, String)>>),
     Perf(Option<Arc<perf::PerfMonitor>>),
     /// The embedding app's design tokens.
     Tokens(Option<Box<Tokens>>),
@@ -1967,6 +1988,13 @@ impl EngineControl {
             .send(Message::ShaderPipelineRefused(id, source_revision));
     }
 
+    /// Reports that a fill's or an effect's first frame for its mounted
+    /// [source revision](nsh_core::shader::ShaderLayer::source_revision)
+    /// was drawn ([`shader::ShaderView::take_first_frame`]): `onReady`.
+    pub fn shader_first_frame(&self, id: NodeId, source_revision: u64) {
+        let _ = self.tx.send(Message::ShaderFirstFrame(id, source_revision));
+    }
+
     /// Reports the displays (desktops: on start, in
     /// [`Engine::start_with`]'s setup, so the app reads them as it first
     /// renders, then whenever they change).
@@ -2060,19 +2088,19 @@ impl EngineControl {
     /// Applies a development update in place. When it cannot be applied,
     /// [`MountSink::hot_update_failed`] asks the platform to reload.
     pub fn hot_update(&self, update: HotUpdate) {
-        let _ = self.tx.send(Message::Hot(update));
+        let _ = self.tx.send(Message::Hot(Box::new(update)));
     }
 
     /// Hands over the chunk [`MountSink::load_chunk`] asked for: the
     /// dynamic imports waiting for it continue.
     pub fn chunk_loaded(&self, chunk: Chunk) {
-        let _ = self.tx.send(Message::Chunk(Ok(chunk)));
+        let _ = self.tx.send(Message::Chunk(Box::new(Ok(chunk))));
     }
 
     /// Chunk `id` could not be loaded: the dynamic imports waiting for it
     /// fail with `message` (a later import asks for it again).
     pub fn chunk_failed(&self, id: String, message: String) {
-        let _ = self.tx.send(Message::Chunk(Err((id, message))));
+        let _ = self.tx.send(Message::Chunk(Box::new(Err((id, message)))));
     }
 
     /// A display frame began, after [`MountSink::request_frame`]: runs the
@@ -2271,8 +2299,9 @@ impl Engine {
         F: FnOnce() -> M + Send + 'static,
         S: MountSink,
     {
-        let image_cache = config.cache.open_images(config.app.app_id());
-        let media_files = Arc::new(media_files(&config, &app_access(&config.app)));
+        let resources = LaunchResources::open(&config);
+        let image_cache = resources.image_cache.clone();
+        let media_files = resources.media_files.clone();
         let (tx, rx) = crossbeam_channel::unbounded();
         let modality = Arc::default();
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
@@ -2300,6 +2329,7 @@ impl Engine {
                     engine_stop,
                     engine_quit_listeners,
                     engine_downloads,
+                    resources,
                 )
             })?;
         Ok(Engine {
@@ -2405,6 +2435,7 @@ const QUIT_GRACE: Duration = Duration::from_millis(20);
 const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments, reason = "engine thread launch state")]
 fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     mut config: EngineConfig,
     make_text_engine: F,
@@ -2413,6 +2444,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     stop: Arc<std::sync::atomic::AtomicBool>,
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     downloads: nsh_core::webview::downloads::DownloadCleanup,
+    resources: LaunchResources,
 ) {
     let (tx, rx) = messages;
     raise_thread_priority();
@@ -2421,7 +2453,15 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     let _clock = config.clock.enter();
     let _context = config.context.enter();
     let Some(mut driver) = with_autorelease_pool(|| {
-        Driver::start(config, make_text_engine(), Rc::new(sink), tx, &rx, stop)
+        Driver::start(
+            config,
+            make_text_engine(),
+            Rc::new(sink),
+            tx,
+            &rx,
+            stop,
+            resources,
+        )
     }) else {
         return;
     };
@@ -2549,11 +2589,12 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             downloads: downloads.clone(),
         };
         setup(&control);
+        let resources = LaunchResources::open(&config);
         config.context = app_context(&config);
         let _clock = config.clock.enter();
         let _context = config.context.enter();
         let mut driver = with_autorelease_pool(|| {
-            Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop)
+            Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop, resources)
         })?;
         driver.state.core.set_download_cleanup(downloads);
         Some(LocalEngine {
@@ -2786,6 +2827,39 @@ struct Driver<M: TextEngine + 'static> {
     quitting: bool,
 }
 
+/// Resources opened once at engine launch and shared between [`Engine`] (the
+/// platform thread) and [`Driver`] (the engine thread) so startup does not
+/// canonicalize paths or open caches twice.
+struct LaunchResources {
+    access: Arc<Access>,
+    media_files: Arc<nsh_core::access::MediaFiles>,
+    #[cfg(not(target_arch = "wasm32"))]
+    image_cache: Option<nsh_core::image::DiskCache>,
+    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    bundle_paths: Option<nsh_core::access::TrustedPaths>,
+}
+
+impl LaunchResources {
+    fn open(config: &EngineConfig) -> Self {
+        let access = Arc::new(app_access(&config.app));
+        let bundle_paths = match &config.app {
+            App::Js(bundle) => Some(bundle_system_paths(config, bundle)),
+            App::Rust(_) => None,
+        };
+        let media_files = Arc::new(media_files_with(config, &access, bundle_paths.as_ref()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_cache = config.cache.open_images(config.app.app_id());
+        Self {
+            access,
+            media_files,
+            #[cfg(not(target_arch = "wasm32"))]
+            image_cache,
+            #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+            bundle_paths,
+        }
+    }
+}
+
 impl<M: TextEngine + 'static> Driver<M> {
     /// Sets up the core, starts the app and submits its first frame.
     fn start(
@@ -2795,6 +2869,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         tx: Sender<Message>,
         rx: &Receiver<Message>,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        resources: LaunchResources,
     ) -> Option<Self> {
         config.pinned.apply(&mut config.environment);
         drawn_shaders(&mut config.environment, false);
@@ -2808,7 +2883,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
-        let access = Arc::new(app_access(&config.app));
+        let access = resources.access;
         let mut core = Core::new(text_engine.clone(), config.viewport);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
@@ -2850,7 +2925,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         // The roots local media files are read under, as `fs/promises`
         // reads files (where it has a file system: the desktops).
-        let media_files = Arc::new(media_files(&config, &access));
+        let media_files = resources.media_files;
         core.set_media_files(media_files.clone());
         #[cfg(not(target_arch = "wasm32"))]
         core.set_image_context(nsh_core::image::loader::Context {
@@ -2861,7 +2936,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             access: access.clone(),
             media_files,
             // The same cache as the platform's ([`Engine::image_cache`]).
-            disk: config.cache.open_images(config.app.app_id()),
+            disk: resources.image_cache,
             // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
             transport: None,
         });
@@ -2896,11 +2971,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             core.set_main_window(window);
         }
         // WebAssembly has no threads for a runtime: tasks' timers are
-        // `nsh_core::time`'s there, fired by the driver.
+        // `nsh_core::time`'s there, fired by the driver. Defer creating the
+        // shared tokio pool until the first async component task or blocking
+        // call actually runs.
         #[cfg(not(target_arch = "wasm32"))]
-        let runtime = config.runtime.clone().unwrap_or_else(shared_runtime);
-        #[cfg(not(target_arch = "wasm32"))]
-        core.set_task_runtime(runtime.clone());
+        match config.runtime.clone() {
+            Some(runtime) => core.set_task_runtime(runtime),
+            None => core.set_task_runtime_lazy(shared_runtime),
+        }
         // Where the fonts below report a failure that comes after the WOFF
         // decoder they waited for.
         let late_fonts = LateFontErrors::default();
@@ -3053,7 +3131,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 hops: 0,
                 assets: config.assets.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
-                runtime,
+                runtime: config.runtime.clone(),
             },
         };
 
@@ -3102,7 +3180,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                         asset_base: config.assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
-                        paths: bundle_system_paths(&config, bundle),
+                        paths: resources
+                            .bundle_paths
+                            .unwrap_or_else(|| bundle_system_paths(&config, bundle)),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
                         }),
@@ -3270,7 +3350,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::ShaderPipelineRefused(id, revision) => {
+            Message::ShaderPipelineRefused(id, revision) | Message::ShaderFirstFrame(id, revision) => {
+                let ready = matches!(message, Message::ShaderFirstFrame(..));
                 // A preceding handler may have replaced the source in this same
                 // turn. Apply its JS ops and Rust bindings before checking the result.
                 let script = self.script.as_ref();
@@ -3280,10 +3361,19 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !self.quitting {
                     self.state.submit_mount(&*self.sink, batch);
                 }
-                if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
+                let event = if ready {
                     self.state
-                        .events
-                        .push(JsEvent::Event(id, EventKind::Error, payload));
+                        .core
+                        .shader_first_frame(id, revision)
+                        .map(|payload| (EventKind::Ready, payload))
+                } else {
+                    self.state
+                        .core
+                        .shader_pipeline_refused(id, revision)
+                        .map(|payload| (EventKind::Error, payload))
+                };
+                if let Some((kind, payload)) = event {
+                    self.state.events.push(JsEvent::Event(id, kind, payload));
                     self.state.deliver_events(script);
                 }
                 true
@@ -3867,6 +3957,16 @@ enum Requester {
     Task(u32),
 }
 
+/// Payload of [`Message::AssetRead`], boxed so `HttpRequest` does not inflate
+/// every message sent over the engine's channel.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct AssetRead {
+    who: Requester,
+    hop: u64,
+    request: HttpRequest,
+    read: Result<Vec<u8>, String>,
+}
+
 /// Requests between the app (JS and Rust components' tasks) and the
 /// platform's network stack.
 struct Net {
@@ -3890,10 +3990,10 @@ struct Net {
     /// Where requests of `asset:/` URLs are answered from
     /// ([`EngineConfig::assets`]).
     assets: Option<Arc<dyn Assets>>,
-    /// The runtime whose blocking pool reads them (the components'
-    /// tasks').
+    /// The runtime whose blocking pool reads bundled assets, initialized
+    /// lazily via [`shared_runtime`] when the embedder gave none.
     #[cfg(not(target_arch = "wasm32"))]
-    runtime: tokio::runtime::Handle,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 /// The host's wake-up for what the network reports from outside a pump
@@ -4070,13 +4170,13 @@ impl Net {
         let hop = self.hops;
         let Some(network) = &self.network else {
             let failed = FetchEvent::Failed("this host has no network stack".to_owned());
-            let _ = self.tx.send(Message::Fetch(id, hop, failed));
+            let _ = self.tx.send(Message::Fetch(id, hop, Box::new(failed)));
             return;
         };
         let tx = self.tx.clone();
         let notify = self.notify.clone();
         let events: FetchEvents = Box::new(move |event| {
-            let _ = tx.send(Message::Fetch(id, hop, event));
+            let _ = tx.send(Message::Fetch(id, hop, Box::new(event)));
             notify.wake();
         });
         let task = network.fetch(request, events);
@@ -4127,9 +4227,11 @@ impl Net {
             None
         };
         if let Some(refused) = refused {
-            let _ = self
-                .tx
-                .send(Message::Fetch(who, hop, FetchEvent::Failed(refused)));
+            let _ = self.tx.send(Message::Fetch(
+                who,
+                hop,
+                Box::new(FetchEvent::Failed(refused)),
+            ));
             return;
         }
         let Some(assets) = &self.assets else {
@@ -4142,10 +4244,16 @@ impl Net {
             let assets = assets.clone();
             let tx = self.tx.clone();
             let notify = self.notify.clone();
+            let runtime = self.runtime.get_or_insert_with(shared_runtime);
             // The read reports itself; nothing awaits its handle.
-            drop(self.runtime.spawn_blocking(move || {
+            drop(runtime.spawn_blocking(move || {
                 let bytes = assets.read(&file);
-                let _ = tx.send(Message::AssetRead(who, hop, request, bytes));
+                let _ = tx.send(Message::AssetRead(Box::new(AssetRead {
+                    who,
+                    hop,
+                    request,
+                    read: bytes,
+                })));
                 notify.wake();
             }));
         }
@@ -4209,7 +4317,7 @@ impl Net {
             }
         };
         for event in events {
-            let _ = self.tx.send(Message::Fetch(who, hop, event));
+            let _ = self.tx.send(Message::Fetch(who, hop, Box::new(event)));
         }
     }
 
@@ -4470,7 +4578,10 @@ impl<M: TextEngine> State<M> {
         for id in ids {
             if !sink.load_chunk(&id) {
                 let message = "this host does not load chunks (the app was built split)".to_owned();
-                let _ = self.net.tx.send(Message::Chunk(Err((id, message))));
+                let _ = self
+                    .net
+                    .tx
+                    .send(Message::Chunk(Box::new(Err((id, message)))));
             }
         }
     }
@@ -5023,6 +5134,20 @@ fn press_outside<M: TextEngine>(
     }
 }
 
+/// Marks a live resize burst when resize messages arrive within
+/// [`RESIZE_BURST_GAP`], skipping offscreen wrapping-text measurement until
+/// the burst ends. A manual clock wakes nothing to end one, and tests want
+/// their layout whole.
+fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
+    if nsh_core::time::manual() {
+        return;
+    }
+    if state.resize_burst_ends.is_some_and(|ends| now < ends) {
+        state.core.set_resizing(true);
+    }
+    state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
+}
+
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
     match message {
@@ -5182,15 +5307,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::Resize(size) => {
-            // The next within a burst's gap: a window being dragged. A manual
-            // clock wakes nothing to end one, and a test wants its layout whole.
-            if !nsh_core::time::manual() {
-                let now = nsh_core::time::now();
-                if state.resize_burst_ends.is_some_and(|ends| now < ends) {
-                    state.core.set_resizing(true);
-                }
-                state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
-            }
+            note_resize_burst(state, nsh_core::time::now());
             state.core.set_viewport(size);
             state.resized = Some(size);
         }
@@ -5203,7 +5320,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         // Only the startup drain bypasses the driver's refusal handling:
         // before the first mount there is no fill that could be refused.
-        Message::ShaderPipelineRefused(..) => {}
+        Message::ShaderPipelineRefused(..) | Message::ShaderFirstFrame(..) => {}
         Message::ShadersUnavailable => {
             state.shaders_unavailable = true;
             if state.environment.shaders {
@@ -5221,6 +5338,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::RootSize(id, size, insets) => {
+            note_resize_burst(state, nsh_core::time::now());
             state.core.set_root_size(id, size, insets);
             match state.roots_resized.iter_mut().find(|(i, _)| *i == id) {
                 Some((_, latest)) => *latest = size,
@@ -5267,7 +5385,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::FontsChanged => state.core.fonts_changed(),
         Message::Remount => state.core.remount(),
-        Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, event)) {
+        Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, *event)) {
             (_, None) => {}
             (Requester::Js(id), Some(event)) => {
                 if let Some(script) = script {
@@ -5288,13 +5406,15 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.fetch_refused(id, refused.message, refused.url)
             }
         },
-        Message::AssetRead(who, hop, request, read) => {
-            state.net.asset_read(who, hop, request, read)
+        Message::AssetRead(read) => {
+            state
+                .net
+                .asset_read(read.who, read.hop, read.request, read.read)
         }
-        Message::Hot(update) => state.hot.push(update),
+        Message::Hot(update) => state.hot.push(*update),
         Message::Chunk(chunk) => {
             if let Some(script) = script {
-                script.chunk(chunk);
+                script.chunk(*chunk);
             }
         }
         Message::Perf(monitor) => {
@@ -5497,14 +5617,28 @@ fn app_access(app: &App) -> Access {
 
 /// The roots local media files are read under, as `fs/promises` reads
 /// files (where the platform has a file system for apps: the native OSes).
-fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::MediaFiles {
+fn media_files_with(
+    config: &EngineConfig,
+    access: &Access,
+    bundle_paths: Option<&nsh_core::access::TrustedPaths>,
+) -> nsh_core::access::MediaFiles {
     match &config.app {
-        App::Js(bundle) => nsh_core::access::MediaFiles::new(
-            access,
-            data_dir(config).as_deref(),
-            &bundle_system_paths(config, bundle),
-            nsh_core::access::native_files(config.environment.os),
-        ),
+        App::Js(bundle) => {
+            let owned;
+            let paths = match bundle_paths {
+                Some(paths) => paths,
+                None => {
+                    owned = bundle_system_paths(config, bundle);
+                    &owned
+                }
+            };
+            nsh_core::access::MediaFiles::new(
+                access,
+                data_dir(config).as_deref(),
+                paths,
+                nsh_core::access::native_files(config.environment.os),
+            )
+        }
         App::Rust(root) if root.capabilities_ref().is_some() => nsh_core::access::MediaFiles::new(
             access,
             data_dir(config).as_deref(),
@@ -6841,6 +6975,230 @@ mount(App);
         assert!(
             missing.is_empty(),
             "rows never bound: {missing:?} ({texts:?})"
+        );
+    }
+
+    #[test]
+    fn message_size_stays_compact() {
+        let size = std::mem::size_of::<super::Message>();
+        let floor = std::mem::size_of::<nsh_core::EventPayload>() + 16;
+        assert!(
+            size <= floor,
+            "Message grew to {size} bytes (expected <= {floor}); keep oversized rare payloads boxed"
+        );
+    }
+
+    #[cfg(feature = "js-core")]
+    #[test]
+    fn read_trusted_defers_source_map_until_js_error() {
+        use std::sync::{Arc, Mutex};
+
+        use nsh_core::ApproxTextEngine;
+
+        use super::{AppError, Bundle, EngineConfig, LocalEngine, MountBatch, MountSink};
+
+        struct ErrorSink(Arc<Mutex<Vec<String>>>);
+        impl MountSink for ErrorSink {
+            fn submit(&self, _: MountBatch) {}
+            fn report(&self, error: &AppError) {
+                self.0.lock().unwrap().push(format!(
+                    "{}\n{}",
+                    error.message,
+                    error.stack.as_deref().unwrap_or("")
+                ));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-lazy-sourcemap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle_path = dir.join("bundle.js");
+        let map_path = dir.join("bundle.js.map");
+        std::fs::write(&bundle_path, "throw new Error('boom');\n").unwrap();
+        std::fs::write(
+            &map_path,
+            r#"{"version":3,"sources":["./src/App.tsx"],"names":[],"mappings":"AAAA"}"#,
+        )
+        .unwrap();
+
+        let bundle = Bundle::read(&bundle_path).unwrap();
+        assert!(
+            bundle.source_map.is_none(),
+            "Bundle::read should not eagerly load bundle.js.map into memory"
+        );
+        assert!(bundle.source_map_path.is_some());
+
+        // Explicit `with_source_map` overrides any deferred path.
+        let overridden = bundle.clone().with_source_map("{}");
+        assert!(overridden.source_map.is_some());
+        assert!(overridden.source_map_path.is_none());
+
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _engine = LocalEngine::start(
+            EngineConfig::new(bundle),
+            ApproxTextEngine,
+            ErrorSink(errors.clone()),
+        );
+        let reported = errors.lock().unwrap().join("\n");
+        assert!(
+            reported.contains("src/App.tsx:1:"),
+            "expected lazily loaded source map to symbolicate stack trace, got: {reported}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn core_without_async_tasks_does_not_initialize_lazy_runtime() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{ApproxTextEngine, Core};
+
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let calls = init_calls.clone();
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(320.0), Points(240.0)));
+        core.set_task_runtime_lazy(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            super::shared_runtime()
+        });
+        let _ = core.commit();
+        core.run_component_tasks();
+        assert_eq!(
+            init_calls.load(Ordering::SeqCst),
+            0,
+            "tokio runtime must not be created when no async task runs"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn root_size_activates_and_clears_resize_burst_mode() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, ROOT_ID, TextEngine, TextLayout,
+            prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink, RESIZE_BURST_GAP};
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            offscreen_measures: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = (String, <ApproxTextEngine as TextEngine>::Prepared);
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                (text.text.clone(), self.inner.prepare(text))
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                if prepared.0.starts_with("offscreen ") {
+                    self.offscreen_measures.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.measure(&prepared.1, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(&prepared.1, size)
+            }
+        }
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        #[component]
+        fn TallPage() -> impl IntoElement {
+            view().w_full().child(view().h(px(2000.0))).child(text(
+                "offscreen wrapping paragraph that should stay held during live resize bursts",
+            ))
+        }
+
+        let offscreen_measures = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<TallPage>()));
+        config.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                offscreen_measures: offscreen_measures.clone(),
+            },
+            NoopSink,
+        )
+        .expect("engine starts");
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+        assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "initial layout measures the offscreen paragraph"
+        );
+        offscreen_measures.store(0, Ordering::SeqCst);
+
+        // First RootSize arms the burst window; a second within RESIZE_BURST_GAP
+        // enables `Core::set_resizing(true)`.
+        engine.control().set_root_size(
+            ROOT_ID,
+            Size::new(Points(360.0), Points(200.0)),
+            EdgeInsets::default(),
+        );
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+
+        engine.control().set_root_size(
+            ROOT_ID,
+            Size::new(Points(320.0), Points(200.0)),
+            EdgeInsets::default(),
+        );
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+
+        // Width changes while resizing stay held for offscreen wrapping text.
+        engine
+            .driver
+            .state
+            .core
+            .set_viewport(Size::new(Points(120.0), Points(200.0)));
+        let _ = engine.driver.state.core.commit();
+        assert_eq!(
+            offscreen_measures.load(Ordering::SeqCst),
+            0,
+            "offscreen wrapping text must not re-measure while RootSize burst is active"
+        );
+
+        // Once RESIZE_BURST_GAP passes, turn() clears resize mode and catches up.
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(
+            engine.driver.state.resize_burst_ends.is_none(),
+            "resize burst ends after RESIZE_BURST_GAP"
+        );
+        assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "offscreen wrapping text catches up once the burst clears"
         );
     }
 }

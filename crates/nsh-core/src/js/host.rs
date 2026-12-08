@@ -131,7 +131,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
             Tag::Shader => on::VIEW | on::SHADER | on::FILL,
-            Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
+            Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT | on::SHADER_EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
             Tag::ScreenTransition => on::SHADER | on::TRANSITION,
@@ -283,6 +283,8 @@ pub mod on {
     /// `<Shader>` only (a shader that fills its box, not an effect or a
     /// transition).
     pub const FILL: u32 = 1 << 17;
+    /// `<ShaderEffect>` only (not `ScreenEffect`).
+    pub const SHADER_EFFECT: u32 = 1 << 18;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -962,6 +964,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::FILL,
         "(e: { message: string }) => void",
         "The device refused this fill's pipeline. Fires once for the current source.",
+    ),
+    (
+        EventKind::Ready,
+        on::FILL | on::SHADER_EFFECT,
+        "() => void",
+        "The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`).",
     ),
     (
         EventKind::LoadEnd,

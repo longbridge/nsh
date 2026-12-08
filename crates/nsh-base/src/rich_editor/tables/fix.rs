@@ -10,12 +10,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{
-    TableRole,
-    map::{TableMap, TableProblem},
-    table_node_types, table_role,
-    util::remove_col_span,
-};
+use super::{TableRole, map::TableProblem, table_node_types, table_role, util::remove_col_span};
 use crate::rich_editor::{
     model::{Fragment, Node},
     state::{EditorState, Plugin, PluginKey, PluginSpec, Transaction},
@@ -88,7 +83,7 @@ pub fn fix_table(
     table_pos: usize,
     tr: Option<Transaction>,
 ) -> Option<Transaction> {
-    let map = TableMap::get(table);
+    let map = state.table_map(table);
     if map.problems.is_empty() || map.problems == [TableProblem::TooLarge] {
         return tr;
     }
@@ -204,7 +199,10 @@ pub fn fix_tables_plugin() -> Plugin {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::test_util::*, *};
+    use super::{
+        super::{map::TableMap, test_util::*},
+        *,
+    };
     use crate::rich_editor::state::TextSelection;
 
     #[test]

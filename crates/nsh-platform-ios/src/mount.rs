@@ -584,10 +584,23 @@ fn refresh_inset(s: &Slot) -> Points {
         .refresh_inset()
 }
 
+/// Last dynamic values written to a view's `UIView` / `CALayer` / `Decor`
+/// by [`apply_dynamic`], so idle animated views skip redundant Obj-C calls.
+#[derive(Default)]
+struct AppliedDynamic {
+    opacity: Option<u32>,
+    background: Option<Color>,
+    border_color: Option<Color>,
+    text_color: Option<Option<Color>>,
+    transform: Option<CATransform3D>,
+    shader_args: Vec<(u16, AnimationValue)>,
+}
+
 struct Slot {
     native: Native,
     style: ViewStyle,
     decor: Decor,
+    applied: AppliedDynamic,
     events: EventMask,
     /// The logical parent the core inserted this node in, for hardware-key
     /// ancestry even when the native view is hosted elsewhere (a screen, a
@@ -715,6 +728,7 @@ impl Slot {
             tracked: 0,
             states: 0,
             styled: false,
+            applied: AppliedDynamic::default(),
             edge_element: None,
             edge_named: None,
         }
@@ -1505,11 +1519,11 @@ impl Mounter {
                     return false;
                 }
                 if self.disappearing.remove(&child)
-                    && let Some(c) = self.slot(child)
+                    && let Some(c) = self.views.get_mut(child as usize)
                 {
                     // Back before its removal finished animating.
                     c.native.view().layer().removeAllAnimations();
-                    if apply_dynamic(c, &self.animator) {
+                    if apply_dynamic(c, &self.animator, true).1 {
                         self.untransformed.push(child);
                     }
                 }
@@ -1715,6 +1729,12 @@ impl Mounter {
                         }
                     }
                 }
+                // A non-center `transformOrigin` depends on the view's bounds size.
+                if let Some(s) = self.slot_mut(id)
+                    && s.style.transform_origin != nsh_core::TransformOrigin::CENTER
+                {
+                    s.applied.transform = None;
+                }
                 // A bounce jumps by a quarter of the height.
                 if let Some(s) = self.slot(id)
                     && let Some(a) = s
@@ -1829,8 +1849,8 @@ impl Mounter {
                         .iter()
                         .map(|v| v.tag() as NodeId)
                         .collect();
-                    if let Some(s) = self.slot(id)
-                        && apply_dynamic(s, &self.animator)
+                    if let Some(s) = self.views.get_mut(id as usize)
+                        && apply_dynamic(s, &self.animator, true).1
                     {
                         self.untransformed.push(id);
                     }
@@ -2085,8 +2105,8 @@ impl Mounter {
                     }
                     // Bound values apply now too (a canvas reads them when
                     // it draws next).
-                    if let Some(s) = self.slot(id)
-                        && apply_dynamic(s, &self.animator)
+                    if let Some(s) = self.views.get_mut(id as usize)
+                        && apply_dynamic(s, &self.animator, true).1
                     {
                         self.untransformed.push(id);
                     }
@@ -3168,13 +3188,11 @@ impl Mounter {
 
     /// Marks `id` as a cell of a mirrored list (or not), flipping it back.
     fn set_in_mirrored(&mut self, id: NodeId, mirrored: bool) {
-        if let Some(c) = self.slot_mut(id)
+        if let Some(c) = self.views.get_mut(id as usize)
             && c.in_mirrored != mirrored
         {
             c.in_mirrored = mirrored;
-            if let Some(c) = self.slot(id)
-                && apply_dynamic(c, &self.animator)
-            {
+            if apply_dynamic(c, &self.animator, true).1 {
                 self.untransformed.push(id);
             }
         }
@@ -3373,8 +3391,8 @@ impl Mounter {
                     // the closure runs synchronously inside it.
                     let this = unsafe { &mut *this };
                     this.decorate_animated(id);
-                    if let Some(s) = this.slot(id)
-                        && apply_dynamic(s, &this.animator)
+                    if let Some(s) = this.views.get_mut(id as usize)
+                        && apply_dynamic(s, &this.animator, true).1
                     {
                         this.untransformed.push(id);
                     }
@@ -3382,8 +3400,8 @@ impl Mounter {
             }
             None => {
                 self.decorate(id);
-                if let Some(s) = self.slot(id)
-                    && apply_dynamic(s, &self.animator)
+                if let Some(s) = self.views.get_mut(id as usize)
+                    && apply_dynamic(s, &self.animator, true).1
                 {
                     self.untransformed.push(id);
                 }
@@ -3461,6 +3479,8 @@ impl Mounter {
         if bound.is_some() {
             apply_bound_decor(s, animator);
         }
+        s.applied.background = None;
+        s.applied.border_color = None;
     }
 
     /// The core asked for the states of `id` it reads (`active:`, ...).
@@ -3688,6 +3708,8 @@ impl Mounter {
         if bound.is_some() {
             apply_bound_decor(s, animator);
         }
+        s.applied.background = None;
+        s.applied.border_color = None;
     }
 
     fn set_image(
@@ -6485,10 +6507,13 @@ impl Mounter {
 
     /// The bound uniforms of shader view `id` onto its shader.
     fn push_shader_args(&mut self, id: NodeId) {
-        if let Some(s) = self.views.get(id as usize)
+        if let Some(s) = self.views.get_mut(id as usize)
             && self.shaders.has(id)
         {
-            self.shaders.set_args(id, shader_args(s, &self.animator));
+            s.applied.shader_args.clear();
+            update_shader_args(s, &self.animator);
+            self.shaders
+                .set_args(id, s.applied.shader_args.iter().copied());
         }
     }
 
@@ -6522,12 +6547,12 @@ impl Mounter {
     /// The removal animation of view `id` finished.
     pub(crate) fn disappeared(&mut self, id: NodeId) {
         if self.disappearing.remove(&id)
-            && let Some(s) = self.slot(id)
+            && let Some(s) = self.views.get_mut(id as usize)
         {
             let view = s.native.view();
             view.removeFromSuperview();
             view.layer().removeAllAnimations();
-            apply_dynamic(s, &self.animator);
+            apply_dynamic(s, &self.animator, true);
         }
     }
 
@@ -6800,40 +6825,30 @@ impl Mounter {
     }
 
     fn apply_animations(&mut self) {
-        let animator = &self.animator;
-        for &id in &self.animated {
-            if let Some(s) = self.views.get(id as usize)
-                && apply_dynamic(s, animator)
-            {
-                self.untransformed.push(id);
-            }
-        }
-        // Shaders get their bound uniforms; those that picture the views
-        // take them again.
         let pictured = self.shaders.pictured();
         for &id in &self.animated {
-            if let Some(s) = self.views.get(id as usize) {
-                if self.shaders.has(id) {
-                    self.shaders.set_args(id, shader_args(s, animator));
-                }
-                if pictured {
-                    self.shaders.ui_changed(s.native.view());
-                }
+            let Some(s) = self.views.get_mut(id as usize) else {
+                continue;
+            };
+            let (mut changed, untransformed) = apply_dynamic(s, &self.animator, false);
+            if untransformed {
+                self.untransformed.push(id);
             }
-        }
-        // GPU views' renderers get their bound props' changes.
-        for &id in &self.animated {
-            if let Some(s) = self.views.get(id as usize) {
-                self.gpu.animated(id, &s.bindings, animator);
+            // Shaders get their bound uniforms when any slot changed.
+            if self.shaders.has(id) && update_shader_args(s, &self.animator) {
+                self.shaders
+                    .set_args(id, s.applied.shader_args.iter().copied());
+                changed = true;
             }
-        }
-        // Components get their bound props' changes (no view borrowed while
-        // they run but their own slot).
-        for &id in &self.animated {
-            if let Some(s) = self.views.get_mut(id as usize)
-                && let Native::Component(host) = &mut s.native
-            {
-                host.push(&s.bindings, animator);
+            if changed && pictured {
+                self.shaders.ui_changed(s.native.view());
+            }
+            // GPU views' renderers get their bound props' changes.
+            self.gpu.animated(id, &s.bindings, &self.animator);
+            // Components get their bound props' changes (no view borrowed while
+            // they run but their own slot).
+            if let Native::Component(host) = &mut s.native {
+                host.push(&s.bindings, &self.animator);
             }
         }
         // Sticky cells that stick an animated value further in follow it.
@@ -7085,6 +7100,13 @@ fn dynamic_transform(slot: &Slot, animator: &Animator) -> CATransform3D {
             *o = Some(animator.eval(node).number());
         }
     }
+    compute_transform(slot, &overrides)
+}
+
+fn compute_transform(
+    slot: &Slot,
+    overrides: &[Option<f32>; nsh_core::MAX_TRANSFORMS],
+) -> CATransform3D {
     let mut m = slot.style.transform.matrix(|i| overrides[i]).0;
     // Mirrored lists flip first; their cells flip back last (row vectors).
     let mut flip = translation(0.0, 0.0, 0.0);
@@ -7128,6 +7150,64 @@ fn dynamic_transform(slot: &Slot, animator: &Animator) -> CATransform3D {
         m43: m[14],
         m44: m[15],
     }
+}
+
+fn transform_eq(a: &CATransform3D, b: &CATransform3D) -> bool {
+    let bits = |v: CGFloat| (v as f64).to_bits();
+    bits(a.m11) == bits(b.m11)
+        && bits(a.m12) == bits(b.m12)
+        && bits(a.m13) == bits(b.m13)
+        && bits(a.m14) == bits(b.m14)
+        && bits(a.m21) == bits(b.m21)
+        && bits(a.m22) == bits(b.m22)
+        && bits(a.m23) == bits(b.m23)
+        && bits(a.m24) == bits(b.m24)
+        && bits(a.m31) == bits(b.m31)
+        && bits(a.m32) == bits(b.m32)
+        && bits(a.m33) == bits(b.m33)
+        && bits(a.m34) == bits(b.m34)
+        && bits(a.m41) == bits(b.m41)
+        && bits(a.m42) == bits(b.m42)
+        && bits(a.m43) == bits(b.m43)
+        && bits(a.m44) == bits(b.m44)
+}
+
+fn anim_value_eq(a: AnimationValue, b: AnimationValue) -> bool {
+    match (a, b) {
+        (AnimationValue::Number(x), AnimationValue::Number(y)) => x.to_bits() == y.to_bits(),
+        (AnimationValue::Color(x), AnimationValue::Color(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Evaluates a shader view's `CanvasArg` bindings into `slot.applied.shader_args`
+/// and returns true if any slot differs from the previous evaluation.
+fn update_shader_args(slot: &mut Slot, animator: &Animator) -> bool {
+    let mut changed = false;
+    let mut count = 0usize;
+    for &(prop, node) in &slot.bindings {
+        let AnimationProp::CanvasArg(k) = prop else {
+            continue;
+        };
+        let value = animator.eval(node);
+        match slot.applied.shader_args.get_mut(count) {
+            Some((prev_k, prev_v)) if *prev_k == k && anim_value_eq(*prev_v, value) => {}
+            Some(entry) => {
+                *entry = (k, value);
+                changed = true;
+            }
+            None => {
+                slot.applied.shader_args.push((k, value));
+                changed = true;
+            }
+        }
+        count += 1;
+    }
+    if slot.applied.shader_args.len() != count {
+        slot.applied.shader_args.truncate(count);
+        changed = true;
+    }
+    changed
 }
 
 /// A translation matrix (row vectors, as Core Animation).
@@ -7194,47 +7274,118 @@ fn apply_bound_decor(slot: &Slot, animator: &Animator) {
     }
 }
 
-/// The values of a shader view's animated uniforms (its slots).
-fn shader_args<'a>(
-    slot: &'a Slot,
-    animator: &'a Animator,
-) -> impl Iterator<Item = (u16, AnimationValue)> + 'a {
-    slot.bindings.iter().filter_map(|&(prop, node)| match prop {
-        AnimationProp::CanvasArg(k) => Some((k, animator.eval(node))),
-        _ => None,
-    })
-}
-
-/// Opacity, background color and transform: static values overridden by
-/// animated bindings. True when the view's transform went back to the
+/// Opacity, background color, border color, text color, canvas slots and
+/// transform: static values overridden by animated bindings. Skips Obj-C
+/// setters whose values match `slot.applied` unless `force` is true (restyle,
+/// rebind, mirror change, or animation reset). Returns `(changed, untransformed)`,
+/// where `untransformed` is true when the view's transform went back to the
 /// identity, which UIKit lays nothing out for ([`Mounter::untransformed`]).
-fn apply_dynamic(slot: &Slot, animator: &Animator) -> bool {
-    if let Native::Canvas(canvas) = &slot.native {
-        canvas.set_values(slot.bindings.iter().filter_map(|&(prop, node)| match prop {
+fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bool) {
+    if force {
+        slot.applied = AppliedDynamic::default();
+    }
+    let mut changed = false;
+    let mut has_canvas = false;
+    let mut bound_opacity: Option<f32> = None;
+    let mut bound_background: Option<Color> = None;
+    let mut bound_border_color: Option<Color> = None;
+    let mut bound_text_color: Option<Color> = None;
+    let mut overrides = [None; nsh_core::MAX_TRANSFORMS];
+    let mut has_transform = false;
+    for &(prop, node) in &slot.bindings {
+        match prop {
+            AnimationProp::CanvasArg(_) => has_canvas = true,
+            AnimationProp::Opacity => {
+                bound_opacity = Some(animator.eval(node).number().clamp(0.0, 1.0));
+            }
+            AnimationProp::BackgroundColor => {
+                if let AnimationValue::Color(c) = animator.eval(node) {
+                    bound_background = Some(Color(c));
+                }
+            }
+            AnimationProp::BorderColor => {
+                if let AnimationValue::Color(c) = animator.eval(node) {
+                    bound_border_color = Some(Color(c));
+                }
+            }
+            AnimationProp::Color => {
+                if bound_text_color.is_none()
+                    && let AnimationValue::Color(c) = animator.eval(node)
+                {
+                    bound_text_color = Some(Color(c));
+                }
+            }
+            AnimationProp::Transform(i) => {
+                if let Some(o) = overrides.get_mut(i as usize) {
+                    *o = Some(animator.eval(node).number());
+                    has_transform = true;
+                }
+            }
+            AnimationProp::StickyTop
+            | AnimationProp::StickyLeft
+            | AnimationProp::ComponentSlot(_) => {}
+        }
+    }
+    if (has_canvas || force)
+        && let Native::Canvas(canvas) = &slot.native
+    {
+        changed |= canvas.set_values(slot.bindings.iter().filter_map(|&(prop, node)| match prop {
             AnimationProp::CanvasArg(k) => Some((k, animator.eval(node))),
             _ => None,
         }));
     }
     let view = slot.native.view();
-    view.setAlpha(dynamic_opacity(slot, animator) as CGFloat);
-    slot.decor
-        .set_background(view, dynamic_background(slot, animator));
-    let layer = view.layer();
-    let transform = dynamic_transform(slot, animator);
-    let untransformed = transform.is_identity() && !layer.transform().is_identity();
-    layer.setTransform(transform);
-    apply_bound_decor(slot, animator);
-    if let Native::Text(text) = &slot.native {
-        let color = slot.bindings.iter().find_map(|&(prop, node)| match prop {
-            AnimationProp::Color => match animator.eval(node) {
-                AnimationValue::Color(c) => Some(Color(c)),
-                _ => None,
-            },
-            _ => None,
-        });
-        text.set_color(color);
+    if force || bound_opacity.is_some() || slot.applied.opacity.is_none() {
+        let opacity = bound_opacity
+            .unwrap_or_else(|| slot.style.opacity * crate::visual::filter_opacity(&slot.style));
+        let bits = opacity.to_bits();
+        if force || slot.applied.opacity != Some(bits) {
+            slot.applied.opacity = Some(bits);
+            view.setAlpha(opacity as CGFloat);
+            changed = true;
+        }
     }
-    untransformed
+    if force || bound_background.is_some() || slot.applied.background.is_none() {
+        let bg = bound_background.unwrap_or(slot.style.background_color);
+        if force || slot.applied.background != Some(bg) {
+            slot.applied.background = Some(bg);
+            slot.decor.set_background(view, bg);
+            changed = true;
+        }
+    }
+    let mut untransformed = false;
+    if force || has_transform || slot.applied.transform.is_none() {
+        let transform = compute_transform(slot, &overrides);
+        if force
+            || slot
+                .applied
+                .transform
+                .is_none_or(|prev| !transform_eq(&prev, &transform))
+        {
+            let layer = view.layer();
+            untransformed = transform.is_identity() && !layer.transform().is_identity();
+            slot.applied.transform = Some(transform);
+            layer.setTransform(transform);
+            changed = true;
+        }
+    }
+    if let Some(color) = bound_border_color {
+        if force || slot.applied.border_color != Some(color) {
+            slot.applied.border_color = Some(color);
+            slot.decor.set_border_color(view, color);
+            changed = true;
+        }
+    } else {
+        slot.applied.border_color = None;
+    }
+    if let Native::Text(text) = &slot.native
+        && (force || slot.applied.text_color != Some(bound_text_color))
+    {
+        slot.applied.text_color = Some(bound_text_color);
+        text.set_color(bound_text_color);
+        changed = true;
+    }
+    (changed, untransformed)
 }
 
 /// Runs `f` in a UIKit animation of `view` following `t`; on the

@@ -261,7 +261,7 @@ impl<M: TextEngine> Core<M> {
     /// ones, inside out.
     pub(super) fn pass_hovers(&mut self) {
         use crate::{EventKind, element::JsEvent};
-        for (id, mouse) in std::mem::take(&mut self.components.hovers) {
+        for (id, mouse, answer) in std::mem::take(&mut self.components.hovers) {
             let mut path = Vec::new();
             if let Some(mouse) = mouse
                 && let Some(origin) = self.measure(id).map(|m| m.page)
@@ -273,6 +273,14 @@ impl<M: TextEngine> Core<M> {
                 );
                 self.hover_path_in(key, at, true, &mut path);
             }
+            // The cursor the innermost view under the pointer sets, as a
+            // platform picks it (#4971).
+            let cursor = path
+                .iter()
+                .map(|&(k, _)| self.nodes[k as usize].view_style.cursor)
+                .find(|&c| c != crate::Cursor::Auto)
+                .unwrap_or(crate::Cursor::Auto);
+            answer.borrow_mut().deliver(cursor);
             let hovered: Vec<(Key, Point<Points>)> = path
                 .into_iter()
                 .filter(|&(k, _)| {

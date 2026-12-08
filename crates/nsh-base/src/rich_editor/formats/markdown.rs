@@ -2,6 +2,8 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! A reference link or image uses the first matching definition in the
+//! document and is written with an inline destination and title.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -10,7 +12,10 @@
 //! is written as a pipe table; any other is written as its HTML, which
 //! reads back as it was.
 
-use std::{cell::Cell, collections::BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashMap},
+};
 
 use markdown::mdast;
 use serde_json::Value;
@@ -190,6 +195,7 @@ impl DocFormat for MarkdownFormat {
         let reader = Reader {
             schema,
             names: &self.names,
+            definitions: link_definitions(&roots),
             depth: Cell::new(0),
         };
         let mut blocks = Vec::new();
@@ -250,28 +256,48 @@ fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
             roots.push(parse(&input[start..end])?);
             start = end;
         }
-        if !roots.iter().any(|root| defines(root)) {
+        if !roots.iter().any(|root| definitions(root).next().is_some()) {
             return Ok(roots);
         }
     }
     Ok(vec![parse(input)?])
 }
 
-/// Whether `node` holds a link's or a footnote's definition.
-fn defines(node: &mdast::Node) -> bool {
+/// Link and footnote definitions in document order, including those in containers.
+fn definitions(node: &mdast::Node) -> impl Iterator<Item = &mdast::Node> {
     let mut stack = vec![node];
-    while let Some(node) = stack.pop() {
-        if matches!(
-            node,
-            mdast::Node::Definition(_) | mdast::Node::FootnoteDefinition(_)
-        ) {
-            return true;
+    std::iter::from_fn(move || {
+        while let Some(node) = stack.pop() {
+            match node {
+                mdast::Node::FootnoteDefinition(note) => stack.extend(note.children.iter().rev()),
+                mdast::Node::Definition(_) => {}
+                mdast::Node::Root(_)
+                | mdast::Node::Blockquote(_)
+                | mdast::Node::List(_)
+                | mdast::Node::ListItem(_) => {
+                    stack.extend(node.children().into_iter().flatten().rev());
+                    continue;
+                }
+                _ => continue,
+            }
+            return Some(node);
         }
-        if let Some(children) = node.children() {
-            stack.extend(children);
+        None
+    })
+}
+
+fn link_definitions(roots: &[Mdast]) -> HashMap<&str, &mdast::Definition> {
+    let mut links = HashMap::new();
+    // read_mdast returns multiple parts only when none has definitions.
+    if let [root] = roots {
+        for node in definitions(root) {
+            if let mdast::Node::Definition(def) = node {
+                // CommonMark uses the first definition of an identifier.
+                links.entry(def.identifier.as_str()).or_insert(def);
+            }
         }
     }
-    false
+    links
 }
 
 /// Where `text` can be split into parts of at least `size` bytes, the
@@ -408,6 +434,7 @@ fn html_end(line: &str) -> Option<&'static str> {
 struct Reader<'a> {
     schema: &'a Schema,
     names: &'a MarkdownNames,
+    definitions: HashMap<&'a str, &'a mdast::Definition>,
     /// How many `blocks` / `inlines` are being read around the current
     /// node ([`MAX_DEPTH`]).
     depth: Cell<usize>,
@@ -478,8 +505,18 @@ impl Reader<'_> {
             }
             mdast::Node::Blockquote(q) => {
                 let inner = self.blocks(&q.children)?;
-                if self.has_node(&n.blockquote) {
-                    out.push(self.node(&n.blockquote, Attrs::new(), inner)?);
+                if let Some(quote) = self.schema.node_type(&n.blockquote) {
+                    // A quote containing only a definition has no visible blocks.
+                    if inner.is_empty() {
+                        let empty = quote
+                            .create_and_fill(None, Fragment::empty(), Vec::new())
+                            .ok_or_else(|| {
+                                FormatError::Schema(format!("cannot fill empty {}", n.blockquote))
+                            })?;
+                        out.push(empty);
+                    } else {
+                        out.push(self.node(&n.blockquote, Attrs::new(), inner)?);
+                    }
                 } else {
                     out.extend(inner);
                 }
@@ -695,14 +732,16 @@ impl Reader<'_> {
                 out.extend(self.inlines(&d.children, &marks));
             }
             mdast::Node::Link(l) => {
-                let mut attrs = Attrs::new();
-                attrs.insert("href".into(), Value::from(l.url.as_str()));
-                attrs.insert(
-                    "title".into(),
-                    l.title.as_deref().map_or(Value::Null, Value::from),
-                );
-                let marks = self.with_mark(marks, &n.link, attrs);
+                let marks = self.link_marks(marks, &l.url, l.title.as_deref());
                 out.extend(self.inlines(&l.children, &marks));
+            }
+            mdast::Node::LinkReference(l) => {
+                if let Some(def) = self.definitions.get(l.identifier.as_str()) {
+                    let marks = self.link_marks(marks, &def.url, def.title.as_deref());
+                    out.extend(self.inlines(&l.children, &marks));
+                } else {
+                    out.extend(self.inlines(&l.children, marks));
+                }
             }
             mdast::Node::Break(_) => {
                 match self
@@ -714,25 +753,49 @@ impl Reader<'_> {
                 }
             }
             mdast::Node::Image(i) => {
-                let mut attrs = Attrs::new();
-                attrs.insert("src".into(), Value::from(i.url.as_str()));
-                attrs.insert("alt".into(), Value::from(i.alt.as_str()));
-                attrs.insert(
-                    "title".into(),
-                    i.title.as_deref().map_or(Value::Null, Value::from),
-                );
-                match self
-                    .schema
-                    .node(&n.image, Some(attrs), Fragment::empty(), marks.to_vec())
-                {
-                    Ok(node) if self.has_node(&n.image) => out.push(node),
-                    _ => out.extend(self.text(&i.alt, marks.to_vec())),
+                self.image(&i.alt, &i.url, i.title.as_deref(), marks, out);
+            }
+            mdast::Node::ImageReference(i) => {
+                if let Some(def) = self.definitions.get(i.identifier.as_str()) {
+                    self.image(&i.alt, &def.url, def.title.as_deref(), marks, out);
+                } else {
+                    out.extend(self.text(&i.alt, marks.to_vec()));
                 }
             }
             other => match other.children() {
                 Some(children) => out.extend(self.inlines(children, marks)),
                 None => out.extend(self.text(&other.to_string(), marks.to_vec())),
             },
+        }
+    }
+
+    fn link_marks(&self, marks: &[Mark], url: &str, title: Option<&str>) -> Vec<Mark> {
+        let mut attrs = Attrs::new();
+        attrs.insert("href".into(), Value::from(url));
+        attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        self.with_mark(marks, &self.names.link, attrs)
+    }
+
+    fn image(
+        &self,
+        alt: &str,
+        url: &str,
+        title: Option<&str>,
+        marks: &[Mark],
+        out: &mut Vec<Node>,
+    ) {
+        let mut attrs = Attrs::new();
+        attrs.insert("src".into(), Value::from(url));
+        attrs.insert("alt".into(), Value::from(alt));
+        attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        match self.schema.node(
+            &self.names.image,
+            Some(attrs),
+            Fragment::empty(),
+            marks.to_vec(),
+        ) {
+            Ok(node) => out.push(node),
+            Err(_) => out.extend(self.text(alt, marks.to_vec())),
         }
     }
 }
@@ -1264,6 +1327,46 @@ mod tests {
     }
 
     #[test]
+    fn reference_links_and_images_match_their_inline_forms() {
+        let references = r#"See [**guide**][Doc], [doc][], [DOC], and ![preview][img].
+
+> Quoted text.
+>
+> [doc]: /guide "Manual"
+
+[doc]: /ignored
+[IMG]: /preview.png "Preview"
+"#;
+        let inline = r#"See [**guide**](/guide "Manual"), [doc](/guide "Manual"), [DOC](/guide "Manual"), and ![preview](/preview.png "Preview").
+
+> Quoted text."#;
+        let (actual, _) = round_trip(references);
+        let (expected, _) = round_trip(inline);
+        assert!(actual.eq(&expected));
+    }
+
+    #[test]
+    fn a_definition_alone_in_a_quote_still_resolves() {
+        let (doc, _) = round_trip("[guide]\n\n> [guide]: /guide\n");
+        let (expected, _) = round_trip("[guide](/guide)\n\n>\n");
+        assert!(doc.eq(&expected));
+    }
+
+    #[test]
+    fn references_keep_their_text_when_the_schema_has_no_link_or_image() {
+        let format = MarkdownFormat::new(MarkdownNames {
+            link: "missingLink".into(),
+            image: "missingImage".into(),
+            ..Default::default()
+        });
+        let schema = starter::schema();
+        let doc = format
+            .parse(&schema, "[label][id] ![alt][id] [unknown]\n\n[id]: /target")
+            .unwrap();
+        assert_eq!(doc.text_content(), "label alt [unknown]");
+    }
+
+    #[test]
     fn hard_breaks_round_trip() {
         let (doc, out) = round_trip("one\\\ntwo\n");
         assert_eq!(out, "one\\\ntwo\n");
@@ -1436,6 +1539,7 @@ mod part_tests {
         let reader = Reader {
             schema: &schema,
             names: &MarkdownNames::default(),
+            definitions: link_definitions(std::slice::from_ref(&root)),
             depth: Cell::new(0),
         };
         let blocks = reader.blocks(root.children().unwrap()).unwrap();
@@ -1493,6 +1597,8 @@ mod part_tests {
         let schema = starter::schema();
         let doc = MarkdownFormat::default().parse(&schema, &md).unwrap();
         assert!(doc.eq(&whole(&md)));
+        let markdown = MarkdownFormat::default().serialize(&doc).unwrap();
+        assert!(markdown.starts_with("See [docs](https://nsh.dev)"));
     }
 
     /// Reading grows about linearly with the text (#3949).
