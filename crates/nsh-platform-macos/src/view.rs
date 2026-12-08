@@ -3124,6 +3124,11 @@ impl NshView {
                 // SAFETY: clearing the layer's contents.
                 unsafe { layer.setContents(None) };
                 layer.setBounds(CGRect::ZERO);
+                // It shows no atlas place any more: what Core Animation draws
+                // into it later is all of its picture.
+                if layer.contentsRect() != crate::text::UNIT_RECT {
+                    layer.setContentsRect(crate::text::UNIT_RECT);
+                }
             }
         } else if let Some(entry) = self.ivars().content.borrow_mut().take() {
             entry.0.removeFromSuperlayer();
