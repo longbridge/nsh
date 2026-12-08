@@ -36,7 +36,7 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
         plain._events = new Set(['onPress']);
         const player = Object.create(Player.prototype);
         player.root = root; player.app = 1;
-        player.windowLayer = () => root; player.origin = () => [0, 0]; player.layerScale = () => [1, 1];
+        player.windowLayer = () => root; player.layerScale = () => [1, 1];
         const sent = [];
         player.event = (id, kind) => sent.push({ id, kind });
         player.call = (f) => f();

@@ -75,9 +75,10 @@ skrifa.workspace = true
 unicode-bidi.workspace = true
 
 # The text rules (`src/text/css.rs`, `src/text/wrap.rs`), the event
-# payloads (`src/event.rs`) and the bound animated values
-# (`src/animation.rs`) depend on nothing of the browser: `tests/text`
-# builds them on the host and tests them there.
+# payloads (`src/event.rs`), the bound animated values
+# (`src/animation.rs`) and the browser bridge's handle tables
+# (`src/browser/handles.rs`) depend on nothing of the browser:
+# `tests/text` builds them on the host and tests them there.
 [dev-dependencies]
 nsh-core.workspace = true
 rustc-hash.workspace = true

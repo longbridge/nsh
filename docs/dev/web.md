@@ -41,7 +41,10 @@ after a run as it took (`Values.schedule`, `Values.collectDelay`), so a call cos
 app holds and the accounting keeps to about a twentieth of the page's time. A string crosses in one call, encoded
 straight into Rust's buffer; a row of a table crosses in one (`JsHost::primitives` / `primitive_entries`, op 49,
 packed by `values.js` and read by `values.rs` `unpack`), and an object's keys in one (op 48).
-Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal.
+Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal. A Rust class instance
+the page holds keeps one id while it is held (found by its address), and a released id goes to the next instance; the
+callbacks Rust holds are found by the identity the page gives each value, held weakly, and the entries of those let go
+are dropped whenever the table has doubled (`src/browser/handles.rs`, tested on the host in `tests/text`).
 
 Browser fetch, streams, WebCrypto, URL, timers and promises use browser implementations, including their
 CORS, secure-context and permission rules; the browser knows no `asset:` scheme, so `fetch` of the app's files
@@ -600,11 +603,12 @@ what follows from any entry into the engine (the browser runtime's app code call
 the console only (`web/nsh.test.mjs`). The page needs a reload to run again.
 
 A commit becomes one batch (`src/encode.rs`) that `nsh.js` applies item by item, one `op_<name>` method per kind of
-mount item. Views are absolutely positioned at the core's frames; borders are an overlay element so they never move
-the content the core placed. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border,
-outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS border-box is never
-smaller than its borders); its children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied
-after each batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
+mount item, looked up on the player by a name made once per kind (`OP_METHODS`), not per item. Views are absolutely
+positioned at the core's frames; borders are an overlay element so they never move the content the core placed. A view
+of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border, outline or shadow of its own, as
+on the native backends, which draw inside a view's bounds (a CSS border-box is never smaller than its borders); its
+children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
+batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
 Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and

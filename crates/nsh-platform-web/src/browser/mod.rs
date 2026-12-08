@@ -11,6 +11,7 @@ mod fetch;
 #[cfg(feature = "browser-tests")]
 mod fixtures;
 mod gesture;
+mod handles;
 mod keymap;
 mod modules;
 mod protocol;

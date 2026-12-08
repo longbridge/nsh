@@ -1651,6 +1651,7 @@ test("a native pan with a way starts only that way, and its start says where it 
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
     }]]);
     player.point = (e) => [e.x, e.y];
+    player.pointTransform = () => [0, 0, 1, 1];
     player.track = () => {};
     player.velocity = () => [0, 0];
     player.pressOut = () => {};
@@ -1660,6 +1661,71 @@ test("a native pan with a way starts only that way, and its start says where it 
     if (started) assert.deepEqual(sent[0], [12, 0, 0, 0, 0, 0, 10, 20]);
     else assert.equal(player.pointers.get(7).pan, null);
   }
+});
+
+test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
+  const { player } = fakePlayer();
+  let boxes = 0;
+  let zooms = 0;
+  player.root = { getBoundingClientRect: () => (boxes++, { left: 10, top: 20 }) };
+  player.cssZoom = () => (zooms++, 2);
+  player.pointers = new Map([[7, {
+    touchPath: [5], states: [], mode: null, gate: null, gateState: 0,
+    startX: 17, startY: 22, x: 17, y: 22, t: 0, layer: null,
+  }]]);
+  player.track = () => {};
+  player.pressOut = () => {};
+  let samples = null;
+  player.touchEvent = (phase, id) => {
+    samples = player.pointers.get(id).coalesced;
+  };
+  const at = (clientX, clientY, timeStamp) => ({ clientX, clientY, timeStamp, pressure: 0.5, tiltX: 0, tiltY: 0 });
+  player.pointerMove({
+    pointerId: 7, ...at(44, 64, 3), preventDefault() {},
+    getCoalescedEvents: () => [at(24, 44, 1), at(34, 54, 2), at(44, 64, 3)],
+  });
+  // At zoom 2 below a root at (10, 20): client (24, 44) is (24 / 2 - 5, 44 / 2 - 10).
+  assert.deepEqual(samples.map((s) => [s.pageX, s.pageY, s.time]), [[7, 12, 1], [12, 17, 2]]);
+  const p = player.pointers.get(7);
+  assert.deepEqual([p.x, p.y], [17, 22]);
+  assert.deepEqual([boxes, zooms], [1, 1]);
+});
+
+test("a pointer move reads no coalesced samples when no view listens to touches", () => {
+  const { player } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.cssZoom = () => 1;
+  player.pointers = new Map([[7, {
+    touchPath: [], states: [], mode: null, gate: null, gateState: 0,
+    startX: 5, startY: 5, x: 5, y: 5, t: 0, layer: null,
+  }]]);
+  player.track = () => {};
+  player.touchEvent = () => assert.fail("no view listens to touches");
+  player.pointerMove({
+    pointerId: 7, clientX: 6, clientY: 6, preventDefault() {},
+    getCoalescedEvents: () => assert.fail("the samples are read"),
+  });
+  const p = player.pointers.get(7);
+  assert.deepEqual([p.x, p.y, p.coalesced], [6, 6, undefined]);
+});
+
+test("a batch's items run the player's op_ methods by their names, its own first", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { changedStacks: new Set(), removals: [], endLayoutAnimation() {} });
+  const ran = [];
+  const { op_dir } = Player.prototype;
+  Player.prototype.op_dir = function ([, rtl]) {
+    ran.push(["class", this === player, rtl]);
+  };
+  try {
+    player.op_ref = ([, id, refreshing]) => ran.push(["own", id, refreshing]);
+    // A name no method of the class has: still the player's own.
+    player.op_x = () => ran.push(["x"]);
+    player.apply([["dir", true], ["ref", 4, false], ["x"], ["none", 1]]);
+  } finally {
+    Player.prototype.op_dir = op_dir;
+  }
+  assert.deepEqual(ran, [["class", true, true], ["own", 4, false], ["x"]]);
 });
 
 test("a face registered while another loads keeps the app hidden until both have loaded", async () => {
