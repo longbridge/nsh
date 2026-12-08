@@ -44660,6 +44660,109 @@ impl TextEngine for BorderlineEngine {
     }
 }
 
+/// Two lines whose last one holds a lone word at `.0` or wider, and a
+/// longer one below it: the word moves down a fraction of a point inside
+/// the width the text is measured in.
+struct LoneWordEngine(f32);
+
+impl TextEngine for LoneWordEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn measure(&self, _: &(), max_width: Option<Points>) -> Size<Points> {
+        size_pt(max_width.map_or(self.0, |m| m.0.min(self.0)), 32.0)
+    }
+
+    fn layout(&self, _: &(), size: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(size.width.0))
+    }
+
+    fn lines(&self, layout: &TextLayout) -> Vec<crate::TextLine> {
+        let width = *layout.downcast::<f32>().expect("typeset width");
+        let last = if width >= self.0 { 8.0 } else { width * 0.5 };
+        [width, last]
+            .into_iter()
+            .map(|w| crate::TextLine {
+                width: Points(w),
+                ..crate::TextLine::default()
+            })
+            .collect()
+    }
+}
+
+/// A `text-pretty` text whose lone last word moves down less than a pixel
+/// inside its box is typeset at the width it was narrowed to, with room to
+/// spare, not taken back to the box it was measured in, where the word
+/// goes back up.
+#[test]
+fn pretty_text_is_typeset_at_its_narrowed_width() {
+    for ratio in [2.0, 3.0, 2.75, 1.0] {
+        for inset in [21.0, 10.5, 14.3] {
+            let measured = 320.0 - inset;
+            let mut c = Core::new(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
+            at_ratio(&mut c, ratio);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 2,
+                        tag: Tag::View,
+                    },
+                    Op::Create {
+                        id: 3,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: 4,
+                        text: "paragraph".into(),
+                    },
+                    Op::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: 3,
+                        before: None,
+                    },
+                    class_op(3, "text-pretty"),
+                    style_op(2, &[("paddingLeft", StyleValue::Number(inset))]),
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let (layout, content) = batch
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    MountItem::Text {
+                        id: 3,
+                        layout,
+                        content,
+                        ..
+                    } => Some((layout.clone(), *content)),
+                    _ => None,
+                })
+                .expect("text layout");
+            let typeset = *layout.downcast::<f32>().expect("typeset width");
+            assert!(
+                typeset <= measured - 0.3 - PRETTY_MARGIN.0 + 1.0,
+                "at {ratio}, inset {inset}: typeset in {typeset}, measured in {measured}"
+            );
+            assert_eq!(
+                typeset, content.size.width.0,
+                "at {ratio}, inset {inset}: drawn in the box it was typeset in"
+            );
+        }
+    }
+}
+
 #[test]
 fn stretched_text_is_typeset_in_the_width_it_was_measured_in() {
     // A paragraph stretched across a list item's content, 21 points in
@@ -66687,6 +66790,10 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
         lines[1] >= width.0 * PRETTY_LAST_LINE,
         "{lines:?} at {width:?}"
     );
+    // Off the edge where "eeee" moves back up: a little wider breaks the
+    // same, so a platform's glyphs a fraction wider keep the lines.
+    let wider = word_lines(text, width.0 + PRETTY_MARGIN.0 * 0.9);
+    assert_eq!(wider, lines, "at {width:?}");
     // Asked again: the same, from what it kept.
     assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
 

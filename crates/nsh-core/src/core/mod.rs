@@ -12978,12 +12978,14 @@ impl<M: TextEngine> Core<M> {
                     content.size.height = height;
                 }
             }
+            let mut narrowed = false;
             if cx.pretty.is_some() && fit.is_none() {
-                // Lines broken narrower than the box, where they go in it
-                // as the text is aligned.
-                let width = pretty_width(engine, cx, content.size.width);
-                let spare = content.size.width - width;
-                if spare > Points::ZERO {
+                // Lines broken narrower than the width they are typeset at
+                // in the box, where they go in it as the text is aligned.
+                let full = typeset(content.size.width);
+                let width = pretty_width(engine, cx, full);
+                if width < full {
+                    let spare = (content.size.width - width).max(Points::ZERO);
                     content.origin.x += match cx.text.align {
                         TextAlign::Center => spare * 0.5,
                         TextAlign::Right => spare,
@@ -12991,8 +12993,13 @@ impl<M: TextEngine> Core<M> {
                         _ => Points::ZERO,
                     };
                     content.size.width = width;
+                    narrowed = true;
                 }
             }
+            // Narrowed lines are typeset at the width they were broken at:
+            // within a pixel of the box Taffy measured, `typeset_width` would
+            // take that width back and put the last line's word back up.
+            let typeset = |rounded: Points| if narrowed { rounded } else { typeset(rounded) };
             if let Some((text, layout)) = cx.remount_metadata(content) {
                 self.mount.push(MountItem::Text {
                     id,
@@ -15501,6 +15508,10 @@ fn pretty_width<M: TextEngine>(
 /// How short a last line `text-pretty` leaves alone: a quarter of the box.
 const PRETTY_LAST_LINE: f32 = 0.25;
 
+/// How far inside the edge where a word moves back up `text-pretty`
+/// breaks lines, when the lines stay the same there.
+const PRETTY_MARGIN: Points = Points(2.0);
+
 fn narrower_lines<M: TextEngine>(
     engine: &M,
     cx: &mut TextContext<M::Prepared>,
@@ -15520,8 +15531,7 @@ fn narrower_lines<M: TextEngine>(
         unclamped = engine.prepare_with(&free, &cx.alignments, &cx.options);
         &unclamped
     } else {
-        &*cx
-            .prepared
+        &*cx.prepared
             .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options))
     };
     let height = engine.measure(prepared, Some(width)).height;
@@ -15565,7 +15575,17 @@ fn narrower_lines<M: TextEngine>(
             break;
         }
     }
-    found
+    // The widest such width is within a point of the one that puts the
+    // word back up; a platform drawing its glyphs a fraction wider than it
+    // measured them would. Stepped in by a margin when that keeps the lines.
+    found.map(|w| {
+        let inner = w - PRETTY_MARGIN;
+        if short(inner) == Some(false) {
+            inner
+        } else {
+            w
+        }
+    })
 }
 
 fn keeps_lines<P>(cx: &TextContext<P>, laid: &LaidText, size: Size<Points>) -> bool {
