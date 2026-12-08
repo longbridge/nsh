@@ -101,6 +101,14 @@ impl<'js> Reader<'_, 'js> {
             .ok_or_else(|| Exception::throw_type(self.cx, "nsh/animated: expected an integer"))
     }
 
+    #[inline]
+    fn number(&mut self) -> rquickjs::Result<f32> {
+        let v = self.value()?;
+        v.as_number()
+            .map(|n| n as f32)
+            .ok_or_else(|| Exception::throw_type(self.cx, "nsh/animated: expected a number"))
+    }
+
     fn numbers(&mut self) -> rquickjs::Result<Vec<f32>> {
         let v = self.value()?;
         let Some(items) = v.as_array() else {
@@ -141,10 +149,8 @@ impl<'js> Reader<'_, 'js> {
     }
 }
 
-/// Decodes an animation operation carrying the app's ranges or trees (a
-/// derived node, a composite's start), encoded as `nsh/animated` builds it
-/// (`ANIMATION_*`, the node, then the operation's values). A value's own
-/// operations are made directly (`animated.rs`).
+/// Decodes an animation operation, encoded as `nsh/animated` builds it
+/// (`ANIMATION_*`, the node, then the operation's values).
 pub(crate) fn decode_animation_op<'js>(
     cx: &Ctx<'js>,
     buf: &Array<'js>,
@@ -1127,6 +1133,10 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> rquickjs::Result<AnimationOp> {
     let sub = r.int()?;
     let node = r.int()? as nsh_core::animation::NodeId;
     Ok(match sub {
+        ANIMATION_VALUE => AnimationOp::CreateValue {
+            node,
+            value: r.number()?,
+        },
         ANIMATION_INTERPOLATE => {
             let input = r.int()? as nsh_core::animation::NodeId;
             let input_range = r.numbers()?;
@@ -1170,6 +1180,9 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> rquickjs::Result<AnimationOp> {
                 spec: decode_composite(r, &spec, 0)?,
             }
         }
+        ANIMATION_STOP_ANIMATION => AnimationOp::StopAnimation { animation: node },
+        ANIMATION_RESET_COMPOSITE => AnimationOp::ResetComposite { key: node },
+        ANIMATION_RELEASE_COMPOSITE => AnimationOp::ReleaseComposite { key: node },
         ANIMATION_MATH => {
             let op = match r.string()?.as_str() {
                 "add" => MathOp::Add,
@@ -1182,6 +1195,32 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> rquickjs::Result<AnimationOp> {
             let b = r.operand()?;
             AnimationOp::CreateMath { node, op, a, b }
         }
+        ANIMATION_SET => AnimationOp::Set {
+            node,
+            value: r.number()?,
+        },
+        ANIMATION_START => {
+            let animation = r.int()? as nsh_core::animation::AnimationId;
+            let config = r.value()?;
+            let driver = decode_driver(r.cx, &config, &mut r.budget)?;
+            AnimationOp::Start {
+                node,
+                animation,
+                driver,
+            }
+        }
+        ANIMATION_STOP => AnimationOp::Stop { node },
+        ANIMATION_RELEASE => AnimationOp::Release { node },
+        ANIMATION_SET_OFFSET => AnimationOp::SetOffset {
+            node,
+            offset: r.number()?,
+        },
+        ANIMATION_FLATTEN_OFFSET => AnimationOp::FlattenOffset { node },
+        ANIMATION_EXTRACT_OFFSET => AnimationOp::ExtractOffset { node },
+        ANIMATION_READ => AnimationOp::Read {
+            node,
+            request: r.int()? as nsh_core::animation::AnimationId,
+        },
         other => {
             return Err(Exception::throw_type(
                 r.cx,
