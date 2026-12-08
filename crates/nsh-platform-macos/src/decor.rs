@@ -214,9 +214,9 @@ impl Decor {
         let Some((decoded, _)) = &self.contents else {
             return;
         };
-        if decoded.frames.len() > 1 && self.tint.is_none() {
-            let values: Vec<Retained<AnyObject>> =
-                decoded.frames.iter().map(|f| image_object(f)).collect();
+        if self.tint.is_none()
+            && let Some(values) = decoded.animation_objects()
+        {
             let times: Vec<Retained<NSNumber>> = decoded
                 .key_times
                 .iter()
@@ -238,23 +238,26 @@ impl Decor {
     /// Puts the image into the picture layer, or into the tint mask.
     fn show_contents(&self) {
         let Some(layer) = &self.picture else { return };
-        let target = match &self.tint {
+        let (target, for_mask) = match &self.tint {
             Some((_, tint)) => {
                 // SAFETY: clearing the contents.
                 unsafe { layer.setContents(None) };
                 match tint.mask() {
-                    Some(mask) => mask,
+                    Some(mask) => (mask, true),
                     None => return,
                 }
             }
-            None => layer.clone(),
+            None => (layer.clone(), false),
         };
-        let image = self
-            .contents
-            .as_ref()
-            .map(|(d, _)| image_object(&d.frames[0]));
-        // SAFETY: a CGImage is a valid `contents` object.
-        unsafe { target.setContents(image.as_deref()) };
+        let contents = self.contents.as_ref().and_then(|(d, _)| {
+            if for_mask {
+                d.cg_image().map(|img| image_object(&img))
+            } else {
+                Some(d.contents_object())
+            }
+        });
+        // SAFETY: a CGImage or IOSurface is a valid `contents` object.
+        unsafe { target.setContents(contents.as_deref()) };
     }
 
     /// How an image view fits its image.
@@ -1022,6 +1025,14 @@ pub(crate) fn image_object(image: &objc2_core_graphics::CGImage) -> Retained<Any
     let ptr = image as *const objc2_core_graphics::CGImage as *mut AnyObject;
     // SAFETY: CF objects are Objective-C objects; retained for the result.
     unsafe { Retained::retain(ptr) }.expect("image")
+}
+
+/// An IOSurface as an object (`contents` values).
+pub(crate) fn surface_object(surface: &objc2_io_surface::IOSurfaceRef) -> Retained<AnyObject> {
+    let ptr = surface as *const objc2_io_surface::IOSurfaceRef as *mut AnyObject;
+    // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`, toll-free
+    // bridged); retained for the result.
+    unsafe { Retained::retain(ptr) }.expect("surface")
 }
 
 /// Sets the dash pattern of a stroke `width` wide in `style`.
