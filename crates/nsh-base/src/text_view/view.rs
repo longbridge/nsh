@@ -552,7 +552,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             rows,
             // By position and kind: the block a stream is writing keeps its
             // row, and its row alone is made again.
-            |row: &Row| (row.index, row.block.kind().to_owned()),
+            |row: &Row| BlockKey::of(row.index, &row.block),
             move |row, _| {
                 let plugins = row_plugins.clone();
                 // The runs of a long list this row has shown (`deferred_list`):
@@ -3099,6 +3099,48 @@ impl PartialEq for Footnotes {
     }
 }
 
+/// Key for an `Each` row in [`TextView`]: position and block kind, avoiding a
+/// heap allocation for every built-in block variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlockKey {
+    index: usize,
+    kind: BlockKindKey,
+}
+
+/// Discriminant of a [`Block`]'s kind for [`BlockKey`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BlockKindKey {
+    Paragraph,
+    Heading,
+    Blockquote,
+    List,
+    CodeBlock,
+    Math,
+    Table,
+    Rule,
+    Details,
+    Custom(Box<str>),
+}
+
+impl BlockKey {
+    /// Key for `block` at `index`.
+    fn of(index: usize, block: &Block) -> Self {
+        let kind = match block {
+            Block::Paragraph { .. } => BlockKindKey::Paragraph,
+            Block::Heading { .. } => BlockKindKey::Heading,
+            Block::Blockquote { .. } => BlockKindKey::Blockquote,
+            Block::List { .. } => BlockKindKey::List,
+            Block::CodeBlock(_) => BlockKindKey::CodeBlock,
+            Block::Math { .. } => BlockKindKey::Math,
+            Block::Table(_) => BlockKindKey::Table,
+            Block::Rule => BlockKindKey::Rule,
+            Block::Details { .. } => BlockKindKey::Details,
+            Block::Custom(node) => BlockKindKey::Custom(Box::from(node.name.as_str())),
+        };
+        Self { index, kind }
+    }
+}
+
 /// Inlines whose rendered copy is exactly their document text.
 fn copyable_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().all(|inline| match inline {
@@ -3533,5 +3575,88 @@ mod tests {
                 .on_link_press(|_event: &TextViewLinkPressEvent| {})
                 .into_element()
         };
+    }
+
+    #[test]
+    fn block_key_distinguishes_every_variant_and_custom_name() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let hash_of = |key: &BlockKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let blocks = [
+            Block::paragraph(vec![Inline::text("p")]),
+            Block::Heading {
+                level: 1,
+                content: vec![Inline::text("h1")],
+                anchor: None,
+                align: ColumnAlign::None,
+            },
+            Block::Blockquote {
+                children: Vec::new(),
+                alert: None,
+            },
+            Block::List {
+                ordered: false,
+                start: 1,
+                loose: false,
+                items: Vec::new(),
+            },
+            Block::CodeBlock(CodeBlock::new(Some("rust".into()), "fn main() {}")),
+            Block::Math { tex: "x^2".into() },
+            Block::Table(Table::default()),
+            Block::Rule,
+            Block::Details {
+                open: false,
+                summary: Vec::new(),
+                children: Vec::new(),
+            },
+            Block::Custom(CustomNode::new("callout")),
+            Block::Custom(CustomNode::new("chart")),
+        ];
+
+        // Every pair at the same index matches `Block::kind()` equality and
+        // hashes identically when equal.
+        for (i, a) in blocks.iter().enumerate() {
+            for (j, b) in blocks.iter().enumerate() {
+                let ka = BlockKey::of(3, a);
+                let kb = BlockKey::of(3, b);
+                assert_eq!(ka == kb, a.kind() == b.kind(), "pair ({i}, {j})");
+                if ka == kb {
+                    assert_eq!(hash_of(&ka), hash_of(&kb), "hash pair ({i}, {j})");
+                }
+            }
+            // Different indices always produce distinct keys.
+            assert_ne!(BlockKey::of(0, a), BlockKey::of(1, a));
+        }
+
+        // Same variant with different fields keeps the same key at the same index.
+        let h2 = Block::Heading {
+            level: 2,
+            content: vec![Inline::text("h2")],
+            anchor: Some("h2".into()),
+            align: ColumnAlign::Center,
+        };
+        assert_eq!(BlockKey::of(1, &blocks[1]), BlockKey::of(1, &h2));
+        assert_eq!(
+            hash_of(&BlockKey::of(1, &blocks[1])),
+            hash_of(&BlockKey::of(1, &h2))
+        );
+
+        // Same custom block name with different payloads keeps the same key.
+        let callout_b = Block::Custom(CustomNode::new("callout").with_text("updated"));
+        assert_eq!(BlockKey::of(2, &blocks[9]), BlockKey::of(2, &callout_b));
+        assert_eq!(
+            hash_of(&BlockKey::of(2, &blocks[9])),
+            hash_of(&BlockKey::of(2, &callout_b))
+        );
+
+        // A custom node whose name collides with a built-in kind stays
+        // distinct from the built-in block variant so row state is never shared.
+        let custom_table = Block::Custom(CustomNode::new("table"));
+        assert_ne!(BlockKey::of(0, &blocks[6]), BlockKey::of(0, &custom_table));
     }
 }

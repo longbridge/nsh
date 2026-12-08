@@ -32,7 +32,7 @@ colored with the theme's tokens; the app restyles each part over it.
   recursion, and markdown-rs's tree, as deep as the input nests, is dropped without it (`mdast_tree.rs`, which
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
   out. Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
-- **Blocks are rows of an `Each`, keyed by position and kind** (`(index, block.kind())`). A streamed reply grows at its
+- **Blocks are rows of an `Each`, keyed by position and kind** (`BlockKey`, avoiding heap allocations for built-in blocks). A streamed reply grows at its
   end: the blocks before it parse to equal values and keep their nodes, the block being written keeps its row (same
   position, same kind) and only that row is made again. A block that changes kind mid-stream (a paragraph becoming a
   table once its delimiter row arrives) gets a new row. A row's item (`Row`) is its block (shared), its position,
