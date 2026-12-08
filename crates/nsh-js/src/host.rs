@@ -3947,6 +3947,19 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn running_out_of_node_ids_stops_the_vm() {
+        let host = sandboxed(Limits::default());
+        host.with_raw(|cx| crate::dom::set_next_id(cx, u32::MAX - 3));
+        // Two ids are left (MAX - 3, MAX - 1); the third element stops it
+        // with an error instead of a panic across the FFI entry point.
+        let result = host.eval_source(
+            r#"import { element } from "nsh:rt"; for (let i = 0; i < 3; i++) element("view");"#,
+        );
+        assert!(result.is_err());
+        assert!(host.fatal().unwrap().contains("NSH node ids ran out"));
+    }
+
+    #[test]
     fn hardened_vms_run_no_code_from_strings() {
         hardened_vm_runs_no_code_from_strings(&sandboxed(Limits::default()));
     }
