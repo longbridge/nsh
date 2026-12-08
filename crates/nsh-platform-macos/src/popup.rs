@@ -142,7 +142,7 @@ pub(crate) fn window_moved(surface: &Surface) {
 /// Whether `view` is an overlay the core placed for a panel of its own.
 fn shows_beyond(view: &NshView) -> bool {
     let s = view.state();
-    s.props.beyond_root && s.props.overlay_anchor.is_some() && !s.style.hidden
+    s.props().beyond_root && s.props().overlay_anchor.is_some() && !s.style().hidden
 }
 
 /// Gives each root view the visible area of its window's screen, in its
@@ -334,7 +334,7 @@ fn drawn(view: &NshView) -> [f32; 4] {
         let s = view.state();
         let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
         let mut area = [0.0, 0.0, w, h];
-        let outline = s.style.outline;
+        let outline = s.style().outline;
         if outline.is_visible() {
             let o = (outline.offset + outline.width).0.max(0.0);
             area = [
@@ -344,7 +344,7 @@ fn drawn(view: &NshView) -> [f32; 4] {
                 area[3].max(h + o),
             ];
         }
-        if let Some(e) = &s.style.effects {
+        if let Some(e) = &s.style().effects {
             for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
                 let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
                 area = [
@@ -363,7 +363,7 @@ fn drawn(view: &NshView) -> [f32; 4] {
     for child in view.child_views() {
         let origin = {
             let s = child.state();
-            if s.style.hidden {
+            if s.style().hidden {
                 continue;
             }
             s.frame.origin

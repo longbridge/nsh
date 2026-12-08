@@ -1276,7 +1276,7 @@ pub(crate) fn set(
     let restart = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
-        s.decor.set_fit(mode, options.position);
+        s.decor_mut().set_fit(mode, options.position);
         let image = s.image.get_or_insert_with(Box::default);
         image.surface = surface.key();
         let same_source = image.source.as_ref().map(|i| &i.uri) == source.map(|i| &i.uri);
@@ -1295,7 +1295,7 @@ pub(crate) fn set(
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
-            s.decor.set_image(None, 0.0);
+            s.decor_mut().set_image(None, 0.0);
             true
         }
     };
@@ -1369,7 +1369,7 @@ fn want(view: &NshView) -> (Want, Look) {
     let scale = crate::view::backing_scale_of(view.ns());
     let s = view.state();
     let filters = s
-        .style
+        .style()
         .effects
         .as_ref()
         .map(|e| &e.filters[..])
@@ -1379,7 +1379,9 @@ fn want(view: &NshView) -> (Want, Look) {
     let want = Want {
         size: s.frame.size,
         scale: scale as f32,
-        mode: s.decor.resize_mode(),
+        mode: s
+            .decor()
+            .map_or(ResizeMode::default(), crate::decor::Decor::resize_mode),
     };
     let look = Look {
         blur: ((own + blur) as CGFloat * scale).max(0.0),
@@ -1503,7 +1505,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                     image.placeholder_lease = lease;
                     image.placeholder_load = None;
                     let natural = natural(picture.natural, image.options.placeholder.as_ref());
-                    s.decor.set_image(Some((&picture, natural)), 0.0);
+                    s.decor_mut().set_image(Some((&picture, natural)), 0.0);
                 }
                 view.changed();
             }
@@ -1584,7 +1586,7 @@ fn resized(surface: &Surface, view: &NshView) {
             let natural = natural(picture.natural, image.source.as_ref());
             image.image = Some(picture.clone());
             image.lease = lease;
-            quiet(|| s.decor.set_image(Some((&picture, natural)), 0.0));
+            quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
         }
         view.changed();
     };
@@ -1635,7 +1637,7 @@ fn loaded(
                     Some(ms) if waited && ms > 0.0 => ms as f64 / 1000.0,
                     _ => 0.0,
                 };
-                quiet(|| s.decor.set_image(Some((picture, natural)), fade));
+                quiet(|| s.decor_mut().set_image(Some((picture, natural)), fade));
             }
             // The placeholder (if any) stays.
             Err(message) => log::warn!("image failed: {message}"),

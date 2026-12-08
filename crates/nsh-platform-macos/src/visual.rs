@@ -516,10 +516,11 @@ fn uses_glass_content_with(
 /// `!glass_interactive` so ordinary views never query Objective-C runtime
 /// classes or selectors.
 pub(crate) fn uses_glass_content(state: &ViewState) -> bool {
+    let style = state.style();
     uses_glass_content_with(
-        state.style.glass_effect != GlassEffect::None && state.style.macos_backdrop.is_none(),
+        style.glass_effect != GlassEffect::None && style.macos_backdrop.is_none(),
         state.clips(),
-        state.style.glass_interactive,
+        style.glass_interactive,
         glass_interactive_supported,
     )
 }
@@ -773,7 +774,7 @@ impl Visual {
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
-        let style = &state.style;
+        let style = state.style();
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
         self.set_foreground_blur(Some(view), layer, style, kind);

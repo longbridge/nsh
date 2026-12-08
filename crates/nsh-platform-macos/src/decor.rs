@@ -125,6 +125,26 @@ struct Colors {
     borders: [Color; 4],
 }
 
+/// Image-view-only layer and fit state held lazily inside [`Decor`].
+#[derive(Default)]
+struct ImageDecor {
+    /// Image content (image views only): clips the picture to the view's
+    /// shape.
+    image: Option<Retained<CALayer>>,
+    /// The image itself, inside `image`, framed where the resize mode and
+    /// position put it.
+    picture: Option<Retained<CALayer>>,
+    /// The image shown, and its natural size in points.
+    contents: Option<(Picture, (f32, f32))>,
+    /// How the image fits.
+    mode: ResizeMode,
+    /// Where the fitted image sits.
+    position: ObjectPosition,
+    /// `tintColor`: the image layer shows this color through a mask of the
+    /// image.
+    tint: Option<(Color, Retained<CALayer>)>,
+}
+
 /// The layers decoration added to a view, created on demand.
 #[derive(Default)]
 pub(crate) struct Decor {
@@ -139,21 +159,8 @@ pub(crate) struct Decor {
     hidden: bool,
     /// Borders whose sides differ: one even-odd ring per color.
     ring: Vec<Retained<CAShapeLayer>>,
-    /// Image content (image views only): clips the picture to the view's
-    /// shape.
-    image: Option<Retained<CALayer>>,
-    /// The image itself, inside [`Decor::image`], framed where the resize
-    /// mode and the position put it.
-    picture: Option<Retained<CALayer>>,
-    /// The image shown, and its natural size in points.
-    contents: Option<(Picture, (f32, f32))>,
-    /// How the image fits.
-    mode: ResizeMode,
-    /// Where the fitted image sits.
-    position: ObjectPosition,
-    /// `tintColor`: the image layer shows this color through a mask of the
-    /// image.
-    tint: Option<(Color, Retained<CALayer>)>,
+    /// Image-only layers and fit state (image views only).
+    image: Option<Box<ImageDecor>>,
     /// Layered shadows, gradients, outline, filters: boxed once a view has
     /// one, since most views have none and a view's state is allocated
     /// with its AppKit view.
@@ -176,7 +183,8 @@ impl Decor {
     /// own, so the view's layer can cast an unclipped shadow), with the
     /// picture layer inside it.
     fn image_layer(&mut self) -> Retained<CALayer> {
-        if let Some(l) = &self.image {
+        let img = self.image.get_or_insert_with(Box::default);
+        if let Some(l) = &img.image {
             return l.clone();
         }
         let l = CALayer::new();
@@ -185,8 +193,8 @@ impl Decor {
         // SAFETY: an immutable Core Animation constant.
         picture.setContentsGravity(unsafe { kCAGravityResize });
         l.addSublayer(&picture);
-        self.image = Some(l.clone());
-        self.picture = Some(picture);
+        img.image = Some(l.clone());
+        img.picture = Some(picture);
         // Shaped (and added to the view's layer) by the next `apply`.
         self.shape = None;
         l
@@ -195,9 +203,9 @@ impl Decor {
     /// Shows `image` (natural size `natural` in points), fading in over
     /// `fade` seconds; an animated image plays its frames, forever.
     pub(crate) fn set_image(&mut self, image: Option<(&Picture, (f32, f32))>, fade: f64) {
-        self.contents = image.map(|(d, n)| (d.clone(), n));
+        self.image.get_or_insert_with(Box::default).contents = image.map(|(d, n)| (d.clone(), n));
         self.image_layer();
-        let Some(layer) = self.picture.clone() else {
+        let Some(layer) = self.image.as_deref().and_then(|i| i.picture.clone()) else {
             return;
         };
         let key = ns_string!("frames");
@@ -214,10 +222,13 @@ impl Decor {
             self.show_contents();
             self.fit_contents();
         });
-        let Some((decoded, _)) = &self.contents else {
+        let Some(img) = self.image.as_deref() else {
             return;
         };
-        if decoded.frames.len() > 1 && self.tint.is_none() {
+        let Some((decoded, _)) = &img.contents else {
+            return;
+        };
+        if decoded.frames.len() > 1 && img.tint.is_none() {
             let values: Vec<Retained<AnyObject>> =
                 decoded.frames.iter().map(|f| image_object(f)).collect();
             let times: Vec<Retained<NSNumber>> = decoded
@@ -240,8 +251,11 @@ impl Decor {
 
     /// Puts the image into the picture layer, or into the tint mask.
     fn show_contents(&self) {
-        let Some(layer) = &self.picture else { return };
-        let target = match &self.tint {
+        let Some(img) = self.image.as_deref() else {
+            return;
+        };
+        let Some(layer) = &img.picture else { return };
+        let target = match &img.tint {
             Some((_, tint)) => {
                 // SAFETY: clearing the contents.
                 unsafe { layer.setContents(None) };
@@ -252,7 +266,7 @@ impl Decor {
             }
             None => layer.clone(),
         };
-        let image = self
+        let image = img
             .contents
             .as_ref()
             .map(|(d, _)| image_object(&d.frames[0]));
@@ -262,15 +276,18 @@ impl Decor {
 
     /// How an image view fits its image.
     pub(crate) fn resize_mode(&self) -> ResizeMode {
-        self.mode
+        self.image
+            .as_deref()
+            .map_or(ResizeMode::default(), |i| i.mode)
     }
 
     /// How an image view fits its image (`objectFit`) and where it places
     /// it (`objectPosition`).
     pub(crate) fn set_fit(&mut self, mode: ResizeMode, position: ObjectPosition) {
-        if self.mode != mode || self.position != position || self.image.is_none() {
-            self.mode = mode;
-            self.position = position;
+        let img = self.image.get_or_insert_with(Box::default);
+        if img.mode != mode || img.position != position || img.image.is_none() {
+            img.mode = mode;
+            img.position = position;
             self.image_layer();
             quiet(|| self.fit_contents());
         }
@@ -282,16 +299,19 @@ impl Decor {
     /// `scale-down` too unless it is larger than the view (then it is
     /// shrunk to fit), as CSS's `object-fit`.
     fn fit_contents(&self) {
-        let (Some(layer), Some(picture)) = (&self.image, &self.picture) else {
+        let Some(img) = self.image.as_deref() else {
+            return;
+        };
+        let (Some(layer), Some(picture)) = (&img.image, &img.picture) else {
             return;
         };
         let bounds = layer.bounds().size;
-        let natural = self.contents.as_ref().map(|(d, n)| (d, *n));
+        let natural = img.contents.as_ref().map(|(d, n)| (d, *n));
         let (w, h) = natural.map_or((0.0, 0.0), |(_, n)| n);
-        let fitted = self.mode.fit(
+        let fitted = img.mode.fit(
             size(px(w), px(h)),
             size(px(bounds.width as f32), px(bounds.height as f32)),
-            self.position,
+            img.position,
         );
         let frame = CGRect::new(
             CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
@@ -310,7 +330,7 @@ impl Decor {
             }
         });
         picture.setContentsScale(scale.max(0.01));
-        if let Some((_, tint)) = &self.tint {
+        if let Some((_, tint)) = &img.tint {
             let inner = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
             tint.setFrame(inner);
             if let Some(mask) = tint.mask() {
@@ -322,14 +342,20 @@ impl Decor {
 
     /// Shows the image in a single color (`tintColor`), or as is.
     fn set_tint(&mut self, tint: Option<Color>) {
-        let Some(layer) = self.picture.clone() else {
+        let Some((layer, current_tint)) = self
+            .image
+            .as_deref()
+            .and_then(|i| Some((i.picture.clone()?, i.tint.clone())))
+        else {
             return;
         };
-        match (tint, self.tint.clone()) {
+        match (tint, current_tint) {
             (Some(color), Some((current, t))) => {
                 if color != current {
                     t.setBackgroundColor(cg_color(color).as_deref());
-                    self.tint = Some((color, t));
+                    if let Some(img) = self.image.as_deref_mut() {
+                        img.tint = Some((color, t));
+                    }
                 }
             }
             (Some(color), None) => {
@@ -343,12 +369,16 @@ impl Decor {
                 layer.addSublayer(&t);
                 // A tinted image does not animate its frames.
                 layer.removeAnimationForKey(ns_string!("frames"));
-                self.tint = Some((color, t));
+                if let Some(img) = self.image.as_deref_mut() {
+                    img.tint = Some((color, t));
+                }
                 self.show_contents();
             }
             (None, Some((_, t))) => {
                 t.removeFromSuperlayer();
-                self.tint = None;
+                if let Some(img) = self.image.as_deref_mut() {
+                    img.tint = None;
+                }
                 self.show_contents();
             }
             (None, None) => {}
@@ -395,7 +425,7 @@ impl Decor {
         s: &ViewState,
         shape: &Shape,
     ) {
-        let style = &s.style;
+        let style = s.style();
         let size = CGSize::new(shape.size.0 as CGFloat, shape.size.1 as CGFloat);
         let (w, h) = shape.size;
         let local = CGRect::new(CGPoint::ZERO, size);
@@ -433,7 +463,7 @@ impl Decor {
         // they need no mask (`visual.rs`).
         let covers_shadows = crate::visual::has_outer_shadow(style)
             && style.background_color.0 & 0xff == 0xff
-            && s.anim.background.is_none();
+            && s.anim().background.is_none();
         let fill = (shared.is_none()
             || (raw.continuous && stroke)
             || crate::visual::has_backdrop(style)
@@ -553,7 +583,7 @@ impl Decor {
 
         // Image content follows the view's shape.
         self.set_tint(shape.tint.filter(|_| kind == Kind::Image));
-        if let Some(image) = &self.image {
+        if let Some(image) = self.image.as_deref().and_then(|i| i.image.as_ref()) {
             image.setFrame(local);
             set_corners(image, r, continuous);
             if shared.is_some() {
@@ -800,12 +830,13 @@ fn set_clip_mask(cl: &CALayer, mask: Option<&CALayer>, hides: bool) {
 pub(crate) fn hide_children(view: &NshView, hidden: bool) {
     {
         let mut state = view.state_mut();
-        if state.decor.hidden == hidden {
+        if state.decor().is_some_and(|d| d.hidden) == hidden {
             return;
         }
-        state.decor.hidden = hidden;
+        let decor = state.decor_mut();
+        decor.hidden = hidden;
         if !hidden {
-            state.decor.shape = None;
+            decor.shape = None;
         }
     }
     if !hidden {
@@ -838,7 +869,7 @@ pub(crate) fn apply(view: &NshView) {
         let s = view.state();
         kind == Kind::View
             && s.clips()
-            && (crate::visual::draws_outside(&s.style) || s.style.clip_path().is_some())
+            && (crate::visual::draws_outside(s.style()) || s.style().clip_path().is_some())
     };
     if needs_container && view.container_view().is_none() {
         view.ensure_container();
@@ -852,41 +883,41 @@ pub(crate) fn apply(view: &NshView) {
         background: state.background(),
         borders: borders.colors,
     };
-    let reshape = state.decor.shape.as_deref() != Some(&shape);
+    let reshape = state.decor().and_then(|d| d.shape.as_deref()) != Some(&shape);
     // `mixBlendMode` goes on the view's own layer, which composites its
     // content layer, fill layers and the container clipped children live
     // in as one with what is behind it: a view that gains or loses either
     // keeps the filter where it is (the view's layer stays the outermost).
-    let blend = state.style.blend_mode;
-    let blend_changed = state.decor.blend != blend;
-    if !reshape && state.decor.colors == Some(colors) && !blend_changed {
+    let blend = state.style().blend_mode;
+    let blend_changed = state.decor().map_or(Default::default(), |d| d.blend) != blend;
+    if !reshape && state.decor().and_then(|d| d.colors) == Some(colors) && !blend_changed {
         return;
     }
     quiet(|| {
         if reshape {
             // The decoration is taken out of the state it reads.
-            let mut d = std::mem::take(&mut state.decor);
+            let mut d = state.decor.take().unwrap_or_default();
             d.shape(view, &layer, container.as_deref(), kind, state, &shape);
-            state.decor = d;
+            state.decor = Some(d);
         }
-        let d = &state.decor;
+        let d = state.decor_mut();
         d.set_background(&layer, colors.background);
         d.set_border_colors(&layer, container.as_deref(), &borders);
         if blend_changed {
             crate::visual::set_blend(&layer, blend);
         }
     });
-    state.decor.shape = Some(Box::new(shape));
-    state.decor.colors = Some(colors);
-    state.decor.blend = blend;
+    let decor = state.decor_mut();
+    decor.shape = Some(Box::new(shape));
+    decor.colors = Some(colors);
+    decor.blend = blend;
     // Reparent only when AppKit actually gained or lost glass. Moving a view
     // can call its window hooks, so release the state borrow before doing it.
     let glass = if reshape && !view.has_glass_content() && crate::visual::uses_glass_content(state)
     {
         state
-            .decor
-            .visual
-            .as_ref()
+            .decor()
+            .and_then(|d| d.visual.as_ref())
             .and_then(|v| v.glass_content())
             .map(Retained::from)
     } else {
@@ -910,7 +941,7 @@ pub(crate) fn apply(view: &NshView) {
 /// Whether `s` draws nothing on its view's own layer: no background,
 /// border, outline, effects, glass, backdrop, clipping or blending (#2066).
 pub(crate) fn bare(s: &ViewState) -> bool {
-    let style = &s.style;
+    let style = s.style();
     s.background().is_transparent()
         && !s.borders().is_visible()
         && style.outline.width.0 <= 0.0
@@ -921,8 +952,8 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && style.clip_path().is_none()
         && style.blend_mode == Default::default()
         && !s.clips()
-        && s.anim.background.is_none()
-        && s.anim.border_color.is_none()
+        && s.anim().background.is_none()
+        && s.anim().border_color.is_none()
         && s.shader.is_none()
         && s.gpu.is_none()
 }
@@ -932,7 +963,7 @@ pub(crate) fn bare(s: &ViewState) -> bool {
 /// carries as `masksToBounds`, `backgroundColor` and `cornerRadius`
 /// ([`box_paint`]). Borders, shadows, gradients and the rest need its view.
 pub(crate) fn boxable(s: &ViewState) -> bool {
-    let style = &s.style;
+    let style = s.style();
     shared(&style.radii()).is_some()
         && !s.borders().is_visible()
         && style.outline.width.0 <= 0.0
@@ -942,8 +973,8 @@ pub(crate) fn boxable(s: &ViewState) -> bool {
         && style.tint_color.is_none()
         && style.clip_path().is_none()
         && style.blend_mode == Default::default()
-        && s.anim.background.is_none()
-        && s.anim.border_color.is_none()
+        && s.anim().background.is_none()
+        && s.anim().border_color.is_none()
         && s.shader.is_none()
         && s.gpu.is_none()
 }
@@ -952,11 +983,12 @@ pub(crate) fn boxable(s: &ViewState) -> bool {
 /// its background and its corner radius, circular or continuous, as
 /// [`Decor::shape`] sets them on a view's own layer.
 pub(crate) fn box_paint(s: &ViewState, w: f32, h: f32) -> BoxPaint {
-    let raw = s.style.radii();
+    let style = s.style();
+    let raw = style.radii();
     let half = w.min(h).max(0.0) / 2.0;
     let r = shared(&raw).map_or(0.0, |r| r.min(half).max(0.0));
     BoxPaint {
-        background: s.style.background_color,
+        background: style.background_color,
         radius: r,
         continuous: raw.continuous && r * 1.528 <= half,
     }
@@ -984,7 +1016,7 @@ impl BoxPaint {
 
 /// What shapes `s`'s layers.
 fn shape_of(s: &ViewState, kind: Kind) -> Shape {
-    let style = &s.style;
+    let style = s.style();
     let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
     let borders = s.borders();
     Shape {
@@ -1016,7 +1048,7 @@ pub(crate) fn style_changed(view: &NshView, old: &ViewStyle) {
         let s = view.state();
         s.kind == ViewKind::Image
             && old.effects.as_ref().map(|e| &e.filters)
-                != s.style.effects.as_ref().map(|e| &e.filters)
+                != s.style().effects.as_ref().map(|e| &e.filters)
     };
     if changed {
         crate::image::filters_changed(view);
@@ -1029,7 +1061,7 @@ pub(crate) fn style_changed(view: &NshView, old: &ViewStyle) {
 pub(crate) fn backface_away(state: &ViewState) -> bool {
     // The z axis's own component keeps its sign through translations and
     // a perspective, so it tells which way the face points.
-    state.style.backface_hidden && state.transform().is_some_and(|t| t.0[10] < 0.0)
+    state.style().backface_hidden && state.transform().is_some_and(|t| t.0[10] < 0.0)
 }
 
 /// `color` as a Core Graphics color (`None` when transparent).
