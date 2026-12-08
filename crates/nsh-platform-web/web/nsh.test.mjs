@@ -3436,6 +3436,60 @@ test("a press on a text field is its input's, after the focus it gives", (t) => 
   });
 });
 
+test("a click with no pointer presses the view it lands on, once", () => {
+  inPage(() => {
+    globalThis.document.elementFromPoint = () => null;
+    globalThis.document.hasFocus = () => true;
+    const { player, sent } = dialogPlayer(false);
+    const view = (id, events, props = {}, up = null) => ({
+      _id: id,
+      _events: new Set(events),
+      _props: props,
+      _tracked: 0,
+      up,
+      getBoundingClientRect: () => ({ left: 600, top: 300, right: 700, bottom: 340 }),
+      closest: () => null,
+    });
+    player.editable = () => false;
+    player.viewOf = (target) => target;
+    player.ancestors = (v) => (v.up ? [v, v.up] : [v]);
+    const button = view(9, ["onPressIn", "onPressOut", "onPress"]);
+    const click = (target, detail = 0, keys = {}) => player.clickPress({ detail, button: 0, target, ...keys });
+    const presses = () => sent.splice(0).filter(([name]) => name === "onPress").length;
+    const pointer = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 640, clientY: 320, target: button };
+    const pointerPress = () => {
+      player.pointerDown(pointer);
+      player.pointerUp({ ...pointer, buttons: 0 }, false);
+    };
+    // `element.click()` presses as Return does, with no position; each call
+    // is a press.
+    click(button);
+    assert.deepEqual(sent.splice(0), [["onPressIn", null], ["onPressOut", null], ["onPress", null]]);
+    click(button);
+    click(button);
+    assert.equal(presses(), 2);
+    // The click of a pointer's press counts its clicks: the pointer pressed.
+    pointerPress();
+    click(button, 1);
+    assert.equal(presses(), 1);
+    // A plain click on a link stays in the app, as its press.
+    const link = { ...button, closest: (selector) => (selector.startsWith("a.") ? {} : null) };
+    click(link);
+    assert.equal(presses(), 1);
+    // What a pointer cannot press, a click does not either: a disabled view
+    // (its press goes to the pressable around it), an inert one, a field, a
+    // link clicked with a modifier key (the browser opens it).
+    const card = view(10, ["onPress"]);
+    click(view(11, ["onPress"], { disabled: true }, card));
+    assert.deepEqual(sent.splice(0), [["onPress", null]]);
+    click(view(12, ["onPress"], { disabled: true }));
+    click({ ...button, closest: (selector) => (selector === "[inert], .nsh-inert" ? {} : null) });
+    click({ ...button, _field: {} });
+    click(link, 0, { ctrlKey: true });
+    assert.deepEqual(sent, []);
+  });
+});
+
 /** A player whose only scroll view snaps at 0, 300, 600 and 900, with
  * `snapTo` recording where it goes instead of scrolling. */
 function snapScrollPlayer(scrollTop) {

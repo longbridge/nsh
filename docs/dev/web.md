@@ -853,6 +853,11 @@ browsers' touches into what phones report:
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
   (`pointerDown`, `pressOut`). A tap's press waits for that focus only while the browser's mouse events of the tap
   last (`awaitFieldFocus`).
+- **Clicks with no pointer** (`element.click()`, a `click` a script makes: `detail` 0) press the view they land on as
+  Return does, with no position (`clickPress`). A pointer's click counts its clicks (`detail` 1 or more) and adds
+  nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
+  the browser's own activation. A disabled or inert view, a field and a link clicked with a modifier key take no press
+  from a click, as from a pointer.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
