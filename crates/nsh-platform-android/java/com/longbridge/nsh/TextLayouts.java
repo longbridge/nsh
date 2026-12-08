@@ -410,6 +410,34 @@ final class TextLayouts {
             return TextUtils.indexOf(text, '\n') < 0;
         }
 
+        /** Whether {@link #lineWidth} reads the measured widths (-1: not known yet). */
+        private int measuredLines = -1;
+
+        /**
+         * The width of line {@code line} of {@code l}, a layout of this text,
+         * as {@code getLineWidth}. That shapes the line again, a whole
+         * paragraph's worth on every key while it is edited (#4999); a
+         * {@code PrecomputedText} (Android 10 on) has the widths already. Its
+         * sum of advances is the line's extent where nothing else moves the
+         * line's ends: no first-line margin, tab, justification, letter
+         * spacing (trimmed at a line's edges) or ellipsis.
+         */
+        float lineWidth(Layout l, int line) {
+            if (measuredLines < 0) measuredLines = measuresLines() ? 1 : 0;
+            if (measuredLines == 0 || l.getEllipsisCount(line) > 0) return l.getLineWidth(line);
+            return ((PrecomputedText) text).getWidth(l.getLineStart(line), l.getLineEnd(line));
+        }
+
+        private boolean measuresLines() {
+            if (android.os.Build.VERSION.SDK_INT < 29 || !(text instanceof PrecomputedText)) return false;
+            if (justify || indent != 0 || !singleParagraph() || TextUtils.indexOf(text, '\t') >= 0) return false;
+            if (paint.getLetterSpacing() != 0) return false;
+            Spanned spanned = (Spanned) text;
+            if (spanned.getSpans(0, text.length(), LeadingMarginSpan.class).length > 0) return false;
+            for (FontSpan f : spanned.getSpans(0, text.length(), FontSpan.class)) if (f.spacingPx != 0) return false;
+            return true;
+        }
+
         StaticLayout layout(int widthPx) {
             widthPx = Math.max(0, widthPx);
             for (StaticLayout l : layouts) if (l != null && l.getWidth() == widthPx) return l;
@@ -765,7 +793,7 @@ final class TextLayouts {
         int lines = layout.getLineCount();
         if (p.maxLines > 0) lines = Math.min(lines, p.maxLines);
         float max = 0;
-        for (int i = 0; i < lines; i++) max = Math.max(max, layout.getLineWidth(i));
+        for (int i = 0; i < lines; i++) max = Math.max(max, p.lineWidth(layout, i));
         // The negative letter spacing `desired()` adds back is not in the
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
