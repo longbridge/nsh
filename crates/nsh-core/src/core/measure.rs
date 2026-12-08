@@ -204,7 +204,7 @@ impl<M: TextEngine> Core<M> {
             let child = &self.nodes[c as usize];
             !child.inline && !child.is_overlay()
         };
-        if !node.ranked_children {
+        if !node.has_ranked_children() {
             // None was ever stacked apart: all rank the same, so the tree
             // order is the stacking order, with nothing to sort.
             return node
@@ -886,7 +886,7 @@ mod tests {
             c.apply(op).unwrap();
         }
         let _ = c.commit();
-        let ranked = c.nodes[c.key(2).unwrap() as usize].ranked_children;
+        let ranked = c.nodes[c.key(2).unwrap() as usize].has_ranked_children();
         let at = point(px(10.0), px(10.0));
         let (hit, _) = c.press_target(2, at).expect("a pressed view");
         (hit, ranked)

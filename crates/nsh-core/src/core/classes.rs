@@ -1552,8 +1552,10 @@ impl<M: TextEngine> Core<M> {
 
     /// Restyles the nodes inside `key` whose classes depend on `changed`.
     fn restyle_subtree(&mut self, key: Key, changed: u16) {
+        self.flush_detached_node(key);
         let mut stack: Vec<Key> = self.nodes[key as usize].children.clone();
         while let Some(k) = stack.pop() {
+            self.flush_detached_node(k);
             let node = &self.nodes[k as usize];
             stack.extend_from_slice(&node.children);
             let follows = changed & deps::GROUP != 0

@@ -2551,12 +2551,18 @@ impl<M: TextEngine> Core<M> {
             Op::Insert { parent, .. } | Op::Remove { parent, .. }
                 if self.components.slot_hosts.contains_key(&parent) =>
             {
+                if let Ok(k) = self.key(parent) {
+                    self.flush_detached_node(k);
+                }
                 let empty = |core: &Self| {
                     core.key(parent)
                         .map_or(true, |k| core.nodes[k as usize].children.is_empty())
                 };
                 let before = empty(self);
                 self.apply_op(op)?;
+                if let Ok(k) = self.key(parent) {
+                    self.flush_detached_node(k);
+                }
                 if empty(self) != before {
                     let host = self.components.slot_hosts[&parent];
                     self.components.mark(host);
@@ -4703,6 +4709,9 @@ impl<M: TextEngine> Core<M> {
             }
             return out;
         }
+        if let Ok(k) = self.key(parent) {
+            self.flush_detached_node(k);
+        }
         let in_order = self.key(parent).is_ok_and(|k| {
             let have = &self.nodes[k as usize].children;
             have.len() == wanted().count()
@@ -4841,10 +4850,11 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let parent_key = self.key(parent).ok()?;
+        self.flush_detached_node(parent_key);
         let parent_node = &self.nodes[parent_key as usize];
         if !matches!(parent_node.kind, Kind::View | Kind::Scroll)
             || parent_node.list.is_some()
-            || parent_node.ranked_children
+            || parent_node.has_ranked_children()
             || parent_node
                 .class_props
                 .as_ref()
@@ -5012,7 +5022,12 @@ impl<M: TextEngine> Core<M> {
             at = previous[at];
         }
 
-        self.nodes[parent_key as usize].children = final_children;
+        let p = &mut self.nodes[parent_key as usize];
+        p.created_end = final_children.len() as u32;
+        p.children = final_children;
+        if let Some(retags) = self.retags.as_deref_mut() {
+            retags.invalidate_parent(parent_key);
+        }
         self.layout.replace_children(parent_layout, &final_layout);
         self.needs_layout = true;
         for &id in ids {

@@ -316,6 +316,7 @@ impl<M: TextEngine> Core<M> {
             }
             ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut shown = false;
+            let mut last_pos: Option<(Key, usize)> = None;
             for &(far, key) in &ranked {
                 if far > 0.0 {
                     if self.pace.started.is_none() {
@@ -338,7 +339,33 @@ impl<M: TextEngine> Core<M> {
                 // list's cell, #1783): no frame, and nothing may lay the
                 // tree out again.
                 let unplaced = node.frame.origin.x.0.is_nan() && !node.is_layout_root();
-                self.make_culled(parent, key);
+                let hinted = last_pos.and_then(|(lp, pos)| {
+                    if lp != parent {
+                        return None;
+                    }
+                    let children = &self.nodes[parent as usize].children;
+                    [pos + 1, pos.saturating_sub(1)]
+                        .into_iter()
+                        .find(|&p| children.get(p) == Some(&key))
+                });
+                if let Some(pos) = hinted {
+                    self.make_culled_at(parent, key, pos, None);
+                    last_pos = Some((parent, pos));
+                } else {
+                    let pos =
+                        super::position_from_ends(&self.nodes[parent as usize].children, &key).map(
+                            |(p, looked)| {
+                                self.placing(looked);
+                                p
+                            },
+                        );
+                    if let Some(pos) = pos {
+                        self.make_culled_at(parent, key, pos, None);
+                        last_pos = Some((parent, pos));
+                    } else {
+                        self.make_culled(parent, key);
+                    }
+                }
                 self.pace.holding = false;
                 if unplaced {
                     self.emit_frames(key);

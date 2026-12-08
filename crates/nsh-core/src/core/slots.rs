@@ -535,6 +535,9 @@ impl<M: TextEngine> Core<M> {
     /// combines them with the component's. `inst` as in
     /// [`Self::apply_slot_attrs`].
     pub(super) fn retarget_slot(&mut self, holder: NodeId, inst: Option<&mut Instance>) {
+        if let Ok(k) = self.key(holder) {
+            self.flush_detached_node(k);
+        }
         let Some(target) = self.components.slot_targets.get(&holder) else {
             return;
         };

@@ -70862,3 +70862,1083 @@ fn stacked_labels_with_a_fractional_line_height_end_where_views_do() {
         );
     }
 }
+
+/// Exact brute-force reference for `Core::native_before_at`, scanning every
+/// sibling in `parent.children`. Used to pin equivalence of the indexed
+/// `ranked_children` + `created_end` fast paths across arbitrary mutations.
+fn reference_native_before(c: &Core<FakeEngine>, parent: Key, child: Key) -> Option<NodeId> {
+    let children = &c.nodes[parent as usize].children;
+    let pos = children.iter().position(|&k| k == child)?;
+    let z = c.nodes[child as usize].stack_rank();
+    let in_parent = !c.nodes[child as usize].kind.is_root();
+    let anchors = |n: &Node| {
+        n.created
+            && n.layout.is_some()
+            && !n.is_overlay()
+            && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
+    };
+    let mut best: Option<((i32, bool), usize, NodeId)> = None;
+    for (i, &k) in children.iter().enumerate() {
+        let n = &c.nodes[k as usize];
+        if k == child || !anchors(n) {
+            continue;
+        }
+        let rank = n.stack_rank();
+        if (rank, i) > (z, pos) && best.is_none_or(|b| (rank, i) < (b.0, b.1)) {
+            best = Some((rank, i, n.id));
+        }
+    }
+    match best {
+        Some(b) => Some(b.2),
+        None if !c.overlays.is_empty() => c.first_overlay_in(parent),
+        None => None,
+    }
+}
+
+fn assert_parent_rank_and_created_invariants(c: &Core<FakeEngine>, parent: Key) {
+    let p = &c.nodes[parent as usize];
+    assert!(
+        !p.detached_children,
+        "parent {parent} still has uncompacted detached children"
+    );
+    let expected_ranked: Vec<Key> = p
+        .children
+        .iter()
+        .copied()
+        .filter(|&k| c.nodes[k as usize].stack_rank() != (0, false))
+        .collect();
+    let got_ranked = p.ranked_children();
+    if p.rare.as_deref().is_none_or(|r| r.ranked_ordered) {
+        assert_eq!(
+            got_ranked,
+            expected_ranked.as_slice(),
+            "ordered ranked_children drift"
+        );
+    } else {
+        let mut got_sorted = got_ranked.to_vec();
+        let mut exp_sorted = expected_ranked.clone();
+        got_sorted.sort_unstable();
+        exp_sorted.sort_unstable();
+        assert_eq!(got_sorted, exp_sorted, "unordered ranked_children drift");
+    }
+    for (idx, &k) in p.children.iter().enumerate() {
+        let n = &c.nodes[k as usize];
+        if idx >= p.created_end as usize {
+            assert!(
+                !(n.created && n.stack_rank() == (0, false)),
+                "created rank-0 child at {idx} past created_end={}",
+                p.created_end
+            );
+        }
+    }
+}
+
+#[test]
+fn native_before_matches_brute_force_across_rank_mutations() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let parent = c.key(2).unwrap();
+
+    // Mix negative zIndex, zero, positive zIndex, sticky, tied ranks,
+    // modals, and uncreated children, inserting at head, middle, and tail.
+    let mut next_id = 10u32;
+    let mut live_ids = Vec::new();
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut next_rand = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let verify_all = |c: &mut Core<FakeEngine>| {
+        c.flush_detached_node(parent);
+        assert_parent_rank_and_created_invariants(c, parent);
+        let children = c.nodes[parent as usize].children.clone();
+        for (pos, &child) in children.iter().enumerate() {
+            let expected = reference_native_before(c, parent, child);
+            let got = c.native_before_at(parent, child, pos);
+            assert_eq!(
+                got,
+                expected,
+                "native_before_at mismatch at pos={pos}, child={child}, rank={:?}",
+                c.nodes[child as usize].stack_rank()
+            );
+        }
+    };
+
+    for step in 0..120 {
+        let op = next_rand() % 5;
+        if op < 2 || live_ids.len() < 8 {
+            // Insert a new child at head, tail, or middle with varied rank/kind.
+            let id = next_id;
+            next_id += 1;
+            let tag = if step % 19 == 0 {
+                Tag::Modal
+            } else {
+                Tag::View
+            };
+            c.apply(Op::Create { id, tag }).unwrap();
+            let z_pick = next_rand() % 7;
+            let style_pairs: Vec<(&str, StyleValue)> = match z_pick {
+                0 => vec![("zIndex", StyleValue::Number(-5.0))],
+                1 => vec![("zIndex", StyleValue::Number(-1.0))],
+                2 => vec![("zIndex", StyleValue::Number(1.0))],
+                3 => vec![("zIndex", StyleValue::Number(5.0))],
+                4 => vec![
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                ],
+                _ => vec![],
+            };
+            if !style_pairs.is_empty() {
+                c.apply(style_op(id, &style_pairs)).unwrap();
+            }
+            let before = if live_ids.is_empty() || next_rand() % 3 == 0 {
+                None
+            } else {
+                let idx = (next_rand() as usize) % live_ids.len();
+                Some(live_ids[idx])
+            };
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before,
+            })
+            .unwrap();
+            if let Some(b) = before {
+                let pos = live_ids.iter().position(|&x| x == b).unwrap();
+                live_ids.insert(pos, id);
+            } else {
+                live_ids.push(id);
+            }
+        } else if op == 2 {
+            // Mutate zIndex / sticky on an existing child (including resetting back to 0).
+            let idx = (next_rand() as usize) % live_ids.len();
+            let id = live_ids[idx];
+            let pairs: Vec<(&str, StyleValue)> = match next_rand() % 6 {
+                0 => vec![("zIndex", StyleValue::Number(0.0))],
+                1 => vec![("zIndex", StyleValue::Number(10.0))],
+                2 => vec![("zIndex", StyleValue::Number(-3.0))],
+                3 => vec![
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                ],
+                4 => vec![
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("zIndex", StyleValue::Number(1.0)),
+                ],
+                _ => vec![
+                    ("position", StyleValue::Str("relative")),
+                    ("zIndex", StyleValue::Number(0.0)),
+                ],
+            };
+            c.apply(style_op(id, &pairs)).unwrap();
+        } else if op == 3 && live_ids.len() > 4 {
+            // Remove and release a child.
+            let idx = (next_rand() as usize) % live_ids.len();
+            let id = live_ids.remove(idx);
+            c.apply(Op::Remove {
+                parent: 2,
+                child: id,
+            })
+            .unwrap();
+            c.apply(Op::Release { id }).unwrap();
+        } else {
+            // Move an existing child within the same parent.
+            let from = (next_rand() as usize) % live_ids.len();
+            let id = live_ids[from];
+            let to = (next_rand() as usize) % (live_ids.len() + 1);
+            let before = live_ids.get(to).copied().filter(|&b| b != id);
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before,
+            })
+            .unwrap();
+            live_ids.remove(from);
+            if let Some(b) = before {
+                let pos = live_ids.iter().position(|&x| x == b).unwrap();
+                live_ids.insert(pos, id);
+            } else {
+                live_ids.push(id);
+            }
+        }
+        verify_all(&mut c);
+    }
+
+    // Clearing all ranked properties returns `has_ranked_children()` to false.
+    for &id in &live_ids {
+        c.apply(style_op(
+            id,
+            &[
+                ("position", StyleValue::Str("relative")),
+                ("zIndex", StyleValue::Number(0.0)),
+            ],
+        ))
+        .unwrap();
+    }
+    verify_all(&mut c);
+    assert!(
+        !c.nodes[parent as usize].has_ranked_children(),
+        "ranked_children must clear once no ranked children remain"
+    );
+}
+
+#[test]
+fn appending_beside_ranked_siblings_and_unculling_stay_linear() {
+    let append_work = |n: u32, mode: &str| -> usize {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        match mode {
+            "one_z" => {
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 3,
+                            tag: Tag::View,
+                        },
+                        style_op(3, &[("zIndex", StyleValue::Number(10.0))]),
+                        Op::Insert {
+                            parent: 2,
+                            child: 3,
+                            before: None,
+                        },
+                    ],
+                );
+            }
+            "two_sticky_unordered" => {
+                // Insert two tied sticky headers out of order (second inserted at front)
+                // so `ranked_ordered` starts false, then append N rank-0 rows.
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 3,
+                            tag: Tag::View,
+                        },
+                        Op::Create {
+                            id: 4,
+                            tag: Tag::View,
+                        },
+                        Op::Create {
+                            id: 5,
+                            tag: Tag::View,
+                        },
+                        Op::Insert {
+                            parent: 2,
+                            child: 3,
+                            before: None,
+                        },
+                        Op::Insert {
+                            parent: 2,
+                            child: 4,
+                            before: None,
+                        },
+                        Op::Insert {
+                            parent: 2,
+                            child: 5,
+                            before: None,
+                        },
+                        style_op(
+                            4,
+                            &[
+                                ("position", StyleValue::Str("sticky")),
+                                ("top", StyleValue::Number(0.0)),
+                            ],
+                        ),
+                        style_op(
+                            3,
+                            &[
+                                ("position", StyleValue::Str("sticky")),
+                                ("top", StyleValue::Number(0.0)),
+                            ],
+                        ),
+                    ],
+                );
+            }
+            "removed_z" => {
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 3,
+                            tag: Tag::View,
+                        },
+                        style_op(3, &[("zIndex", StyleValue::Number(10.0))]),
+                        Op::Insert {
+                            parent: 2,
+                            child: 3,
+                            before: None,
+                        },
+                    ],
+                );
+                c.commit();
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Remove {
+                            parent: 2,
+                            child: 3,
+                        },
+                        Op::Release { id: 3 },
+                    ],
+                );
+            }
+            _ => unreachable!(),
+        }
+        c.commit();
+        c.components.placing_work.set(0);
+        for i in 0..n {
+            let id = 10 + i;
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        c.commit();
+        c.components.placing_work.get()
+    };
+
+    for mode in ["one_z", "two_sticky_unordered", "removed_z"] {
+        let (few, many) = (append_work(400, mode), append_work(1_600, mode));
+        assert!(
+            many <= 5 * few.max(1),
+            "mode={mode}: placing_work grew quadratically: {few} (400) -> {many} (1600)"
+        );
+    }
+
+    // Unculling N rows (with and without an already-created tail anchor) stays linear.
+    let uncull_work = |n: u32, tail_anchor: bool| -> usize {
+        let mut c = culled_rows(n, 20.0);
+        if tail_anchor {
+            let tail_id = 10 + 2 * n;
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: tail_id,
+                        tag: Tag::View,
+                    },
+                    style_op(
+                        tail_id,
+                        &[
+                            ("height", StyleValue::Number(20.0)),
+                            ("position", StyleValue::Str("sticky")),
+                            ("top", StyleValue::Number(0.0)),
+                        ],
+                    ),
+                    Op::Insert {
+                        parent: 4,
+                        child: tail_id,
+                        before: None,
+                    },
+                ],
+            );
+            c.commit();
+        }
+        c.components.placing_work.set(0);
+        c.set_content_culling(false);
+        let batch = c.commit().unwrap();
+        // Verify every row is created and inserted cleanly.
+        let last_row = 10 + 2 * (n - 1);
+        assert!(created_in(&batch).contains(&last_row));
+        c.components.placing_work.get()
+    };
+
+    for tail_anchor in [false, true] {
+        let (few, many) = (
+            uncull_work(400, tail_anchor),
+            uncull_work(1_600, tail_anchor),
+        );
+        assert!(
+            many <= 5 * few.max(1),
+            "tail_anchor={tail_anchor}: uncull placing_work grew quadratically: {few} (400) -> {many} (1600)"
+        );
+    }
+}
+
+#[test]
+fn retag_in_place_preserves_order_and_avoids_shifts() {
+    for order_kind in ["forward", "reverse", "shuffled"] {
+        let measure = |n: u32| -> (usize, usize, Vec<NodeId>) {
+            let mut c = core();
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 2,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            c.commit();
+            for i in 0..n {
+                let id = 10 + i;
+                c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                c.apply(Op::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                })
+                .unwrap();
+            }
+            let mut indices: Vec<u32> = (0..n).collect();
+            match order_kind {
+                "forward" => {}
+                "reverse" => indices.reverse(),
+                "shuffled" => {
+                    let mut s: u64 = 0xdead_beef_cafe_babe;
+                    for i in (1..indices.len()).rev() {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        let j = (s as usize) % (i + 1);
+                        indices.swap(i, j);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            c.components.shift_work.set(0);
+            c.components.placing_work.set(0);
+            for &i in &indices {
+                let tag = match i % 4 {
+                    0 => Tag::Text,
+                    1 => Tag::Image,
+                    2 => Tag::Input,
+                    _ => Tag::Canvas,
+                };
+                assert!(c.retag(10 + i, tag));
+            }
+            c.end_retags();
+            let shifts = c.components.shift_work.get();
+            let placing = c.components.placing_work.get();
+            let batch = c.commit().unwrap();
+            // Every retagged node is created once with its new ViewKind and
+            // appears in logical & layout order.
+            let mut seen_create = std::collections::HashSet::new();
+            for item in &batch.items {
+                if let MountItem::Create { id, kind } = item {
+                    assert!(seen_create.insert(*id), "duplicate Create for {id}");
+                    if *id >= 10 {
+                        let expected = match (*id - 10) % 4 {
+                            0 => ViewKind::Text,
+                            1 => ViewKind::Image,
+                            2 => ViewKind::Input,
+                            _ => ViewKind::Canvas,
+                        };
+                        assert_eq!(*kind, expected);
+                    }
+                }
+            }
+            let parent_key = c.key(2).unwrap();
+            let child_ids: Vec<NodeId> = c.nodes[parent_key as usize]
+                .children
+                .iter()
+                .map(|&k| c.nodes[k as usize].id)
+                .collect();
+            let expected_ids: Vec<NodeId> = (0..n).map(|i| 10 + i).collect();
+            assert_eq!(child_ids, expected_ids);
+            let parent_layout = c.nodes[parent_key as usize].layout.unwrap();
+            let layout_ids: Vec<NodeId> = c
+                .layout
+                .children(parent_layout)
+                .iter()
+                .map(|&l| {
+                    let k = c
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.layout == Some(l))
+                        .unwrap()
+                        .0;
+                    c.nodes[k].id
+                })
+                .collect();
+            assert_eq!(layout_ids, expected_ids);
+            (shifts, placing, child_ids)
+        };
+
+        let (few_shifts, few_placing, _) = measure(200);
+        let (many_shifts, many_placing, _) = measure(800);
+        assert_eq!(
+            few_shifts, 0,
+            "order={order_kind}: in-place retag should not shift siblings"
+        );
+        assert_eq!(
+            many_shifts, 0,
+            "order={order_kind}: in-place retag should not shift siblings"
+        );
+        assert!(
+            many_placing <= 5 * few_placing.max(1),
+            "order={order_kind}: retag placing_work grew quadratically: {few_placing} -> {many_placing}"
+        );
+    }
+
+    // Inline View inside Text still falls back so Text retag drops its layout node and becomes a span.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    assert!(c.retag(3, Tag::Text));
+    c.end_retags();
+    let k3 = c.key(3).unwrap();
+    assert!(c.nodes[k3 as usize].inline);
+    assert!(c.nodes[k3 as usize].layout.is_none());
+}
+
+#[test]
+fn bulk_unmount_preserves_order_layout_spacing_and_slab_reuse() {
+    for mode in ["forward", "reverse", "shuffled", "release_only"] {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                class_op(2, "flex flex-col space-y-2 items-baseline"),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let n = 80u32;
+        for i in 0..n {
+            let id = 10 + i;
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            if i % 17 == 0 {
+                c.apply(style_op(id, &[("zIndex", StyleValue::Number(2.0))]))
+                    .unwrap();
+            } else {
+                c.apply(style_op(id, &[("height", StyleValue::Number(10.0))]))
+                    .unwrap();
+            }
+            c.apply(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        c.commit();
+
+        // Remove 60 of the 80 children (leaving every 4th child), keeping order.
+        let mut to_remove: Vec<u32> = (0..n).filter(|i| i % 4 != 0).collect();
+        match mode {
+            "forward" | "release_only" => {}
+            "reverse" => to_remove.reverse(),
+            "shuffled" => {
+                let mut s: u64 = 0xfeed_face_1234_5678;
+                for i in (1..to_remove.len()).rev() {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let j = (s as usize) % (i + 1);
+                    to_remove.swap(i, j);
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        // Keep one detached child alive (not released) to verify reinsertion
+        // into the same parent before commit flushes cleanly.
+        let reinsert_id = 10 + to_remove[0];
+        for (idx, &i) in to_remove.iter().enumerate() {
+            let id = 10 + i;
+            if mode == "release_only" && idx > 0 {
+                c.apply(Op::Release { id }).unwrap();
+            } else {
+                c.apply(Op::Remove {
+                    parent: 2,
+                    child: id,
+                })
+                .unwrap();
+                if idx > 0 {
+                    c.apply(Op::Release { id }).unwrap();
+                }
+            }
+        }
+
+        // Create brand-new nodes (reusing freed slab keys in Core and LayoutTree)
+        // and insert them + the detached child back into parent 2 before commit.
+        c.apply(Op::Create {
+            id: 500,
+            tag: Tag::View,
+        })
+        .unwrap();
+        c.apply(style_op(500, &[("height", StyleValue::Number(10.0))]))
+            .unwrap();
+        c.apply(Op::Insert {
+            parent: 2,
+            child: 500,
+            before: None,
+        })
+        .unwrap();
+        c.apply(Op::Insert {
+            parent: 2,
+            child: reinsert_id,
+            before: None,
+        })
+        .unwrap();
+
+        c.commit();
+        let parent_key = c.key(2).unwrap();
+        assert_parent_rank_and_created_invariants(&c, parent_key);
+        c.layout.assert_aligned_invariants();
+
+        let mut expected: Vec<NodeId> = (0..n).filter(|i| i % 4 == 0).map(|i| 10 + i).collect();
+        expected.push(500);
+        expected.push(reinsert_id);
+
+        let got_children: Vec<NodeId> = c.nodes[parent_key as usize]
+            .children
+            .iter()
+            .map(|&k| c.nodes[k as usize].id)
+            .collect();
+        assert_eq!(
+            got_children, expected,
+            "mode={mode}: logical children mismatch"
+        );
+
+        let parent_layout = c.nodes[parent_key as usize].layout.unwrap();
+        assert_eq!(
+            c.layout.children(parent_layout).len(),
+            expected.len(),
+            "mode={mode}: layout children count mismatch"
+        );
+        for (&l, &id) in c.layout.children(parent_layout).iter().zip(&expected) {
+            let k = c.key(id).unwrap();
+            assert_eq!(c.nodes[k as usize].layout, Some(l));
+        }
+
+        // Detach half the surviving children and immediately release the parent
+        // without an intervening flush to verify `Core::release` and
+        // `LayoutTree::remove` safely skip already-detached slots.
+        for &id in &expected[..expected.len() / 2] {
+            c.apply(Op::Remove {
+                parent: 2,
+                child: id,
+            })
+            .unwrap();
+            c.apply(Op::Release { id }).unwrap();
+        }
+        c.apply(Op::Remove {
+            parent: ROOT_ID,
+            child: 2,
+        })
+        .unwrap();
+        c.apply(Op::Release { id: 2 }).unwrap();
+        c.commit();
+        c.layout.assert_aligned_invariants();
+    }
+}
+
+/// `cargo test --release -p nsh-core --lib core::tests::bench_tree_hot_paths -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_tree_hot_paths() {
+    use std::time::Instant;
+
+    eprintln!("struct sizes: Node={}B", std::mem::size_of::<Node>());
+
+    fn bench_us<S>(
+        label: &str,
+        rounds: usize,
+        mut setup: impl FnMut() -> S,
+        mut run: impl FnMut(&mut S),
+    ) {
+        // Warmup once
+        {
+            let mut s = setup();
+            run(&mut s);
+        }
+        let mut samples = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut s = setup();
+            let start = Instant::now();
+            run(&mut s);
+            samples.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let median = samples[samples.len() / 2];
+        let min = samples[0];
+        eprintln!(
+            "{label:<46} median={median:>11.1} us  min={min:>11.1} us  (n={})",
+            samples.len()
+        );
+    }
+
+    let build_parent_with_children = |n: u32| -> Core<FakeEngine> {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        for i in 0..n {
+            let id = 10 + i;
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit();
+        c
+    };
+
+    // 1. Append rank-0 children into a container with one zIndex != 0 sibling.
+    for &n in &[2_000u32, 10_000] {
+        bench_us(
+            &format!("native_before/append_with_z_sibling/{n}"),
+            5,
+            || {
+                let mut c = core();
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 2,
+                            tag: Tag::View,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        Op::Create {
+                            id: 3,
+                            tag: Tag::View,
+                        },
+                        style_op(3, &[("zIndex", StyleValue::Number(10.0))]),
+                        Op::Insert {
+                            parent: 2,
+                            child: 3,
+                            before: None,
+                        },
+                    ],
+                );
+                c.commit();
+                c
+            },
+            |c| {
+                for i in 0..n {
+                    let id = 10 + i;
+                    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                    c.apply(Op::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    })
+                    .unwrap();
+                }
+                c.commit();
+            },
+        );
+
+        // 2. Append after a ranked child was removed (sticky ranked_children degradation).
+        bench_us(
+            &format!("native_before/append_after_z_removed/{n}"),
+            5,
+            || {
+                let mut c = core();
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 2,
+                            tag: Tag::View,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        Op::Create {
+                            id: 3,
+                            tag: Tag::View,
+                        },
+                        style_op(3, &[("zIndex", StyleValue::Number(10.0))]),
+                        Op::Insert {
+                            parent: 2,
+                            child: 3,
+                            before: None,
+                        },
+                    ],
+                );
+                c.commit();
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Remove {
+                            parent: 2,
+                            child: 3,
+                        },
+                        Op::Release { id: 3 },
+                    ],
+                );
+                c.commit();
+                c
+            },
+            |c| {
+                for i in 0..n {
+                    let id = 10 + i;
+                    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                    c.apply(Op::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    })
+                    .unwrap();
+                }
+                c.commit();
+            },
+        );
+    }
+
+    // 3. make_culled across N culled rows (turning content culling off).
+    for &n in &[2_000u32, 10_000] {
+        bench_us(
+            &format!("make_culled/uncull_all/{n}"),
+            5,
+            || culled_rows(n, 20.0),
+            |c| {
+                c.set_content_culling(false);
+                c.commit();
+            },
+        );
+    }
+
+    // 4. Core::retag on N sibling View hosts -> Text in one container (live + culled).
+    for &n in &[2_000u32, 10_000] {
+        bench_us(
+            &format!("retag/live_siblings_to_text/{n}"),
+            5,
+            || {
+                let mut c = core();
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 2,
+                            tag: Tag::View,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                    ],
+                );
+                c.commit();
+                for i in 0..n {
+                    let id = 10 + i;
+                    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                    c.apply(Op::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    })
+                    .unwrap();
+                }
+                c
+            },
+            |c| {
+                for i in 0..n {
+                    assert!(c.retag(10 + i, Tag::Text));
+                }
+                c.end_retags();
+            },
+        );
+
+        bench_us(
+            &format!("retag/culled_siblings_to_text/{n}"),
+            5,
+            || {
+                let mut c = core();
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Create {
+                            id: 2,
+                            tag: Tag::Scroll,
+                        },
+                        style_op(2, &[("height", StyleValue::Number(100.0))]),
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        Op::Create {
+                            id: 4,
+                            tag: Tag::View,
+                        },
+                        Op::Insert {
+                            parent: 2,
+                            child: 4,
+                            before: None,
+                        },
+                    ],
+                );
+                c.commit();
+                for i in 0..n {
+                    let id = 10 + i;
+                    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+                    c.apply(Op::Insert {
+                        parent: 4,
+                        child: id,
+                        before: None,
+                    })
+                    .unwrap();
+                }
+                c
+            },
+            |c| {
+                for i in 0..n {
+                    assert!(c.retag(10 + i, Tag::Text));
+                }
+                c.end_retags();
+            },
+        );
+    }
+
+    // 5. Bulk unmount: forward, reverse, and shuffled Op::Remove + Op::Release.
+    for &n in &[2_000u32, 10_000] {
+        bench_us(
+            &format!("bulk_unmount/forward/{n}"),
+            5,
+            || build_parent_with_children(n),
+            |c| {
+                for i in 0..n {
+                    let id = 10 + i;
+                    c.apply(Op::Remove {
+                        parent: 2,
+                        child: id,
+                    })
+                    .unwrap();
+                    c.apply(Op::Release { id }).unwrap();
+                }
+                c.commit();
+            },
+        );
+
+        bench_us(
+            &format!("bulk_unmount/reverse/{n}"),
+            5,
+            || build_parent_with_children(n),
+            |c| {
+                for i in (0..n).rev() {
+                    let id = 10 + i;
+                    c.apply(Op::Remove {
+                        parent: 2,
+                        child: id,
+                    })
+                    .unwrap();
+                    c.apply(Op::Release { id }).unwrap();
+                }
+                c.commit();
+            },
+        );
+
+        let mut order: Vec<u32> = (0..n).collect();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in (1..order.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        bench_us(
+            &format!("bulk_unmount/shuffled/{n}"),
+            5,
+            || build_parent_with_children(n),
+            |c| {
+                for &i in &order {
+                    let id = 10 + i;
+                    c.apply(Op::Remove {
+                        parent: 2,
+                        child: id,
+                    })
+                    .unwrap();
+                    c.apply(Op::Release { id }).unwrap();
+                }
+                c.commit();
+            },
+        );
+    }
+}
