@@ -214,6 +214,8 @@ struct RootState {
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
+    /// Slot in [`Core::roots`] for non-overlay layout roots (O(1) removal).
+    root_slot: Option<usize>,
 }
 
 /// Paragraph settings of a text block (or input).
@@ -691,6 +693,9 @@ impl Positional {
     /// Its children take its own position among its siblings
     /// (`Prop::PassPosition`), which `position_used` keeps while known.
     const PASS: Self = Self(4);
+    /// Its `space-*` children moved and wait in `Core::position_parents`
+    /// for their spacing margins to be synced (`classes.rs` `flush_positions`).
+    const SPACING: Self = Self(8);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -863,6 +868,19 @@ struct Node {
     /// [`Self::children`]: every index `>= created_end` has no created rank-0
     /// child, so tail appends and culling avoid scanning uncreated siblings.
     created_end: u32,
+    /// Number of overlay nodes (`Node::is_overlay`) in this node's subtree,
+    /// including itself: lets inserts, unlinks, and `display: none` toggles
+    /// skip overlay work in O(1) when zero.
+    subtree_overlays: u32,
+    /// Whether this node itself keeps its native view across scroll culling
+    /// (`cull.rs` `node_keeps_view`).
+    reclaim_self: bool,
+    /// Count of nodes in this subtree (not crossing uncreated overlays) with
+    /// [`Self::reclaim_self`] set: lets `reclaimable` reject in O(1).
+    unreclaimable_count: u32,
+    /// Count of nodes in this subtree visited by `reclaimable` (not crossing
+    /// uncreated overlays): lets `RECLAIM_MAX_NODES` be checked in O(1).
+    reclaim_nodes: u32,
     /// What few nodes set ([`Rare`]); `None` while all of it is default.
     rare: Option<Box<Rare>>,
 }
@@ -1309,6 +1327,10 @@ impl Node {
             overlay_watched: 0,
             detached_children: false,
             created_end: 0,
+            subtree_overlays: 0,
+            reclaim_self: false,
+            unreclaimable_count: 0,
+            reclaim_nodes: 1,
             rare: Rare::of(kind),
             dirty: 0,
             queued: false,
@@ -1710,12 +1732,12 @@ pub struct Core<M: TextEngine> {
     /// culling looked at the scroll views among them (`cull.rs`).
     cells_framed: bool,
     /// The walk of [`Core::sync_culled`], kept for its buffer: each view
-    /// with where it is in the scroll view's content and how far the
-    /// transforms around it may move it (`cull.rs`).
-    cull_scratch: Vec<(Key, f32, f32, f32, f32)>,
-    /// The walk of `Core::reclaimable`, kept for its buffer: it runs for
-    /// every made view far away on each scroll (`cull.rs`).
-    reclaim_scratch: Vec<Key>,
+    /// with where it is in the scroll view's content, how far the
+    /// transforms around it may move it, and its active settle candidate (`cull.rs`).
+    cull_scratch: Vec<(Key, f32, f32, f32, f32, Option<Key>)>,
+    /// Reused buffers for [`Core::reclaim`].
+    cull_reclaim_stack: Vec<Key>,
+    cull_reclaim_order: Vec<Key>,
     /// The walk of `queue_overlays_in`, kept for its buffer.
     overlay_scratch: Vec<Key>,
     /// Raised by whatever may move a scroll view's content or change which
@@ -1723,6 +1745,16 @@ pub struct Core<M: TextEngine> {
     /// op, a layout, a frame set, a view made elsewhere. The columns
     /// culling found are kept while it stays (`cull.rs`).
     cull_epoch: u64,
+    /// Raised when any node's intrinsic reclaimability changes without a
+    /// `cull_epoch` bump (hover/press/focus state or overlay creation).
+    reclaim_epoch: u64,
+    /// Off-screen unreclaimable containers whose reclaimable descendants have
+    /// already been reclaimed under `(cull_settled_epoch, cull_settled_reclaim_epoch,
+    /// cull_settled_holders)`: skipped on subsequent scroll frames (`cull.rs`).
+    cull_settled: rustc_hash::FxHashSet<Key>,
+    cull_settled_epoch: u64,
+    cull_settled_reclaim_epoch: u64,
+    cull_settled_holders: Vec<Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,
@@ -1788,7 +1820,7 @@ pub struct Core<M: TextEngine> {
     shared: shared::SharedElements,
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
-    relators: Vec<relations::Relator>,
+    relators: relations::Relators,
     /// What they follow, or frames around them, changed since they were
     /// placed.
     follow_changed: bool,
@@ -1821,8 +1853,12 @@ pub struct Core<M: TextEngine> {
     /// pictures: what is above them changed though their mount items no
     /// longer lead there ([`Core::mark_shader_inputs`]).
     unlinked_from: Vec<NodeId>,
-    /// Live screens, modals and header items.
+    /// Live screens, modals and header items (non-overlay layout roots).
     roots: Vec<Key>,
+    /// Number of live `Kind::Modal` nodes; skips `sync_hidden_modals` when 0.
+    modal_count: u32,
+    /// A modal or an ancestor of one moved or toggled `display: none`.
+    modals_dirty: bool,
     /// Attached input accessories by `nativeID`.
     accessories: rustc_hash::FxHashMap<Box<str>, NodeId>,
     /// Height of the native header bar of screens: normal and large title.
@@ -2059,6 +2095,11 @@ pub struct Core<M: TextEngine> {
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
     position_parents: Vec<Key>,
+    /// Settled sibling counts per positional parent for O(1) tail-append updates.
+    positional_parents: rustc_hash::FxHashMap<Key, classes::PositionalParent>,
+    /// Children whose `space-*` margin may have changed since the last
+    /// [`Core::flush_positions`]: `(key, id, was_spaced_before_insert)`.
+    spacing_moved: Vec<(Key, NodeId, bool)>,
     /// Views whose `onContextMenu` yields to one around them
     /// ([`Prop::ContextMenuFallback`]).
     context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
@@ -2238,9 +2279,15 @@ impl<M: TextEngine> Core<M> {
             cull_made: false,
             cells_framed: false,
             cull_scratch: Vec::new(),
-            reclaim_scratch: Vec::new(),
+            cull_reclaim_stack: Vec::new(),
+            cull_reclaim_order: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
+            reclaim_epoch: 0,
+            cull_settled: Default::default(),
+            cull_settled_epoch: u64::MAX,
+            cull_settled_reclaim_epoch: u64::MAX,
+            cull_settled_holders: Vec::new(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             columns_epoch: 0,
@@ -2264,7 +2311,7 @@ impl<M: TextEngine> Core<M> {
             sticky_changed: false,
             followers: Vec::new(),
             shared: shared::SharedElements::default(),
-            relators: Vec::new(),
+            relators: relations::Relators::default(),
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,
@@ -2276,6 +2323,8 @@ impl<M: TextEngine> Core<M> {
             pictured: Default::default(),
             unlinked_from: Vec::new(),
             roots: Vec::new(),
+            modal_count: 0,
+            modals_dirty: false,
             accessories: Default::default(),
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
@@ -2353,6 +2402,8 @@ impl<M: TextEngine> Core<M> {
             inheriting: Vec::new(),
             queue: Vec::new(),
             position_parents: Vec::new(),
+            positional_parents: Default::default(),
+            spacing_moved: Vec::new(),
             context_menu_fallbacks: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
@@ -2967,12 +3018,18 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id))
             .map(|(key, _)| key);
         holders.extend(focus);
-        // A shown overlay is in the view: not every hint of a document.
+        // A shown overlay is in `shown_overlays`: not every hint of a document.
         let at = holders.len();
-        holders.extend(self.overlay_state.near.iter().copied().filter(|&key| {
-            self.overlay(key)
-                .is_some_and(|o| o.host.is_some() && o.config.hint.is_none())
-        }));
+        holders.extend(
+            self.overlay_state
+                .shown_overlays
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    self.overlay(key)
+                        .is_some_and(|o| o.host.is_some() && o.config.hint.is_none())
+                }),
+        );
         holders[at..].sort_unstable();
         let mut kept: Vec<(Key, u32)> = Vec::new();
         for &holder in &holders {
@@ -3587,7 +3644,7 @@ impl<M: TextEngine> Core<M> {
                         && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
                     if overlay_listeners {
-                        self.dirty_overlay_listeners();
+                        self.dirty_overlay_watch();
                     }
                     if key_events {
                         self.key_ancestry_dirty = true;
@@ -4318,7 +4375,9 @@ impl<M: TextEngine> Core<M> {
             let starts = std::mem::take(&mut self.transition_starts);
             self.mount.splice(0..0, starts);
         }
-        if std::mem::take(&mut self.tab_places_stale) && !self.overlays.is_empty() {
+        if std::mem::take(&mut self.tab_places_stale)
+            && !self.overlay_state.shown_overlays.is_empty()
+        {
             self.order_overlays_for_tab();
         }
         if std::mem::take(&mut self.tree_order_changed) {
@@ -4426,8 +4485,7 @@ impl<M: TextEngine> Core<M> {
         self.sync_colors();
         self.sync_ch();
         self.sync_fixed();
-        // Before `sync_overlays`, which clears the flag both read.
-        if self.overlay_state.hosts_dirty {
+        if std::mem::take(&mut self.modals_dirty) && self.modal_count > 0 {
             self.sync_hidden_modals();
         }
         self.sync_overlays();
@@ -4437,7 +4495,10 @@ impl<M: TextEngine> Core<M> {
         }
         // The rows holding the focus or an open overlay stay rendered,
         // before the lists update their windows.
-        if self.focus.is_some() || !self.overlays.is_empty() || !self.kept_lists.is_empty() {
+        if self.focus.is_some()
+            || !self.overlay_state.shown_overlays.is_empty()
+            || !self.kept_lists.is_empty()
+        {
             self.sync_kept();
         }
         self.sync_back();
@@ -4523,7 +4584,7 @@ impl<M: TextEngine> Core<M> {
         if !self.decorated.is_empty() {
             self.layout_scrollbars();
         }
-        if !self.overlays.is_empty() {
+        if !self.overlay_state.shown_overlays.is_empty() {
             self.place_overlays();
         }
         if !self.fitted_pending.is_empty() {
@@ -4941,7 +5002,7 @@ impl<M: TextEngine> Core<M> {
         let key = self.nodes.insert(Node::new(id, kind, &self.base_inherited)) as Key;
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this id for the first time.
-        self.dirty_overlay_listeners();
+        self.note_explicit_anchor_id(id, false);
         Ok(key)
     }
 
@@ -4958,7 +5019,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this alias for the first time.
-        self.dirty_overlay_listeners();
+        self.note_explicit_anchor_id(alias, true);
         Ok(())
     }
 
@@ -4971,7 +5032,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
-            self.dirty_overlay_listeners();
+            self.note_explicit_anchor_id(id, false);
         }
     }
 
@@ -5290,8 +5351,8 @@ impl<M: TextEngine> Core<M> {
         {
             self.scrollbars_pending.push(key);
         }
-        if kind.is_root() {
-            self.roots.push(key);
+        if kind.is_root() && kind != Kind::Overlay {
+            self.add_root(key);
         }
         if kind == Kind::Input {
             self.measure_input(key);
@@ -5301,7 +5362,39 @@ impl<M: TextEngine> Core<M> {
         {
             self.overlay_made(key, layout);
         }
+        self.sync_reclaim_self(key);
         self.sync_layout_style(key);
+    }
+
+    /// Registers a non-overlay layout root (`Screen`, `Modal`, `HeaderItem`,
+    /// `InputAccessory`) with an O(1) back-index in [`RootState::root_slot`].
+    fn add_root(&mut self, key: Key) {
+        let slot = self.roots.len();
+        self.roots.push(key);
+        let node = &mut self.nodes[key as usize];
+        if let Some(root) = node.root.as_mut() {
+            root.root_slot = Some(slot);
+        }
+        if node.kind == Kind::Modal {
+            self.modal_count += 1;
+            self.modals_dirty = true;
+        }
+    }
+
+    /// Removes a non-overlay layout root from [`Self::roots`] in O(1).
+    fn remove_root_slot(&mut self, slot: usize, is_modal: bool) {
+        if slot < self.roots.len() {
+            self.roots.swap_remove(slot);
+            if let Some(&moved) = self.roots.get(slot)
+                && let Some(root) = self.nodes[moved as usize].root.as_mut()
+            {
+                root.root_slot = Some(slot);
+            }
+        }
+        if is_modal {
+            self.modal_count -= 1;
+            self.modals_dirty = true;
+        }
     }
 
     /// Node `id`, a view no child is in yet, becomes a `tag` (a component's
@@ -5349,6 +5442,12 @@ impl<M: TextEngine> Core<M> {
         });
         if !in_place && parent != NO_KEY {
             self.unlink_inner(key, false, false, false);
+        } else if parent != NO_KEY
+            && self.nodes[parent as usize]
+                .positional
+                .has(Positional::CHILDREN)
+        {
+            self.positional_parents.remove(&parent);
         }
         // Its `Create` and `Insert` so far go, with the other retagged
         // views' in one pass ([`Self::drop_retagged`]).
@@ -5384,7 +5483,7 @@ impl<M: TextEngine> Core<M> {
         // What it passes on follows its kind (a text passes on its color,
         // alignment and indent only).
         self.repass(key);
-        self.dirty_overlays();
+        self.note_explicit_anchor_id(id, false);
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -6034,6 +6133,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.vertical_align = vertical_align;
+        if !view_same || animation_changed {
+            self.sync_reclaim_self(key);
+        }
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
         if clip_changed {
@@ -6078,7 +6180,13 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
-            self.dirty_overlays();
+            if self.nodes[key as usize].subtree_overlays > 0 {
+                self.queue_overlays_in(key, true);
+            }
+            if self.modal_count > 0 {
+                self.modals_dirty = true;
+                self.dirty_overlay_watch();
+            }
         }
         // Children taking its corners (inside its borders and padding)
         // take the new ones.
@@ -8221,12 +8329,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Overlay(crate::OverlayProp::Trigger(trigger)) => {
-                if let Some(state) = self.overlay_mut(key)
-                    && state.trigger != trigger
-                {
-                    state.trigger = trigger;
-                    self.dirty_overlay_listeners();
-                }
+                self.set_overlay_trigger(key, trigger);
                 return Ok(());
             }
             Prop::Overlay(crate::OverlayProp::StaysOpen(stays)) => {
@@ -8234,7 +8337,7 @@ impl<M: TextEngine> Core<M> {
                     && state.stays_open != stays
                 {
                     state.stays_open = stays;
-                    self.dirty_overlay_listeners();
+                    self.dirty_overlay_watch();
                 }
                 return Ok(());
             }
@@ -8249,7 +8352,7 @@ impl<M: TextEngine> Core<M> {
                     {
                         self.mark(key, dirty::EVENTS);
                     }
-                    self.dirty_overlay_listeners();
+                    self.dirty_overlay_watch();
                 }
                 return Ok(());
             }
@@ -8258,7 +8361,7 @@ impl<M: TextEngine> Core<M> {
                     && state.escape_only != escape_only
                 {
                     state.escape_only = escape_only;
-                    self.dirty_overlay_listeners();
+                    self.dirty_overlay_watch();
                 }
                 return Ok(());
             }
@@ -8267,13 +8370,15 @@ impl<M: TextEngine> Core<M> {
                 // A hint makes an overlay a tooltip's, which counts among no
                 // siblings (`is_element_child`): theirs move.
                 let parent = node.parent;
-                if matches!(prop, OverlayProp::Hint(_))
-                    && parent != NO_KEY
-                    && self.nodes[parent as usize]
+                if matches!(prop, OverlayProp::Hint(_)) && parent != NO_KEY {
+                    if self.nodes[parent as usize]
                         .positional
                         .has(Positional::CHILDREN)
-                {
-                    self.queue_positions(parent);
+                    {
+                        self.positional_parents.remove(&parent);
+                        self.queue_positions(parent);
+                    }
+                    self.queue_spacing(parent, NO_KEY, None);
                 }
                 self.set_overlay_config(key, |c| match prop {
                     OverlayProp::Anchor(v) => c.anchor = v,
@@ -8869,6 +8974,24 @@ impl<M: TextEngine> Core<M> {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
+        let prev_last = if self.nodes[parent as usize]
+            .class_props
+            .as_ref()
+            .is_some_and(|p| p.space.is_some())
+        {
+            self.nodes[parent as usize]
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| self.is_element_child(c))
+        } else {
+            None
+        };
+        let is_tail_append = !IN_REORDER_BATCH
+            && before.is_none()
+            && old_parent != parent
+            && !self.nodes[parent as usize].detached_children;
         if !IN_REORDER_BATCH {
             let child_created_rank0 = {
                 let c = &self.nodes[child as usize];
@@ -8887,7 +9010,38 @@ impl<M: TextEngine> Core<M> {
                 retags.invalidate_parent(parent);
             }
         }
-        self.dirty_overlays();
+        if !is_tail_append
+            && self.nodes[parent as usize]
+                .positional
+                .has(Positional::CHILDREN)
+        {
+            self.positional_parents.remove(&parent);
+        }
+        let child_overlays = self.nodes[child as usize].subtree_overlays;
+        if child_overlays > 0 {
+            self.adjust_subtree_overlays(parent, child_overlays as i32);
+            self.queue_subtree_overlays(child);
+            if inline || old_parent != NO_KEY {
+                self.dirty_overlay_hints();
+            }
+        } else if inline && !self.overlay_state.explicit_anchors.is_empty() {
+            self.dirty_overlay_hints();
+        }
+        if !self.opaque_overlay(child) {
+            let (u, n) = {
+                let c = &self.nodes[child as usize];
+                (c.unreclaimable_count as i32, c.reclaim_nodes as i32)
+            };
+            self.adjust_reclaim_ancestors(parent, u, n);
+        }
+        if self.modal_count > 0 {
+            self.modals_dirty = true;
+            if self.nodes[child as usize].kind == Kind::Modal
+                || !self.overlay_state.shown_overlays.is_empty()
+            {
+                self.dirty_overlay_watch();
+            }
+        }
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.sync_rank(child, Some(pos));
@@ -8933,7 +9087,7 @@ impl<M: TextEngine> Core<M> {
         {
             self.queue_positions(parent);
         }
-        self.spacing_changed(parent, child);
+        self.queue_spacing(parent, child, prev_last);
         if self.pointer_none_classes > 0 {
             self.pointer_events_moved(parent);
         }
@@ -9112,10 +9266,33 @@ impl<M: TextEngine> Core<M> {
             .positional
             .has(Positional::CHILDREN)
         {
+            self.positional_parents.remove(&parent);
             self.queue_positions(parent);
         }
+        let child_overlays = self.nodes[key as usize].subtree_overlays;
+        if child_overlays > 0 {
+            self.adjust_subtree_overlays(parent, -(child_overlays as i32));
+        }
+        if !self.opaque_overlay(key) {
+            let (u, n) = {
+                let c = &self.nodes[key as usize];
+                (c.unreclaimable_count as i32, c.reclaim_nodes as i32)
+            };
+            self.adjust_reclaim_ancestors(parent, -u, -n);
+        }
+        let was_inline = self.nodes[key as usize].inline;
         self.nodes[key as usize].parent = NO_KEY;
-        self.dirty_overlays();
+        if child_overlays > 0 {
+            self.queue_subtree_overlays(key);
+        } else if was_inline && !self.overlay_state.explicit_anchors.is_empty() {
+            self.dirty_overlay_hints();
+        }
+        if self.modal_count > 0 {
+            self.modals_dirty = true;
+            if kind == Kind::Modal || !self.overlay_state.shown_overlays.is_empty() {
+                self.dirty_overlay_watch();
+            }
+        }
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -9129,7 +9306,7 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::VIEW | dirty::ANIMATION);
         }
         if !defer {
-            self.spacing_changed(parent, NO_KEY);
+            self.queue_spacing(parent, NO_KEY, None);
         }
         if self.pointer_none_classes > 0 && self.pointer_region(parent).is_some() {
             // It no longer inherits the region's `none`.
@@ -9244,7 +9421,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(retags) = self.retags.as_deref_mut() {
             retags.invalidate_parent(parent);
         }
-        self.spacing_changed(parent, NO_KEY);
+        self.queue_spacing(parent, NO_KEY, None);
     }
 
     /// Compacts all parents with deferred detaches.
@@ -9364,10 +9541,14 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
-        if self.nodes[key as usize].is_overlay() {
-            self.dirty_overlays();
+        let watched_bits = self.nodes[key as usize].overlay_watched;
+        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST) != 0 {
+            self.dirty_overlay_watch();
         }
-        self.dirty_overlay_listeners();
+        if watched_bits & overlay::watch::HINT != 0 {
+            self.dirty_overlay_hints();
+        }
+        self.note_explicit_anchor_id(id, false);
         // What it passed on is not another node's made with its key.
         if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
             self.shared_passes = None;
@@ -9393,6 +9574,9 @@ impl<M: TextEngine> Core<M> {
         if node.rare().follow.is_some() {
             self.release_follower(key);
         }
+        if node.positional.has(Positional::CHILDREN) {
+            self.positional_parents.remove(&key);
+        }
         if !self.relators.is_empty() {
             self.release_relator(key);
         }
@@ -9412,11 +9596,11 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
-        if node.is_layout_root() {
-            self.roots.retain(|&k| k != key);
+        if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
+            self.remove_root_slot(slot, node.kind == Kind::Modal);
         }
-        if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper, state.host.is_some());
+        if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_deref()) {
+            self.overlay_released(key, state);
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -9552,6 +9736,8 @@ impl<M: TextEngine> Core<M> {
             if let Some(root) = self.nodes[key as usize].root.as_mut() {
                 root.held = !shown;
             }
+            self.dirty_overlay_watch();
+            self.queue_overlays_in(key, true);
             self.note_restructured(parent);
         }
     }
@@ -9993,7 +10179,7 @@ impl<M: TextEngine> Core<M> {
             {
                 return Some(id);
             }
-            return if !self.overlays.is_empty() {
+            return if !self.overlay_state.shown_overlays.is_empty() {
                 self.first_overlay_in(parent)
             } else {
                 None
@@ -10004,7 +10190,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(id) = self.first_ranked_in_range(parent, child, z, true, None, in_parent) {
                 return Some(id);
             }
-            return if !self.overlays.is_empty() {
+            return if !self.overlay_state.shown_overlays.is_empty() {
                 self.first_overlay_in(parent)
             } else {
                 None
@@ -10038,7 +10224,7 @@ impl<M: TextEngine> Core<M> {
             return Some(id);
         }
         // Below the overlays shown in it, when it is a root view.
-        if !self.overlays.is_empty() {
+        if !self.overlay_state.shown_overlays.is_empty() {
             self.first_overlay_in(parent)
         } else {
             None
@@ -10376,10 +10562,16 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, dirty::TEXT_BUILD);
             }
         }
+        self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
         // watched span changing its inline context can change the block that
         // listens for its hint.
-        self.dirty_overlay_listeners();
+        let node = &self.nodes[key as usize];
+        let id = node.id;
+        if node.subtree_overlays > 0 || node.overlay_watched & overlay::watch::HINT != 0 {
+            self.dirty_overlay_hints();
+        }
+        self.note_explicit_anchor_id(id, false);
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -10390,11 +10582,24 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             return;
         }
+        let was_opaque_overlay = node.is_overlay();
+        let (parent, u, n) = (
+            node.parent,
+            node.unreclaimable_count as i32,
+            node.reclaim_nodes as i32,
+        );
         node.created = true;
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
         }
+        if was_opaque_overlay {
+            if parent != NO_KEY {
+                self.adjust_reclaim_ancestors(parent, u, n);
+            }
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        let node = &mut self.nodes[key as usize];
         // The frame it was given while culled, its view's first.
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
@@ -10480,6 +10685,13 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(frame) = culled_frame {
             self.nodes[key as usize].frame = frame;
+            if self.nodes[key as usize]
+                .view_style
+                .transform
+                .has_fractions()
+            {
+                self.sync_reclaim_self(key);
+            }
             self.mount.push(MountItem::Frame { id, frame });
             // And its content size, before any scroll it is made for: the
             // platform clamps a scroll to the content it knows.
@@ -10516,7 +10728,7 @@ impl<M: TextEngine> Core<M> {
         self.mark(key, flags);
         // What the listeners are built from may be in it (a link a hint's
         // anchor is in); they are built from the overlays in the view.
-        self.dirty_overlay_listeners();
+        self.note_explicit_anchor_id(id, false);
         // The overlays its view hosts now (in it, or in its spans).
         self.queue_overlays_in(key, false);
         if !kind.is_container() {
@@ -10581,8 +10793,13 @@ impl<M: TextEngine> Core<M> {
     fn mount_state(&mut self, key: Key) -> u32 {
         let node = &mut self.nodes[key as usize];
         let kind = node.kind;
+        let has_fractions = node.view_style.transform.has_fractions();
         node.frame = Bounds::UNSET;
         node.emitted = None;
+        if has_fractions {
+            self.sync_reclaim_self(key);
+        }
+        let node = &self.nodes[key as usize];
         if let Some(layout) = node.layout {
             self.layout.mark_stale(layout);
         }
@@ -12211,17 +12428,16 @@ impl<M: TextEngine> Core<M> {
     /// changed, outer ones first (a stack may live in a modal), and emits
     /// their frames.
     fn layout_roots(&mut self) {
-        if self.roots.is_empty() {
+        if self.roots.is_empty() && self.overlay_state.shown_overlays.is_empty() {
             return;
         }
         let mut order: Vec<(u32, Key)> = self
             .roots
             .iter()
+            .chain(self.overlay_state.shown_overlays.iter())
             .filter(|&&k| {
                 let n = &self.nodes[k as usize];
-                n.created
-                    && n.parent != NO_KEY
-                    && (!n.is_overlay() || self.overlay(k).is_some_and(|s| s.host.is_some()))
+                n.created && n.parent != NO_KEY
             })
             .map(|&k| (self.root_depth(k), k))
             .collect();
@@ -13460,7 +13676,11 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
+            let has_fractions = node.view_style.transform.has_fractions();
             node.frame = frame;
+            if has_fractions && resized {
+                self.sync_reclaim_self(key);
+            }
             self.cull_epoch += 1;
             self.note_resized(key, resized);
             // What views follow may have moved.

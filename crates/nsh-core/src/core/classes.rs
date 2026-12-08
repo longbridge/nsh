@@ -86,6 +86,16 @@ impl ResolvedKey {
     }
 }
 
+/// Last settled sibling position metadata for a parent whose children read
+/// positional classes (`first:`, `last:`, `odd:`, `even:`, `only:`), allowing
+/// tail appends to update only the previous tail and newly appended siblings.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PositionalParent {
+    element_count: usize,
+    last_element: Key,
+    settled_len: usize,
+}
+
 /// An `@container` view ([`Core::sync_containers`]).
 pub(super) struct Container {
     pub(super) key: Key,
@@ -825,6 +835,7 @@ impl<M: TextEngine> Core<M> {
     /// Restyles `key` if its classes read its states, and the nodes inside
     /// it that read its group states.
     pub(super) fn states_changed(&mut self, key: Key) {
+        self.sync_reclaim_self(key);
         let Some(classes) = self.nodes[key as usize].classes.clone() else {
             return;
         };
@@ -1613,28 +1624,102 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn queue_positions(&mut self, parent: Key) {
         let node = &mut self.nodes[parent as usize];
         if !node.positional.has(Positional::QUEUED) {
+            let queued = node.positional.has(Positional::SPACING);
             node.positional |= Positional::QUEUED;
-            self.position_parents.push(parent);
+            if !queued {
+                self.position_parents.push(parent);
+            }
         }
     }
 
-    /// Restyles the children whose position moved, of each parent queued
-    /// since ([`Core::queue_positions`]).
+    /// `parent`'s children changed and `space-*` margins may have moved
+    /// (`moved` joined `parent`, or `NO_KEY` when one left): deferred to
+    /// [`Core::flush_positions`] so batch inserts do not restyle while
+    /// `Positional::QUEUED` is set.
+    pub(super) fn queue_spacing(&mut self, parent: Key, moved: Key, prev_last: Option<Key>) {
+        let spacing = self.nodes[parent as usize]
+            .class_props
+            .as_ref()
+            .is_some_and(|p| p.space.is_some());
+        let moved_spaced = moved != NO_KEY && self.nodes[moved as usize].spaced;
+        if !spacing && !moved_spaced {
+            return;
+        }
+        if spacing {
+            let node = &mut self.nodes[parent as usize];
+            if !node.positional.has(Positional::SPACING) {
+                let queued = node.positional.has(Positional::QUEUED);
+                node.positional |= Positional::SPACING;
+                if !queued {
+                    self.position_parents.push(parent);
+                }
+            }
+            if let Some(prev) = prev_last
+                && prev != moved
+                && !self.nodes[prev as usize].spaced
+                && self.spacing_moved.last().map(|&(k, _, _)| k) != Some(prev)
+            {
+                let id = self.nodes[prev as usize].id;
+                self.spacing_moved.push((prev, id, false));
+            }
+        }
+        if moved != NO_KEY {
+            let id = self.nodes[moved as usize].id;
+            self.spacing_moved.push((moved, id, moved_spaced));
+        }
+    }
+
+    /// Restyles the children whose position or `space-*` margin moved, of each
+    /// parent queued since ([`Core::queue_positions`], [`Core::queue_spacing`]).
     pub(super) fn flush_positions(&mut self) {
-        if self.position_parents.is_empty() {
+        if self.position_parents.is_empty() && self.spacing_moved.is_empty() {
             return;
         }
         let mut parents = std::mem::take(&mut self.position_parents);
+        let mut spacing_parents = Vec::new();
         for &parent in &parents {
             // A released key is vacant, or another node's: that one is
             // looked at only if it was queued itself.
+            let Some(node) = self.nodes.get(parent as usize) else {
+                continue;
+            };
+            if node.detached_children {
+                self.flush_detached_node(parent);
+            }
             let Some(node) = self.nodes.get_mut(parent as usize) else {
                 continue;
             };
-            if node.positional.has(Positional::QUEUED) {
+            let had_positions = node.positional.has(Positional::QUEUED);
+            let had_spacing = node.positional.has(Positional::SPACING);
+            if had_positions {
                 node.positional.remove(Positional::QUEUED);
+            }
+            if had_spacing {
+                node.positional.remove(Positional::SPACING);
+                spacing_parents.push(parent);
+            }
+            if had_positions {
                 self.positions_changed(parent);
             }
+        }
+        for parent in spacing_parents {
+            if self.nodes.contains(parent as usize) {
+                self.spacing_changed(parent, NO_KEY);
+            }
+        }
+        let mut moved = std::mem::take(&mut self.spacing_moved);
+        for &(k, id, was_spaced) in &moved {
+            let Some(node) = self.nodes.get(k as usize).filter(|n| n.id == id) else {
+                continue;
+            };
+            let (now, was) = (self.space_of(k).is_some(), node.spaced);
+            if now != was || (was_spaced && now) {
+                self.restyle(k);
+            }
+        }
+        moved.clear();
+        if self.spacing_moved.is_empty() {
+            self.spacing_moved = moved;
         }
         parents.clear();
         if self.position_parents.is_empty() {
@@ -1654,23 +1739,99 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     fn positioning(&self, _n: usize) {}
 
+    fn needs_position_update(&self, key: Key, bits: u8) -> bool {
+        let node = &self.nodes[key as usize];
+        if node.position_used == bits {
+            return false;
+        }
+        node.positional.has(Positional::PASS)
+            || node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::POSITION != 0)
+    }
+
     /// Restyles the children of `parent` that depend on their position.
     pub(super) fn positions_changed(&mut self, parent: Key) {
         if self.passes_position(parent) {
+            self.positional_parents.remove(&parent);
             // Its children take its own position, which theirs among
             // them do not change.
             let bits = self.known_position(parent);
             self.pass_to_children(parent, bits);
             return;
         }
-        let children = self.nodes[parent as usize].children.clone();
-        self.positioning(children.len());
-        let count = children
-            .iter()
-            .filter(|&&c| self.is_element_child(c))
-            .count();
-        let mut next = 0;
-        for c in children {
+        let children_len = self.nodes[parent as usize].children.len();
+        if let Some(state) = self.positional_parents.get(&parent).copied()
+            && state.settled_len <= children_len
+            && (state.settled_len == state.element_count || state.element_count >= 2)
+        {
+            if state.settled_len == children_len {
+                return;
+            }
+            let added = children_len - state.settled_len;
+            let mut added_elements = 0usize;
+            let mut new_last = state.last_element;
+            for i in state.settled_len..children_len {
+                let c = self.nodes[parent as usize].children[i];
+                if self.is_element_child(c) {
+                    added_elements += 1;
+                    new_last = c;
+                }
+            }
+            let new_count = state.element_count + added_elements;
+            let mut updates = Vec::new();
+            let mut touched = added;
+            if added_elements > 0 && state.last_element != NO_KEY {
+                touched += 1;
+                let old_bits = Self::position_at(state.element_count - 1, new_count);
+                if self.needs_position_update(state.last_element, old_bits) {
+                    updates.push((state.last_element, old_bits));
+                }
+            }
+            let mut next = state.element_count;
+            for i in state.settled_len..children_len {
+                let c = self.nodes[parent as usize].children[i];
+                let index = if self.is_element_child(c) {
+                    let index = next;
+                    next += 1;
+                    index
+                } else {
+                    0
+                };
+                let bits = Self::position_at(index, new_count);
+                if self.needs_position_update(c, bits) {
+                    updates.push((c, bits));
+                }
+            }
+            self.positioning(touched);
+            self.positional_parents.insert(
+                parent,
+                PositionalParent {
+                    element_count: new_count,
+                    last_element: new_last,
+                    settled_len: children_len,
+                },
+            );
+            for (c, bits) in updates {
+                self.position_moved(c, bits);
+            }
+            return;
+        }
+        self.positioning(children_len);
+        let mut count = 0usize;
+        let mut last_element = NO_KEY;
+        for i in 0..children_len {
+            let c = self.nodes[parent as usize].children[i];
+            if self.is_element_child(c) {
+                count += 1;
+                last_element = c;
+            }
+        }
+        let mut updates = Vec::new();
+        let mut next = 0usize;
+        for i in 0..children_len {
+            let c = self.nodes[parent as usize].children[i];
             let index = if self.is_element_child(c) {
                 let index = next;
                 next += 1;
@@ -1679,7 +1840,21 @@ impl<M: TextEngine> Core<M> {
                 // Keep position_bits' fallback for a child that does not count.
                 0
             };
-            self.position_moved(c, Self::position_at(index, count));
+            let bits = Self::position_at(index, count);
+            if self.needs_position_update(c, bits) {
+                updates.push((c, bits));
+            }
+        }
+        self.positional_parents.insert(
+            parent,
+            PositionalParent {
+                element_count: count,
+                last_element,
+                settled_len: children_len,
+            },
+        );
+        for (c, bits) in updates {
+            self.position_moved(c, bits);
         }
     }
 
@@ -1760,6 +1935,7 @@ impl<M: TextEngine> Core<M> {
         }
         // Not yet known: counted again when asked for (`known_position`).
         node.position_used = 0;
+        self.positional_parents.remove(&key);
         if node.positional.has(Positional::CHILDREN) {
             let parent = node.parent;
             if pass && parent != NO_KEY {
@@ -1805,18 +1981,22 @@ impl<M: TextEngine> Core<M> {
         if self.passes_position(parent) {
             return self.known_position(parent);
         }
-        self.positioning(self.nodes[parent as usize].children.len());
-        let siblings: Vec<Key> = self.nodes[parent as usize]
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| self.is_element_child(c))
-            .collect();
-        let i = siblings.iter().position(|&c| c == key).unwrap_or(0);
-        Self::position_at(i, siblings.len())
+        let children = &self.nodes[parent as usize].children;
+        self.positioning(children.len());
+        let mut index = 0usize;
+        let mut count = 0usize;
+        for &c in children {
+            if self.is_element_child(c) {
+                if c == key {
+                    index = count;
+                }
+                count += 1;
+            }
+        }
+        Self::position_at(index, count)
     }
 
-    fn position_at(i: usize, n: usize) -> u8 {
+    pub(super) fn position_at(i: usize, n: usize) -> u8 {
         let mut bits = if i.is_multiple_of(2) {
             position::ODD
         } else {
@@ -2007,7 +2187,7 @@ impl<M: TextEngine> Core<M> {
 
     /// A child that counts among its siblings (`:last-child`, `first:`):
     /// not a raw text, a tooltip's overlay or a scroll view's built-in bar.
-    fn is_element_child(&self, key: Key) -> bool {
+    pub(super) fn is_element_child(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
         node.kind != Kind::RawText && !node.decoration && !self.is_tooltip_overlay(key)
     }
@@ -2738,6 +2918,12 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            if self.nodes[key as usize].positional.has(Positional::QUEUED) {
+                self.nodes[key as usize]
+                    .positional
+                    .remove(Positional::QUEUED);
+                self.positions_changed(key);
+            }
             // The margins of its children.
             let children = self.nodes[key as usize].children.clone();
             for child in children {
