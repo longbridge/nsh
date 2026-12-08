@@ -203,6 +203,9 @@ impl WebTextEngine {
                         },
                     );
                 }
+                if let Some(t) = &line.trailing {
+                    hit::push_space_stops(&mut stops, t.x, t.start, &t.widths);
+                }
                 stops
             })
             .as_slice()
@@ -401,7 +404,26 @@ impl WebLayout {
 #[derive(Debug)]
 struct HitLine {
     parts: Vec<HitPart>,
+    /// The spaces that end its paragraph, which are not drawn.
+    trailing: Option<TrailingSpaces>,
     stops: OnceLock<Vec<Stop>>,
+}
+
+/// Spaces at the end of a paragraph's last line (before a hard break or at
+/// the end of the text): not drawn, but the caret after each stands past
+/// it, as on CoreText and Pango, so a space typed at the end of a line
+/// moves the caret. A soft wrap's spaces are not kept: they take no room.
+/// Only for left-aligned left-to-right lines, where the spaces hang past the
+/// drawn end inside the box; right, centered and RTL lines keep them out.
+#[derive(Debug)]
+struct TrailingSpaces {
+    /// Where the drawn text ends.
+    x: f32,
+    /// The offset of the first space.
+    start: u32,
+    /// Each space's width; a space atom holds only `' '` and `'\t'`, one
+    /// UTF-16 unit each.
+    widths: Vec<f32>,
 }
 
 /// A piece of a line as laid out, without the ellipsis (never selected).
@@ -1629,8 +1651,29 @@ impl TextEngine for WebTextEngine {
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
             });
+            let ends_paragraph = matches!(
+                atoms.get(line.end).map(|a| a.kind),
+                None | Some(AtomKind::Newline)
+            );
+            let keep_spaces = ends_paragraph
+                && !clamped
+                && !prepared.rtl
+                && matches!(align, TextAlign::Left)
+                && end < line.end;
+            let trailing = keep_spaces.then(|| TrailingSpaces {
+                x,
+                start: atoms[end].start,
+                widths: atoms[end..line.end]
+                    .iter()
+                    .flat_map(|a| {
+                        let count = a.text.len();
+                        std::iter::repeat_n(a.width / count as f32, count)
+                    })
+                    .collect(),
+            });
             hit_lines.push(HitLine {
                 parts: hit_parts,
+                trailing,
                 stops: OnceLock::new(),
             });
             y += line.height;
