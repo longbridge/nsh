@@ -49,6 +49,8 @@ const ALWAYS: &[(&str, &str)] = &[
         "`fetch` and remote images depend on data, not imports",
     ),
     ("svg", "an image's format depends on data, not imports"),
+    // Windows' decoder of WebP images (image-webp).
+    ("webp", "an image's format depends on data, not imports"),
 ];
 
 /// `nsh`'s exports that play sound: Linux's `sound` (GStreamer) decodes
@@ -283,7 +285,7 @@ mod tests {
         let uses = bundle("import { Button } from 'nsh/base'; Button;");
         assert_eq!(
             kept(&choose(Some(&uses), &[], RustCodeUse::default())),
-            ["js", "net", "svg"]
+            ["js", "net", "svg", "webp"]
         );
     }
 

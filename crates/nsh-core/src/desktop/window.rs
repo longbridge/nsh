@@ -182,7 +182,10 @@ pub struct TitleBarOptions {
     #[prop(default)]
     pub style: TitleBarStyle,
     /// The app's bar's height in points, the system's window controls
-    /// centered in it; the platform's own without it.
+    /// centered in it; the platform's own without it. The height moves the
+    /// controls, not their size: macOS's traffic lights and Linux's GTK
+    /// window buttons keep the size and spacing the system and its theme
+    /// give them, however tall the bar is.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
     /// window's top left corner (macOS's traffic lights). On Windows the

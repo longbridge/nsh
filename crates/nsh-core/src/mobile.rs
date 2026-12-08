@@ -150,7 +150,8 @@ pub struct TabBarItem {
     #[prop(skip_none)]
     pub selected_icon: Option<TabIcon>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
-    /// text (Material 3's small dot on Android, UIKit's empty badge on iOS).
+    /// text, a small dot by the icon on both platforms (Material 3's small
+    /// badge on Android).
     /// `None` (the default) shows none. The badge is the system's
     /// (`badgeValue` on iOS, Material 3's on Android), and screen readers
     /// say its text with the title.

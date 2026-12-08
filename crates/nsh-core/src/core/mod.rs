@@ -847,9 +847,13 @@ struct Node {
     /// What the overlays have it listen to ([`overlay::watch`]): touches
     /// for an overlay's `onPressOutside`, the pointer for a hint's.
     overlay_watched: u8,
-    /// Whether a child of it was ever stacked apart (`zIndex`, sticky, a
-    /// bar): its native children are placed by rank, not just in order.
-    ranked_children: bool,
+    /// Detached children wait in [`Self::children`] until compacted in one
+    /// pass ([`Core::flush_detached_node`]).
+    detached_children: bool,
+    /// Upper bound on `index + 1` of any created rank-0 child in
+    /// [`Self::children`]: every index `>= created_end` has no created rank-0
+    /// child, so tail appends and culling avoid scanning uncreated siblings.
+    created_end: u32,
     /// What few nodes set ([`Rare`]); `None` while all of it is default.
     rare: Option<Box<Rare>>,
 }
@@ -943,6 +947,13 @@ struct Rare {
     /// and views made overlays by `position: fixed`; for a span, which has
     /// no layout node, what a layout node takes when it is a block again.
     base_layout: Option<Box<taffy::Style>>,
+    /// Children whose [`Node::stack_rank`] is not `(0, false)` (explicit
+    /// `zIndex`, `position: sticky`, or a built-in scroll bar). Usually tiny,
+    /// so rank-0 appends stay O(1) even beside ranked siblings.
+    ranked_children: Vec<Key>,
+    /// Whether [`Self::ranked_children`] is currently in [`Node::children`]
+    /// sibling order.
+    ranked_ordered: bool,
 }
 
 impl Rare {
@@ -1003,6 +1014,8 @@ impl Default for Rare {
             attached: Vec::new(),
             paragraph: Paragraph::default(),
             base_layout: None,
+            ranked_children: Vec::new(),
+            ranked_ordered: true,
         }
     }
 }
@@ -1043,6 +1056,18 @@ impl Node {
 
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
+    }
+
+    pub(super) fn has_ranked_children(&self) -> bool {
+        self.rare
+            .as_deref()
+            .is_some_and(|r| !r.ranked_children.is_empty())
+    }
+
+    fn ranked_children(&self) -> &[Key] {
+        self.rare
+            .as_deref()
+            .map_or(&[], |r| r.ranked_children.as_slice())
     }
 
     /// Its `scrollbar`, for a view that may show a built-in bar.
@@ -1265,7 +1290,8 @@ impl Node {
             row_asked: false,
             frame: Bounds::UNSET,
             overlay_watched: 0,
-            ranked_children: false,
+            detached_children: false,
+            created_end: 0,
             rare: Rare::of(kind),
             dirty: 0,
             queued: false,
@@ -1576,6 +1602,23 @@ struct Retags {
     /// The views that took another kind, with the number of items then:
     /// their `Create` and `Insert` before that go.
     retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Last `(parent, pos)` looked up during in-place retags: sequential
+    /// sibling retags find their index in O(1) without allocating a map.
+    last_pos: Option<(Key, usize)>,
+    /// Per-parent child -> index map built lazily for large containers when
+    /// sequential hints miss; cleared whenever that parent's children change.
+    child_pos: rustc_hash::FxHashMap<Key, rustc_hash::FxHashMap<Key, usize>>,
+}
+
+impl Retags {
+    fn invalidate_parent(&mut self, parent: Key) {
+        if self.last_pos.is_some_and(|(p, _)| p == parent) {
+            self.last_pos = None;
+        }
+        if !self.child_pos.is_empty() {
+            self.child_pos.remove(&parent);
+        }
+    }
 }
 
 /// A region reorder whose logical and layout child vectors were rebuilt at
@@ -1821,6 +1864,9 @@ pub struct Core<M: TextEngine> {
     /// Component roots taking their kind in this round of renders
     /// ([`Core::retag`]).
     retags: Option<Box<Retags>>,
+    /// Parents with detached children waiting to be compacted in one pass
+    /// ([`Core::flush_detached_all`]).
+    detached_parents: Vec<Key>,
     /// Imperative calls, run after everything else in the batch.
     commands: Vec<(NodeId, Command)>,
     /// Where the keyboard focus goes back to in this commit, and the popup
@@ -2234,6 +2280,7 @@ impl<M: TextEngine> Core<M> {
             mount_projected: false,
             batches: 0,
             retags: None,
+            detached_parents: Vec::new(),
             commands: Vec::new(),
             focus_back: None,
             focus_origins: Vec::new(),
@@ -3350,6 +3397,14 @@ impl<M: TextEngine> Core<M> {
     /// Applies one op from JS.
     pub fn apply(&mut self, op: Op) -> Result<(), ApplyError> {
         self.work.ops += 1;
+        if !self.detached_parents.is_empty()
+            && !matches!(
+                op,
+                Op::Remove { .. } | Op::Release { .. } | Op::Create { .. } | Op::CreateText { .. }
+            )
+        {
+            self.flush_detached_all();
+        }
         let _entered = self.components.runtime.enter();
         // Ops on a component's host go to its component, calls of a UI
         // set's modules to the module; the components learn whether JS
@@ -3381,6 +3436,14 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op as is (also for the nodes components expand).
     fn apply_op(&mut self, op: Op) -> Result<(), ApplyError> {
+        if !self.detached_parents.is_empty()
+            && !matches!(
+                op,
+                Op::Remove { .. } | Op::Release { .. } | Op::Create { .. } | Op::CreateText { .. }
+            )
+        {
+            self.flush_detached_all();
+        }
         self.cull_epoch += 1;
         if !self.runs.is_empty()
             && let Op::Evaluate { id, .. }
@@ -4111,7 +4174,10 @@ impl<M: TextEngine> Core<M> {
             .children
             .iter()
             .filter_map(|&key| {
-                let node = &self.nodes[key as usize];
+                let node = self.nodes.get(key as usize)?;
+                if node.parent != self.root {
+                    return None;
+                }
                 let layout = node.layout?;
                 if node.is_layout_root()
                     || self.layout.displays_none(layout)
@@ -4151,6 +4217,7 @@ impl<M: TextEngine> Core<M> {
 
     /// [`Core::commit`] without counting it.
     fn commit_items(&mut self) -> Option<MountBatch> {
+        self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
         self.geometries.clear();
@@ -4300,6 +4367,7 @@ impl<M: TextEngine> Core<M> {
         self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
+        self.flush_detached_all();
         // The children that moved, the app's and those the components just
         // placed, styled at their places before anything reads their styles
         // (`position: fixed`, the color they pass on).
@@ -5213,6 +5281,7 @@ impl<M: TextEngine> Core<M> {
         let Ok(key) = self.key(id) else {
             return false;
         };
+        self.flush_detached_node(key);
         let kind = Kind::of(tag);
         let node = &self.nodes[key as usize];
         if node.kind == kind {
@@ -5222,30 +5291,48 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::View || !node.children.is_empty() {
             return false;
         }
-        if node.created && !self.made_in_this_batch(id) {
+        let was_created = node.created;
+        if was_created && !self.made_in_this_batch(id) {
             return false;
         }
+        let parent = self.nodes[key as usize].parent;
+        if parent != NO_KEY {
+            self.flush_detached_node(parent);
+        }
         let node = &self.nodes[key as usize];
-        // Out of its parent, its native view never made.
-        let parent = node.parent;
-        let at = (parent != NO_KEY).then(|| {
+        // When neither layout-root nor inline placement changes, update the
+        // node and its layout context in place instead of unlinking and
+        // reinserting it into its parent's child vectors (O(N) shifts each).
+        let in_place = parent != NO_KEY
+            && !kind.is_root()
+            && !node.inline
+            && !node.is_layout_root()
+            && !node.is_overlay()
+            && self.nodes[parent as usize].kind != Kind::Text
+            && self.nodes[parent as usize].list.is_none();
+        let at = (!in_place && parent != NO_KEY).then(|| {
+            let i = self.retag_child_pos(parent, key);
             let siblings = &self.nodes[parent as usize].children;
-            let i = siblings.iter().position(|&c| c == key).expect("child");
             let next = siblings.get(i + 1).map(|&c| self.nodes[c as usize].id);
             (self.nodes[parent as usize].id, next)
         });
-        if parent != NO_KEY {
-            self.unlink(key, false);
+        if !in_place && parent != NO_KEY {
+            self.unlink_inner(key, false, false, false);
         }
         // Its `Create` and `Insert` so far go, with the other retagged
         // views' in one pass ([`Self::drop_retagged`]).
-        let retags = self.retags.get_or_insert_default();
-        retags.made.remove(&id);
-        retags.retagged.insert(id, self.mount.len());
+        if was_created {
+            let retags = self.retags.get_or_insert_default();
+            retags.made.remove(&id);
+            retags.retagged.insert(id, self.mount.len());
+        }
         // The kind's own state and layout.
         let fresh = Node::new(id, kind, &self.base_inherited);
         let node = &mut self.nodes[key as usize];
         node.created = false;
+        if !in_place {
+            node.inline = false;
+        }
         node.kind = kind;
         node.scroll = fresh.scroll;
         node.list = fresh.list;
@@ -5274,10 +5361,111 @@ impl<M: TextEngine> Core<M> {
         // What a terminal's layout takes from its kind (a scroll view's
         // unbounded content), as if it had been made one.
         self.sync_grid_role(key);
-        if let Some((parent, before)) = at {
+        if in_place {
+            if let Some(parent_layout) = self.nodes[parent as usize].layout
+                && self.layout.is_boundary(layout)
+            {
+                self.layout.mark_dirty(parent_layout);
+            }
+            self.needs_layout = true;
+            self.key_content_changed(parent);
+            self.tree_order_changed |= self.track_tree_order;
+            self.tab_places_stale = true;
+            self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(key);
+            self.sticky_changed |= !self.sticky_nodes.is_empty();
+            if !self.pictured.is_empty() {
+                self.unlinked_from.push(self.nodes[parent as usize].id);
+            }
+            if self.nodes[parent as usize]
+                .rare()
+                .child_perspective
+                .is_some()
+            {
+                self.mark(key, dirty::VIEW | dirty::ANIMATION);
+            }
+            if self.nodes[parent as usize].created
+                && !{
+                    let scope = self.cull_scope(parent);
+                    self.hold_back(scope, key)
+                }
+            {
+                self.ensure_created(key);
+                let pos = self.retag_child_pos(parent, key);
+                self.note_created_child(parent, key, pos);
+                let before = self.native_before_at(parent, key, pos);
+                self.mount.push(MountItem::Insert {
+                    parent: self.nodes[parent as usize].id,
+                    child: id,
+                    before,
+                });
+            }
+        } else if let Some((parent, before)) = at {
             let _ = self.insert(parent, id, before);
         }
         true
+    }
+
+    /// Index of `child` in `parent`'s children during [`Self::retag`], using
+    /// a sequential hint first and building a per-parent index map lazily for
+    /// large containers whose children are retagged out of order.
+    fn retag_child_pos(&mut self, parent: Key, child: Key) -> usize {
+        const MAP_MIN: usize = 64;
+        let children = &self.nodes[parent as usize].children;
+        let len = children.len();
+        if let Some(retags) = self.retags.as_deref_mut() {
+            if let Some(map) = retags.child_pos.get(&parent)
+                && let Some(&pos) = map.get(&child)
+                && children.get(pos) == Some(&child)
+            {
+                retags.last_pos = Some((parent, pos));
+                return pos;
+            }
+            if let Some((last_parent, last_pos)) = retags.last_pos
+                && last_parent == parent
+            {
+                for candidate in [
+                    last_pos.checked_add(1),
+                    last_pos.checked_sub(1),
+                    len.checked_sub(1),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if children.get(candidate) == Some(&child) {
+                        retags.last_pos = Some((parent, candidate));
+                        return candidate;
+                    }
+                }
+            }
+        }
+        if let Some(last) = len.checked_sub(1)
+            && children[last] == child
+        {
+            self.retags.get_or_insert_default().last_pos = Some((parent, last));
+            return last;
+        }
+        if children.first() == Some(&child) {
+            self.retags.get_or_insert_default().last_pos = Some((parent, 0));
+            return 0;
+        }
+        if len <= MAP_MIN {
+            let (pos, _) = position_from_ends(children, &child).expect("child");
+            self.retags.get_or_insert_default().last_pos = Some((parent, pos));
+            return pos;
+        }
+        let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(len, Default::default());
+        let mut found = None;
+        for (i, &c) in children.iter().enumerate() {
+            map.insert(c, i);
+            if c == child {
+                found = Some(i);
+            }
+        }
+        let pos = found.expect("child");
+        let retags = self.retags.get_or_insert_default();
+        retags.child_pos.insert(parent, map);
+        retags.last_pos = Some((parent, pos));
+        pos
     }
 
     /// Whether made view `id`'s `Create` is still in the mount items (it was
@@ -8509,6 +8697,7 @@ impl<M: TextEngine> Core<M> {
         before: Option<NodeId>,
     ) -> Result<(), ApplyError> {
         let parent = self.key(parent_id)?;
+        self.flush_detached_node(parent);
         if !self.runs.is_empty() || !self.folded.is_empty() {
             if self.fold_run(parent, parent_id, child_id, before) {
                 return Ok(());
@@ -8592,7 +8781,12 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .is_some_and(|r| r.held);
         if old_parent != NO_KEY {
-            self.unlink_with_mode::<IN_REORDER_BATCH>(child, !parent_created);
+            self.unlink_inner(
+                child,
+                !parent_created,
+                IN_REORDER_BATCH,
+                old_parent != parent,
+            );
         }
 
         let p = &self.nodes[parent as usize];
@@ -8635,13 +8829,27 @@ impl<M: TextEngine> Core<M> {
             self.key_ancestry_dirty = true;
         }
         if !IN_REORDER_BATCH {
+            let child_created_rank0 = {
+                let c = &self.nodes[child as usize];
+                c.created && c.stack_rank() == (0, false)
+            };
             self.shifting(self.nodes[parent as usize].children.len() - pos);
-            self.nodes[parent as usize].children.insert(pos, child);
+            let p = &mut self.nodes[parent as usize];
+            p.children.insert(pos, child);
+            if pos < p.created_end as usize {
+                p.created_end = p.created_end.saturating_add(1);
+            }
+            if child_created_rank0 {
+                p.created_end = p.created_end.max(pos as u32 + 1);
+            }
+            if let Some(retags) = self.retags.as_deref_mut() {
+                retags.invalidate_parent(parent);
+            }
         }
         self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
-        self.rank_noted(child);
+        self.sync_rank(child, Some(pos));
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if self.nodes[child as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
@@ -8746,6 +8954,7 @@ impl<M: TextEngine> Core<M> {
                 }
             {
                 self.ensure_created(child);
+                self.note_created_child(parent, child, pos);
                 if self.hold_hidden_modal(child) {
                     if was_attached {
                         self.mount.push(MountItem::Remove {
@@ -8795,10 +9004,20 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     fn unlink(&mut self, key: Key, emit_remove: bool) {
-        self.unlink_with_mode::<false>(key, emit_remove)
+        self.unlink_inner(key, emit_remove, false, true)
     }
 
-    fn unlink_with_mode<const IN_REORDER_BATCH: bool>(&mut self, key: Key, emit_remove: bool) {
+    fn unlink_inner(
+        &mut self,
+        key: Key,
+        emit_remove: bool,
+        in_reorder_batch: bool,
+        can_defer: bool,
+    ) {
+        /// Minimum child count before non-tail detaches defer vector compaction
+        /// to one linear `retain` pass ([`Self::flush_detached_node`]).
+        const DETACH_DEFER_MIN: usize = 32;
+
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
@@ -8808,13 +9027,39 @@ impl<M: TextEngine> Core<M> {
         }
         let parent = self.nodes[key as usize].parent;
         let kind = self.nodes[key as usize].kind;
-        if !IN_REORDER_BATCH {
-            let siblings = &mut self.nodes[parent as usize].children;
-            let pos = siblings
-                .iter()
-                .position(|&c| c == key)
-                .expect("child of parent");
-            siblings.remove(pos);
+        let ranked = self.nodes[key as usize].stack_rank() != (0, false);
+        let defer = !in_reorder_batch && can_defer && {
+            let p = &self.nodes[parent as usize];
+            p.list.is_none()
+                && (p.detached_children
+                    || (p.children.len() > DETACH_DEFER_MIN && p.children.last() != Some(&key)))
+        };
+        if !in_reorder_batch {
+            if defer {
+                let p = &mut self.nodes[parent as usize];
+                if !p.detached_children {
+                    p.detached_children = true;
+                    self.detached_parents.push(parent);
+                }
+            } else {
+                let p = &mut self.nodes[parent as usize];
+                if p.children.last() == Some(&key) {
+                    p.children.pop();
+                    p.created_end = p.created_end.min(p.children.len() as u32);
+                } else {
+                    let (pos, _) = position_from_ends(&p.children, &key).expect("child of parent");
+                    p.children.remove(pos);
+                    if pos < p.created_end as usize {
+                        p.created_end -= 1;
+                    }
+                }
+                if ranked {
+                    self.remove_ranked_child(parent, key);
+                }
+                if let Some(retags) = self.retags.as_deref_mut() {
+                    retags.invalidate_parent(parent);
+                }
+            }
         }
         self.key_content_changed(parent);
         self.tree_order_changed |= self.track_tree_order;
@@ -8842,7 +9087,9 @@ impl<M: TextEngine> Core<M> {
             // Without the perspective wherever it goes next.
             self.mark(key, dirty::VIEW | dirty::ANIMATION);
         }
-        self.spacing_changed(parent, NO_KEY);
+        if !defer {
+            self.spacing_changed(parent, NO_KEY);
+        }
         if self.pointer_none_classes > 0 && self.pointer_region(parent).is_some() {
             // It no longer inherits the region's `none`.
             self.pointer_pending.push(key);
@@ -8871,14 +9118,18 @@ impl<M: TextEngine> Core<M> {
             self.mark(parent, dirty::SCREEN);
         }
         if let Some(layout) = layout {
-            if !IN_REORDER_BATCH
+            if !in_reorder_batch
                 && self.nodes[parent as usize].list.is_none()
                 && !self.nodes[key as usize].is_layout_root()
             {
                 let parent_layout = self.nodes[parent as usize]
                     .layout
                     .expect("block parent has layout");
-                self.layout.remove_child(parent_layout, layout);
+                if defer {
+                    self.layout.detach_child_deferred(parent_layout, layout);
+                } else {
+                    self.layout.remove_child(parent_layout, layout);
+                }
             }
             self.needs_layout = true;
             // A held modal's native view is off already.
@@ -8896,6 +9147,75 @@ impl<M: TextEngine> Core<M> {
                 self.note_restructured(parent);
             }
         }
+    }
+
+    /// Compacts `parent`'s logical, ranked, and layout child vectors after
+    /// deferred detaches in one linear pass.
+    pub(super) fn flush_detached_node(&mut self, parent: Key) {
+        let Some(node) = self.nodes.get_mut(parent as usize) else {
+            return;
+        };
+        if !node.detached_children {
+            return;
+        }
+        node.detached_children = false;
+        let layout = node.layout;
+        let mut children = std::mem::take(&mut node.children);
+        let mut kept = 0u32;
+        let mut created_end = 0u32;
+        children.retain(|&c| {
+            if let Some(n) = self.nodes.get(c as usize)
+                && n.parent == parent
+            {
+                kept += 1;
+                if n.created && n.stack_rank() == (0, false) {
+                    created_end = kept;
+                }
+                true
+            } else {
+                false
+            }
+        });
+        let node = &mut self.nodes[parent as usize];
+        node.children = children;
+        node.created_end = created_end;
+        if let Some(rare) = node.rare.as_deref_mut()
+            && !rare.ranked_children.is_empty()
+        {
+            let mut ranked = std::mem::take(&mut rare.ranked_children);
+            ranked.retain(|&c| {
+                self.nodes
+                    .get(c as usize)
+                    .is_some_and(|n| n.parent == parent && n.stack_rank() != (0, false))
+            });
+            let rare = self.nodes[parent as usize]
+                .rare
+                .as_deref_mut()
+                .expect("rare");
+            if ranked.is_empty() {
+                rare.ranked_ordered = true;
+            }
+            rare.ranked_children = ranked;
+        }
+        if let Some(parent_layout) = layout {
+            self.layout.flush_detached(parent_layout);
+        }
+        if let Some(retags) = self.retags.as_deref_mut() {
+            retags.invalidate_parent(parent);
+        }
+        self.spacing_changed(parent, NO_KEY);
+    }
+
+    /// Compacts all parents with deferred detaches.
+    pub(super) fn flush_detached_all(&mut self) {
+        if self.detached_parents.is_empty() {
+            return;
+        }
+        let mut parents = std::mem::take(&mut self.detached_parents);
+        for parent in parents.drain(..) {
+            self.flush_detached_node(parent);
+        }
+        self.detached_parents = parents;
     }
 
     /// A page's or dialog's `statusBar`: changed in place while the node
@@ -9069,7 +9389,9 @@ impl<M: TextEngine> Core<M> {
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
         for &c in &node.children {
-            if let Some(child) = self.nodes.get_mut(c as usize) {
+            if let Some(child) = self.nodes.get_mut(c as usize)
+                && child.parent == key
+            {
                 child.parent = NO_KEY;
             }
         }
@@ -9232,6 +9554,7 @@ impl<M: TextEngine> Core<M> {
     /// than it is would keep the views above it from hearing of what grows
     /// under it later.
     fn count_heights(&mut self, key: Key) -> u32 {
+        self.flush_detached_all();
         // Each view after its parent: from the end, its children are
         // counted before it.
         let mut order = vec![key];
@@ -9529,24 +9852,37 @@ impl<M: TextEngine> Core<M> {
 
     /// The native sibling `child` goes below: native views are stacked by
     /// `zIndex`, then in tree order.
-    fn native_before(&self, parent: Key, child: Key) -> Option<NodeId> {
-        let pos = self.nodes[parent as usize]
-            .children
-            .iter()
-            .inspect(|_| self.placing(1))
-            .position(|&c| c == child)?;
+    fn native_before(&mut self, parent: Key, child: Key) -> Option<NodeId> {
+        self.flush_detached_node(parent);
+        let (pos, looked) = position_from_ends(&self.nodes[parent as usize].children, &child)?;
+        self.placing(looked);
         self.native_before_at(parent, child, pos)
     }
 
     /// [`Self::native_before`] for `child` at `pos` among its siblings.
-    /// When none of them was ever stacked apart, the next made sibling.
+    /// When none of them is stacked apart, the next made sibling.
     ///
     /// A view in its parent never goes below a sibling the platform places
     /// elsewhere (a screen, a modal, a header item, an input accessory):
     /// that sibling is not among the parent's native subviews, so the
     /// platform would add the view on top of the others instead.
-    fn native_before_at(&self, parent: Key, child: Key, pos: usize) -> Option<NodeId> {
-        let children = &self.nodes[parent as usize].children;
+    fn native_before_at(&mut self, parent: Key, child: Key, pos: usize) -> Option<NodeId> {
+        self.native_before_at_hint(parent, child, pos, None)
+    }
+
+    /// [`Self::native_before_at`], optionally reusing a monotonically advancing
+    /// cursor `next_anchor` across a forward walk of `parent`'s children (as in
+    /// culling): `*slot` caches the next anchored rank-0 sibling index past
+    /// `pos` (or `None` when none remains), keeping the walk O(N) even when an
+    /// already-created sibling sits far ahead.
+    pub(super) fn native_before_at_hint(
+        &mut self,
+        parent: Key,
+        child: Key,
+        pos: usize,
+        next_anchor: Option<&mut Option<Option<usize>>>,
+    ) -> Option<NodeId> {
+        self.flush_detached_node(parent);
         let z = self.nodes[child as usize].stack_rank();
         let in_parent = !self.nodes[child as usize].kind.is_root();
         let anchors = |n: &Node| {
@@ -9555,51 +9891,319 @@ impl<M: TextEngine> Core<M> {
                 && !n.is_overlay()
                 && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
         };
-        if !self.nodes[parent as usize].ranked_children && z == (0, false) {
-            let next = children[pos + 1..].iter().find_map(|&c| {
-                self.placing(1);
-                let n = &self.nodes[c as usize];
-                anchors(n).then_some(n.id)
-            });
-            return match next {
-                Some(id) => Some(id),
-                None if !self.overlays.is_empty() => self.first_overlay_in(parent),
-                None => None,
+
+        if z == (0, false) {
+            let limit = {
+                let p = &self.nodes[parent as usize];
+                (p.created_end as usize).min(p.children.len())
+            };
+            if pos + 1 < limit {
+                let children = &self.nodes[parent as usize].children;
+                if in_parent && let Some(slot) = next_anchor {
+                    match *slot {
+                        Some(None) => {}
+                        Some(Some(j)) if j > pos && j < children.len() => {
+                            let n = &self.nodes[children[j] as usize];
+                            if n.stack_rank() == (0, false) && anchors(n) {
+                                return Some(n.id);
+                            }
+                            let found = children[pos + 1..limit].iter().enumerate().find_map(
+                                |(off, &c)| {
+                                    self.placing(1);
+                                    let n = &self.nodes[c as usize];
+                                    (n.stack_rank() == (0, false) && anchors(n))
+                                        .then_some((pos + 1 + off, n.id))
+                                },
+                            );
+                            *slot = Some(found.map(|(idx, _)| idx));
+                            if let Some((_, id)) = found {
+                                return Some(id);
+                            }
+                        }
+                        _ => {
+                            let found = children[pos + 1..limit].iter().enumerate().find_map(
+                                |(off, &c)| {
+                                    self.placing(1);
+                                    let n = &self.nodes[c as usize];
+                                    (n.stack_rank() == (0, false) && anchors(n))
+                                        .then_some((pos + 1 + off, n.id))
+                                },
+                            );
+                            *slot = Some(found.map(|(idx, _)| idx));
+                            if let Some((_, id)) = found {
+                                return Some(id);
+                            }
+                        }
+                    }
+                } else {
+                    let next = children[pos + 1..limit].iter().find_map(|&c| {
+                        self.placing(1);
+                        let n = &self.nodes[c as usize];
+                        (n.stack_rank() == (0, false) && anchors(n)).then_some(n.id)
+                    });
+                    if let Some(id) = next {
+                        return Some(id);
+                    }
+                }
+            }
+            if self.nodes[parent as usize].has_ranked_children()
+                && let Some(id) =
+                    self.first_ranked_in_range(parent, child, (0, false), false, None, in_parent)
+            {
+                return Some(id);
+            }
+            return if !self.overlays.is_empty() {
+                self.first_overlay_in(parent)
+            } else {
+                None
             };
         }
-        self.placing(children.len());
-        let mut best: Option<((i32, bool), usize, NodeId)> = None;
-        for (i, &c) in children.iter().enumerate() {
-            let n = &self.nodes[c as usize];
-            if c == child || !anchors(n) {
-                continue;
+
+        if z > (0, false) {
+            if let Some(id) = self.first_ranked_in_range(parent, child, z, true, None, in_parent) {
+                return Some(id);
             }
-            let rank = n.stack_rank();
-            if (rank, i) > (z, pos) && best.is_none_or(|b| (rank, i) < (b.0, b.1)) {
-                best = Some((rank, i, n.id));
+            return if !self.overlays.is_empty() {
+                self.first_overlay_in(parent)
+            } else {
+                None
+            };
+        }
+
+        // Negative stack rank: first negative ranked sibling above `(z, pos)`,
+        // else first rank-0 sibling from index 0, else earliest positive ranked sibling.
+        if let Some(id) =
+            self.first_ranked_in_range(parent, child, z, true, Some((0, false)), in_parent)
+        {
+            return Some(id);
+        }
+        let limit = {
+            let p = &self.nodes[parent as usize];
+            (p.created_end as usize).min(p.children.len())
+        };
+        if limit > 0 {
+            let children = &self.nodes[parent as usize].children;
+            if let Some(id) = children[..limit].iter().find_map(|&c| {
+                self.placing(1);
+                let n = &self.nodes[c as usize];
+                (c != child && n.stack_rank() == (0, false) && anchors(n)).then_some(n.id)
+            }) {
+                return Some(id);
             }
         }
+        if let Some(id) =
+            self.first_ranked_in_range(parent, child, (0, false), false, None, in_parent)
+        {
+            return Some(id);
+        }
         // Below the overlays shown in it, when it is a root view.
-        match best {
-            Some(b) => Some(b.2),
-            None if !self.overlays.is_empty() => self.first_overlay_in(parent),
-            None => None,
+        if !self.overlays.is_empty() {
+            self.first_overlay_in(parent)
+        } else {
+            None
         }
     }
 
-    /// Notes on `key`'s parent that `key` is stacked apart from the
-    /// others, when it is ([`Node::ranked_children`]).
-    fn rank_noted(&mut self, key: Key) {
+    /// Finds the earliest anchored sibling in `parent`'s `ranked_children`
+    /// with minimal `stack_rank()` above `min_rank` (and strictly below
+    /// `max_rank` when given). When `include_equal_after_child` is true, ties
+    /// with `min_rank` that follow `child` in sibling order also qualify.
+    fn first_ranked_in_range(
+        &mut self,
+        parent: Key,
+        child: Key,
+        min_rank: (i32, bool),
+        include_equal_after_child: bool,
+        max_rank: Option<(i32, bool)>,
+        in_parent: bool,
+    ) -> Option<NodeId> {
+        if !self.nodes[parent as usize].has_ranked_children() {
+            return None;
+        }
+        let anchors = |n: &Node| {
+            n.created
+                && n.layout.is_some()
+                && !n.is_overlay()
+                && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
+        };
+        if include_equal_after_child {
+            if !self.nodes[parent as usize].rare().ranked_ordered {
+                self.ensure_ranked_order(parent);
+            }
+            let ranked = self.nodes[parent as usize].ranked_children();
+            self.placing(ranked.len());
+            let mut seen_child = false;
+            let mut best: Option<((i32, bool), NodeId)> = None;
+            for &c in ranked {
+                if c == child {
+                    seen_child = true;
+                    continue;
+                }
+                let n = &self.nodes[c as usize];
+                if !anchors(n) {
+                    continue;
+                }
+                let rank = n.stack_rank();
+                if max_rank.is_some_and(|hi| rank >= hi) {
+                    continue;
+                }
+                if (rank > min_rank || (rank == min_rank && seen_child))
+                    && best.is_none_or(|(b, _)| rank < b)
+                {
+                    best = Some((rank, n.id));
+                }
+            }
+            debug_assert!(
+                seen_child || self.nodes[child as usize].stack_rank() == (0, false),
+                "ranked child missing from parent.ranked_children"
+            );
+            return best.map(|(_, id)| id);
+        }
+
+        let ordered = self.nodes[parent as usize].rare().ranked_ordered;
+        let ranked = self.nodes[parent as usize].ranked_children();
+        self.placing(ranked.len());
+        let mut best: Option<((i32, bool), NodeId)> = None;
+        let mut tied = false;
+        for &c in ranked {
+            if c == child {
+                continue;
+            }
+            let n = &self.nodes[c as usize];
+            if !anchors(n) {
+                continue;
+            }
+            let rank = n.stack_rank();
+            if rank <= min_rank || max_rank.is_some_and(|hi| rank >= hi) {
+                continue;
+            }
+            match best {
+                None => {
+                    best = Some((rank, n.id));
+                    tied = false;
+                }
+                Some((b, _)) if rank < b => {
+                    best = Some((rank, n.id));
+                    tied = false;
+                }
+                Some((b, _)) if rank == b => {
+                    tied = true;
+                }
+                _ => {}
+            }
+        }
+        let (best_rank, best_id) = best?;
+        if ordered || !tied {
+            return Some(best_id);
+        }
+        self.ensure_ranked_order(parent);
+        let ranked = self.nodes[parent as usize].ranked_children();
+        for &c in ranked {
+            if c == child {
+                continue;
+            }
+            let n = &self.nodes[c as usize];
+            if anchors(n) && n.stack_rank() == best_rank {
+                return Some(n.id);
+            }
+        }
+        None
+    }
+
+    /// Rebuilds `parent`'s `ranked_children` in sibling order in one linear
+    /// pass over `parent.children`.
+    fn ensure_ranked_order(&mut self, parent: Key) {
+        let len = self.nodes[parent as usize].children.len();
+        self.placing(len);
+        let cap = self.nodes[parent as usize].ranked_children().len();
+        let mut ordered = Vec::with_capacity(cap);
+        for &c in &self.nodes[parent as usize].children {
+            if self.nodes[c as usize].stack_rank() != (0, false) {
+                ordered.push(c);
+            }
+        }
+        let rare = self.nodes[parent as usize].rare_mut();
+        rare.ranked_children = ordered;
+        rare.ranked_ordered = true;
+    }
+
+    /// Updates `parent.created_end` after `child` at `pos` becomes created.
+    pub(super) fn note_created_child(&mut self, parent: Key, child: Key, pos: usize) {
+        let c = &self.nodes[child as usize];
+        if c.created && c.stack_rank() == (0, false) {
+            let p = &mut self.nodes[parent as usize];
+            p.created_end = p.created_end.max(pos as u32 + 1);
+        }
+    }
+
+    /// Keeps `key`'s parent's [`Rare::ranked_children`] in sync with `key`'s
+    /// current [`Node::stack_rank`].
+    pub(super) fn sync_rank(&mut self, key: Key, hint_pos: Option<usize>) {
         let node = &self.nodes[key as usize];
         let parent = node.parent;
-        if parent != NO_KEY && node.stack_rank() != (0, false) {
-            self.nodes[parent as usize].ranked_children = true;
+        if parent == NO_KEY {
+            return;
+        }
+        let ranked = node.stack_rank() != (0, false);
+        let created = node.created;
+        if ranked {
+            let children_len = self.nodes[parent as usize].children.len();
+            let at_tail = hint_pos.is_some_and(|p| p + 1 == children_len)
+                || self.nodes[parent as usize].children.last() == Some(&key);
+            let at_head = hint_pos == Some(0);
+            let rare = self.nodes[parent as usize].rare_mut();
+            if rare.ranked_children.contains(&key) {
+                return;
+            }
+            if rare.ranked_children.is_empty() {
+                rare.ranked_children.push(key);
+                rare.ranked_ordered = true;
+            } else if at_tail {
+                rare.ranked_children.push(key);
+            } else if at_head && rare.ranked_children.len() <= 32 {
+                rare.ranked_children.insert(0, key);
+            } else {
+                rare.ranked_children.push(key);
+                rare.ranked_ordered = false;
+            }
+        } else {
+            self.remove_ranked_child(parent, key);
+            if created {
+                let p = &mut self.nodes[parent as usize];
+                p.created_end = match hint_pos {
+                    Some(pos) => p.created_end.max(pos as u32 + 1),
+                    None => p.children.len() as u32,
+                };
+            }
+        }
+    }
+
+    /// Removes `child` from `parent`'s [`Rare::ranked_children`] if present.
+    fn remove_ranked_child(&mut self, parent: Key, child: Key) {
+        let Some(rare) = self.nodes[parent as usize].rare.as_deref_mut() else {
+            return;
+        };
+        if rare.ranked_children.is_empty() {
+            return;
+        }
+        if rare.ranked_children.last() == Some(&child) {
+            rare.ranked_children.pop();
+        } else if let Some(i) = rare.ranked_children.iter().position(|&c| c == child) {
+            if rare.ranked_children.len() <= 64 {
+                rare.ranked_children.remove(i);
+            } else {
+                rare.ranked_children.swap_remove(i);
+                rare.ranked_ordered = false;
+            }
+        }
+        if rare.ranked_children.is_empty() {
+            rare.ranked_ordered = true;
         }
     }
 
     /// `key`'s `zIndex` changed: moves its native view among its siblings.
     fn restack(&mut self, key: Key) {
-        self.rank_noted(key);
+        self.sync_rank(key, None);
         let node = &self.nodes[key as usize];
         let (parent, id) = (node.parent, node.id);
         if parent == NO_KEY
@@ -9614,9 +10218,10 @@ impl<M: TextEngine> Core<M> {
         if !p.created || p.list.is_some() {
             return;
         }
+        let parent_id = p.id;
         let before = self.native_before(parent, key);
         self.mount.push(MountItem::Insert {
-            parent: p.id,
+            parent: parent_id,
             child: id,
             before,
         });
@@ -9877,32 +10482,57 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // Bottom to top: by `zIndex`, then in order.
-        let mut children = std::mem::take(&mut self.nodes[key as usize].children);
-        let original = children.clone();
-        if children
-            .iter()
-            .any(|&c| self.nodes[c as usize].stack_rank() != (0, false))
-        {
-            children.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
-        }
+        self.flush_detached_node(key);
+        let has_ranked = self.nodes[key as usize].has_ranked_children();
+        let children = std::mem::take(&mut self.nodes[key as usize].children);
         // Children far down a scroll view's content wait (`cull.rs`).
         let scope = self.cull_scope(key);
-        for &child in &children {
-            let c = &self.nodes[child as usize];
-            if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
-                self.ensure_created(child);
-                if self.hold_hidden_modal(child) {
-                    continue;
+        let mut created_end = 0u32;
+        if !has_ranked {
+            for (idx, &child) in children.iter().enumerate() {
+                let c = &self.nodes[child as usize];
+                if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
+                    self.ensure_created(child);
+                    if self.nodes[child as usize].created {
+                        created_end = idx as u32 + 1;
+                    }
+                    if self.hold_hidden_modal(child) {
+                        continue;
+                    }
+                    let child_id = self.nodes[child as usize].id;
+                    self.mount.push(MountItem::Insert {
+                        parent: id,
+                        child: child_id,
+                        before: None,
+                    });
                 }
-                let child_id = self.nodes[child as usize].id;
-                self.mount.push(MountItem::Insert {
-                    parent: id,
-                    child: child_id,
-                    before: None,
-                });
+            }
+        } else {
+            let mut ordered: Vec<(usize, Key)> = children.iter().copied().enumerate().collect();
+            ordered.sort_by_key(|&(_, c)| self.nodes[c as usize].stack_rank());
+            for (idx, child) in ordered {
+                let c = &self.nodes[child as usize];
+                if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
+                    self.ensure_created(child);
+                    let c = &self.nodes[child as usize];
+                    if c.created && c.stack_rank() == (0, false) {
+                        created_end = created_end.max(idx as u32 + 1);
+                    }
+                    if self.hold_hidden_modal(child) {
+                        continue;
+                    }
+                    let child_id = self.nodes[child as usize].id;
+                    self.mount.push(MountItem::Insert {
+                        parent: id,
+                        child: child_id,
+                        before: None,
+                    });
+                }
             }
         }
-        self.nodes[key as usize].children = original;
+        let node = &mut self.nodes[key as usize];
+        node.children = children;
+        node.created_end = created_end;
     }
 
     /// Resets what `key`'s native view was last sent and returns what a new
@@ -12345,36 +12975,21 @@ impl<M: TextEngine> Core<M> {
                 ));
                 let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout = engine.layout(&prepared, size);
-                cx.laid_out = Some(LaidText {
-                    content,
-                    layout: text_layout.clone(),
-                    text: text.clone(),
-                });
-                cx.metadata_changed = false;
-                if report_lines {
-                    self.events.push(crate::element::JsEvent::Event(
-                        id,
-                        EventKind::TextLayout,
-                        text_lines(engine, &text, &text_layout),
-                    ));
-                    keep_geometry(
-                        &self.geometry_engine,
-                        &mut self.geometries,
-                        id,
-                        &text_layout,
-                        &text,
-                        &cx.spacers,
-                    );
-                }
-                if !text.attachments.is_empty() {
-                    placements.push((key, text_layout.clone(), content));
-                }
-                self.mount.push(MountItem::Text {
+                commit_text(
+                    engine,
+                    &self.geometry_engine,
+                    &mut self.geometries,
+                    &mut self.events,
+                    &mut self.mount,
+                    &mut placements,
+                    cx,
+                    key,
                     id,
-                    text,
-                    layout: text_layout,
                     content,
-                });
+                    text,
+                    text_layout,
+                    report_lines,
+                );
                 continue;
             }
             // Whether its lines are taller than the box is asked of the box
@@ -12397,84 +13012,57 @@ impl<M: TextEngine> Core<M> {
                 let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout =
                     engine.layout(&prepared, Size::new(typeset(size.width), size.height));
-                cx.laid_out = Some(LaidText {
-                    content,
-                    layout: text_layout.clone(),
-                    text: text.clone(),
-                });
-                cx.metadata_changed = false;
-                if report_lines {
-                    self.events.push(crate::element::JsEvent::Event(
-                        id,
-                        EventKind::TextLayout,
-                        text_lines(engine, &text, &text_layout),
-                    ));
-                    keep_geometry(
-                        &self.geometry_engine,
-                        &mut self.geometries,
-                        id,
-                        &text_layout,
-                        &text,
-                        &cx.spacers,
-                    );
-                }
-                if !text.attachments.is_empty() {
-                    placements.push((key, text_layout.clone(), content));
-                }
-                self.mount.push(MountItem::Text {
+                commit_text(
+                    engine,
+                    &self.geometry_engine,
+                    &mut self.geometries,
+                    &mut self.events,
+                    &mut self.mount,
+                    &mut placements,
+                    cx,
+                    key,
                     id,
-                    text,
-                    layout: text_layout,
                     content,
-                });
+                    text,
+                    text_layout,
+                    report_lines,
+                );
                 continue;
             }
-            let text_layout = match &cx.laid_out {
+            // Its lines are reported only when they were typeset again: a
+            // layout kept from before was reported when it was made.
+            let (text_layout, typeset_again) = match &cx.laid_out {
                 Some(l) if l.content == content => continue,
                 // Only moved (padding, vertical alignment): the same layout.
-                Some(l) if l.content.size == size => l.layout.clone(),
+                Some(l) if l.content.size == size => (l.layout.clone(), false),
                 // Another width with the same lines in the same places: what
                 // a window's resize does to most text, typeset for nothing.
-                Some(l) if keeps_lines(cx, l, size) => l.layout.clone(),
+                Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
                 _ => {
                     let prepared = cx.prepared.get_or_insert_with(|| {
                         engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
                     });
                     let layout =
                         engine.layout(prepared, Size::new(typeset(size.width), size.height));
-                    if report_lines {
-                        self.events.push(crate::element::JsEvent::Event(
-                            id,
-                            EventKind::TextLayout,
-                            text_lines(engine, &cx.text, &layout),
-                        ));
-                        keep_geometry(
-                            &self.geometry_engine,
-                            &mut self.geometries,
-                            id,
-                            &layout,
-                            &cx.text,
-                            &cx.spacers,
-                        );
-                    }
-                    layout
+                    (layout, true)
                 }
             };
-            cx.laid_out = Some(LaidText {
-                content,
-                layout: text_layout.clone(),
-                text: cx.text.clone(),
-            });
-            cx.metadata_changed = false;
-            if !cx.text.attachments.is_empty() {
-                placements.push((key, text_layout.clone(), content));
-            }
-            self.mount.push(MountItem::Text {
+            let text = cx.text.clone();
+            commit_text(
+                engine,
+                &self.geometry_engine,
+                &mut self.geometries,
+                &mut self.events,
+                &mut self.mount,
+                &mut placements,
+                cx,
+                key,
                 id,
-                text: cx.text.clone(),
-                layout: text_layout,
                 content,
-            });
+                text,
+                text_layout,
+                report_lines && typeset_again,
+            );
         }
         pending.clear();
         self.pending_text = pending;
@@ -12515,6 +13103,68 @@ impl<M: TextEngine> Core<M> {
             self.set_frame(a, rect(x, y, size.width, size.height));
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+    }
+
+    /// The frame geometry of laid-out `key` (`unrounded`, the view around
+    /// it at `origin`), as [`Core::emit_frames_in`] gives made views
+    /// theirs and [`Core::cull_frames_in`] culled ones. With `mirror_rtl`,
+    /// a child of a right-to-left horizontal scroll view is mirrored in its
+    /// content.
+    #[inline]
+    fn frame_geometry(
+        &self,
+        key: Key,
+        layout: LayoutId,
+        unrounded: &taffy::Layout,
+        origin: Origin,
+        ratio: taffy::Size<f32>,
+        mirror_rtl: bool,
+    ) -> FrameGeometry {
+        // An absolute view in a positioned parent (React Native's default
+        // `relative`) is placed in that parent, whose origin is `origin`,
+        // summed in the same order as `layout_origin` sums it: only one
+        // placed further up walks there (every cell of a table would walk to
+        // the root, each frame the tree is laid out).
+        let position = self.layout.style(layout).position;
+        let escaping = position == Position::Fixed
+            || (position == Position::Absolute
+                && !self
+                    .layout
+                    .parent(layout)
+                    .is_some_and(|p| self.layout.style(p).position.is_positioned()));
+        let containing = if escaping {
+            self.containing_origin(layout)
+        } else {
+            origin
+        };
+        let l = rounded(unrounded, containing, ratio);
+        let offset = origin.to(containing, ratio);
+        let mut frame = rect(
+            l.location.x + offset.x,
+            l.location.y + offset.y,
+            l.size.width,
+            l.size.height,
+        );
+        // Children of a right-to-left horizontal scroll view: mirrored in
+        // its content.
+        if mirror_rtl
+            && let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
+            && parent.rtl
+            && let Some(ScrollState {
+                horizontal: true,
+                content: Some(content),
+                ..
+            }) = parent.scroll.as_deref()
+            && parent.kind == Kind::Scroll
+        {
+            frame.origin.x = content.width - frame.origin.x - frame.size.width;
+        }
+        FrameGeometry {
+            escaping,
+            containing,
+            rounded: l,
+            frame,
+        }
     }
 
     /// Emits the frame of `key` and its subtree (if changed).
@@ -12584,18 +13234,6 @@ impl<M: TextEngine> Core<M> {
         }
         let node = &self.nodes[key as usize];
         let unrounded = *self.layout.unrounded_layout(layout);
-        // An absolute view in a positioned parent (React Native's default
-        // `relative`) is placed in that parent, whose origin is `origin`,
-        // summed in the same order as `layout_origin` sums it: only one
-        // placed further up walks there (every cell of a table would walk to
-        // the root, each frame the tree is laid out).
-        let position = self.layout.style(layout).position;
-        let escaping = position == Position::Fixed
-            || (position == Position::Absolute
-                && !self
-                    .layout
-                    .parent(layout)
-                    .is_some_and(|p| self.layout.style(p).position.is_positioned()));
         let ratio = self.frame_ratio();
         // A scroll that moves a table's rows walks the rows' origin, not
         // each cell.
@@ -12604,11 +13242,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.layout.emitted(layout);
-        let containing = if escaping {
-            self.containing_origin(layout)
-        } else {
-            origin
-        };
+        // A scroll view's bar is not mirrored: it sits over the viewport,
+        // not in the content.
+        let FrameGeometry {
+            escaping,
+            containing,
+            rounded: l,
+            mut frame,
+        } = self.frame_geometry(key, layout, &unrounded, origin, ratio, !node.decoration);
         let inner = Origin::of(
             taffy::Point {
                 x: containing.at.x + unrounded.location.x,
@@ -12617,28 +13258,6 @@ impl<M: TextEngine> Core<M> {
             unrounded.size,
             ratio,
         );
-        let l = rounded(&unrounded, containing, ratio);
-        let offset = origin.to(containing, ratio);
-        let mut frame = rect(
-            l.location.x + offset.x,
-            l.location.y + offset.y,
-            l.size.width,
-            l.size.height,
-        );
-        // Children of a right-to-left horizontal scroll view: mirrored in
-        // its content (not its bar, over the viewport).
-        if let Some(parent) = self.nodes.get(node.parent as usize)
-            && !node.decoration
-            && parent.rtl
-            && let Some(ScrollState {
-                horizontal: true,
-                content: Some(content),
-                ..
-            }) = parent.scroll.as_deref()
-            && parent.kind == Kind::Scroll
-        {
-            frame.origin.x = content.width - frame.origin.x - frame.size.width;
-        }
         if node.is_overlay() {
             frame.origin = self.overlay_origin(key, frame);
         }
@@ -13910,6 +14529,20 @@ fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Poi
     }
 }
 
+/// Where a laid-out node's frame goes ([`Core::frame_geometry`]).
+struct FrameGeometry {
+    /// Placed in a containing block further up than its parent: `fixed`,
+    /// or `absolute` in a parent that is not positioned.
+    escaping: bool,
+    /// The origin of the block it is placed in: its parent's, or that
+    /// containing block's when it escapes.
+    containing: Origin,
+    /// Its layout rounded to device pixels in that block ([`rounded`]).
+    rounded: taffy::Layout,
+    /// Its frame in its parent's view.
+    frame: Bounds<Points>,
+}
+
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
 /// it, to device pixels of `ratio` pixels per point on each axis
 /// ([`round`]; on a grid surface a Cell is a pixel: [`terminal_layout::Grid::ratio`]),
@@ -14068,6 +14701,57 @@ fn keep_geometry(
             crate::text::TextGeometry::new(engine.clone(), layout.clone(), text.clone(), spacers),
         );
     }
+}
+
+/// Commits text block `key`'s final layout `layout` of `text` in its
+/// `content` box: kept in its context as what it was laid out as, its
+/// lines reported to its `TextLayout` listener when `report`, its
+/// attachment views queued to be placed after the flush, and mounted.
+///
+/// A free function over the core's fields it writes, borrowed apart from
+/// its layout tree, which holds `cx`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the core's fields, borrowed apart from the text context"
+)]
+fn commit_text<M: TextEngine>(
+    engine: &M,
+    geometry_engine: &Option<Rc<dyn crate::text::GeometryEngine>>,
+    geometries: &mut rustc_hash::FxHashMap<NodeId, crate::text::TextGeometry>,
+    events: &mut Vec<crate::element::JsEvent>,
+    mount: &mut Vec<MountItem>,
+    placements: &mut Vec<(Key, TextLayout, Bounds<Points>)>,
+    cx: &mut TextContext<M::Prepared>,
+    key: Key,
+    id: NodeId,
+    content: Bounds<Points>,
+    text: Arc<AttributedText>,
+    layout: TextLayout,
+    report: bool,
+) {
+    cx.laid_out = Some(LaidText {
+        content,
+        layout: layout.clone(),
+        text: text.clone(),
+    });
+    cx.metadata_changed = false;
+    if report {
+        events.push(crate::element::JsEvent::Event(
+            id,
+            EventKind::TextLayout,
+            text_lines(engine, &text, &layout),
+        ));
+        keep_geometry(geometry_engine, geometries, id, &layout, &text, &cx.spacers);
+    }
+    if !text.attachments.is_empty() {
+        placements.push((key, layout.clone(), content));
+    }
+    mount.push(MountItem::Text {
+        id,
+        text,
+        layout,
+        content,
+    });
 }
 
 /// The lines of `layout` with their characters.
