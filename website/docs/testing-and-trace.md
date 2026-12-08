@@ -174,6 +174,7 @@ options as the test gives them: one the target's platform cannot honor makes `op
 | Option | Default | Description |
 |---|---|---|
 | `storage` | empty | What `Storage` holds at the start: `{ todos: "[]" }`. |
+| `cookies` | none | The cookies of the page the app starts with, by name: `{ sid: "alice" }`. Each is a session cookie of the page's own address, `HttpOnly`, so the page's scripts do not read it and its requests carry it. `--target web` only: headless, or with another target, giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`. |
 | `network` | none | What the app's requests get, by route: see [Stubbing the network](#stubbing-the-network). `"live"`: the real network, for its requests, sockets and WebSockets. |
 | `width`, `height` | 390, 844 | The viewport in points: headless, the desktops' window, the web's page. On iOS and Android the app fills the device's screen. |
 | `safeArea` | 0 | The safe area insets in points: `{ top: 47, bottom: 34 }`. |
@@ -538,7 +539,7 @@ a test matches the code:
 | `ERR_NSH_TEST_COVERED` | Another view is drawn over the one `press` names and would take a finger there (an overlay over a button, a bar over a row scrolled under it, a selection's edit menu over a view). |
 | `ETIMEDOUT` | `waitFor` or `waitUntil` ran out of time, or the app rendered nothing after `open`. |
 | `ERR_NSH_TEST_NO_BACK` | `back()` found nothing to go back from. |
-| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
+| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`, and `cookies` anywhere but the web. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
 
 ```tsx
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
@@ -714,12 +715,14 @@ as it was; a text input's own copy and paste use the system's. `host.params` rea
 events, and the URLs the app opens are recorded for `app.openedUrls()` instead of being opened. `host.handlers` runs
 headless, where the test answers the app's calls. `open` checks its options against the target: `width` and
 `height` on iOS and Android, a `platform` of another kind of device (a phone's on a desktop or the web, a desktop's or
-the other phone's on iOS or Android), `host.handlers`, `modules`, `url` and `reservedRegions` reject with `ERR_NSH_TEST_UNSUPPORTED`, so a test runs as it
+the other phone's on iOS or Android), `host.handlers`, `modules`, `url` and `reservedRegions` reject with `ERR_NSH_TEST_UNSUPPORTED`, and so does `cookies` anywhere but `--target web`, so a test runs as it
 is written or says what it needs. A desktop's `platform` (`"macos"` for a desktop's mouse and keys) runs on every
 desktop target and the web, as that target's platform and always as a desktop: in the browser the page starts in the
 desktop idiom whatever its width, where without a `platform` (or with `"web"`) it measures its idiom as a browser does
 (a desktop from 600 points wide). An app with Rust crates of its own runs in a development host built with its crates, which NSH
 builds for the platform (on Android for the device's ABI, as `nsh run` does); a Rust app's host runs its root, so `open(".")` starts it there as it does headless.
+
+`nsh test --proxy <PREFIX>=<URL>` reaches the dev server of each app a `--target` run opens, as [Web](./web.md#reach-the-apps-backend) describes. `--attach` refuses it, as it refuses every flag that sets an app up.
 
 `nsh test --target tui` runs the tests against the terminal renderer in an in-memory terminal, suitable for CI.
 Each `open` uses its own surface and data directory. Set its point dimensions with `open(entry, { width, height })`;

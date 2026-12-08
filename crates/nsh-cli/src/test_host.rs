@@ -7,6 +7,11 @@
 //! host goes when the test closes the app. The web's host is a page in a
 //! headless browser, whose agent runs in this process (`test_web.rs`).
 
+#[cfg(test)]
+use std::{
+    io::{BufRead as _, BufReader, Write as _},
+    net::TcpListener,
+};
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
@@ -374,6 +379,8 @@ pub(crate) fn serve(
     )
     .map_err(|e| format!("cannot start a dev server: {e}"))?;
     server.serve_files(build::crate_assets().map(|a| (a.path, a.source)));
+    // The paths `nsh.json` `web.proxy` and `--proxy` send to servers.
+    server.serve_proxy(crate::package::proxy(entry, &options.proxy));
     server.test_session();
     // What the app starts with and what answers its requests: the test's.
     server.set_test_storage(options.storage.clone());
@@ -455,8 +462,39 @@ pub(crate) fn indented(text: &str) -> String {
     }
 }
 
+/// A server standing in for the app's own, on this machine, for tests:
+/// answers each request with `200` and its request line and headers as the
+/// body. Its origin.
+#[cfg(test)]
+pub(crate) fn backend() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut seen = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                seen.push_str(&line);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{seen}",
+                seen.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
 #[cfg(test)]
 mod tests {
+    use ureq::Agent;
+
     use super::*;
 
     #[test]
@@ -514,6 +552,94 @@ mod tests {
         }
         let _ = socket.close(None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The page of `nsh test --target web` is not at the app's own origin:
+    /// `nsh.json` `web.proxy` says where its requests for the app's own
+    /// server go.
+    #[test]
+    fn a_test_sessions_server_forwards_the_paths_nsh_json_proxies() {
+        let backend = super::backend();
+        let dir = std::env::temp_dir().join(format!("nsh-test-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            format!(r#"{{ "web": {{ "proxy": {{ "/api": "{backend}" }} }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+        let server = serve(
+            &dir.join("App.tsx"),
+            &HostOptions::default(),
+            false,
+            Target::Web,
+        )
+        .unwrap();
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent
+            .get(&format!("http://{}/api/ping", server.local_addr()))
+            .call()
+            .unwrap();
+        let seen = response
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(seen.starts_with("get /api/ping http/1.1\r\n"), "{seen}");
+        assert!(
+            seen.contains(&format!("host: {}\r\n", &backend["http://".len()..])),
+            "{seen}"
+        );
+        drop(server);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--proxy` names the server of a prefix in place of `nsh.json`'s, and
+    /// adds a prefix of its own; the other entries stay.
+    #[test]
+    fn a_proxy_flag_replaces_and_adds_a_test_servers_proxies() {
+        let (config, flag, added) = (backend(), backend(), backend());
+        let dir = std::env::temp_dir().join(format!("nsh-test-proxy-flag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            format!(r#"{{ "web": {{ "proxy": {{ "/api": "{config}", "/auth": "{config}" }} }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+        let mut options = HostOptions::default();
+        options.proxy = vec![
+            ("/api".to_owned(), flag.clone()),
+            ("/media".to_owned(), added.clone()),
+        ];
+        let server = serve(&dir.join("App.tsx"), &options, false, Target::Web).unwrap();
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let reaches = |path: &str, origin: &str| {
+            let mut response = agent
+                .get(&format!("http://{}/{path}", server.local_addr()))
+                .call()
+                .unwrap();
+            let seen = response
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(
+                seen.contains(&format!("host: {origin}\r\n")),
+                "{path}: {seen}"
+            );
+        };
+        reaches("api/ping", &flag["http://".len()..]);
+        reaches("auth/ping", &config["http://".len()..]);
+        reaches("media/x", &added["http://".len()..]);
+        drop(server);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `--foreground` goes with the hosts that run apps in the background:

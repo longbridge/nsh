@@ -128,10 +128,19 @@ fn start(
         .size
         .unwrap_or(Size::new(Points(390.0), Points(844.0)));
     set_size(&page, size.width, size.height)?;
-    page.call(
-        "Page.navigate",
-        json!({ "url": format!("http://{}/", server.local_addr()) }),
-    )?;
+    let url = format!("http://{}/", server.local_addr());
+    // `open`'s cookies, as the page's server would set them: `HttpOnly`, so
+    // the page's scripts do not read them.
+    for (name, value) in &options.cookies {
+        let set = page.call(
+            "Network.setCookie",
+            json!({ "name": name, "value": value, "url": url.as_str(), "httpOnly": true }),
+        )?;
+        if set["success"] != json!(true) {
+            return Err(format!("the browser did not take the cookie {name:?}"));
+        }
+    }
+    page.call("Page.navigate", json!({ "url": url }))?;
     let deadline = Instant::now() + CONNECT;
     while !server.has_tester() {
         if Instant::now() >= deadline {

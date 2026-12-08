@@ -319,6 +319,26 @@ TSX edits are applied in place (hot updates). Phones on the same network open th
 address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).
 
+### Reach the app's backend
+
+The development page is served by the dev server at `http://127.0.0.1:8790/`, not at your app's origin. A relative request such as `fetch("/api/items")` therefore reaches the dev server. `nsh.json` names the server that answers those paths:
+
+```json
+{
+  "web": { "proxy": { "/api": "http://127.0.0.1:3000", "/auth": "http://127.0.0.1:3000" } }
+}
+```
+
+The dev server forwards a request whose path is a key or lies under it (`/api`, `/api/items`) to that server. Method, path, query, headers and body go to the server. Status, headers and body come back, `Set-Cookie` and `Location` included. A session cookie the server sets belongs to the page, and the browser follows a `302` to a login page.
+
+The server sees its own `Host` and `Origin`, so it accepts the page's requests when it checks `Origin` on writes. The dev server refuses a request that comes from another page (`403`). It answers `502` when it cannot reach the server.
+
+- The page, its files and the dev server's own paths keep their routes. When two keys match a path, the longer one wins.
+- An entry is skipped with a warning when its key does not start with `/` or its value is not an `http://` or `https://` address.
+- The proxy applies wherever the dev server serves the page: `nsh run --target web`, `nsh dev` and `nsh test --target web`.
+- A request and its answer pass whole. A response that streams arrives when it ends.
+- `--proxy <PREFIX>=<URL>` on `nsh dev`, `nsh run` or `nsh test` forwards a prefix to that server for this run alone, in place of the `nsh.json` entry for it. The other entries stay. Repeat it for several prefixes. A flag that is not a path starting with `/`, an `=` and an `http://` or `https://` address is refused.
+
 ### Your own API server
 
 The page comes from the dev server, so a relative `fetch("/api/…")` reaches the dev server, which answers `404`. A
@@ -533,7 +553,7 @@ The page reports the rest of the environment, and keeps it current:
 
 `fetch` (with streams, `AbortController` and `FormData`) and `<Image>` URLs go through the browser's own network stack, after NSH has checked the app's [capabilities](./sandbox-and-capabilities.md). Since the requests are the browser's, the browser's rules apply:
 
-- **Relative URLs** in `fetch` (a string or a `URL`) and in the app's images, videos and sounds resolve against the page's URL as the app started, or against the site's `web.base` when it has one: a published app reaches its own API with `fetch("/api/items")`, and `<Image src="/photos/a.jpg" />` loads from its own server. A link's `href` and a web view's `url` resolve against the site's `web.base` too when it has one, and against the page's address otherwise. (Native platforms have no page, so they need absolute URLs.)
+- **Relative URLs** in `fetch` (a string or a `URL`) and in the app's images, videos and sounds resolve against the page's URL as the app started, or against the site's `web.base` when it has one: a published app reaches its own API with `fetch("/api/items")`, and `<Image src="/photos/a.jpg" />` loads from its own server. On the development page, [`web.proxy`](#reach-the-apps-backend) takes those paths to the app's server. A link's `href` and a web view's `url` resolve against the site's `web.base` too when it has one, and against the page's address otherwise. (Native platforms have no page, so they need absolute URLs.)
 - **CORS.** A request to another origin than the page's only succeeds if that server allows the page's origin (`Access-Control-Allow-Origin`); otherwise `fetch` rejects with a network error. Only the response headers the server exposes are visible.
 - **Cookies** (and HTTP authentication) are sent to the page's own origin only (`credentials: "same-origin"`), and headers browsers forbid (`Cookie`, `User-Agent`, `Host`, ...) are dropped.
 - **Redirects** are followed by the browser. A redirected request that must not follow it fails: `redirect: "manual"` and `"error"`, and requests of an app whose capabilities restrict `network` (NSH checks every hop, and browsers do not reveal a redirect before following it).

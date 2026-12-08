@@ -7,6 +7,7 @@
 //! embedding in GPUI apps and has no package of its own.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -268,7 +269,8 @@ pub(crate) struct AppConfig {
     /// A Rust app's root component in its crate (`rust_app::RootConfig`).
     #[serde(default, rename = "root")]
     _root: Option<serde_json::Value>,
-    /// What the web's packages add to the page (`web.rs`).
+    /// The web: what its packages add to the page (`web.rs`), and the
+    /// servers its dev server forwards paths to.
     #[serde(default)]
     pub(crate) web: WebConfig,
     /// Where the app finds its updates (`update.rs`).
@@ -915,6 +917,12 @@ pub(crate) struct WebConfig {
     /// dev server's; by default only where the app is the whole page, not
     /// in an iframe.
     pub(crate) history: Option<bool>,
+    /// The servers the dev server forwards the app's paths to, by path
+    /// prefix (`{ "/api": "http://127.0.0.1:3000" }`): the page it serves
+    /// is not at the app's own origin, so its requests for the app's own
+    /// server go there this way (`nsh_dev::DevServer::serve_proxy`).
+    #[serde(default)]
+    pub(crate) proxy: BTreeMap<String, String>,
 }
 
 /// Options of `nsh package`.
@@ -1105,6 +1113,35 @@ fn nsh_version_error(required: &serde_json::Value, version: &str) -> Option<Stri
     let mut this = semver::Version::parse(version).ok()?;
     this.pre = semver::Prerelease::EMPTY;
     (!req.matches(&this)).then(|| format!("this app requires nsh {text}; this is nsh {version}"))
+}
+
+/// The servers the dev server forwards the app's paths to: `nsh.json`
+/// `web.proxy`, with each of `overrides` (`--proxy`) in place of the
+/// entry for its prefix, and a prefix only they name added.
+pub(crate) fn proxy(entry: &Path, overrides: &[(String, String)]) -> Vec<(String, String)> {
+    let mut proxy = read_config(entry)
+        .map(|config| config.web.proxy)
+        .unwrap_or_default();
+    proxy.extend(overrides.iter().cloned());
+    proxy.into_iter().collect()
+}
+
+/// `--proxy <PREFIX>=<URL>`: the paths to forward, and the server that
+/// answers them, checked as [`nsh_dev::DevServer::serve_proxy`] checks a
+/// `nsh.json` entry.
+pub(crate) fn parse_proxy(flag: &str) -> Result<(String, String), String> {
+    let invalid = || {
+        format!(
+            "`--proxy {flag}` is not a path starting with `/`, an `=` and an http:// or https:// address with nothing after its host"
+        )
+    };
+    let Some((prefix, server)) = flag.split_once('=') else {
+        return Err(invalid());
+    };
+    if !prefix.starts_with('/') || nsh_dev::proxy_origin(server).is_none() {
+        return Err(invalid());
+    }
+    Ok((prefix.to_owned(), server.to_owned()))
 }
 
 /// Reads the `nsh.json` of `entry`, if any: beside it, or the one above
@@ -5547,7 +5584,7 @@ mod tests {
                 "build": "7",
                 "icon": ["a.png"],
                 "schemes": ["orders", { "scheme": "x" }],
-                "web": { "base": "/orders/", "connect": ["a.com", 1] },
+                "web": { "base": "/orders/", "connect": ["a.com", 1], "proxy": { "/api": "http://127.0.0.1:3000", "/bad": 1 } },
                 "android": { "targetSdk": "latest" },
                 "macos": {
                     "activationPolicy": "dock",
@@ -5562,6 +5599,13 @@ mod tests {
         assert_eq!(config.schemes, ["orders"]);
         assert_eq!(config.web.base.as_deref(), Some("/orders/"));
         assert_eq!(config.web.connect, ["a.com"]);
+        let proxy: Vec<(&str, &str)> = config
+            .web
+            .proxy
+            .iter()
+            .map(|(prefix, server)| (prefix.as_str(), server.as_str()))
+            .collect();
+        assert_eq!(proxy, [("/api", "http://127.0.0.1:3000")]);
         assert_eq!(config.android.target_sdk, None);
         // The rest of a section applies without the value it left out.
         assert_eq!(config.macos.activation_policy, ActivationPolicy::Regular);
@@ -5584,12 +5628,70 @@ mod tests {
                 "icon",
                 "macos.activationPolicy",
                 "schemes[1]",
-                "web.connect[1]"
+                "web.connect[1]",
+                "web.proxy./bad",
             ]
         );
         // Text that is no JSON object is still an error.
         assert!(parse_config("not json").is_err());
         assert!(parse_config("[]").is_err());
+    }
+
+    /// `--proxy` names a path and a server, as `nsh.json` `web.proxy`
+    /// entries do; anything else is refused, naming the flag.
+    #[test]
+    fn a_proxy_flag_names_a_path_and_a_server() {
+        assert_eq!(
+            parse_proxy("/api=http://127.0.0.1:3001"),
+            Ok(("/api".to_owned(), "http://127.0.0.1:3001".to_owned()))
+        );
+        for flag in [
+            "api=http://127.0.0.1:3001",
+            "/api=127.0.0.1:3001",
+            "/api=http://127.0.0.1:3001/api",
+            "/api",
+            "",
+        ] {
+            let error = parse_proxy(flag).unwrap_err();
+            assert!(error.contains(&format!("`--proxy {flag}`")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_flag_replaces_nsh_jsons_entry_and_adds_its_prefix() {
+        let dir = std::env::temp_dir().join(format!("nsh-proxy-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "web": { "proxy": { "/api": "http://127.0.0.1:3000", "/auth": "http://127.0.0.1:3000" } } }"#,
+        )
+        .unwrap();
+        let entry = dir.join("App.tsx");
+        let names = |overrides: &[(String, String)]| {
+            let mut names = proxy(&entry, overrides);
+            names.sort();
+            names
+                .into_iter()
+                .map(|(prefix, server)| format!("{prefix} {server}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&[]),
+            ["/api http://127.0.0.1:3000", "/auth http://127.0.0.1:3000",]
+        );
+        assert_eq!(
+            names(&[
+                ("/api".to_owned(), "http://127.0.0.1:3001".to_owned()),
+                ("/media".to_owned(), "http://127.0.0.1:3002".to_owned()),
+            ]),
+            [
+                "/api http://127.0.0.1:3001",
+                "/auth http://127.0.0.1:3000",
+                "/media http://127.0.0.1:3002",
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

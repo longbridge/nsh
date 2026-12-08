@@ -108,6 +108,10 @@ pub struct TestRun {
     /// which answers its `nsh/host` calls and sends its events, and
     /// `host.available()` is true. `None`: the apps have no host.
     pub page_host: Option<PathBuf>,
+    /// The paths `--proxy` forwards and where, as `HostOptions::proxy` takes
+    /// them: the dev servers of the run forward them in place of `nsh.json`
+    /// `web.proxy`'s entries for the same prefixes.
+    pub proxy: Vec<(String, String)>,
 }
 
 /// Starts the app whose entry is the path on a real platform's host, as
@@ -147,6 +151,12 @@ pub struct HostOptions {
     /// The storage the app starts with, in place of its own
     /// (`nsh_dev::DevServer::set_test_storage`).
     pub storage: Vec<(String, String)>,
+    /// The cookies the page starts with, by name (the web's page only).
+    pub cookies: Vec<(String, String)>,
+    /// The paths to forward to servers and where (`--proxy`), which the
+    /// web's dev server forwards in place of `nsh.json` `web.proxy`'s
+    /// entries for the same prefixes.
+    pub proxy: Vec<(String, String)>,
     /// What answers the app's requests (`nsh_dev::DevServer::set_test_network`):
     /// the test's routes, the network itself, or none.
     pub network: Option<Arc<dyn nsh_dev::protocol::TestNetwork>>,
@@ -163,6 +173,8 @@ impl std::fmt::Debug for HostOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostOptions")
             .field("size", &self.size)
+            .field("cookies", &self.cookies)
+            .field("proxy", &self.proxy)
             .field("storage", &self.storage)
             .field("network", &self.network.is_some())
             .field("environment", &self.environment)
@@ -739,6 +751,13 @@ impl Session {
         if let Some(start) = &self.run.host {
             return self.open_on_host(entry, &path, launch, start);
         }
+        // Only the web's page has cookies (`check_launch` refuses a target's).
+        if !launch.cookies.0.is_empty() {
+            return Err(crate::failure::unsupported_here(
+                "cookies",
+                "only the web's page has cookies: run the test with --target web",
+            ));
+        }
         let entry_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         // A bundle's assets are named from its app's directory (an entry
         // below it, `tests/SubApp.tsx`, too); a Rust root's files are its
@@ -989,6 +1008,8 @@ impl Session {
         let options = HostOptions {
             size: size.or(Some(Size::new(Points(390.0), Points(844.0)))),
             storage,
+            cookies: launch.cookies.0.into_iter().collect(),
+            proxy: self.run.proxy.clone(),
             network: Some(Arc::new(HostRoutes {
                 requests: requests.clone(),
                 live,
@@ -1103,8 +1124,8 @@ impl Session {
 /// Fails on what `launch` asks of an app on a real platform's host that
 /// `target` cannot honor, naming the option (`ERR_NSH_TEST_UNSUPPORTED`):
 /// a test runs as it says or not at all. Every other option reaches the
-/// host (storage, network, the environment, the clipboard, a manual clock,
-/// `host.params`).
+/// host (storage, cookies, network, the environment, the clipboard, a
+/// manual clock, `host.params`).
 fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Result<(), String> {
     let name = target.map_or("<target>", |t| t.name.as_str());
     let unsupported =
@@ -1135,12 +1156,19 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             "the device reports the regions it reserves: run the test without --target",
         );
     }
+    if !launch.cookies.0.is_empty() && target.is_some_and(|target| target.name != "web") {
+        return unsupported(
+            "cookies",
+            "only the web's page has cookies: run the test with --target web",
+        );
+    }
     let Some(target) = target else {
         return Ok(());
     };
     if target.attached {
         let given = [
             ("storage", !launch.storage.0.is_empty()),
+            ("cookies", !launch.cookies.0.is_empty()),
             ("network", !matches!(launch.network, NetworkSetup::None)),
             ("width", launch.width.is_some()),
             ("height", launch.height.is_some()),
@@ -1545,6 +1573,7 @@ mod tests {
     fn launch() -> Launch {
         Launch {
             storage: Entries::default(),
+            cookies: Entries::default(),
             network: NetworkSetup::None,
             width: None,
             height: None,
@@ -1627,6 +1656,17 @@ mod tests {
         let error = check(&folded, &ios).unwrap_err();
         assert!(
             error.contains("`reservedRegions` is unsupported on --target ios"),
+            "{error}"
+        );
+        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        // Cookies: the web's page has them, a device's does not (a headless
+        // run's `open` refuses them itself).
+        let mut cookies = launch();
+        cookies.cookies.0.insert("sid".into(), "alice".into());
+        assert_eq!(check(&cookies, &web), Ok(()));
+        let error = check(&cookies, &ios).unwrap_err();
+        assert!(
+            error.contains("`cookies` is unsupported on --target ios"),
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));

@@ -257,7 +257,8 @@ impl Testing {
     /// platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming
     /// it): `width` and `height` on iOS and Android, a `platform` the
     /// target is not (a phone's on a desktop, a desktop's on a phone, the
-    /// other phone), `host.handlers`, `modules`, `url`.
+    /// other phone), `host.handlers`, `modules`, `url`; and `cookies`
+    /// anywhere but `--target web`.
     pub async fn open(entry: String, options: Option<OpenOptions>) -> Result<App, JsError> {
         let session = Session::current().map_err(JsError::Error)?;
         let options = options.unwrap_or_default();
@@ -272,6 +273,7 @@ impl Testing {
         let manual_clock = options.clock.is_some();
         let launch = Launch {
             storage: options.storage.unwrap_or_default(),
+            cookies: options.cookies.unwrap_or_default(),
             network,
             width: options.width,
             height: options.height,
@@ -403,6 +405,12 @@ impl Runner {
 pub struct OpenOptions {
     /// What the app's storage (`nsh/storage`) holds at the start.
     pub storage: Option<Entries>,
+    /// The cookies of the page the app starts with, by name (`{ sid: "alice" }`):
+    /// a session cookie of the page's own address, `HttpOnly`, so the
+    /// page's scripts do not read it and its requests carry it. `--target
+    /// web` only: headless, or with another target, giving it rejects with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
+    pub cookies: Option<Entries>,
     /// What its requests get, by `"<METHOD> <URL>"` (a bare URL is a `GET`;
     /// `*` matches any text): a response, or a function of the request that
     /// returns one; a request not listed fails. `"live"`: the network.
@@ -1772,6 +1780,8 @@ impl From<&HttpRequest> for StubRequest {
 /// with the routes' JS functions left on the test file's VM.
 pub(crate) struct Launch {
     pub(crate) storage: Entries,
+    /// The cookies the page starts with (the web's page only).
+    pub(crate) cookies: Entries,
     pub(crate) network: NetworkSetup,
     pub(crate) width: Option<Points>,
     pub(crate) height: Option<Points>,

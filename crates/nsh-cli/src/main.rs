@@ -274,6 +274,13 @@ enum Command {
         /// only; `open` takes no options, and the app keeps running after.
         #[arg(long, value_name = "PORT", num_args = 0..=1, require_equals = true)]
         attach: Option<Option<u16>>,
+        /// Forwards the paths under a prefix of the page the dev server
+        /// serves to a server of the app's (`--proxy
+        /// /api=http://127.0.0.1:3001`), in place of the `nsh.json`
+        /// `web.proxy` entry for that prefix; its other entries stay. With
+        /// --target: each app's dev server. Repeatable.
+        #[arg(long, value_name = "PREFIX=URL", value_parser = package::parse_proxy)]
+        proxy: Vec<(String, String)>,
     },
     /// Type check an app with TypeScript's native compiler (TypeScript 7,
     /// downloaded once from the npm registry; no Node needed); an app with
@@ -328,6 +335,13 @@ enum Command {
         /// Serve hot reload to hosts you start yourself.
         #[arg(long, conflicts_with_all = ["target", "device"])]
         server_only: bool,
+        /// Forwards the paths under a prefix of the page the dev server
+        /// serves to a server of the app's (`--proxy
+        /// /api=http://127.0.0.1:3001`), in place of the `nsh.json`
+        /// `web.proxy` entry for that prefix; its other entries stay.
+        /// Repeatable.
+        #[arg(long, value_name = "PREFIX=URL", value_parser = package::parse_proxy)]
+        proxy: Vec<(String, String)>,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -408,6 +422,13 @@ enum Command {
         /// Default: signed ad hoc.
         #[arg(long)]
         sign: Option<String>,
+        /// Forwards the paths under a prefix of the page the dev server
+        /// serves to a server of the app's (`--proxy
+        /// /api=http://127.0.0.1:3001`), in place of the `nsh.json`
+        /// `web.proxy` entry for that prefix; its other entries stay
+        /// (`--target web`). Repeatable.
+        #[arg(long, value_name = "PREFIX=URL", value_parser = package::parse_proxy)]
+        proxy: Vec<(String, String)>,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -1337,6 +1358,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             display,
             foreground,
             attach,
+            proxy,
         } => {
             return test::test(
                 &path,
@@ -1355,6 +1377,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 display.map(|n| n as usize),
                 foreground,
                 attach,
+                proxy,
             );
         }
         Command::Dev {
@@ -1366,11 +1389,13 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             target,
             device,
             server_only,
+            proxy,
         } => {
             no_limits_for_rust(&entry, limits)?;
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
-                let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
+                let session =
+                    dev::DevSession::start(&entry, listen, release, limits, None, &proxy)?;
                 session.print_urls();
                 session.watch(|| Ok(false))
             } else {
@@ -1384,6 +1409,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                         fps: false,
                         points_per_cell: None,
                         sign: None,
+                        proxy,
                     },
                     target,
                     device.as_deref(),
@@ -1461,6 +1487,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             background,
             points_per_cell,
             sign,
+            proxy,
         } => {
             no_limits_for_rust(&entry, limits)?;
             run::run(
@@ -1473,6 +1500,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     fps,
                     points_per_cell,
                     sign,
+                    proxy,
                 },
                 target,
                 device.as_deref(),

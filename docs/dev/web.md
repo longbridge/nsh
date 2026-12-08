@@ -257,6 +257,9 @@ build to the same file) and takes `nsh.js` from the crate.
   (`web::with_page_host` serves it as `nsh-host.js`, read when the session starts, checked as `nsh package` checks it)
   and runs its `createHost(player)` before the first bundle, as a published page does; `nsh test --target web` serves
   each app's the same way (headless `nsh test` runs the module itself: `docs/dev/tooling.md` "Headless runs").
+  Paths `nsh.json` `web.proxy` names go to their servers instead of the page (`DevServer::serve_proxy` in `nsh-dev/src/server.rs`:
+  forwarded on ureq off the server's threads, with the server's `Host` and `Origin`, redirects not followed, hop-by-hop headers dropped,
+  another page's `Origin` refused as `/ws`'s is); `nsh run`, `nsh dev` and `nsh test`'s servers read them from `nsh.json`.
 - **Tests** (`nsh test --target web`, `docs/dev/tooling.md` "On a real platform"): the CLI opens the development host
   in a headless Chromium browser it drives over the DevTools protocol (`nsh-cli/src/cdp.rs`, `test_web.rs`). When the
   server's hello says `test`, the page calls `player.testStart()` (`nsh_test_start`): from the next bundle on, every

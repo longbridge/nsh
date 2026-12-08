@@ -1,11 +1,23 @@
 //! Server and client talking over a real socket.
 
-use std::{sync::mpsc, time::Duration};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::mpsc,
+    time::Duration,
+};
 
+use axum::{
+    Router,
+    extract::Request,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use nsh_dev::{
     AppInfo, ClientEvent, DevClient, DevEvent, DevServer, HostInfo,
     protocol::{BundleFormat, HostPlatform, LogLevel, WS_PATH},
 };
+use tokio::runtime::{Builder, Runtime};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1633,4 +1645,206 @@ fn a_test_session_applies_each_build_at_once() {
     assert_eq!(server.prompting_clients(), 0);
     publish(&server, 2, None);
     assert_eq!(bundle(&rx), 2);
+}
+
+/// A server the dev server forwards to: each request comes back as a
+/// redirect with two cookies, and what it received as the body (its request
+/// line, a line per header, a blank line, its body).
+fn backend() -> (SocketAddr, Runtime) {
+    async fn echo(request: Request) -> Response {
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let mut seen = format!(
+            "{} {} {}\n",
+            parts.method,
+            parts.uri.path(),
+            parts.uri.query().unwrap_or("-")
+        );
+        for (name, value) in &parts.headers {
+            seen.push_str(&format!("{name}: {}\n", value.to_str().unwrap_or_default()));
+        }
+        seen.push('\n');
+        seen.push_str(&String::from_utf8_lossy(&body));
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("session=1; Path=/; HttpOnly"),
+        );
+        headers.append(header::SET_COOKIE, HeaderValue::from_static("theme=dark"));
+        headers.insert(header::LOCATION, HeaderValue::from_static("/login"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        (StatusCode::FOUND, headers, seen).into_response()
+    }
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        axum::serve(listener, Router::new().fallback(echo))
+            .await
+            .unwrap();
+    });
+    (addr, runtime)
+}
+
+/// The status line, the header lines and the body the server at `addr`
+/// answers `head` (a request line and headers, each ending with `\r\n`) and
+/// `body` with, over a plain HTTP/1.1 connection that closes afterwards.
+fn raw_exchange(addr: SocketAddr, head: &str, body: &str) -> (String, String, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "{head}Host: {addr}\r\nConnection: close\r\n\r\n{body}"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let mut lines = response.splitn(2, "\r\n");
+    let status = lines.next().unwrap_or_default();
+    let (headers, body) = lines
+        .next()
+        .unwrap_or_default()
+        .split_once("\r\n\r\n")
+        .unwrap_or_default();
+    (status.to_owned(), headers.to_owned(), body.to_owned())
+}
+
+/// A page's requests for the app's own server go to it from the dev
+/// server's origin, with the server's own `Host` and `Origin`, and its
+/// answer (a redirect, cookies) comes back as it is.
+#[test]
+fn the_dev_server_forwards_proxied_paths_to_their_servers() {
+    let (backend, _backend) = backend();
+    // A port nothing listens on.
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.serve_web("<p>page</p>".into(), [("nsh.js".into(), b"js".to_vec())]);
+    server.serve_proxy([
+        ("/api/v2".to_owned(), format!("http://{gone}")),
+        ("/api".to_owned(), format!("http://{backend}")),
+        // Neither names a path to forward.
+        ("api".to_owned(), format!("http://{backend}")),
+        ("/no-scheme".to_owned(), backend.to_string()),
+    ]);
+    let addr = server.local_addr();
+    let origin = format!("http://{addr}");
+    let lower = |text: &str| text.to_ascii_lowercase();
+
+    let body = r#"{"limit":5}"#;
+    let (status, headers, seen) = raw_exchange(
+        addr,
+        &format!(
+            "POST /api/items?limit=5 HTTP/1.1\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nX-Token: t1\r\nKeep-Alive: timeout=5\r\nContent-Length: {}\r\n",
+            body.len()
+        ),
+        body,
+    );
+    assert!(status.contains("302"), "{status}");
+    let headers = lower(&headers);
+    assert!(
+        headers.contains("set-cookie: session=1; path=/; httponly\r\n"),
+        "{headers}"
+    );
+    assert!(headers.contains("set-cookie: theme=dark\r\n"), "{headers}");
+    assert!(headers.contains("location: /login\r\n"), "{headers}");
+    assert!(!headers.contains("keep-alive"), "{headers}");
+    let seen = lower(&seen);
+    assert!(seen.starts_with("post /api/items limit=5\n"), "{seen}");
+    assert!(seen.contains(&format!("host: {backend}\n")), "{seen}");
+    assert!(
+        seen.contains(&format!("origin: http://{backend}\n")),
+        "{seen}"
+    );
+    assert!(!seen.contains("keep-alive"), "{seen}");
+    assert!(
+        seen.contains(&format!("content-length: {}\n", body.len())),
+        "{seen}"
+    );
+    assert!(seen.contains("content-type: application/json\n"), "{seen}");
+    assert!(seen.contains("x-token: t1\n"), "{seen}");
+    assert!(seen.ends_with(body), "{seen}");
+
+    // A request of the page that carries no `Origin` adds none.
+    let (_, _, seen) = raw_exchange(addr, "GET /api/me HTTP/1.1\r\n", "");
+    let seen = lower(&seen);
+    assert!(seen.starts_with("get /api/me -\n"), "{seen}");
+    assert!(!seen.contains("origin: "), "{seen}");
+
+    // A browser loading a proxied path reaches the server, not the page.
+    let (status, _, seen) = raw_exchange(
+        addr,
+        &format!("GET /api/docs HTTP/1.1\r\nAccept: {BROWSER}\r\n"),
+        "",
+    );
+    assert!(status.contains("302"), "{status}");
+    assert!(lower(&seen).starts_with("get /api/docs -\n"), "{seen}");
+
+    // The longest prefix answers; a server that cannot be reached is 502.
+    let (status, _, _) = raw_exchange(addr, "GET /api/v2/items HTTP/1.1\r\n", "");
+    assert!(status.contains("502"), "{status}");
+
+    // Another page's request is refused before it reaches the server.
+    let (status, _, _) = raw_exchange(
+        addr,
+        "POST /api/items HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n",
+        "",
+    );
+    assert!(status.contains("403"), "{status}");
+
+    // The page, the web host's files and the other paths stay as they were.
+    let (_, _, body) = raw_exchange(
+        addr,
+        &format!("GET / HTTP/1.1\r\nAccept: {BROWSER}\r\n"),
+        "",
+    );
+    assert_eq!(body, "<p>page</p>");
+    let (_, _, body) = raw_exchange(addr, "GET /nsh.js HTTP/1.1\r\n", "");
+    assert_eq!(body, "js");
+    for path in ["/apify", "/no-scheme/x", "/other"] {
+        let (status, _, _) = raw_exchange(addr, &format!("GET {path} HTTP/1.1\r\n"), "");
+        assert!(status.contains("404"), "{path}: {status}");
+    }
+    drop(server);
+}
+
+/// A request the proxied server has not answered yet does not hold the dev
+/// server's end: a development session starts again while one is pending.
+#[test]
+fn a_request_its_server_has_not_answered_does_not_hold_the_server() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let (accepted, at) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = silent.accept().unwrap();
+        let _ = accepted.send(());
+        // It never answers while the test lasts.
+        std::thread::sleep(TIMEOUT * 2);
+        drop(stream);
+    });
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    let addr = server.local_addr();
+    server.serve_proxy([("/slow".to_owned(), format!("http://{silent_addr}"))]);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(stream, "GET /slow HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    // The dev server has asked its server, which does not answer.
+    at.recv_timeout(TIMEOUT).unwrap();
+    let (dropped, gone) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(server);
+        let _ = dropped.send(());
+    });
+    assert!(
+        gone.recv_timeout(TIMEOUT).is_ok(),
+        "the dev server waited for the request"
+    );
 }

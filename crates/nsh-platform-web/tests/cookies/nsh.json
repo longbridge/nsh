@@ -1,0 +1,5 @@
+{
+  "name": "Web Cookies",
+  "id": "com.example.web-cookies",
+  "web": { "proxy": { "/api": "http://127.0.0.1:47790" } }
+}

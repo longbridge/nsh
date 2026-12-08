@@ -106,6 +106,9 @@ pub(crate) struct HostFlags {
     /// The code signing identity the macOS host is signed with (`--sign`,
     /// as `nsh package` takes it); `None`: the host as built, signed ad hoc.
     pub(crate) sign: Option<String>,
+    /// The paths `--proxy` forwards and where, as `nsh.json` `web.proxy`
+    /// names the rest.
+    pub(crate) proxy: Vec<(String, String)>,
 }
 
 /// The host window's own options: the desktop hosts take the size
@@ -215,6 +218,7 @@ pub(crate) fn run(
         fps,
         points_per_cell,
         sign,
+        proxy,
     } = flags;
     if points_per_cell.is_some() && target != Target::Tui {
         bail!("--points-per-cell needs --target tui");
@@ -262,18 +266,27 @@ pub(crate) fn run(
                 fps,
                 points_per_cell,
                 sign: None,
+                proxy: proxy.clone(),
             },
             &work,
         );
     }
     if crate::rust_app::is_root(entry) {
-        return run_rust_app(entry, listen, target, device, &work, sign.as_deref());
+        return run_rust_app(
+            entry,
+            listen,
+            target,
+            device,
+            &work,
+            sign.as_deref(),
+            &proxy,
+        );
     }
     if target == Target::Android {
-        return run_android(entry, listen, release, limits, &work, trace, device);
+        return run_android(entry, listen, release, limits, &proxy, &work, trace, device);
     }
     if target == Target::Web {
-        return run_web(entry, listen, release, limits);
+        return run_web(entry, listen, release, limits, &proxy);
     }
     // The host a previous session left running would connect to this one
     // until it is replaced.
@@ -293,7 +306,7 @@ pub(crate) fn run(
         | Target::Tui => None,
     };
     // The host it starts connects by itself: no addresses to show.
-    let session = DevSession::start(entry, listen, release, limits, None)?;
+    let session = DevSession::start(entry, listen, release, limits, None, &proxy)?;
     let host = crate::runtime::file(target.platform(), false)?;
     let mut args = vec!["--dev-server".to_owned(), session.local_url()];
     if trace {
@@ -416,10 +429,11 @@ fn run_web(
     listen: crate::dev::Listen,
     release: bool,
     limits: Option<HostLimits>,
+    proxy: &[(String, String)],
 ) -> anyhow::Result<()> {
     // Built first in a checkout: the session serves the runtime it finds.
     crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-    let session = DevSession::start(entry, listen, release, limits, None)?;
+    let session = DevSession::start(entry, listen, release, limits, None, proxy)?;
     session.print_web_url();
     session.watch(|| Ok(false))
 }
@@ -480,6 +494,7 @@ fn run_rust_app(
     device: Option<&str>,
     work: &Path,
     sign: Option<&str>,
+    proxy: &[(String, String)],
 ) -> anyhow::Result<()> {
     let app =
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
@@ -624,7 +639,7 @@ fn run_rust_app(
         }
         Target::Web => {
             crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-            let session = DevSession::start(&entry, listen, false, None, None)?;
+            let session = DevSession::start(&entry, listen, false, None, None, proxy)?;
             session.print_web_url();
             session.watch(|| Ok(false))
         }
@@ -714,6 +729,7 @@ fn run_tui(
         fps,
         points_per_cell,
         sign: _,
+        proxy,
     } = flags;
     let config = crate::package::read_config(entry)?;
     let cells = points_per_cell
@@ -724,7 +740,7 @@ fn run_tui(
     fs::create_dir_all(work)?;
     let path = work.join("tui.log");
     let building = ui::Step::start(format!("building {}", ui::path(entry)));
-    let session = DevSession::start(entry, listen, release, limits, None)?;
+    let session = DevSession::start(entry, listen, release, limits, None, &proxy)?;
     building.finish();
     // A Rust root also uses the development host, which receives the Root event.
     let host = crate::runtime::test_host(Platform::Tui)?;
@@ -890,11 +906,16 @@ impl Drop for KillOnClose {
 /// Starts a dev session, builds and installs the Android dev host (when
 /// it changed) on `device` ([`crate::android::device`]), forwards the dev
 /// server port to the device and starts the host.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flags of `nsh run --target android`, one each"
+)]
 fn run_android(
     entry: &Path,
     listen: crate::dev::Listen,
     release: bool,
     limits: Option<HostLimits>,
+    proxy: &[(String, String)],
     work: &Path,
     trace: bool,
     device: Option<&str>,
@@ -911,7 +932,7 @@ fn run_android(
     let serial = android::device(&sdk, device)?;
     // As on iOS: the host of a previous session must not connect first.
     let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
-    let session = DevSession::start(entry, listen, release, limits, app_id.as_deref())?;
+    let session = DevSession::start(entry, listen, release, limits, app_id.as_deref(), proxy)?;
     let abis = android::dev_abis(&sdk, &serial)?;
     let runtime = crate::runtime::android(true, &abis)?;
     install_android_host(

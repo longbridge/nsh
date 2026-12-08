@@ -31,6 +31,6 @@ pub use crate::{
 };
 #[cfg(feature = "server")]
 pub use crate::{
-    server::{AppInfo, ClientEvent, ClientLog, DevServer},
+    server::{AppInfo, ClientEvent, ClientLog, DevServer, proxy_origin},
     site::SiteServer,
 };

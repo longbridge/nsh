@@ -81,13 +81,16 @@ impl Listen {
 impl DevSession {
     /// Starts the server and publishes the first build (or its error).
     /// Hosts run the app with `limits` as an embedding app that sets them
-    /// would (`--limits`), or with none, as an app on its own.
+    /// would (`--limits`), or with none, as an app on its own. The paths
+    /// `proxy` names (`--proxy`) go to their servers, as `nsh.json`
+    /// `web.proxy`'s.
     pub(crate) fn start(
         entry: &Path,
         listen: Listen,
         release: bool,
         limits: Option<nsh_core::js::HostLimits>,
         app_id: Option<&str>,
+        proxy: &[(String, String)],
     ) -> anyhow::Result<DevSession> {
         let entry = dunce::canonicalize(entry)
             .with_context(|| format!("entry not found: {}", entry.display()))?;
@@ -108,6 +111,8 @@ impl DevSession {
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
         server.install_commands(install_commands(&app_dir));
         server.set_limits(limits.map(|l| l.to_string()));
+        // The paths `nsh.json` `web.proxy` and `--proxy` send to servers.
+        server.serve_proxy(crate::package::proxy(&entry, proxy));
         // `nsh test --attach` drives the hosts that take its steps, from this
         // machine, with the token only this user reads.
         let attach = match crate::dev_port::AttachFile::new(server.local_addr().port()) {
@@ -955,6 +960,8 @@ fn lan_ips() -> Vec<Ipv4Addr> {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use ureq::Agent;
+
     use super::Listen;
 
     fn on_network(port: u16) -> Listen {
@@ -989,9 +996,108 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let entry = dir.join("App.tsx");
         std::fs::write(&entry, "export default function App() { return null; }\n").unwrap();
-        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
+        let session =
+            super::DevSession::start(&entry, on_network(0), false, None, None, &[]).unwrap();
         let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
         assert_eq!(session.loopback_url(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The page of `nsh run --target web` and `nsh dev` is not at the app's
+    /// own origin: `nsh.json` `web.proxy` says where its requests for the
+    /// app's own server go.
+    #[test]
+    fn a_development_session_forwards_the_paths_nsh_json_proxies() {
+        let backend = crate::test_host::backend();
+        let dir = std::env::temp_dir().join(format!("nsh-dev-proxy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "export default function App() { return null; }\n").unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            format!(r#"{{ "web": {{ "proxy": {{ "/api": "{backend}" }} }} }}"#),
+        )
+        .unwrap();
+        let session =
+            super::DevSession::start(&entry, super::Listen::new(0, false), false, None, None, &[])
+                .unwrap();
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent
+            .get(&format!("http://{}/api/ping", session.server.local_addr()))
+            .call()
+            .unwrap();
+        let seen = response
+            .body_mut()
+            .read_to_string()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(seen.starts_with("get /api/ping http/1.1\r\n"), "{seen}");
+        assert!(
+            seen.contains(&format!("host: {}\r\n", &backend["http://".len()..])),
+            "{seen}"
+        );
+        drop(session);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--proxy` names the server of a prefix in place of `nsh.json`'s, and
+    /// adds a prefix of its own; the other entries stay.
+    #[test]
+    fn a_proxy_flag_replaces_and_adds_nsh_json_proxies() {
+        let (config, flag, added) = (
+            crate::test_host::backend(),
+            crate::test_host::backend(),
+            crate::test_host::backend(),
+        );
+        let dir = std::env::temp_dir().join(format!("nsh-dev-proxy-flag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "export default function App() { return null; }\n").unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            format!(r#"{{ "web": {{ "proxy": {{ "/api": "{config}", "/auth": "{config}" }} }} }}"#),
+        )
+        .unwrap();
+        let session = super::DevSession::start(
+            &entry,
+            super::Listen::new(0, false),
+            false,
+            None,
+            None,
+            &[
+                ("/api".to_owned(), flag.clone()),
+                ("/media".to_owned(), added.clone()),
+            ],
+        )
+        .unwrap();
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let reaches = |path: &str, server: &str| {
+            let mut response = agent
+                .get(&format!("http://{}/{path}", session.server.local_addr()))
+                .call()
+                .unwrap();
+            let seen = response
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(
+                seen.contains(&format!("host: {server}\r\n")),
+                "{path}: {seen}"
+            );
+        };
+        reaches("api/ping", &flag["http://".len()..]);
+        reaches("auth/ping", &config["http://".len()..]);
+        reaches("media/x", &added["http://".len()..]);
+        drop(session);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1367,9 +1473,15 @@ mod tests {
                 mount(() => <Text>{label}</Text>);\n";
             std::fs::write(&entry, initial_app).unwrap();
 
-            let session =
-                super::DevSession::start(&entry, super::Listen::new(0, false), release, None, None)
-                    .unwrap();
+            let session = super::DevSession::start(
+                &entry,
+                super::Listen::new(0, false),
+                release,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
             assert!(!session.build_failed.get());
 
             let modified = |path: std::path::PathBuf| {

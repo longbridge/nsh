@@ -1,24 +1,29 @@
 use std::{
+    cmp::Reverse,
+    fmt::Display,
     io,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    thread,
     time::Duration,
 };
 
 use axum::{
     Router,
+    body::Body,
     extract::{
         ConnectInfo, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use tokio::sync::broadcast;
+use ureq::{Agent, Error};
 
 use crate::protocol::{
     ATTACH_PATH, AttachHost, AttachReply, AttachRequest, BundleFormat, ClientMessage, FetchReply,
@@ -196,6 +201,12 @@ struct Shared {
     test_environment: Mutex<crate::protocol::TestEnvironment>,
     /// What answers a test session's app's requests.
     test_network: Mutex<Option<Arc<dyn TestNetwork>>>,
+    /// The servers paths are forwarded to ([`DevServer::serve_proxy`]),
+    /// the longest prefix first.
+    proxy: Mutex<Vec<Proxied>>,
+    /// Sends them there: reached directly whatever `ALL_PROXY` says, and
+    /// their redirects are the browser's to follow.
+    proxy_agent: Agent,
 }
 
 /// What cancels the test's answers to requests, by id.
@@ -271,6 +282,15 @@ impl DevServer {
             test_trace: AtomicBool::new(false),
             test_environment: Mutex::default(),
             test_network: Mutex::new(None),
+            proxy: Mutex::default(),
+            proxy_agent: Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                // As `fetch`: a server that cannot be connected to gives up.
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .build()
+                .into(),
         });
         let listener = runtime.block_on(tokio::net::TcpListener::bind(addr))?;
         let addr = listener.local_addr()?;
@@ -325,6 +345,38 @@ impl DevServer {
         let mut web = self.shared.web.lock().expect("web lock");
         web.insert(String::new(), page.into());
         web.extend(files.into_iter().map(|(path, bytes)| (path, bytes.into())));
+    }
+
+    /// Forwards a request whose path is a `prefix` or lies under it
+    /// (`/api`, `/api/items`) to that prefix's server (`http://127.0.0.1:3000`):
+    /// the page is not at the app's own origin, so its requests for the
+    /// app's own server need a way there. Method, path, query, headers and
+    /// body go on, and status, headers and body come back, `Set-Cookie` and
+    /// `Location` included; redirects are not followed. `Host` is the
+    /// server's and a request's `Origin` becomes its origin, so a server
+    /// that checks `Origin` on writes sees its own. A request of another
+    /// page (an `Origin` that is not the dev server's own) is refused
+    /// (`403`), and a server that cannot be reached is `502`. The page, the
+    /// web host's files and the server's own paths keep theirs, and the
+    /// longest prefix wins. An entry that is not a path starting with `/`
+    /// and an `http://` or `https://` address with nothing after its host
+    /// is warned of and left out.
+    pub fn serve_proxy(&self, proxy: impl IntoIterator<Item = (String, String)>) {
+        let mut targets: Vec<Proxied> = proxy
+            .into_iter()
+            .filter_map(|(prefix, server)| {
+                let origin = proxy_origin(&server).filter(|_| prefix.starts_with('/'));
+                if origin.is_none() {
+                    log::warn!(
+                        "dev server: web.proxy `{prefix}` → `{server}` is not a path starting with `/` and an http:// or https:// address; ignored"
+                    );
+                }
+                origin.map(|origin| Proxied { prefix, origin })
+            })
+            .collect();
+        // The longest first, so the most specific prefix answers.
+        targets.sort_by_key(|target| Reverse(target.prefix.len()));
+        *self.shared.proxy.lock().expect("proxy lock") = targets;
     }
 
     /// Whether [`DevServer::serve_web`] was called: browsers can open the
@@ -734,20 +786,31 @@ fn is_media(path: &std::path::Path) -> bool {
 
 /// The web host's page and runtime ([`DevServer::serve_web`]); never
 /// cached, as they change with the runtime. A browser loading one of the
-/// app's own paths gets the page ([`wants_page`]).
+/// app's own paths gets the page ([`wants_page`]). A path no file answers
+/// that [`DevServer::serve_proxy`] names goes to its server instead.
 async fn web_file(
     State(shared): State<Arc<Shared>>,
     method: Method,
     headers: HeaderMap,
     uri: Uri,
+    body: Body,
 ) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path == "index.html" { "" } else { path };
+    let target = shared
+        .proxy
+        .lock()
+        .expect("proxy lock")
+        .iter()
+        .find(|proxied| proxied.covers(uri.path()))
+        .cloned();
     let bytes = {
         let web = shared.web.lock().expect("web lock");
         match web.get(path) {
             Some(bytes) => Some((path, bytes.clone())),
-            None if wants_page(&method, &uri, &headers) => web.get("").map(|b| ("", b.clone())),
+            None if target.is_none() && wants_page(&method, &uri, &headers) => {
+                web.get("").map(|b| ("", b.clone()))
+            }
             None => None,
         }
     };
@@ -766,8 +829,183 @@ async fn web_file(
             )
                 .into_response()
         }
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => match target {
+            Some(target) => {
+                proxy(
+                    shared.proxy_agent.clone(),
+                    target,
+                    method,
+                    uri,
+                    headers,
+                    body,
+                )
+                .await
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
     }
+}
+
+/// Forwards a request to `target` ([`DevServer::serve_proxy`]).
+async fn proxy(
+    agent: Agent,
+    target: Proxied,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    if !allowed_origin(header(header::ORIGIN), header(header::HOST)) {
+        log::warn!(
+            "dev server: refused to forward {} for the page at {}",
+            uri.path(),
+            header(header::ORIGIN).unwrap_or_default()
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Whole, like a message to a host: a larger one is refused.
+    let body = match axum::body::to_bytes(body, MAX_MESSAGE_SIZE).await {
+        Ok(body) => body,
+        Err(err) => return (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()).into_response(),
+    };
+    let path = uri.path().to_owned();
+    // A thread of its own, not the runtime's blocking pool: the runtime
+    // waits for that pool's work when it is dropped, and a request to a
+    // server that has not answered yet must not hold the session's end.
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let spawned = thread::Builder::new()
+        .name("nsh-dev-proxy".to_owned())
+        .spawn(move || {
+            let _ = sent.send(forward(
+                &agent,
+                &target,
+                method,
+                uri,
+                headers,
+                body.to_vec(),
+            ));
+        });
+    let not_forwarded = |err: &dyn Display| {
+        log::warn!("dev server: {path} was not forwarded: {err}");
+        (StatusCode::BAD_GATEWAY, err.to_string()).into_response()
+    };
+    if let Err(err) = spawned {
+        return not_forwarded(&err);
+    }
+    match received.await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => not_forwarded(&err),
+        Err(_) => not_forwarded(&"the dev server stopped"),
+    }
+}
+
+/// Sends a request on to `target` and reads its answer, as the dev server
+/// returns it. Blocks.
+fn forward(
+    agent: &Agent,
+    target: &Proxied,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    body: Vec<u8>,
+) -> Result<Response, Error> {
+    end_to_end(&mut headers);
+    // The server's own, so one that checks `Origin` on writes sees its own.
+    headers.remove(header::CONTENT_LENGTH);
+    if let Some(origin) = headers.get_mut(header::ORIGIN) {
+        *origin = HeaderValue::from_str(&target.origin).expect("an origin is a header value");
+    }
+    headers.insert(
+        header::HOST,
+        HeaderValue::from_str(target.host()).expect("a host is a header value"),
+    );
+    let mut url = String::with_capacity(target.origin.len() + uri.path().len() + 8);
+    url.push_str(&target.origin);
+    url.push_str(uri.path());
+    if let Some(query) = uri.query() {
+        url.push('?');
+        url.push_str(query);
+    }
+    let mut request = Request::builder().method(method).uri(url).body(body)?;
+    *request.headers_mut() = headers;
+    let (parts, mut body) = agent.run(request)?.into_parts();
+    let bytes = body
+        .with_config()
+        .limit(MAX_MESSAGE_SIZE as u64)
+        .read_to_vec()?;
+    let mut headers = parts.headers;
+    end_to_end(&mut headers);
+    Ok((parts.status, headers, bytes).into_response())
+}
+
+/// The headers each connection sets for itself: they end with it.
+const HOP_BY_HOP: [HeaderName; 8] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+/// Takes the hop-by-hop headers out of `headers`, and those its
+/// `Connection` header names.
+fn end_to_end(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse().ok())
+        .collect();
+    for name in named.into_iter().chain(HOP_BY_HOP) {
+        headers.remove(name);
+    }
+}
+
+/// A server the dev server forwards paths to ([`DevServer::serve_proxy`]).
+#[derive(Clone)]
+struct Proxied {
+    /// The paths that go to it: this one and those under it.
+    prefix: String,
+    /// Where: `http://127.0.0.1:3000`.
+    origin: String,
+}
+
+impl Proxied {
+    /// Whether `path` is the prefix or lies under it (`/api`, `/api/items`;
+    /// not `/apify`). A prefix ending in `/` (`/api/`, `/`) takes everything
+    /// under it.
+    fn covers(&self, path: &str) -> bool {
+        path.strip_prefix(&self.prefix).is_some_and(|under| {
+            under.is_empty() || under.starts_with('/') || self.prefix.ends_with('/')
+        })
+    }
+
+    /// The server's `Host`.
+    fn host(&self) -> &str {
+        self.origin
+            .split_once("://")
+            .map_or(&self.origin, |(_, host)| host)
+    }
+}
+
+/// The origin `server` names: an `http://` or `https://` address with
+/// nothing after its host (a `/` at most), else `None`: what a server to
+/// forward to has to be.
+pub fn proxy_origin(server: &str) -> Option<String> {
+    let uri = server.parse::<Uri>().ok()?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|scheme| matches!(scheme, "http" | "https"))
+        || !uri.path_and_query().is_none_or(|path| path.as_str() == "/")
+    {
+        return None;
+    }
+    Some(format!("{}://{}", uri.scheme_str()?, uri.authority()?))
 }
 
 /// Whether a request is a browser loading the page at one of the app's own
@@ -1698,5 +1936,39 @@ mod tests {
         assert!(!allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), false));
         assert!(!allowed("fe80::1".parse().unwrap(), false));
         assert!(!allowed(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false));
+    }
+
+    #[test]
+    fn a_proxied_path_is_its_prefix_or_under_it() {
+        use super::{Proxied, proxy_origin};
+        let target = |prefix: &str| Proxied {
+            prefix: prefix.to_owned(),
+            origin: "http://127.0.0.1:3000".to_owned(),
+        };
+        let api = target("/api");
+        for path in ["/api", "/api/", "/api/items", "/api/items/1"] {
+            assert!(api.covers(path), "{path}");
+        }
+        for path in ["", "/apify", "/api-v2", "/items/api", "/api.json"] {
+            assert!(!api.covers(path), "{path}");
+        }
+        // Everything but the page itself.
+        assert!(!target("/").covers(""));
+        assert!(target("/").covers("/anything"));
+        assert_eq!(api.host(), "127.0.0.1:3000");
+        for (server, origin) in [
+            ("http://127.0.0.1:3000", Some("http://127.0.0.1:3000")),
+            ("http://127.0.0.1:3000/", Some("http://127.0.0.1:3000")),
+            ("https://api.example.com", Some("https://api.example.com")),
+            ("http://[::1]:3000", Some("http://[::1]:3000")),
+            ("127.0.0.1:3000", None),
+            ("localhost:3000", None),
+            ("http://", None),
+            ("http://127.0.0.1:3000/api", None),
+            ("http://127.0.0.1:3000?x", None),
+            ("ftp://127.0.0.1", None),
+        ] {
+            assert_eq!(proxy_origin(server).as_deref(), origin, "{server}");
+        }
     }
 }

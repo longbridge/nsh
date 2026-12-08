@@ -308,6 +308,13 @@ jobs:
           ./target/debug/nsh test crates/nsh-platform-web/tests/video --target web
           # A copy across blocks: a blank line between them (#4139).
           ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
+          # `open`'s cookies reach the app's own server through `web.proxy`
+          # (`backend.py`) and stay out of the page's scripts.
+          python3 crates/nsh-platform-web/tests/cookies/backend.py &
+          backend=$!
+          until curl -s -o /dev/null http://127.0.0.1:47790/; do sleep 0.1; done
+          ./target/debug/nsh test crates/nsh-platform-web/tests/cookies --target web
+          kill "$backend"
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web

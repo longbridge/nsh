@@ -81,6 +81,7 @@ pub(crate) fn test(
     display: Option<usize>,
     foreground: bool,
     attach: Option<Option<u16>>,
+    proxy: Vec<(String, String)>,
 ) -> anyhow::Result<ExitCode> {
     if target == Some(crate::run::Target::Android)
         && let Some(id) = crate::package::read_config(entry)?.id
@@ -150,6 +151,7 @@ pub(crate) fn test(
             ("--web-host", web_host.is_some()),
             ("--display", display.is_some()),
             ("--foreground", foreground),
+            ("--proxy", !proxy.is_empty()),
         ];
         if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
             bail!(
@@ -265,6 +267,7 @@ pub(crate) fn test(
                 host,
                 target: host_target,
                 page_host,
+                proxy,
             };
             // A host, or a trace, takes one file at a time.
             let jobs = if run.host.is_some() || trace {
@@ -1394,6 +1397,7 @@ test src/lib.rs - App (line 3) ... ok
             None,
             false,
             None,
+            Vec::new(),
         )
         .err();
         std::fs::remove_dir_all(&dir).unwrap();
