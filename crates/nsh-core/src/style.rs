@@ -2035,12 +2035,16 @@ pub(crate) const OBJECT_STYLE_TYPES: &[StyleType] = &[];
 macro_rules! style_keys {
     ($($key:ident = $name:literal: $group:ident $ts:literal $($doc:literal)?),* $(,)?) => {
         /// The style properties' TypeScript declarations, in order.
-        pub(crate) const STYLE_TYPES: &[StyleType] = &[$(StyleType {
-            name: $name,
-            group: StyleGroup::$group,
-            ts: $ts,
-            doc: style_keys!(@doc $($doc)?),
-        }),*];
+        pub(crate) const STYLE_TYPES: &[StyleType] = if crate::element::DECLARATIONS {
+            &[$(StyleType {
+                name: $name,
+                group: StyleGroup::$group,
+                ts: $ts,
+                doc: style_keys!(@doc $($doc)?),
+            }),*]
+        } else {
+            &[]
+        };
 
         /// A style property, by its React Native name.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

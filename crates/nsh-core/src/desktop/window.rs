@@ -862,6 +862,9 @@ pub trait WindowBackend: Send + Sync {
 /// window handle and the component around them.
 #[doc(hidden)]
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let mut out = String::new();
