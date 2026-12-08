@@ -525,6 +525,32 @@ fn chat() -> impl IntoElement {
 
 In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold to lay out around, headless ([Testing](./testing-and-trace.md)). On the iPhone Duo simulator, Xcode's Device Hub folds the device.
 
+## Fold, orientation and device class
+
+Four facts tell a phone from a tablet from a folding device, for layouts that depend on the device and not only on the window's size. `foldState()`, `orientation()` and `foldable()` are reactive, read like `windowSize()`; `platform.deviceClass` is a constant.
+
+```tsx
+import { foldState, orientation, foldable, platform } from "nsh";
+
+// A folding device opened flat on its large display, held sideways.
+const spread = () => foldState() === "open" && orientation() === "landscape";
+```
+
+| Value | Description |
+|---|---|
+| `foldState()` | How far a folding display is open: `"folded"` (the outer display is in use), `"halfOpen"`, `"open"`, or `"none"` where the display does not fold or the platform reports no fold. |
+| `orientation()` | The way the interface is turned, as the system reports it: `"portrait"`, `"landscape"`, or `"unknown"` where the platform reports none (desktops, browsers). Never worked out from the window's size. |
+| `foldable()` | Whether the device has a folding display. Only `true` is reliable: `false` also means the platform cannot tell. It turns `true` once the platform learns of a fold and stays so. |
+| `platform.deviceClass` | `"pad"` for a tablet, else `"phone"`; always `"phone"` on desktops, in browsers and in terminals. |
+
+How each platform reports them:
+
+- **iOS.** `foldState()` follows `UIHinge.status` (iOS 27.1 and later: closed is `"folded"`, partly open `"halfOpen"`, fully open `"open"`; an unknown status, no hinge, or an earlier iOS is `"none"`). `foldable()` becomes `true` when a hinge first reports (iOS 27.1 and later), `false` before. `orientation()` is the window scene's interface orientation (`effectiveGeometry` from iOS 26, `interfaceOrientation` before), `"unknown"` while the view has no scene. `platform.deviceClass` is `"pad"` in the iPad idiom (Mac Catalyst's iPad idiom included).
+- **Android.** `foldState()` follows the window manager's folding feature (Window Extensions, the interface Jetpack's `androidx.window` wraps; `"open"` is flat, `"halfOpen"` is half opened). The feature exists only while the window crosses the fold, so a closed outer display reads `"none"`, as a phone does, and `"folded"` is never reported. NSH reads it by reflection and needs no AndroidX; apps packaged by `nsh package` and the SDK's AAR name the system library in their manifests (`androidx.window.extensions` and `androidx.window.sidecar`, `android:required="false"`). A host that embeds NSH without the AAR's manifest entries gets `"none"`. `foldable()` is `true` when the device has a hinge angle sensor (`FEATURE_SENSOR_HINGE_ANGLE`, API 30) or a folding feature was seen. `orientation()` is `Configuration.orientation`, `"unknown"` for the square configuration. `platform.deviceClass` is an estimate, not a device type the system reports: `"pad"` when the shorter side of the largest window the display allows is at least 600dp, and the device is not `foldable()` and not a TV. An Android foldable is therefore `"phone"` whatever its display; lay it out by `foldState()` and `orientation()`.
+- **Other platforms.** `"none"`, `"unknown"`, `false` and `"phone"`.
+
+In tests, `open(entry, { foldState, orientation, foldable, deviceClass })` of `nsh/test` sets them, and `app.setFoldState(state)` and `app.setOrientation(orientation)` change them while the app runs, headless ([Testing](./testing-and-trace.md)). Unset, a headless app reads the defaults above.
+
 ## The platform
 
 `os()`, `os_version()`, `idiom()`, `is_desktop()` and `is_catalyst()` in Rust, and the `platform` constant from `nsh` in TSX, describe where the app runs. They stay the same while the app runs.
@@ -534,7 +560,8 @@ In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold 
 | `os()` | `platform.os` | `Os::Ios`, `Os::Android`, `Os::MacOs`, `Os::Windows`, `Os::Linux` or `Os::Web` (`os().name()` is TSX's string). Mac Catalyst is iOS. |
 | `os_version()` | `platform.version` | Major and minor; on Android the API level and 0. |
 | `idiom()` | `platform.idiom` | `Idiom::Phone`, `Pad`, `Mac`, `Tv`, `Desktop` or `Terminal`; `Terminal` in a terminal, else `Desktop` exactly where `is_desktop()` holds. |
-| `is_desktop()` | `platform.desktop` | macOS, Windows or Linux, a desktop browser or a terminal ([Desktop and mobile](./platform-specific.md#desktop-and-mobile)). |
+| `is_desktop()` | `platform.deviceClass` | `"pad"` for a tablet, else `"phone"`: the iPad idiom on iOS, an estimate on Android (see [Fold, orientation and device class](#fold-orientation-and-device-class)), `"phone"` elsewhere. |
+| `platform.desktop` | macOS, Windows or Linux, a desktop browser or a terminal ([Desktop and mobile](./platform-specific.md#desktop-and-mobile)). |
 | `is_catalyst()` | `platform.catalyst` | Mac Catalyst, in either of its idioms. |
 
 TSX's `platform` in full:

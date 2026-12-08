@@ -820,6 +820,11 @@ impl Session {
                 reserved_regions: nsh_core::platform::ReservedRegions::new(
                     launch.reserved_regions.iter().flatten().copied(),
                 ),
+                fold_state: launch.fold_state.unwrap_or_default(),
+                orientation: launch.orientation.unwrap_or_default(),
+                foldable: launch.foldable.unwrap_or(false)
+                    || launch.fold_state.is_some_and(|s| s != Default::default()),
+                device_class: launch.device_class,
                 color_scheme: launch.color_scheme.unwrap_or_default().into(),
                 locale: locale.unwrap_or(Locale::EN_US),
                 // The locale's (it alone as the languages, its region's
@@ -1133,6 +1138,16 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
         return unsupported(
             "reservedRegions",
             "the device reports the regions it reserves: run the test without --target",
+        );
+    }
+    if launch.fold_state.is_some()
+        || launch.orientation.is_some()
+        || launch.foldable.is_some()
+        || launch.device_class.is_some()
+    {
+        return unsupported(
+            "foldState, orientation, foldable and deviceClass",
+            "the device reports what it is: run the test without --target",
         );
     }
     let Some(target) = target else {
@@ -1550,6 +1565,10 @@ mod tests {
             height: None,
             safe_area: None,
             reserved_regions: None,
+            fold_state: None,
+            orientation: None,
+            foldable: None,
+            device_class: None,
             clipboard: None,
             color_scheme: None,
             locale: None,

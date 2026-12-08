@@ -513,6 +513,32 @@ fn chat() -> impl IntoElement {
 
 在测试中，`nsh/test` 的 `open(entry, { reservedRegions })` 可以在无头运行时给应用一条折痕，用来检查布局（[测试](./testing-and-trace.md)）。在 iPhone Duo 模拟器上，用 Xcode 的 Device Hub 折叠设备。
 
+## 折叠、方向与设备类别
+
+四个事实用来区分手机、平板和折叠设备，适合布局取决于设备本身、而不只是窗口尺寸的场景。`foldState()`、`orientation()` 和 `foldable()` 是响应式的，用法与 `windowSize()` 相同；`platform.deviceClass` 是常量。
+
+```tsx
+import { foldState, orientation, foldable, platform } from "nsh";
+
+// 折叠设备在大屏上完全展开、并且横持。
+const spread = () => foldState() === "open" && orientation() === "landscape";
+```
+
+| 值 | 说明 |
+|---|---|
+| `foldState()` | 折叠屏打开到什么程度：`"folded"`（正在使用外屏）、`"halfOpen"`、`"open"`；屏幕不折叠或平台不报告折叠时为 `"none"`。 |
+| `orientation()` | 界面朝向，取自系统的报告：`"portrait"`、`"landscape"`；平台不报告时（桌面、浏览器）为 `"unknown"`。从不根据窗口尺寸推算。 |
+| `foldable()` | 设备是否有折叠屏。只有 `true` 可靠：`false` 也可能表示平台无法判断。平台得知存在折叠后变为 `true`，之后保持不变。 |
+| `platform.deviceClass` | 平板为 `"pad"`，否则为 `"phone"`；桌面、浏览器和终端上始终是 `"phone"`。 |
+
+各平台如何报告：
+
+- **iOS。** `foldState()` 跟随 `UIHinge.status`（iOS 27.1 及以后：closed 为 `"folded"`，partlyOpen 为 `"halfOpen"`，fullyOpen 为 `"open"`；状态未知、没有铰链或更早的 iOS 为 `"none"`）。铰链第一次上报时 `foldable()` 变为 `true`（iOS 27.1 及以后），此前为 `false`。`orientation()` 是窗口所在 scene 的界面朝向（iOS 26 起用 `effectiveGeometry`，之前用 `interfaceOrientation`），视图尚无 scene 时为 `"unknown"`。`platform.deviceClass` 在 iPad 界面风格下为 `"pad"`（包括 Mac Catalyst 的 iPad 界面风格）。
+- **Android。** `foldState()` 跟随窗口管理器的折叠特征（Window Extensions，即 Jetpack `androidx.window` 所封装的接口；`"open"` 对应平放，`"halfOpen"` 对应半开）。只有窗口跨过折痕时才有这个特征，所以合上的外屏读到 `"none"`，与普通手机相同，也不会报告 `"folded"`。NSH 通过反射读取，不依赖 AndroidX；`nsh package` 打出的应用和 SDK 的 AAR 会在清单里声明这个系统库（`androidx.window.extensions` 与 `androidx.window.sidecar`，`android:required="false"`）。不带 AAR 清单项就嵌入 NSH 的宿主读到 `"none"`。设备有铰链角度传感器（`FEATURE_SENSOR_HINGE_ANGLE`，API 30）或见过折叠特征时，`foldable()` 为 `true`。`orientation()` 是 `Configuration.orientation`，方形配置为 `"unknown"`。`platform.deviceClass` 是估计值，不是系统报告的设备类型：显示屏允许的最大窗口的较短边不小于 600dp，且设备不是 `foldable()`、也不是电视时为 `"pad"`。因此 Android 折叠屏不论屏幕多大都是 `"phone"`；请按 `foldState()` 和 `orientation()` 布局。
+- **其他平台。** `"none"`、`"unknown"`、`false` 和 `"phone"`。
+
+在测试中，`nsh/test` 的 `open(entry, { foldState, orientation, foldable, deviceClass })` 可以设置它们，`app.setFoldState(state)` 和 `app.setOrientation(orientation)` 可以在应用运行时改变它们，都是无头运行（[测试](./testing-and-trace.md)）。不设置时，无头应用读到上面的默认值。
+
 ## 平台
 
 Rust 中的 `os()`、`os_version()`、`idiom()`、`is_desktop()` 和 `is_catalyst()`，以及 TSX 中 `nsh` 的常量 `platform`，描述应用运行的平台。它们在应用运行期间保持不变。
@@ -522,7 +548,8 @@ Rust 中的 `os()`、`os_version()`、`idiom()`、`is_desktop()` 和 `is_catalys
 | `os()` | `platform.os` | `Os::Ios`、`Os::Android`、`Os::MacOs`、`Os::Windows`、`Os::Linux` 或 `Os::Web`（`os().name()` 即 TSX 的字符串）。Mac Catalyst 为 iOS。 |
 | `os_version()` | `platform.version` | 主版本号和次版本号；Android 上为 API 级别和 0。 |
 | `idiom()` | `platform.idiom` | `Idiom::Phone`、`Pad`、`Mac`、`Tv`、`Desktop` 或 `Terminal`；在终端中为 `Terminal`，否则 `is_desktop()` 成立时恰好是 `Desktop`。 |
-| `is_desktop()` | `platform.desktop` | macOS、Windows 或 Linux、桌面浏览器或终端（[桌面与移动端](./platform-specific.md#桌面与移动端)）。 |
+| `is_desktop()` | `platform.deviceClass` | 平板为 `"pad"`，否则为 `"phone"`：iOS 上取 iPad 界面风格，Android 上是估计值（见[折叠、方向与设备类别](#折叠方向与设备类别)），其他平台为 `"phone"`。 |
+| `platform.desktop` | macOS、Windows 或 Linux、桌面浏览器或终端（[桌面与移动端](./platform-specific.md#桌面与移动端)）。 |
 | `is_catalyst()` | `platform.catalyst` | Mac Catalyst，无论哪种界面风格。 |
 
 TSX 的 `platform` 完整成员：

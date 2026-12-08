@@ -67,6 +67,23 @@ test("the reserved regions change while the app runs", async () => {
   expect(app.shows("Reserved: none")).toBe(true);
 });
 
+test("the device facts are what open asks for and follow the device", async () => {
+  const plain = await open("./App.tsx");
+  expect(plain.shows("Device: phone none unknown false")).toBe(true);
+  const app = await open("./App.tsx", { deviceClass: "pad", orientation: "landscape", foldState: "open" });
+  // A fold seen makes the device foldable.
+  expect(app.shows("Device: pad open landscape true")).toBe(true);
+  await app.setFoldState("halfOpen");
+  expect(app.shows("Device: pad halfOpen landscape true")).toBe(true);
+  await app.setOrientation("portrait");
+  expect(app.shows("Device: pad halfOpen portrait true")).toBe(true);
+  await app.setFoldState("folded");
+  expect(app.shows("Device: pad folded portrait true")).toBe(true);
+  await app.setFoldState("none");
+  // Foldable stays once the device showed a fold.
+  expect(app.shows("Device: pad none portrait true")).toBe(true);
+});
+
 test("the regional preferences follow the system's", async () => {
   const app = await open("./App.tsx", { locale: "en_GB", localeSettings: { firstDayOfWeek: 7 } });
   expect(app.shows("Regional: h23 7 uk celsius")).toBe(true);

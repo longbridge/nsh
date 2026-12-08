@@ -9,7 +9,7 @@ use nsh_core::{
     AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
-    platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
+    platform::{ColorScheme, FoldState, Lifecycle, Orientation, ReservedRegion, ReservedRegions},
 };
 use nsh_dev::protocol::{ClockChange, TestStep};
 use serde_json::Value;
@@ -118,6 +118,16 @@ pub(crate) trait Driver: Send {
     fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
         let _ = regions;
         Err(headless_only("setReservedRegions"))
+    }
+    /// The display folds or opens to `state` (`foldState()`).
+    fn set_fold_state(&mut self, state: FoldState) -> Result<(), String> {
+        let _ = state;
+        Err(headless_only("setFoldState"))
+    }
+    /// The interface turns to `orientation` (`orientation()`).
+    fn set_orientation(&mut self, orientation: Orientation) -> Result<(), String> {
+        let _ = orientation;
+        Err(headless_only("setOrientation"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -375,6 +385,17 @@ impl Driver for Headless {
         let what = format!("setReservedRegions({} regions)", regions.len());
         self.set_environment(&what, |e| {
             e.reserved_regions = ReservedRegions::new(regions)
+        })
+    }
+    fn set_fold_state(&mut self, state: FoldState) -> Result<(), String> {
+        self.set_environment(&format!("setFoldState({})", state.name()), |e| {
+            e.fold_state = state;
+            e.foldable |= state != FoldState::None;
+        })
+    }
+    fn set_orientation(&mut self, orientation: Orientation) -> Result<(), String> {
+        self.set_environment(&format!("setOrientation({})", orientation.name()), |e| {
+            e.orientation = orientation;
         })
     }
     fn reopen(&mut self) -> Result<(), String> {

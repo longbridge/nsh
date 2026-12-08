@@ -178,6 +178,10 @@ options as the test gives them: one the target's platform cannot honor makes `op
 | `width`, `height` | 390, 844 | The viewport in points: headless, the desktops' window, the web's page. On iOS and Android the app fills the device's screen. |
 | `safeArea` | 0 | The safe area insets in points: `{ top: 47, bottom: 34 }`. |
 | `reservedRegions` | none | The regions the device reserves (`reservedRegions()`), a fold to lay out around: `[{ kind: "division", bounds: { origin: { x: 460, y: 0 }, size: { width: 31, height: 669 } } }]`. Headless only: with `--target` the device reports its own, and giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`. |
+| `foldState` | `"none"` | How far a folding display is open (`foldState()`): `"folded"`, `"halfOpen"`, `"open"`. A fold makes the device `foldable()`. Headless only, as `reservedRegions`. |
+| `orientation` | `"unknown"` | The way the interface is turned (`orientation()`): `"portrait"` or `"landscape"`. The window's size does not decide it. Headless only. |
+| `foldable` | `false` | Whether the device has a folding display (`foldable()`). Headless only. |
+| `deviceClass` | `"phone"` | `platform.deviceClass`: `"phone"` or `"pad"`. Headless only. |
 | `clipboard` | empty | The text on the clipboard at the start. |
 | `colorScheme` | `"light"` | The system's appearance: `"light"` or `"dark"` (`colorScheme()`, `dark:` classes). |
 | `locale` | `"en-US"` | The device's locale, a BCP 47 tag (`locale()`, `Intl`'s default). |
@@ -502,6 +506,8 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.setLifecycle(state)` | Moves the app to `"background"`, `"inactive"` or `"active"`, as the system does when the user leaves it, switches to another app or window and comes back (`lifecycle()`). Headless runs only. |
 | `await app.wake()` | Wakes the system from sleep, as when the user opens a laptop's lid: `wakeCount()` counts one more and `lifecycle()` stays as it was. Headless runs only. |
 | `await app.setReservedRegions(regions)` | Replaces the regions the device reserves (`reservedRegions()`) with `regions`, each a `kind` and its `bounds` as `open`'s `reservedRegions` (`[]`: none), as the system reports when a display folds or unfolds. Headless runs only. |
+| `await app.setFoldState(state)` | Makes `state` how far the folding display is open (`foldState()`: `"none"`, `"folded"`, `"halfOpen"`, `"open"`), as the system reports when the device folds or unfolds; a fold makes the device `foldable()` too. Headless runs only. |
+| `await app.setOrientation(orientation)` | Makes `orientation` the way the interface is turned (`orientation()`: `"portrait"`, `"landscape"`, `"unknown"`), as the system reports when the device rotates; the window's size stays (`setViewport` changes it). Headless runs only. |
 | `await app.setNetworkState(state)` | Changes how the device reaches the network as `state` names (`{ kind: "none" }` offline, `{ kind: "cellular", expensive: true }`, `{ cellularData: "restricted" }`; also `constrained`), as the system reports when the route or the user's settings change; what it does not name stays (`network()`). A headless app starts with the kind `"unknown"`, which counts as online. Requests still get their routes (`open`'s `network`). Headless runs only. |
 | `await app.setLocaleSettings(settings)` | Changes the locale settings `settings` names (`{ hourCycle: "h23", timeZone: "Asia/Tokyo" }`; also `languages`, `firstDayOfWeek`, `measurementSystem` and `temperatureUnit`, as `open`'s `localeSettings` takes them), as when the user changes the system's or travels; the others stay (`localeSettings()`). Headless runs only. |
 | `await app.screenshot(path?)` | A picture of the app as a `Uint8Array`: PNG of its window on graphical targets, UTF-8 Cell JSON on `tui`, also saved at `path` on this machine when given (relative to the current directory). Only a real platform draws the app: see [On a real platform](#on-a-real-platform). |
@@ -538,7 +544,7 @@ a test matches the code:
 | `ERR_NSH_TEST_COVERED` | Another view is drawn over the one `press` names and would take a finger there (an overlay over a button, a bar over a row scrolled under it, a selection's edit menu over a view). |
 | `ETIMEDOUT` | `waitFor` or `waitUntil` ran out of time, or the app rendered nothing after `open`. |
 | `ERR_NSH_TEST_NO_BACK` | `back()` found nothing to go back from. |
-| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
+| `ERR_NSH_TEST_UNSUPPORTED` | `open` with `--target` was given an option the target's platform cannot honor: `width` or `height` on iOS and Android, a phone's `platform` on a desktop or the web, a desktop's or the other phone's on iOS or Android, `host.handlers`, `modules`, `url`, `reservedRegions`, `foldState`, `orientation`, `foldable`, `deviceClass`. The message names it. Also `forward()` off `--target web`, and `performance.now()` in a test while an app it opened with `clock` on `--target` is open. |
 
 ```tsx
 await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
@@ -714,7 +720,7 @@ as it was; a text input's own copy and paste use the system's. `host.params` rea
 events, and the URLs the app opens are recorded for `app.openedUrls()` instead of being opened. `host.handlers` runs
 headless, where the test answers the app's calls. `open` checks its options against the target: `width` and
 `height` on iOS and Android, a `platform` of another kind of device (a phone's on a desktop or the web, a desktop's or
-the other phone's on iOS or Android), `host.handlers`, `modules`, `url` and `reservedRegions` reject with `ERR_NSH_TEST_UNSUPPORTED`, so a test runs as it
+the other phone's on iOS or Android), `host.handlers`, `modules`, `url`, `reservedRegions`, `foldState`, `orientation`, `foldable` and `deviceClass` reject with `ERR_NSH_TEST_UNSUPPORTED`, so a test runs as it
 is written or says what it needs. A desktop's `platform` (`"macos"` for a desktop's mouse and keys) runs on every
 desktop target and the web, as that target's platform and always as a desktop: in the browser the page starts in the
 desktop idiom whatever its width, where without a `platform` (or with `"web"`) it measures its idiom as a browser does

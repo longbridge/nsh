@@ -60,9 +60,12 @@ enum Part {
     VerticalSizeClass,
     ReservedRegions,
     InputModality,
+    FoldState,
+    Orientation,
+    Foldable,
 }
 
-const PARTS: usize = 23;
+const PARTS: usize = 26;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -650,6 +653,15 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
             string(cx, next.vertical_size_class().name()),
         ));
     }
+    if changed(&|p| p.fold_state == next.fold_state) {
+        writes.push((Part::FoldState, string(cx, next.fold_state.name())));
+    }
+    if changed(&|p| p.orientation == next.orientation) {
+        writes.push((Part::Orientation, string(cx, next.orientation.name())));
+    }
+    if changed(&|p| p.foldable == next.foldable) {
+        writes.push((Part::Foldable, boolean(next.foldable)));
+    }
     if changed(&|p| p.safe_area == next.safe_area) {
         writes.push((Part::SafeArea, object(cx, &insets(&next.safe_area))));
     }
@@ -1081,6 +1093,7 @@ fn platform(cx: *mut JsContext) -> JsValue {
             (c"os", string(cx, e.os.name())),
             (c"version", string(cx, &os_version(&e))),
             (c"idiom", string(cx, idiom(&e))),
+            (c"deviceClass", string(cx, e.device_class().name())),
             (c"desktop", boolean(e.desktop())),
             (c"catalyst", boolean(e.os.is_catalyst())),
             (c"select", select),
@@ -1138,6 +1151,30 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Ts::value(
             "Vertical space (reactive): UIKit's trait on iOS; elsewhere compact below 600pt of window height, regular at 600pt and above.",
             "Accessor<SizeClass>",
+        ),
+    ),
+    (
+        "foldState",
+        Export::Value(|cx| accessor(cx, Part::FoldState)),
+        Ts::value(
+            "How far a foldable display is open (reactive): `\"folded\"` (the outer\ndisplay is in use), `\"halfOpen\"`, `\"open\"`, or `\"none\"` where the\ndisplay does not fold or the platform reports no fold. iOS 27.1 and\nlater report it from the hinge (iPhone Duo); Android from the window\nmanager's folding feature, which exists only while the window crosses\nthe fold: a closed outer display reads `\"none\"`, as a phone does.",
+            "Accessor<FoldState>",
+        ),
+    ),
+    (
+        "orientation",
+        Export::Value(|cx| accessor(cx, Part::Orientation)),
+        Ts::value(
+            "The way the interface is turned (reactive): the window's, not the\ndevice's. UIKit's interface orientation on iOS, `Configuration.orientation`\non Android; `\"unknown\"` where the platform reports none (desktops,\nbrowsers). Never derived from the window's size.",
+            "Accessor<Orientation>",
+        ),
+    ),
+    (
+        "foldable",
+        Export::Value(|cx| accessor(cx, Part::Foldable)),
+        Ts::value(
+            "Whether the device has a folding display (reactive). Only `true` is\nreliable: `false` also means the platform cannot tell. It turns `true`\nonce the platform learns of a fold (iOS 27.1 and later: when the hinge\nreports; Android: the hinge angle sensor, or a folding feature seen) and\nstays so.",
+            "Accessor<boolean>",
         ),
     ),
     (
@@ -1274,6 +1311,12 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
 pub(crate) const DEVICE_TYPES: &str = r#"/** Space available along one axis of the surface. */
 export type SizeClass = "compact" | "regular";
 
+/** How far a foldable display is open (`foldState()`). */
+export type FoldState = "none" | "folded" | "halfOpen" | "open";
+
+/** The way the interface is turned (`orientation()`). */
+export type Orientation = "portrait" | "landscape" | "unknown";
+
 /** A part of the surface the device reserves (`reservedRegions()`). */
 export interface ReservedRegion {
   /** What it asks of the content in it: `"occlusion"`, something covers it
@@ -1404,6 +1447,13 @@ export interface PlatformInfo {
    * else the idiom the system reports: `"phone"`, `"pad"`, `"tv"`, and
    * `"mac"`, UIKit's Mac idiom under Mac Catalyst (a mobile idiom). */
   readonly idiom: "phone" | "pad" | "mac" | "tv" | "desktop" | "terminal";
+  /** Whether the device is a tablet: `"pad"`, else `"phone"` (also on
+   * desktops, browsers and TVs). iOS: the idiom is `"pad"`. Android: an
+   * estimate, not a device type the system reports: the largest window's
+   * shorter side is at least 600dp and the device has no folding display
+   * (see `foldable()`), so a folded-open Android foldable is a `"phone"`;
+   * decide a foldable's layout from `foldState()` and `orientation()`. */
+  readonly deviceClass: "phone" | "pad";
   /** Desktop behavior applies, NSH's one definition of desktop: macOS,
    * Windows, Linux, browsers in the desktop idiom (a mouse and a wide
    * viewport), and terminals. `desktop={{…}}` props and `select({ desktop })`

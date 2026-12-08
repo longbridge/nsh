@@ -277,6 +277,10 @@ impl Testing {
             height: options.height,
             safe_area: options.safe_area,
             reserved_regions: options.reserved_regions,
+            fold_state: options.fold_state,
+            orientation: options.orientation,
+            foldable: options.foldable,
+            device_class: options.device_class,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
@@ -420,6 +424,18 @@ pub struct OpenOptions {
     /// (none). Headless only: on a device the system reports its own, so
     /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
     pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// How far a folding display is open (`foldState()`; `"none"`). Headless
+    /// only, as `reservedRegions`.
+    pub fold_state: Option<nsh_core::platform::FoldState>,
+    /// The way the interface is turned (`orientation()`; `"unknown"`).
+    /// Headless only.
+    pub orientation: Option<nsh_core::platform::Orientation>,
+    /// Whether the device has a folding display (`foldable()`; `false`).
+    /// Headless only.
+    pub foldable: Option<bool>,
+    /// The kind of handheld (`platform.deviceClass`; `"phone"`). Headless
+    /// only.
+    pub device_class: Option<nsh_core::platform::DeviceClass>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -1780,6 +1796,12 @@ pub(crate) struct Launch {
     pub(crate) safe_area: Option<SafeArea>,
     /// The regions the device reserves (a headless run's only).
     pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
+    /// The device's fold, orientation, foldability and class (a headless
+    /// run's only).
+    pub(crate) fold_state: Option<nsh_core::platform::FoldState>,
+    pub(crate) orientation: Option<nsh_core::platform::Orientation>,
+    pub(crate) foldable: Option<bool>,
+    pub(crate) device_class: Option<nsh_core::platform::DeviceClass>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
@@ -3035,6 +3057,28 @@ impl App {
         regions: Vec<nsh_core::platform::ReservedRegion>,
     ) -> Result<(), JsError> {
         step(&this, move |app| app.set_reserved_regions(regions)).await
+    }
+
+    /// Makes `state` how far the folding display is open (`foldState()`:
+    /// `"none"`, `"folded"`, `"halfOpen"`, `"open"`), as the system reports
+    /// when the device folds or unfolds; a fold seen makes the device
+    /// `foldable()` too. Headless only.
+    pub async fn set_fold_state(
+        this: Instance<Self>,
+        state: nsh_core::platform::FoldState,
+    ) -> Result<(), JsError> {
+        step(&this, move |app| app.set_fold_state(state)).await
+    }
+
+    /// Makes `orientation` the way the interface is turned
+    /// (`orientation()`: `"portrait"`, `"landscape"`, `"unknown"`), as the
+    /// system reports when the device rotates. The window's size stays
+    /// (`setViewport` changes it). Headless only.
+    pub async fn set_orientation(
+        this: Instance<Self>,
+        orientation: nsh_core::platform::Orientation,
+    ) -> Result<(), JsError> {
+        step(&this, move |app| app.set_orientation(orientation)).await
     }
 
     /// The text on the clipboard now, `null` when it holds none.

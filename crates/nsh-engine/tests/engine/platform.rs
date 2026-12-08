@@ -1440,6 +1440,73 @@ mount(() => <Text>{`reserved [${show()}]`}</Text>);
     read("reserved []");
 }
 
+#[test]
+fn fold_state_orientation_and_foldable_reach_js_as_the_platform_reports_them() {
+    use nsh_core::platform::{DeviceClass, FoldState, Orientation};
+    let dir = std::env::temp_dir().join(format!("nsh-fold-orientation-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(
+        &entry,
+        r#"
+import { mount, Text, foldState, orientation, foldable, platform } from "nsh";
+mount(() => <Text>{`${foldState()} ${orientation()} ${foldable()} ${platform.deviceClass}`}</Text>);
+"#,
+    )
+    .unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut environment = Environment {
+        window: Size::new(px(951.0), px(669.0)),
+        os: Os::Ios,
+        ..Default::default()
+    };
+    let config = EngineConfig {
+        viewport: environment.window,
+        environment,
+        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+    };
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let read =
+        |expected: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while let Ok(batch) = rx.recv_deadline(deadline) {
+                if batch.items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text == expected),
+                ) {
+                    return;
+                }
+            }
+            panic!("no text {expected:?}");
+        };
+    // Nothing reported: no fold, no orientation (a wide window says none),
+    // not foldable, a phone.
+    read("none unknown false phone");
+    environment.fold_state = FoldState::HalfOpen;
+    environment.orientation = Orientation::Portrait;
+    environment.foldable = true;
+    engine.control().set_environment(environment);
+    read("halfOpen portrait true phone");
+    environment.fold_state = FoldState::Folded;
+    engine.control().set_environment(environment);
+    read("folded portrait true phone");
+    environment.fold_state = FoldState::Open;
+    environment.orientation = Orientation::Landscape;
+    engine.control().set_environment(environment);
+    read("open landscape true phone");
+    // The device class is the idiom's unless the platform estimates one.
+    environment.idiom = nsh_core::platform::Idiom::Pad;
+    assert_eq!(environment.device_class(), DeviceClass::Pad);
+    environment.device_class = Some(DeviceClass::Phone);
+    assert_eq!(environment.device_class(), DeviceClass::Phone);
+}
+
 const RUST_IN_JS_WINDOWS_APP: &str = r#"import { mount, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { WindowArea } from "test/ui";

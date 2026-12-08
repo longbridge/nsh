@@ -415,6 +415,80 @@ impl SizeClass {
     }
 }
 
+/// How far a foldable display is open (TS: `foldState()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+pub enum FoldState {
+    /// The display does not fold, or the platform does not report a fold.
+    #[default]
+    None,
+    /// Folded shut: the display in use is the outer one.
+    Folded,
+    /// Partly open, as a laptop or a book.
+    #[prop(rename = "halfOpen")]
+    HalfOpen,
+    /// Open as far as the device allows.
+    Open,
+}
+
+impl FoldState {
+    /// The TypeScript value of this state.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Folded => "folded",
+            Self::HalfOpen => "halfOpen",
+            Self::Open => "open",
+        }
+    }
+}
+
+/// The way the interface is turned (TS: `orientation()`): the window's own,
+/// not the device's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+pub enum Orientation {
+    /// The platform reports none (desktops, browsers, a view without a
+    /// scene yet). The window's size says nothing about it.
+    #[default]
+    Unknown,
+    /// The interface is upright.
+    Portrait,
+    /// The interface is turned on its side.
+    Landscape,
+}
+
+impl Orientation {
+    /// The TypeScript value of this orientation.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Portrait => "portrait",
+            Self::Landscape => "landscape",
+        }
+    }
+}
+
+/// The kind of handheld (TS: `platform.deviceClass`): a phone or a tablet.
+/// Where the system reports no such thing, an estimate (see
+/// [`Environment::device_class`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+pub enum DeviceClass {
+    /// A phone, and anything that is not a tablet: desktops, browsers, TVs.
+    #[default]
+    Phone,
+    /// A tablet.
+    Pad,
+}
+
+impl DeviceClass {
+    /// The TypeScript value of this class.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Pad => "pad",
+        }
+    }
+}
+
 /// What the platform knows about the surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Environment {
@@ -424,6 +498,20 @@ pub struct Environment {
     pub horizontal_size_class: Option<SizeClass>,
     /// Native vertical size class (UIKit); `None` derives it from window height.
     pub vertical_size_class: Option<SizeClass>,
+    /// How far a foldable display is open (TS: `foldState()`).
+    pub fold_state: FoldState,
+    /// Whether the device has a folding display (TS: `foldable()`). Only
+    /// `true` is reliable: a platform that cannot tell reports `false`. Once
+    /// `true` it stays so while the app runs.
+    pub foldable: bool,
+    /// The way the interface is turned (TS: `orientation()`), as the
+    /// platform reports it; [`Orientation::Unknown`] where it does not.
+    pub orientation: Orientation,
+    /// The kind of handheld as the platform estimates it (Android: the
+    /// largest window's shorter side is at least 600dp and the device does
+    /// not fold); `None` derives it from the idiom ([`Idiom::Pad`] is a
+    /// tablet, everything else a phone).
+    pub device_class: Option<DeviceClass>,
     /// Insets not covered by system UI (notch, home indicator, title bar).
     pub safe_area: Edges<Points>,
     /// The parts of the surface the device reserves inside the safe area
@@ -618,6 +706,15 @@ impl Environment {
             .unwrap_or_else(|| SizeClass::from_length(self.window.height))
     }
 
+    /// The platform's device class, or the one the idiom gives (TS:
+    /// `platform.deviceClass`).
+    pub fn device_class(&self) -> DeviceClass {
+        self.device_class.unwrap_or(match self.idiom {
+            Idiom::Pad => DeviceClass::Pad,
+            _ => DeviceClass::Phone,
+        })
+    }
+
     /// The platform's name (TS: `platform.name`): [`Environment::platform`]
     /// on a platform built outside NSH (`"miniprogram"`), else the OS's
     /// (`"ios"`, `"web"`, ...).
@@ -652,6 +749,10 @@ impl Default for Environment {
             window: Size::default(),
             horizontal_size_class: None,
             vertical_size_class: None,
+            fold_state: FoldState::None,
+            foldable: false,
+            orientation: Orientation::Unknown,
+            device_class: None,
             safe_area: Edges::default(),
             reserved_regions: ReservedRegions::NONE,
             title_bar: Edges::default(),
