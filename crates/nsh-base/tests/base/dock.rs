@@ -1035,7 +1035,8 @@ fn a_layout_the_app_writes_again_keeps_its_groups() {
     assert_ne!(before, "None");
     // The app writes the layout anew, without ids, resizing the first group.
     app.press("id:write-layout").unwrap();
-    app.wait_for("Layout h([a *b]:300 [*c])").unwrap();
+    // The new size shows the layout was passed again.
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
     assert_eq!(
         group_of_a(&mut app),
         before,
@@ -1049,6 +1050,9 @@ fn a_center_emptied_of_its_last_group_takes_panels_again() {
     app.press("id:remove-all").unwrap();
     app.wait_for("Empty Center").unwrap();
     app.press("id:write-layout").unwrap();
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    // A panel renders once its tab is the active one.
+    app.press("id:tab-b").unwrap();
     app.wait_for("Layout h([a *b]:300 [*c])").unwrap();
     app.press("id:bump-b").unwrap();
     app.wait_for("Count b 1").unwrap();
