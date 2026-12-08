@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -9783,4 +9783,110 @@ test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow l
   assert.equal(smallErr.len, encoder.encode(expectedErr).length + 1);
   assert.equal(smallErr.text, null);
   assert.equal(mem.subarray(1024, 1024 + 10).every((b) => b === 0xaa), true);
+});
+
+test("released style classes leave the sheets bounded as views come and go", () => {
+  const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
+  const savedSheets = CLASSES.sheets, savedSweepAt = CLASSES.sweepAt;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text, i) {
+      this.cssRules.splice(i, 0, { text, style: {}, parentStyleSheet: this });
+      return i;
+    }
+    deleteRule(i) { this.cssRules.splice(i, 1); }
+    replaceSync() {}
+  }
+  // The elements on the page: one view animating out after its deletion.
+  const shown = [];
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = {
+    adoptedStyleSheets: [],
+    head: { append() {} },
+    getElementsByTagName: () => shown,
+  };
+  CLASSES.sheets = {};
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    classPrefix: "nsh-p9-",
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const ruleCount = () => Object.values(CLASSES.sheets).reduce((n, sheet) => n + sheet.cssRules.length, 0);
+  try {
+    let id = 1001;
+    for (let round = 0; round < 40; round++) {
+      // 20 views, each with 16 shared classes no view had before and a
+      // rule of its own (a style animated from JS), as the engine sends
+      // them; then their deletion.
+      const css = [], released = [];
+      for (let v = 0; v < 20; v++) {
+        id += 2;
+        for (let k = 0; k < 16; k++) {
+          const name = `nsh-${(round * 1000 + v * 16 + k).toString(16).padStart(8, "0")}`;
+          css.push(["css", name, `opacity:0.${k};`]);
+          released.push(name);
+        }
+        css.push(["css", `i${id}`, "opacity:0.5;"]);
+        released.push(`i${id}`);
+      }
+      player.apply(css);
+      player.apply([["uncss", ...released]]);
+      // Without releases the sheets grow by 340 rules a round.
+      assert.ok(ruleCount() <= 256 + 340, `round ${round}: ${ruleCount()} rules`);
+    }
+    assert.ok(CLASSES.rules.size < 1000);
+
+    // A deleted view's class stays while an element still shows it, and
+    // goes in a later sweep once none does.
+    player.apply([["css", "i5", "color:red;"]]);
+    const leaving = { classList: ["nsh-v", "nsh-p9-i5"] };
+    shown.push(leaving);
+    player.apply([["uncss", "i5"]]);
+    const filler = [];
+    for (let k = 0; k < 600; k++) filler.push(`nsh-f${k.toString(16).padStart(7, "0")}`);
+    player.apply(filler.map((name) => ["css", name, "color:blue;"]));
+    player.apply([["uncss", ...filler]]);
+    assert.ok(CLASSES.rules.has("nsh-p9-i5"));
+    assert.ok(!CLASSES.rules.has(filler[0]));
+    shown.length = 0;
+    const more = filler.map((name) => name.replace("nsh-f", "nsh-e"));
+    player.apply(more.map((name) => ["css", name, "color:green;"]));
+    player.apply([["uncss", ...more]]);
+    assert.ok(!CLASSES.rules.has("nsh-p9-i5"));
+
+    // A shared class two engines defined stays until both release it.
+    const other = Object.assign(fakePlayer().player, {
+      classPrefix: "nsh-p10-", changedStacks: new Set(), removals: [], endLayoutAnimation() {},
+    });
+    player.apply([["css", "nsh-0badc0de", "color:teal;"]]);
+    other.apply([["css", "nsh-0badc0de", "color:teal;"]]);
+    player.apply([["uncss", "nsh-0badc0de"]]);
+    assert.ok(!CLASSES.unused.has("nsh-0badc0de"));
+    other.apply([["uncss", "nsh-0badc0de"]]);
+    assert.ok(CLASSES.unused.has("nsh-0badc0de"));
+
+    // A class the runtime makes itself stays when the engine releases the
+    // same text.
+    const pinned = cssClass("color:olive;");
+    player.apply([["css", pinned, "color:olive;"]]);
+    player.apply([["uncss", pinned]]);
+    assert.ok(!CLASSES.unused.has(pinned));
+    assert.ok(CLASSES.rules.has(pinned));
+  } finally {
+    for (const name of [...CLASSES.rules.keys()]) {
+      if (CLASSES.rules.get(name)?.parentStyleSheet instanceof Sheet) {
+        CLASSES.rules.delete(name);
+        CLASSES.texts.delete(name);
+        CLASSES.holds.delete(name);
+        CLASSES.unused.delete(name);
+        CLASSES.pinned.delete(name);
+      }
+    }
+    CLASSES.sheets = savedSheets;
+    CLASSES.sweepAt = savedSweepAt;
+    globalThis.document = savedDocument;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
 });

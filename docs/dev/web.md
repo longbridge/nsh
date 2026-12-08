@@ -773,6 +773,12 @@ frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles 
 `i<id>b`, `i<id>t<style>`, …, `nsh-p<player>-` in front), in `<style id="nsh-own">`, which `op_css` replaces in
 place (a sheet of its own: the browser goes over a changed sheet again); deleting the view resets its count.
 
+The sheets stay bounded as views come and go. The engine counts the views that use each shared class; a batch ends
+with `["uncss", …names]` for the own rules of the views it deleted and, once unused shared classes outnumber the used
+ones, for those. `nsh.js` deletes released rules together, now and then (deleting a rule makes the browser go over its
+sheet again), keeping any an element still shows (a view animating out) for a later pass, and never the classes it
+makes itself (`cssClass`). A shared class several players defined goes when the last of their engines releases it.
+
 Measured in headless Chromium against inline styles (2026-10):
 
 | | inline | classes |
