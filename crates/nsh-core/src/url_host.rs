@@ -168,6 +168,16 @@ mod imp {
         }
         #[cfg(not(test))]
         {
+            thread_local! {
+                static WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            if !WARNED.with(|w| w.replace(true)) {
+                log::error!("url_host: host URL parser was not installed before URL parsing");
+            }
+            debug_assert!(
+                false,
+                "url_host: host URL parser was not installed before URL parsing"
+            );
             Err(ParseError("invalid URL".into()))
         }
     }
