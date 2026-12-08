@@ -67980,6 +67980,56 @@ fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
     );
 }
 
+/// A box as tall as its lines keeps them all when rounding its edges to
+/// device pixels takes most of a pixel off it: four lines of 16.725pt
+/// (66.9pt) at y 0.55 are in a box from 1 to 67, 66pt high.
+#[test]
+fn a_box_as_tall_as_its_lines_keeps_them_when_rounded_shorter() {
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            class_op(3, "self-start mt-[0.55px] text-base leading-[16.725px]"),
+            Op::CreateText {
+                id: 4,
+                text: "One\nTwo\nThree\nFour".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let (max_lines, height) = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::Text {
+                id: 3,
+                text,
+                content,
+                ..
+            } => Some((text.max_lines, content.size.height.0)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(height < 66.9 - 0.5, "the rounded box is {height} high");
+    assert_eq!(max_lines, 0, "the lines were cut to the rounded box");
+}
+
 /// A view taking its parent's corners (`Prop::ParentCorners`) has the
 /// parent's radii less its border and padding, whether a class or the
 /// inline style sets them, and takes new ones when the parent's change;
