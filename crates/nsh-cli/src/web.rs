@@ -431,7 +431,9 @@ fn app_split<'a>(
         }
     }
     if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
-        keep.retain(|name| *name != "nsh_shader_pipeline_refused");
+        keep.retain(|name| {
+            *name != "nsh_shader_pipeline_refused" && *name != "nsh_shader_first_frame"
+        });
     }
     Ok((keep, lazy))
 }

@@ -5407,7 +5407,7 @@ class Player {
     if (!gl || gl.isContextLost()) return false;
     const program = this.shaderProgram(gl, layer);
     const revision = layer.sourceRevision;
-    if (program === false && revision && el && el._refusedRevision !== revision) {
+    if (program === false && layer.role === 0 && revision && el && el._refusedRevision !== revision) {
       el._refusedRevision = revision;
       // The core handles attachment and listeners; only a replaced view or source is stale.
       queueMicrotask(() => {
@@ -5633,6 +5633,16 @@ class Player {
     target._2d ??= target.getContext("2d");
     target._2d.globalCompositeOperation = "copy";
     target._2d.drawImage(canvas, 0, 0, pw, ph, 0, 0, pw, ph);
+    // The first frame of this source (`onReady`), once.
+    const revision = s.layer.sourceRevision;
+    if (revision && el._drawnRevision !== revision) {
+      el._drawnRevision = revision;
+      queueMicrotask(() => {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision) {
+          this.call((w) => w.nsh_shader_first_frame(el._id, BigInt(revision)));
+        }
+      });
+    }
     // A screen effect pictures what shaders in the surface drew.
     const screen = this.screenShader;
     if (screen && screen !== el && screen._shader && role !== 3 && !s.nav) {

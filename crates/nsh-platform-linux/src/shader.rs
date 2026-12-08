@@ -471,6 +471,11 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
                     surface.control(|control| control.shader_pipeline_refused(id, revision));
                 }
             });
+        if let Some(revision) = shader.view.take_first_frame()
+            && let Some(surface) = Surface::by_key(key)
+        {
+            surface.control(|control| control.shader_first_frame(id, revision));
+        }
         let ended = had_transition && !shader.view.has_transition();
         if collapsed {
             shader.texture = None;

@@ -25180,6 +25180,58 @@ mod components {
         assert_eq!(texts(&c.commit().unwrap()), ["Shader pipeline refused"]);
     }
 
+    #[component]
+    fn ReadyEffect() -> impl IntoElement {
+        let ready = signal(0);
+        let program = crate::shader::Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0., 1.); }",
+        )
+        .unwrap();
+        view()
+            .child(
+                shader()
+                    .source(program.clone())
+                    .on_ready(move |_: &()| ready.update(|n| *n += 1)),
+            )
+            .child(
+                shader_effect()
+                    .source(program)
+                    .on_ready(move |_: &()| ready.update(|n| *n += 10)),
+            )
+            .child(text(move || format!("ready {}", ready.get())))
+    }
+
+    #[test]
+    fn a_shader_and_an_effect_report_their_first_frame_once_per_source() {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<ReadyEffect>(|| ()));
+        let layers: Vec<_> = c
+            .commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                MountItem::Shader {
+                    id,
+                    layer: Some(layer),
+                } => Some((id, layer.source_revision)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(layers.len(), 2, "{layers:?}");
+        for &(id, revision) in &layers {
+            assert_ne!(revision, 0, "effects carry a revision too");
+            assert_eq!(
+                c.shader_first_frame(id, revision.wrapping_add(1_000_000)),
+                None
+            );
+            let payload = c.shader_first_frame(id, revision).unwrap();
+            assert!(c.component_event(id, EventKind::Ready, &payload));
+            assert_eq!(c.shader_first_frame(id, revision), None, "once per source");
+        }
+        assert_eq!(texts(&c.commit().unwrap()), ["ready 11"]);
+    }
+
     #[test]
     fn shaders_available_follows_what_the_platform_reports() {
         let mut c = core();

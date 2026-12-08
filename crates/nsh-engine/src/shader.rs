@@ -841,6 +841,10 @@ pub struct ShaderView {
     compiling: bool,
     /// Last fill source installation whose refusal the backend was told of.
     refused_revision: u64,
+    /// Last source installation whose first frame was submitted.
+    drawn_revision: u64,
+    /// A first frame the backend was not told of yet ([`Self::take_first_frame`]).
+    first_frame: Option<u64>,
     bindings: Option<Bindings>,
     /// Where its frames go, and the last one read back.
     frames: FrameTarget,
@@ -1433,8 +1437,21 @@ impl ShaderView {
             writes,
         );
         self.dirty = false;
+        let revision = layer.source_revision;
+        if revision != 0 && self.drawn_revision != revision {
+            self.drawn_revision = revision;
+            self.first_frame = Some(revision);
+        }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         self.frames.collect() || collected
+    }
+
+    /// The source revision whose first frame [`Self::render`] drew since the
+    /// last call, once: the backend reports it with
+    /// [`EngineControl::shader_first_frame`](crate::EngineControl::shader_first_frame)
+    /// (`onReady`). It shows within a display frame or two.
+    pub fn take_first_frame(&mut self) -> Option<u64> {
+        self.first_frame.take()
     }
 
     fn ready_pipeline(

@@ -576,6 +576,8 @@ struct ShaderNode {
     layer: Option<Arc<crate::shader::ShaderLayer>>,
     /// The fill source revision whose pipeline refusal was already reported.
     refused_revision: u64,
+    /// The source revision whose first frame was reported (`onReady`).
+    ready_revision: u64,
 }
 
 /// How long a shader transition runs by default.
@@ -7016,6 +7018,32 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Takes the `onReady` of a mounted fill or effect whose first frame
+    /// for `revision` was drawn: once per source assignment, never for a
+    /// replaced source or a view off the tree.
+    #[doc(hidden)]
+    pub fn shader_first_frame(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        let state = node.rare().shader.as_ref()?;
+        if revision == 0
+            || state.ready_revision == revision
+            || state.layer.as_ref()?.source_revision != revision
+        {
+            return None;
+        }
+        if !node.created || !self.in_tree(key) || !node.mounted_events().contains(EventKind::Ready)
+        {
+            return None;
+        }
+        self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())?
+            .ready_revision = revision;
+        Some(EventPayload::None)
+    }
+
     /// Resubmits retained fills' results after a commit reattaches them.
     /// Delivery rechecks the revision and tree after earlier queued input.
     #[doc(hidden)]
@@ -7116,7 +7144,7 @@ impl<M: TextEngine> Core<M> {
                     .with_role(state.role)
                     .with_overflow(state.overflow)
                     .with_progress(progress, animated);
-            if state.role == R::Fill {
+            if matches!(state.role, R::Fill | R::Effect) {
                 layer.source_revision = match &state.layer {
                     Some(old) if old.shader == layer.shader => old.source_revision,
                     _ => {
