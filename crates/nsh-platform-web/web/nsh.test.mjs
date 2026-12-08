@@ -7311,11 +7311,11 @@ test("a side module that failed keeps the modules it needs that loaded, and its 
   const shared = await player.loadSide("nsh_shared_1", table);
   await player.loadSide("nsh_part_fields", table);
   assert.equal(await player.loadSide("nsh_shared_1", table), shared);
-  assert.deepEqual(compiled, ["shared.wasm", "fields.wasm", "fields.wasm"]);
+  assert.deepEqual(compiled, ["fields.wasm", "shared.wasm", "fields.wasm"]);
   assert.deepEqual(gates, ["g"]);
 });
 
-test("a module that a failed one needs failing is loaded again too", async () => {
+test("a module that a failed one needs failing is loaded again too, and the one that needs it is not downloaded again", async () => {
   const table = {
     nsh_shared_1: { url: "shared.wasm", needs: [] },
     nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_shared_1"] },
@@ -7324,7 +7324,35 @@ test("a module that a failed one needs failing is loaded again too", async () =>
   await assert.rejects(player.loadSide("nsh_part_fields", table), /shared.wasm: HTTP 503/);
   assert.deepEqual(gates, []);
   await player.loadSide("nsh_part_fields", table);
-  assert.deepEqual(compiled, ["shared.wasm", "shared.wasm", "fields.wasm"]);
+  assert.deepEqual(compiled, ["fields.wasm", "shared.wasm", "shared.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module downloads while the side modules it needs load, and runs after them", async () => {
+  const table = {
+    nsh_shared_1: { url: "shared.wasm", needs: [] },
+    nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_shared_1"] },
+  };
+  const { player, compiled, gates } = sidePlayer();
+  const module = await WebAssembly.compile(SIDE_WASM);
+  const held = new Map();
+  player.compileSide = (url) => {
+    compiled.push(url);
+    return new Promise((resolve) => held.set(url, resolve));
+  };
+  const turns = async () => {
+    for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  // Both are requested before the one it needs is in.
+  assert.deepEqual(compiled.sort(), ["fields.wasm", "shared.wasm"]);
+  // Its own module is in; it waits for the one it needs.
+  held.get("fields.wasm")(module);
+  await turns();
+  assert.deepEqual(gates, []);
+  held.get("shared.wasm")(module);
+  await load;
   assert.deepEqual(gates, ["g"]);
 });
 
@@ -7388,6 +7416,42 @@ test("a gate that runs after the engine trapped does not enter it", async () => 
   player.trapped = true;
   await player.loadSide("nsh_part_fields", table);
   assert.equal(entered, 0);
+});
+
+test("an embedded player lets swipes the app does not take scroll the page; by default only in an iframe", () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  // A player made in a top-level page or an iframe: its root's classes and
+  // those it gives `<html>`.
+  const made = (options, iframe) => {
+    const page = {};
+    page.top = iframe ? {} : page;
+    const html = [];
+    globalThis.window = page;
+    globalThis.document = {
+      baseURI: "https://example.com/",
+      createElement: (tag) => ({ tag, className: "", getContext: () => ({}) }),
+      head: { append() {} },
+      documentElement: { classList: { add: (name) => html.push(name) } },
+    };
+    const player = new Player({ append() {} }, { dark: false, ...options });
+    return { root: player.root.className, html };
+  };
+  try {
+    const page = { root: "nsh-root", html: ["nsh-page"] };
+    const embedded = { root: "nsh-root nsh-embedded", html: [] };
+    assert.deepEqual(made({}, false), page, "the default in a top-level page");
+    assert.deepEqual(made({}, true), embedded, "the default in an iframe");
+    assert.deepEqual(made({ embedded: true }, false), embedded, "embedded: true in a top-level page");
+    assert.deepEqual(made({ embedded: false }, false), page, "embedded: false in a top-level page");
+    assert.deepEqual(made({ embedded: true }, true), embedded, "embedded: true in an iframe");
+    assert.deepEqual(made({ embedded: false }, true), page, "embedded: false in an iframe");
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+    else delete globalThis.window;
+    if (savedDocument) Object.defineProperty(globalThis, "document", savedDocument);
+    else delete globalThis.document;
+  }
 });
 
 /** A minimal DOM parent with ordered children, recording every node moved. */

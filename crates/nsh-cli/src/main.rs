@@ -455,6 +455,15 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
     },
+    /// Build, for `nsh run` on this machine, the app whose Rust is
+    /// installed nshm only (what `nsh add` and `nsh upgrade` start in the
+    /// background).
+    #[command(hide = true)]
+    Prebuild {
+        /// The app's directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Remove nshm from the app in this directory (or the nearest one above
     /// it): from `nsh.json` `"dependencies"`, `nsh.lock` and its crate's
     /// `[dependencies]`. Their installed copies stay in `~/.nsh/nshms`.
@@ -868,6 +877,7 @@ impl Command {
             | Command::Update { .. }
             | Command::Component { .. }
             | Command::Add { .. }
+            | Command::Prebuild { .. }
             | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
@@ -1185,10 +1195,20 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         _ => None,
     };
     // A TSX app whose Rust nshm the development host serves runs on it
-    // as is, with no Rust to build (`runtime_nshm`).
-    let on_host = matches!(command, Command::Run { .. } | Command::Dev { .. })
-        && target == Some(nsh_core::platform::Os::MacOs)
-        && runtime_nshm::available();
+    // as is, with no Rust to build, and packages for macOS on Apple
+    // silicon by relinking the prebuilt runner that has them as parts
+    // (`runtime_nshm`).
+    let on_host = match &command {
+        Command::Run { .. } | Command::Dev { .. } => {
+            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
+        }
+        Command::Package(args) => {
+            args.target == package::PackageTarget::Macos
+                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
+                && runtime_nshm::runner_serves().is_some()
+        }
+        _ => false,
+    };
     let served = match command.entry_mut() {
         Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
         _ => None,
@@ -1475,6 +1495,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             &std::env::current_dir()?,
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
+        Command::Prebuild { dir } => rust_app::prebuild_shared(&dir),
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {

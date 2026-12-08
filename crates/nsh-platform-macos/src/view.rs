@@ -3793,13 +3793,16 @@ impl NshView {
             if listed != 0 {
                 // Still listed by the parent it left: taken out of that
                 // list first, or coming back to it would list it twice.
-                if let Some(old) = self
+                // The borrow ends with this statement: `compact_leaves`
+                // takes the `listed_by` of each leaf it drops, this one's
+                // too, so it must not be held across the call.
+                let old = self
                     .ivars()
                     .listed_by
                     .borrow()
                     .as_ref()
-                    .and_then(|p| p.load())
-                {
+                    .and_then(|p| p.load());
+                if let Some(old) = old {
                     NshView(old).compact_leaves();
                 }
             }

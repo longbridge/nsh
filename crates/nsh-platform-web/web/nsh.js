@@ -38,7 +38,9 @@
 // pointer and the viewport suggest), `dialogs` ("viewport": `Dialog`,
 // `Sheet` and `AlertDialog` cover the whole window, in the browser's top layer, rather
 // than the container, which they cover by default and in browsers without
-// popovers), `overlay` (false: no error box), `onError`, `onLog`, `host`
+// popovers), `embedded` (true: the page embeds the player in part of
+// itself, and swipes the app does not take scroll the page; by default
+// only in an iframe), `overlay` (false: no error box), `onError`, `onLog`, `host`
 // (the functions `nsh/host`'s `host.call(name, args)` reaches: an object
 // whose `call(name, args)` returns the result or a promise of it; a throw
 // or a rejection rejects the app's call; its optional `post(name, args)`
@@ -284,8 +286,8 @@ const KEYFRAMES = `
 }
 @keyframes nsh-spinner { to { transform: rotate(360deg); } }
 /* Reduced motion: style transitions and keyframes do not run, as on the
-   native backends. */
-.nsh-reduce .nsh-v { transition: none !important; animation: none !important; }
+   native backends; nor does the drawn scroll bar's fade (showBar). */
+.nsh-reduce .nsh-v, .nsh-reduce .nsh-bar > div { transition: none !important; animation: none !important; }
 /* Touches pan only scroll views (the page neither scrolls, zooms nor
    refreshes under the app, and pans and presses get no pointercancel);
    overflow is clipped, never hidden, so that the browser cannot scroll a
@@ -305,7 +307,8 @@ const KEYFRAMES = `
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
-/* In an iframe, swipes the app does not take scroll the embedding page. */
+/* Embedded (createPlayer's embedded, by default in an iframe), swipes the
+   app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
 /* Views with native pans: none, or the other axis's scrolling. */
 .nsh-pan { touch-action: none; }
@@ -1423,8 +1426,12 @@ class Player {
     if (!document[RUNTIME_SHEET]) {
       Object.defineProperty(document, RUNTIME_SHEET, { value: runtimeSheet("nsh-style", KEYFRAMES) });
     }
+    // The page embeds the player in part of itself: swipes the app does not
+    // take scroll the page (the root's `nsh-embedded`), and the page keeps
+    // its own overscroll (no `nsh-page`). By default only in an iframe.
+    const embedded = options.embedded ?? window.top !== window;
     this.root = document.createElement("div");
-    this.root.className = window.top === window ? "nsh-root" : "nsh-root nsh-embedded";
+    this.root.className = embedded ? "nsh-root nsh-embedded" : "nsh-root";
     // Its size is in the class: the core styles the root too (a
     // right-to-left layout), which replaces its inline style.
     container.append(this.root);
@@ -1489,7 +1496,7 @@ class Player {
     }
     // Host events sent before the app runs (`begin`).
     this.hostEvents = [];
-    if (window.top === window) document.documentElement.classList.add("nsh-page");
+    if (!embedded) document.documentElement.classList.add("nsh-page");
   }
 
   async load(url) {
@@ -1698,7 +1705,8 @@ class Player {
     // What side modules import (`main`): the instance's own exports.
     this.mainExports = instance.exports;
     this.sideLoads = new Map();
-    // Side modules compiled ahead (`prefetchSides`), by name.
+    // Side modules compiled ahead (`prefetchSides`) or kept by a load
+    // whose needs failed (`instantiateSide`), by name.
     this.sideModules = new Map();
     this.trapped = false;
     // The glue's own setup (its view of the memory, wasm-bindgen's tables)
@@ -1729,9 +1737,10 @@ class Player {
   /**
    * Loads the side modules `names` (as `nsh package --target web` maps
    * them per chunk: the parts of `nsh/base`, standard modules and features
-   * the main module was published without) in parallel, each after the
-   * side modules it imports from, and calls each gate once. `table` is the
-   * page's `sides`: by name, `{ url, gate?, needs, onDemand? }` (`onDemand`:
+   * the main module was published without) in parallel: each downloads
+   * and compiles right away, and is instantiated after the side modules it
+   * imports from; each gate is called once. `table` is the page's `sides`:
+   * by name, `{ url, gate?, needs, onDemand? }` (`onDemand`:
    * only a load that needs it, a chunk's or `loadData`'s, fetches it;
    * `nsh package` marks every side module it writes so). A page awaits it
    * before a chunk that needs them runs (its `prepareChunk`).
@@ -1806,12 +1815,28 @@ class Player {
 
   async instantiateSide(name, { url, gate, needs }, table) {
     const imports = { main: this.mainExports };
-    const from = await Promise.all((needs ?? []).map((need) => this.loadSide(need, table)));
-    (needs ?? []).forEach((need, i) => { imports[need] = from[i]; });
-    // Compiled ahead when it was prefetched; else now, at full priority.
+    // Compiled ahead when it was prefetched or kept by an earlier load;
+    // else now, at full priority, while the side modules it needs load:
+    // only its instance waits for theirs.
     const ahead = this.sideModules.get(name);
     this.sideModules.delete(name);
-    const module = await (ahead?.catch(() => null) ?? null) ?? await this.compileSide(url);
+    const compiled = ahead ? ahead.catch(() => null).then((module) => module ?? this.compileSide(url)) : this.compileSide(url);
+    // A failure is the load's, once the side modules it needs are in; until
+    // then it is not unhandled.
+    compiled.catch(() => {});
+    let from;
+    try {
+      from = await Promise.all((needs ?? []).map((need) => this.loadSide(need, table)));
+    } catch (err) {
+      // Kept for the load that tries again, as a prefetched one is.
+      this.sideModules.set(name, compiled);
+      compiled.catch(() => {
+        if (this.sideModules.get(name) === compiled) this.sideModules.delete(name);
+      });
+      throw err;
+    }
+    (needs ?? []).forEach((need, i) => { imports[need] = from[i]; });
+    const module = await compiled;
     const instance = await WebAssembly.instantiate(module, imports);
     if (gate) {
       const register = instance.exports[gate];

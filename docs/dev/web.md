@@ -674,7 +674,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   pause), as on Linux, not from the last two events.
 - **Images** with `fadeDuration` fade in linearly, and only when they had to load (not from the cache).
 - **Reduced motion** (`prefers-reduced-motion`): no layout animations, style transitions or keyframes (root class
-  `nsh-reduce`), pages fade.
+  `nsh-reduce`), and the drawn scroll bar shows and hides without its fade; pages fade.
 
 A split bundle's chunks (`native-pipeline.md`) are ES modules the browser imports itself: the app realm's import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
@@ -791,7 +791,9 @@ returning to it removes an earlier hint. The browser decides which autofill sugg
 `nsh.js` turns browser input into what the desktop backends report (`docs/dev/linux.md` is the reference), and phone
 browsers' touches into what phones report:
 
-- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` in an iframe, `nsh-embedded`,
+- **Embedded players**: `createPlayer`'s `embedded` (by default only in an iframe) decides whether the player is
+  embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
+- **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
   pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
   the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch

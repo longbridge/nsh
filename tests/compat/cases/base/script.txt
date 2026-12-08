@@ -4337,6 +4337,11 @@ state id:token-press none
 style id:token-ring boxShadow 0 0 0 3 #138a5aff
 style id:token-ring-offset boxShadow 0 0 0 2 #ffffffff, 0 0 0 4 #138a5aff
 style id:token-inset-ring boxShadow inset 0 0 0 3 #138a5aff
+style id:token-calc-mul borderRadius 7
+style id:token-calc-add borderRadius 16
+style id:token-calc-sub borderRadius 10
+style id:literal-calc borderRadius 8
+expect Calc text
 covers [nsh] token
 
 # base-set-theme
@@ -4347,6 +4352,7 @@ expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
 style id:themed borderRadius 10
+style id:themed-calc borderRadius 5
 prop id:page headerStyle backgroundColor=#138a5aff
 # `token()` reads it at once and classes follow. nsh.json's theme is not
 # under it (`radius-card` is gone), the default is (`primary`).
@@ -4395,12 +4401,14 @@ tap id:set-derived
 expect theme result derived 12
 expect theme radius-card 12
 style id:themed borderRadius 12
+style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
 style id:themed borderRadius 10
+style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
 # base-resizable

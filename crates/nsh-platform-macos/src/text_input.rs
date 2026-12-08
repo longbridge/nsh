@@ -3284,6 +3284,7 @@ impl InputState {
 
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
+    warm_later(surface);
     let mtm = surface.mtm;
     let input = Rc::new_cyclic(|weak| {
         let cx = Ctx {
@@ -3631,13 +3632,16 @@ thread_local! {
 }
 
 /// Warms AppKit's text system once per process, a while after `surface`
-/// first showed and when it does not animate
+/// mounted its first input and when it does not animate
 /// ([`crate::surface::when_idle`]): the first `NSTextView` (and
 /// `NSScrollView`) of a process sets up TextKit (its classes, the system
 /// font's cascade, the layout machinery), about 10 ms of the main thread
 /// that would otherwise hold the frame that mounts the first multi-line
-/// input. Nearly every app has inputs, so this is paid by an idle moment
-/// instead of a page's first frame. Process-wide, as what it warms is.
+/// input, or the one that focuses the first field (its field editor).
+/// TextKit stays loaded once set up (about 1.2 MB of footprint and 8 MB of
+/// RSS at rest, with the system's text input UI it brings), so an app that
+/// never shows an input does not pay for it. Process-wide, as what it
+/// warms is.
 pub(crate) fn warm_later(surface: &Surface) {
     thread_local! {
         static SCHEDULED: Cell<bool> = const { Cell::new(false) };

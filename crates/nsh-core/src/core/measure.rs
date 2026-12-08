@@ -128,14 +128,14 @@ impl<M: TextEngine> Core<M> {
         top: bool,
     ) -> Option<(NodeId, Point<Points>)> {
         let hit = self.pointer_hit(key, p, top)?;
-        if hit.children {
-            for child in self.hit_children(key) {
+        if hit.children
+            && let Some(found) = self.find_hit_child(key, |child| {
                 let origin = self.nodes[child as usize].frame.origin;
                 let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
-                if let Some(hit) = self.press_target_in(child, at, false) {
-                    return Some(hit);
-                }
-            }
+                self.press_target_in(child, at, false)
+            })
+        {
+            return Some(found);
         }
         let node = &self.nodes[key as usize];
         (hit.own && node.mounted_events().contains(crate::EventKind::Press)).then_some((node.id, p))
@@ -194,21 +194,36 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The children of `key` a pointer can hit, topmost first: the last of
-    /// the highest `zIndex`.
-    fn hit_children(&self, key: Key) -> Vec<Key> {
-        let mut children: Vec<Key> = self.nodes[key as usize]
+    /// The first `Some` `f` gives for the children of `key` a pointer
+    /// can hit, topmost first, as the platform stacks them: the last of the
+    /// highest [`super::Node::stack_rank`] (a sticky view above plain
+    /// siblings of its `zIndex`).
+    fn find_hit_child<T>(&self, key: Key, f: impl FnMut(Key) -> Option<T>) -> Option<T> {
+        let node = &self.nodes[key as usize];
+        let hittable = |c: Key| {
+            let child = &self.nodes[c as usize];
+            !child.inline && !child.is_overlay()
+        };
+        if !node.ranked_children {
+            // None was ever stacked apart: all rank the same, so the tree
+            // order is the stacking order, with nothing to sort.
+            return node
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&c| hittable(c))
+                .find_map(f);
+        }
+        let mut children: Vec<Key> = node
             .children
             .iter()
             .copied()
-            .filter(|&c| {
-                let child = &self.nodes[c as usize];
-                !child.inline && !child.is_overlay()
-            })
+            .filter(|&c| hittable(c))
             .collect();
-        children.sort_by_key(|&c| self.nodes[c as usize].z_index);
-        children.reverse();
-        children
+        // Stable: equal ranks keep their tree order, the last on top.
+        children.sort_by_key(|&c| self.nodes[c as usize].stack_rank());
+        children.into_iter().rev().find_map(f)
     }
 
     /// The views a pointer at `p` (`key`'s coordinates) is over in `key`,
@@ -225,11 +240,13 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let inner = hit.children
-            && self.hit_children(key).into_iter().any(|child| {
-                let origin = self.nodes[child as usize].frame.origin;
-                let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
-                self.hover_path_in(child, at, false, path)
-            });
+            && self
+                .find_hit_child(key, |child| {
+                    let origin = self.nodes[child as usize].frame.origin;
+                    let at = point(hit.inner.x - origin.x, hit.inner.y - origin.y);
+                    self.hover_path_in(child, at, false, path).then_some(())
+                })
+                .is_some();
         if inner || hit.own {
             path.push((key, p));
         }
@@ -792,5 +809,102 @@ impl<M: TextEngine> Core<M> {
         // The buffer, for the next round.
         moved.clear();
         self.slop_moved = moved;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Core;
+    use crate::{
+        EventKind, StyleValue,
+        geometry::{point, px, size_pt},
+        ops::{NodeId, Op, ROOT_ID, Tag},
+        style::{Style, StylePatch},
+        text::ApproxTextEngine,
+    };
+
+    fn style_op(id: NodeId, props: &[(&str, StyleValue<'_>)]) -> Op {
+        let mut style = Box::<Style>::default();
+        let mut patch = StylePatch::default();
+        for &(k, v) in props {
+            patch.set(&mut style, k, v).unwrap();
+        }
+        Op::SetStyle { id, style, patch }
+    }
+
+    /// Two 100 pt siblings over each other's corner in view 2, with
+    /// `zIndex` 0 and their pressed handlers, inserted in `order` (each
+    /// sticky or not): the one a press there lands on, and whether view 2
+    /// ranks its children.
+    fn pressed(order: [(NodeId, bool); 2]) -> (NodeId, bool) {
+        let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(200.0)),
+                    ("height", StyleValue::Number(200.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        for (id, sticky) in order {
+            let position = if sticky { "sticky" } else { "absolute" };
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(
+                    id,
+                    &[
+                        ("position", StyleValue::Str(position)),
+                        ("top", StyleValue::Number(0.0)),
+                        ("left", StyleValue::Number(0.0)),
+                        ("width", StyleValue::Number(100.0)),
+                        ("height", StyleValue::Number(100.0)),
+                    ],
+                ),
+                Op::Listen {
+                    id,
+                    event: EventKind::Press,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+        let _ = c.commit();
+        let ranked = c.nodes[c.key(2).unwrap() as usize].ranked_children;
+        let at = point(px(10.0), px(10.0));
+        let (hit, _) = c.press_target(2, at).expect("a pressed view");
+        (hit, ranked)
+    }
+
+    /// A press goes to the view the platform draws on top: a sticky view
+    /// above a plain sibling of its `zIndex` wherever it is in the tree,
+    /// like the native stacking (`stack_rank`).
+    #[test]
+    fn presses_land_on_a_sticky_view_above_plain_siblings_of_its_z_index() {
+        assert_eq!(pressed([(3, true), (4, false)]), (3, true));
+        assert_eq!(pressed([(4, false), (3, true)]), (3, true));
+    }
+
+    /// Siblings never stacked apart are hit last first, without ranking.
+    #[test]
+    fn presses_land_on_the_last_of_plain_siblings() {
+        assert_eq!(pressed([(3, false), (4, false)]), (4, false));
+        assert_eq!(pressed([(4, false), (3, false)]), (3, false));
     }
 }

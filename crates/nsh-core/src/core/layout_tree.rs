@@ -61,8 +61,10 @@ use taffy::{
     compute_hidden_layout, compute_oof_layout, compute_root_layout,
 };
 
-use super::layout_cache::LayoutCache;
-use super::terminal_layout::{self, Grid, Role};
+use super::{
+    layout_cache::LayoutCache,
+    terminal_layout::{self, Grid, Role},
+};
 use crate::chunked_slab::Slab;
 
 /// A node: its style, place in the tree, cache and layout, and what
@@ -393,7 +395,11 @@ impl<C> LayoutTree<C> {
     /// without one.
     pub(crate) fn remove(&mut self, node: NodeId) {
         if let Some(parent) = self.nodes[key(node)].parent.get() {
-            self.nodes[key(parent)].children.retain(|&c| c != node);
+            // Once, as in `remove_child`: a child is in its parent once.
+            let children = &mut self.nodes[key(parent)].children;
+            if let Some(at) = children.iter().position(|&c| c == node) {
+                children.remove(at);
+            }
             if self.baseline_nodes > 0 && self.through(parent) {
                 self.sync_children_aligned(parent);
             }
@@ -733,6 +739,13 @@ impl<C> LayoutTree<C> {
         let node = &mut self.nodes[key(parent)];
         node.children.clear();
         node.children.extend_from_slice(children);
+        // The children joining it were detached, aligned by their edges; and
+        // a new child count can start or stop `parent` being laid out
+        // through, which moves its children's layout parent. Syncing every
+        // child covers both, as `insert_child_at_index` does one at a time.
+        if self.baseline_nodes > 0 {
+            self.sync_children_aligned(parent);
+        }
         self.mark_dirty(parent);
     }
 
