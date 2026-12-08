@@ -628,10 +628,7 @@ impl Host {
                     // `onContentSizeChange({ size })`.
                     (EventKind::ContentSizeChange, EventPayload::Map(fields)) => {
                         rquickjs::Object::new(cx.clone()).and_then(|o| {
-                            o.set(
-                                "size",
-                                payload_object(&cx, &EventPayload::Map(fields.clone()))?,
-                            )?;
+                            o.set("size", map_object(&cx, fields)?)?;
                             Ok(o.into_value())
                         })
                     }
@@ -1427,15 +1424,24 @@ fn text_selection<'js>(
 
 /// The JS object handed to event handlers.
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
-    let obj = rquickjs::Object::new(cx.clone())?;
-    match payload {
+    // Payloads that are not an object of their own fields return before
+    // one is made, rather than allocating one to drop.
+    let obj = match payload {
         EventPayload::None => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Value(value) => return payload_value(cx, value),
-        EventPayload::Map(fields) => {
-            for (key, value) in fields {
-                obj.set(*key, payload_value(cx, value)?)?;
-            }
-        }
+        EventPayload::Map(fields) => return map_object(cx, fields),
+        // Handled natively (`crate::window`).
+        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
+        EventPayload::Json(value) => return json_value(cx, value),
+        _ => rquickjs::Object::new(cx.clone())?,
+    };
+    match payload {
+        // Returned above.
+        EventPayload::None
+        | EventPayload::Value(_)
+        | EventPayload::Map(_)
+        | EventPayload::Window(_)
+        | EventPayload::Json(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1620,13 +1626,10 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         EventPayload::CanvasImage { id, .. } => obj.set("id", *id)?,
         // And sounds' and players' events (their objects' listeners).
         EventPayload::Audio { id, .. } => obj.set("id", *id)?,
-        // Handled natively (`crate::window`).
-        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Native { name, data } => {
             obj.set("name", &**name)?;
             obj.set("data", json_value(cx, data)?)?;
         }
-        EventPayload::Json(value) => return json_value(cx, value),
         EventPayload::TextLayout(lines) => {
             let list = rquickjs::Array::new(cx.clone())?;
             for (i, l) in lines.iter().enumerate() {
@@ -1745,6 +1748,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             }
             obj.set("points", points)?;
         }
+    }
+    Ok(obj.into_value())
+}
+
+/// A map payload's fields as one object, in their order.
+fn map_object<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        obj.set(*key, payload_value(cx, value)?)?;
     }
     Ok(obj.into_value())
 }
@@ -4355,5 +4370,166 @@ const report = (v) => text(String(v));
         host.dispatch_event(id, EventKind::MouseMove, &mouse);
         let seen: String = host.cx.with(|cx| cx.eval("globalThis.seen").unwrap());
         assert_eq!(seen, "10,120,true");
+    }
+
+    #[test]
+    fn payloads_without_their_own_fields_convert_without_an_object() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            let json = |payload: &EventPayload| -> String {
+                let value = payload_object(&cx, payload).unwrap();
+                cx.globals().set("payload", value).unwrap();
+                cx.eval("payload === undefined ? 'undefined' : JSON.stringify(payload)")
+                    .unwrap()
+            };
+            assert_eq!(json(&EventPayload::None), "undefined");
+            assert_eq!(json(&EventPayload::Value(PayloadValue::Number(7.5))), "7.5");
+            assert_eq!(
+                json(&EventPayload::Value(PayloadValue::Str("ok".into()))),
+                r#""ok""#
+            );
+            assert_eq!(
+                json(&EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(320.0)),
+                    ("height", PayloadValue::Number(48.5)),
+                    ("label", PayloadValue::Str("x".into())),
+                ])),
+                r#"{"width":320,"height":48.5,"label":"x"}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Json(
+                    serde_json::json!({ "detent": "large", "n": [1, 2] })
+                )),
+                r#"{"detent":"large","n":[1,2]}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Window(Box::new(
+                    nsh_core::desktop::WindowEvent::TitleBar(nsh_core::geometry::Edges::default())
+                ))),
+                "undefined"
+            );
+        });
+    }
+
+    #[test]
+    fn handled_events_get_undefined_json_and_a_nested_content_size() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onFocus", (...args) => {
+                globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
+            });
+            prop(node, "onDetentChange", (e) => {
+                globalThis.seen.push(`detent:${e.detent}`);
+            });
+            prop(node, "onContentSizeChange", (e) => {
+                globalThis.seen.push(
+                    `size:${Object.keys(e)}:${Object.keys(e.size)}:${e.size.width}x${e.size.height}`,
+                );
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(id, EventKind::Focus, &EventPayload::None);
+        host.dispatch_event(
+            id,
+            EventKind::DetentChange,
+            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(48.5)),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+        );
+    }
+
+    /// Micro-benchmark for handled events whose payload is no object of its
+    /// own fields, or a size map nested in one (`cargo test --release -p nsh-js
+    /// --lib bench_handled_event_payloads -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_handled_event_payloads() {
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        const WARM: usize = 1_000;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.count = 0;
+            const count = () => {
+                globalThis.count += 1;
+            };
+            for (const name of ["onFocus", "onDetentChange", "onContentSizeChange"]) {
+                prop(node, name, count);
+            }
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let none = EventPayload::None;
+        let json = EventPayload::Json(serde_json::json!({ "detent": "large" }));
+        let size = EventPayload::Map(vec![
+            ("width", PayloadValue::Number(320.0)),
+            ("height", PayloadValue::Number(48.5)),
+        ]);
+        let cases = [
+            ("focus (none)", EventKind::Focus, &none),
+            ("detentChange (json)", EventKind::DetentChange, &json),
+            (
+                "contentSizeChange (map)",
+                EventKind::ContentSizeChange,
+                &size,
+            ),
+        ];
+        for (name, kind, payload) in cases {
+            for _ in 0..WARM {
+                host.dispatch_event(id, kind, payload);
+            }
+            let t0 = Instant::now();
+            for _ in 0..N {
+                host.dispatch_event(id, kind, payload);
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / N as f64;
+            println!("{N} handled {name}: {ns:.1} ns/event");
+        }
+        let count: f64 = host.cx.with(|cx| cx.eval("globalThis.count").unwrap());
+        assert_eq!(count, (cases.len() * (N + WARM)) as f64);
     }
 }
