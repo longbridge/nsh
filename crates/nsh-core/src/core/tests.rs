@@ -44660,6 +44660,109 @@ impl TextEngine for BorderlineEngine {
     }
 }
 
+/// Two lines whose last one holds a lone word at `.0` or wider, and a
+/// longer one below it: the word moves down a fraction of a point inside
+/// the width the text is measured in.
+struct LoneWordEngine(f32);
+
+impl TextEngine for LoneWordEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn measure(&self, _: &(), max_width: Option<Points>) -> Size<Points> {
+        size_pt(max_width.map_or(self.0, |m| m.0.min(self.0)), 32.0)
+    }
+
+    fn layout(&self, _: &(), size: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(size.width.0))
+    }
+
+    fn lines(&self, layout: &TextLayout) -> Vec<crate::TextLine> {
+        let width = *layout.downcast::<f32>().expect("typeset width");
+        let last = if width >= self.0 { 8.0 } else { width * 0.5 };
+        [width, last]
+            .into_iter()
+            .map(|w| crate::TextLine {
+                width: Points(w),
+                ..crate::TextLine::default()
+            })
+            .collect()
+    }
+}
+
+/// A `text-pretty` text whose lone last word moves down less than a pixel
+/// inside its box is typeset at the width it was narrowed to, with room to
+/// spare, not taken back to the box it was measured in, where the word
+/// goes back up.
+#[test]
+fn pretty_text_is_typeset_at_its_narrowed_width() {
+    for ratio in [2.0, 3.0, 2.75, 1.0] {
+        for inset in [21.0, 10.5, 14.3] {
+            let measured = 320.0 - inset;
+            let mut c = Core::new(LoneWordEngine(measured - 0.3), size_pt(320.0, 480.0));
+            at_ratio(&mut c, ratio);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 2,
+                        tag: Tag::View,
+                    },
+                    Op::Create {
+                        id: 3,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: 4,
+                        text: "paragraph".into(),
+                    },
+                    Op::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: 3,
+                        before: None,
+                    },
+                    class_op(3, "text-pretty"),
+                    style_op(2, &[("paddingLeft", StyleValue::Number(inset))]),
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let (layout, content) = batch
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    MountItem::Text {
+                        id: 3,
+                        layout,
+                        content,
+                        ..
+                    } => Some((layout.clone(), *content)),
+                    _ => None,
+                })
+                .expect("text layout");
+            let typeset = *layout.downcast::<f32>().expect("typeset width");
+            assert!(
+                typeset <= measured - 0.3 - PRETTY_MARGIN.0 + 1.0,
+                "at {ratio}, inset {inset}: typeset in {typeset}, measured in {measured}"
+            );
+            assert_eq!(
+                typeset, content.size.width.0,
+                "at {ratio}, inset {inset}: drawn in the box it was typeset in"
+            );
+        }
+    }
+}
+
 #[test]
 fn stretched_text_is_typeset_in_the_width_it_was_measured_in() {
     // A paragraph stretched across a list item's content, 21 points in
@@ -66670,6 +66773,52 @@ impl TextEngine for LinesEngine {
     }
 }
 
+/// [`LinesEngine`] counting the texts it prepares.
+#[derive(Default)]
+struct CountedLines(std::cell::Cell<usize>);
+
+impl TextEngine for CountedLines {
+    type Prepared = String;
+
+    fn prepare(&self, text: &AttributedText) -> String {
+        self.0.set(self.0.get() + 1);
+        LinesEngine.prepare(text)
+    }
+
+    fn measure(&self, text: &String, max_width: Option<Points>) -> Size<Points> {
+        LinesEngine.measure(text, max_width)
+    }
+
+    fn layout(&self, text: &String, size: Size<Points>) -> TextLayout {
+        LinesEngine.layout(text, size)
+    }
+
+    fn lines(&self, layout: &TextLayout) -> Vec<crate::TextLine> {
+        LinesEngine.lines(layout)
+    }
+}
+
+/// A clamped `text-pretty` text is prepared without its clamp once, not
+/// at each width it is broken at (a window dragged wider), until the
+/// text changes.
+#[test]
+fn a_clamped_pretty_text_is_prepared_unclamped_once() {
+    let engine = CountedLines::default();
+    let text = "aaaa bbbb cccc dddd eeee ff";
+    let mut cx = words_context(text, 2);
+    cx.pretty = Some(Box::new(Pretty::new()));
+    for width in [200.0, 204.0, 196.0, 210.0, 200.0] {
+        let narrowed = pretty_width(&engine, &mut cx, Points(width));
+        assert!(narrowed < Points(width), "at {width}: {narrowed:?}");
+    }
+    assert_eq!(engine.0.get(), 1, "prepared once");
+    // The text changed: prepared again, once.
+    cx.pretty.as_mut().unwrap().reset();
+    pretty_width(&engine, &mut cx, Points(200.0));
+    pretty_width(&engine, &mut cx, Points(206.0));
+    assert_eq!(engine.0.get(), 2, "prepared again after a reset");
+}
+
 /// `text-pretty` breaks a paragraph whose last line holds a lone word
 /// narrower, as many lines with a longer last one; a paragraph that ends
 /// well, or fits on a line, keeps its box's width.
@@ -66678,7 +66827,7 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
     // At 200: "aaaa bbbb cccc dddd eeee" (192) and "ff" (16).
     let text = "aaaa bbbb cccc dddd eeee ff";
     let mut cx = words_context(text, 0);
-    cx.pretty = Some(Box::new((f32::NAN, Points::ZERO)));
+    cx.pretty = Some(Box::new(Pretty::new()));
     let width = pretty_width(&LinesEngine, &mut cx, Points(200.0));
     assert!(width < Points(200.0), "{width:?}");
     let lines = word_lines(text, width.0);
@@ -66687,6 +66836,10 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
         lines[1] >= width.0 * PRETTY_LAST_LINE,
         "{lines:?} at {width:?}"
     );
+    // Off the edge where "eeee" moves back up: a little wider breaks the
+    // same, so a platform's glyphs a fraction wider keep the lines.
+    let wider = word_lines(text, width.0 + PRETTY_MARGIN.0 * 0.9);
+    assert_eq!(wider, lines, "at {width:?}");
     // Asked again: the same, from what it kept.
     assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
 
@@ -66700,8 +66853,12 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
         pretty_width(&LinesEngine, &mut cx, Points(200.0)),
         Points(200.0)
     );
-    // A clamp keeps its lines where they are.
+    // Within its clamp, a clamped text narrows the same; cut at its clamp,
+    // it keeps its lines where they are.
     let mut cx = words_context(text, 2);
+    cx.pretty = Some(Box::new(Pretty::new()));
+    assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
+    let mut cx = words_context(text, 1);
     assert_eq!(
         pretty_width(&LinesEngine, &mut cx, Points(200.0)),
         Points(200.0)
