@@ -2290,6 +2290,16 @@ impl<M: TextEngine> Core<M> {
         self.components.executor.set_runtime(runtime);
     }
 
+    /// Like [`Self::set_task_runtime`], deferring runtime creation until a
+    /// component task is first polled or a blocking task starts.
+    #[doc(hidden)]
+    pub fn set_task_runtime_lazy(
+        &mut self,
+        init: impl FnOnce() -> tokio::runtime::Handle + 'static,
+    ) {
+        self.components.executor.set_lazy_runtime(init);
+    }
+
     /// When the components' soonest timer is due ([`crate::element::timer`]):
     /// the engine wakes then and runs their tasks.
     pub fn next_task_timer(&self) -> Option<crate::time::Instant> {
