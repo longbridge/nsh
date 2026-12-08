@@ -882,6 +882,89 @@ mod streaming {
             std::fs::write(path, counts).unwrap();
         }
     }
+
+    thread_local! {
+        /// Ordered Markdown snapshots stepped through by [`Stepped`].
+        static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Advances to the next Markdown snapshot in [`STEPS`] on each press.
+    #[component]
+    fn Stepped() -> impl IntoElement {
+        let step = signal(0usize);
+        view()
+            .flex_1()
+            .on_press(move || step.update(|n| *n += 1))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let i = step.get();
+                        STEPS.with_borrow(|steps| steps.get(i).cloned().map(SharedString::from))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    }),
+            )
+    }
+
+    fn run_steps(snapshots: Vec<String>) -> Vec<usize> {
+        let count = snapshots.len();
+        STEPS.set(snapshots);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root_with::<Stepped>(|| ()));
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        let mut items = Vec::with_capacity(count.saturating_sub(1));
+        for _ in 1..count {
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            let batch = core.commit();
+            items.push(batch.map_or(0, |b| b.items.len()));
+        }
+        items
+    }
+
+    #[test]
+    fn streaming_updates_keep_settled_blocks_mounted() {
+        let prefix = |sections: usize| {
+            let block = "## Heading\n\nParagraph text.\n\n- item one\n- item two\n\n```rust\nlet x = 1;\n```\n\n> A quote.\n\n---\n\n";
+            block.repeat(sections)
+        };
+        let snapshots = |sections: usize| {
+            let base = prefix(sections);
+            vec![
+                format!("{base}Tail paragraph"),
+                format!("{base}Tail paragraph with more words"),
+                format!("{base}Tail paragraph with more words\n\n| Col A | Col B |\n"),
+                format!(
+                    "{base}Tail paragraph with more words\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n"
+                ),
+            ]
+        };
+
+        // Both documents exceed the viewport height so the root emits the same
+        // single overflow update alongside the tail's mount items.
+        let medium = run_steps(snapshots(3));
+        let long = run_steps(snapshots(12));
+        // Settled blocks before the tail keep their rows and emit zero mount
+        // items regardless of how many blocks precede the update.
+        assert_eq!(medium, long);
+        assert!(
+            medium.iter().all(|&n| n > 0),
+            "each step updates the tail: {medium:?}"
+        );
+    }
 }
 
 mod word_fade {

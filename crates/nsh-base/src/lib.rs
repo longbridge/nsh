@@ -92,7 +92,7 @@ pub use crate::emoji_picker::EMOJI_DATA;
 /// zstd-compressed (about 230 kB of 500 kB; license in
 /// `fonts/katex.LICENSE.txt`). The native runtimes embed them; `nsh` publishes
 /// them next to a web runtime, which fetches them for its first formula.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "math", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
 mod menu_bar;
