@@ -1000,7 +1000,8 @@ impl std::fmt::Display for ObjectPosition {
 }
 
 /// CSS OpenType feature settings, interned so text styles stay cheap to copy
-/// and hash. The empty list (`normal`) resets inherited settings.
+/// and hash. The empty list (`normal`) resets inherited settings. Tag lookup,
+/// effective features and CSS serialization are backend SPI, not app API.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FontFeatureSettings(u32);
 
@@ -1174,6 +1175,7 @@ impl FontFeatureSettings {
     }
 
     /// The explicit value for a tag, if set (without applying `fontVariant`).
+    #[doc(hidden)]
     pub fn get(self, tag: [u8; 4]) -> Option<u32> {
         let entries = self.entries();
         entries
@@ -1183,6 +1185,7 @@ impl FontFeatureSettings {
     }
 
     /// Effective OpenType tags and values, with explicit settings overriding variants.
+    #[doc(hidden)]
     pub fn effective(self, variant: FontVariant) -> impl Iterator<Item = ([u8; 4], u32)> {
         let entries = self.entries();
         variant
@@ -1198,6 +1201,7 @@ impl FontFeatureSettings {
     }
 
     /// Canonical CSS representation, including explicit zero values.
+    #[doc(hidden)]
     pub fn css(self) -> &'static str {
         if self.0 == 0 {
             return "normal";

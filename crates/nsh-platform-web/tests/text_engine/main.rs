@@ -59,8 +59,7 @@ mod ffi {
     }
     pub(crate) fn text_cluster_boxes(
         font: &str,
-        _: &str,
-        _: &str,
+        _: (&str, &str),
         _: f32,
         text: &str,
         rtl: bool,

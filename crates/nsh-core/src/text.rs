@@ -1550,6 +1550,7 @@ pub trait TextEngine {
     /// Whether the editable input's native text honors explicit OpenType
     /// feature settings. If not, the core measures its value and field
     /// sample without them, while still allowing them on the placeholder.
+    #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
         true
     }
