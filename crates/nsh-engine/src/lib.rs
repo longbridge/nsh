@@ -3395,15 +3395,19 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// again while that queues more, [`MAX_FLUSH_ROUNDS`] times at most.
     /// False on shutdown.
     fn flush(&mut self, rx: &Receiver<Message>) -> bool {
-        // (Not on a clock a test holds: its frames wait for the test's moves.)
-        let frames = self.clock.moves_with_frames();
         for _ in 0..MAX_FLUSH_ROUNDS {
             while let Ok(message) = rx.try_recv() {
                 if !self.handle(message, rx) {
                     return false;
                 }
             }
-            // A manual clock stays where it is: what is due now runs.
+            // A manual clock stays where it is: what is due now runs. Whether
+            // its frames move it is read here, once a round, after the
+            // messages above: a hold one of them took holds from now on. A
+            // held clock does not move with the frames — `hold_clock` turned
+            // that off — so none runs meanwhile, and none waits in here: the
+            // frames the app asks for wait for the test's moves.
+            let frames = self.clock.moves_with_frames();
             if !self.advance(std::time::Duration::ZERO, rx, frames) {
                 return false;
             }
