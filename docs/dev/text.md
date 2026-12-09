@@ -245,8 +245,15 @@
   `SelectionTexts::copied`. Android marks the runs with a span of their own in the laid out text, which its drawing,
   copies and TalkBack read; the web gives the runs `visibility: hidden`.
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
-  layout root at its content size (`update_attachments`), it becomes an object replacement character (U+FFFC,
-  `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
+  layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
+  in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
+  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
+  when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
+  final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the
+  text is sent once, with its attachments' sizes. A text sized by its content whose attachment is sized by its width
+  (a cyclic percentage) fits them once per commit (`attachments_fitted`). Then it becomes an object replacement
+  character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
   it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
   box, `align-*` classes; a node field like `zIndex`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and
