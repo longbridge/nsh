@@ -1830,6 +1830,16 @@ fn set_prop(
         return set_event(cx, p, event, value);
     }
     if name == "style" {
+        // A caller that passes the value the view has as `prev` (the
+        // `ios={{…}}`-style platform props set each key with its old value)
+        // does not get the same style object decoded and sent again, as a
+        // spread or a bound prop already skips it. Objects only: `prop`
+        // passes `undefined` as `prev`, and `style={undefined}` must still
+        // clear the style.
+        // SAFETY: inline checks of borrowed values.
+        if unsafe { qjs::JS_IsObject(value) && qjs::JS_IsStrictEqual(cx, value, prev) } {
+            return Ok(());
+        }
         // SAFETY: a context reference for the decoder, which reads `value`.
         let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
         let v = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, value)) };
@@ -7338,6 +7348,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&host), ["backdrop true", "backdrop false"]);
+    }
+
+    #[test]
+    fn unchanged_style_object_is_not_sent_again() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+
+        let styles = |host: &Host| {
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            ops.iter()
+                .filter(|o| matches!(o, Op::SetStyle { .. }))
+                .count()
+        };
+
+        // A platform prop sets each of its keys with the old value: the
+        // same style object is skipped, a new one is sent.
+        let host = Host::new().unwrap();
+        host.set_environment(&Environment {
+            os: Os::Ios,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element } from "nsh:rt";
+            const s = { padding: 4 };
+            const p = signal({ style: s, testID: "a" });
+            globalThis.p = p;
+            globalThis.s = s;
+            bindProp(element("view"), "ios", () => p());
+            bindProp(element("scroll"), "ios", () => ({ contentStyle: p().style }));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(styles(&host), 2);
+        host.eval_script("same.js", "p.set({ style: s, testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 0, "the same style object is not sent again");
+        host.eval_script("new.js", "p.set({ style: { padding: 8 }, testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 2, "a new style object is sent");
+        host.eval_script("gone.js", "p.set({ testID: 'b' });")
+            .unwrap();
+        assert_eq!(styles(&host), 2, "a removed style is cleared");
+
+        // `prop` knows no previous value: each call is sent, and
+        // `undefined` clears.
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const n = element("view");
+            const s = { padding: 4 };
+            prop(n, "style", s);
+            prop(n, "style", s);
+            prop(n, "style", undefined);
+            prop(n, "style", undefined);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(styles(&host), 4);
     }
 
     #[test]
