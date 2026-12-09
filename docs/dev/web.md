@@ -30,6 +30,8 @@ signed packages, hardening and VM limits are the native hosts' (`sandbox.md`).
 
 The stock `published-page` runtime lays out its surface in CSS pixels. Its main module leaves out the TUI cell-layout algorithm. The `Terminal` component uses the same web views and text as the rest of the page. A custom Rust runtime can still supply a cell grid to its own core.
 
+Web runtimes also enable `webview-no-downloads` on `nsh-core`, leaving out the native web view download coordinator and staging file layer because browser `<iframe>` web views never report or stage native downloads.
+
 Without `browser-core` the module runs a Rust app only (`nsh_start_rust`, `rust_app!`).
 
 Browser bindings live in `src/browser/` and `web/browser/`. Rust registry descriptions generate component,

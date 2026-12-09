@@ -1514,6 +1514,7 @@ pub(super) struct Components {
     pub(super) downloads: crate::webview::downloads::Downloads,
     /// The next id of a platform command answering a web view request
     /// (shared by the downloads' commands).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     next_webview_request: u64,
     /// The components' own lists, by node.
     virtual_lists: FxHashMap<NodeId, VirtualListState>,
@@ -1682,6 +1683,7 @@ impl Default for Components {
             presses: Vec::new(),
             hovers: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
+            #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
             virtual_lists: FxHashMap::default(),
             list_counts: FxHashMap::default(),
@@ -8602,16 +8604,35 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
             }
             Action::DownloadDecision {
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 node,
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 id,
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 decision,
                 answer,
             } => {
-                let effects = self
-                    .components
-                    .downloads
-                    .decide(node, &id, decision, answer);
-                self.apply_download_effects(effects);
+                #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+                answer.borrow_mut().deliver(Err(
+                    "web view downloads are not supported on this platform".into(),
+                ));
+                #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+                {
+                    let effects = self
+                        .components
+                        .downloads
+                        .decide(node, &id, decision, answer);
+                    self.apply_download_effects(effects);
+                }
             }
             Action::PickScreenColor(answer) => {
                 if !self.components.environment.screen_color {
@@ -8662,6 +8683,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies what the downloads ask of the core
     /// ([`crate::webview::downloads::Effect`]).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn apply_download_effects(&mut self, effects: Vec<crate::webview::downloads::Effect>) {
         use crate::webview::downloads::Effect;
         for effect in effects {
@@ -8696,6 +8718,7 @@ impl<M: TextEngine> Core<M> {
 
     /// A request id no outstanding download command uses (downloads and
     /// the app's platform replies share one id space per core).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn alloc_webview_request(&mut self) -> u64 {
         loop {
             let id = self.components.next_webview_request;
@@ -8711,6 +8734,10 @@ impl<M: TextEngine> Core<M> {
     /// sessions (and their staging files) stay until the platform confirms
     /// its writer stopped, even though the node is gone: the reply or end
     /// still reaches the core, and only then is cleanup allowed.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn webview_released(&mut self, _id: NodeId) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn webview_released(&mut self, id: NodeId) {
         let effects = self.components.downloads.teardown(id);
         // The node still exists but this commit's command queue was already
@@ -8750,6 +8777,15 @@ impl<M: TextEngine> Core<M> {
     /// A platform's report of a download ([`EventKind::DownloadOffer`],
     /// `DownloadProgress`, `DownloadEnd`): consumed here, so it never
     /// reaches a listener or JS.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    fn download_event(&mut self, _id: NodeId, kind: EventKind, _payload: &EventPayload) -> bool {
+        matches!(
+            kind,
+            EventKind::DownloadOffer | EventKind::DownloadProgress | EventKind::DownloadEnd
+        )
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn download_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
         match kind {
             EventKind::DownloadOffer => {
@@ -8814,6 +8850,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Applies the downloads' file work and deadlines (once per commit).
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn poll_downloads(&mut self) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn poll_downloads(&mut self) {
         let effects = self.components.downloads.poll(crate::time::now());
         if !effects.is_empty() {
@@ -8827,6 +8867,10 @@ impl<M: TextEngine> Core<M> {
     /// they are cancelled ([`crate::webview::CancelReason::NoListener`]).
     /// The view stays mounted, and a listener removed and added back in the
     /// same turn changes nothing: only the mask the turn ended with counts.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn sync_download_listeners(&mut self) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn sync_download_listeners(&mut self) {
         let nodes = self.components.downloads.unobserved_nodes(|node| {
             self.key(node).is_ok_and(|key| {
@@ -8842,7 +8886,14 @@ impl<M: TextEngine> Core<M> {
 
     /// When the downloads' next deadline is due (the engine wakes then).
     pub fn download_deadline(&self) -> Option<crate::time::Instant> {
-        self.components.downloads.deadline()
+        #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+        {
+            None
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+        {
+            self.components.downloads.deadline()
+        }
     }
 
     /// Native animations that ended: the components' resolve their
@@ -9566,6 +9617,11 @@ impl<M: TextEngine> Core<M> {
             // ([`crate::webview::WebViewRequest`]), on the node it was sent
             // to. A reply whose writer stopped is the only thing that
             // permits cleaning a staging file.
+            // `WebViewOperation` is currently download-only; narrow this if
+            // non-download web view operations are added later.
+            #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+            EventKind::WebViewReply => true,
+            #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             EventKind::WebViewReply => {
                 let EventPayload::Json(reply) = payload else {
                     return false;
@@ -10263,6 +10319,7 @@ fn pixels(n: f64) -> crate::geometry::DevicePixels {
 
 /// Whether `url` names content of the page itself (`data:`, `blob:`), which
 /// a download takes from the page rather than from a host.
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 fn page_content(url: &str) -> bool {
     let scheme = url.split(':').next().unwrap_or_default();
     url.contains(':')
