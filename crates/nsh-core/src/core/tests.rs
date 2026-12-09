@@ -9070,6 +9070,65 @@ fn accessibility_described_by_a_hidden_line_still_describes() {
 }
 
 #[test]
+fn a_page_outside_a_stack_warns_and_one_in_a_stack_does_not() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    assert!(c.denied.is_empty(), "{:?}", c.denied);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    assert!(
+        c.denied
+            .iter()
+            .any(|m| m.contains("`NavPage` (node 5) is rendered outside a `NavStack`")),
+        "{:?}",
+        c.denied
+    );
+}
+
+#[test]
 fn screens_fill_their_stack_below_the_header() {
     let mut c = core();
     c.set_safe_area(crate::EdgeInsets {
@@ -12204,6 +12263,164 @@ fn a_part_that_is_a_group_passes_its_groups_press_on() {
     c.assert_group_readers_counted();
 }
 
+/// A control (2), already pressed, and a view (5) out of it.
+fn pressed_control() -> Core<FakeEngine> {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group/held");
+    view_with_classes(&mut c, 5, "h-8");
+    c.commit().unwrap();
+    c.set_states(2, crate::tailwind::state::PRESSED);
+    c.commit();
+    c
+}
+
+/// Part 3 with `classes`, holding view 4 with `inner`, joins control 2;
+/// `projected`: it shows the control's press from the start.
+fn part_joins(c: &mut Core<FakeEngine>, classes: &str, inner: &str, projected: bool) {
+    let mut ops = vec![
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        class_op(3, classes),
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        class_op(4, inner),
+        Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        },
+    ];
+    if projected {
+        ops.push(Op::SetProp {
+            id: 3,
+            prop: Prop::ProjectedActive(Some("held")),
+        });
+    }
+    ops.push(Op::Insert {
+        parent: 2,
+        child: 3,
+        before: None,
+    });
+    apply(c, ops);
+}
+
+#[test]
+fn a_part_that_is_a_group_meeting_a_pressed_control_passes_its_release_on() {
+    // A part that is a group of its own joins a control already pressed,
+    // or starts showing its press then: the views inside it reading its
+    // `group-active:` show the press, then the release.
+    for projected in [true, false] {
+        let mut c = pressed_control();
+        part_joins(
+            &mut c,
+            "group/inner h-8",
+            "h-4 opacity-100 group-active/inner:opacity-50",
+            projected,
+        );
+        let batch = c.commit();
+        if !projected {
+            apply(
+                &mut c,
+                vec![Op::SetProp {
+                    id: 3,
+                    prop: Prop::ProjectedActive(Some("held")),
+                }],
+            );
+            let batch = c.commit();
+            assert_eq!(opacity_of(&batch, 4), Some(0.5), "told later");
+        } else {
+            assert_eq!(opacity_of(&batch, 4), Some(0.5), "joined");
+        }
+        c.set_states(2, 0);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, 4), Some(1.0), "projected: {projected}");
+        c.assert_group_readers_counted();
+    }
+}
+
+#[test]
+fn a_part_meeting_a_pressed_control_shows_its_press() {
+    use crate::tailwind::state::PRESSED;
+    // A part (`active:`) joins a control already pressed: it shows the
+    // press, then the release.
+    let part = "h-8 opacity-100 active:opacity-75";
+    let mut c = pressed_control();
+    part_joins(&mut c, part, "h-4", true);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(0.75));
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0));
+    // It leaves the pressed control, then comes back after its release.
+    let mut c = pressed_control();
+    part_joins(&mut c, part, "h-4", true);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5,
+            child: 3,
+            before: None,
+        }],
+    );
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0), "left");
+    c.set_states(2, 0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        }],
+    );
+    c.commit();
+    c.set_states(2, PRESSED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(0.75), "pressed again");
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0), "released again");
+    c.assert_group_readers_counted();
+}
+
+#[test]
+fn a_groups_first_hover_gives_it_no_rare_parts() {
+    use crate::tailwind::state::HOVERED;
+    // The rows of a list, each a `group`: the pointer passing over them
+    // hovers each for the first time, which must not allocate per row.
+    let mut c = core();
+    view_with_classes(&mut c, 2, "h-full");
+    let rows = 20;
+    let mut views = Vec::new();
+    for i in 0..rows {
+        views.push((100 + 2 * i, 2, "group h-4"));
+        views.push((
+            101 + 2 * i,
+            100 + 2 * i,
+            "h-2 opacity-100 group-hover:opacity-50",
+        ));
+    }
+    views_in(&mut c, &views);
+    c.commit().unwrap();
+    for i in 0..rows {
+        let row = 100 + 2 * i;
+        c.set_states(row, HOVERED);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, row + 1), Some(0.5));
+        c.set_states(row, 0);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, row + 1), Some(1.0));
+        let key = c.key(row).unwrap();
+        assert!(c.nodes[key as usize].rare.is_none(), "row {row}");
+    }
+}
+
 #[test]
 fn untracked_states_are_forgotten() {
     use crate::tailwind::state::{HOVERED, PRESSED};
@@ -14046,6 +14263,7 @@ fn pressed_current_and_level_decode_from_js() {
     use crate::AccessibilityRole as R;
     for (name, r) in [
         ("textbox", R::Textbox),
+        ("status", R::Status),
         ("group", R::Group),
         ("region", R::Region),
         ("navigation", R::Navigation),
@@ -36733,12 +36951,20 @@ mod rust_windows {
             _ => None,
         });
         assert_eq!(config.map(|c| c.window), Some(window));
+        // Laid out at the window's size (its `defaultSize`) before the
+        // platform reports the dialog's, not the main window's (#5124).
+        assert_eq!(frame_of(&batch, dialog), Some(rect(0.0, 0.0, 300.0, 100.0)));
         // The window's own root: in the main window.
         let config = batch.items.iter().find_map(|i| match i {
             MountItem::ModalConfig { id, config } if *id == window => Some(config.clone()),
             _ => None,
         });
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
+        // The platform reports the window's size: the dialog, whose own it
+        // has not reported yet, follows it.
+        c.set_root_size(window, size(px(640.0), px(480.0)), Default::default());
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, dialog), Some(rect(0.0, 0.0, 640.0, 480.0)));
     }
 
     /// A dialog with a disabled button, an enabled one and a field.
@@ -69620,6 +69846,74 @@ fn a_view_in_a_drawn_header_is_measured_from_the_window() {
 }
 
 #[test]
+fn drawn_header_sits_inside_screen_borders() {
+    let mut c = core();
+    c.set_header_heights(crate::NO_NATIVE_HEADER.0, crate::NO_NATIVE_HEADER.1);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            style_op(2, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            style_op(
+                3,
+                &[
+                    ("borderLeftWidth", StyleValue::Number(2.0)),
+                    ("borderRightWidth", StyleValue::Number(1.0)),
+                    ("borderTopWidth", StyleValue::Number(3.0)),
+                ],
+            ),
+            Op::Create {
+                id: 4,
+                tag: Tag::HeaderItem,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::HeaderSlot(crate::HeaderSlot::Header),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(44.0))]),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(8, &[("flex", StyleValue::Number(1.0))]),
+            insert(4, 6),
+            insert(3, 4),
+            insert(3, 8),
+            insert(2, 3),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    c.set_viewport(size_pt(320.0, 480.0));
+    c.commit().unwrap();
+    let header = c.measure(4).expect("header laid out");
+    let body = c.measure(8).expect("body laid out");
+    // The drawn header aligns with the screen's body inside its border box.
+    assert_eq!(header.page.x.0, 2.0);
+    assert_eq!(header.page.y.0, 3.0);
+    assert_eq!(header.frame.size.width.0, 320.0 - 2.0 - 1.0);
+    assert_eq!(header.frame.size.height.0, 44.0);
+    assert_eq!(body.page.x.0, header.page.x.0);
+    assert_eq!(body.frame.size.width.0, header.frame.size.width.0);
+    assert_eq!(body.page.y.0, header.page.y.0 + header.frame.size.height.0);
+}
+
+#[test]
 fn locale_change_rebuilds_and_remeasures_existing_text_and_inputs() {
     use std::{cell::RefCell, rc::Rc};
 
@@ -74031,7 +74325,7 @@ fn space_y_with_positional_children_stays_linear_and_matches_full_restyle() {
     let count = children.len();
     for (i, &k) in children.iter().enumerate() {
         let expected_spaced = i + 1 < count;
-        assert_eq!(c.nodes[k as usize].spaced, expected_spaced, "child {i}");
+        assert_eq!(c.nodes[k as usize].spaced(), expected_spaced, "child {i}");
         let expected_bits = Core::<FakeEngine>::position_at(i, count);
         assert_eq!(
             c.nodes[k as usize].position_used, expected_bits,
@@ -74060,7 +74354,7 @@ fn space_y_with_positional_children_stays_linear_and_matches_full_restyle() {
         ],
     );
     c.commit();
-    assert!(!c.nodes[c.key(10).unwrap() as usize].spaced);
+    assert!(!c.nodes[c.key(10).unwrap() as usize].spaced());
 }
 
 /// Relations indexed by `Key` keep `sync_relations`, updates, description
@@ -76496,9 +76790,11 @@ fn bench_virtual_list_key_at_vs_keys_1m() {
 /// view's text color, filled in when the drawing is painted (#5078).
 #[test]
 fn canvas_current_color_paints_with_the_text_color() {
-    use crate::canvas::{CanvasOp, Num, Paint, ViewPaint};
-    use crate::js::canvas::{CV_FILL_RECT, CV_FILL_STYLE, CV_STROKE_STYLE};
-    use crate::style::Color;
+    use crate::{
+        canvas::{CanvasOp, Num, Paint, ViewPaint},
+        js::canvas::{CV_FILL_RECT, CV_FILL_STYLE, CV_STROKE_STYLE},
+        style::Color,
+    };
 
     let list = L(vec![
         serde_json::json!(CV_FILL_STYLE),

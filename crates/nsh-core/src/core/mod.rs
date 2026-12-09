@@ -681,7 +681,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…), kept in a byte: the core keeps one record per node.
+/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
+/// core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -698,9 +699,19 @@ impl Positional {
     /// Its `space-*` children moved and wait in `Core::position_parents`
     /// for their spacing margins to be synced (`classes.rs` `flush_positions`).
     const SPACING: Self = Self(8);
+    /// It is styled with the margin its parent's `space-*` gives it.
+    const SPACED: Self = Self(16);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
+    }
+
+    fn set(&mut self, flag: Self, on: bool) {
+        if on {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
     }
 
     fn remove(&mut self, flag: Self) {
@@ -753,14 +764,18 @@ struct Node {
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
     /// is not walked when its states change.
     group_inside: u32,
+    /// A group's: the states the `group-*:` classes inside it were last
+    /// told of (`classes.rs` `states_changed`): only the readers of the bits
+    /// that differ from these are restyled. Kept here, not with what only
+    /// some nodes have, as every group row of a list sets it on its first
+    /// hover: that must not allocate.
+    group_seen: u16,
     /// What only some nodes have: state styles, the styles of a page's
     /// header or a list's content ([`classes::NodeParts`]).
     parts: Option<Box<classes::NodeParts>>,
-    /// What its children's positions among them are to it
-    /// ([`Positional`]).
+    /// What its children's positions among them are to it, and whether
+    /// it is spaced among its siblings ([`Positional`]).
     positional: Positional,
-    /// Styled with the margin its parent's `space-*` gives it.
-    spaced: bool,
     /// What the views above it passed on to it, as it took it last
     /// ([`Core::inherit`]): its texts, inputs and drawings read it, and its
     /// classes its color (`currentColor`). Taken out of the tree, it keeps
@@ -906,10 +921,6 @@ struct Rare {
     /// canvases inside it); `None` while it sets none.
     paint: Option<Rc<PaintStyle>>,
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
-    /// A group's: the states the `group-*:` classes inside it were last
-    /// told of (`classes.rs` `states_changed`): only the readers of the bits
-    /// that differ from these are restyled.
-    group_seen: u16,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
     /// A shader's program, uniforms and layer.
@@ -1025,7 +1036,6 @@ impl Default for Rare {
             component: None,
             control: None,
             animated: Vec::new(),
-            group_seen: 0,
             data: Box::default(),
             paint: None,
             drawing: None,
@@ -1065,6 +1075,11 @@ thread_local! {
 }
 
 impl Node {
+    /// It is styled with the margin its parent's `space-*` gives it.
+    fn spaced(&self) -> bool {
+        self.positional.has(Positional::SPACED)
+    }
+
     /// Its rare parts, the defaults while it has set none.
     fn rare(&self) -> &Rare {
         match &self.rare {
@@ -1309,9 +1324,9 @@ impl Node {
             projected: 0,
             passed_hover: false,
             group_inside: 0,
+            group_seen: 0,
             parts: None,
             positional: Positional::NONE,
-            spaced: false,
             inherits: inherited.clone(),
             ch: 0.0,
             reads_ch: false,
@@ -1491,10 +1506,12 @@ struct Inherited {
 fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
     let t = style.transition?;
     use crate::effects::{Transition, TransitionProps};
-    t.properties.has(TransitionProps::COLORS).then_some(Transition {
-        properties: TransitionProps(TransitionProps::COLORS),
-        ..t
-    })
+    t.properties
+        .has(TransitionProps::COLORS)
+        .then_some(Transition {
+            properties: TransitionProps(TransitionProps::COLORS),
+            ..t
+        })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's
@@ -2846,6 +2863,21 @@ impl<M: TextEngine> Core<M> {
         self.components.runtime.set_updater(updater);
     }
 
+    /// Warns (once per page) of a `NavPage` put anywhere but in a
+    /// `NavStack`: only a stack shows its pages, so it would be blank.
+    fn warn_misplaced_page(&mut self, parent: NodeId, child: NodeId) {
+        let (Ok(p), Ok(c)) = (self.key(parent), self.key(child)) else {
+            return;
+        };
+        if self.nodes[c as usize].kind == Kind::Screen && self.nodes[p as usize].kind != Kind::Stack
+        {
+            self.deny(format!(
+                "a `NavPage` (node {child}) is rendered outside a `NavStack`: it is not shown; \
+                 render it from a `NavStack`'s route, or use a `View`"
+            ));
+        }
+    }
+
     /// Logs (once) that the app was refused `what`.
     fn deny(&mut self, what: String) {
         if self.denied.len() < 256 && self.denied.insert(what.clone()) {
@@ -3750,6 +3782,7 @@ impl<M: TextEngine> Core<M> {
                 before,
             } => {
                 self.insert(parent, child, before)?;
+                self.warn_misplaced_page(parent, child);
                 // Its corners follow its new parent's.
                 if let Ok(key) = self.key(child)
                     && self.nodes[key as usize].rare().parent_corners
@@ -4237,9 +4270,16 @@ impl<M: TextEngine> Core<M> {
     /// (`set_root_size`), else, for the root of a window of the app's own,
     /// the window's size as the core knows it (its content's with
     /// `sizeToContent`, the placement's or `defaultSize`), else a dialog's
+    /// window's: that of the window of the app's own it shows in, or the
     /// main window's. `None`: a window whose size only its platform knows,
     /// laid out at its content's size until the platform reports it, never
     /// at the main window's.
+    ///
+    /// A dialog in a window of the app's own is first laid out before the
+    /// platform reports its size: at the main window's (the surface's,
+    /// which an app showing its content in `<Window>` never resizes), its
+    /// first frame would show its content placed for that size, as a
+    /// side sheet flashing away from its edge (#5124).
     pub(crate) fn root_view_size(&self, key: Key) -> Option<Size<Points>> {
         let node = &self.nodes[key as usize];
         if let Some(size) = node.root.as_ref().and_then(|r| r.reported) {
@@ -4247,6 +4287,13 @@ impl<M: TextEngine> Core<M> {
         }
         if self.window_ids.values().any(|(id, _)| *id == node.id) {
             return self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+        }
+        let window = self.window_of(key);
+        if window != crate::ROOT_ID
+            && let Ok(window) = self.key(window)
+            && let Some(size) = self.root_view_size(window)
+        {
+            return Some(size);
         }
         Some(self.viewport)
     }
@@ -5911,7 +5958,8 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id)?;
         let node = &mut self.nodes[key as usize];
         node.set_rare(patch, |r| &mut r.inline_style);
-        if node.classes.is_some() || node.spaced || node.rare().inline_style.reads_current_color() {
+        if node.classes.is_some() || node.spaced() || node.rare().inline_style.reads_current_color()
+        {
             self.restyle(key);
             return Ok(());
         }
@@ -6476,7 +6524,7 @@ impl<M: TextEngine> Core<M> {
             list.set_mirrored(mirrored);
         }
         // A spaced child's margin is on its end side.
-        let logical = node.has_logical || node.spaced;
+        let logical = node.has_logical || node.spaced();
         let kind = node.kind;
         if let Some(base) = node
             .rare
@@ -12974,6 +13022,29 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// The borders of the screen owning a drawn `header` slot (`HeaderSlot::Header`
+    /// without a native header), so the header sits inside the screen's border box
+    /// just like the screen's body and does not cover its borders.
+    fn drawn_header_border(&self, key: Key) -> crate::Edges<Points> {
+        if self.native_header() {
+            return crate::Edges::default();
+        }
+        let node = &self.nodes[key as usize];
+        if node.kind != Kind::HeaderItem
+            || !node
+                .root
+                .as_ref()
+                .is_some_and(|r| r.slot == HeaderSlot::Header)
+        {
+            return crate::Edges::default();
+        }
+        let parent = node.parent;
+        if parent == NO_KEY {
+            return crate::Edges::default();
+        }
+        self.nodes[parent as usize].view_style.borders.widths
+    }
+
     /// Without a native header: the height of screen `key`'s `header` slot,
     /// laid out first (as wide as the screen), 0 without one.
     fn drawn_header(&mut self, key: Key) -> f32 {
@@ -13041,7 +13112,7 @@ impl<M: TextEngine> Core<M> {
                 (size, header, definite(size))
             }
             // A screen's `header` without a native header: as wide as the
-            // screen, as tall as its content.
+            // screen inside its borders, as tall as its content.
             Kind::HeaderItem if !native_header && root.slot == HeaderSlot::Header => {
                 let Some(mut screen) = self.screen_size(parent) else {
                     return;
@@ -13051,6 +13122,10 @@ impl<M: TextEngine> Core<M> {
                 // kept the hidden stack's former size) and emits its frames.
                 if self.drawn_header_hidden(key) {
                     screen = Size::default();
+                } else {
+                    let border = self.drawn_header_border(key);
+                    screen.width =
+                        Points((screen.width.0 - border.left.0 - border.right.0).max(0.0));
                 }
                 (
                     size_pt(screen.width.0, 0.0),
@@ -13115,7 +13190,13 @@ impl<M: TextEngine> Core<M> {
                 },
             ),
         };
-        let changed = root.laid_out != Some((size, header));
+        let header_border = self.drawn_header_border(key);
+        let origin_changed = kind == Kind::HeaderItem
+            && !native_header
+            && root.slot == HeaderSlot::Header
+            && !self.drawn_header_hidden(key)
+            && node.frame.origin != Point::new(header_border.left, header_border.top);
+        let changed = root.laid_out != Some((size, header)) || origin_changed;
         if !changed && !self.layout.dirty(layout) {
             return;
         }
@@ -13189,6 +13270,9 @@ impl<M: TextEngine> Core<M> {
         self.layout_root(layout, available);
         if kind == Kind::Modal {
             self.fit_window(key, layout);
+        }
+        if origin_changed {
+            self.nodes[key as usize].emitted = None;
         }
         self.emit_frames(key);
         let screen = match kind {
@@ -13941,6 +14025,12 @@ impl<M: TextEngine> Core<M> {
             let offset = Origin::default().to(origin, ratio);
             frame.origin.x.0 += offset.x;
             frame.origin.y.0 += offset.y;
+        } else {
+            let border = self.drawn_header_border(key);
+            if border.left != Points::ZERO || border.top != Points::ZERO {
+                frame.origin.x.0 += border.left.0;
+                frame.origin.y.0 += border.top.0;
+            }
         }
         if self.nodes[key as usize].rare().follow.is_some() {
             // Its frame along the main axis is the element's it follows,

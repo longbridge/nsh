@@ -1726,6 +1726,7 @@ fn role_index(role: AccessibilityRole) -> i32 {
         AlertDialog => 44,
         Textbox => 45,
         TabPanel => 46,
+        Status => 47,
     }
 }
 
@@ -2224,6 +2225,15 @@ mod tests {
         assert_eq!(
             role_index(AccessibilityRole::Textbox),
             role_index(AccessibilityRole::AlertDialog) + 1
+        );
+    }
+
+    /// A status element follows the roles `A11y.java` already names.
+    #[test]
+    fn a_status_follows_the_roles_a11y_java_names() {
+        assert_eq!(
+            role_index(AccessibilityRole::Status),
+            role_index(AccessibilityRole::TabPanel) + 1
         );
     }
 

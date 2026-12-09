@@ -1624,7 +1624,7 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::Text => Ax::Text,
         Role::Adjustable => Ax::Slider,
         Role::Header => Ax::Heading,
-        Role::Summary => Ax::Status,
+        Role::Summary | Role::Status => Ax::Status,
         Role::Alert => Ax::Alert,
         Role::Checkbox => Ax::CheckBox,
         // An input's field is the combo box (`editor_field`).
@@ -1800,6 +1800,10 @@ mod tests {
         assert_eq!(
             role_for(&with_role(Role::Textbox), ViewKind::View, false),
             Ax::TextField
+        );
+        assert_eq!(
+            role_for(&with_role(Role::Status), ViewKind::View, false),
+            Ax::Status
         );
     }
 

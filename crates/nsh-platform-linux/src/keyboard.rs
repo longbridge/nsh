@@ -343,6 +343,7 @@ pub(crate) fn released(
     let mut event = key_event(surface, keyval, keycode, state, KeyPhase::Up);
     event.timestamp = time;
     event.default_prevented = captures(surface, view, &event, keycode, state, group);
+    event.is_composing = crate::text_input::is_composing(view);
     notify(surface, view, EventKind::KeyUp, event);
 }
 

@@ -29,16 +29,15 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIApplication, UIApplicationDidBecomeActiveNotification,
-    UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification,
-    UIApplicationState, UIApplicationWillEnterForegroundNotification,
-    UIApplicationWillResignActiveNotification, UIDevice, UIFocusAnimationCoordinator,
-    UIFocusUpdateContext, UIFont, UIFontTextStyleBody, UIKeyboardAnimationCurveUserInfoKey,
-    UIKeyboardAnimationDurationUserInfoKey, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
-    UIResponder, UISceneActivationState, UISceneDidActivateNotification,
-    UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
-    UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
-    UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
+    UIApplicationDidEnterBackgroundNotification, UIApplicationState,
+    UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
+    UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
+    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardWillHideNotification, UIPress, UIPressesEvent, UIResponder, UISceneActivationState,
+    UISceneDidActivateNotification, UISceneDidEnterBackgroundNotification,
+    UISceneWillDeactivateNotification, UISceneWillEnterForegroundNotification, UITraitCollection,
+    UITraitEnvironment, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
     UIViewLayoutRegionAdaptivityAxis, UIWindowScene,
 };
 
@@ -172,6 +171,9 @@ pub(crate) struct RootViewIvars {
     fonts: RefCell<Vec<Vec<u8>>>,
     /// Keyboard notification registrations.
     observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    /// The running app's image caches, which the process's memory observer
+    /// trims too ([`crate::system::observe_memory`]).
+    images: crate::system::SurfaceImages,
     /// Links that came before the engine started ([`Surface::url_scheme`]).
     url_schemes: RefCell<Vec<String>>,
     /// Whether scroll views make their content's views only near their
@@ -419,6 +421,7 @@ impl RootView {
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
             observers: RefCell::new(Vec::new()),
+            images: Default::default(),
             url_schemes: RefCell::new(Vec::new()),
             content_culling: Cell::new(content_culling),
             #[cfg(feature = "dev")]
@@ -787,8 +790,10 @@ impl RootView {
                 view.publish_environment();
                 // Nothing of the surface shows until it comes back: its
                 // decoded images no view holds only add to what the
-                // system weighs when it ends background apps.
-                if state == Lifecycle::Background {
+                // system weighs when it ends background apps. The app's
+                // own background (every surface's) is the process's memory
+                // observer's to trim, before the caches all surfaces share.
+                if state == Lifecycle::Background && of_scene {
                     view.trim_images(Trim::Background);
                 }
             }
@@ -821,59 +826,11 @@ impl RootView {
         }
     }
 
-    /// Under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`)
-    /// the surface lets go of the images it keeps only to show them faster;
-    /// the process's own caches go in [`crate::system::observe_memory`].
-    fn observe_memory_warning(this: &Retained<Self>) {
-        let center = NSNotificationCenter::defaultCenter();
-        let weak = Weak::from_retained(this);
-        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-            let Some(view) = weak.load() else { return };
-            view.trim_images(Trim::Pressure);
-        });
-        // SAFETY: an immutable UIKit constant; the block only touches the
-        // view on the main queue it is delivered on, and the observer is
-        // removed when the view stops.
-        let observer = unsafe {
-            center.addObserverForName_object_queue_usingBlock(
-                Some(UIApplicationDidReceiveMemoryWarningNotification),
-                None,
-                Some(&NSOperationQueue::mainQueue()),
-                &block,
-            )
-        };
-        this.ivars().observers.borrow_mut().push(observer);
-    }
-
     /// Lets go of the images the surface keeps only to show them faster
-    /// ([`Mounter::trim_images`]); what its views show stays.
+    /// ([`crate::image::ImageCaches::trim`]); what its views show stays.
     fn trim_images(&self, trim: Trim) {
-        let Some(mounter) = self
-            .ivars()
-            .running
-            .borrow()
-            .as_ref()
-            .map(|r| r.mounter.clone())
-        else {
-            return;
-        };
-        // A batch being applied holds the mounter: then on the next turn.
-        let busy = match mounter.get(self.mtm()).try_borrow() {
-            Ok(m) => {
-                if let Some(m) = m.as_ref() {
-                    m.trim_images(trim);
-                }
-                false
-            }
-            Err(_) => true,
-        };
-        if busy {
-            DispatchQueue::main().exec_async(move || {
-                let mtm = MainThreadMarker::new().expect("main queue");
-                if let Some(m) = mounter.get(mtm).borrow().as_ref() {
-                    m.trim_images(trim);
-                }
-            });
+        if let Some(caches) = self.ivars().images.borrow().as_ref() {
+            caches.trim(trim);
         }
     }
 
@@ -1176,6 +1133,7 @@ impl RootView {
         }
         // The app's downloaded images go through its disk cache.
         installed.set_image_cache(engine.image_cache());
+        *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
         }
@@ -1193,6 +1151,7 @@ impl RootView {
 
     /// Stops the engine and removes all native views.
     fn stop(&self) {
+        self.ivars().images.borrow_mut().take();
         let running = self.ivars().running.borrow_mut().take();
         if let Some(Running { engine, mounter }) = running {
             drop(engine);
@@ -1340,8 +1299,7 @@ impl Surface {
         let view = RootView::new(mtm, frame, app.into(), options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
-        RootView::observe_memory_warning(&view);
-        crate::system::observe_memory();
+        crate::system::observe_memory(&view.ivars().images);
         RootView::observe_time_zone(&view);
         RootView::observe_locale(&view);
         RootView::observe_network(&view);

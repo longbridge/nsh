@@ -189,6 +189,7 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
     // Before the key acts: the focus it moves shows (`focus-visible:`).
     surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     let mut key = key_event(event, Phase::Down);
+    key.is_composing = composing(surface, event);
     let captured = captures(surface, &view, event);
     // A typing key under a `captureKeys="text"` rule moves into its input
     // before any default: the input then receives this very event.
@@ -325,6 +326,7 @@ pub(crate) fn key_up(surface: &Surface, event: &NSEvent) -> bool {
         return false;
     }
     let mut key = key_event(event, Phase::Up);
+    key.is_composing = composing(surface, event);
     let captured = captures(surface, &view, event);
     key.default_prevented = captured;
     remember(surface, event);
@@ -383,6 +385,7 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
     key.modifiers = crate::input::modifiers(event.modifierFlags());
     key.timestamp = crate::input::event_time(event);
     key.default_prevented = captures(surface, &view, event);
+    key.is_composing = composing(surface, event);
     let kind = if down {
         EventKind::KeyDown
     } else {
@@ -551,6 +554,13 @@ fn rule_captures(rule: &KeyCapture, stroke: Option<&Keystroke>) -> bool {
         return false;
     }
     rule.captures_key(stroke)
+}
+
+/// Whether an input method is composing in the event's window.
+fn composing(surface: &Surface, event: &NSEvent) -> bool {
+    event
+        .window(surface.mtm)
+        .is_some_and(|window| crate::keymap::composing(&window))
 }
 
 /// The transition being reported.

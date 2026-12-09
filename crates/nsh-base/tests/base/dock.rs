@@ -84,6 +84,24 @@ fn layout_text(layout: &DockAreaLayout) -> String {
     out
 }
 
+/// The layout of `two_groups` with the first group at 300, written as an app
+/// writes one in TSX: no node has an id (a `DockLayout` assigns them).
+fn written_without_ids() -> DockAreaLayout {
+    fn tabs(panels: &[&'static str]) -> DockNode {
+        DockNode::Tabs {
+            id: None,
+            panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+            active_index: 0,
+        }
+    }
+    DockAreaLayout::new(DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![tabs(&["a", "b"]), tabs(&["c"])],
+        sizes: vec![Some(px(300.0)), None],
+    })
+}
+
 /// Two groups side by side (`a b`, 400 wide, and `c`).
 fn two_groups() -> DockAreaLayout {
     DockAreaLayout::new(
@@ -137,6 +155,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
     let (width, height, compact) = (props.width, props.height, props.compact);
     let zoom = signal(String::from("none"));
     let locked = signal(false);
+    let group_a = signal(String::from("none"));
     let area = component_ref::<DockArea>();
     let api = move |f: &dyn Fn(&DockAreaApi)| {
         if let Some(api) = area.api::<DockAreaApi>() {
@@ -260,6 +279,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
             format!("Sizes {}", parts.join(" "))
         }))
         .child(text(move || format!("Zoom {}", zoom.get())))
+        .child(text(move || format!("Group of a {}", group_a.get())))
         .child(
             view()
                 .flex_row()
@@ -290,6 +310,19 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                     }),
                 ))
                 .child(button("remove-x", Box::new(|a| a.remove_panel("x".into()))))
+                .child(
+                    view()
+                        .test_id("write-layout")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || layout.set(written_without_ids())),
+                )
+                .child(button(
+                    "show-group-a",
+                    Box::new(move |a| {
+                        group_a.set(format!("{:?}", a.group_of("a".into())));
+                    }),
+                ))
                 .child(button(
                     "remove-all",
                     Box::new(|a| {
@@ -1137,6 +1170,47 @@ fn at_compact_width_a_drag_reorders_the_tabs() {
     .unwrap();
     app.wait_for("Layout h([*c a b]:400)").unwrap();
     assert!(app.shows("Panel c"));
+}
+
+/// The id of the group holding `a`, as the area names it.
+fn group_of_a(app: &mut Headless) -> String {
+    app.press("id:show-group-a").unwrap();
+    app.screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Group of a ").map(str::to_string))
+        .expect("the group of a is shown")
+}
+
+#[test]
+fn a_layout_the_app_writes_again_keeps_its_groups() {
+    let mut app = start(two_groups(), 1000.0);
+    let before = group_of_a(&mut app);
+    assert_ne!(before, "None");
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    // The app writes the layout anew, without ids, resizing the first group.
+    app.press("id:write-layout").unwrap();
+    // The new size shows the layout was passed again.
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    assert_eq!(
+        group_of_a(&mut app),
+        before,
+        "the group of `a` is a new one"
+    );
+}
+
+#[test]
+fn a_center_emptied_of_its_last_group_takes_panels_again() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:remove-all").unwrap();
+    app.wait_for("Empty Center").unwrap();
+    app.press("id:write-layout").unwrap();
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    // A panel renders once its tab is the active one.
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Layout h([a *b]:300 [*c])").unwrap();
+    app.press("id:bump-b").unwrap();
+    app.wait_for("Count b 1").unwrap();
 }
 
 #[test]
