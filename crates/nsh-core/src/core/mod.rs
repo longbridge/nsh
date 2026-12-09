@@ -1190,6 +1190,12 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
+        // A text without a transition of its own eases the color it
+        // inherits with the view that sets it ([`Inherited::color_transition`]).
+        if self.kind == Kind::Text && style.transition.is_none() && self.text_style.color.is_none()
+        {
+            style.transition = self.inherits.color_transition;
+        }
         style.shows_label = self.rare().cell_label != terminal_layout::Labelled::No;
         style.label_arrow_only = self.rare().cell_label == terminal_layout::Labelled::Arrow;
         if let Some(sides) = self.rare().cell_border {
@@ -1462,6 +1468,22 @@ struct Inherited {
     indent: Option<Points>,
     /// The paint properties ([`Core::resolved_paint`]).
     paint: PaintStyle,
+    /// The color transition of the nearest view that sets `color`: a text
+    /// without a `transition` of its own eases its inherited color with
+    /// it, as CSS's inherited `color` follows its parent's animated value
+    /// ([`Node::mounted_view_style`]).
+    color_transition: Option<crate::effects::Transition>,
+}
+
+/// The part of `style`'s transition that eases colors, which the texts
+/// inside take for the color they inherit.
+fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
+    let t = style.transition?;
+    use crate::effects::{Transition, TransitionProps};
+    t.properties.has(TransitionProps::COLORS).then_some(Transition {
+        properties: TransitionProps(TransitionProps::COLORS),
+        ..t
+    })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's
@@ -6162,6 +6184,11 @@ impl<M: TextEngine> Core<M> {
         // ... and so is the content's of a render placed there.
         let content_align_changed = node.vertical_align != vertical_align && !node.inline;
         let accent_changed = !view_same && node.view_style.accent_color != new_view.accent_color;
+        // The color transition the texts inside ease their inherited color
+        // with ([`Inherited::color_transition`]).
+        let color_transition_changed = !view_same
+            && text.get().color.is_some()
+            && color_transition(&node.view_style) != color_transition(new_view);
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -6290,6 +6317,8 @@ impl<M: TextEngine> Core<M> {
         // the change, and the nodes inside take what it passes on now.
         if paint_changed || text_changed {
             self.mark_painted(key);
+            self.repass(key);
+        } else if color_transition_changed {
             self.repass(key);
         }
         if flipped {
@@ -11135,6 +11164,7 @@ impl<M: TextEngine> Core<M> {
             || node.spare
             || node.hidden_in_text
             || displays_none
+            || (kind == Kind::Text && node.inherits.color_transition.is_some())
         {
             flags |= dirty::VIEW;
         }
@@ -11781,6 +11811,11 @@ impl<M: TextEngine> Core<M> {
                 Some(own) => own.inherit(&inherited.paint),
                 None => inherited.paint.clone(),
             },
+            color_transition: if node.text_style.color.is_some() {
+                color_transition(&node.view_style)
+            } else {
+                inherited.color_transition
+            },
         }
     }
 
@@ -11886,6 +11921,7 @@ impl<M: TextEngine> Core<M> {
             // A drawing reads the paint and the text color
             // ([`Core::resolved_paint`]), not the font or the wrapping.
             let paint = old.paint != new.paint || old.style.color != new.style.color;
+            let eases = old.color_transition != new.color_transition;
             // Styled again as the commit starts, where the color it was
             // styled with is not the one it inherits then (a subtree built
             // from the inside out passes through several).
@@ -11899,6 +11935,10 @@ impl<M: TextEngine> Core<M> {
             {
                 node.color_queued = true;
                 self.color_changed.push((k, node.id));
+            }
+            let node = &self.nodes[k as usize];
+            if eases && node.kind == Kind::Text && node.created {
+                self.mark(k, dirty::VIEW);
             }
             let node = &self.nodes[k as usize];
             match node.kind {
