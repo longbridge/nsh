@@ -262,7 +262,7 @@ image(frame)
     .h(px(56.0))
 ```
 
-A sliced image is drawn without `tintColor` and `blurRadius` on Windows, Linux, Android and the web; GPUI draws it whole.
+A sliced image is drawn without `tintColor` and `blurRadius` on Windows and the web; GPUI draws it whole.
 
 ## Styling images
 

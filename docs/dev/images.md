@@ -109,8 +109,9 @@
   nine slices fill the box. `nsh_core::nine_slices` places the parts for the painters (Windows draws nine
   `DrawBitmap` source rectangles, Linux nine clipped scaled-texture nodes, Android nine `drawBitmap`s); iOS and macOS
   set the picture layer's `contentsCenter` (`slice_center`), and the web a `border-image` box over the `<img>`,
-  which stays for its load events. Windows, Linux, Android and the web draw a sliced image without tint and blur; GPUI
-  draws it whole. iOS and macOS show the image in a picture layer inside the clipped image
+  which stays for its load events. Windows and the web draw a sliced image without tint and blur (Linux masks and blurs
+  the nine parts as one picture, Android tints them through its paint and blurs the decoded bitmap); GPUI draws it
+  whole. iOS and macOS show the image in a picture layer inside the clipped image
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).

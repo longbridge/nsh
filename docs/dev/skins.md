@@ -68,7 +68,8 @@ code. `crates/nsh-skin` loads one into a `Skin` and applies its parts to the ele
 | `PackageFiles::new(&VerifiedPackage, prefix)` (feature `package`) | `data:` URIs of the package's verified bytes |
 
 A path must be relative, `/`-separated, without `.`/`..`/empty segments, `\`, `:` or NUL (`.nshpkg`'s own rule: no
-schemes, drives or streams); its extension must be of its kind. Limits: `skin.json` 1 MiB (`MAX_SKIN_BYTES`), an image
+schemes, drives or streams), and `DirFiles` reads a file only where its real path (symbolic links resolved) stays under
+the skin's; its extension must be of its kind. Limits: `skin.json` 1 MiB (`MAX_SKIN_BYTES`), an image
 4 MiB (`MAX_IMAGE_BYTES`), a shader `shader::MAX_SOURCE_BYTES`, a sound `audio::MAX_SOUND_BYTES`, all files 32 MiB
 (`MAX_FILE_BYTES`), 512 parts (`MAX_PARTS`). Shaders compile with `Shader::compile` (naga validation; feature `shader`,
 on by default): a bad one is an error naming its file, line and column. A skin downloaded at run time comes in a signed

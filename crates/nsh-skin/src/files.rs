@@ -84,7 +84,13 @@ impl SkinFiles for DirFiles {
         if !check_path(path) {
             return None;
         }
-        let full = self.root.join(path);
+        // A symbolic link inside the skin may point out of it: the file
+        // is read only where its real path stays under the real root.
+        let root = std::fs::canonicalize(&self.root).ok()?;
+        let full = std::fs::canonicalize(self.root.join(path)).ok()?;
+        if !full.starts_with(&root) {
+            return None;
+        }
         let meta = std::fs::metadata(&full).ok()?;
         if !meta.is_file() || meta.len() > limit as u64 {
             return None;
@@ -198,6 +204,7 @@ mod tests {
     #[test]
     fn directories_refuse_large_and_escaping_files() {
         let dir = std::env::temp_dir().join(format!("nsh-skin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.png"), [0u8; 16]).unwrap();
         let files = DirFiles::new(&dir, "asset:/skins/x/");
@@ -205,6 +212,18 @@ mod tests {
         assert!(files.read("a.png", 15).is_none(), "over the limit");
         assert!(files.read("../a.png", 16).is_none());
         assert_eq!(files.uri("a.png", &[]), "asset:/skins/x/a.png");
+        // A link out of the skin is not followed.
+        #[cfg(unix)]
+        {
+            let outside = dir.with_extension("outside.png");
+            std::fs::write(&outside, [0u8; 4]).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("out.png")).unwrap();
+            assert!(
+                files.read("out.png", 16).is_none(),
+                "a link out of the skin"
+            );
+            let _ = std::fs::remove_file(outside);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

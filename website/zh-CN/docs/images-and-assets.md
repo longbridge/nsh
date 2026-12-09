@@ -248,7 +248,7 @@ image(frame)
     .h(px(56.0))
 ```
 
-在 Windows、Linux、Android 和 Web 上，九宫格图片不应用 `tintColor` 与 `blurRadius`；GPUI 按整张图片绘制。
+在 Windows 和 Web 上，九宫格图片不应用 `tintColor` 与 `blurRadius`；GPUI 按整张图片绘制。
 
 ## 图片样式
 
