@@ -6572,7 +6572,8 @@ mod tests {
     /// runners do: the list follows nsh's `Cargo.toml`.
     #[test]
     fn runner_profile_optimizes_for_size_what_nsh_does() {
-        let manifest = include_str!("../../../Cargo.toml");
+        // A checkout with CRLF line ends (Windows' `core.autocrlf`).
+        let manifest = include_str!("../../../Cargo.toml").replace("\r\n", "\n");
         let mut ours: Vec<&str> = manifest
             .split("[profile.release.package.")
             .skip(1)
