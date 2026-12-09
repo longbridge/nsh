@@ -174,9 +174,21 @@ pub(crate) struct Ed {
     pub(crate) completion: super::completion::Completion,
     /// The definition link: the hover request out, the range underlined.
     pub(crate) definition: super::definition::Definition,
+    /// The editor's own owner. Its tasks run under it, not under whatever
+    /// owner calls in (a completion effect or menu row, disposed right
+    /// after): a task cancelled with that owner would leave its flag set
+    /// (`highlighting`) and drop what it held (the parser) for good.
+    owner: Owner,
 }
 
 impl Ed {
+    /// Spawns `task` under the editor's owner (see `owner`).
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            spawn(task);
+        });
+    }
+
     pub(crate) fn new(props: EditorProps, cx: Scope<EditorEvent>) -> Ed {
         // Untracked as the props: the font effect measures again on a change.
         let font = untracked(|| {
@@ -243,6 +255,7 @@ impl Ed {
             rows_window: Default::default(),
             completion: super::completion::Completion::new(),
             definition: super::definition::Definition::new(),
+            owner: Owner::current(),
         };
         ed.follow_props();
         ed.follow_composition();
@@ -1144,7 +1157,7 @@ impl Ed {
     /// Pastes the clipboard's text (the `paste` command).
     pub(crate) fn paste_clipboard(&self) {
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             let text = clipboard_text().await;
             ed.paste(&text);
         });
@@ -1864,7 +1877,7 @@ impl Ed {
             return;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             Highlighter::load_async().await;
             ed.make_highlighter();
         });
@@ -1899,7 +1912,7 @@ impl Ed {
             return;
         };
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 pass.await;
                 // Without threads the parse ran here: the frame goes on.
