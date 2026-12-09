@@ -883,6 +883,8 @@ pub(crate) struct NavIvars {
     mounter: SharedMounter,
     /// The app's own change of screens is being applied.
     applying: Cell<bool>,
+    /// The safe area compensation is being written (`compensate_safe_area`).
+    compensating: Cell<bool>,
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
@@ -1272,8 +1274,7 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewDidLayoutSubviews] };
             size_screens(self);
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
             // A column of a split (or its compact stack): the core lays the
             // column's pages out at the size the split gives it.
             let ivars = self.ivars();
@@ -1290,18 +1291,39 @@ define_class!(
         fn view_safe_area_insets_did_change(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewSafeAreaInsetsDidChange] };
-            clip_side_safe_area(self);
-            hold_safe_area(self);
+            self.compensate_safe_area();
         }
     }
 );
 
 impl NavController {
+    /// Works out the screens' and the stack's safe area compensation
+    /// ([`clip_side_safe_area`], [`hold_safe_area`]) once.
+    ///
+    /// Writing `additionalSafeAreaInsets` makes UIKit tell this controller
+    /// of the change before the write returns, so this runs again inside
+    /// itself. Each pass is worked out from geometry, so that inner run has
+    /// nothing to add when UIKit reports the insets back as written; when it
+    /// does not (a container's transform moving while the keyboard resizes
+    /// the page, #5146), each run wrote again and they nested until the
+    /// main thread's stack overflowed. The inner run is skipped: the next
+    /// layout pass works the compensation out again.
+    fn compensate_safe_area(&self) {
+        let compensating = &self.ivars().compensating;
+        if compensating.replace(true) {
+            return;
+        }
+        clip_side_safe_area(self);
+        hold_safe_area(self);
+        compensating.set(false);
+    }
+
     fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
             applying: Cell::new(false),
+            compensating: Cell::new(false),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
