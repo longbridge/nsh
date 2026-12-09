@@ -3125,7 +3125,6 @@ impl Screen {
 
     /// `id` and the views around it, innermost first: what a finger on it
     /// lands on.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn chain(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut at = Some(id);
