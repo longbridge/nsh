@@ -52,7 +52,7 @@ svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
 # too large to keep).
 animation = ["animation-gif", "image/webp"]
 # `animation` without WebP's decoder (image-webp): animated GIF only, for a
-# backend where WebP is a feature of its own (Windows' `webp`).
+# backend where WebP is a feature of its own (Linux's and Windows' `webp`).
 animation-gif = ["dep:image", "image/gif"]
 # Remote images for the shared image loader (`image::loader`: downloads with
 # ureq). Without it, the loader reads files, assets and inline bytes only.

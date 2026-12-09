@@ -49,7 +49,7 @@ const ALWAYS: &[(&str, &str)] = &[
         "`fetch` and remote images depend on data, not imports",
     ),
     ("svg", "an image's format depends on data, not imports"),
-    // Windows' decoder of WebP images (image-webp).
+    // Linux's and Windows' decoder of WebP images (image-webp).
     ("webp", "an image's format depends on data, not imports"),
 ];
 
