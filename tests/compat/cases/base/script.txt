@@ -740,8 +740,9 @@ expect From a document
 # Streaming: the `**` left open shows closed, the caret after the text.
 style span:stream-bold fontWeight 600
 expect CARET
-# An extension of each kind, shown by `renderCustom`.
-expect Mention maya
+# An extension of each kind, shown by `renderCustom`: an inline one's
+# `<Text>` flows with its paragraph, a block one stands on its own.
+expect Hi Mention maya!
 expect Chart 1 2 3
 expect Callout tip
 expect Note Heads up
