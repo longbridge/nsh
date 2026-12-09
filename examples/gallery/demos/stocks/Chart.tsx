@@ -2,7 +2,7 @@ import { Canvas, type CanvasRenderingContext2D, computed, effect, signal, Text, 
 import { createAnimatedValue } from "nsh";
 import { colors, Legend, radius, Segmented } from "../../ui";
 import { type Candle, compact, OPEN, price, SESSION, type Stock, signed, time, toneOf } from "./market";
-import { alpha, calm, dashed, grid, hatch, pulse, scrub } from "./parts";
+import { alpha, calm, dashed, grid, pulse, scrub } from "./parts";
 
 export type Period = "intraday" | "1m" | "5m" | "15m" | "1D";
 const periods: { value: Period; label: string }[] = [
@@ -178,7 +178,6 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     const now = X(d.length - 1);
     const last = d[d.length - 1].c;
     const tone = toneOf(last - prevClose());
-    hatch(cx, now + 4, pad.top, pad.left + plotW - now - 4, f.mainH, grid(), 7);
     dashed(cx, pad.left, pad.left + plotW, Y(prevClose()), colors.faint);
     // The price area and line.
     const fill = cx.createLinearGradient(0, pad.top, 0, pad.top + f.mainH);
@@ -280,23 +279,25 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
 
   return (
     <View style={{ gap: 10 }}>
-      <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
-        <If
-          when={intraday()}
-          else={
-            <Each of={averages}>
-              {(a) => {
-                const v = () => average(data(), cursor() ?? data().length - 1, a().n);
-                return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
-              }}
-            </Each>
-          }
-        >
-          <Legend color={toneOf(focus().c - prevClose())} label="Price" value={p(focus().c)} />
-          <Legend color={colors.warn} label="Avg" value={p(focus().a)} />
-          <Legend color={colors.faint} label="Vol" value={compact(focus().v)} />
-        </If>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 16, rowGap: 10 }}>
+        <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
+          <If
+            when={intraday()}
+            else={
+              <Each of={averages}>
+                {(a) => {
+                  const v = () => average(data(), cursor() ?? data().length - 1, a().n);
+                  return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
+                }}
+              </Each>
+            }
+          >
+            <Legend color={toneOf(focus().c - prevClose())} label="Price" value={p(focus().c)} />
+            <Legend color={colors.warn} label="Avg" value={p(focus().a)} />
+            <Legend color={colors.faint} label="Vol" value={compact(focus().v)} />
+          </If>
+        </View>
       </View>
       <View style={{ height: props.height ?? HEIGHT }}>
         <Canvas

@@ -103,6 +103,7 @@ import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
+import BaseMenuPresentation from "./base-menu-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -204,6 +205,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-set-theme": BaseSetTheme,
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
+  "base-menu-presentation": BaseMenuPresentation,
 };
 const shown = signal("");
 

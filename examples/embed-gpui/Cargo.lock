@@ -6098,7 +6098,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "html5ever 0.27.0",
@@ -6130,7 +6130,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -6160,7 +6160,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -6200,7 +6200,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -6229,7 +6229,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-gpu"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nsh-core",
  "serde_json",
@@ -6238,7 +6238,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-i18n"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "jiff-tzdb 1.0.0",
  "rust-i18n-support",
@@ -6247,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-js"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -6271,7 +6271,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -6283,7 +6283,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -6296,7 +6296,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-gpui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6332,7 +6332,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

@@ -183,10 +183,11 @@ The standard module `zlib` links zstd's C library, so the build needs a clang th
 
 The crate's unit tests (what the runtime encodes for the page) build for `wasm32-wasip1` and run under Node's WASI,
 which `.github/ci/wasi-test.mjs` sets up as cargo's runner (with `CC_wasm32_wasip1` and `AR_wasm32_wasip1` as above
-on macOS):
+on macOS; on Linux, `CFLAGS_wasm32_wasip1=-nostdlibinc` keeps the host's libc headers out). `--nocapture` shows a
+failed assertion's message, which a panic's abort would otherwise lose:
 
 ```sh
-CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
 ```
 
 ## The CLI's web target
@@ -772,6 +773,14 @@ A view whose styles keep changing (a style animated from JS: a new text each fra
 frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles go to rules of its own (`i<id>`,
 `i<id>b`, `i<id>t<style>`, …, `nsh-p<player>-` in front), in `<style id="nsh-own">`, which `op_css` replaces in
 place (a sheet of its own: the browser goes over a changed sheet again); deleting the view resets its count.
+
+The sheets stay bounded as views come and go. The engine counts the views that use each shared class; a batch ends
+with `["uncss", …names]` for the own rules of the views it deleted and, once unused shared classes outnumber the used
+ones (and a few hundred), for those. An engine that stops (another app replaces the running one) forgets its classes,
+and its player releases all it defined. `nsh.js` deletes released rules together, now and then (deleting a rule makes
+the browser go over its sheet again), keeping any an element still shows (a view animating out) for a later pass, and
+never the classes it makes itself (`cssClass`). A shared class several players defined goes when the last of their
+engines releases it.
 
 Measured in headless Chromium against inline styles (2026-10):
 

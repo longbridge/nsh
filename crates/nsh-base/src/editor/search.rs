@@ -687,7 +687,8 @@ mod tests {
         bad.regex = true;
         let error = find_all(&Buffer::new("a"), &bad, &mut Compiled::default(), 10).unwrap_err();
         // The error reads as `regex`'s.
-        assert_eq!(error, regex::Regex::new("(a").unwrap_err().to_string());
+        let pattern = String::from("(a");
+        assert_eq!(error, regex::Regex::new(&pattern).unwrap_err().to_string());
         let mut lines = search("^\\w+$");
         lines.regex = true;
         assert_eq!(found("one\ntwo three\nfour", &lines), vec!["one", "four"]);
