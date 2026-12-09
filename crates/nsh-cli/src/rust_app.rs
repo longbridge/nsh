@@ -3820,6 +3820,7 @@ impl RustApp {
         let sets = self.sets();
         let ws = &self.workspace;
         let web_dev = self.web_dev_profile();
+        let runner_packages = runner_package_profiles();
         // A Rust app's runners too (`nsh.json` "root"), only then: they
         // name its root component.
         let rust = if self.root.is_some() {
@@ -3856,7 +3857,7 @@ inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
 strip = true
-
+{runner_packages}
 # The program that describes the app's sets, when the command builds no
 # `dev` program for this machine to share its build with (`nsh package`,
 # `nsh build`, `nsh check`, `nsh publish`, development sessions for another
@@ -6516,6 +6517,41 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
 /// (`nsh package`): `release` with fat LTO over one codegen unit.
 const RUNNER_PROFILE: &str = "runner";
 
+/// The crates whose code runs on loads and one-off events, not every
+/// frame (highlighting a code block, drawing an SVG, decoding an image,
+/// checking a signature, a TLS handshake, parsing HTML, translating a
+/// shader), which nsh's `Cargo.toml` builds for size in its own release
+/// runners: an app's own runner ([`RUNNER_PROFILE`]) builds them the
+/// same, or it is larger than the prebuilt one for no speed (#3831).
+const SIZE_OPTIMIZED_CRATES: &[&str] = &[
+    "syntect",
+    "two-face",
+    "resvg",
+    "usvg",
+    "tiny-skia",
+    "tiny-skia-path",
+    "image",
+    "zune-jpeg",
+    "zune-core",
+    "png",
+    "fdeflate",
+    "ed25519-dalek",
+    "curve25519-dalek",
+    "rustls",
+    "html5ever",
+    "markup5ever",
+    "naga",
+];
+
+/// The [`RUNNER_PROFILE`]'s package tables: [`SIZE_OPTIMIZED_CRATES`] at
+/// `opt-level = "s"`, as nsh's `release` profile has them.
+fn runner_package_profiles() -> String {
+    SIZE_OPTIMIZED_CRATES
+        .iter()
+        .map(|c| format!("[profile.{RUNNER_PROFILE}.package.{c}]\nopt-level = \"s\"\n"))
+        .collect()
+}
+
 /// The profile the describing program builds with when the command builds
 /// no `dev` program for this machine to share with
 /// ([`RustApp::describe_profile`]).
@@ -6532,6 +6568,30 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// An app's runner builds for size the crates nsh's own release
+    /// runners do: the list follows nsh's `Cargo.toml`.
+    #[test]
+    fn runner_profile_optimizes_for_size_what_nsh_does() {
+        let manifest = include_str!("../../../Cargo.toml");
+        let mut ours: Vec<&str> = manifest
+            .split("[profile.release.package.")
+            .skip(1)
+            .filter_map(|table| {
+                let (name, body) = table.split_once("]\n")?;
+                body.lines()
+                    .next()
+                    .is_some_and(|l| l.trim() == "opt-level = \"s\"")
+                    .then_some(name)
+            })
+            .collect();
+        ours.sort_unstable();
+        let mut theirs = crate::rust_app::SIZE_OPTIMIZED_CRATES.to_vec();
+        theirs.sort_unstable();
+        assert_eq!(ours, theirs);
+        let tables = crate::rust_app::runner_package_profiles();
+        assert!(tables.contains("[profile.runner.package.syntect]\nopt-level = \"s\"\n"));
+    }
+
     use std::{
         fs,
         path::{Path, PathBuf},
