@@ -758,11 +758,7 @@ fn request_paint(window: &AppWindow) {
     if !crate::window::is_paintable(window.hwnd) {
         return;
     }
-    // New damage: a window not waiting on a retry gets the whole budget again
-    // (device loss elsewhere takes `device_lost`, which keeps it).
-    if !window.retry_armed.get() {
-        window.retry_count.set(0);
-    }
+    crate::surface::refill_retry_budget(&window.retry_count, &window.retry_armed);
     request_paint_keep_budget(window);
 }
 
@@ -3300,22 +3296,45 @@ mod tests {
         // others, which must not refill their retry budgets.
         crate::gfx::fail_every_target(Some(DXGI_ERROR_DEVICE_REMOVED));
         let gen_start = crate::gfx::generation();
+        let (refilled_start, by_loss_start) = crate::surface::budgets_refilled();
         surface.invalidate();
-        pump_for(6_000);
-        let gen_settled = crate::gfx::generation();
-        pump_for(1_500);
-        let gen_after = crate::gfx::generation();
+        // Retries have stopped once no device is lost for well over the
+        // longest retry delay.
+        let longest = crate::surface::RETRY_DELAYS_MS.iter().max().copied();
+        let quiet = std::time::Duration::from_millis(2 * u64::from(longest.unwrap_or(0)) + 1_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut last_gen = gen_start;
+        let mut last_loss = std::time::Instant::now();
+        while last_loss.elapsed() < quiet {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retries must stop once budgets are spent"
+            );
+            pump_for(10);
+            if crate::gfx::generation() != last_gen {
+                last_gen = crate::gfx::generation();
+                last_loss = std::time::Instant::now();
+            }
+        }
+        let losses = last_gen.wrapping_sub(gen_start);
+        let (refilled, by_loss) = crate::surface::budgets_refilled();
+        let refilled = u64::from(refilled - refilled_start);
         let budget = crate::surface::RETRY_DELAYS_MS.len() as u64;
         eprintln!(
-            "device losses: {} while failing, {} after settling (budget {budget} per window)",
-            gen_settled.wrapping_sub(gen_start),
-            gen_after.wrapping_sub(gen_settled)
+            "device losses: {losses}, spent budgets refilled by new damage: {refilled} \
+             (budget {budget} per window)"
         );
         assert_eq!(
-            gen_after, gen_settled,
-            "retries must stop once budgets are spent"
+            by_loss, by_loss_start,
+            "a device loss must not refill another window's retry budget"
         );
-        assert!(gen_settled.wrapping_sub(gen_start) <= 3 * (budget + 1) + 3);
+        // A budget is spent by `budget + 1` failed draws: `budget` retries
+        // after the first. Only new damage gives a spent budget back, and
+        // the test cannot keep it all away: the tests on other threads open,
+        // activate and close windows, which can activate or deactivate these
+        // (`WM_ACTIVATEAPP`), and the app's lifecycle changing draws every
+        // window again.
+        assert!(losses <= (budget + 1) * (3 + refilled));
         for w in [&sec, &third] {
             assert!(!w.retry_armed.get());
             assert!(crate::surface::retry_exhausted(&w.retry_count));
