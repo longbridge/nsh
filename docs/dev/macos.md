@@ -9,9 +9,13 @@ AppKit is the macOS target and the default. Mac Catalyst (`nsh-platform-ios` on 
 `--target catalyst`) is UIKit, phone-style, and only for Catalyst-specific work: its `macabi` paths and embedding in
 Catalyst apps. In a checkout, `cargo run` runs the gallery here. User-facing page: `website/docs/macos.md`.
 
-**Window model v2:** the main window this page describes is the invisible app host. It is made and never shown:
-the windows the app declares with `<Window>` (each an `NSWindow` of its own) are what shows, and a launch shows no
-window until the app opens one. `defaultVisible` and the main window's `show()` no longer apply.
+**Window model v2:** the main window this page describes is the invisible app host. It is created borderless with
+`defer: true` and never shown (avoiding `NSThemeFrame` / Liquid Glass / WindowServer backing; `ensure_main_chrome`
+upgrades it if ever shown): the windows the app declares with `<Window>` (each an `NSWindow` of its own) are what
+shows, and a launch shows no window until the app opens one. Standalone apps without `Info.plist` launch-link
+declarations start the engine before `NSApplication::run()` so engine boot and first-batch work overlap
+`finishLaunching`, and `<Window>` orders in at the end of Batch 1 when AppKit's content size already matches core
+layout. `defaultVisible` and the main window's `show()` no longer apply.
 
 ## Building and checking
 
@@ -128,11 +132,15 @@ download begins and WebKit follows its redirects itself, so the shared `WKDownlo
 (`nsh-platform-apple` `web_download.rs`) asks the transport's `Allows` (the same check as a top-level navigation)
 before each redirect and cancels one the grant does not allow, reporting it to the core as a refused offer.
 
-- **One view per node.** Each node is an `NshView` (`view.rs`, a flipped, layer-backed `NSView` subclass holding the
-  node's `ViewState`). The core lays everything out: a view sits at its frame (`place()`: the origin, a sticky shift,
-  mirrored lists), and its transform and opacity are its layer's. AppKit resets a layer-backed view's
-  anchor, position and transform when it moves the view, so `place()` sets them again every time, with the anchor at
-  the top left (transforms are conjugated around the transform origin).
+- **One view per node, with pure-leaf `CALayer` boxing.** Each node is an `NshView` (`view.rs`, a flipped,
+  layer-backed `NSView` subclass holding the node's `ViewState`), except plain non-interactive leaf `Text`s and
+  default-prop plain `View`s inside a parent that holds only leaf children (`takes_leaves`), which render directly as
+  sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
+  `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
+  mixing with a non-leaf sibling materializes them together in z-order). The core lays everything out: a view sits at
+  its frame (`place()`: the origin, a sticky shift, mirrored lists), and its transform and opacity are its layer's.
+  AppKit resets a layer-backed view's anchor, position and transform when it moves the view, so `place()` sets them
+  again every time, with the anchor at the top left (transforms are conjugated around the transform origin).
 - **`visibility: hidden` hides the `NSView`** (`NshView::sync_hidden`), as the iOS backend hides its `UIView`, not only
   its layer: a view whose layer alone is hidden stays in AppKit's responder chain, key view loop and tracking areas,
   and counts as seen (`sight.rs`), so what changes in it is drawn. The subtree keeps its frames (a scroll view its
@@ -315,17 +323,19 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   releases its prepared text. Texts with attachments are made at once on the engine.
 - **Texts are painted off the main thread** (`text/raster.rs`): a content layer's delegate draws during Core
   Animation's commit, so a page of new texts would spend its first frame there. The engine thread paints each
-  batch's new or re-laid-out texts at the views' known sizes (remembered across batches in the sink, so recycled cells
-  whose frames did not change still pre-render) into IOSurfaces at the window's backing scale (`text::prerender`,
-  spread over a few threads) before the batch leaves; the main thread sets a surface as the content layer's
-  `contents` when the text draws (`text::show_raster`), while same-layout updates at the same size keep the partial
-  recolor path. Whatever a raster cannot know draws in the commit as before: a layer of another size or density, a
-  selection, an animated or transitioning color, and every later redraw. A text out of sight when its batch is
-  applied drops its raster. The surfaces come from a pool by pixel size (up to 64 MB; making one is a call into the
-  kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the window
-  server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a closed
-  window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is made
-  non-volatile again before it is painted into.
+  batch's new or re-laid-out visible texts (culling descendants outside clipping/scroll ancestors' viewports plus a
+  64 pt margin using live scroll offsets from `Surface::raster_scrolls`) at their tight ink bounds (`CoreTextLayout::tight`
+  + `paint_margins`, clamped to the view's remembered size) into dynamic-width IOSurface atlases (`[512, 1024, 2048]`
+  px wide, `ATLAS_STEP = 32` px tall) at the window's backing scale (`text::prerender`, spread over a few threads)
+  before the batch leaves; the main thread sets a surface as the content layer's `contents` with
+  `kCAGravityBottomLeft` + `contentsRect` when the text draws (`text::show_raster`), while same-layout updates at the
+  same size keep the partial recolor path. Whatever a raster cannot know draws in the commit as before: a layer of
+  another size or density, a selection, an animated or transitioning color, and every later redraw. A text out of sight
+  when its batch is applied drops its raster. The surfaces come from a pool by pixel size (up to 64 MB; making one is a
+  call into the kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the
+  window server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a
+  closed window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is
+  made non-volatile again before it is painted into.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen

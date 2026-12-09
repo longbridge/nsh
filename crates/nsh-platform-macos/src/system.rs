@@ -27,13 +27,12 @@
 //!   settings, as on `NSCurrentLocaleDidChangeNotification`: the preferred
 //!   languages, `NSLocale.preferredLanguages` (System Settings' list, the
 //!   app's own language first when the user chose one for it); the regional
-//!   preferences, System Settings' time format (the hours of
-//!   `NSDateFormatter`'s format for the `j` template, which 24-hour time
-//!   changes), `NSCalendar`'s first weekday, `NSLocale`'s measurement system
-//!   and the `AppleTemperatureUnit` default, over the region's; the time
-//!   zone, `NSTimeZone.systemTimeZone`'s name, live
-//!   (`NSSystemTimeZoneDidChangeNotification`, after which Foundation's
-//!   cached zone is reset);
+//!   preferences, System Settings' time format (`AppleICUForce24HourTime` /
+//!   `AppleICUForce12HourTime` over the region's default), `NSCalendar`'s first
+//!   weekday, `NSLocale`'s measurement system and the `AppleTemperatureUnit`
+//!   default, over the region's; the time zone, `NSTimeZone.systemTimeZone`'s
+//!   name, live (`NSSystemTimeZoneDidChangeNotification`, after which
+//!   Foundation's cached zone is reset);
 //! - right to left: the user's first preferred language;
 //! - reduce motion and VoiceOver: `NSWorkspace`'s accessibility settings,
 //!   live;
@@ -115,7 +114,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCalendar, NSCurrentLocaleDidChangeNotification, NSData,
-    NSDateFormatter, NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
+    NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
     NSLocaleLanguageDirection, NSLocaleMeasurementSystem, NSNotification, NSNotificationCenter,
     NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint,
     NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRunLoop,
@@ -208,6 +207,11 @@ struct System {
     memory_pressure: Option<MemoryPressureWatcher>,
     /// The dialogs shown or waiting to show, oldest first.
     dialogs: Vec<Shown>,
+    /// Cached locale, locale settings, and RTL direction; cleared on
+    /// `NSCurrentLocaleDidChangeNotification` or
+    /// `NSSystemTimeZoneDidChangeNotification` so appearance, window, and
+    /// lifecycle updates do not re-query Foundation/ICU.
+    locale_cache: Option<(Locale, LocaleSettings, bool)>,
 }
 
 thread_local! {
@@ -249,7 +253,17 @@ pub(crate) fn window_changed(surface: &Rc<Surface>) {
 /// The root view's effective appearance changed (the system's, the
 /// window's).
 pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
-    update(surface);
+    // Skip callbacks fired while attaching the root view before
+    // `watch_environment` registers the surface and reads its initial state.
+    let watched = SYSTEM.with(|s| {
+        s.borrow()
+            .surfaces
+            .iter()
+            .any(|w| w.as_ptr() == Rc::as_ptr(surface))
+    });
+    if watched {
+        update(surface);
+    }
 }
 
 /// The color scheme: the app's appearance, else the root view's.
@@ -290,6 +304,10 @@ fn install(mtm: MainThreadMarker) {
     let block = RcBlock::new(|_: NonNull<NSNotification>| system_changed());
     let wake = RcBlock::new(|_: NonNull<NSNotification>| woke());
     let queue = NSOperationQueue::mainQueue();
+    let locale_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
+        system_changed();
+    });
     // SAFETY: immutable constants; the block is called on the main queue,
     // and the observers are kept (and never removed) while the thread runs.
     let observers = unsafe {
@@ -316,7 +334,7 @@ fn install(mtm: MainThreadMarker) {
                 Some(NSCurrentLocaleDidChangeNotification),
                 None,
                 Some(&queue),
-                &block,
+                &locale_changed,
             ),
             // The route to the network changed (`network()`): posted by
             // the shared path monitor on the main thread.
@@ -331,6 +349,7 @@ fn install(mtm: MainThreadMarker) {
     // The time zone: Foundation caches the system's until it is reset.
     let zone_changed = RcBlock::new(|_: NonNull<NSNotification>| {
         NSTimeZone::resetSystemTimeZone();
+        SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
         system_changed();
     });
     // SAFETY: as above.
@@ -543,18 +562,31 @@ pub(crate) fn testing_started(surface: &Surface) {
     update(surface);
 }
 
+fn cached_locale() -> (Locale, LocaleSettings, bool) {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().locale_cache) {
+        return cached;
+    }
+    let locale = current_locale();
+    let settings = locale_settings(locale);
+    let rtl = preferred_language_rtl();
+    let cached = (locale, settings, rtl);
+    SYSTEM.with(|s| s.borrow_mut().locale_cache = Some(cached));
+    cached
+}
+
 /// Writes the system's settings and the surface's own values into its
 /// environment, returning the resulting [`Lifecycle`].
 fn update(surface: &Surface) -> Lifecycle {
     let workspace = NSWorkspace::sharedWorkspace();
     let mut env: Environment = surface.environment.get();
+    let (locale, settings, rtl) = cached_locale();
     env.color_scheme = color_scheme(surface);
-    env.locale = current_locale();
-    env.locale_settings = locale_settings(env.locale);
+    env.locale = locale;
+    env.locale_settings = settings;
     env.font_scale = 1.0;
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
     env.screen_reader = workspace.isVoiceOverEnabled();
-    env.rtl = preferred_language_rtl();
+    env.rtl = rtl;
     env.pixel_ratio =
         crate::window::primary(surface).map_or_else(|| pixel_ratio(surface), |(_, scale)| scale);
     env.os = Os::MacOs;
@@ -723,11 +755,18 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
     preferences.languages = preferred_languages(user_locale);
     preferences.time_zone = time_zone();
-    // The hours of the user's time format, which 24-hour time changes.
-    let hours =
-        NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
-    if let Some(cycle) = hours.and_then(|format| HourCycle::of_pattern(&format.to_string())) {
-        preferences.hour_cycle = cycle;
+    let defaults = NSUserDefaults::standardUserDefaults();
+    // System Settings' 24-hour / 12-hour time override, over the region's
+    // CLDR default and locale `@hours` keyword already parsed above, without
+    // instantiating ICU's `DateTimePatternGenerator` (~1 MiB at launch).
+    if defaults.boolForKey(ns_string!("AppleICUForce24HourTime")) {
+        if preferences.hour_cycle.twelve_hour() {
+            preferences.hour_cycle = HourCycle::H23;
+        }
+    } else if defaults.boolForKey(ns_string!("AppleICUForce12HourTime"))
+        && !preferences.hour_cycle.twelve_hour()
+    {
+        preferences.hour_cycle = HourCycle::H12;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -752,8 +791,7 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         _ => {}
     }
     // Set once the user picks one.
-    let unit =
-        NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("AppleTemperatureUnit"));
+    let unit = defaults.stringForKey(ns_string!("AppleTemperatureUnit"));
     match unit.map(|u| u.to_string()).as_deref() {
         Some("Celsius") => preferences.temperature_unit = TemperatureUnit::Celsius,
         Some("Fahrenheit") => preferences.temperature_unit = TemperatureUnit::Fahrenheit,

@@ -393,6 +393,9 @@ struct Measured {
     frame: CFRetained<CTFrame>,
     width: CGFloat,
     size: CGSize,
+    /// Whether the measured frame fit on a single line (widening the box
+    /// cannot unwrap additional lines).
+    single_line: bool,
 }
 
 // SAFETY: an immutable frame, only read, under the `typesetting` lock.
@@ -402,11 +405,13 @@ impl Measured {
     /// Whether laying the text out `width` wide and `height` tall breaks
     /// and places its lines as this frame did: as wide (or, for lines
     /// that all start at the left edge, at least as wide as its widest
-    /// line and no wider than it was measured: the same lines), and tall
-    /// enough for all of them.
+    /// line and either no wider than it was measured or a single line), and
+    /// tall enough for all of them.
     fn fits(&self, width: CGFloat, height: CGFloat, flush_left: bool) -> bool {
-        let same_lines =
-            width == self.width || (flush_left && self.size.width <= width && width <= self.width);
+        let same_lines = width == self.width
+            || (flush_left
+                && self.size.width <= width
+                && (width <= self.width || self.single_line));
         same_lines && height >= self.size.height
     }
 }
@@ -442,6 +447,19 @@ pub(crate) struct CoreTextLayout {
     /// which frees the typesetting only once this lets it go too.
     source: std::sync::Mutex<Option<Prepared>>,
     size: Size<Points>,
+    /// Intrinsic tight ink size when every line starts flush left and fits the
+    /// measured frame (computed in O(1) from `Prepared::typesetting` without
+    /// forcing `lay_out`). Used by off-thread rasterization to pack only the
+    /// painted region of wide flex-stretched text views.
+    tight: Option<CGSize>,
+}
+
+impl CoreTextLayout {
+    /// Tight ink size from the top-left of the content box when known without
+    /// forcing layout, or `None` when the full view box must be painted.
+    pub(super) fn tight_size(&self) -> Option<CGSize> {
+        self.tight
+    }
 }
 
 impl std::ops::Deref for CoreTextLayout {
@@ -1385,11 +1403,14 @@ impl TextEngine for CoreTextEngine {
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
         let size = match measured {
             Some((frame, size)) => {
+                // SAFETY: `frame` is a live `CTFrame`.
+                let single_line = unsafe { frame.lines().count() } <= 1;
                 // The width the frame was typeset at (`frame_size` caps it).
                 *typesetting = Some(Measured {
                     frame,
                     width: width.min(MEASURE_WIDTH),
                     size,
+                    single_line,
                 });
                 size
             }
@@ -1452,10 +1473,20 @@ impl TextEngine for CoreTextEngine {
             indent: prepared.indent,
             flush_left: prepared.flush_left,
         };
+        let tight = if prepared.flush_left {
+            prepared.typesetting.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|m| m.fits(size.width.0 as CGFloat, size.height.0 as CGFloat, true))
+                    .map(|m| m.size)
+            })
+        } else {
+            None
+        };
         let layout = CoreTextLayout {
             laid: std::sync::OnceLock::new(),
             source: std::sync::Mutex::new(Some(source)),
             size,
+            tight,
         };
         if !prepared.attachments.is_empty() {
             let _ = layout.lines.len();
@@ -2057,6 +2088,34 @@ fn ink_margins(old: &AttributedText, new: &AttributedText) -> (CGFloat, CGFloat)
         below += blur + shadow.offset_y.0.max(0.0);
     }
     (above as CGFloat, below as CGFloat)
+}
+
+/// Conservative right and bottom margins (in points) beyond typographic bounds
+/// for tight off-thread text rasterization: italic/glyph overhang,
+/// anti-aliasing, underlines/strikethroughs, and drop-shadow blur/offset.
+pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
+    const AA: f32 = 2.0;
+    let mut max_font = 0.0_f32;
+    let mut below = AA;
+    for span in &text.spans {
+        let style = &span.style;
+        max_font = max_font.max(style.font_size.0);
+        if style.decoration.underline || style.decoration.line_through {
+            let thickness = style
+                .decoration_thickness
+                .map_or(style.font_size.0 * 0.1, |t| t.0)
+                .max(1.0);
+            let reach = thickness * 3.0 + style.underline_offset.map_or(0.0, |o| o.0.abs());
+            below = below.max(AA + reach);
+        }
+    }
+    let mut right = (max_font * 0.35).max(4.0);
+    if let Some(shadow) = text.shadow {
+        let blur = shadow.radius.0.max(0.0) * 3.0;
+        right += blur + shadow.offset_x.0.max(0.0);
+        below += blur + shadow.offset_y.0.max(0.0);
+    }
+    (right as CGFloat, below as CGFloat)
 }
 
 /// The view draws selectable text: mouse drags over it select rather

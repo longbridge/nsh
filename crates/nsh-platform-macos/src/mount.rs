@@ -342,10 +342,14 @@ impl Mounter {
                     MountItem::Events { id, events } => (id, *events != Default::default()),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
                     MountItem::ViewProps { id, props } => (id, {
-                        let mut props = (**props).clone();
-                        props.accessibility = Default::default();
-                        props.test_id = None;
-                        props != Default::default()
+                        if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
+                            let mut props = (**props).clone();
+                            props.accessibility = Default::default();
+                            props.test_id = None;
+                            props != Default::default()
+                        } else {
+                            **props != Default::default()
+                        }
                     }),
                     _ => continue,
                 };
@@ -446,14 +450,11 @@ impl Mounter {
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::mounted(surface.mtm, *id, *kind);
-                // The mounter places it by its frame alone. Once its window
-                // lays out with Auto Layout, AppKit gives a view that
-                // translates its autoresizing mask constraints, anchors and
-                // layout storage that nothing here reads: hundreds of bytes
-                // per view. The host root keeps them, and app windows re-enable
-                // them in `window::open_window`.
-                view.ns()
-                    .setTranslatesAutoresizingMaskIntoConstraints(false);
+                // `insert_view` disables autoresizing mask translation right
+                // before attaching a view to an `NSView` hierarchy. Setting it
+                // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
+                // on every leaf `View` and `Text` even though leaves live only
+                // as `CALayer` sublayers and never enter an `NSView` tree.
                 crate::access::created(&view);
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),

@@ -1492,7 +1492,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
 }
 
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom) = {
+    let (id, x, y, applied, zoom, unzoomed) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1508,9 +1508,11 @@ fn report(surface: &Surface, view: &NshView) {
             s.live.reported_zoom = s.zoom;
             s.zoom
         });
+        let unzoomed = (s.zoom - 1.0).abs() < 1e-4;
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom)
+        (state.id, x, y, applied, zoom, unzoomed)
     };
+    surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }

@@ -2649,15 +2649,20 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// part was registered while the app runs: the web runtime's late
     /// gates) to what is mounted from now on.
     pub fn extend_ui_sets(&mut self, ui_sets: &[nsh_core::element::Registry]) {
+        #[cfg(feature = "js-core")]
         let sets: Vec<_> = nsh_core::runtime::registries()
             .iter()
             .chain(ui_sets)
             .cloned()
             .collect();
+        #[cfg(not(feature = "js-core"))]
+        let sets = ui_sets;
+        #[cfg(feature = "js-core")]
+        let sets = sets.as_slice();
         self.driver
             .state
             .core
-            .extend_components(nsh_core::element::Registry::merged(&sets));
+            .extend_components(nsh_core::element::Registry::merged(sets));
     }
 
     /// Hands one key transition of the focused view `id` to the engine now,
@@ -2913,14 +2918,21 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_content_culling(config.content_culling);
         core.set_tree_order_tracking(sink.needs_tree_order());
         core.set_projected_state_mounting(sink.needs_projected_states());
-        // The runtime's components (`nsh/mobile`'s `TabBar`) and the UI
-        // sets the host serves.
+        // The runtime's JS-facing modules (`nsh/mobile`'s `TabBar`, `fs`,
+        // `process`, `net`, ...) and the UI sets the host serves. Pure Rust
+        // builds without `js-core` instantiate components directly by Rust
+        // type and never resolve JS module specs through `Core`.
+        #[cfg(feature = "js-core")]
         let sets: Vec<_> = nsh_core::runtime::registries()
             .iter()
             .chain(&config.ui_sets)
             .cloned()
             .collect();
-        core.set_components(nsh_core::element::Registry::merged(&sets));
+        #[cfg(not(feature = "js-core"))]
+        let sets = config.ui_sets.as_slice();
+        #[cfg(feature = "js-core")]
+        let sets = sets.as_slice();
+        core.set_components(nsh_core::element::Registry::merged(sets));
         // The JS calls Rust posts queue in one place, which the core
         // releases in order with the ops (a post during a synchronous call)
         // and the script runs.
