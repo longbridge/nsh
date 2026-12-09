@@ -2182,8 +2182,8 @@ final class Mounter {
      * (where whatever else it shows changes).
      */
     View animating;
-    /** The views whose reports the frames held. */
-    private final java.util.ArrayList<View> moved = new java.util.ArrayList<>();
+    /** The views whose reports the frames held (insertion-ordered, O(1) dedup). */
+    private final java.util.LinkedHashSet<View> moved = new java.util.LinkedHashSet<>();
 
     /**
      * Whether a subtree change {@code source} reports is an animated frame's, held until
@@ -2191,14 +2191,14 @@ final class Mounter {
      */
     boolean holdsReport(View source) {
         if (animating == null) return false;
-        if (!moved.contains(source)) moved.add(source);
+        moved.add(source);
         return true;
     }
 
     /** Sends the subtree changes the animated frames held, which also clears them on the views. */
     void reportMoves() {
-        for (int i = 0; i < moved.size(); i++) {
-            View v = moved.get(i);
+        if (moved.isEmpty()) return;
+        for (View v : moved) {
             ViewParent parent = v.getParent();
             // Detached since: attaching it again cleared the pending change.
             if (parent != null && v.isAttachedToWindow()) {
