@@ -5,7 +5,9 @@
 //!   dimming behind an alert sheet, follows), and `"system"` clears it;
 //!   the app's views take it too;
 //! - an embedded `AppView` takes it from launch on, over its host window's,
-//!   and never changes its host app's (the application's stays unset).
+//!   and never changes its host app's (the application's stays unset); a
+//!   window the app opens takes it on the `NSWindow` itself (its frame,
+//!   title bar and sheets), not only on its views, and follows its changes.
 //!
 //! Each case runs in a process of its own, so the application starts with
 //! no appearance of its own whatever other checks set:
@@ -17,7 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{element::desktop::window, prelude::*};
+use nsh_core::{
+    element::desktop::{WindowRef, open_window, window},
+    prelude::*,
+};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message},
@@ -28,21 +33,33 @@ use nsh_platform_macos::{
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize},
 };
 
-/// The scheme the app sets next: 1 system, 2 light, 3 dark (0: none).
+/// What the app does next: set the scheme to 1 system, 2 light, 3 dark;
+/// 4 open a window of its own (0: nothing).
 static ACTION: AtomicUsize = AtomicUsize::new(0);
 
 fn case() -> String {
     std::env::var("NSH_APP_APPEARANCE_CASE").unwrap()
 }
 
-/// The app's content: it sets the scheme the check asks for.
+/// The app's content: it does what the check asks for.
 #[component]
 fn Content() -> impl IntoElement {
-    set_interval(Duration::from_millis(5), || match ACTION.swap(0, SeqCst) {
-        1 => set_color_scheme(Appearance::System),
-        2 => set_color_scheme(Appearance::Light),
-        3 => set_color_scheme(Appearance::Dark),
-        _ => {}
+    let opened: std::rc::Rc<std::cell::RefCell<Vec<WindowRef>>> = Default::default();
+    set_interval(Duration::from_millis(5), move || {
+        match ACTION.swap(0, SeqCst) {
+            1 => set_color_scheme(Appearance::System),
+            2 => set_color_scheme(Appearance::Light),
+            3 => set_color_scheme(Appearance::Dark),
+            4 => opened.borrow_mut().extend(open_window(
+                window().id("opened").title("Opened").content(|| {
+                    view()
+                        .test_id("opened")
+                        .size_full()
+                        .child(text("Opened window"))
+                }),
+            )),
+            _ => {}
+        }
     });
     view()
         .test_id("content")
@@ -72,6 +89,24 @@ fn content_view(app: &NSApplication) -> Option<objc2::rc::Retained<NSView>> {
     app.windows()
         .iter()
         .find_map(|w| find(&*w.contentView()?, "content"))
+}
+
+/// The window showing the view with accessibility identifier `id`.
+fn window_of(app: &NSApplication, id: &str) -> Option<objc2::rc::Retained<NSWindow>> {
+    app.windows()
+        .iter()
+        .find(|w| w.contentView().is_some_and(|v| find(&v, id).is_some()))
+        .map(|w| w.retain())
+}
+
+/// The opened window's own appearance (set on the `NSWindow`) and its
+/// effective one.
+fn opened(app: &NSApplication) -> (Option<bool>, bool) {
+    let window = window_of(app, "opened").expect("the opened window");
+    (
+        dark(window.appearance().as_deref()),
+        dark(Some(&window.effectiveAppearance())).unwrap(),
+    )
 }
 
 /// `Some(true)`: a dark appearance, `Some(false)`: a light one.
@@ -209,11 +244,25 @@ fn embedded() {
     view.load(platform::Root::of::<Content>().into());
     until("the first mount", || content_view(&app).is_some());
     let (launch_app, launch_view) = after(&app, 0);
+    // A window opened with no change of scheme since launch.
+    ACTION.store(4, SeqCst);
+    until("the opened window", || window_of(&app, "opened").is_some());
+    let (launch_own, launch_effective) = opened(&app);
     let (system_app, system_view) = after(&app, 1);
+    let (system_own, system_effective) = opened(&app);
     let (dark_app, dark_view) = after(&app, 3);
+    let (dark_own, dark_effective) = opened(&app);
     println!(
         "launch {launch_app:?} {launch_view} system {system_app:?} {system_view} dark {dark_app:?} {dark_view}"
     );
+    println!(
+        "opened launch {launch_own:?} {launch_effective} system {system_own:?} {system_effective} dark {dark_own:?} {dark_effective}"
+    );
+    for w in app.windows().iter() {
+        if w.title().to_string() == "Opened" {
+            w.close();
+        }
+    }
     view.stop();
     window.close();
 }
@@ -235,21 +284,30 @@ pub(super) fn run_case() {
 }
 
 pub(super) fn run() {
-    for (case, expected) in [
+    let cases: [(&str, &[&str]); 2] = [
         // The application is dark from launch, unset under "system" (the
         // content then follows the system's), light in light.
         (
             "standalone",
-            "launch Some(true) true system None true light Some(false) false",
+            &["launch Some(true) true system None true light Some(false) false"],
         ),
-        // The application stays unset; the content is dark from launch
-        // over its light host window, follows the host window under
-        // "system", and is dark again.
         (
             "embedded",
-            "launch None true system None false dark None true",
+            &[
+                // The application stays unset; the content is dark from
+                // launch over its light host window, follows the host
+                // window under "system", and is dark again.
+                "launch None true system None false dark None true",
+                // A window it opens is dark on the `NSWindow` itself from
+                // launch, whatever the host app's; unset under "system"
+                // (it follows the host app's, then the system's); dark
+                // again.
+                "opened launch Some(true) true system None ",
+                " dark Some(true) true",
+            ],
         ),
-    ] {
+    ];
+    for (case, expected) in cases {
         let output = Command::new(std::env::current_exe().unwrap())
             .arg("--ignored")
             .env("NSH_APP_APPEARANCE_CASE", case)
@@ -258,7 +316,9 @@ pub(super) fn run() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{case}: {stdout}\n{stderr}");
-        assert!(stdout.contains(expected), "{case}: {stdout}\n{stderr}");
-        println!("app_appearance: {case}: {expected}");
+        for expected in expected {
+            assert!(stdout.contains(expected), "{case}: {stdout}\n{stderr}");
+        }
+        println!("app_appearance: {case}: {}", expected.join(" / "));
     }
 }
