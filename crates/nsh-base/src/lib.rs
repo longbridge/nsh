@@ -188,7 +188,7 @@ pub use crate::{
     menu::{
         ContextMenu, ContextMenuElement, ContextMenuEvents, ContextMenuProps, Menu, MenuElement,
         MenuEvent, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
-        MenuListElement, MenuListEntry, MenuListProps, MenuProps, MenuSeparator,
+        MenuListElement, MenuListEntry, MenuListProps, MenuPresentation, MenuProps, MenuSeparator,
         MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
         SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
     },
