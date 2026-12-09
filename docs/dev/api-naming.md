@@ -1024,6 +1024,20 @@ and `Input`'s React Native names follow the rules as well.
 | `gpui-component` `AvatarGroup::ellipsis()` (a "⋯" avatar) | not followed: slot `overflow`, parts `overflowClass` / `overflowStyle`, `overflowAccessibilityLabel`; `total` (new) | `avatar/avatar_group.rs` | `ellipsis` is a flag after which the group draws a "⋯" avatar of its own; here the group draws nothing, so the flag becomes the app's content, and that content is the count of the people not shown ("+5", what avatar groups show: shadcn's, Material's, GitHub's), which a prop named `ellipsis` would misname. `overflow` names the part by what it stands for, whatever the app writes in it ("⋯" included). Screen readers read its content, or `overflowAccessibilityLabel` ("5 more people") in its place, the app's words as every string; `total` lets a long list pass only the avatars shown |
 | `gpui-component` `AvatarGroup`'s `flex_row_reverse` and negative margin | the app's `class` on the group and the avatars | `avatar/avatar_group.rs` | The overlap and stacking order are look; the group sets no direction |
 
+## Page transitions
+
+A page's `screenTransition` sits beside its `animation` and `ios={{ zoomTransition }}`, named as the screen options
+(`ScreenProp`, `ScreenConfig`, `ScreenAnimation`) and as React Navigation's stack options name their presets;
+Rust's value is `ScreenTransition` (`ScreenTransitionKind`, `SlideFrom`). TS declares its shape as
+`NavPageTransition`: `ScreenTransition` there is already the `<ScreenTransition>` shader component. Its types are
+semantic, not per platform (`"default"`, `"fade"`, `"slide"` with `from`, `"cover"`, `"shared"` with `hero`,
+`"none"`): React Navigation's `ios_from_left` / `fade_from_bottom` names are a `from` and a type, and the
+platforms map each type to their own motion. `hero` is Flutter's and SwiftUI's word for the shared element of a
+page transition; the key is a `sharedElement` key, as `zoomTransition`'s is. `onTransitionStart`,
+`onTransitionEnd` and `onGestureCancel` are React Navigation's `transitionStart`, `transitionEnd` and
+`gestureCancel` events, on the page, with `closing` as its payload names it; `onDismiss` keeps meaning the route
+is gone.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's

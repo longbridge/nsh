@@ -741,7 +741,7 @@ struct LeavingScreen {
     id: NodeId,
     /// Its `transitionShader`, unless less motion is asked for.
     shader: Option<nsh_core::NavShader>,
-    animation: nsh_core::ScreenAnimation,
+    animation: nsh_core::ScreenTransition,
 }
 
 /// Applies mount batches to UIKit views. Main thread only.
@@ -4498,7 +4498,7 @@ impl Mounter {
         };
         match self.slot(id).map(|s| &s.native) {
             Some(Native::Screen(screen)) => {
-                let animation = screen.config.animation;
+                let animation = screen.config.screen_transition();
                 let shader = self
                     .nav_shaders
                     .get(&id)
@@ -4668,9 +4668,11 @@ impl Mounter {
                 .iter()
                 .filter(|s| !stack.popped.contains(s))
                 .filter_map(|&s| match self.slot(s).map(|s| &s.native) {
-                    Some(Native::Screen(screen)) => {
-                        Some((s, screen.controller.clone(), screen.config.animation))
-                    }
+                    Some(Native::Screen(screen)) => Some((
+                        s,
+                        screen.controller.clone(),
+                        screen.config.screen_transition(),
+                    )),
                     _ => None,
                 })
                 .collect();
@@ -4679,7 +4681,7 @@ impl Mounter {
                 .topViewController()
                 .and_then(|c| c.downcast::<crate::navigation::ScreenController>().ok())
                 .and_then(|c| match self.slot(c.screen_id()).map(|s| &s.native) {
-                    Some(Native::Screen(screen)) => Some(screen.config.animation),
+                    Some(Native::Screen(screen)) => Some(screen.config.screen_transition()),
                     _ => None,
                 });
             let top = screens.last().map(|s| s.0);
@@ -4694,7 +4696,7 @@ impl Mounter {
                 .leaving_screens
                 .remove(&id)
                 .filter(|l| Some(l.id) == leaving_id);
-            let leaving = leaving.or(recorded.as_ref().map(|l| l.animation));
+            let leaving = leaving.or(recorded.as_ref().map(|l| l.animation.clone()));
             // Less motion asked for: UIKit's own (reduced) motion instead.
             let shaders = if reduce_motion() {
                 (None, None)
@@ -5633,7 +5635,11 @@ impl Mounter {
                     ..
                 }) = self.slot(s)
                 {
-                    screens.push((s, screen.controller.clone(), screen.config.animation));
+                    screens.push((
+                        s,
+                        screen.controller.clone(),
+                        screen.config.screen_transition(),
+                    ));
                 }
             }
         }
@@ -5643,14 +5649,14 @@ impl Mounter {
         let top = screens.last().map(|s| s.0);
         let leaving_id = compact_top(split);
         let leaving = leaving_id.and_then(|s| match self.slot(s).map(|s| &s.native) {
-            Some(Native::Screen(screen)) => Some(screen.config.animation),
+            Some(Native::Screen(screen)) => Some(screen.config.screen_transition()),
             _ => None,
         });
         let recorded = self
             .leaving_screens
             .remove(&id)
             .filter(|l| Some(l.id) == leaving_id);
-        let leaving = leaving.or(recorded.as_ref().map(|l| l.animation));
+        let leaving = leaving.or(recorded.as_ref().map(|l| l.animation.clone()));
         let shaders = if reduce_motion() {
             (None, None)
         } else {

@@ -134,6 +134,11 @@ final class Mounter {
         /** `headerTitleAlign` "center". */
         boolean centerTitle;
         boolean hidesBottomBar;
+        /** The page's motion as the core decided it: milliseconds (-1: at
+         * once), the edge it slides from (0 end, 1 start, 2 bottom, 3 top)
+         * and how far the page below moves against it. */
+        int duration = 300, from;
+        float behind = 0.3f;
     }
 
     /** Properties that animations can override, as last set by a style. */
@@ -2424,6 +2429,10 @@ final class Mounter {
         o.backTitle = string(objects, b.getInt());
         o.centerTitle = b.getInt() == 1;
         o.hidesBottomBar = b.getInt() != 0;
+        o.duration = b.getInt();
+        o.from = b.getInt();
+        o.behind = b.getFloat();
+        b.getInt(); // fades: `animation` says so
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
@@ -2450,7 +2459,7 @@ final class Mounter {
                     View sv = views.get(s);
                     ScreenOptions so = screenOptions.get(s);
                     if (sv instanceof StackBox.ScreenBox && so != null) {
-                        ((StackBox.ScreenBox) sv).animation = so.animation;
+                        ((StackBox.ScreenBox) sv).motion(so);
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
                     }
                 }
@@ -2472,6 +2481,7 @@ final class Mounter {
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
                     below != null ? below.backTitle : null);
+            ((StackBox.ScreenBox) v).motion(o);
             if (o.transparent && o.backgroundOnScroll) scrollFollowScreens.add(id);
             else scrollFollowScreens.remove(id);
             reportScreenInsets(id, o);

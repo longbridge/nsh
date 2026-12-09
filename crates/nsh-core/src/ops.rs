@@ -284,6 +284,9 @@ events! {
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
     Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
+    TransitionStart = "onTransitionStart": "A page started to come in or go (pushed, popped, or a back gesture began; payload: [`crate::navigation::transition_payload`], `closing`).",
+    TransitionEnd = "onTransitionEnd": "A page finished coming in or going (payload: [`crate::navigation::transition_payload`], `closing`).",
+    GestureCancel = "onGestureCancel": "The user let go of a back gesture without popping the page, which stays (payload: [`crate::navigation::transition_payload`], `closing`: true).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -2329,6 +2332,150 @@ pub enum ScreenAnimation {
     None,
 }
 
+/// The motion of a [`ScreenTransition`] (TS `screenTransition.type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+#[non_exhaustive]
+pub enum ScreenTransitionKind {
+    /// The platform's push / pop: a slide from the trailing edge, the page
+    /// below moving a little against it ([`ScreenAnimation::Default`]).
+    #[default]
+    Default,
+    /// Cross-fade.
+    Fade,
+    /// A slide from [`ScreenTransition::from`].
+    Slide,
+    /// A cover sliding up from the bottom over a still page (a wizard, a
+    /// composer): a slide from the bottom with nothing moving below.
+    Cover,
+    /// A shared-element (hero) transition: the view of the page carrying
+    /// [`ScreenTransition::hero`] as its `sharedElement` grows out of the
+    /// view with that key on the page below, and goes back into it when
+    /// the page is popped, while the rest of the page fades.
+    Shared,
+    /// At once.
+    None,
+}
+
+/// Where a [`ScreenTransitionKind::Slide`] comes from (TS
+/// `screenTransition.from`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+#[non_exhaustive]
+pub enum SlideFrom {
+    /// The trailing edge (the right in left-to-right layouts).
+    #[default]
+    End,
+    /// The leading edge.
+    Start,
+    /// The bottom edge.
+    Bottom,
+    /// The top edge.
+    Top,
+}
+
+/// How a page enters and leaves (TS `screenTransition`): one descriptor
+/// every platform reads, in place of [`ScreenAnimation`] where it is set.
+/// [`crate::navigation::transition_motion`] turns it into the durations
+/// and offsets the platforms draw.
+///
+/// The default is the platform's push / pop, as `animation: "default"`.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct ScreenTransition {
+    /// The motion.
+    pub kind: ScreenTransitionKind,
+    /// How long it lasts; `None`: the kind's default (300 ms for slides
+    /// and covers, 200 ms for fades).
+    pub duration: Option<std::time::Duration>,
+    /// Where a [`ScreenTransitionKind::Slide`] comes from.
+    pub from: SlideFrom,
+    /// How far the page below moves against a slide, a share of the
+    /// stack's size (0 to 1); `None`: 0.3 sideways, 0 for slides from the
+    /// bottom or top and covers.
+    pub behind: Option<crate::geometry::Percentage>,
+    /// The black over the page below while it is covered, its opacity (0
+    /// to 1, where the platform dims it); `None`: 0.12.
+    pub dim: Option<crate::geometry::Percentage>,
+    /// The shared element of a [`ScreenTransitionKind::Shared`] transition:
+    /// the `sharedElement` key of the view that moves.
+    pub hero: Option<Arc<str>>,
+}
+
+impl ScreenTransition {
+    /// A transition of `kind` with the defaults.
+    pub fn new(kind: ScreenTransitionKind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
+    /// A shared-element transition of the view keyed `hero`
+    /// ([`ScreenTransitionKind::Shared`]).
+    pub fn shared(hero: impl Into<Arc<str>>) -> Self {
+        Self {
+            kind: ScreenTransitionKind::Shared,
+            hero: Some(hero.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Lasting `duration`.
+    pub fn duration(mut self, duration: std::time::Duration) -> Self {
+        self.duration = Some(duration);
+        self
+    }
+
+    /// A slide from `from`.
+    pub fn slide_from(mut self, from: SlideFrom) -> Self {
+        self.from = from;
+        self
+    }
+
+    /// The page below moving `behind` of the stack's size against it.
+    pub fn behind(mut self, behind: crate::geometry::Percentage) -> Self {
+        self.behind = Some(behind);
+        self
+    }
+
+    /// The page below dimmed by black of opacity `dim`.
+    pub fn dim(mut self, dim: crate::geometry::Percentage) -> Self {
+        self.dim = Some(dim);
+        self
+    }
+
+    /// The hero's `sharedElement` key.
+    pub fn hero(mut self, hero: impl Into<Arc<str>>) -> Self {
+        self.hero = Some(hero.into());
+        self
+    }
+
+    /// The compact [`ScreenAnimation`] closest to it, for what reads only
+    /// that (a shared-element page fades around its hero).
+    pub fn animation(&self) -> ScreenAnimation {
+        match self.kind {
+            ScreenTransitionKind::Fade | ScreenTransitionKind::Shared => ScreenAnimation::Fade,
+            ScreenTransitionKind::None => ScreenAnimation::None,
+            _ => ScreenAnimation::Default,
+        }
+    }
+}
+
+impl From<ScreenAnimation> for ScreenTransition {
+    fn from(animation: ScreenAnimation) -> Self {
+        Self::new(match animation {
+            ScreenAnimation::Default => ScreenTransitionKind::Default,
+            ScreenAnimation::Fade => ScreenTransitionKind::Fade,
+            ScreenAnimation::None => ScreenTransitionKind::None,
+        })
+    }
+}
+
+impl From<ScreenTransitionKind> for ScreenTransition {
+    fn from(kind: ScreenTransitionKind) -> Self {
+        Self::new(kind)
+    }
+}
+
 /// Where a page's title sits in the native header (`headerTitleAlign`).
 /// Android's toolbar honors it. iOS's system bar always centers the title
 /// and ignores the value; the desktops and the web draw no native header.
@@ -2451,6 +2598,11 @@ pub enum ScreenProp {
     /// `animation`: how the page enters and leaves.
     #[prop(js = "animation", on = SCREEN)]
     Animation(ScreenAnimation),
+    /// `screenTransition`: how the page enters and leaves, its duration,
+    /// direction and hero ([`ScreenTransition`]); wins over `animation`
+    /// where set.
+    #[prop(js = "screenTransition", on = SCREEN)]
+    Transition(Option<ScreenTransition>),
     /// `ios={{ zoomTransition }}` (iOS 18+; elsewhere and on older iOS
     /// the page moves with its `animation`): the page zooms in from, and
     /// back into, the shared element of this key (`sharedElement` /

@@ -190,6 +190,10 @@ mount::ScrollBehavior::snap_target(velocity)                     # a rate or a p
 mount::VideoProps.progress_interval_ms                           # time
 mount::VideoProps.rate                                           # a playback rate multiplier
 mount::VideoProps.volume                                         # audio volume, 0..1
+navigation::ScreenMotion::dim ->                                 # an opacity, 0..1
+navigation::ScreenMotion::dim(amount)                            # eased transition progress (easing curve coordinates, unit square)
+navigation::ScreenMotion::pop_offsets(e)                         # eased transition progress (easing curve coordinates, unit square)
+navigation::ScreenMotion::push_offsets(e)                        # eased transition progress (easing curve coordinates, unit square)
 navigation::Tick::At.1                                           # eased transition progress (easing curve coordinates, unit square)
 navigation::Transitions::deadline ->                             # time
 navigation::Transitions::deadline(now)                           # time

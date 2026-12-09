@@ -71199,6 +71199,206 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
     assert_eq!(zoom_of(&batch), None);
 }
 
+/// A stack (2) whose page 3 holds the thumbnail 4 (40×40, 10 and 20 in
+/// from its content's corner), keyed `photo`.
+fn hero_scene(c: &mut Core<FakeEngine>) {
+    use StyleValue::Number;
+    apply(
+        c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            style_op(2, &[("flex", Number(1.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("width", Number(40.0)),
+                    ("height", Number(40.0)),
+                    ("marginLeft", Number(10.0)),
+                    ("marginTop", Number(20.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 4,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+}
+
+/// Pushes page 5 with `transition`, holding the photo 6 (200×200), keyed
+/// `photo`.
+fn push_hero(c: &mut Core<FakeEngine>, transition: Option<crate::ScreenTransition>) -> MountBatch {
+    use StyleValue::Number;
+    apply(
+        c,
+        vec![
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::Screen(ScreenProp::Transition(transition)),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("width", Number(200.0)), ("height", Number(200.0))]),
+            Op::SetProp {
+                id: 6,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap()
+}
+
+fn frames_of(batch: &MountBatch, of: NodeId) -> Vec<Bounds<Points>> {
+    batch
+        .items
+        .iter()
+        .filter_map(|m| match m {
+            MountItem::Frame { id, frame } if *id == of => Some(*frame),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_hero_page_grows_its_hero_out_of_the_source_below_and_back() {
+    let mut c = core();
+    hero_scene(&mut c);
+    let batch = push_hero(&mut c, Some(crate::ScreenTransition::shared("photo")));
+    // The photo starts where the thumbnail shows on the page below, then
+    // moves to its own frame with the shared transition (both under the
+    // pages' 44-point header).
+    assert_eq!(
+        frames_of(&batch, 6),
+        vec![rect(10.0, 64.0, 40.0, 40.0), rect(0.0, 44.0, 200.0, 200.0)]
+    );
+    let animated: Vec<_> = animated_frames(&batch)
+        .into_iter()
+        .filter(|(id, _)| *id == 6)
+        .collect();
+    assert_eq!(
+        animated,
+        vec![
+            (6, None),
+            (6, Some(super::shared::DEFAULT_SHARED_TRANSITION))
+        ]
+    );
+    // The thumbnail stays: not moved, not deleted.
+    assert!(frames_of(&batch, 4).is_empty());
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Delete { id: 4 } | MountItem::Remove { id: 4 }))
+    );
+    // Popped: the thumbnail comes back from where the photo showed.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frames_of(&batch, 4),
+        vec![rect(0.0, 44.0, 200.0, 200.0), rect(10.0, 64.0, 40.0, 40.0)]
+    );
+}
+
+#[test]
+fn a_page_without_a_hero_transition_pairs_nothing_across_pages() {
+    for transition in [None, Some(crate::ScreenTransition::shared("other"))] {
+        let mut c = core();
+        hero_scene(&mut c);
+        let batch = push_hero(&mut c, transition);
+        assert!(
+            frames_of(&batch, 6).len() <= 1,
+            "{:?}",
+            frames_of(&batch, 6)
+        );
+    }
+}
+
+#[test]
+fn a_hero_transition_decodes_from_js_and_reaches_the_page_options() {
+    use crate::{ScreenTransition, ScreenTransitionKind, SlideFrom};
+    let mut c = core();
+    hero_scene(&mut c);
+    let batch = push_hero(
+        &mut c,
+        Some(
+            ScreenTransition::new(ScreenTransitionKind::Slide)
+                .slide_from(SlideFrom::Bottom)
+                .duration(std::time::Duration::from_millis(450)),
+        ),
+    );
+    let config = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::ScreenConfig { id: 5, config } => Some(config.clone()),
+            _ => None,
+        })
+        .expect("the page's options");
+    let t = config.screen_transition();
+    assert_eq!(
+        (t.kind, t.from, t.duration),
+        (
+            ScreenTransitionKind::Slide,
+            SlideFrom::Bottom,
+            Some(std::time::Duration::from_millis(450))
+        )
+    );
+    assert_eq!(t.animation(), crate::ScreenAnimation::Default);
+}
+
 /// Plays `batch`'s inserts and removals onto `tree` (each parent's native
 /// subviews, bottom to top).
 fn play_native(tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>, batch: &MountBatch) {

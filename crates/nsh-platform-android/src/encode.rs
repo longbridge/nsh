@@ -1495,7 +1495,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.back_visible);
     e.bool(c.gesture_enabled);
     e.bool(c.prevent_back);
-    e.int(match c.animation {
+    let transition = c.screen_transition();
+    e.int(match transition.animation() {
         ScreenAnimation::Default => 0,
         ScreenAnimation::Fade => 1,
         ScreenAnimation::None => 2,
@@ -1510,6 +1511,20 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // The motion the core decides for the page (`transition_motion`):
+    // milliseconds (-1: at once), the edge it slides from (`StackBox`'s
+    // 0 end, 1 start, 2 bottom, 3 top), how far the page below moves
+    // against it, and whether it fades.
+    let motion = nsh_core::navigation::transition_motion(&transition, false);
+    e.int(motion.map_or(-1, |m| m.duration.as_millis().min(i32::MAX as u128) as i32));
+    e.int(match motion.map(|m| m.from) {
+        Some(nsh_core::SlideFrom::Start) => 1,
+        Some(nsh_core::SlideFrom::Bottom) => 2,
+        Some(nsh_core::SlideFrom::Top) => 3,
+        _ => 0,
+    });
+    e.float(motion.map_or(0.0, |m| m.behind.0));
+    e.bool(motion.is_some_and(|m| m.fade));
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {

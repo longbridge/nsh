@@ -204,9 +204,11 @@ const MOMENTUM_MOST_MS = 5000;
    animation-composition: add: their transforms follow the view's own (as the
    native backends apply them), and --nsh-ko is added to 1 to make the factor
    the view's opacity is multiplied by (opacity: calc(<opacity> * var(--nsh-ko))). */
-/** Screen motion (the Linux backend's): a push or pop slides for SLIDE_MS
- * while the screen under it moves by PARALLAX of the width, a fade takes
- * FADE_MS, both easing out cubically (1 - (1 - t)^3, exactly). */
+/** Screen motion (the Linux backend's): the core decides each page's
+ * (`transition_motion`, sent with its options); a page without options
+ * slides for SLIDE_MS while the screen under it moves by PARALLAX of the
+ * width, a fade under reduced motion takes FADE_MS, all easing out
+ * cubically (1 - (1 - t)^3, exactly). */
 const SLIDE_MS = 300;
 const FADE_MS = 200;
 /** How long a back that popped pages waits for the app's answer (a page's
@@ -7576,10 +7578,12 @@ class Player {
 
   // Navigation
 
-  op_scr([, id, height, preventBack, header, animation]) {
+  op_scr([, id, height, preventBack, header, animation, duration, fade, from, behind]) {
     const el = this.view(id);
     if (!el) return;
-    el._screen = { height, preventBack, header, animation };
+    // The motion is the core's (`transition_motion`): null is at once.
+    const motion = duration == null ? null : { duration, fade, from, behind };
+    el._screen = { height, preventBack, header, animation, motion };
     this.placeHeader(el);
     const stack = el.parentNode;
     if (stack?._kind === "stack" && stack._frame) this.reportRoot(el, stack._frame[2], stack._frame[3], this.screenInsets(el));
@@ -7637,18 +7641,30 @@ class Player {
     return [...stack.children].filter((s) => s._kind === "screen" && !s._popping && !s._removedFrom);
   }
 
-  /** How screen `screen` comes and goes: `{ duration, fade }`, or null
-   * for at once (the Linux backend's motion). */
+  /** How screen `screen` comes and goes: `{ duration, fade, from, behind }`
+   * as the core decided it for its `screenTransition` (or `animation`), or
+   * null for at once; with reduced motion, a fade. */
   screenMotion(screen) {
-    const animation = screen?._screen?.animation ?? "default";
-    if (animation === "none") return null;
-    if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
-    return { duration: SLIDE_MS, fade: false };
+    const s = screen?._screen;
+    const motion = s ? s.motion : { duration: SLIDE_MS, fade: false, from: "end", behind: PARALLAX };
+    if (!motion) return null;
+    if (this.reduceMotion()) return { duration: FADE_MS, fade: true, from: "end", behind: 0 };
+    return motion;
   }
 
   /** Animates a stack's top screen changing from `old` to `top`:
    * pushed (`pushing`) or popped. Calls `done` when the motion ends. */
   moveScreens(old, top, pushing, done) {
+    // The page that comes or goes hears its transition start and end.
+    const page = pushing ? top : old;
+    const tell = (name) => {
+      if (page?._events?.has(name)) this.event(page._id, name, { closing: !pushing });
+    };
+    tell("onTransitionStart");
+    const ended = () => {
+      tell("onTransitionEnd");
+      done?.();
+    };
     // Through the page's `transitionShader`: the page below is its lower
     // side, the page above its upper one.
     const upper = pushing ? top : old;
@@ -7656,37 +7672,42 @@ class Player {
     this.endNavShader(stack);
     if (upper?._navShader && stack) {
       if (!pushing) old.style.pointerEvents = "none";
-      if (this.shaderNav(stack, upper, upper._navShader, !pushing, done)) return;
+      if (this.shaderNav(stack, upper, upper._navShader, !pushing, ended)) return;
     }
     const motion = this.screenMotion(pushing ? top : old);
     if (!motion) {
       // At once: the screen that leaves shows no more.
       if (!pushing && old) old.style.visibility = "hidden";
-      done?.();
+      ended();
       return;
     }
     const options = { duration: motion.duration, easing: EASE_OUT_CUBIC };
-    const shift = (from, to) => [{ transform: `translateX(${from}%)` }, { transform: `translateX(${to}%)` }];
-    const parallax = -PARALLAX * 100;
+    // The edge the page comes from: its axis and sign.
+    const axis = motion.from === "bottom" || motion.from === "top" ? "Y" : "X";
+    const sign = motion.from === "start" || motion.from === "top" ? -1 : 1;
+    const shift = (from, to) => [
+      { transform: `translate${axis}(${sign * from}%)` },
+      { transform: `translate${axis}(${sign * to}%)` },
+    ];
+    const behind = -motion.behind * 100;
     let a;
     if (pushing) {
       a = top.animate(motion.fade ? [{ opacity: 0 }, { opacity: 1 }] : shift(100, 0), options);
-      if (!motion.fade && old) {
-        old.animate(shift(0, parallax), options);
-        setTransientTransform(old, `translateX(${parallax}%)`);
+      if (!motion.fade && old && behind !== 0) {
+        old.animate(shift(0, behind), options);
+        setTransientTransform(old, `translate${axis}(${sign * behind}%)`);
       }
     } else {
       a = old.animate(motion.fade ? [{ opacity: 1 }, { opacity: 0 }] : shift(0, 100), { ...options, fill: "forwards" });
       old.style.pointerEvents = "none";
-      if (!motion.fade && top) top.animate(shift(parallax, 0), options);
+      if (!motion.fade && top && behind !== 0) top.animate(shift(behind, 0), options);
     }
-    if (!done) return;
     // Web Animations finish as the page renders, which stops with its
     // frames (a hidden tab): a timer ends the change on time without them.
     let finish = () => {
       finish = null;
       clearTimeout(timer);
-      done();
+      ended();
     };
     const timer = setTimeout(() => finish?.(), motion.duration + LATE_MS);
     a.onfinish = () => finish?.();

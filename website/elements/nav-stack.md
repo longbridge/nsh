@@ -245,6 +245,7 @@ the props' snake-case names.
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | The back buttons and the swipe back pop the page. See [Leaving a page](#leaving-a-page). |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | The interactive back gesture pops the page: iOS swipe back, Android predictive back that follows the finger. The back buttons pop either way. |
 | `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "none"` | `"default"` | How the page enters and leaves. |
+| `screenTransition` | `.screen_transition(..)` | `"default" \| "fade" \| "slide" \| "cover" \| "shared" \| "none"` or `{ type?, duration?, from?, behind?, dim?, hero? }` | `animation` | How the page enters and leaves, the same on every platform, in place of `animation` when set: the platform's push and pop (`"default"`), a cross-fade, a slide from an edge (`from`: `"end"`, `"start"`, `"bottom"`, `"top"`), a cover sliding up over a page that stays still, or none. `duration` is in milliseconds (300 for slides, 200 for fades); `behind` is how far the page below moves against a slide (0.3 of the stack sideways); `dim` is the black over the page below where the platform dims it (0.12). `"shared"` grows the view with `sharedElement` key `hero` out of the view with the same key on the page below, and back into it when the page pops, while the rest of the page fades; it runs on every platform from the same layout. On iOS, slides and covers use UIKit's push. With less motion asked for, every type but `"none"` fades. See [Shared element transitions](#shared-element-transitions). |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | none | The page enters and leaves through a WGSL shader in place of its `animation`: `shade(uv)` reads the page below as `sample_from` and this page as `sample_to` while `nsh.progress` runs from 0 to 1 over `duration` milliseconds (350 by default), and from 1 back to 0 as the page leaves. When the system asks for less motion, the page takes its own `animation`. See [Shader](./shader.md). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the page is on top. See [Status bar](../modules/nsh-base.md#status-bar). |
 | `ios={{ supportedOrientations }}`, `android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | the app's | The orientations the screen may take while the page is shown: a viewer that rotates in an app kept upright, or the reverse. Of the pages displayed, the one shown most recently with a setting decides, and the one under it applies again when it goes; a page kept in a tab that is not shown (`display: none`) does not decide. iOS: the window's root controller in an app made by `nsh package` (an app embedded in a native one: the host's controller, which returns `NshAppView.supportedInterfaceOrientations` from its `supportedInterfaceOrientations`, [iOS](../docs/ios.md#nshappview)). Android: the activity's requested orientation, given back when no page sets one. `landscape-left` is the device turned clockwise, its home side on the left (UIKit's `landscapeLeft`), on both. |
@@ -258,6 +259,21 @@ the props' snake-case names.
 |---|---|---|
 | `onBackPress` | `.on_back_press(..)` | The user pressed back on the page (the header's back button, Android back, Escape, Alt+Left or a mouse's back button on the desktops, the browser's back), whether or not `popOnBack` let it pop. |
 | `onDismiss` | `.on_dismiss(..)` | The user popped the page (back button, swipe); its route is gone in TSX, and Rust drops it here. |
+| `onTransitionStart` | `.on_transition_start(..)` | The page started to come in (`{ closing: false }`: pushed) or go (`{ closing: true }`: popped, or a back gesture began). |
+| `onTransitionEnd` | `.on_transition_end(..)` | The page's motion ended. A page that comes or goes at once hears both events together. `onDismiss` still says its route is gone. |
+| `onGestureCancel` | `.on_gesture_cancel(..)` | The user let a back gesture go without popping the page, which stays (`{ closing: true }`). |
+
+## Shared element transitions
+
+A page with `screenTransition={{ type: "shared", hero: "photo" }}` grows its view keyed `sharedElement="photo"` out of the view with that key on the page below it (a thumbnail in a list) as it is pushed, and shrinks it back into that view as it pops; the rest of the page fades. The core pairs the two views from their laid-out frames, so the move is the same on every platform, follows the hero's `sharedTransition` (300 ms, easing in and out, by default), and works with a source that stays mounted below the page. A source scrolled out of view, or none at all, leaves the page to fade in. With `sharedBounds`, the hero's content cross-fades with the source's.
+
+```tsx
+<NavPage screenTransition={{ type: "shared", hero: `photo-${id}` }}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ width: "100%", aspectRatio: 1 }} />
+</NavPage>
+```
+
+The hero keeps its final layout while its frame moves: photos and cards read well; for text that must scale with the frame, use `ios={{ zoomTransition }}` on iOS 18 and later.
 
 ## Header slots
 

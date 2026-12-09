@@ -23,7 +23,7 @@ use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
     Color, EdgeInsets, EventKind, EventPayload, HeaderItem, HeaderItemContent, HeaderSystemItem,
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
-    ScreenAnimation, ScreenConfig, SheetDetent, Size,
+    ScreenAnimation, ScreenConfig, ScreenTransition, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
     element::header::{KeptContent, same_buttons},
 };
@@ -1350,6 +1350,9 @@ pub(crate) struct StackDelegateIvars {
     mounter: SharedMounter,
     /// An accepted gesture ended editing; return it if the same page wins.
     editor: RefCell<Option<Weak<UIView>>>,
+    /// The page on top after the last transition (`didShow`): the one that
+    /// leaves when the next shows a page below it.
+    top: RefCell<Option<Weak<UIViewController>>>,
 }
 
 define_class!(
@@ -1393,6 +1396,7 @@ define_class!(
                 );
                 coordinator.notifyWhenInteractionChangesUsingBlock(&block);
             }
+            self.tell_transition(nav, controller);
             self.with_mounter(|m| m.stack_will_show(nav, controller, animated));
         }
 
@@ -1437,6 +1441,7 @@ define_class!(
             // UIKit may still expose the coordinator here, but the animation
             // is over. Reconcile the bar directly against the final stack.
             update_bottom_bar(nav, BottomBarUpdate::Settled);
+            *self.ivars().top.borrow_mut() = Some(Weak::new(controller));
             let stack = self.ivars().stack;
             self.with_mounter(|m| m.stack_did_show(stack));
             // UIKit installs its own pop delegate while loading the navigation
@@ -2071,9 +2076,53 @@ impl StackDelegate {
             stack,
             mounter,
             editor: RefCell::new(None),
+            top: RefCell::new(None),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// `willShow`: the page that comes (a push) or goes (a pop, a swipe
+    /// back starting) hears its transition start, then its end, or
+    /// `onGestureCancel` when the user lets the swipe go and it stays. The
+    /// events go out from the screen's own engine control: the mounter is
+    /// busy while a batch sets the view controllers.
+    fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
+        let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let shown = nav.viewControllers();
+        let closing = previous.as_ref().is_some_and(|p| {
+            !std::ptr::eq::<UIViewController>(&**p, controller)
+                && !shown
+                    .iter()
+                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &**p))
+        });
+        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
+            Some(leaving) => leaving,
+            None => controller.retain(),
+        };
+        screen_transition_event(&page, EventKind::TransitionStart, closing);
+        let Some(coordinator) = nav.transitionCoordinator() else {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+            return;
+        };
+        let ending = page.clone();
+        let block = RcBlock::new(
+            move |context: NonNull<
+                ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+            >| {
+                // SAFETY: UIKit passes a live context to the completion.
+                let cancelled = unsafe { context.as_ref() }.isCancelled();
+                let kind = if cancelled {
+                    EventKind::GestureCancel
+                } else {
+                    EventKind::TransitionEnd
+                };
+                screen_transition_event(&ending, kind, closing);
+            },
+        );
+        if !coordinator.animateAlongsideTransition_completion(None, Some(&block)) {
+            screen_transition_event(&page, EventKind::TransitionEnd, closing);
+        }
     }
 
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
@@ -2084,6 +2133,19 @@ impl StackDelegate {
         {
             f(m);
         }
+    }
+}
+
+/// Tells the page of `controller` (when it is one) that its transition
+/// started, ended or was cancelled (`kind`).
+fn screen_transition_event(controller: &UIViewController, kind: EventKind, closing: bool) {
+    if let Some(screen) = controller.downcast_ref::<ScreenController>() {
+        let id = screen.ivars().id;
+        screen.ivars().control.dispatch_event(
+            id,
+            kind,
+            nsh_core::navigation::transition_payload(closing),
+        );
     }
 }
 
@@ -2221,8 +2283,8 @@ impl StackHost {
     /// it cannot, the screens change with their own motion).
     pub(crate) fn reconcile(
         &self,
-        screens: &[(NodeId, Retained<ScreenController>, ScreenAnimation)],
-        leaving: Option<ScreenAnimation>,
+        screens: &[(NodeId, Retained<ScreenController>, ScreenTransition)],
+        leaving: Option<ScreenTransition>,
         shaders: (Option<&NavShader>, Option<&NavShader>),
         before: impl FnOnce(&UIView, &NavShader, bool) -> bool,
     ) {
@@ -2245,12 +2307,15 @@ impl StackHost {
         };
         // The animation of the screen that appears (push) or leaves (pop).
         let pushing = desired.len() >= current.count();
-        let animation = if pushing {
-            screens.last().map(|s| s.2)
+        let transition = if pushing {
+            screens.last().map(|s| s.2.clone())
         } else {
             leaving
         }
         .unwrap_or_default();
+        // UIKit's push and pop for slides and covers; a fade (and the page
+        // around a shared element) cross-fades for the core's duration.
+        let animation = transition.animation();
         let shader = if pushing { shaders.0 } else { shaders.1 }
             .filter(|_| top_changed && current.count() > 0);
         let through = match (shader, self.nav.view()) {
@@ -2261,7 +2326,8 @@ impl StackHost {
             !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
         if !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Fade {
             let fade = CATransition::new();
-            fade.setDuration(0.25);
+            let motion = nsh_core::navigation::transition_motion(&transition, false);
+            fade.setDuration(motion.map_or(0.0, |m| m.duration.as_secs_f64()));
             if let Some(view) = self.nav.view() {
                 view.layer().addAnimation_forKey(&fade, None);
             }
