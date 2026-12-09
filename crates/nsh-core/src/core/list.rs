@@ -789,6 +789,11 @@ pub(super) struct ListState {
     /// Scroll that keeps the visible content in place after a splice or a
     /// change of columns.
     splice_anchor: f32,
+    /// The item the last change of the items kept in place, until the user
+    /// or the app scrolls: rows that change put above it in the viewport show with
+    /// estimated sizes, and measuring them keeps it in place too
+    /// ([`Self::above_kept_item`]).
+    kept_item: Option<u32>,
     /// The target of the last scroll command, until it is reached with
     /// measured cells or the user scrolls away.
     pin: Option<Pin>,
@@ -870,6 +875,7 @@ impl ListState {
             paced: false,
             lead: 0.0,
             splice_anchor: 0.0,
+            kept_item: None,
             pin: None,
             key_ends: Vec::new(),
             columns_anchor: None,
@@ -1256,6 +1262,9 @@ impl ListState {
         if self.load_more_at.is_some() {
             self.load_more_at = None;
         }
+        self.kept_item = anchor
+            .filter(|_| !self.inverted)
+            .map(|(moved_to, _)| moved_to);
         if let Some((moved_to, from_top)) = anchor {
             if self.inverted {
                 // `anchor_end` restores the natural offset the list had;
@@ -1329,6 +1338,19 @@ impl ListState {
             && next < self.count
             && self.item_at(row * self.columns) - natural < -PIN_SLACK
             && self.item_at(next) - natural < self.viewport
+    }
+
+    /// Whether `row`, never measured, lies above the item the last change of
+    /// the items kept in place ([`Self::kept_item`]): rows inserted above
+    /// the rows being read can land in the viewport (the list was scrolled
+    /// to its start, its header in view), and measured they must not push
+    /// those rows down, wherever in the viewport they start. Rows inserted
+    /// below the first row in view are not above that item, and push the
+    /// rows below them as usual.
+    fn above_kept_item(&self, row: u32) -> bool {
+        self.kept_item
+            .filter(|&kept| kept < self.count)
+            .is_some_and(|kept| row < self.row_of(kept))
     }
 
     /// The row the viewport starts in, by its first item, and how far
@@ -1465,6 +1487,7 @@ impl ListState {
             if (at - self.offset).abs() > PIN_SLACK {
                 // Not a platform's rounding: the user scrolled.
                 self.moved_by_scroll = true;
+                self.kept_item = None;
             }
             self.offset = at;
             self.dirty = true;
@@ -1498,8 +1521,9 @@ impl ListState {
     /// `offset` (animated or not); `None` (a plain offset) ends the pin.
     pub(super) fn pin(&mut self, target: Option<PinTarget>, offset: f32, animated: bool) {
         // The app scrolled the list (`initialScrollIndex` too): where it
-        // lands may be near the start.
+        // lands may be near the start, and other rows are read there.
         self.moved_by_scroll = true;
+        self.kept_item = None;
         self.pin = target.map(|target| Pin {
             target,
             at: offset,
@@ -2164,9 +2188,10 @@ impl ListState {
         let row_start = self.item_at(i);
         let natural = self.measuring_natural_offset();
         let unseen = prev.is_none();
-        let above_viewport = row_start < natural
+        let above_viewport = (row_start < natural
             && (row_start + before <= natural
-                || (unseen && self.cut_above_a_row_in_view(row, natural)));
+                || (unseen && self.cut_above_a_row_in_view(row, natural))))
+            || (unseen && self.above_kept_item(row));
         // An inverted list lays its rows out from the bottom, but each row
         // still reads from its top, where a measured row that changes keeps
         // its place: one ending below the viewport's top moves the rows
@@ -3054,6 +3079,128 @@ mod tests {
             l.anchor_end(scroll);
             assert_eq!(l.item_at(50) - l.natural_offset(), 0.0, "{order:?}");
         }
+    }
+
+    /// Where item `i` starts in the viewport.
+    fn in_viewport(l: &ListState, i: u32) -> f32 {
+        l.item_at(i) - l.natural_offset()
+    }
+
+    /// A list loading at its start, scrolled to it with its header (or
+    /// padding) in view, gets a page prepended: the first row stays where
+    /// it was, and so it does once the new rows that land in view above it
+    /// are measured, in any order.
+    #[test]
+    fn rows_prepended_into_view_keep_the_row_below_them_when_measured() {
+        for header in [160.0, 0.0] {
+            for offset in [0.0, 13.0] {
+                for order in [[17, 18, 19], [19, 18, 17], [18, 17, 19]] {
+                    let mut l = list(20, 50.0, 650.0);
+                    l.loads_at_start = true;
+                    l.extras[0].cell = 0;
+                    l.extras[0].size = header;
+                    for i in 0..20 {
+                        measure(&mut l, i, 100.0);
+                    }
+                    l.offset = offset;
+                    let case = format!("header {header}, offset {offset}, {order:?}");
+                    let before = in_viewport(&l, 0);
+                    l.splice(0, 0, 20);
+                    l.take_splice_anchor();
+                    assert_eq!(in_viewport(&l, 20), before, "{case}");
+                    // The new rows in view first, then the rest above.
+                    for i in order.into_iter().chain((0..17).rev()) {
+                        measure(&mut l, i, 100.0);
+                    }
+                    assert_eq!(in_viewport(&l, 20), before, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A row inserted below the first row in view (a section expanding
+    /// under it) is not above the rows being read: measured, it keeps that
+    /// row and pushes the rows below it down.
+    #[test]
+    fn a_row_inserted_below_the_first_row_in_view_pushes_the_rows_below() {
+        // Row 10 starts the viewport; at 1030 it is cut, and row 11 starts
+        // in view 70 points down.
+        for (offset, first) in [(1000.0, 10), (1030.0, 11)] {
+            let mut l = list(20, 50.0, 650.0);
+            for i in 0..20 {
+                measure(&mut l, i, 100.0);
+            }
+            l.offset = offset;
+            let top = in_viewport(&l, first);
+            l.splice(first + 1, 0, 1);
+            l.take_splice_anchor();
+            measure(&mut l, first + 1, 100.0);
+            assert_eq!(in_viewport(&l, first), top, "{offset}");
+            assert_eq!(in_viewport(&l, first + 2), top + 200.0, "{offset}");
+        }
+    }
+
+    /// Opened with nothing measured, the rows in view measure without
+    /// scrolling: none of them was put above a row being read.
+    #[test]
+    fn rows_measured_in_view_on_first_layout_do_not_scroll() {
+        let mut l = list(20, 50.0, 650.0);
+        l.loads_at_start = true;
+        l.extras[0].cell = 0;
+        l.extras[0].size = 160.0;
+        let scroll: f32 = [3, 0, 2, 1, 4, 5]
+            .map(|i| measure(&mut l, i, 100.0))
+            .iter()
+            .sum();
+        assert_eq!(scroll, 0.0);
+        assert_eq!(in_viewport(&l, 0), 160.0);
+    }
+
+    /// A scroll command from the app (here to the new first row) ends
+    /// keeping the row rows were prepended above: the new rows measured
+    /// where it lands do not scroll, so they do not fight the command.
+    #[test]
+    fn a_scroll_command_ends_keeping_the_row_rows_were_prepended_above() {
+        let mut l = list(20, 50.0, 650.0);
+        l.loads_at_start = true;
+        l.extras[0].cell = 0;
+        l.extras[0].size = 160.0;
+        for i in 0..20 {
+            measure(&mut l, i, 100.0);
+        }
+        l.splice(0, 0, 20);
+        l.take_splice_anchor();
+        let target = PinTarget::Index {
+            index: 0,
+            view_position: 0.0,
+            view_offset: 0.0,
+        };
+        let offset = l.target_offset(target);
+        l.pin(Some(target), offset, false);
+        l.jump(offset);
+        for i in 0..5 {
+            assert_eq!(measure(&mut l, i, 100.0), 0.0, "{i}");
+        }
+    }
+
+    /// Once the user scrolls, rows prepended before no longer count as put
+    /// above a row being read: measured in view, they push the rows below.
+    #[test]
+    fn a_scroll_ends_keeping_the_row_rows_were_prepended_above() {
+        let mut l = list(20, 50.0, 650.0);
+        l.loads_at_start = true;
+        l.extras[0].cell = 0;
+        l.extras[0].size = 160.0;
+        for i in 0..20 {
+            measure(&mut l, i, 100.0);
+        }
+        l.splice(0, 0, 20);
+        l.take_splice_anchor();
+        let offset = l.offset;
+        l.reported(offset - 300.0, 0);
+        let before = in_viewport(&l, 20);
+        assert_eq!(measure(&mut l, 19, 100.0), 0.0);
+        assert_eq!(in_viewport(&l, 20), before + 50.0);
     }
 
     /// Measures item `i` as a layout does: scrolls by what keeps the
