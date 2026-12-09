@@ -157,6 +157,23 @@ const popup = () =>
 </Toolbar>
 ```
 
+<a id="the-application-menu-menubar"></a>
+
+### 应用菜单：MenuBar
+
+`MenuBar` 把应用菜单（`Menu.setApplicationMenu`）画成这样的菜单栏，用于应用在 Windows 和 Linux 上自己绘制的标题栏。它显示同样的条目，并加上平台菜单栏会添加的标准菜单（编辑菜单、退出），应用重新设置菜单时随之更新；选中的条目运行应用的 `onSelect` 或其角色，与平台菜单栏一致。在 macOS（菜单栏由系统提供）和非桌面平台上它什么也不画，因此一个应用在各处保持同一套菜单。它没有自带外观，请用各个 `…Class` 属性设置样式。
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="px-2 h-7 rounded-md aria-expanded:bg-muted"
+  popupClass="min-w-48 p-1 rounded-lg border border-border bg-popover"
+  itemClass="px-2 h-7 rounded-md hover:bg-muted focus:bg-muted disabled:opacity-50"
+  shortcutClass="text-muted-foreground"
+/>
+```
+
 ## 上下文菜单
 
 ```tsx
@@ -556,6 +573,19 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | 样式方法 | | 无 | 列表的外观；请给它一个高度（`.h(..)`）。 |
 
 `MenuSeparator` 是一个由你设置样式（`class`、`style`）的视图，与所在层级的条目一起显示。
+
+<a id="menubar"></a>
+
+### MenuBar
+
+| 属性 | Rust | 类型 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `titleClass` | `.title_class(..)` | `string` | 无 | 菜单栏里每个菜单的标题；菜单打开时应用 `aria-expanded:` 类。 |
+| `popupClass` | `.popup_class(..)` | `string` | 无 | 各菜单的弹出层，包括子菜单。 |
+| `itemClass` | `.item_class(..)` | `string` | 无 | 每一行（条目或子菜单触发器），含 `hover:`、`focus:`、`checked:`、`disabled:` 类。 |
+| `shortcutClass` | `.shortcut_class(..)` | `string` | 无 | 行尾文字：快捷键，或子菜单的 `›`。 |
+| `checkClass` | `.check_class(..)` | `string` | 无 | 已勾选条目标签前的勾号。 |
+| `separatorClass` | `.separator_class(..)` | `string` | 无 | 条目分组之间的分隔线。 |
 
 <a id="events"></a>
 
