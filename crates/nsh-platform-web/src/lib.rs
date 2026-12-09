@@ -1061,6 +1061,8 @@ pub unsafe extern "C" fn nsh_data(
 
 /// Starts `app` in the page's surface.
 fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limits) -> f64 {
+    // Whatever ran before defined classes for views this app does not have.
+    encode::forget_classes();
     let storage =
         BASE_URL.with(|b| storage::LocalStorage::open(app.app_id(), b.borrow().as_deref()));
     #[cfg(feature = "browser-core")]
@@ -1444,6 +1446,7 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
     #[cfg(feature = "browser-core")]
