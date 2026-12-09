@@ -435,20 +435,12 @@ pub(crate) struct LaidLine {
 /// placeholders' places go back to the core.
 pub(crate) struct CoreTextLayout {
     laid: std::sync::OnceLock<LaidLines>,
-    framesetter: CFRetained<CTFramesetter>,
-    typesetting: std::sync::Arc<std::sync::Mutex<Option<Measured>>>,
-    string: CFRetained<CFMutableAttributedString>,
-    length: CFIndex,
-    max_lines: u32,
-    ellipsize: EllipsizeMode,
-    align: TextAlign,
-    rtl: bool,
-    writing_direction: Option<bool>,
-    strut_up: Option<CGFloat>,
-    strut_size: CGFloat,
-    placeholders: Vec<(CFIndex, CGFloat)>,
-    indent: CGFloat,
-    flush_left: bool,
+    /// What typesets the lines, until they are made: the framesetter,
+    /// string and measuring frame it shares with the core's [`Prepared`].
+    /// Taken then, so that a layout the core and views keep holds only its
+    /// lines: the core releases its [`Prepared`] once a text is laid out,
+    /// which frees the typesetting only once this lets it go too.
+    source: std::sync::Mutex<Option<Prepared>>,
     size: Size<Points>,
 }
 
@@ -457,23 +449,14 @@ impl std::ops::Deref for CoreTextLayout {
 
     fn deref(&self) -> &LaidLines {
         self.laid.get_or_init(|| {
-            let prepared = Prepared {
-                framesetter: self.framesetter.clone(),
-                typesetting: self.typesetting.clone(),
-                string: self.string.clone(),
-                length: self.length,
-                max_lines: self.max_lines,
-                ellipsize: self.ellipsize,
-                align: self.align,
-                rtl: self.rtl,
-                writing_direction: self.writing_direction,
-                strut_up: self.strut_up,
-                strut_size: self.strut_size,
-                attachments: self.placeholders.clone(),
-                indent: self.indent,
-                flush_left: self.flush_left,
-            };
-            lay_out(&prepared, self.size)
+            let mut source = self.source.lock().unwrap_or_else(|e| e.into_inner());
+            // Only the first read lays the text out (`OnceLock`), and the
+            // source goes only once that has succeeded: a read after a
+            // panicking one still finds it.
+            let prepared = source.as_ref().expect("a layout's source until it is laid");
+            let laid = lay_out(prepared, self.size);
+            *source = None;
+            laid
         })
     }
 }
@@ -491,7 +474,10 @@ pub(crate) struct LaidLines {
 
 // SAFETY: lines are immutable once created, and CoreText objects are
 // thread-safe; they are created on the engine thread and only read (drawn)
-// on the main thread.
+// on the main thread. The source is read by the one thread that lays the
+// lines out, under its lock, and typesets under the text's `typesetting`
+// lock like the engine's own measures; releasing its CoreFoundation
+// objects on whichever thread that is is thread-safe.
 unsafe impl Send for CoreTextLayout {}
 // SAFETY: see `Send`.
 unsafe impl Sync for CoreTextLayout {}
@@ -1450,8 +1436,7 @@ impl TextEngine for CoreTextEngine {
     }
 
     fn layout(&self, prepared: &Prepared, size: Size<Points>) -> TextLayout {
-        let layout = CoreTextLayout {
-            laid: std::sync::OnceLock::new(),
+        let source = Prepared {
             framesetter: prepared.framesetter.clone(),
             typesetting: prepared.typesetting.clone(),
             string: prepared.string.clone(),
@@ -1463,9 +1448,13 @@ impl TextEngine for CoreTextEngine {
             writing_direction: prepared.writing_direction,
             strut_up: prepared.strut_up,
             strut_size: prepared.strut_size,
-            placeholders: prepared.attachments.clone(),
+            attachments: prepared.attachments.clone(),
             indent: prepared.indent,
             flush_left: prepared.flush_left,
+        };
+        let layout = CoreTextLayout {
+            laid: std::sync::OnceLock::new(),
+            source: std::sync::Mutex::new(Some(source)),
             size,
         };
         if !prepared.attachments.is_empty() {
@@ -6505,6 +6494,212 @@ mod frame_measure {
         // Left-aligned text not cut by `numberOfLines` takes the measured
         // frame.
         assert!(reused * 5 > cases * 3, "{reused} of {} boxes", cases * 3);
+    }
+
+    /// Once its lines exist a layout lets go of the framesetter, string
+    /// and measuring frame it shares with its [`Prepared`], so dropping the
+    /// prepared text (as the core does once it is laid out) frees them,
+    /// and every answer about the text still comes from its lines.
+    #[test]
+    fn a_laid_layout_releases_what_typeset_it() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        for (max_lines, width) in [(0, 120.0), (1, 60.0)] {
+            let mut t = AttributedText {
+                max_lines,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            t.push(
+                "The quick brown fox jumps over the lazy dog.\nSecond",
+                style,
+            );
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(Points(width)));
+            // The same text laid out from a prepared text kept alive.
+            let twin = engine.prepare(&t);
+            engine.measure(&twin, Some(Points(width)));
+            let expected = engine.layout(&twin, size);
+
+            let layout = engine.layout(&p, size);
+            let laid = layout.downcast::<CoreTextLayout>().unwrap();
+            let framesetter = p.framesetter.clone();
+            let typesetting = p.typesetting.clone();
+            drop(p);
+            // Ours and the layout's, until its lines are made.
+            assert_eq!(std::sync::Arc::strong_count(&typesetting), 2);
+            let retained = framesetter.retain_count();
+
+            assert_eq!(
+                shown(laid),
+                shown(expected.downcast::<CoreTextLayout>().unwrap())
+            );
+            assert!(laid.source.lock().unwrap().is_none());
+            assert_eq!(std::sync::Arc::strong_count(&typesetting), 1);
+            assert!(
+                framesetter.retain_count() < retained,
+                "{} of {retained}",
+                framesetter.retain_count()
+            );
+
+            // Hit tests, carets and range rects read only the lines.
+            for (x, y) in [(0.0, 0.0), (30.0, 8.0), (500.0, 30.0), (-5.0, 100.0)] {
+                let point = Point::new(Points(x), Points(y));
+                assert_eq!(
+                    engine.hit_test(&layout, point),
+                    engine.hit_test(&expected, point)
+                );
+            }
+            for offset in [0, 5, 20, 44, 50] {
+                let position = TextPosition::new(offset, Affinity::Upstream);
+                assert_eq!(
+                    engine.caret_rect(&layout, position),
+                    engine.caret_rect(&expected, position)
+                );
+            }
+            let (mut rects, mut twin_rects) = (Vec::new(), Vec::new());
+            engine.range_rects(&layout, 2..30, &mut rects);
+            engine.range_rects(&expected, 2..30, &mut twin_rects);
+            assert_eq!(rects, twin_rects);
+        }
+    }
+
+    /// A text with attachments is laid out at once, so its layout holds
+    /// no source even while its prepared text lives on.
+    #[test]
+    fn a_layout_with_attachments_releases_its_source_at_once() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        let mut t = AttributedText::default();
+        let mut a = AttachmentAlignments::default();
+        t.push("before ", style);
+        a.push(
+            &mut t,
+            Size::new(Points(20.0), Points(30.0)),
+            VerticalAlign::Middle,
+            style,
+        );
+        t.push(" after", style);
+        let p = prepare_options(&engine, &t, &a, None);
+        let layout = engine.layout(&p, engine.measure(&p, None));
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert!(laid.source.lock().unwrap().is_none());
+        assert_eq!(std::sync::Arc::strong_count(&p.typesetting), 1);
+        assert_eq!(engine.attachments(&layout).len(), 1);
+        assert!(engine.attachments(&layout)[0].is_some());
+    }
+
+    /// Threads reading a layout for the first time at once (the main
+    /// thread drawing, a raster thread painting) share one set of lines.
+    #[test]
+    fn threads_reading_a_layout_at_once_share_its_lines() {
+        let engine = CoreTextEngine::default();
+        let mut t = AttributedText::default();
+        t.push(
+            "Several threads read this text's lines for the first time at once.",
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                ..Default::default()
+            },
+        );
+        for _ in 0..50 {
+            let p = engine.prepare(&t);
+            let layout = engine.layout(&p, engine.measure(&p, Some(Points(90.0))));
+            drop(p);
+            let lines: Vec<usize> = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let laid = layout.downcast::<CoreTextLayout>().unwrap();
+                            std::ptr::from_ref(&laid.lines[0]) as usize
+                        })
+                    })
+                    .collect();
+                readers.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            assert!(lines.windows(2).all(|w| w[0] == w[1]), "{lines:?}");
+            let laid = layout.downcast::<CoreTextLayout>().unwrap();
+            assert!(laid.source.lock().unwrap().is_none());
+        }
+    }
+
+    /// The memory 15,000 laid-out short texts keep once their prepared
+    /// texts are dropped (as the core drops them after layout). The
+    /// baseline also keeps each text's framesetter, string and measuring
+    /// frame, as layouts did before they let them go. Run each in its own
+    /// process:
+    /// NSH_TEXT_RETENTION_BASELINE=1 cargo test --release -p nsh-platform-macos --lib bench_text_layout_retention -- --ignored --nocapture
+    /// cargo test --release -p nsh-platform-macos --lib bench_text_layout_retention -- --ignored --nocapture
+    #[test]
+    #[ignore = "15,000-text malloc retention benchmark"]
+    fn bench_text_layout_retention() {
+        const TEXTS: usize = 15_000;
+        let baseline = std::env::var_os("NSH_TEXT_RETENTION_BASELINE").is_some();
+        let in_use = || {
+            // SAFETY: plain integer fields.
+            let mut stats: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a null zone sums every zone into valid writable storage.
+            unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+            (stats.size_in_use, stats.blocks_in_use)
+        };
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(13.0),
+            ..Default::default()
+        };
+        let text = |i: usize| {
+            let mut t = AttributedText::default();
+            t.push(
+                &format!(
+                    "Row {i} \u{b7} AAPL 189.{:02} +{}.{}%",
+                    i % 100,
+                    i % 7,
+                    i % 10
+                ),
+                style,
+            );
+            t
+        };
+        let mut layouts = Vec::with_capacity(TEXTS);
+        let mut kept = Vec::with_capacity(if baseline { TEXTS } else { 0 });
+        // Fonts and paragraph styles are cached once for every text.
+        let warm = engine.prepare(&text(TEXTS));
+        let _ = engine
+            .layout(&warm, engine.measure(&warm, Some(Points(200.0))))
+            .downcast::<CoreTextLayout>()
+            .map(|l| l.lines.len());
+        drop(warm);
+        let (start, start_blocks) = in_use();
+        objc2::rc::autoreleasepool(|_| {
+            for i in 0..TEXTS {
+                let p = engine.prepare(&text(i));
+                let layout = engine.layout(&p, engine.measure(&p, Some(Points(200.0))));
+                std::hint::black_box(layout.downcast::<CoreTextLayout>().unwrap().lines.len());
+                if baseline {
+                    kept.push((
+                        p.framesetter.clone(),
+                        p.string.clone(),
+                        p.typesetting.clone(),
+                    ));
+                }
+                layouts.push(layout);
+            }
+        });
+        let (end, end_blocks) = in_use();
+        let bytes = end.saturating_sub(start);
+        println!(
+            "baseline={baseline} texts={TEXTS} in_use_mib={:.2} bytes_per_text={} blocks_per_text={:.1}",
+            bytes as f64 / 1048576.0,
+            bytes / TEXTS,
+            end_blocks.saturating_sub(start_blocks) as f64 / TEXTS as f64
+        );
+        std::hint::black_box((&layouts, &kept));
     }
 }
 

@@ -310,8 +310,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   fills the root (`system.rs`), else white / neutral-950 by the scheme.
 - **Text is typeset on the engine thread** by CoreText (`text.rs`, the iOS engine with `NSFont`); the main thread
   draws the finished `CTLine`s. A final layout is made when first read (`CoreTextLayout`), so text nothing shows is
-  not typeset twice; when that read is the main thread's, it holds the text's lock for the time of one layout. Texts
-  with attachments are made at once on the engine.
+  not typeset twice; when that read is the main thread's, it holds the text's lock for the time of one layout. Once
+  its lines exist the layout lets go of what typeset them, so a laid-out text keeps only its lines after the core
+  releases its prepared text. Texts with attachments are made at once on the engine.
 - **Texts are painted off the main thread** (`text/raster.rs`): a content layer's delegate draws during Core
   Animation's commit, so a page of new texts would spend its first frame there. The engine thread paints each
   batch's new or re-laid-out texts at the views' known sizes (remembered across batches in the sink, so recycled cells
