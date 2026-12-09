@@ -13,6 +13,7 @@ mod measure;
 mod overlay;
 mod pace;
 mod parent_viewport;
+mod phases;
 mod relations;
 mod renders;
 mod resize_anchor;
@@ -44,10 +45,14 @@ use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
 #[doc(hidden)]
 pub use self::components::set_part_requester;
-pub use self::measure::{ListScrollPosition, Measurement};
 use self::{
     layout_tree::LayoutTree,
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
+    phases::{Phase, PhaseClock},
+};
+pub use self::{
+    measure::{ListScrollPosition, Measurement},
+    phases::CommitPhases,
 };
 use crate::{
     animation::AnimationProp,
@@ -1671,6 +1676,58 @@ pub struct WorkCounts {
     /// Texts the text engine measured: a measurement neither the node nor
     /// the measure cache held.
     pub text_measures: u64,
+    /// Layouts of a node taken from its cache: [`WorkCounts::layouts`]
+    /// are the misses.
+    pub layout_cache_hits: u64,
+    /// Text measurements the node or the measure cache held:
+    /// [`WorkCounts::text_measures`] are the misses.
+    pub text_cache_hits: u64,
+    /// Class styles taken from the resolved style cache.
+    pub style_cache_hits: u64,
+    /// Class styles resolved: not in the cache, or decided by more than
+    /// its key (an inline style, `group-*`, `data-*`, ...).
+    pub style_cache_misses: u64,
+    /// List cells handed out to bind (JS's and the components' lists).
+    pub list_binds: u64,
+}
+
+impl WorkCounts {
+    /// The work done since `earlier`, an earlier reading of the same core.
+    pub fn since(self, earlier: WorkCounts) -> WorkCounts {
+        WorkCounts {
+            ops: self.ops.saturating_sub(earlier.ops),
+            commits: self.commits.saturating_sub(earlier.commits),
+            mount_items: self.mount_items.saturating_sub(earlier.mount_items),
+            layouts: self.layouts.saturating_sub(earlier.layouts),
+            text_measures: self.text_measures.saturating_sub(earlier.text_measures),
+            layout_cache_hits: self
+                .layout_cache_hits
+                .saturating_sub(earlier.layout_cache_hits),
+            text_cache_hits: self.text_cache_hits.saturating_sub(earlier.text_cache_hits),
+            style_cache_hits: self
+                .style_cache_hits
+                .saturating_sub(earlier.style_cache_hits),
+            style_cache_misses: self
+                .style_cache_misses
+                .saturating_sub(earlier.style_cache_misses),
+            list_binds: self.list_binds.saturating_sub(earlier.list_binds),
+        }
+    }
+}
+
+impl std::ops::AddAssign for WorkCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.ops += other.ops;
+        self.commits += other.commits;
+        self.mount_items += other.mount_items;
+        self.layouts += other.layouts;
+        self.text_measures += other.text_measures;
+        self.layout_cache_hits += other.layout_cache_hits;
+        self.text_cache_hits += other.text_cache_hits;
+        self.style_cache_hits += other.style_cache_hits;
+        self.style_cache_misses += other.style_cache_misses;
+        self.list_binds += other.list_binds;
+    }
 }
 
 /// An op referenced a node in an impossible way. This is a renderer bug;
@@ -1783,6 +1840,8 @@ pub struct Core<M: TextEngine> {
     resize_settling: bool,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
+    /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
+    phase_clock: PhaseClock,
     /// Text blocks whose final layout must be (re)made after layout.
     pending_text: Vec<Key>,
     /// Text blocks with attachments (checked for attachments laid out
@@ -2318,6 +2377,7 @@ impl<M: TextEngine> Core<M> {
             resizing_commit: 0,
             resize_settling: false,
             work: WorkCounts::default(),
+            phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
             attachment_blocks: Vec::new(),
             max_nodes: usize::MAX,
@@ -3303,6 +3363,7 @@ impl<M: TextEngine> Core<M> {
                 keep
             });
         }
+        self.work.list_binds += (cells - left) as u64;
         // Those not reached this time go first next time.
         lists.rotate_left(served);
         self.paced_lists = lists;
@@ -4422,12 +4483,15 @@ impl<M: TextEngine> Core<M> {
         WorkCounts {
             layouts: self.layout.computed,
             text_measures: self.measure_cache.measures,
+            layout_cache_hits: self.layout.lookups.saturating_sub(self.layout.computed),
+            text_cache_hits: self.measure_cache.hits,
             ..self.work
         }
     }
 
     /// [`Core::commit`] without counting it.
     fn commit_items(&mut self) -> Option<MountBatch> {
+        self.start_laps();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -4446,6 +4510,7 @@ impl<M: TextEngine> Core<M> {
         for c in &mut self.containers {
             c.seen.clear();
         }
+        self.lap(Phase::Components);
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4457,7 +4522,7 @@ impl<M: TextEngine> Core<M> {
             let watched = self.sync_watches();
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            if !self.bind_virtual_lists()
+            let settled = !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
@@ -4466,8 +4531,9 @@ impl<M: TextEngine> Core<M> {
                 && !self.sync_containers()
                 && self.scrollbars_pending.is_empty()
                 // Rust rows culling asked for are made in this batch.
-                && self.rust_asked.is_empty()
-            {
+                && self.rust_asked.is_empty();
+            self.lap(Phase::Lists);
+            if settled {
                 break;
             }
             self.commit_round();
@@ -4476,7 +4542,9 @@ impl<M: TextEngine> Core<M> {
             self.send_outer_scrolls();
         }
         // What mounted in the rounds listens already.
-        if self.sync_quit_requests() {
+        let quit = self.sync_quit_requests();
+        self.lap(Phase::Lists);
+        if quit {
             self.commit_round();
         }
         // Settle relations after late culling, list parking, or overlay unmounts.
@@ -4538,6 +4606,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.end_laps(Phase::Mount);
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
             None
@@ -4580,6 +4649,7 @@ impl<M: TextEngine> Core<M> {
         self.make_rust_rows();
         // The views' patches and the views to make first.
         self.render_components();
+        self.lap(Phase::Components);
         self.flush_detached_all();
         // The children that moved, the app's and those the components just
         // placed, styled at their places before anything reads their styles
@@ -4639,6 +4709,7 @@ impl<M: TextEngine> Core<M> {
             self.sync_relations();
         }
         self.flush_dirty();
+        self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
@@ -4675,6 +4746,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.keep_resize_anchors(anchors);
         }
+        self.lap(Phase::Layout);
         // Placeholders sized again are laid out again, in another round,
         // before culling looks at them.
         let sized = relayout && !self.placeholders.is_empty() && self.size_placeholders();
@@ -4684,7 +4756,9 @@ impl<M: TextEngine> Core<M> {
             // The views a scroll view culls that came within its window.
             self.sync_culled();
         }
+        self.lap(Phase::Cull);
         self.update_lists(relayout);
+        self.lap(Phase::Lists);
         // A list gives the views in a cell their frames as it places the
         // cell, after culling looked: a scroll view made in a cell in this
         // round had no frame then, so what it culls waited, and nothing
@@ -4694,6 +4768,7 @@ impl<M: TextEngine> Core<M> {
         if std::mem::take(&mut self.cells_framed) && !sized && !self.culling.is_empty() {
             self.sync_culled();
         }
+        self.lap(Phase::Cull);
         if !self.slop_moved.is_empty() {
             self.update_slop_overflow();
         }
@@ -4713,7 +4788,9 @@ impl<M: TextEngine> Core<M> {
         if !self.fitted_pending.is_empty() {
             self.send_fitted();
         }
+        self.lap(Phase::Layout);
         self.flush_text();
+        self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.
         self.sync_status_bars();
         if let Some(config) = self.components.status_bars.take_changed() {
@@ -5091,6 +5168,7 @@ impl<M: TextEngine> Core<M> {
             self.mount.push(MountItem::Command { id, command });
         }
         self.commands.append(&mut kept);
+        self.lap(Phase::Commands);
     }
 
     #[inline]
@@ -14744,6 +14822,7 @@ impl<M: TextEngine> Core<M> {
             ));
         }
         if !binds.is_empty() {
+            self.work.list_binds += binds.len() as u64;
             self.list_binds.push(ListBind { list: id, binds });
         }
         if list.paced && list.has_paced() && !self.paced_lists.contains(&id) {
@@ -15703,6 +15782,7 @@ fn line_height<M: TextEngine>(
     if let Some(line) = cache.line(&span.style, &text.paragraph_strut) {
         return Some(line);
     }
+    let started = cache.timing.then(crate::time::Instant::now);
     let one = AttributedText {
         text: "x".to_owned(),
         spans: vec![crate::text::TextSpan {
@@ -15715,6 +15795,9 @@ fn line_height<M: TextEngine>(
     };
     let height = engine.measure(&engine.prepare(&one), None).height;
     cache.measures += 1;
+    if let Some(started) = started {
+        cache.typeset += started.elapsed();
+    }
     let size = Size::new(Points::ZERO, height);
     let line = cache.on_cells(size).map_or(height, |s| s.height);
     cache.learn_line(span.style, text.paragraph_strut, line);
@@ -16111,6 +16194,7 @@ fn measure_text<M: TextEngine>(
     if let Some((w, size)) = cx.cache
         && w == max_width
     {
+        cache.hits += 1;
         return size;
     }
     let typed = max_width.map(Points);
@@ -16118,7 +16202,10 @@ fn measure_text<M: TextEngine>(
     // known (`cull.rs`).
     if cx.deferred {
         let size = match cache.get(cx.layout_hash, typed) {
-            Some(size) => size,
+            Some(size) => {
+                cache.hits += 1;
+                size
+            }
             None => {
                 cx.estimated = true;
                 let line = line_height(engine, cache, &cx.text);
@@ -16132,12 +16219,16 @@ fn measure_text<M: TextEngine>(
         && (same.narrowest..=same.widest).contains(&width)
     {
         cx.cache = Some((max_width, same.size));
+        cache.hits += 1;
         return same.size;
     }
     // A limit on lines cuts the last one to the width.
     let greedy = engine.breaks_lines_greedily() && cx.text.max_lines == 0;
     let size = match cache.get(cx.layout_hash, typed) {
-        Some(size) => size,
+        Some(size) => {
+            cache.hits += 1;
+            size
+        }
         None => {
             // Far from the screen during a resize: it keeps its height for
             // now ([`Core::set_resizing`]).
@@ -16150,6 +16241,7 @@ fn measure_text<M: TextEngine>(
                     last.height,
                 );
             }
+            let started = cache.timing.then(crate::time::Instant::now);
             let prepared = cx
                 .prepared
                 .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
@@ -16190,6 +16282,9 @@ fn measure_text<M: TextEngine>(
                 }
             };
             cache.measures += measures;
+            if let Some(started) = started {
+                cache.typeset += started.elapsed();
+            }
             cache.insert(cx.layout_hash, typed, size);
             if greedy && size.width.0 <= measured {
                 cx.same_lines = Some(SameLines {

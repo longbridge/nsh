@@ -556,7 +556,8 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
   layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
   (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
-  without turning anything on; a driver on a real platform does not have them (`headless_only`);
+  without turning anything on. The Rust `WorkCounts` also counts the layout, text and class style cache hits and the
+  list cells handed out to bind (`app.workCounts()` does not carry these yet); a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
