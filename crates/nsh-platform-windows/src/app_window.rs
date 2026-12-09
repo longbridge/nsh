@@ -3162,44 +3162,31 @@ mod tests {
         assert!(surface.swap.borrow().is_some());
         assert!(sec.swap.borrow().is_some());
 
+        // A window recovered once it shows a frame of a swap chain made on a
+        // device newer than `since`. Not by the swap chain's address: the new
+        // one can get the address of the one the device loss released.
+        let recovered = |swap: &RefCell<Option<crate::gfx::SwapChain>>, since: u64| {
+            swap.borrow()
+                .as_ref()
+                .is_some_and(|s| s.generation() != since && s.shows_a_frame())
+        };
+
         // 1. Device loss during `ResizeBuffers` on the main window resets `gfx`
         // and recovers both main and secondary windows.
         let gen_before = crate::gfx::generation();
-        let main_ptr_before = surface.swap.borrow().as_ref().unwrap().raw_ptr();
-        let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
         surface.invalidate();
         crate::gfx::fail_next_resize(DXGI_ERROR_DEVICE_REMOVED);
         surface.paint();
         assert_ne!(crate::gfx::generation(), gen_before);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (surface
-            .swap
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.raw_ptr() == main_ptr_before || !s.shows_a_frame())
-            || sec
-                .swap
-                .borrow()
-                .as_ref()
-                .is_none_or(|s| s.raw_ptr() == sec_ptr_before || !s.shows_a_frame()))
+        while (!recovered(&surface.swap, gen_before) || !recovered(&sec.swap, gen_before))
             && std::time::Instant::now() < deadline
         {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(
-            surface
-                .swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != main_ptr_before && s.shows_a_frame())
-        );
-        assert!(
-            sec.swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != sec_ptr_before && s.shows_a_frame())
-        );
+        assert!(recovered(&surface.swap, gen_before));
+        assert!(recovered(&sec.swap, gen_before));
 
         // 2. Device loss during `GetBuffer` (`target()`) on secondary AppWindow
         // also resets `gfx` and recovers both windows.
@@ -3215,27 +3202,15 @@ mod tests {
         };
         wait_ready();
         let gen_before = crate::gfx::generation();
-        let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
         crate::gfx::fail_next_target(DXGI_ERROR_DEVICE_REMOVED);
         paint(surface, &sec);
         assert_ne!(crate::gfx::generation(), gen_before);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while sec
-            .swap
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.raw_ptr() == sec_ptr_before || !s.shows_a_frame())
-            && std::time::Instant::now() < deadline
-        {
+        while !recovered(&sec.swap, gen_before) && std::time::Instant::now() < deadline {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(
-            sec.swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != sec_ptr_before && s.shows_a_frame())
-        );
+        assert!(recovered(&sec.swap, gen_before));
 
         close_all(surface);
         // SAFETY: destroying the test app host window.
