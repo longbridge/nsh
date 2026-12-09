@@ -12998,12 +12998,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is in a drawn `header` slot (without a native header)
-    /// whose screen is out of the layout: `display: none` on it, its stack
-    /// or a view above them, across the pages of stacks it nests in. The
-    /// item and each screen are layout roots of their own, where
-    /// [`Core::displays_none`] stops, so `display: none` around a stack
-    /// (top-level tabs that keep their stacks mounted) would not reach it
-    /// (#4348).
+    /// whose screen is out of the layout ([`Core::displays_none`]):
+    /// `display: none` on it, its stack or a view above them, as around
+    /// top-level tabs that keep their stacks mounted (#4348).
     fn drawn_header_hidden(&self, key: Key) -> bool {
         if self.native_header() {
             return false;
@@ -13022,18 +13019,7 @@ impl<M: TextEngine> Core<M> {
         {
             return false;
         }
-        let mut k = n.parent;
-        while k != NO_KEY {
-            let n = &self.nodes[k as usize];
-            if n.layout.is_some_and(|l| self.layout.displays_none(l)) {
-                return true;
-            }
-            if n.is_layout_root() && n.kind != Kind::Screen {
-                return false;
-            }
-            k = n.parent;
-        }
-        false
+        self.displays_none(n.parent)
     }
 
     /// The borders of the screen owning a drawn `header` slot (`HeaderSlot::Header`
@@ -13535,7 +13521,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is out of the layout: `display: none` on it or on a
-    /// view it is laid out in (Taffy gives all of them no size).
+    /// view above it, across layout roots. Taffy gives a hidden subtree no
+    /// size, and a layout root in it (a page of a stack in a hidden tab) is
+    /// laid out at that size of none.
     fn displays_none(&self, key: Key) -> bool {
         let mut k = key;
         while k != NO_KEY {
@@ -13544,9 +13532,6 @@ impl<M: TextEngine> Core<M> {
                 && self.layout.displays_none(layout)
             {
                 return true;
-            }
-            if n.is_layout_root() {
-                return false;
             }
             k = n.parent;
         }
@@ -13937,8 +13922,7 @@ impl<M: TextEngine> Core<M> {
     /// Emits the frame of `key` and its subtree (if changed).
     fn emit_frames(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
-        let hidden =
-            parent != NO_KEY && (self.displays_none(parent) || self.drawn_header_hidden(key));
+        let hidden = parent != NO_KEY && self.displays_none(parent);
         let origin = self.nodes[key as usize]
             .layout
             .and_then(|l| self.layout.parent(l))
