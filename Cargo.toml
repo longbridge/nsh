@@ -726,7 +726,9 @@ opt-level = 3
 # a code block, drawing an SVG, decoding an image, checking a signature, a TLS
 # handshake, parsing HTML, translating a shader): optimized for size
 # (docs/dev/performance.md, "Binary size"). Layout, text, the reactive core
-# and QuickJS stay at 3.
+# and QuickJS stay at 3. An app's own runner (`nsh package`) builds the same
+# crates for size: keep `SIZE_OPTIMIZED_CRATES` in nsh-cli's `rust_app.rs`
+# in step (a test checks).
 [profile.release.package.syntect]
 opt-level = "s"
 [profile.release.package.two-face]
