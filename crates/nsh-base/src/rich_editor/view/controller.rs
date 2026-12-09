@@ -3696,6 +3696,28 @@ impl Rv {
         self.geo.borrow().caret_rect(sel.head(), sel.affinity())
     }
 
+    /// Where the selection is drawn, for accessibility clients, in the
+    /// content box: the caret's box for an empty text selection, the
+    /// lines' rects of a text selection, else the selected node's or
+    /// cells' box (none without a layout).
+    pub(crate) fn accessible_selection_rects(&self) -> Vec<Bounds<Points>> {
+        if let Some(cells) = self.cells_box() {
+            return vec![cells];
+        }
+        if let Some(node) = self.node_selection_box() {
+            return vec![node];
+        }
+        let (from, to) = {
+            let state = self.st.borrow();
+            let sel = state.selection();
+            (sel.from(), sel.to())
+        };
+        if from == to {
+            return self.caret_rect().into_iter().collect();
+        }
+        self.geo.borrow().range_rects(from, to)
+    }
+
     /// The caret as drawn: the glyphs' height of its line.
     pub(crate) fn caret_glyph_rect(&self) -> Option<Bounds<Points>> {
         let state = self.st.borrow();

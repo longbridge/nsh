@@ -35298,6 +35298,7 @@ mod views {
                         max: Some(100.0),
                         now: now.get(),
                         text: None,
+                        ..Default::default()
                     })
                 })
                 .on_press(move || now.set(now.get().map_or(Some(0.0), |_| None)))
@@ -35429,6 +35430,7 @@ mod views {
             max: Some(100.0),
             now,
             text: None,
+            ..Default::default()
         };
         assert_eq!(first, Some(range(Some(40.0))));
         assert!(c.component_event(id, EventKind::Press, &EventPayload::None));

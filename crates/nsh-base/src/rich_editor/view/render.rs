@@ -2733,6 +2733,40 @@ fn sink(rv: Rv) -> impl IntoElement {
     let text = rv.clone();
     let value = rv.sink_value;
     let doc_text = Rc::new(RefCell::new(DocText::default()));
+    // What screen readers and other accessibility clients read of the
+    // text: the sink's own text and selection are the keyboard's context,
+    // so the editor gives the platform the selection in the document's
+    // text and where it is drawn, in the viewport (the sink's parent),
+    // scroll applied (nsh#5292).
+    let text_selection = {
+        let (rv, doc_text) = (rv.clone(), doc_text.clone());
+        computed(move || {
+            rv.doc_rev.get();
+            rv.sel_rev.get();
+            let state = rv.session.state();
+            let sel = state.selection();
+            let mut text = doc_text.borrow_mut();
+            text.of(state.doc());
+            Some((text.offset(sel.from()), text.offset(sel.to())))
+        })
+    };
+    let text_selection_rects = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.sel_rev.get();
+            rv.layout_rev.get();
+            let scroll = rv.scroll_y.get();
+            let rects: Vec<Bounds<Points>> = rv
+                .accessible_selection_rects()
+                .into_iter()
+                .map(|mut b| {
+                    b.origin.y -= scroll;
+                    b
+                })
+                .collect();
+            Arc::<[Bounds<Points>]>::from(rects)
+        })
+    };
     input()
         .element_ref(&rv.input)
         .focusable(true)
@@ -2774,6 +2808,8 @@ fn sink(rv: Rv) -> impl IntoElement {
             let doc = text.session.state().doc().clone();
             Some(AccessibilityValue {
                 text: Some(doc_text.borrow_mut().of(&doc)),
+                text_selection: text_selection.get(),
+                text_selection_rects: text_selection_rects.get(),
                 ..Default::default()
             })
         })
@@ -3030,6 +3066,21 @@ mod tests {
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
             assert_eq!(&*cache.of(&d), d.text_content());
         }
+    }
+
+    #[test]
+    fn a_position_maps_to_its_utf16_offset_in_the_documents_text() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let mut cache = DocText::default();
+        // "ab" at 1..3, "cdé😀" at 5..10 (the emoji two units, one
+        // position each per UTF-16 unit).
+        let d = doc(vec![p("ab"), p("cdé😀")]);
+        assert_eq!(&*cache.of(&d), "abcdé😀");
+        let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 99]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [0, 0, 1, 2, 2, 2, 3, 5, 7, 7, 7]);
     }
 
     #[test]
@@ -3506,5 +3557,26 @@ impl DocText {
         self.doc = Some(doc.clone());
         self.text = Some(text.clone());
         text
+    }
+
+    /// The UTF-16 offset in the text ([`DocText::of`]) of document
+    /// position `pos`: the top-level blocks before it whole, and the text
+    /// of the one it is in up to it. Read after [`DocText::of`] for the
+    /// same document.
+    fn offset(&self, pos: usize) -> u32 {
+        let mut offset = 0;
+        let mut start = 0;
+        for (block, text) in &self.blocks {
+            let end = start + block.node_size();
+            if pos < end {
+                // Inside the block: past its opening token.
+                let inner = pos.saturating_sub(start + 1).min(block.content().size());
+                let before = block.text_between(0, inner, Some(""), None);
+                return (offset + utf16_len(&before)) as u32;
+            }
+            offset += utf16_len(text);
+            start = end;
+        }
+        offset as u32
     }
 }

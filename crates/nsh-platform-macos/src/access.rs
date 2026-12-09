@@ -820,6 +820,63 @@ pub(crate) struct EditorField {
     pub(crate) disabled: bool,
     /// The input's content is invalid.
     pub(crate) invalid: bool,
+    /// The text the input stands for, when it is another view's keyboard
+    /// sink (an editor's): its own text is the keyboard's context.
+    pub(crate) text: Option<SinkText>,
+}
+
+/// The text of an editor whose input is only its keyboard sink, as the
+/// editor gives it ([`nsh_core::AccessibilityValue::text_selection`],
+/// nsh#5292): the element is the text box the input's parent is, with the
+/// editor's text, selection and selection's rects.
+pub(crate) struct SinkText {
+    /// The editor's text.
+    pub(crate) value: Arc<str>,
+    /// The selection in it, UTF-16 offsets.
+    pub(crate) selection: (u32, u32),
+    /// The selection's rects in the parent's coordinates.
+    pub(crate) rects: Arc<[nsh_core::geometry::Bounds<Points>]>,
+    /// The input's parent: the text box.
+    pub(crate) parent: Retained<NSView>,
+}
+
+impl SinkText {
+    /// The text box's frame on screen.
+    pub(crate) fn frame(&self) -> Option<NSRect> {
+        frame(&self.parent)
+    }
+
+    /// The UTF-16 length of the text.
+    pub(crate) fn len(&self) -> usize {
+        self.value.encode_utf16().count()
+    }
+
+    /// The text of the UTF-16 `range`, clamped to the text.
+    pub(crate) fn string_for(&self, start: usize, len: usize) -> String {
+        let units: Vec<u16> = self.value.encode_utf16().skip(start).take(len).collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Where the UTF-16 range `start..start + len` is drawn, on screen: the
+    /// selection's rects for the selection or a caret at either of its
+    /// ends (what an accessibility client asks to draw by the caret), else
+    /// none, as the editor gives no rects for other text.
+    pub(crate) fn frame_for(&self, start: usize, len: usize) -> Option<NSRect> {
+        let (from, to) = (self.selection.0 as usize, self.selection.1 as usize);
+        let at_selection =
+            (start == from && start + len == to) || (len == 0 && (start == from || start == to));
+        if !at_selection {
+            return None;
+        }
+        let mut rects = self.rects.iter();
+        let first = *rects.next()?;
+        let b = rects.fold(first, |a, b| a.union(b));
+        let rect = NSRect::new(
+            objc2_foundation::NSPoint::new(b.origin.x.0 as f64, b.origin.y.0 as f64),
+            objc2_foundation::NSSize::new(b.size.width.0 as f64, b.size.height.0 as f64),
+        );
+        frame_of(&self.parent, rect)
+    }
 }
 
 /// An input with no role, or a text box or combo box role: its editor
@@ -837,6 +894,14 @@ pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
         help: a.help_text(None),
         disabled: a.state.disabled,
         invalid: a.state.invalid,
+        text: a.value.as_ref().and_then(|v| {
+            Some(SinkText {
+                value: v.text.clone()?,
+                selection: v.text_selection?,
+                rects: v.text_selection_rects.clone(),
+                parent: superview(view.ns())?,
+            })
+        }),
     })
 }
 
@@ -1881,6 +1946,7 @@ mod tests {
             max: Some(10.0),
             now: Some(3.0),
             text: Some("3 of 10".into()),
+            ..Default::default()
         };
         let slider = Accessibility {
             role: Role::Adjustable,
