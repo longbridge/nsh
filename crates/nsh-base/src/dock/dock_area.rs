@@ -703,8 +703,20 @@ impl AreaCx {
         let own = signal(untracked(|| {
             Area::from_layout(&props.default_layout.get().unwrap_or_default())
         }));
+        // The last layout the app passed, as the area read it: ids and all.
+        let passed = stored(None::<DockAreaLayout>);
         let area = computed(move || match props.layout.get() {
-            Some(layout) => Area::from_layout(&layout),
+            Some(layout) => {
+                // A layout written without ids keeps the identity of the
+                // containers it continues, not a new one on every pass.
+                let layout = match passed.with(|prior| prior.clone()) {
+                    Some(prior) => layout.keeping_ids_of(&prior),
+                    None => layout,
+                };
+                let area = Area::from_layout(&layout);
+                passed.replace(Some(area.to_layout()));
+                area
+            }
             None => own.get(),
         });
         let size = signal(Size::<Points>::default());
