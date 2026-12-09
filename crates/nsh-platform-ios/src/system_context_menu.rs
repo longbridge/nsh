@@ -22,16 +22,16 @@ use objc2::{
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    UIContextMenuConfiguration, UIContextMenuInteraction, UIContextMenuInteractionAnimating,
-    UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
-    UIContextMenuInteractionCommitStyle, UIContextMenuInteractionDelegate, UIInteraction, UIMenu,
-    UIMenuElement, UIPreviewParameters, UIResponder, UITargetedPreview, UIView, UIViewController,
-    UIWindow,
+    UIContextMenuConfiguration, UIContextMenuConfigurationElementOrder, UIContextMenuInteraction,
+    UIContextMenuInteractionAnimating, UIContextMenuInteractionAppearance,
+    UIContextMenuInteractionCommitAnimating, UIContextMenuInteractionCommitStyle,
+    UIContextMenuInteractionDelegate, UIInteraction, UIMenu, UIMenuElement, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIViewController, UIWindow,
 };
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
-    system_menu_button::{Choose, Entry, elements, parse_items},
+    system_menu_button::{Choose, Entry, elements, keeps_menu_order, parse_items},
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -420,6 +420,11 @@ impl NshContextMenu {
                 mtm,
             )
         };
+        if keeps_menu_order(&configuration) {
+            // `items` are in order whether the menu opens above or below.
+            configuration
+                .setPreferredMenuElementOrder(UIContextMenuConfigurationElementOrder::Fixed);
+        }
         Some(configuration)
     }
 

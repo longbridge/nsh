@@ -20,12 +20,12 @@ use objc2::{
     ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, Weak},
 };
-use objc2_foundation::{NSArray, NSObject, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
     UIAction, UIButton, UIButtonType, UIColor, UIContextMenuConfiguration,
-    UIContextMenuInteraction, UIControl, UIImage, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIResponder, UITargetedPreview, UIView,
-    UIWindow,
+    UIContextMenuConfigurationElementOrder, UIContextMenuInteraction, UIControl, UIImage, UIMenu,
+    UIMenuElement, UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIWindow,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -438,6 +438,14 @@ impl NativeComponent for SystemMenuButton {
     }
 }
 
+/// Whether `menu` (a `UIButton` or a `UIContextMenuConfiguration`) can be
+/// told to keep its items' order (`preferredMenuElementOrder`, iOS 16 and
+/// Mac Catalyst 16); before it, UIKit lists a menu opening upward bottom to
+/// top.
+pub(crate) fn keeps_menu_order(menu: &NSObject) -> bool {
+    menu.respondsToSelector(objc2::sel!(setPreferredMenuElementOrder:))
+}
+
 /// Makes the button of each `MenuButton` element
 /// (`nsh_core::platform::MENU_BUTTON_COMPONENT`), which every surface has
 /// (`Components::default`).
@@ -449,6 +457,12 @@ pub(crate) fn factory() -> ComponentFactory {
         let button: Retained<NshMenuButton> =
             unsafe { msg_send![NshMenuButton::class(), buttonWithType: UIButtonType::Custom] };
         button.setShowsMenuAsPrimaryAction(true);
+        if keeps_menu_order(&button) {
+            // UIKit's automatic order puts the first item next to the button,
+            // so a menu opening upward lists `items` bottom to top; `items`
+            // are in order wherever the button is.
+            button.setPreferredMenuElementOrder(UIContextMenuConfigurationElementOrder::Fixed);
+        }
         let component = SystemMenuButton {
             button,
             entries: Rc::new(Vec::new()),

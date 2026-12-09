@@ -518,7 +518,9 @@ submenu inside it sets its own. A menu whose items are all one choice puts them 
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
   Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
   closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
-  content under it. New `items` change the menu the next time it opens.
+  content under it. New `items` change the menu the next time it opens. On iOS 16 and later the items are listed
+  top to bottom in the order given, whether the menu opens below the trigger or above it; iOS 15 lists a menu that
+  opens upward from the bottom, its first item next to the trigger.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
   `Menu.popup` from `nsh/desktop`), sections between separators; `icon`, `title` and `destructive` are not shown.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
@@ -575,7 +577,8 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 - **iOS and Mac Catalyst**: `UIContextMenuInteraction` answers a held finger, and an iPad pointer's or a Mac's
   secondary click, natively. The trigger itself is the preview the system lifts, clipped to its own rounded corners;
-  the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them). `onOpenChange`, `onOpen`,
+  the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them), in their order above or
+  below the trigger on iOS 16 and later, as `MenuButton`'s. `onOpenChange`, `onOpen`,
   `onSelect({ id })`, `onCancel` and `onClose` report what happened, as for the drawn menu. The system opens this menu
   only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it.
 - **Android**: a held finger opens the system's popup menu, with the system's long-press haptic, below the trigger and
