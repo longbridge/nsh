@@ -181,6 +181,14 @@ The standard module `zlib` links zstd's C library, so the build needs a clang th
 `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown` at an LLVM toolchain's `clang` and `llvm-ar` (Homebrew's
 `llvm`, or the Android NDK's `toolchains/llvm/prebuilt/*/bin`).
 
+The crate's unit tests (what the runtime encodes for the page) build for `wasm32-wasip1` and run under Node's WASI,
+which `.github/ci/wasi-test.mjs` sets up as cargo's runner (with `CC_wasm32_wasip1` and `AR_wasm32_wasip1` as above
+on macOS):
+
+```sh
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib
+```
+
 ## The CLI's web target
 
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /

@@ -40,6 +40,7 @@ on:
       - "examples/tasks/**"
       - "examples/tasks-rs/**"
       - "examples/extra/**"
+      - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -178,7 +179,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, wasm32-wasip1
       # The script of the page `nsh package --target web` writes.
       - name: Test the packaged page's script
         run: node --test crates/nsh-cli/src/web/start.test.mjs
@@ -193,6 +194,14 @@ jobs:
       # empty.
       - name: Clippy nsh-extra for the web
         run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
+      # The web runtime's unit tests (what it encodes for the page): the
+      # crate is wasm32 only, so they run under Node's WASI. A panic aborts
+      # the run, so the first failure ends it.
+      - name: Test the web runtime
+        env:
+          AR_wasm32_wasip1: llvm-ar
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/ci/wasi-test.mjs
+        run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
       - name: Publish the Rust gallery for the web
