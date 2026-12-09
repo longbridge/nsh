@@ -313,7 +313,13 @@ pub(crate) fn with_nsh_raised(
     let mut raised = Vec::new();
     for (t, lines) in entries(text) {
         if t.starts_with('[') {
-            table = t.trim_matches(['[', ']']).to_owned();
+            table = t
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['[', ']'])
+                .to_owned();
         }
         let in_deps = table.ends_with("dependencies");
         let key = t.split(['=', ' ']).next().unwrap_or("");

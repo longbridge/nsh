@@ -684,13 +684,11 @@ pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     } else {
         Vec::new()
     };
-    let result = update_nshm(cwd, names);
-    if result.is_ok() {
-        for r in crates_raised {
-            status("Raised", r);
-        }
+    // Written already, so said whatever the nshm do.
+    for r in crates_raised {
+        status("Raised", r);
     }
-    result
+    update_nshm(cwd, names)
 }
 
 /// Raises the requirements on nsh's own crates (nsh-core, nsh-base, …) in
