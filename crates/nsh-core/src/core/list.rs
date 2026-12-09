@@ -10,11 +10,10 @@
 //!
 //! # Binding cells
 //!
-//! The window (sparse prefix sums over the measured rows, the estimate
-//! applied at query, `ExtentTree`) renders one extra screen above and
-//! below the viewport. The core asks JS to bind cells with
-//! `__nsh_list(listId, [slot, index, …])`; JS updates a cell's content inside
-//! `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
+//! The window (sparse prefix sums over the measured rows, `ExtentTree`)
+//! renders one extra screen above and below the viewport. The core asks JS
+//! to bind cells with `__nsh_list(listId, [slot, index, …])`; JS updates a
+//! cell's content inside `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
 //! are measured and positioned. New cells are created with their first
 //! index. The engine runs at most 8 "bind → JS → layout" rounds per frame,
 //! merged into one batch.
@@ -185,10 +184,11 @@ struct ExtentBlock {
 }
 
 /// Two-level sparse index of the measured rows' extents, with the estimate
-/// applied to sums rather than stored in rows, as Peach's list sums do: a
-/// row's offset is `row * (estimate + gap)` plus what the measured rows
-/// before it differ from the estimate by, and those sums ([`ExtentSums`])
-/// keep the rows whose items are all measured apart from the estimate.
+/// applied to sums rather than stored in rows: a row's offset is
+/// `row * (estimate + gap)` plus what the measured rows before it differ
+/// from the estimate by, and those sums ([`ExtentSums`]) keep the rows
+/// whose items are all measured apart from the estimate. A row measured at
+/// the estimate is kept too: it must not follow the next one.
 /// Changing the estimate ([`Self::reprice`]) touches no row of a list of
 /// one column and only the partly measured rows of one of several; it
 /// prices each block's sums again (O(M / B)) so queries read one `f64`
@@ -239,14 +239,13 @@ impl ExtentTree {
         if self.blocks.is_empty() {
             return;
         }
+        let e = estimate as f64;
         if self.totals().partial_rows == 0 {
-            let e = estimate as f64;
             for (delta, sums) in self.deltas.iter_mut().zip(&self.prefix) {
                 *delta = sums.delta(e);
             }
             return;
         }
-        let e = estimate as f64;
         for block in &mut self.blocks {
             if block.sums.partial_rows > 0 {
                 block.sums.excess = block
@@ -829,7 +828,7 @@ pub(super) struct ListState {
     estimated: f32,
     /// Items per row (`numColumns`).
     pub(super) columns: u32,
-    /// Measured main-axis item sizes and sparse row-delta prefix index.
+    /// Measured main-axis item sizes and the measured rows' extents.
     sizes: SparseSizes,
     pub(super) slots: Vec<Slot>,
     by_index: FxHashMap<u32, u32>,
@@ -5187,7 +5186,7 @@ mod tests {
             raw.resize(220, f32::NAN);
             verify(&l, &raw, gap, "grow-220");
 
-            // Insert measurements in reverse order to force multiple DeltaBlock splits.
+            // Insert measurements in reverse order to force multiple ExtentBlock splits.
             for i in (0..220u32).rev() {
                 let s = match i % 7 {
                     0 => 0.0,      // zero-height row (duplicate offsets!)
@@ -5301,6 +5300,7 @@ mod tests {
             l.set_columns(columns);
             l.set_count(400);
             let mut raw = vec![f32::NAN; 400];
+            let mut gap = 0.0f32;
             for step in 0..3_000 {
                 match next(10) {
                     0 => {
@@ -5324,6 +5324,19 @@ mod tests {
                             std::iter::repeat_n(f32::NAN, inserted as usize),
                         );
                     }
+                    2 if step % 50 == 1 => {
+                        // Grows and shrinks, through partly filled last rows.
+                        let count = 300 + next(200);
+                        l.set_count(count);
+                        raw.resize(count as usize, f32::NAN);
+                    }
+                    2 if step % 50 == 2 => {
+                        gap = [0.0f32, 2.25, 6.5][next(3) as usize];
+                        l.set_content(ListContentStyle {
+                            row_gap: px(gap),
+                            ..ListContentStyle::default()
+                        });
+                    }
                     _ => {
                         let i = next(l.count.max(1));
                         if i < l.count {
@@ -5336,19 +5349,24 @@ mod tests {
                     }
                 }
                 if step % 97 == 0 || step == 2_999 {
-                    let expected = brute_force_prefixes(&raw, l.estimated, l.columns, 0.0);
+                    let expected = brute_force_prefixes(&raw, l.estimated, l.columns, gap);
+                    assert!(
+                        (l.rows_total() - expected.last().unwrap()).abs() < 1e-6,
+                        "{columns} columns, step {step}: total"
+                    );
                     for (r, &exp) in expected.iter().enumerate() {
                         let got = l.row_prefix(r as u32);
                         assert!(
                             (got - exp).abs() < 1e-6,
                             "{columns} columns, step {step}: prefix({r}) {got} != {exp}"
                         );
-                        let y = (exp + 0.5).max(0.0);
-                        assert_eq!(
-                            l.find_row(y),
-                            brute_force_find(&expected, y),
-                            "{columns} columns, step {step}: find({y})"
-                        );
+                        for y in [exp - 0.125, exp, exp + 0.5] {
+                            assert_eq!(
+                                l.find_row(y),
+                                brute_force_find(&expected, y),
+                                "{columns} columns, step {step}: find({y})"
+                            );
+                        }
                     }
                     // What the tree keeps matches the items, and a rebuild.
                     let entries = |l: &ListState| -> Vec<Extent> {
@@ -5427,7 +5445,7 @@ mod tests {
         assert!(l.sizes.items.len() <= 64);
         assert!(
             l.sizes.rows.heap_bytes() < 4096,
-            "sparse row_deltas heap bytes: {}",
+            "extent tree heap bytes: {}",
             l.sizes.rows.heap_bytes()
         );
 
@@ -5526,8 +5544,8 @@ mod perf {
                 l.set_columns(columns);
                 l.viewport = 800.0;
                 // Multi-column cases end with a partial row; every 11th item
-                // is unmeasured, so most rows of three columns are partly
-                // measured (the case whose length depends on the estimate).
+                // is unmeasured, so 3 in 11 rows of three columns are partly
+                // measured (those whose length depends on the estimate).
                 l.set_count(rows * columns - u32::from(columns > 1));
                 let mut raw_sizes = Vec::with_capacity(l.count as usize);
                 for i in 0..l.count {
@@ -5676,7 +5694,7 @@ mod perf {
             l.measured(idx, 44.0 + (idx % 7) as f32 * 3.0);
         }
         let measured_count = l.sizes.items.len();
-        let row_deltas_bytes = l.sizes.rows.heap_bytes();
+        let extents_bytes = l.sizes.rows.heap_bytes();
 
         let old_keys: Rc<[u64]> = (0..N as u64).collect::<Vec<_>>().into();
         let new_keys: Rc<[u64]> = (0..N as u64).rev().collect::<Vec<_>>().into();
@@ -5706,7 +5724,7 @@ mod perf {
 
         eprintln!(
             "1M list: set_count={set_count_time:?}, measured={measured_count}, \
-             row_deltas_heap={row_deltas_bytes} B, move_rows={move_rows_time:?}, \
+             extents_heap={extents_bytes} B, move_rows={move_rows_time:?}, \
              reorder(cached)={reorder_time:?}, 100k offset+find={queries_time:?}"
         );
     }

@@ -656,7 +656,7 @@ List row offsets with the estimate applied at query (`core/list.rs`, 2026-12-10,
 `340f32387`): rows stored their difference from `estimatedItemSize`, so changing it rebuilt the whole sparse index
 from every measured item (`rebuild_offsets`, with a new `Vec` per block). `ExtentTree` keeps what is measured of each
 row instead (its size, and whether some of its items are unmeasured) and sums the rows whose items are all measured
-apart from the estimate (`ExtentSums`), as Peach's list sums do. An estimate change now prices each block's sums again
+apart from the estimate (`ExtentSums`). An estimate change now prices each block's sums again
 (O(M / 48)) and, in a list of several columns, the partly measured rows; no row moves and nothing allocates. Medians of
 three alternating runs per version, each with its own target directory (`bench_list_set_estimated`,
 `bench_list_rebuild_offsets`, `bench_list_offset_queries` in `core/list.rs`; every 11th item unmeasured):
@@ -669,12 +669,15 @@ three alternating runs per version, each with its own target directory (`bench_l
 | `rebuild_offsets` | 65,536 × 1 / 65,536 × 3 | 172,850 / 434,739 ns | 151,707 / 387,536 ns |
 | `row_prefix` + `find_row` | 65,536 × 1 / 65,536 × 3 | 300.6 / 279.2 ns | 313.6 / 320.3 ns |
 
-Queries cost a subtraction and a select more per scanned row, and a list of several columns now also stores its
-partly measured rows shorter than the estimate (their length follows it), so a fully measured three-column list
-answers offset queries about 15% slower. `list_costs` (100,000 rows, a scroll frame with its binds and measurements)
-stays within its run-to-run spread (497–501 ns before, 509–541 ns after), as does `bench_list_1m_sort_and_offsets`.
+Queries cost a subtraction and a select more per scanned row, and the tree keeps two kinds of rows it left out
+before, whose lengths are the estimate only until it changes: partly measured rows no longer than it (why three
+columns above cost 15% more; with every item measured, 317 → 330 ns, medians of five runs), and rows measured exactly
+at it. A list whose measured rows all match its estimate used to keep nothing, so its queries go from 41 to 327 ns
+with 65,536 rows measured. A `list_costs` scroll frame (100,000 rows, with its binds and measurements) goes from about
+513 to 530 ns; `bench_list_1m_sort_and_offsets` stays within its run-to-run spread.
 `extent_tree_matches_brute_force_through_random_estimates_and_measurements` checks every prefix and `find_row`
-against a brute-force sum through random estimates, measurements, resets and splices for one to five columns.
+against a brute-force sum through random estimates, measurements, resets, splices, counts and gaps for one to five
+columns.
 Debug `examples/bench/RowsTs.tsx --trace` prints the same 1,040 ops, 912 mount items and 217 nodes, every item
 identical, before and after.
 
