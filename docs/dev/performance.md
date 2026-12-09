@@ -652,6 +652,32 @@ rebuild:
 `examples/bench/RowsTs.tsx --trace` (open, scroll 3,000 pt down and back, ten alternating debug runs) keeps 1,344 ops,
 1,453 mount items and 222 nodes; its first commit stays within its run-to-run spread (median 3,370 / 3,382 µs).
 
+List row offsets with the estimate applied at query (`core/list.rs`, 2026-12-10, macOS arm64, release, against
+`340f32387`): rows stored their difference from `estimatedItemSize`, so changing it rebuilt the whole sparse index
+from every measured item (`rebuild_offsets`, with a new `Vec` per block). `ExtentTree` keeps what is measured of each
+row instead (its size, and whether some of its items are unmeasured) and sums the rows whose items are all measured
+apart from the estimate (`ExtentSums`), as Peach's list sums do. An estimate change now prices each block's sums again
+(O(M / 48)) and, in a list of several columns, the partly measured rows; no row moves and nothing allocates. Medians of
+three alternating runs per version, each with its own target directory (`bench_list_set_estimated`,
+`bench_list_rebuild_offsets`, `bench_list_offset_queries` in `core/list.rs`; every 11th item unmeasured):
+
+| Benchmark | Rows × columns | Before | After |
+|---|---|---:|---:|
+| `set_estimated` | 1,024 × 1 / 1,024 × 3 | 2,673 / 7,047 ns | 102 / 607 ns |
+| `set_estimated` | 65,536 × 1 / 65,536 × 3 | 173,108 / 433,256 ns | 568 / 31,762 ns |
+| `rebuild_offsets` | 1,024 × 1 / 1,024 × 3 | 2,572 / 6,924 ns | 2,208 / 5,779 ns |
+| `rebuild_offsets` | 65,536 × 1 / 65,536 × 3 | 172,850 / 434,739 ns | 151,707 / 387,536 ns |
+| `row_prefix` + `find_row` | 65,536 × 1 / 65,536 × 3 | 300.6 / 279.2 ns | 313.6 / 320.3 ns |
+
+Queries cost a subtraction and a select more per scanned row, and a list of several columns now also stores its
+partly measured rows shorter than the estimate (their length follows it), so a fully measured three-column list
+answers offset queries about 15% slower. `list_costs` (100,000 rows, a scroll frame with its binds and measurements)
+stays within its run-to-run spread (497–501 ns before, 509–541 ns after), as does `bench_list_1m_sort_and_offsets`.
+`extent_tree_matches_brute_force_through_random_estimates_and_measurements` checks every prefix and `find_row`
+against a brute-force sum through random estimates, measurements, resets and splices for one to five columns.
+Debug `examples/bench/RowsTs.tsx --trace` prints the same 1,040 ops, 912 mount items and 217 nodes, every item
+identical, before and after.
+
 Sibling position classes looked at once per parent (`core/classes.rs`, 2026-11-23, macOS arm64, release, the change on
 `cc19b8b38` against `main` at `2c17143e7`): every child inserted or removed ran `positions_changed` over all of its
 siblings at once (cloning the list and counting them), so mounting N rows with `odd:` or `last:` classes looked at
