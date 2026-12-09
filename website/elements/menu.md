@@ -617,6 +617,7 @@ iOS only.
 |---|---|---|---|---|
 | `open` | `.open(..)` | `boolean` | none | Open, controlled by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the menu presents itself: `"auto"` follows the device and size class, `"popover"` always anchors at the trigger, and `"sheet"` always opens as a bottom sheet over a backdrop. |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | As a popup: the side of the trigger it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | As a popup: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the trigger and the popup. |
@@ -625,12 +626,16 @@ iOS only.
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
+| `grabber` | `.grabber(..)` | `boolean` | `false` | As a sheet: shows a pinned grabber above the scrolling items. Ignored in popup presentation. |
+| `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | As a sheet: decoration inside the grabber, separate from its touch and accessibility frame. |
+| `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | As a sheet: what screen readers call the grabber. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it when pressed. While the menu is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, made each time it opens. |
 
 ### ContextMenu
 
-`open`, `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |

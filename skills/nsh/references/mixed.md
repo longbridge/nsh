@@ -130,6 +130,10 @@ const copies = await Ledger.copies(); // Accessor<Copies>, once, at module level
 - Get the accessor once (module level, or a store module) and share it. Each call makes a Rust effect that lives
   until TSX lets that accessor go and Rust changes the value twice.
 
+**High-frequency numeric streams (meters, shaders, scrubbers): bridge `AnimatedValue`.** Pass TSX `AnimatedValue`s
+into Rust as `AnimatedRef` (or return a Rust `AnimatedValue` from a `cx` / `async` call) and drive them with
+`target.set(value)` / `target.stop()` inside core tasks so updates commit natively without waking JS per frame.
+
 **Per-instance state: mirror it with a listener.** Rust owns the balance. TSX keeps a signal that only mirrors it, updated by a listener, and writes only through
 methods. The mirror is the one permitted copy: Rust state is invisible to the reactive graph, so TSX needs a signal to
 re-render a binding.

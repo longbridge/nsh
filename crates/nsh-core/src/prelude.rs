@@ -12,6 +12,7 @@ pub use crate::element::{
     Align,
     Animated,
     AnimatedNode,
+    AnimatedRef,
     AnimatedValue,
     Animation,
     AnimationOutput,

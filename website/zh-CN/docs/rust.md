@@ -384,7 +384,7 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
 用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
 （`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
-`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。事件处理函数
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。高频数值流（音频电平、Shader uniform、平滑进度）可以通过 `AnimatedRef`（接收 TSX 传入的 `AnimatedValue`，在 `cx` 或 `async` 任务中直接调用 `.set(v)` / `.stop()` 驱动核心动画图）或从带 `cx` / `async` 的函数返回 Rust `AnimatedValue`，完全绕过 JS 轮次。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的

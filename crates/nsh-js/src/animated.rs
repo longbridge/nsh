@@ -15,9 +15,11 @@
 //! reports its end (`Host::animations_finished`).
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     ffi::{CStr, CString, c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 use nsh_core::{
@@ -140,6 +142,13 @@ struct NodeData {
     inputs: Vec<JsValue>,
     /// The hash it is remembered by in `Animations::derived`.
     derived: Option<u64>,
+    /// Whether this object is a settable `AnimatedValue` (as opposed to a
+    /// derived `AnimatedNode`).
+    settable: bool,
+    /// Rust-owned animation node kept alive while JS holds this wrapper. When
+    /// `Some`, dropping this frees the Rust handle rather than queuing a
+    /// duplicate `AnimationOp::Release`.
+    rust_node: Option<Rc<dyn Any>>,
 }
 
 /// A composite's data: its key, the running animation's id (0: none),
@@ -159,8 +168,11 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     }
     let data = unsafe { Box::from_raw(p) };
     if let Some(state) = crate::state::of_runtime(rt) {
-        // Not the op queue: a finalizer may run while it is borrowed.
-        unsafe { &(*state).dom }.queue_animation_release(AnimationOp::Release { node: data.id });
+        if data.rust_node.is_none() {
+            // Not the op queue: a finalizer may run while it is borrowed.
+            unsafe { &(*state).dom }
+                .queue_animation_release(AnimationOp::Release { node: data.id });
+        }
         if let Some(hash) = data.derived {
             // SAFETY: the state's animations, borrowed briefly (no JS runs
             // while the map is borrowed).
@@ -392,6 +404,8 @@ fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, 
         id,
         inputs,
         derived: None,
+        settable: value,
+        rust_node: None,
     }));
     // SAFETY: an object of the node class owning its data; `__av` is what
     // the prop decoder reads.
@@ -400,6 +414,38 @@ fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, 
         qjs::JS_SetOpaque(obj, data as *mut c_void);
         qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
         (obj, id)
+    }
+}
+
+/// The id of settable `AnimatedValue` object `v`, if it is one (derived
+/// `AnimatedNode`s return `None`).
+pub(crate) fn value_id(cx: *mut JsContext, v: JsValue) -> Option<u32> {
+    let c = classes(cx);
+    // SAFETY: the opaque of a node object.
+    let p = unsafe { qjs::JS_GetOpaque(v, c.node) } as *const NodeData;
+    (!p.is_null() && unsafe { (*p).settable }).then(|| unsafe { (*p).id })
+}
+
+/// Wraps a Rust-owned animation node `id` as a JS `AnimatedValue` keeping
+/// `rust_node` alive until JS collects the wrapper.
+pub(crate) fn wrap_value(cx: *mut JsContext, id: u32, rust_node: Rc<dyn Any>) -> JsValue {
+    let c = classes(cx);
+    let a = animations(cx);
+    let proto = a.protos.get()[1];
+    let data = Box::into_raw(Box::new(NodeData {
+        id,
+        inputs: Vec::new(),
+        derived: None,
+        settable: true,
+        rust_node: Some(rust_node),
+    }));
+    // SAFETY: an object of the node class owning its data; `__av` is what
+    // the prop decoder reads.
+    unsafe {
+        let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
+        qjs::JS_SetOpaque(obj, data as *mut c_void);
+        qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
+        obj
     }
 }
 
