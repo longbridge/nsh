@@ -248,6 +248,13 @@ pub(crate) fn disarm_retry(hwnd: HWND, armed: &Cell<bool>) {
 
 /// Cancels any armed [`RETRY_TIMER`] on `hwnd` and resets the retry counter.
 pub(crate) fn cancel_retry(hwnd: HWND, attempts: &Cell<u8>, armed: &Cell<bool>) {
+    #[cfg(test)]
+    if attempts.get() > 0 {
+        crate::gfx::diag(
+            format_args!("cancel_retry {:?} count {} -> 0", hwnd.0, attempts.get()),
+            true,
+        );
+    }
     disarm_retry(hwnd, armed);
     attempts.set(0);
 }
@@ -1182,6 +1189,17 @@ impl Surface {
         // (`invalidate_after_device_lost`), or windows invalidating each other
         // would refill each other's budget forever.
         if !self.retry_armed.get() {
+            #[cfg(test)]
+            if self.retry_count.get() > 0 {
+                crate::gfx::diag(
+                    format_args!(
+                        "main request_paint {:?} count {} -> 0",
+                        hwnd.0,
+                        self.retry_count.get()
+                    ),
+                    true,
+                );
+            }
             self.retry_count.set(0);
         }
         self.request_paint_keep_budget();
@@ -1250,6 +1268,8 @@ impl Surface {
     /// caret blink timer, and trims thread-local Direct2D/DXGI resources once
     /// no window on this thread is paintable or mid-frame.
     pub(crate) fn visibility_changed(self: &Rc<Self>) {
+        #[cfg(test)]
+        crate::gfx::diag(format_args!("visibility_changed"), true);
         let hwnd = self.hwnd();
         let paintable = crate::window::is_paintable(hwnd);
         // Treat an actively borrowed/painting swap as resident so a hide
@@ -1318,6 +1338,15 @@ impl Surface {
             };
         }
         self.retry_armed.set(false);
+        #[cfg(test)]
+        crate::gfx::diag(
+            format_args!(
+                "main retry_timer_fired {:?} paintable {}",
+                hwnd.0,
+                crate::window::is_paintable(hwnd)
+            ),
+            false,
+        );
         if crate::window::is_paintable(hwnd) {
             self.paint();
         } else {
@@ -1338,6 +1367,16 @@ impl Surface {
                 self.0.set(false);
             }
         }
+        #[cfg(test)]
+        crate::gfx::diag(
+            format_args!(
+                "main paint {:?} count {} armed {}",
+                self.hwnd().0,
+                self.retry_count.get(),
+                self.retry_armed.get()
+            ),
+            true,
+        );
         self.invalid.set(false);
         disarm_retry(self.hwnd(), &self.retry_armed);
         let result = {
@@ -1350,6 +1389,15 @@ impl Surface {
             result
         };
         let hwnd = self.hwnd();
+        #[cfg(test)]
+        crate::gfx::diag(
+            format_args!(
+                "main paint {:?} -> {result:?} count {}",
+                hwnd.0,
+                self.retry_count.get()
+            ),
+            false,
+        );
         if self.pending_release.replace(false) && !crate::window::is_paintable(hwnd) {
             self.release_surface();
             self.visibility_changed();

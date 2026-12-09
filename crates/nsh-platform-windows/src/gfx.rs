@@ -100,6 +100,40 @@ thread_local! {
     static FAIL_NEXT_REGISTER_WAIT: Cell<bool> = const { Cell::new(false) };
 }
 
+// TEMP DIAG
+#[cfg(test)]
+thread_local! {
+    static DIAG_START: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+// TEMP DIAG
+#[cfg(test)]
+pub(crate) fn diag_enable(on: bool) {
+    DIAG_START.with(|d| d.set(on.then(std::time::Instant::now)));
+}
+
+// TEMP DIAG
+#[cfg(test)]
+pub(crate) fn diag(what: std::fmt::Arguments<'_>, trace: bool) {
+    let Some(start) = DIAG_START.try_with(Cell::get).ok().flatten() else {
+        return;
+    };
+    let gen_now = GENERATION.try_with(Cell::get).unwrap_or(0);
+    eprintln!(
+        "[diag {:>5}ms gen {gen_now}] {what}",
+        start.elapsed().as_millis()
+    );
+    if trace {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        for line in bt
+            .lines()
+            .filter(|l| l.contains("nsh_platform_windows::") && !l.contains("::gfx::diag"))
+        {
+            eprintln!("        {}", line.trim());
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn fail_next_swap_create(hr: windows::core::HRESULT) {
     FAIL_NEXT_SWAP_CREATE.with(|f| f.set(Some(hr)));
@@ -185,6 +219,8 @@ fn clear_device_caches() {
 /// invalidates device resources made so far.
 pub(crate) fn lost() {
     log::warn!("the graphics device was lost; recreating it");
+    #[cfg(test)]
+    diag(format_args!("gfx::lost"), false);
     clear_device_caches();
     let _ = GFX.try_with(|g| g.borrow_mut().take());
     let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
@@ -195,6 +231,8 @@ pub(crate) fn lost() {
 /// surface closes, so main-thread callers never release COM devices inside
 /// `ExitProcess` TLS destructors or after `OleUninitialize`.
 pub(crate) fn release_thread_resources() {
+    #[cfg(test)]
+    diag(format_args!("release_thread_resources"), true);
     clear_device_caches();
     crate::native::clear_thread_cache();
     let _ = GFX.try_with(|g| g.borrow_mut().take());

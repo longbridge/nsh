@@ -761,6 +761,17 @@ fn request_paint(window: &AppWindow) {
     // New damage: a window not waiting on a retry gets the whole budget again
     // (device loss elsewhere takes `device_lost`, which keeps it).
     if !window.retry_armed.get() {
+        #[cfg(test)]
+        if window.retry_count.get() > 0 {
+            crate::gfx::diag(
+                format_args!(
+                    "app request_paint {:?} count {} -> 0",
+                    window.hwnd.0,
+                    window.retry_count.get()
+                ),
+                true,
+            );
+        }
         window.retry_count.set(0);
     }
     request_paint_keep_budget(window);
@@ -1042,6 +1053,11 @@ impl Drop for PaintingGuard<'_> {
 
 /// Fires when [`crate::surface::RETRY_TIMER`] elapses on an app window.
 fn retry_timer_fired(surface: &Rc<Surface>, window: &AppWindow) {
+    #[cfg(test)]
+    crate::gfx::diag(
+        format_args!("app retry_timer_fired {:?}", window.hwnd.0),
+        false,
+    );
     crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
     if crate::window::is_paintable(window.hwnd) {
         paint(surface, window);
@@ -1056,6 +1072,16 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     if window.painting.get() {
         return;
     }
+    #[cfg(test)]
+    crate::gfx::diag(
+        format_args!(
+            "app paint {:?} count {} armed {}",
+            window.hwnd.0,
+            window.retry_count.get(),
+            window.retry_armed.get()
+        ),
+        true,
+    );
     window.invalid.set(false);
     crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
     let result = {
@@ -1079,6 +1105,15 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             },
         )
     };
+    #[cfg(test)]
+    crate::gfx::diag(
+        format_args!(
+            "app paint {:?} -> {result:?} count {}",
+            window.hwnd.0,
+            window.retry_count.get()
+        ),
+        false,
+    );
     if window.pending_release.replace(false) && !crate::window::is_paintable(window.hwnd) {
         release_surface(window);
         surface.visibility_changed();
@@ -3298,6 +3333,11 @@ mod tests {
 
         // Every draw loses the device: each window's failure invalidates the
         // others, which must not refill their retry budgets.
+        eprintln!(
+            "[diag] main {:?} sec {:?} third {:?}",
+            main_hwnd.0, sec_hwnd.0, third_hwnd.0
+        );
+        crate::gfx::diag_enable(true);
         crate::gfx::fail_every_target(Some(DXGI_ERROR_DEVICE_REMOVED));
         let gen_start = crate::gfx::generation();
         surface.invalidate();
@@ -3305,6 +3345,7 @@ mod tests {
         let gen_settled = crate::gfx::generation();
         pump_for(1_500);
         let gen_after = crate::gfx::generation();
+        crate::gfx::diag_enable(false);
         let budget = crate::surface::RETRY_DELAYS_MS.len() as u64;
         eprintln!(
             "device losses: {} while failing, {} after settling (budget {budget} per window)",
@@ -3353,6 +3394,8 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+        // TEMP DIAG: always fail so the log is printed.
+        panic!("diag run: test body passed");
     }
 
     #[test]
