@@ -836,12 +836,74 @@ fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Resul
 /// executable with the default icon and no version, and its windows show
 /// `nsh\icon.ico`.
 #[cfg(not(windows))]
-fn set_resources(exe: &Path, _resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
+fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
+    // nsh can only write resources on Windows; the app may still have linked
+    // its own (a `build.rs` resource script), so warn only about what is missing.
+    let present = fs::read(exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .unwrap_or_default();
+    let missing =
+        |kind: u16| resources.iter().any(|(t, ..)| *t == kind) && !present.contains(&kind);
+    let icon = missing(RT_GROUP_ICON);
+    let version = missing(RT_VERSION);
+    let what = match (icon, version) {
+        (true, true) => "has the default icon and no version",
+        (true, false) => "has the default icon",
+        (false, true) => "has no version",
+        (false, false) => return Ok(()),
+    };
     ui::warn(format!(
-        "{} has the default icon and no version in Explorer: they are embedded when packaging on Windows (its windows and notifications show the app's icon)",
+        "{} {what} in Explorer: they are embedded when packaging on Windows (its windows and notifications show the app's icon)",
         ui::path(exe)
     ));
     Ok(())
+}
+
+/// The resource types in the root resource directory of the PE image `bytes`,
+/// or `None` when it is not a PE image nsh can read.
+#[cfg_attr(windows, allow(dead_code))]
+fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if bytes.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32_at(0x3c)? as usize;
+    if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let file_header = pe + 4;
+    let sections = u16_at(file_header + 2)? as usize;
+    let optional_size = u16_at(file_header + 16)? as usize;
+    let optional = file_header + 20;
+    // The data directories start at 96 (PE32) or 112 (PE32+); resources are the third.
+    let directories = match u16_at(optional)? {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        _ => return None,
+    };
+    let rva = u32_at(directories + 2 * 8)?;
+    if rva == 0 {
+        return Some(Vec::new());
+    }
+    let table = optional + optional_size;
+    let offset = (0..sections).find_map(|index| {
+        let section = table + index * 40;
+        let size = u32_at(section + 8)?.max(u32_at(section + 16)?);
+        let address = u32_at(section + 12)?;
+        let raw = u32_at(section + 20)?;
+        (rva >= address && rva < address.checked_add(size)?)
+            .then(|| raw as usize + (rva - address) as usize)
+    })?;
+    let named = u16_at(offset + 12)? as usize;
+    let ids = u16_at(offset + 14)? as usize;
+    (named..named + ids)
+        .map(|index| {
+            let id = u32_at(offset + 16 + index * 8)?;
+            Some(id as u16)
+        })
+        .collect()
 }
 
 /// Zips `dir` into `archive`, its entries under `<root>/`.
@@ -886,6 +948,47 @@ fn update_platform() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal PE32+ image with one `.rsrc` section whose root directory
+    /// lists `types`.
+    fn pe_with_resources(types: &[u16]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let file_header = 0x84;
+        bytes[file_header + 2..file_header + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[file_header + 16..file_header + 18].copy_from_slice(&240u16.to_le_bytes());
+        let optional = file_header + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let resource_directory = optional + 112 + 16;
+        bytes[resource_directory..resource_directory + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        let section = optional + 240;
+        bytes[section..section + 5].copy_from_slice(b".rsrc");
+        bytes[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        let root = 0x200;
+        bytes[root + 14..root + 16].copy_from_slice(&(types.len() as u16).to_le_bytes());
+        for (index, kind) in types.iter().enumerate() {
+            let entry = root + 16 + index * 8;
+            bytes[entry..entry + 4].copy_from_slice(&u32::from(*kind).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// An executable that linked its own icon and version (a `build.rs`
+    /// resource script) is not reported as missing them (#5175).
+    #[test]
+    fn reads_resource_types_of_an_executable() {
+        assert_eq!(
+            resource_types(&pe_with_resources(&[RT_ICON, RT_GROUP_ICON, RT_VERSION])),
+            Some(vec![RT_ICON, RT_GROUP_ICON, RT_VERSION])
+        );
+        assert_eq!(resource_types(&pe_with_resources(&[])), Some(vec![]));
+        assert_eq!(resource_types(b"not an executable"), None);
+    }
 
     /// A package cross-built on Linux or macOS is the update of Windows, not
     /// of the machine that built it.
