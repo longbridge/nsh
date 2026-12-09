@@ -3237,7 +3237,7 @@ pub(crate) fn spring_of(
 
 /// `transitionProperty`: CSS property names, mapped to the groups that
 /// transition natively.
-fn transition_properties(s: &str) -> Option<TransitionProps> {
+pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
     let mut bits = 0;
     for name in s.split(',').map(str::trim) {
         bits |= match name {
