@@ -1720,6 +1720,10 @@ fn handle(
         WM_TIMER if crate::chrome::recheck_timer(surface, hwnd, wparam.0) => {
             return Some(LRESULT(0));
         }
+        WM_TIMER if wparam.0 == crate::surface::RETRY_TIMER => {
+            surface.retry_timer_fired();
+            return Some(LRESULT(0));
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
