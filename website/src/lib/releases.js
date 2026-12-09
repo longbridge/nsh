@@ -64,9 +64,44 @@ export function scopeHeadings(html, tag) {
     .replace(/<(\/?)h([1-6])(?=[\s>])/g, (_, slash, level) => `<${slash}h${Math.min(Number(level) + 2, 6)}`);
 }
 
+// What breaks between versions, from the same notes: a note's "Breaking
+// Changes" and "Upgrading from …" / "Migrating from …" sections. A section
+// ends at the next heading of its level or above, or where the note's
+// collapsed lists (`<details>`) begin.
+const UPGRADE_HEADING = /breaking|upgrading|migrating/i;
+
+/** The upgrade sections of one note, joined; empty when it has none. */
+export function upgradeSections(markdown) {
+  const out = [];
+  let level = 0;
+  let fence = false;
+  for (const line of markdown.replace(/\r\n/g, '\n').split('\n')) {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    const heading = fence ? null : line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading && level && heading[1].length <= level) level = 0;
+    if (!fence && level && /^<details[\s>]/.test(line)) level = 0;
+    if (heading && !level && UPGRADE_HEADING.test(heading[2])) {
+      level = heading[1].length;
+      if (out.length) out.push('');
+    }
+    if (level) out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+/** Stable releases, newest first, with only their upgrade sections. */
+export function upgradeReleases(items) {
+  return items
+    .filter((item) => !item.draft && !item.prerelease)
+    .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at))
+    .map((item) => ({ ...item, body: upgradeSections(item.body ?? '') }))
+    .filter((item) => item.body);
+}
+
 /** The releases as the page shows them: notes rendered like the docs' code. */
-export async function loadReleases() {
-  const items = await fetchReleases();
+export async function loadReleases({ upgrade = false } = {}) {
+  const fetched = await fetchReleases();
+  const items = upgrade ? upgradeReleases(fetched) : fetched;
   if (items.length === 0) return [];
   const { createMarkdownProcessor } = await import('@astrojs/markdown-remark');
   const { shikiConfig } = await import('./markdown.js');
