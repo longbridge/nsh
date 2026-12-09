@@ -157,6 +157,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -723,4 +726,161 @@ fn the_tap_that_focuses_the_input_on_a_phone_opens_the_list_once() {
         "the log: {}",
         app.log()
     );
+}
+
+/// A combobox the app describes by its help line.
+#[component]
+fn DescribedTags() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            combobox()
+                .test_id("tags")
+                .items(vec![SelectItem::new("rust", "Rust")])
+                .accessibility_label("Tags")
+                .accessibility_described_by(help)
+                .trigger_button(text("Pick"))
+                .w(px(200.0)),
+        )
+        .child(text("Up to three tags.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_input() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedTags>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Tags]"),
+        Ok(Some(screen.id("text:Up to three tags.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Tags]"),
+        Ok(Some("Up to three tags.".to_owned()))
+    );
+    // The input takes the focus: the combobox around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
+}
+
+#[test]
+fn a_press_on_the_input_after_typing_keeps_the_list_and_the_query() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Ru").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Placing the caret in the query: the list and the query stay.
+    app.press("role:combobox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    assert!(
+        !app.log().contains("openChange:false"),
+        "the log: {}",
+        app.log()
+    );
+}
+
+#[test]
+fn the_pointer_passing_over_the_typed_highlight_leaves_it() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Rub").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Typing highlighted Ruby: the pointer brushing over its row and
+    // leaving the rows does not take the highlight with it.
+    app.see_row(">Ruby");
+    app.hover("role:option[Ruby]").unwrap();
+    app.hover("text:Done").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see_row(">Ruby");
+    app.key("enter");
+    app.log_ends("change:ruby openChange:false:Select confirm:ruby");
+}
+
+/// A combobox whose item titles include non-BMP characters (surrogate pairs in
+/// UTF-16).
+#[component]
+fn NonBmpTitles() -> impl IntoElement {
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            combobox()
+                .items(vec![
+                    SelectItem::new("launch", "🚀 Launch"),
+                    SelectItem::new("japan", "🇯🇵 Japan"),
+                ])
+                .accessibility_label("Targets")
+                .trigger_button(text("Pick"))
+                .w(px(200.0)),
+        )
+        .child(
+            view()
+                .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(|| {}),
+        )
+}
+
+#[test]
+fn focusing_the_input_selects_the_chosen_title_using_utf16_length() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonBmpTitles>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    let input = app.screen().id("role:combobox").unwrap();
+
+    // "🚀 Launch": 8 chars / 9 UTF-16 code units.
+    // "🇯🇵 Japan": 8 chars / 10 UTF-16 code units (two regional indicators).
+    for (title, expected_end) in [("🚀 Launch", 9), ("🇯🇵 Japan", 10)] {
+        app.press("text:Pick").unwrap();
+        app.wait_for("role:listbox").unwrap();
+        app.press(&format!("role:option[{title}]")).unwrap();
+        app.wait_for_gone("role:listbox", Duration::from_secs(5))
+            .unwrap();
+        app.wait_for(&format!("text:{title}")).unwrap();
+
+        // Blur the input, then focus it again so `on_focus` selects the chosen
+        // title.
+        app.press("id:elsewhere").unwrap();
+        app.clear_commands();
+        app.press_key("tab").unwrap();
+        app.wait_until(
+            "the input selecting the chosen title",
+            Duration::from_secs(5),
+            |s| {
+                s.commands()
+                    .iter()
+                    .any(|(id, c)| *id == input && matches!(c, Command::SetSelection { .. }))
+            },
+        )
+        .unwrap();
+
+        let selections: Vec<_> = app
+            .screen()
+            .commands()
+            .iter()
+            .filter_map(|(id, c)| match c {
+                Command::SetSelection { start, end } if *id == input => Some((*start, *end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            selections,
+            [(0, expected_end)],
+            "selection for `{title}`: {:?}",
+            app.screen().commands()
+        );
+    }
 }

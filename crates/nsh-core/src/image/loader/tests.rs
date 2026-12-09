@@ -645,6 +645,27 @@ fn resolves_uris() {
     assert_eq!(density("/a/b.png"), 1.0);
 }
 
+#[test]
+fn density_ignores_remote_query_and_fragment() {
+    assert_eq!(density("https://example.com/logo@2x.png?v=1.2"), 2.0);
+    assert_eq!(
+        density("https://example.com/logo@2x.png?from=/a/b.png"),
+        2.0
+    );
+    assert_eq!(density("https://example.com/logo.png?src=x@3x.png"), 1.0);
+    assert_eq!(density("http://example.com/logo@2x.png?v=1.2"), 2.0);
+    assert_eq!(density("https://example.com/logo@2x.png#v=1.2"), 2.0);
+    assert_eq!(
+        density("https://example.com/logo@2x.png#from=/a/b.png"),
+        2.0
+    );
+    assert_eq!(density("https://example.com/logo.png#src=x@3x.png"), 1.0);
+    assert_eq!(density("http://example.com/logo@2x.png#a?b=1.2"), 2.0);
+    // Local paths and asset URIs may contain `?` or `#` in file names.
+    assert_eq!(density("/a/b#1@2x.png"), 2.0);
+    assert_eq!(density("asset:/a/b?1@2x.png"), 2.0);
+}
+
 /// A PNG header of `w`×`h` (all `imagesize` reads).
 fn png(w: u32, h: u32) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
@@ -764,6 +785,170 @@ fn wanted_sizes_pick_buckets_by_natural_size() {
     );
 }
 
+/// Occupy every real decode worker so jobs submitted next cannot start.
+fn occupy_decoders(loader: &'static Loader) -> Vec<mpsc::Sender<()>> {
+    let (started, ready) = mpsc::channel();
+    let mut releases = Vec::new();
+    for _ in 0..decoders() {
+        let (release, opening) = mpsc::channel();
+        let started = started.clone();
+        loader
+            .decode(Priority::Normal, move || {
+                started.send(()).unwrap();
+                opening.recv_timeout(Duration::from_secs(10)).unwrap();
+            })
+            .detach();
+        releases.push(release);
+    }
+    for _ in 0..decoders() {
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    releases
+}
+
+#[test]
+fn cancelled_queued_decodes_release_bytes_and_queue_entries_immediately() {
+    let loader = own_loader();
+    let releases = occupy_decoders(loader);
+    for _ in 0..512 {
+        let bytes: Arc<[u8]> = vec![0_u8; 4096].into();
+        let alive = Arc::downgrade(&bytes);
+        let bytes = ImageData::new(bytes);
+        let ticket = loader.decode(Priority::Visible, move || {
+            // Capture the actual bytes, not just a cancellation flag.
+            assert_eq!(bytes.bytes().len(), 4096);
+            panic!("cancelled decode ran");
+        });
+        assert!(alive.upgrade().is_some());
+        drop(ticket);
+        assert!(
+            alive.upgrade().is_none(),
+            "bytes released before any worker is free"
+        );
+        assert!(
+            lock(&loader.decodes).is_empty(),
+            "no cancelled queue entries accumulate"
+        );
+    }
+    // Dropping a captured ticket re-enters cancellation on the same queue.
+    // Run on a helper thread with a timeout so a lock-order regression fails
+    // instead of deadlocking the test runner.
+    let inner = loader.decode(Priority::Normal, || panic!("nested cancelled decode ran"));
+    let outer = loader.decode(Priority::Normal, move || drop(inner));
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(outer);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("re-entrant decode cancellation must not deadlock");
+    assert!(lock(&loader.decodes).is_empty());
+    for release in releases {
+        release.send(()).unwrap();
+    }
+}
+
+#[test]
+fn cancelling_last_images_load_after_decode_is_queued_removes_queued_decode() {
+    let loader = own_loader();
+    let releases = occupy_decoders(loader);
+    let gate = Gate::default();
+    let context = gate.context();
+    let budget = Budget::new(64 << 20);
+    let (images, decodes) = images(&budget, loader);
+
+    let (tx, rx) = mpsc::channel();
+    let ticket = images.load(
+        Request {
+            location: asset(&context, "asset:/handoff-cancel"),
+            context: context.clone(),
+            declared: None,
+            want: Want::natural(1.0),
+            frames: Frames::First,
+            priority: Priority::Visible,
+            progress: None,
+        },
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+
+    // Let the read finish so Images::decode queues the decode job while all
+    // decode workers are occupied.
+    gate.open("asset:/handoff-cancel", Ok(png(64, 64)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock(&loader.decodes).is_empty() {
+        assert!(Instant::now() < deadline, "decode job was never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Cancel the sole waiter before any worker picks up the job: the queued
+    // decode must be removed immediately and never run once workers free up.
+    drop(ticket);
+    assert!(
+        lock(&loader.decodes).is_empty(),
+        "cancelled Images::load left its decode queued"
+    );
+
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    assert!(decodes.lock().unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn decode_cancellation_preserves_other_jobs_priority_and_fifo_order() {
+    let loader = own_loader();
+    let mut releases = occupy_decoders(loader);
+    let (ran, events) = mpsc::channel();
+    let mut tickets = Vec::new();
+    for (priority, name) in [
+        (Priority::Prefetch, "prefetch"),
+        (Priority::Visible, "first visible"),
+        (Priority::Normal, "normal"),
+        (Priority::Visible, "cancelled visible"),
+        (Priority::Visible, "second visible"),
+    ] {
+        let ran = ran.clone();
+        tickets.push(loader.decode(priority, move || {
+            ran.send(name).unwrap();
+        }));
+    }
+    drop(tickets.remove(3));
+    // Free just one real worker so start order is observable without races.
+    releases.remove(0).send(()).unwrap();
+    for expected in ["first visible", "second visible", "normal", "prefetch"] {
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            expected
+        );
+    }
+    assert!(events.try_recv().is_err());
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    drop(tickets);
+}
+
+#[test]
+fn cancelling_a_running_decode_allows_it_to_finish() {
+    let loader = own_loader();
+    let (started, ready) = mpsc::channel();
+    let (release, opening) = mpsc::channel();
+    let (finished, completed) = mpsc::channel();
+    let ticket = loader.decode(Priority::Normal, move || {
+        started.send(()).unwrap();
+        opening.recv_timeout(Duration::from_secs(5)).unwrap();
+        finished.send(()).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(ticket);
+    release.send(()).unwrap();
+    completed.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
 #[cfg(feature = "loader")]
 #[test]
 fn loopback_urls_skip_the_environment_proxy() {
@@ -792,11 +977,22 @@ fn ureq_downloads_end_at_a_refused_redirect() {
     let server = std::thread::spawn({
         let requested = requested.clone();
         move || {
-            // One request: the granted URL's.
+            // One request: the granted URL's. The headers past the request
+            // line are drained too: closing with them unread turns the
+            // close into a reset on Windows (the client then fails with
+            // 10054 before it reads the reply), rather than a graceful FIN.
             let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            reader.read_line(&mut line).unwrap();
             requested.lock().unwrap().push(line.trim().to_owned());
+            let mut drained = String::new();
+            loop {
+                drained.clear();
+                if reader.read_line(&mut drained).unwrap() == 0 || drained.trim().is_empty() {
+                    break;
+                }
+            }
             let reply = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/private/b.png\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -861,12 +1057,23 @@ fn a_cached_copy_is_not_served_past_a_redirect_no_longer_granted() {
     let server = std::thread::spawn({
         let requested = requested.clone();
         move || {
-            // The URL, where it redirects to, then the URL again.
+            // The URL, where it redirects to, then the URL again. The
+            // headers past the request line are drained before the close
+            // (see the first server), which on Windows keeps the close a
+            // graceful FIN instead of a reset the client fails on.
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
+                reader.read_line(&mut line).unwrap();
                 let line = line.trim().to_owned();
+                let mut drained = String::new();
+                loop {
+                    drained.clear();
+                    if reader.read_line(&mut drained).unwrap() == 0 || drained.trim().is_empty() {
+                        break;
+                    }
+                }
                 let reply: &[u8] = if line.starts_with("GET /public/") {
                     b"HTTP/1.1 302 Found\r\nLocation: /cdn/b.png\r\n\
                       Content-Length: 0\r\nConnection: close\r\n\r\n"

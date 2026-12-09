@@ -15,6 +15,7 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | Rust | TSX | Value |
 |---|---|---|
 | `window()` | `windowSize()` (`nsh`) | The surface's width and height, in points. |
+| `horizontal_size_class()`, `vertical_size_class()` | `horizontalSizeClass()`, `verticalSizeClass()` (`nsh`) | Whether the window has little room (`compact`) or plenty (`regular`) along each axis ([Size classes](#size-classes)). |
 | `dark()` | `colorScheme()` (`nsh`) | Dark or light: the system's, or the app's own (`set_color_scheme`, `setColorScheme`). |
 | `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default). |
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
@@ -113,6 +114,12 @@ fn gallery() -> impl IntoElement {
 ```
 
 Often flexbox, percentages and `aspect_ratio` (`aspectRatio`) do the job without reading the size at all; see [Layout](./layout.md). Rust's `style_when(|| window().width.0 >= 640.0, |s| s.flex_row())` switches styles with the width; in TSX with Tailwind, the breakpoint variants (`sm:`, `md:`, `lg:`, `xl:`, `2xl:`, `max-*:`, `min-[…]:`) and `portrait:` / `landscape:` follow the window too: `class="grid grid-cols-2 md:grid-cols-4"`.
+
+### Size classes
+
+`horizontalSizeClass()` and `verticalSizeClass()` (Rust: `horizontal_size_class()`, `vertical_size_class()`) tell a layout whether the window is `"compact"` or `"regular"` along one axis, without choosing a width of your own. On iOS they follow UIKit's size classes, so an iPad's classes change as its window is resized in split view or Stage Manager, at the points UIKit chooses. Everywhere else they come from `windowSize()`: a width or height below 600 points is `compact`, and 600 or more is `regular`. A reader updates only when its class changes, not on every resize.
+
+Use a size class for the system's own compact-or-regular decision, as [`SplitView`](../elements/split-view.md) does. When your layout has a breakpoint of its own, such as the 700 in the gallery above, compare `windowSize()` with it instead. See [`horizontalSizeClass`](../modules/nsh.md#horizontalsizeclass--verticalsizeclass) for the signatures.
 
 ## Dark mode
 
@@ -365,7 +372,7 @@ An app shown inside a native app follows that app's own settings when it sets th
 
 ## In the background
 
-`lifecycle()` (the same in TSX) says whether the user is using the app. It is `active` in the foreground, `inactive` while the app is still visible but another app or window has the focus (or the system shows something over it: the app switcher, an incoming call), and `background` while it is not visible: in the background on a phone, minimized on a desktop, a hidden tab on the web. Like every accessor it updates what read it, so an effect pauses a live feed, polling or a video in the background and resumes them when the user comes back:
+`lifecycle()` (the same in TSX) says whether the user is using the app. It is `active` in the foreground, `inactive` while the app is still visible but another app or window has the focus (or the system shows something over it: the app switcher, an incoming call, on Android the notification shade or a system dialog), and `background` while it is not visible: in the background on a phone, minimized on a desktop, a hidden tab on the web. Like every accessor it updates what read it, so an effect pauses a live feed, polling or a video in the background and resumes them when the user comes back:
 
 ```tsx tabs
 effect(() => {
@@ -582,15 +589,24 @@ In a terminal ([the terminal backend](./tui.md)), `platform.idiom` is `"terminal
 
 ## The app's data directory
 
-`data_dir()` in Rust, `process.dataDir` in TSX, is the directory the app keeps its own files in, such as a SQLite database, beside its `storage.json`, on every native platform, Android and iOS included. By default it is the app's id in the system's directory for apps' data: `~/Library/Application Support/<id>` on macOS, `%APPDATA%\<id>` on Windows, `$XDG_DATA_HOME/<id>` (`~/.local/share/<id>`) on Linux; an app embedded in another keeps it in the embedding app's. A desktop app can name its own with `nsh.json` `dataDir` ([Project structure](./project-structure.md)), and `process.dataDir` and `${dataDir}` follow it. It is `None` (`null`) where the host keeps no files for the app, such as the web. The directory may not exist yet, so create it before writing.
+In TSX, `process.dataDir` is the app's data directory, where NSH keeps `storage.json` by default. On macOS it defaults
+to `~/Library/Application Support/<id>`, on Windows to `%APPDATA%\<id>`, and on Linux to `$XDG_DATA_HOME/<id>`
+(`~/.local/share/<id>`). An embedded app uses the host's support directory. A desktop app can set `dataDir` in
+`nsh.json` to change both `process.dataDir` and `${dataDir}`. In Rust components,
+`nsh_core::prelude::data_dir()` reads this same directory from the reactive runtime.
+See [Project structure](./project-structure.md).
+
+In Rust, `nsh_core::data_dir()` gives the same per-app directory for persistent files such as a SQLite database.
+On Android it defaults to `filesDir/nsh/<app id>`. See [Files and folders](./rust.md#files-and-folders).
+
+When no path is available, such as on the web, both Rust helpers return `None` and `process.dataDir` is `null`.
+Create the directory before writing to it.
 
 A packaged desktop app writes its log lines to `logs/app.log` there: `log_file()` in Rust, `process.logFile` in TSX
 ([Log files and levels on the desktop](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)).
 
 ```rust
-use nsh_core::prelude::*;
-
-if let Some(dir) = data_dir() {
+if let Some(dir) = nsh_core::data_dir() {
     std::fs::create_dir_all(&dir)?;
     let db = dir.join("app.sqlite");
 }

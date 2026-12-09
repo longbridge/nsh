@@ -12,7 +12,7 @@ use super::{
     builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -186,22 +186,22 @@ host_element! {
     /// made by `nsh_base::nav_stack`:
     /// UINavigationController on iOS (swipe back, native header), a stack
     /// with a toolbar and predictive back on Android. Its children are its
-    /// [`Screen`]s, bottom to top.
-    Stack
+    /// [`NavPage`]s, bottom to top.
+    NavStack
 }
 
 host_element! {
-    /// One page of a [`Stack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
+    /// One page of a [`NavStack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
     /// made by `nsh_base::nav_page`: its header options and its content (its
     /// children).
-    Screen
+    NavPage
 }
 
 host_element! {
     /// A dialog (`<modal>`, TS: `Dialog` of `nsh/base`), made by
     /// `nsh_base::dialog`: presented while it is in the view, over everything
     /// else; its children are its content.
-    Modal
+    Dialog
 }
 
 host_element! {
@@ -262,9 +262,9 @@ impl ParentElement for Overlay {}
 impl ParentElement for ShaderView {}
 impl ParentElement for GpuView {}
 impl ParentElement for Scroll {}
-impl ParentElement for Stack {}
-impl ParentElement for Screen {}
-impl ParentElement for Modal {}
+impl ParentElement for NavStack {}
+impl ParentElement for NavPage {}
+impl ParentElement for Dialog {}
 
 /// Only iOS shows input accessories (`InputAccessoryView` in `nsh/ios`
 /// checks the same): elsewhere the bar keeps no content and takes no room.
@@ -317,8 +317,8 @@ pub fn scroll() -> Scroll {
 ///
 /// The core's part of `nsh_base::nav_stack`, which apps use.
 #[doc(hidden)]
-pub fn stack() -> Stack {
-    Stack(ElNode::new(Tag::Stack))
+pub fn stack() -> NavStack {
+    NavStack(ElNode::new(Tag::Stack))
 }
 
 /// A screen of a [`stack`]. What it shows reads its insets below the
@@ -326,11 +326,11 @@ pub fn stack() -> Stack {
 ///
 /// The core's part of `nsh_base::nav_page`, which apps use.
 #[doc(hidden)]
-pub fn screen() -> Screen {
+pub fn screen() -> NavPage {
     let mut node = ElNode::new(Tag::Screen);
     // Its insets come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Screen(node)
+    NavPage(node)
 }
 
 /// A modal presenting its children. Put it in the view to present it (in
@@ -338,11 +338,11 @@ pub fn screen() -> Screen {
 ///
 /// The core's part of `nsh_base::dialog`, which apps use.
 #[doc(hidden)]
-pub fn modal() -> Modal {
+pub fn modal() -> Dialog {
     let mut node = ElNode::new(Tag::Modal);
     // Its insets (`Scope::insets` inside it) come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Modal(node)
+    Dialog(node)
 }
 
 /// A bar shown over the keyboard of the inputs whose
@@ -461,7 +461,7 @@ fn svg_drawing(
                 uri: src.uri.as_str().into(),
                 size: None,
                 scales: crate::ImageScales::NONE,
-                data: None,
+                data: src.data,
             }
             .inline();
             let Some(location) = context.locate(&source) else {
@@ -577,6 +577,25 @@ crate::static_reactive!(
 );
 
 impl ShaderView {
+    /// The device refused this fill's pipeline. Called once for the current
+    /// source, with a [message](ShaderErrorEvent::message) (not the driver's diagnostic). Effects and
+    /// transitions do not report this event.
+    pub fn on_error<M>(self, listener: impl IntoListener<ShaderErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::shader_error,
+        )
+    }
+
+    /// The first frame for the current source was drawn (a `shader()`
+    /// fill or a `shader_effect()`). Called once per source; uniform
+    /// changes do not repeat it, and a refused pipeline ([`Self::on_error`])
+    /// never reports it.
+    pub fn on_ready<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.listen(EventKind::Ready, listener.into_listener(), events::unit)
+    }
+
     /// The program that draws its box, compiled once with
     /// [`Shader::compile`](crate::shader::Shader::compile) (a bound one
     /// draws the new program when it changes).
@@ -607,19 +626,22 @@ impl ShaderView {
             }
         };
         self.0.bind_attr(value, move |attrs, value| {
-            let mut uniforms = attrs
-                .props
-                .iter()
-                .find_map(|p| match p {
-                    Prop::Uniforms(u) => Some(u.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let Some(uniforms) = attrs.props.iter_mut().find_map(|p| match p {
+                Prop::Uniforms(u) => Some(u),
+                _ => None,
+            }) else {
+                attrs
+                    .props
+                    .push(Prop::Uniforms(crate::shader::ShaderUniforms(vec![(
+                        name.clone(),
+                        value,
+                    )])));
+                return;
+            };
             match uniforms.0.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = value,
                 None => uniforms.0.push((name.clone(), value)),
             }
-            set_in(&mut attrs.props, Prop::Uniforms(uniforms));
         });
         self
     }
@@ -655,6 +677,14 @@ impl ShaderView {
     /// and its pictures reach (`maxSampleOffset`).
     pub fn max_sample_offset(self, offset: Points) -> Self {
         self.set(Prop::MaxSampleOffset(offset))
+    }
+
+    /// The fraction of the device's pixels per point a `shader_view`'s
+    /// frames are rendered at (above 0, at most 1; 1 by default), stretched
+    /// over the box (`renderScale`): a soft background at half the pixels
+    /// costs the GPU about a quarter. Effects and transitions ignore it.
+    pub fn render_scale(self, scale: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
     /// A transition's value: when it changes, the transition runs (not for
@@ -995,7 +1025,7 @@ impl Scroll {
 
 impl super::Scrollable for Scroll {}
 
-impl Screen {
+impl NavPage {
     fn header_item(mut self, slot: HeaderSlot, key: &'static str, item: impl IntoElement) -> Self {
         let mut node = ElNode::new(Tag::HeaderItem);
         node.key = Some(key.into());
@@ -1022,6 +1052,15 @@ impl Screen {
     pub fn hides_bottom_bar_when_pushed(self, hides: impl IntoReactive<bool>) -> Self {
         self.bind_prop(hides, |v| {
             Prop::Screen(ScreenProp::HidesBottomBarWhenPushed(v))
+        })
+    }
+
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default). Off, what is under the stack shows
+    /// through the page (TS: `contentBackground`).
+    pub fn content_background(self, content_background: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(content_background, |v| {
+            Prop::Screen(ScreenProp::ContentBackground(v))
         })
     }
 
@@ -1177,6 +1216,29 @@ impl Screen {
         self.bind_prop(items, |items| {
             Prop::Screen(ScreenProp::HeaderRightItems(super::header::register(items)))
         })
+    }
+
+    /// The leading header buttons are UIKit's own (`ios={{ headerLeftItems
+    /// }}`), after the back button when one shows: as
+    /// [`Self::header_right_items`], a non-empty list wins over
+    /// [`Self::header_left_system_item`] / [`Self::header_left_symbol`] and
+    /// leaves the `header_left` view out of the iOS bar.
+    pub fn header_left_items(
+        self,
+        items: impl IntoReactive<Vec<super::header::HeaderItem>>,
+    ) -> Self {
+        self.bind_prop(items, |items| {
+            Prop::Screen(ScreenProp::HeaderLeftItems(super::header::register(items)))
+        })
+    }
+
+    /// The page zooms in from, and back into, the shared element `key`
+    /// showing on the pages below it (`ios={{ zoomTransition }}`: UIKit's
+    /// `preferredTransition = .zoom`, iOS 18+, with its swipe back and
+    /// pinch following the finger). Elsewhere, on older iOS or with no
+    /// such view showing, the page moves with its animation.
+    pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
     }
 
     /// Whether the back button shows (default true).
@@ -1344,6 +1406,34 @@ impl Overlay {
         self.bind_prop(anchor, |a| Prop::Overlay(OverlayProp::Anchor(a)))
     }
 
+    /// Internal (components): places it against `target` when set and mounted,
+    /// otherwise against what `trigger` draws ([`OverlayAnchor::Content`]),
+    /// and treats only `trigger` (not an external `target`) as inside for
+    /// `onPressOutside`.
+    #[doc(hidden)]
+    pub fn anchor_or_trigger(
+        self,
+        target: impl IntoReactive<Option<super::ElementTarget>>,
+        trigger: &super::ElementRef,
+    ) -> Self {
+        let target = target.into_reactive();
+        let fallback = *trigger;
+        let trigger = *trigger;
+        self.bind_prop(
+            move || match target.get().and_then(|t| t.node()) {
+                Some(id) => OverlayAnchor::Node(id),
+                None => fallback
+                    .node()
+                    .map_or(OverlayAnchor::None, OverlayAnchor::Content),
+            },
+            |a| Prop::Overlay(OverlayProp::Anchor(a)),
+        )
+        .bind_prop(
+            move || Some(trigger.node()),
+            |t| Prop::Overlay(OverlayProp::Trigger(t)),
+        )
+    }
+
     /// The side of the anchor it goes on (default below).
     pub fn placement(self, placement: impl IntoReactive<Placement>) -> Self {
         self.bind_prop(placement, |p| Prop::Overlay(OverlayProp::Placement(p)))
@@ -1375,9 +1465,36 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): [`Self::on_press_outside`] leaves it open
+    /// (a `Popover` with `closeOnPressOutside={false}`), so a secondary
+    /// click outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    pub fn stays_open_on_press_outside(self, stays: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
+    }
+
+    /// Internal (components): while `closing` (a popup on its way out),
+    /// [`Self::on_cancel`] hears no Escape or back and
+    /// [`Self::on_press_outside`] hears no presses outside: they go to
+    /// what is under it, as if it were gone.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
+    }
+
+    /// Internal (components): [`Self::on_cancel`] hears Escape but not the
+    /// back button or VoiceOver's escape gesture (a toast stack, which the
+    /// app shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    pub fn escape_only(self, escape_only: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(escape_only, |e| Prop::Overlay(OverlayProp::EscapeOnly(e)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]).
+    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)
     }
@@ -1386,7 +1503,8 @@ impl Overlay {
     /// anchor (its parent without one) for `delay`, until the pointer
     /// leaves or presses the anchor, on the desktops only, and while the
     /// keyboard focus is on the anchor (or in it, outside an overlay), in
-    /// every idiom, until the focus leaves; Escape hides it. It is placed
+    /// every idiom, until the focus leaves. It binds no key: Escape does
+    /// with it shown what it does without it. It is placed
     /// against the anchor and should not take the pointer
     /// ([`Interactive::pointer_events`] none). [`Self::hint_open`] decides
     /// instead of the pointer.
@@ -1413,9 +1531,9 @@ impl Overlay {
         )
     }
 
-    /// The pointer left or pressed a hint's anchor, the focus left it,
-    /// Escape was pressed or the hint left the view, after it asked to
-    /// show: it asks to hide, with why.
+    /// The pointer left or pressed a hint's anchor, the focus left it or
+    /// the hint left the view, after it asked to show: it asks to hide,
+    /// with why.
     pub fn on_hint_hide<M>(self, listener: impl IntoListener<HintReason, M>) -> Self {
         self.listen(
             EventKind::Dismiss,
@@ -1435,7 +1553,7 @@ impl Overlay {
     }
 }
 
-impl Modal {
+impl Dialog {
     /// How it comes in (default: slides up).
     pub fn animation(self, animation: impl IntoReactive<ModalAnimation>) -> Self {
         self.bind_prop(animation, |animation: ModalAnimation| {
@@ -1504,6 +1622,15 @@ impl Modal {
     /// Swiping a sheet down closes it natively (default true).
     pub fn close_on_swipe(self, close: impl IntoReactive<bool>) -> Self {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
+    }
+
+    /// Opening it gives the keyboard focus to its first control (default
+    /// true; desktops and the web, TS: `autoFocus`). With `false` no
+    /// control in it has the focus until Tab moves it in, so a Return or
+    /// Space the user was pressing confirms nothing; Tab still goes round
+    /// inside it, and closing gives the focus back as before.
+    pub fn auto_focus(self, focus: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(focus, |v: bool| Prop::Modal(ModalProp::AutoFocus(v)))
     }
 
     /// The heights an iOS sheet ([`ModalPresentation::PageSheet`] /
@@ -1581,7 +1708,7 @@ impl Modal {
     }
 }
 
-/// An orientation of the screen ([`Modal::supported_orientations`]).
+/// An orientation of the screen ([`Dialog::supported_orientations`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     /// Upright.
@@ -3029,6 +3156,20 @@ mod tests {
         assert_eq!(released(&executor), 0, "the view keeps the animated node");
         drop(node);
         assert_eq!(released(&executor), 1, "and lets it go with the view");
+    }
+
+    #[test]
+    fn setting_another_uniform_keeps_a_list_in_place() {
+        let list = vec![UniformValue::Number(2.0); 4];
+        let at = list.as_ptr();
+        let node = shader().uniform("tint", list).uniform("speed", 1.0_f32).0;
+        let [Prop::Uniforms(values)] = node.attrs.props.as_slice() else {
+            panic!("the uniform prop")
+        };
+        let UniformValue::List(list) = &values.0[0].1 else {
+            panic!("the tint vector")
+        };
+        assert_eq!(list.as_ptr(), at);
     }
 
     #[test]

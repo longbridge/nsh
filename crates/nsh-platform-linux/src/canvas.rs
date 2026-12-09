@@ -164,8 +164,9 @@ struct Raster {
     scale: f64,
     /// The surface's pixels in tiles of [`TILE`] pixels, row by row: a
     /// partial redraw makes the textures of the tiles it touches again,
-    /// and GSK keeps the others on the GPU.
-    tiles: Vec<gdk::Texture>,
+    /// and GSK keeps the others on the GPU. A tile with no painted pixel
+    /// has no texture.
+    tiles: Vec<Option<gdk::Texture>>,
     /// What the operations before the first one reading a slot painted,
     /// when some do and some do not.
     prefix: Option<cairo::ImageSurface>,
@@ -325,7 +326,7 @@ fn tiles((pw, ph): (i32, i32)) -> impl Iterator<Item = [i32; 4]> {
 
 /// Sets up a canvas view.
 pub(crate) fn create(view: &NshView) {
-    view.state_mut().canvas = Some(CanvasState::default());
+    view.state_mut().canvas = Some(Box::default());
 }
 
 /// A new drawing: loads the images it names that are new.
@@ -404,7 +405,7 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) {
             hidden,
             pan,
             ..
-        }) = state.canvas.as_mut()
+        }) = state.canvas.as_deref_mut()
         else {
             return;
         };
@@ -495,7 +496,14 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         return;
     };
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    if drawing.ops.is_empty() || w <= 0.0 || h <= 0.0 {
+    if drawing.ops.is_empty() {
+        // Cleared: what it drew last (a surface and its tiles, on the GPU
+        // too) would otherwise stay until the view goes.
+        canvas.raster.borrow_mut().take();
+        canvas.panned.borrow_mut().take();
+        return;
+    }
+    if w <= 0.0 || h <= 0.0 {
         return;
     }
     let scale = scale.max(1.0);
@@ -577,6 +585,7 @@ fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
     let s = raster.scale as f32;
     let size = (raster.surface.width(), raster.surface.height());
     for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
+        let Some(texture) = texture else { continue };
         let [x, y, w, h] = area.map(|v| v as f32 / s);
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
     }
@@ -738,7 +747,8 @@ fn rasterize(
                 .any(|&[x0, y0, x1, y1]| x < x1 && x + w > x0 && y < y1 && y + h > y0);
             match old.next() {
                 Some(texture) if !touched => texture,
-                _ => memory_texture(&data, stride, [x, y, w, h]),
+                _ => (!transparent(&data, stride, [x, y, w, h]))
+                    .then(|| memory_texture(&data, stride, [x, y, w, h])),
             }
         })
         .collect();
@@ -1220,6 +1230,16 @@ fn paste(
     drop(cr);
     target.flush();
     Ok(())
+}
+
+/// Whether the pixels of area `[x, y, w, h]` of ARGB32 `data` are all
+/// transparent (premultiplied: every byte 0).
+fn transparent(data: &[u8], stride: usize, [x, y, w, h]: [i32; 4]) -> bool {
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    (y..y + h).all(|row| {
+        let start = row * stride + x * 4;
+        data[start..start + w * 4].iter().all(|&b| b == 0)
+    })
 }
 
 /// A texture of the pixels of `area` (x, y, width, height) of an ARGB32
@@ -2593,6 +2613,8 @@ mod tests {
         )
         .unwrap();
         let before = first.tiles.clone();
+        // A tile with nothing painted has no texture.
+        assert!(before[0].is_some() && before[1].is_none() && before[2].is_some());
         let mut scan = DamageScan::default();
         let mut cells = DirtyTiles::default();
         let old = scan.damage(&drawing.ops, |_| 4.0, |s| s == 0);

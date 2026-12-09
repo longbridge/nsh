@@ -58,7 +58,7 @@ use nsh_core::{
     },
     geometry::{Percentage, Radians, point, size},
 };
-pub(crate) use offscreen::render as render_offscreen;
+pub(crate) use offscreen::{cancel_surface as cancel_offscreen, render as render_offscreen};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::Graphics::{
@@ -975,6 +975,10 @@ thread_local! {
     static POOL: RefCell<Pool> = RefCell::new(Pool::default());
 }
 
+pub(crate) fn clear_thread_cache() {
+    let _ = POOL.try_with(|p| *p.borrow_mut() = Pool::default());
+}
+
 /// Replays `ops` into a new command list; the ones before `from` only set
 /// the state (they are painted by another list).
 fn record(
@@ -1045,7 +1049,8 @@ fn set_recording_text_params(dc: &ID2D1DeviceContext, params: Option<&IDWriteRen
     // Grayscale is incompatible with aliased DirectWrite params.
     // SAFETY: COM calls on the live context and rendering params.
     unsafe {
-        let mode = if params.is_some_and(|p| p.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED) {
+        let mode = if params.is_some_and(|p| p.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED)
+        {
             D2D1_TEXT_ANTIALIAS_MODE_ALIASED
         } else {
             D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
@@ -3799,10 +3804,16 @@ mod tests {
             let whole = record(&gfx, &ops, 0, &args, &images, &mut text).unwrap();
             let head = record(&gfx, &ops[..at], 0, &args, &images, &mut text).unwrap();
             let tail = record(&gfx, &ops, at, &args, &images, &mut text).unwrap();
-            assert_eq!(
-                pixels(&gfx, &[&head, &tail]),
-                pixels(&gfx, &[&whole]),
-                "alpha {alpha}, color {color:#010x}"
+            // The tail's clip is a layer: its pixels are rounded to 8 bits
+            // before they blend over the head's, where the whole drawing
+            // blends first. A half-covered pixel is then a step apart on a
+            // hardware device (127 and 128), and the same on WARP.
+            let (halves, whole) = (pixels(&gfx, &[&head, &tail]), pixels(&gfx, &[&whole]));
+            let apart = halves.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b));
+            let apart = apart.max().unwrap_or(0);
+            assert!(
+                apart <= 1,
+                "alpha {alpha}, color {color:#010x}: {apart} apart"
             );
         }
         // At zero the transparent stroke paints nothing; the later stroke

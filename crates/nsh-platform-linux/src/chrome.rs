@@ -26,9 +26,9 @@
 //! - **Menus** are `gio::Menu` models: separators split sections, each
 //!   item is an action of a group inserted on the window (`nsh.item-N`;
 //!   checkable items are stateful boolean actions, so the menu shows the
-//!   check), disabled items disabled actions. The menu bar is a
-//!   `gtk::PopoverMenuBar` above the app, not shown while the title bar is
-//!   hidden or in full screen; shortcuts are dispatched by the window's
+//!   check), disabled items disabled actions. Windows show no
+//!   menu bar: the app opens its menus where it wants (a menu button in
+//!   its title bar), while the application menu's shortcuts are dispatched by the window's
 //!   key decision ([`crate::key_focus::press`]) after the app's own
 //!   bindings (`keymap::claims`) and the focused view's raw keys and
 //!   capture, and before its defaults, so a capture takes a menu key. The
@@ -85,6 +85,11 @@ pub(crate) struct Chrome {
     /// linux` chooses from it).
     #[cfg(feature = "dev")]
     open_popup: RefCell<Option<(Arc<[MenuItem]>, gtk::PopoverMenu)>>,
+    /// The app's context menu shown, for `DesktopCommand::ClosePopupMenu`.
+    shown_popup: RefCell<Option<gtk::PopoverMenu>>,
+    /// The menu the core closed: its answer is settled, so its close is
+    /// not reported (it would settle a menu shown after it).
+    closed_by_core: RefCell<Option<gtk::PopoverMenu>>,
     /// The menu bar shown.
     bar: RefCell<Option<gtk::PopoverMenuBar>>,
     /// The native popovers whose releases are watched
@@ -180,13 +185,26 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         DesktopCommand::SetMenu(menu) => {
-            *c.menu.borrow_mut() = menu.clone();
+            // Completed with the standard Edit menu and Quit item.
+            *c.menu.borrow_mut() = menu.as_ref().map(|items| {
+                let mut bar = nsh_core::desktop::menu_bar(items, false);
+                nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                bar.into()
+            });
             if let Some(window) = window(surface) {
                 install_menu(surface, &window);
             }
         }
         DesktopCommand::PopupMenu { items, at } => {
             popup(surface, items, at.map(|p| (p.x.0, p.y.0)))
+        }
+        // The owner that showed it went (#4484): it closes, nothing chosen.
+        DesktopCommand::ClosePopupMenu => {
+            let shown = c.shown_popup.borrow().clone();
+            if let Some(menu) = shown {
+                *c.closed_by_core.borrow_mut() = Some(menu.clone());
+                menu.popdown();
+            }
         }
         DesktopCommand::SetQuitMode(_) => {}
         DesktopCommand::Quit => {
@@ -202,6 +220,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::CancelQuitRequest => {
             crate::quit_request::answer(surface);
         }
+        DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // Quits as above, then the runner starts the app again.
         DesktopCommand::Restart => crate::app::restart(),
         // Addressed to a dialog root ([`crate::window`]).
@@ -739,7 +758,11 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
     } else {
         Some(shortcuts.into())
     };
-    set_menu_bar(surface, Some(&model));
+    // Linux windows show no menu bar of their own: the app decides where
+    // its menus open (a menu button in its title bar). The menu's
+    // shortcuts and actions stay.
+    let _ = model;
+    set_menu_bar(surface, None);
 }
 
 /// The application menu's shortcut for `event`, as GTK's
@@ -884,10 +907,17 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
     menu.set_halign(gtk::Align::Start);
     menu.set_position(gtk::PositionType::Bottom);
     menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    *surface.chrome.shown_popup.borrow_mut() = Some(menu.clone());
     // Unparented once closed, after the chosen item's action ran; then the
     // app's `Menu.popup` promise settles.
     let weak = Rc::downgrade(surface);
     menu.connect_closed(move |menu| {
+        if let Some(surface) = weak.upgrade() {
+            let mut shown = surface.chrome.shown_popup.borrow_mut();
+            if shown.as_ref() == Some(menu) {
+                *shown = None;
+            }
+        }
         let menu = menu.clone();
         let weak = weak.clone();
         glib::idle_add_local_once(move || {
@@ -895,6 +925,17 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
             if let Some(surface) = weak.upgrade() {
                 #[cfg(feature = "dev")]
                 surface.chrome.open_popup.borrow_mut().take();
+                let by_core = {
+                    let mut closed = surface.chrome.closed_by_core.borrow_mut();
+                    let by_core = closed.as_ref() == Some(&menu);
+                    if by_core {
+                        *closed = None;
+                    }
+                    by_core
+                };
+                if by_core {
+                    return;
+                }
                 surface.event(
                     ROOT_ID,
                     EventKind::Menu,
@@ -949,13 +990,18 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
                 _ => "selection.select-all",
             };
             // Once the menu closed and gave the focus back to the field.
+            // The bindings of the role's key where the focus is come first,
+            // as when the key is pressed (a focused table copies its
+            // cells); else the focused widget's own action.
             let weak = Rc::downgrade(surface);
             glib::idle_add_local_once(move || {
-                let focus = weak
-                    .upgrade()
-                    .and_then(|s| window(&s))
-                    .and_then(|w| GtkWindowExt::focus(&w));
-                if let Some(focus) = focus {
+                let Some(surface) = weak.upgrade() else {
+                    return;
+                };
+                if crate::keymap::menu_command(&surface, role) {
+                    return;
+                }
+                if let Some(focus) = window(&surface).and_then(|w| GtkWindowExt::focus(&w)) {
                     let _ = focus.activate_action(name, None);
                 }
             });
@@ -963,6 +1009,7 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
         _ => {}
     }
     if id != 0 {
+        crate::text_input::flush_in(crate::window::key_root(surface).upcast_ref());
         surface.event(
             ROOT_ID,
             EventKind::Menu,

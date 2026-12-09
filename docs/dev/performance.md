@@ -4,6 +4,450 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Linear native placement, in-place `Core::retag` and batched bulk unmount (`nsh-core` `core/mod.rs`, `core/cull.rs`,
+`core/pace.rs`, `core/layout_tree.rs`, 2026-12-08, Linux x86_64, Ryzen 9 7950X, release, against `d01542d43`). Three
+tree operations scaled quadratically on large containers (`Node` stays 304 B):
+
+- `native_before_at` / `make_culled`: `Node::ranked_children` was a sticky `bool` that never cleared, forcing every
+  rank-0 append to scan `0..N` siblings whenever a container ever held a `zIndex != 0`, `position: sticky`, or built-in
+  scrollbar child; `make_culled` also discarded the child's known index and rescanned `0..pos` and `pos+1..N` on every
+  culled view it materialized. Non-zero-rank siblings now live in `Rare::ranked_children` (lazily ordered on ties and
+  cleared when removed or reset), `Node::created_end` bounds rank-0 anchor scans, and `sync_culled_in` /
+  `uncull_subtree` / `pace` pass known sibling indices and a forward anchor cursor.
+- `Core::retag`: retagging a newly mounted component host from `View` to a non-root, non-inline tag (`Text`, `Image`,
+  `Input`, `Canvas`, `Scroll`, `List`, etc.) unlinked and reinserted the node, shifting `parent.children` and
+  `layout.children` left and right by O(N) only to land at the same index. It now updates the node and its layout
+  context in place, finding its sibling index in O(1) via `Retags`'s sequential hint and lazy per-parent index map.
+- `Core::unlink` / `LayoutTree::remove_child` / `LayoutTree::remove`: forward removals shifted `children` from index 0,
+  while reverse removals scanned from index 0 (`position()`), making clearing N children O(N²) either way. Tail
+  removals now pop in O(1), small containers search from both ends, and bulk detaches on containers with >32 children
+  defer vector compaction to one O(N) `retain` pass in both `Core` and `LayoutTree`.
+
+`cargo test --release -p nsh-core --lib core::tests::bench_tree_hot_paths -- --ignored --nocapture`
+(three alternating rounds of the saved baseline and optimized binaries, median range across rounds in µs):
+
+| Workload (2,000 / 10,000 children) | Before | After | Speedup |
+|---|---:|---:|---:|
+| `native_before` append with `zIndex` sibling | 7,974.1–8,382.5 / 180,052.5–183,742.3 µs | 1,803.6–2,043.6 / 8,270.3–8,852.7 µs | 4.5× / 21× |
+| `native_before` append after `zIndex` removed | 7,946.3–8,582.3 / 181,473.1–184,814.4 µs | 1,751.3–1,891.9 / 8,046.0–8,143.5 µs | 4.5× / 23× |
+| `make_culled` uncull all rows | 2,516.9–2,536.9 / 73,216.0–73,979.1 µs | 206.2–208.8 / 1,345.8–1,428.4 µs | 12× / 54× |
+| `retag` live siblings `View` → `Text` | 2,936.7–2,969.3 / 54,297.7–56,651.3 µs | 625.2–631.6 / 3,313.3–3,539.6 µs | 4.7× / 16× |
+| `retag` culled siblings `View` → `Text` | 2,703.9–2,725.6 / 52,899.7–53,838.0 µs | 358.9–362.3 / 1,805.1–2,046.9 µs | 7.5× / 29× |
+| `bulk_unmount` forward `Remove` + `Release` | 436.9–442.7 / 6,251.5–6,326.5 µs | 220.8–225.7 / 1,122.5–1,173.9 µs | 2.0× / 5.5× |
+| `bulk_unmount` reverse `Remove` + `Release` | 1,066.2–1,081.0 / 20,673.8–21,003.2 µs | 256.9–259.6 / 1,306.2–1,328.2 µs | 4.1× / 16× |
+| `bulk_unmount` shuffled `Remove` + `Release` | 828.6–835.9 / 13,916.4–14,393.8 µs | 305.8–312.1 / 1,762.0–1,894.9 µs | 2.7× / 8.0× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 510 µs). `native_before_matches_brute_force_across_rank_mutations`,
+`appending_beside_ranked_siblings_and_unculling_stay_linear`, `retag_in_place_preserves_order_and_avoids_shifts`, and
+`bulk_unmount_preserves_order_layout_spacing_and_slab_reuse` pin exact equivalence and linear scaling across mixed
+`zIndex`/sticky ranks, culled rows, in-place and inline retags, and bulk detach with slab-key reuse.
+
+Rust component host `js_children`, nested region placement, per-host region teardown and unkeyed component matching
+(`core/components.rs`, `core/views.rs`, 2026-12-08, Linux x86_64, AMD Ryzen 9 7950X, release, against `9c7f23111`).
+Four quadratic paths compounded when Rust components held or unmounted many children:
+
+- Inserting into a component host scanned `js_children` via `contains`, unconditionally ran `forget_js_child`'s
+  `retain` even for new children, searched for `before` from the front, and immediately cloned and published
+  `js_kids` on every op (`children_each` ran once per insert/remove). `JsChildren` now keeps a `VecDeque<NodeId>`
+  with a lazy `FxHashSet<NodeId>` past 16 children (O(1) membership, front/back insert/remove, and two-ended
+  `before` lookup, removing only when moved), `js_kids` updates coalesce via `Components::js_kids_dirty` to once
+  before each view drain / synchronous call / event, and `release_component` indexes large `content` slices.
+- Nested regions (`nested == true`, e.g. `each` inside a nested Rust component) bypassed the contiguous and
+  all-new fast paths and ran `nested_precedes` (a linear scan from index 0) per row in reverse order.
+  `Core::place_in_nested` now shares contiguous, all-new, and tail-append fast paths plus cursor-hinted
+  `nested_preceding` across `reconcile_region`, `join_nested`, and `place_fill_with`.
+- `release_regions` scanned the surface-wide `Components::regions` map for `s.host == host` on every component
+  unmount. Each `Instance` now tracks its own `regions: Vec<u32>` (compacted on live hosts in `forget_released`),
+  making unmount touch only that host's own regions.
+- `match_child` evaluated a constant-`false` predicate for `Part::Component(_)` without advancing `cursor`,
+  rescanning all of `old` for every component; it now returns `None` immediately, caches missed unkeyed `(Tag, Part)`
+  pairs per `match_children` pass, and indexes `Part::JsChild` via `OldKeys::find_js_child`.
+
+`cargo test --release -p nsh-core --lib bench_host_children_and_regions -- --ignored --nocapture --test-threads=1`
+(three alternating rounds of the two test binaries, min–max ms; every case keeps identical mount item counts):
+
+| Workload | Before | After | Mount items |
+|---|---:|---:|---:|
+| `js_insert_box_host` (1,000, end / trailing anchor) | 1.20–1.29 / 1.26–1.45 ms | 1.15–1.18 / 1.16–1.18 ms | 3,000 |
+| `js_insert_box_host` (4,000, end / trailing anchor) | 5.57–6.10 / 6.15–6.71 ms | 4.43–5.49 / 3.63–3.66 ms | 12,000 |
+| `js_remove_box_host` (1,000 / 4,000, forward) | 0.31–0.35 / 4.12–4.17 ms | 0.12–0.13 / 1.06–1.07 ms | 1,000 / 4,000 |
+| `js_insert_each_host` (`children_each`, 500 / 2,000) | 4.89–5.10 / 79.78–82.27 ms | 1.30–1.36 / 5.66–5.80 ms | 3,001 / 12,001 |
+| `nested_each_mount` (1,000 / 4,000) | 1.72–1.77 / 10.92–11.20 ms | 1.35–1.42 / 6.69–7.29 ms | 4,009 / 16,009 |
+| `nested_each_append_20x` (1,000 / 4,000) | 8.71–8.77 / 80.00–80.85 ms | 4.74–4.78 / 18.91–18.96 ms | 80 |
+| `nested_content_unmount` (1,000 / 4,000) | 0.26–0.27 / 1.89–2.06 ms | 0.24–0.25 / 1.56–1.61 ms | 1,001 / 4,001 |
+| `release_regions_unmount` (1,000 / 4,000, 2,000 bg regions) | 3.12–3.17 / 23.44–24.65 ms | 1.39–1.42 / 12.24–12.59 ms | 2,003 / 8,003 |
+| `unkeyed_component_swap` (1,000 / 4,000) | 4.84–5.03 / 35.83–36.18 ms | 4.40–4.52 / 27.55–28.56 ms | 9,000 / 36,000 |
+
+Headless debug `nsh test --trace` (three alternating rounds) on `<AvatarGroup limit={5}>` (`children_each`) filled
+with and cleared of 1,000 items: filling went from `653.3–669.4 ms` to `71.2–75.1 ms` (7,000 ops, 44 items, 3,610
+nodes both ways), and clearing went from `1,641.5–1,665.2 ms` to `7.2–8.5 ms` (4,000 ops, 19 items, 1,610 nodes both
+ways). The `examples/counter/App.tsx` control (eight presses of `+1`, three alternating debug runs) keeps identical
+counts (56 ops / 50 mount items / 15 nodes on open, 10–14 / 7–12 / 18–30 on each press; first commit `436–720` →
+`513–568 µs`). Regression probes in `core/host_children_tests.rs` pin coalesced flushes, linear nested-region
+placing/shifting, per-host region teardown, region list compaction, and zero-scan unkeyed component matching.
+
+Cross-platform selection `reading_order`, `unit_at` and `copy_offset` (`nsh-core` `selection.rs`, `text.rs`,
+`core/selection_ends.rs`, 2026-12-07, Linux x86_64, Ryzen 9 7950X, release, against `f0cfb158c`). Three hot paths
+scaled quadratically or allocated whole copied strings on selection gestures and `onSelectionChange`:
+
+- `reading_order` checked vertical stacking with an all-pairs `runs[i + 1..].iter().all(...)` loop, running
+  `N(N - 1)/2` comparisons on every pointer drag, click and copy in vertically stacked documents, lists and chats
+  (where non-overlapping intervals never short-circuit). It now takes a zero-allocation O(N) fast path that returns
+  `None` immediately on already-ordered stacked runs or adjacent overlapping rows, and otherwise sorts by `top` in
+  O(M log M) and verifies non-overlap in a single O(M) sweep (keeping the exact pairwise fallback for degenerate
+  NaN/negative-height frames).
+- `unit_at` recomputed `utf16_len(&line)` from byte 0 on every `continues` segment (`O(L²)`), and allocated a `String`
+  and `Vec` even for single-text lines. It now tracks a running UTF-16 offset in O(L) with a zero-allocation fast path
+  when `first == last`.
+- `copy_offset` built `SelectionModel::ranges`, `rows`, joined `String`s and ran a second `own.text()` pass at
+  `pos.offset == 0` just to count UTF-16 code units. It now streams the UTF-16 length in O(1) memory and measures
+  `AttributedText` runs directly via `AttributedText::copied_utf16_len` (including `CellTexts` in
+  `Core::name_selection_ends`).
+
+`cargo test --release -p nsh-core --lib selection::tests::bench_selection_hot_paths -- --ignored --nocapture`
+(three alternating rounds of the saved baseline and optimized binaries, min–max µs):
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| `reading_order` stacked in order (500 / 2,000 / 5,000 / 20,000) | 33.2–35.4 / 580.6–587.6 / 3,599.5–3,783.0 / 60,588.7–62,012.6 µs | 0.44 / 1.72–1.84 / 4.35–4.49 / 17.5–18.3 µs | 79× / 331× / 852× / 3,448× |
+| `reading_order` stacked recycled (500 / 2,000 / 5,000 / 20,000) | 46.4–47.3 / 754.2–769.3 / 4,468.3–4,511.6 / 71,030.5–73,449.0 µs | 3.16–3.26 / 12.6–12.9 / 31.5–32.7 / 124.1–129.7 µs | 14× / 60× / 143× / 552× |
+| `reading_order` horizontal row (500 / 2,000 / 20,000) | 0.71–0.73 / 2.52–2.68 / 22.5–23.7 µs | 0.003–0.004 µs | 240× / 851× / 7,534× |
+| `unit_at` single text / 200 / 1,000 / 4,000 `continues` segments | 0.24–0.25 / 119.8–122.4 / 2,829.4–2,899.7 / 45,018.8–46,863.6 µs | 0.18–0.20 / 4.40–4.71 / 21.3–22.1 / 84.8–89.9 µs | 1.2× / 26× / 131× / 535× |
+| `copy_offset` attributed ASCII start (500 / 2,000 / 5,000) | 134.5–140.0 / 541.3–585.7 / 1,424.6–1,499.4 µs | 3.84–3.98 / 17.3–17.8 / 40.2–46.5 µs | 35× / 31× / 35× |
+| `copy_offset` attributed CJK+emoji start / mid (2,000) | 634.9–652.2 / 634.3–661.4 µs | 82.8–83.4 / 80.7–83.8 µs | 7.7× / 7.6× |
+| `copy_offset` non-attributed fallback start / mid (2,000) | 452.4–473.8 / 457.3–460.8 µs | 249.6–251.6 / 252.9–262.9 µs | 1.8× / 1.8× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 614 µs). `reading_order_matches_pairwise_reference_across_edge_cases`,
+`unit_at_matches_across_continued_segments_and_unicode`, `copied_utf16_len_matches_copied_text` and
+`copy_offset_matches_model_text_across_layouts_and_rich_texts` pin exact equivalence across degenerate frames,
+continued lines, surrogate pairs, hidden runs, attachments and mixed row layouts.
+
+Intrusive DOM child links, Rust-side `ShownData` and O(1) lazy `<Each>` rendering (`nsh-js` `dom.rs`, 2026-12-07,
+Linux x86_64, Ryzen 9 7950X, release, against `5de1af80a`). Three bottlenecks compounded on long `<Each>` lists:
+
+- `NodeData::children` was a flat `Vec<JsValue>`, so `next_sibling`, `insert_before`, and `remove_child` shifted the
+  array on every removal, middle insert, or reorder (`O(N²)` to clear, reverse, or splice N rows). `NodeData` now
+  uses an intrusive doubly-linked list (`parent_ptr`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`)
+  for strict O(1) sibling operations, safely unlinking under arbitrary QuickJS cycle-GC finalization order.
+- Lazy row rendering (`render_pending`) linearly scanned `EachData::rows` twice per placeholder and `render_rows`
+  bumped `version`, triggering a full reconcile of all N rows on every scroll batch. Pending placeholders now store
+  their current row index on `NodeData::placeholder_row` (O(1) via `Dom::nodes`), and directly mounted `<Each>`
+  placeholders swap in place in both the parent and `ShownData` without bumping `version`.
+- Every `<Each>` update crossed five O(N) QuickJS Array FFI passes (`each_outputs`, `is_dynamic`, `resolve`,
+  `own_items`, `set_shown`), and `each_run` allocated a per-key `Vec<usize>` without prefix/suffix fast paths.
+  Dynamic inserts now store their shown nodes in Rust (`ShownData`), direct `<Each>` mounts reconcile straight from
+  `EachData::rows` without building a JS Array, and `each_run` trims unchanged prefixes/suffixes (via
+  `JS_IsStrictEqual`) and matches only the changed middle with reusable flat linked-list buckets.
+
+`cargo test --release -p nsh-js --lib bench_dom_each -- --ignored --nocapture` (three alternating rounds, min–max ms):
+
+| Workload | Before | After |
+|---|---:|---:|
+| Eager 10,000 rows: `update_one` (1 item, same keys) | 2.71–3.24 ms | 0.93–1.03 ms |
+| Eager 10,000 rows: `append_one` / `prepend_one` | 2.57–4.88 / 2.79–4.66 ms | 0.87–1.01 / 1.22–1.42 ms |
+| Eager 10,000 rows: `swap_mid` | 2.45–3.07 ms | 0.87–0.97 ms |
+| Eager 10,000 rows: `reverse` | 94.40–95.49 ms | 2.67–2.94 ms |
+| Eager 10,000 rows: `clear` | 15.23–16.24 ms | 6.73–9.78 ms |
+| Unkeyed 10,000 rows: `update_one` / `append_one` | 1.54–1.71 / 1.40–1.71 ms | 0.63–0.79 / 0.55 ms |
+| Lazy 10,000 rows: `scroll_25x20` / `clear` | 14.85–15.13 / 8.49–8.76 ms | 0.52–0.75 / 1.08–1.54 ms |
+| Lazy 50,000 rows: `scroll_25x20` (`per batch`) | 81.08–82.64 ms (3.24–3.31 ms) | 0.61–0.73 ms (0.024–0.029 ms) |
+| Lazy 50,000 rows: `clear` | 172.34–178.17 ms | 11.05–11.47 ms |
+
+Headless `nsh test --trace` (release, three alternating rounds) of a 5,000-row TSX `<Each>` in a `<Scroll>` before a
+footer (`perf event js`, µs; every step's ops, mount items, and nodes match identically: 35,055 ops / 35,063 items on
+open; 1 / 1 on update; 7 / 9 on append; 7 / 5,010 on prepend; 5,001 / 10,003 on reverse; 20,008 / 15,008 on clear):
+
+| Step (5,000 rows) | Before (`perf event js`) | After (`perf event js`) |
+|---|---:|---:|
+| `update` (1 row) | 2,663–2,745 µs | 1,097–1,246 µs |
+| `append` / `prepend` | 2,029–2,291 / 2,004–2,372 µs | 1,166–1,249 / 1,185–1,229 µs |
+| `reverse` | 24,081–24,961 µs | 2,007–2,392 µs |
+| `clear` | 6,826–7,188 µs | 4,558–5,484 µs |
+
+The `examples/counter/App.tsx` control keeps its exact counts (56 ops / 50 mount items / 15 nodes on open, 10 / 7 / 18
+on press `+1`; first commit 93–106 → 101–109 µs), and `examples/bench/RowsTs.tsx` keeps identical mount counts across
+all five initial commits (512 / 449 / 107 first commit, 800–854 → 786–879 µs). `cyclic_parent_child_tree_collects_cleanly`,
+`lazy_rows_in_place_and_fallback_edge_cases`, and `each_fast_paths_key_fn_recovery_and_shared_handle` (`nsh-js`) pin
+the GC, lazy-row, and `<Each>` fast-path invariants.
+
+Culled frames kept while nothing in them is laid out anew (`core/cull.rs`, `core/mod.rs`, 2026-12-07, Linux x86_64,
+AMD Ryzen 9 7950X, release, one CPU, against `9c7c67df3`): a culled view's frame (what `onLayout` and `measure()` read)
+was laid out again, and its subtree's with it, whenever the frame walk reached it, which it does each time the view's
+parent is laid out again. A row that grows in a long column in a scroll view (a reply streamed in, an image given its
+size) laid out the frames of every culled row on each frame, nearly all of them as they were: a culled subtree now
+keeps its frames as a made one does (`frames_stand`) while nothing in it is laid out anew and it moves by whole device
+pixels. `cargo test --release -p nsh-core --lib bench_a_row_growing_in_a_long_scroll -- --ignored --nocapture`
+(`FakeEngine`, 320 × 480, three alternating runs of the two test binaries pinned to one core), µs a frame as a row in
+sight grows a point a frame:
+
+| Rows | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| At the end | 385.1–397.9 → 198.2–199.3 | 4,574.5–4,757.9 → 2,122.4–2,164.5 | 34,221.8–34,935.4 → 18,882.8–19,445.5 |
+| In the middle | 383.6–401.3 → 259.4–262.1 | 4,546.9–4,739.9 → 2,850.5–3,042.6 | 33,545.6–34,343.5 → 23,217.2–23,551.9 |
+| At the start | 383.2–392.5 → 316.5–321.4 | 4,331.3–4,972.5 → 3,449.4–3,656.9 | 32,953.5–33,626.6 → 27,261.6–27,491.6 |
+
+The rows after the one that grows move, and their frames are laid out again; what such a frame still costs in
+proportion to the rows is the column's own pass over them. The controls, five alternating runs pinned to one core of
+an idle machine, `b96c9d601` and this change: `bench_large_document` (1.9 MB, culling on: 1,276.6–1,288.4 →
+1,266.7–1,277.9 ms; off: 1,207.8–1,222.4 → 1,206.8–1,215.2 ms; the same items), `bench_row_relayout` (1.52–1.57 →
+1.52–1.55 µs a commit) and `bench_each_mount`, whose scrolled frames lay nothing out again (50,000 rows in a scroll
+view: 117.9–119.7 → 118.1–119.4 µs a frame). Its first mount came out 371.6–383.4 → 380.0–385.0 ms (427 mount items
+both); under callgrind the whole bench runs 0.26% more instructions (15.60 → 15.64 billion), all of them in
+`cull_frames_in` and `frames_stand`, about 80 a culled view it lays out (one test a view, and the two fields kept),
+which is under a millisecond of that mount: the rest is where the code landed in the binary. `nsh test
+examples/counter/App.tsx --trace` (debug, two sets of seven alternating runs) keeps 56 ops, 50 mount items and 15
+nodes; its commit's median went 579 → 566 µs in one set and 528 → 569 µs in the other, with no culling in it (the
+headless driver turns it off). `examples/bench/jank/jank.py --runs 3` on Linux under Xvfb (no display, its frame clock
+at 170 Hz), three alternating sets against `b96c9d601`: startup 317–321 → 317–319 ms, scroll frame p95 0.98–1.07 →
+0.96–1.06 ms, gap p95 6.15–6.20 → 6.10–6.15 ms, no frame over one refresh either way; its `List` is not culled, so
+this covers the frame walk the two share.
+`culled_rows_keep_their_frames_while_a_row_after_them_grows` keeps the culled frames
+laid out as a row grows from growing with the rows (19,800 for 1,000 rows and 79,800 for 4,000 before), and
+`culled_frames_kept_are_those_a_new_layout_gives` holds the frames kept to those a new layout gives. It also found
+culled views placed absolutely further up keeping their frames as the made view around them moved: culled views did
+not note it (`Node::escapes`), so the made view's subtree was passed over.
+
+An `each` mounted in time linear in its rows (`core/views.rs`, `nsh-js` `dom.rs`, 2026-12-04, macOS arm64, release,
+against `7d33c400b`). Mounting n rows cost n² in two places:
+
+- A Rust `each`'s region placed its new nodes from the last, each before the one placed last: every insert moved every
+  row placed so far. New nodes now go in order before the anchor.
+- The renderer looked for the node it inserts before among the parent's children from the front. Rows go before what
+  follows them, near the end, so it now looks from both ends.
+
+`cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`, three alternating
+runs), ms for the first mount:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a view | 4.1–13.8 → 4.7–14.5 | 52.5–55.0 → 47.1–58.6 | 506.9–511.4 → 249.2–306.5 |
+| In a scroll view | 4.3–5.0 → 4.1–4.6 | 56.5–58.7 → 47.9–51.8 | 506.4–524.4 → 259.7–270.4 |
+
+A TSX `<Each>` of texts between two texts in a scroll view, `nsh test --trace` (release, headless, three alternating
+runs), ms for the first frame, with the JS evaluation in it:
+
+| Rows | 20,000 | 80,000 |
+|---|---:|---:|
+| First frame | 131.8–135.3 → 69.2–74.9 | 1,340.5–1,347.9 → 334.1–341.5 |
+| JS evaluation | 91.3–93.9 → 28.9–33.9 | 1,154.7–1,165.3 → 150.2–160.0 |
+
+`examples/counter` and `examples/bench/RowsTs.tsx` keep their counts (56 ops and 50 mount items; 1,040 ops and 915 mount
+items).
+
+A scrolled frame's work bounded by what is near the viewport (`core/cull.rs`, `core/overlay.rs`, 2026-12-04, macOS
+arm64, release, against `9d574fccd`, the entry below): what a scrolled frame cost still grew with the rows, in three
+ways. Culling looked at every row of a long column for the few near the viewport; it now notes a column whose children
+are one below the other (`Column`: their tops, bottoms and which are made, kept while no op, layout or frame changes
+them) and looks at those within reach of the viewport and the made ones, found by binary search. Each view made
+marked every overlay dirty, so with a hint each, every frame worked out every hint's host; a view made or given up now
+queues the overlays in it alone (`queued`), and what listens, keeps rows or orders Tab looks at the overlays in the
+view (`near`), not at all of them. And a row holding a hint not shown was never given up (an overlay counted as a view
+to keep, shown or not), so the made rows grew as the scroll went on. The same bench and setup as below, µs a scrolled
+frame; the first mount and its 427 mount items are unchanged:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a scroll view | 19.9–20.7 → 8.8–9.1 | 174.7–182.5 → 22.1–22.5 | 1,176.3–1,260.4 → 81.7–83.0 |
+| With a hint each | 58.1–61.4 → 10.9–11.0 | 1,056.6–1,366.0 → 25.3–26.0 | 20,896.4–21,225.5 → 125.8–177.8 |
+
+`examples/counter` and `examples/bench/RowsTs.tsx` scrolled 3,000 pt and back keep their counts (56 ops, 50 mount
+items; 1,040 ops, 915 mount items). `examples/bench/jank/jank.py --runs 3` on macOS: startup 701 → 698 ms, scroll
+frame p95 1.25 → 1.38 ms, gap p95 8.33 ms either way, no frame over budget.
+
+Text a scroll view makes measured as it was estimated (`core/cull.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-04,
+macOS arm64, release, against `7d33c400b`): a text culled far from the viewport is estimated, and when a scroll made
+it, it was measured for real and its node marked dirty, unconditionally; nearly every scrolled frame made a row, so
+nearly every frame laid the whole column out again, all its rows through Taffy's flexbox. Two changes let the real
+measurement leave the layout standing: an estimated line is as high as the engine sets a line of the text's style
+(measured once a style, on one character), so a text whose lines are as many as estimated is estimated at its real
+height; and a made text goes through `measures_as_before` like a changed one, which now also takes an answer whose
+scrollable overflow alone changed, inside the leaf's box, for the same (`answers_alike`: a box adds its overflow to
+its parent's only where it leaves the box). Content culling is on for iOS and Linux; headless tests and the test
+drivers turn it off. `cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`,
+320 × 480, three alternating runs of the two test binaries), µs a scrolled frame (20 points, 200 frames), with the
+mount items of the first commit:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 | Mount items |
+|---|---:|---:|---:|---:|
+| In a scroll view | 214.2–221.9 → 19.6–20.5 | 3,392.7–5,109.3 → 174.8–183.1 | 37,252.9–40,606.0 → 1,072.5–1,240.1 | 520–548 → 427 |
+| With a hint each | 267.3–272.2 → 60.2–63.7 | 9,276.8–9,709.7 → 984.7–1,644.5 | 73,180.2–74,796.2 → 19,820.0–21,530.4 | 520–548 → 427 |
+
+The first mount is unchanged (50,000 rows: 505.1–517.6 → 501.1–509.2 ms). What a scrolled frame still cost grew with
+the rows (the entry above).
+
+Work counts a test holds to numbers (`WorkCounts`, `core/mod.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-03, macOS
+arm64, against `7d33c400b`): the core counts the ops it applies, its commits and their mount items, the layouts it
+computes rather than takes from a cache and the texts the text engine measures, an add each, always on, for
+`app.workCounts()`. Release `nsh-core` benches, five alternating runs of the two test binaries: `bench_row_relayout`
+1.14–1.52 → 1.17–1.31 µs a commit, `bench_measure_list_row` 8 / 8–19 → 8–9 / 8–10 ns (settled / in flight, medians),
+`bench_each_mount` within its run-to-run spread (50,000 rows mounted: 508–577 → 507–595 ms). `nsh test
+examples/counter/App.tsx --trace` (debug, seven alternating runs): 56 ops, 50 mount items and 15 nodes both, the commit
+410–673 µs (median 466) before and 382–725 µs (median 415) after; `examples/bench/RowsTs.tsx` scrolled 3,000 pt down
+and back: 1,040 ops and 915 mount items both, its commits 5,298–6,112 µs (median 5,877) before and 5,266–6,180 µs
+(median 5,858) after.
+
+The home of an app's declared windows appears at once (`nsh-js` `window.rs`, 2026-12-04, macOS arm64, release, against
+`a935597e0`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
+node, unopened, in the app root as their home. It is a `modal` node with a dialog's default `animation` (`slide`), so
+the macOS host presented it over the main window, which never shows, with a slide of about 300 ms; its `onShow` came
+after it, and the test agent, waiting for the platform's animations to end, counted it in the launch. The home now
+appears at once (`animation: "none"`); the window the app declared already showed with its first frame, 22 ms after it
+opened. `examples/bench/jank/jank.py --runs 3`, two alternating sets of this change's binaries and the same tree
+without it (the first run of a set is a cold start):
+
+| | Startup (ms) | Scroll frame p95 (ms) | Gap p95 (ms) |
+|---|---:|---:|---:|
+| Before | 690, 703 (runs 673–727) | 1.43, 1.49 | 8.33 |
+| After | **412, 440** (runs 392–440) | 1.28, 1.37 | 8.33 |
+
+The jank app's first commit on macOS has one op more (463 → 464, the home's `animation`), the same 431 mount items;
+`examples/counter` keeps its 56 ops and 50 mount items.
+
+Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
+x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
+size, so every row of a column whose height changed missed its cache and was laid out from scratch. A scroll view
+changes its column's height in nearly every scrolled frame that makes a text, which it measures for real then (an
+estimate stood for it while it was culled): with 1,600 rows such a frame laid out about 1,450 rows again, all but a
+handful differing from their cached layouts in their parent's height alone. The key now leaves out the sides of the
+parent's size a node's style reads nothing against (`reads_parent`); the node is still laid out with all of it.
+`cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`, 320 × 480, three
+alternating runs of the two test binaries pinned to one core), µs a scrolled frame (20 points, 200 frames):
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a scroll view | 624.5–639.4 → 391.6–394.5 | 8,907.5–10,068.3 → 6,446.4–6,782.2 | 59,232.8–61,548.8 → 40,818.1–43,620.1 |
+| In a scroll view, a hint overlay in each row | 658.7–698.3 → 425.1–440.9 | 13,161.8–13,962.8 → 9,055.9–9,436.8 | 81,557.5–84,151.3 → 56,561.5–57,759.8 |
+
+First mounts and their mount items are unchanged (50,000 rows in a scroll view: 584.8–626.7 ms before, 571.5–602.5
+ms after, 520 items), as are `bench_large_document` (1.9 MB, culling on: 1,496.4–1,515.4 → 1,498.1–1,504.7 ms;
+off: 1,312.9–1,357.3 → 1,310.9–1,328.2 ms; the same items), `bench_row_relayout` (1.41–1.72 → 1.45–1.62 µs a
+commit) and the counter (`nsh test examples/counter/App.tsx --trace`, debug, three alternating runs: 56 ops, 50
+mount items and 15 nodes, the commit 567–711 µs before and 582–685 µs after). What a scrolled frame still costs in proportion to the rows is the column's own pass over them and the
+frames of the culled ones (`cull_frames_in`). `rows_keep_their_layouts_as_their_column_grows` keeps the layouts
+computed as a row grows from growing with the rows (105 for 100 rows and 405 for 400 before), and
+`layouts_follow_the_parent_sizes_their_percentages_read` keeps percentage heights, minimums, maximums and padding
+following the parent's size.
+
+Table edits in a RichEditor walk only their table (`rich_editor/view/controller.rs`, 2026-12-03, Apple Silicon,
+release, against `496a76b0e`): a table inside the edit range no longer forces the whole document to be walked.
+The changed top-level span is walked as before; table entries are spliced in document order from the tables the
+walk records, replacing the entries whose positions lay in the pre-edit span; inconsistent positions still
+walk the whole document, as does any multi-block change touching a table; only single top-level blocks edited
+in place take the table incremental path. In `cargo test -p nsh-base --release bench_table_sync -- --ignored --nocapture
+--test-threads=1` the timings are the first edit's `sync_blocks` call alone, not a complete UI round trip. In an
+80-section document (20 rounds, typing one character in one table), the edit walked 1,920 blocks and took
+88.616 µs before; it now walks 19 blocks and takes 4.920–5.902 µs in warm runs. Typing in an ordinary paragraph
+between the tables is the control: 1 block, 2.231–2.354 µs. When the whole document is one 128×8 table there is
+no unchanged top-level block to keep, so synchronization falls back before collecting the old subtree; measured
+alternately with a direct full walk, both walk 2,049 blocks and overlap within noise (`sync_blocks`
+80.066–89.206 µs, direct full walk 79.297–88.549 µs). The regression tests compare the positions, block and
+table trees, table holders, text order, atoms and next ids with a full walk after typing, splitting, deleting,
+inserting, removing and spanning tables, including boxed and nested tables and enough size-changing edits to
+flush the lazy position shifts.
+
+A long RichEditor document's window (`rich_editor/view/render.rs`, `doc_blocks`, 2026-12-02, Apple Silicon,
+against `96838c858`): past 300 top-level blocks the view mounts the blocks near the viewport, a window computed from
+every top-level block's last frame. It was computed again on every `layout_rev`, which every frame and text line of
+every block moves, a table's cells and their paragraphs included, so a scroll that mounted a few tables recomputed it
+for each of their cells. It now follows `doc_frames_rev`, which only top-level blocks' frames move.
+`examples/bench/RichEditorWideTables.tsx` (130 sections, about 1,200 blocks) on the web, headless Chrome, 40 wheel
+steps of 1,500 pt 16 ms apart, the web profile without stripping, three runs each:
+
+| Tables | Before: long tasks (total) | Before: frame gap p95 | After: long tasks (total) | After: frame gap p95 |
+|---|---:|---:|---:|---:|
+| `fullWidth` | 19–28 (1,159–1,664 ms) | 68–71 ms | 9–12 (526–711 ms) | 59–62 ms |
+| not `fullWidth` | 5–7 (321–441 ms) | 55–57 ms | 4–5 (241–314 ms) | 50–51 ms |
+
+Screenshots after the scroll settles, at five offsets with and without `fullWidth`, are identical before and after.
+On macOS (`nsh test --target macos --fps`, debug, scrolling the bench by 3,000 pt for 6 s, before and after
+alternated three times each), the js time of a commit that mounts new blocks went from 25–43 ms to 9–13 ms; the
+core's time per commit (21–54 ms) and the main thread's frames did not change. `examples/bench/jank/jank.py`, which
+has no RichEditor, measured the same before and after (startup 668–681 ms, scroll frame p95 4.1–4.6 ms).
+The first commit (`echo 'await app.wait(100)' | nsh test examples/bench/RichEditorWideTables.tsx --trace`, debug,
+three runs each): 201–225 ms (list js 52–57 ms) before, 158–189 ms (list js 19–21 ms) after, both 15,369 mount items
+and 975 nodes. `a_long_document_is_as_high_before_it_scrolls_as_after` keeps the window following the top-level
+frames as they are first measured, and `a_long_document_of_tables_mounts_the_blocks_scrolled_to` keeps it following
+the scroll.
+
+RichEditor scroll geometry and navigation (#3951, 2026-12-07, Linux x86-64, Ryzen 7 7800X3D, debug, against
+`b96c9d601`). The window takes top-level frames together after layout so estimates use frames from the same layout.
+`nsh test examples/bench/RichEditorLongDocument.tsx --trace` with a 3,000-point scroll, three alternating runs each,
+put the first commit at 185.7–192.8 → 199.0–199.4 ms and 7,912 → 7,913 mount items. The slowest commit after
+the first went from 26.5–27.7 to 22.9–23.0 ms. Those commits sent 1,983–1,993 mount items in total before the
+change and 1,986 after. The counter keeps its 50 mount items. `examples/bench/jank/jank.py --runs 3` under Xvfb
+passed before and after. Median startup was 377 → 365 ms, scroll frame p95 was 2.05 → 2.15 ms, and scroll gap p95
+was 17.12 → 17.09 ms.
+
+The review revision preserved mount counts against the first PR head (`ee02d06`) in three alternating runs of
+the same trace, with 7,913 mount items on the first commit and 1,986 in the rest. First commits were
+206.7–243.9 → 207.6–219.0 ms and the slowest later commits were 24.8–25.5 → 24.6–25.9 ms. Both Xvfb jank runs
+passed with 377 ms median startup. Scroll frame p95 was 2.20 → 2.23 ms and scroll gap p95 was 17.42 → 17.10 ms.
+
+Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
+macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
+again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated
+and rewatched the overlay and hint listener lists. The tree, kind, configuration, hint and visibility changes those
+states are built from now only set two O(1) flags; inserting, moving or releasing a large subtree never scans that
+subtree once per node. A commit that raised a flag runs one pass over the overlays: depths are precomputed once,
+the stable ordering puts outer overlays before inner ones, and the listener lists are rebuilt only when their inputs
+changed. Commits that raised neither flag skip both passes in O(1), and a count of shown overlays skips the placement
+pass when none are shown. `bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200
+commits that change nothing, tooltips twelve views deep):
+
+| Tooltips | Desktop before | Desktop after | Phone before | Phone after |
+|---:|---:|---:|---:|---:|
+| 250 | 13.191 µs | 0.239 µs | 11.726 µs | 0.241 µs |
+| 1,000 | 64.911 µs | 1.721 µs | 53.469 µs | 1.731 µs |
+| 2,000 | 141.652 µs | 4.032 µs | 129.513 µs | 3.896 µs |
+| 4,000 | 308.486 µs | 8.330 µs | 283.148 µs | 8.577 µs |
+
+`bench_overlay_tree_mount_and_move` (`core/tests.rs`, release, the best of five; one unrelated tooltip, rows six
+views deep, the move one commit reinserting every row under another parent):
+
+| Rows | Mount before | Mount after | Move before | Move after |
+|---:|---:|---:|---:|---:|
+| 2,000 | 8.382 ms | 8.432 ms | 1.221 ms | 1.290 ms |
+| 4,000 | 15.653 ms | 15.924 ms | 3.468 ms | 3.400 ms |
+
+`a_late_created_explicit_hint_anchor_starts_listening`, `an_off_tree_hint_sharing_an_anchor_takes_no_hover` and
+`hiding_the_last_anchored_overlay_clears_its_native_anchor` pin the listener, in-view and native-anchor cases.
+
+Strict fenced code blocks read in line fragments (`text_view/markdown/incremental.rs`, 2026-12-03, Apple Silicon,
+release, other Rust work on the machine): a strict top-level fenced code block reuses its completed, newline-
+terminated literal lines while it streams. The opening line is still parsed by markdown-rs once, so information
+and meta strings, character references, the `math` fence conversion and declarative language extensions are the
+general converter's. Tab-expanded indentation, byte-order marks, private preprocessing characters and anything
+but blank lines after the closer fall back to the general parser, as does every plugin. In three repeats of
+`cargo test --release -p nsh-base --lib bench_long_texts -- --ignored --nocapture --test-threads=1`,
+`one code block, 20,000 lines` read in parts without a plugin took 3.9, 3.8 and 4.6 ms after (80.2, 81.7 and
+81.4 ms before; medians 3.9 and 81.4 ms). One parse took 80.5, 75.0 and 90.9 ms after (78.4, 79.2 and 77.8 ms
+before), the same work within load noise. With a plugin the block still reads from its start: 82.0, 76.4 and
+87.7 ms after (80.1, 79.5 and 84.4 ms before). In three repeats of
+`cargo test --release -p nsh-base --lib bench_streaming -- --ignored --nocapture --test-threads=1`, the
+400-line code reply's kept parse was 9.2 / 0.019, 9.3 / 0.021 and 11.3 / 0.023 ms total over the stream /
+average of the last ten updates after (168.2 / 0.462, 158.4 / 0.355 and 166.3 / 0.366 ms before; medians
+9.3 / 0.021 and 166.3 / 0.366 ms). Reading both memos with it added nothing measurable: 9.2 / 0.019,
+9.3 / 0.021 and 11.4 / 0.023 ms. The probe that finds a large strict block behind blank lines skips blocks
+already closed before it: `short code, then 20,000 rows` reads in parts in 140.3 ms, the pure table's
+145.5 ms (one parse 10222.7 ms).
+
+Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
+release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
+with `|`, no other block after it, no `$` or private preprocessing characters, no plugins) is parsed in newline-
+aligned fragments of at most 128 rows and about 8 KB, each with the same header and delimiter and still by
+markdown-rs. Completed rows are reused while the table streams; anything outside the strict shape falls back to
+the general parser. In `cargo test --release -p nsh-base --lib bench_long_texts -- --ignored --nocapture
+--test-threads=1`, `one table, 20,000 rows` read in parts without a plugin went from 9918.5 ms to 157.4 ms
+(one parse was 9915.0 ms before and 10431.2 ms after, the same work within load noise). With a plugin the table
+still reads from its start, 9904.0 → 10611.7 ms, because plugins are shown the whole source and positions in it.
+Sections, typical replies, the list and the code block stayed within their run-to-run spread. In three repeats
+of `cargo test --release -p nsh-base --lib bench_streaming -- --ignored --nocapture --test-threads=1`, the
+400-row table's kept parse was 54.5 / 0.127, 51.8 / 0.125 and 54.8 / 0.154 ms total over the stream / average of
+the last ten updates (57.8 / 0.170 before); kept parse and both memos were 56.8 / 0.134, 54.1 / 0.131 and
+57.1 / 0.161 ms (60.3 / 0.182 before).
+
 Rust styles hashed by their values (`style.rs`, 2026-11-30, Linux x86_64, Ryzen 9 7950X, release, against
 `0a68d7456`): a Rust element's static styles lower once into the rules the core keeps by those styles
 (`Components::lowered`), but a style's hash took the value of only 9 of the 65 kinds (`PropertyValue::hash`): not
@@ -133,6 +577,43 @@ commits between the two bases); every mount item is the same:
 
 `positions_are_looked_at_once_per_parent_as_rows_mount` keeps the siblings looked at in step with the rows (80,200 and
 1,280,800 for 400 and 1,600 rows before, sixteen times).
+
+RichEditor inline node views kept across edits (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`5e4d55ba8` and from the change, headless `nsh test examples/bench/RichEditorNodeViews.tsx --trace`, six presses of
+`id:edit`): a textblock's spans were one `dynamic`, so every edit in the block made all its inline leaves again, and
+each app (JS) node view's element with them, though no tag changed. The spans are now an `each` keyed by a leaf's order
+among the block's leaves and its node (text runs are still made again: they are runs of one native text), and a kept
+leaf reads its offset from its row, so `getPos` and the node selection follow the move.
+
+| Per edit (300 inline tags) | Before | After |
+|---|---:|---:|
+| Mount items | 2,104 (300 Create, 300 Delete, 300 Remove, 600 Insert, 602 Frame, 1 Text, 1 Overflow) | 304 (302 Frame, 1 Text, 1 Overflow) |
+| Commit (debug) | 150–223 ms | 23–26 ms |
+| Node views made | 300 | 0 |
+
+The release build of `b36c783` measured 2,104 items and 1.2 ms a commit (T-12373). The 302 frames that remain are
+needed: inserting a character before the tags moves every one of them along the line. The first commit keeps its
+5,167 items and 1,814 nodes. `typing_before_inline_node_views_makes_none_again` counts the views a `NodeView` makes
+while typing before 40 tags (none).
+
+RichEditor edits walk only the blocks they change (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`a6bfa86fb` (#3826) and from the change, headless `nsh test examples/bench/RichEditor.tsx --trace` with its paragraph
+count set to 250, 1,000 and 4,000, eight presses of `id:edit`, the last four): every document change walked the whole
+block tree again, rebuilding each block's position, the position index and every textblock's entry, and the window
+looked up every top-level block's frame several times. The walk now covers the top-level blocks between the unchanged
+ones at the document's start and end; those after the change move by the size it added, in the position list (now a
+sorted vector) and their position, text and atom entries. A change with a table, or the first document, still walks
+everything. The window looks each frame up once and finds the selection's block by binary search.
+
+| Per edit (debug) | 250 before | 250 after | 1,000 before | 1,000 after | 4,000 before | 4,000 after |
+|---|---:|---:|---:|---:|---:|---:|
+| Timers and tasks | 387–545 µs | 120–140 µs | 1,779–2,344 µs | 226–329 µs | 3,995–5,641 µs | 499–694 µs |
+| List JS (commit) | 30–41 µs | 29–35 µs | 307–433 µs | 91–124 µs | 660–881 µs | 191–248 µs |
+
+Mount items stay at 3 per edit. What still grows with the document is cheap per block: finding the unchanged ends
+(pointer comparisons), moving the blocks after the edit (two hash updates each) and the window's one frame lookup per
+top-level block. `an_edit_walks_the_blocks_it_changed` counts the blocks an edit walks (at most 3 for typing, splitting
+and deleting in 250, 1,000 and 4,000 blocks) and checks the tree against a full walk after each edit.
 
 A long RichEditor document with tables (2026-11-21, Linux x86_64, Intel Core Ultra 7 270K Plus, debug, against
 `ca7b8fba3`): every block reports its frame in a layout event of its own, and each event went through all of the
@@ -267,11 +748,29 @@ either way (`fading_words_typeset_the_paragraph_only_for_new_words` keeps both).
 each arrival, fading or not: reading the Markdown again and one typesetting of the whole paragraph. Where a
 platform's cost of a fading frame grows with the paragraph, it is its drawing, not the engine.
 
+An edit of Markdown with link or footnote definitions (`text_view/markdown/incremental.rs`, 2026-12-01, Linux
+x86_64, Intel Core Ultra 7 270K Plus, release): a 40 KB document of sections that use `[docs]` and `[^a]`, with both
+definitions at its end, and four characters replaced near its start, middle and end. Before, any replacement in a
+text with definitions read the whole source again; now the reader keeps the source span of every top-level block,
+reads only the blocks around the change together with the document's definitions, and reuses the rest. It still
+reads the whole text when the change touches a definition, a heading's text or the order of footnote references.
+`cargo test --release -p nsh-base --lib bench_edit -- --ignored --nocapture`, mean ms of 30 runs:
+
+| Change | Whole source (before) | Around the change (after) |
+|---|---:|---:|
+| near the start | 7.29 | 0.13 |
+| in the middle | 7.17 | 0.17 |
+| near the end | 7.27 | 0.22 |
+
+The same 40 KB case in `examples/bench/MarkdownDefinitions.tsx` measured 6.7–8.5 ms a commit on macOS (nightly
+b36c783); the parse was most of it. `edits_of_texts_with_definitions` and `edits_parse_around_the_change` keep the
+blocks read in step with the change and the result equal to a whole read.
+
 Out-of-line rare attributes (`core/element/builder.rs`, 2026-11-18, macOS arm64, release `bench_components`
 and `size_of` on the same machine, `main` against the change): `Attrs` keeps its common
 fields inline and boxes eighteen rare ones (`src`, `drawing`, `element_ref`, `animated`, `bound`, `inset_*`,
 `projected_*`, `render`, `window`, the accessibility set) behind `Option<Box<RareAttrs>>`, allocated on first
-non-default write; `Expanded` boxes its `VirtualList`-only `ListConfig` the same way. `Attrs::PartialEq`,
+non-default write; `Expanded` boxes its `List`-only `ListConfig` the same way. `Attrs::PartialEq`,
 `Attrs::changes`, `slots::split` / `merged` and attribute application take a `rare.is_none()` fast path, and
 `None` equals an all-default box, so cleared rare fields do not keep a node unequal.
 
@@ -393,7 +892,7 @@ marks and cell marks are separate signals so a row selection does not wake every
 `examples/counter/App.tsx` is unchanged (57 / 10 ops, 51 / 7 mount items, 21 / 24 nodes). macOS window
 screenshots of the bench before and after are pixel-identical.
 
-Batched region cleanup (2026-11-15, macOS arm64, Apple M4 Pro, against `9efc3a2c`): three interleaved before / after
+Batched region cleanup (2026-11-15, macOS arm64, Apple M6 Pro, against `9efc3a2c`): three interleaved before / after
 pairs, a fresh headless CLI process per sample. Both builds use the workspace's development profile with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and incremental compilation disabled. The 200-paragraph reproduction is
 `nsh test examples/bench/RichEditorMount.tsx --trace`, with `await app.wait(150)` on standard input.
@@ -580,6 +1079,20 @@ commits with the same ops, mount items and nodes in each (56 down to 1 items, 37
 most), and every mount item of every step is the same; the presses' commits average
 1796 → 1101 µs.
 
+Streaming GFM table rows in OpenBitFun FlowChat (M4 Max, 60 Hz macOS window, 1440 × 900).
+The same release build of the 0.7.2 host ran the shared UI with a mock backend before and after the
+row cache. The transcript starts with two columns, then receives 110 rows at 45 ms intervals with
+stream smoothing enabled. Ranges are the final four one-second FPS samples during delivery.
+
+| Initial rows | FPS before | FPS after | Mean core time per commit before | After |
+|---|---:|---:|---:|---:|
+| 400 | 45–57 | 59–60 | 7.67–9.02 ms | 1.55–2.28 ms |
+| 800 | 22–26 | 59 | 21.56–22.00 ms | 2.61–2.76 ms |
+
+A separate `nsh test --target macos --release --trace --fps` run of the 800-row case recorded a
+median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
+contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
@@ -670,8 +1183,9 @@ text repeated. ms, one parse / in parts:
 A plugin costs about nothing next to the parse; until plugins were read in parts, a text read
 with one took the one-parse column. A text up to twice the part's size, and one read whole
 (definitions, plugins that turn a construct on or off, containers, MDX), is parsed once as before.
-A text the boundary cannot cross costs what one parse does: the table, list and code block are
-within noise. The table's own parse still grows with the square of its rows, inside `markdown-rs`.
+A text the boundary cannot cross costs what one parse does: the list and code block are within noise.
+Before strict pipe tables were read in row fragments (above), the table was too: its own parse grew with the
+square of its rows, inside `markdown-rs`.
 
 Terminal `TextView` tables (2026-11-08, Linux x86_64, debug hosts,
 `nsh test <entry> --target tui --trace`, against `71aeb06a`, seven alternating runs per version, medians):
@@ -844,6 +1358,22 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   interleaved runs): 105 → 17 ms a frame (RenderThread ~61 → ~16 ms); shadows alone 32 → 10 ms, blur alone 34 →
   12 ms, neither 6 ms. A blurred drawer sliding over them: 150 → 31 ms. Box shadows come from cached bitmaps
   (`Decor.drawCachedShadow`), backdrops are recorded at the size their blur needs (`Backdrop`).
+- Android, backdrops over a covered screen (Pixel 10 Pro, Android 17, packaged release, the gallery's Styles opened
+  from its index, three interleaved runs each, `gfxinfo` and `atrace`): its progressive blur's five backdrop layers each
+  recorded the index too (676 views) while the push showed it, though Styles' opaque screen covers it there, and the
+  RenderThread walked it again for each (`prepareTree` 112–146 ms in each of the push's first frames). Starting each
+  backdrop at the nearest group whose opaque background covers it (`Backdrop.coveredFrom`): `prepareTree` 4–7 ms, the
+  slowest frame of the open 300–357 → 88–116 ms, p90 150–250 → 53–69 ms. What remains is drawing the five blurs during
+  the push (`Drawing` ~12 ms a frame). The blurred card's pixels are unchanged.
+- Android, backdrops over animations (vivo V2454A, Android 17, packaged release; rows under two-layer edge blurs at the
+  top and bottom, two round glass buttons and a blurred dock, a canvas of 504 dots drawn again at 30 fps, `gfxinfo
+  framestats` medians over three interleaved runs of 10 s each): backdrops referring to the window's render nodes were
+  replayed and blurred again whenever the canvas drew, wherever it was. Recording into pictures, and again only after
+  something behind changed (`Backdrop.changed`): canvas outside the blurs 20.8 → 16.9 ms a frame (RenderThread 13.0 →
+  9.1 ms), a blur over another blur 25.3 → 18.0 ms (17.6 → 10.3 ms), rows scrolling under the blurs 17.4 → 9.6 ms (13.8
+  → 7.4 ms; the UI thread 0.55 → 1.8 ms drawing the pictures again; janky frames 3.5–9 % → 0.2–1.5 %), the canvas under
+  the blurs 23.2 → 20.4 ms (back on render nodes: a picture of it took ~3 ms), a WebView behind the dock 20.2 → 19.8 ms
+  (render nodes, unchanged).
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 
@@ -961,6 +1491,31 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   it replaced did (0.57ms).
   The native context records into a Rust list (`nsh-js` `canvas.rs`): the same 17 500 calls take ~1.0–1.1ms
   (~1.7ms in the former JS runtime, measured A/B), and 12 of them plus decoding one commit 21–22ms (61ms).
+- Retained SVG paths (`examples/bench/CanvasPaths.tsx`): QuickJS keeps the source of `Path2D(svg)` and parses it on
+  first use, sharing the cached geometry across recordings, so a path that is never drawn is never parsed. Apple M6
+  (macOS, arm64), dev profile, 2026-12-07, against `4d1f776` (main) and the earlier version of this change that parsed
+  in the constructor (eager). Three alternating runs per version; 25 presses per mode, first five discarded: `event js`
+  median / nearest-rank p95 of each version's 60 samples, in microseconds:
+
+  | SVG line segments | Event | main | eager | lazy (kept) |
+  |---|---|---|---|---|
+  | 4 | 64 strokes of one retained path | 542 / 682 | 235 / 259 | 245 / 279 |
+  | 128 | 64 strokes of one retained path | 5262.5 / 5649 | 271.5 / 374 | 268.5 / 329 |
+  | 4 | 64 paths constructed and stroked once each | 684 / 892 | 624 / 754 | 637 / 708 |
+  | 128 | 64 paths constructed and stroked once each | 5477 / 6610 | 5510.5 / 6792 | 5469.5 / 6974 |
+  | 4 | 256 paths constructed and replaced, without drawing | 572 / 620 | 1523 / 1673 | 608.5 / 660 |
+  | 128 | 256 paths constructed and replaced, without drawing | 602 / 667 | 20382 / 25078 | 650.5 / 669 |
+
+  Reusing an unchanged SVG-only path avoids parsing and allocating its geometry on each use (about 20× at 128
+  segments); constructing and drawing once costs the same; constructing without drawing stays within about 8% of main
+  (one small allocation per path), where parsing in the constructor was 34× slower. The event includes the JS
+  callback, recording and decoding, not native painting; every redraw submits the same 1 op / 1 mount item / 9 nodes,
+  and construction alone submits none. Composite paths still copy the cached geometry into a new path per drawing.
+  An earlier eager-parsing run on Linux x86_64 (2026-12-03) showed the same reuse gain and the construct-only
+  regression this lazy version removes. To reproduce, run `nsh test examples/bench/CanvasPaths.tsx --trace` with 25
+  presses of each of `id:reuse`, `id:fresh` and `id:construct` on standard input; discard each mode's first five
+  `event js` samples. Change `SEGMENTS` to 4 for the small path. Redirect the full trace, which prints every path
+  operation.
 - Canvas text on macOS (`cargo test --release -p nsh-platform-macos --lib bench_canvas_text -- --ignored --nocapture`,
   a 40 × 8 quote table of 320 `fillText`s painted into a 760 × 820 point bitmap at scale 2, Apple Silicon): with each
   canvas keeping its fonts and `CTLine`s (`canvas/lines.rs`), a paint with the same texts (a window being resized)
@@ -1081,6 +1636,16 @@ Not covered yet: the Rust app's startup (the #3365 probe, a Rust app whose windo
 opens it, timed 783 ms median after the fix against 962 ms before it on the same host, debug), and p99: the monitor's
 line gives each second's p50 / p95 / max, so the worst p95 and the max stand in for it.
 
+## Settled TextView lists in scrolling replies
+
+On macOS arm64, a 60 Hz release host scrolled into a completed reply with 350 formatted
+list items in an 80-turn transcript. With identical upward wheel input, two runs of each
+mode in the same binary gave peak frame processing of 34.3 / 36.7 ms with eager items
+and 5.5 / 4.0 ms with the runs deferred (now the default for settled lists of 96 items or more). Returning to the tail was measured separately.
+A 640 × 480 headless `nsh test --trace` of 350 numbered items reduced first-commit mount
+items from 5,979 to 910 and nodes from 1,757 to 237. The renderer and its selection
+behavior are described in [TextView](text-view.md).
+
 ## Views made over frames (all platforms)
 
 A list row bound in the overscan, or a long reply staged into a chat, used to make its whole subtree in one batch:
@@ -1092,7 +1657,9 @@ frame on macOS, mostly the Core Animation commit). The core now spreads them (`c
 - after each layout the waiting views that show (their frame meets the viewport of every scroll view and list around
   them) are made at once, down to their leaves; the rest come in later turns, nearest the viewport first, at most 32
   views or 4 ms a turn, and the engine asks for a display frame while some wait;
-- content culling's overscan keeps the same budget.
+- content culling's overscan keeps the same budget;
+- while the user scrolls, content culling and what counts as showing reach ahead the way the scroll moves, by its last
+  steps within a bound, so a fast scroll finds its content made (scrolls the core sends, and jumps, reach no further).
 
 Views not made yet are not in the platform's accessibility tree, as culled content is not: they are out of sight and
 come within a few frames. Selection and select-all read the core's nodes, not native views. Test drivers turn content
@@ -1144,6 +1711,14 @@ main thread, so the work is held by counts the backend's tests check on Xvfb, no
   no frame for it: a change that leaves the view's box as it was costs the drawing, the readback and the hash, not
   an upload and a shader frame. Each reader is listed once, however often its layer is sent (every uniform update
   sends it). Before, any change on the UI thread took every reader's backdrop again and gave it to its shader.
+- Telling whether a change on the UI thread draws behind a reader (`behind`) climbs both to where their branches
+  meet and compares the two children there, walking on from both toward the last child: as far as the nearer of the
+  other one and the end, whatever their places among their siblings. A reader already marked for the next painted
+  frame, or without a GPU device, is not looked at, so of a frame's changes behind it only the first is ordered.
+  Before, every change counted its own and every reader's place among its siblings at every level (`draw_path`, two
+  allocations): a header reading its backdrop over a list of 2,000 changing rows walked about two million siblings a
+  frame (row *i* counted the *i* rows before it), and now none (`ordering_a_change_walks_past_no_rows_before_it`).
+  `backdrop_ordering_cost` (ignored; `--release --ignored --nocapture`) times both orders over such a list.
 
 ## Continuous corners on Linux
 
@@ -1223,6 +1798,16 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   instead of resizing the canvas to each view and transferring it whole: ~0.1 ms a view (`drawShader`) instead of
   ~0.65 ms, and of ~1.6 ms with the screen effect, whose size the canvas took and gave back on every frame; the page
   without the screen effect ~0.3 ms of `shaderFrame` a frame instead of ~2 ms.
+- Switching to a dense screen with many new text styles (fonts and line heights) in one batch, 2026-12-06: the
+  reproduction app of issue #4661 (a sidebar and a list, then a schedule with ~34 new font and line height pairs),
+  headless Chromium at 1280×800 with the CPU slowed 4×, a trace of the switch and of the first mount, two interleaved
+  rounds of five runs (medians per round; layout counts are exact, times were taken on a loaded host). Text line
+  metrics are now measured once per batch, before the batch changes the page, instead of as each run is placed.
+  The switch: 261 → 171 `Layout`s, 9 → 2 of them over 50 dirty objects (a layout of much of the page),
+  `UpdateLayoutTree` 101 / 111 ms → 19 / 13 ms, longest task 512 / 574 ms → 316 / 246 ms. The first mount:
+  99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
+  213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
+  before and after).
 
 ## Linux startup memory budget
 
@@ -1260,6 +1845,57 @@ Priorities for further implementation, with before/after measurements on the sam
 
 Track first-frame and settled RSS, PSS, USS, process-tree memory where appropriate, image-cache costs and page
 identity. Keep fresh storage and equal dimensions across comparisons; retain launch ranges and rendering failures.
+
+## Idle collections after text-only commits
+
+The engine's idle cycle collection (`collect_if_idle`) runs only after commits that made or detached nodes
+(`Create`, `CreateText`, `Remove`): those are what leave node cycles holding native views. Commits that only set text,
+styles, props or listeners no longer schedule one; other garbage is left to QuickJS's own collections, which run as
+the heap grows. With a performance monitor, what the app holds is still read every 5 s without a collection.
+
+A macOS release app that updates a clock text once a second, sampled 30 s while idle (`sample`), before: the engine
+thread busy 8.4% of a core, 62% of it `Host::collect_garbage` and 28% `Host::heap_usage` (the monitor's reading after
+each collection), the app's own work about 7%. Debug CLI, headless, an app whose only change is a text set every second
+(`nsh test --trace`, 8 s after the first idle wait): 8 → 1 `gc:` lines (only the one after the first mount).
+`examples/counter`: unchanged, the mount's commit 56 ops / 50 mount items and one collection.
+
+CPU of the same app idle, debug CLI on an M-series Mac (QuickJS is built at `opt-level = 3` in debug too), `nsh test`
+with 25 s of steps minus the same with 1 s (`/usr/bin/time`, user + sys), two runs each: an app holding 200 000
+objects (2000 conversations of 100 messages) and setting a text every second 0.83 / 0.87% → 0.21 / 0.12% of a core;
+the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
+costs grows with what the app holds.
+
+## The engine's turn under a stream of messages
+
+The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
+the idle collection. It took every queued message first, so a stream that never let the queue empty (messages each
+handled more slowly than the next arrived) held the turn off for as long as it lasted: no timer ran, nothing was
+committed, and the ops JS queued (`Shared.ops`, each style change carrying its decoded style) grew with every message.
+The idle collection was skipped too: it was only asked when the queue was empty, though `IDLE_GC_LONGEST` promises one
+every 5 s to an engine that is never quiet.
+
+Seen in an embedding macOS app that forwards a WebSocket's frames through `HostChannel`. With its window covered for a
+while, App Nap slowed the engine thread enough that about 22 events a second, 7–17 ms each awake and 5–6 times that
+napped, outran it. The window stopped drawing and its footprint grew by about 13 MB a second, past 1.4 GB in a few
+minutes; `malloc_history` showed `Dom::push` growing a 268 MB `Vec<Op>` and 95,000 decoded styles alive. When the stream
+stopped, one turn applied them all, and the buffers along the commit path kept their size (blocks of 393, 213 and
+153 MB).
+
+The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
+A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
+them lasts longer than a frame, or the queue stays full past the longest wait.
+
+Debug build, headless (`tests/engine/host_channel.rs`), `work` events of 4–5 ms each sent about every millisecond:
+
+| | before | after |
+| --- | --- | --- |
+| a 10 ms timer's text committed in 600 ms of the stream | 0 | 30 (three runs) |
+| idle collections in 7 s of the stream, an app with nothing moving | 0 | 1, 5.0 s in |
+
+`examples/counter` with `nsh test --trace`, three runs each: unchanged, one commit of 56 ops / 50 mount items /
+15 nodes (330–660 µs before, 320–660 µs after) and one collection.
 
 ## The performance monitor (`nsh_engine::perf`)
 
@@ -1566,7 +2202,7 @@ monitor measures the real writer. Apply + draw excludes the monitor's formatting
 | Terminal Long list, 500 rows | 1.144 / 2.242 ms | 0.128 / 1.177 / 0.193 ms | 3,674 B / 959 Cells |
 | DataTable, 10,000 × 24 | 1.103 / 2.592 ms | 0.169 / 1.189 / 0.205 ms | 7,446 B / 1,052 Cells |
 
-Measured on Apple M4 Max, macOS 27.0.1, on the `tui-backend` branch after the terminal's surfaces, borders and
+Measured on Apple M6 Max, macOS 27.0.1, on the `tui-backend` branch after the terminal's surfaces, borders and
 focus bands, 240 frames each: both workloads pass the budget. Drawing each surface's fill, frame and marks raised
 the Long list's draw from 0.474 to 1.177 ms; the DataTable's fell from 1.765 to 1.189 ms.
 Tickets changing terminal rendering, input or layout
@@ -1599,7 +2235,7 @@ The reported incident was 10–45% CPU per orphan after a tmux terminal was kill
 Source inspection found crossterm's default Unix read loop retrying EOF/EIO without returning to the host's
 shutdown flag. The fix selects its bounded reader, checks terminal lifetime, and makes input/output cancellable.
 The macOS debug host suite passes, including the one-second signal, hangup and full-output shutdown checks.
-Measured on Apple M4 Max, macOS 27.0.1, revision 4799709f. Repeat the same command
+Measured on Apple M6 Max, macOS 27.0.1, revision 4799709f. Repeat the same command
 before and after future scheduler or transport changes; the CPU sample excludes startup and termination.
 
 ## TUI development startup
@@ -1612,7 +2248,9 @@ cargo test -p nsh-cli bench_dev_startup -- --ignored --nocapture
 
 The ignored benchmark runs the unchanged counter and gallery three times, splitting hot bundling,
 script/source-map assembly and QuickJS bytecode compilation. It checks that compilation produces bytecode;
-it reports timings rather than imposing a machine-dependent startup threshold.
+it reports timings rather than imposing a machine-dependent startup threshold. The hot update goes out once
+bundling and the script are done, before the bytecode compiles (`DevServer::publish_hot`), and a rebuild of
+the same script compares it instead of compiling; the benchmark prints both.
 
 Linux x86_64, debug, revision `889872685`, three runs after building the CLI and TUI host:
 
@@ -1716,10 +2354,28 @@ and this scenario moves nothing. CPU differs by −4.5 points between revisions,
 standard error of its own spread (3–37% within one run): this bench shows no CPU difference
 either way; paint and frame times are what it resolves.
 
+## Windows memory while minimized
+
+Measured on Windows 11 on 2026-12-08, release, 24 logical processors, NVIDIA GPU; `examples/tasks-rs` started without
+activation, 6 s after its first frame, then minimized (`SW_SHOWMINNOACTIVE`) and read 5 s later. Private working set
+is what Task Manager's Memory column shows; working set includes shared DLL pages.
+
+| Revision | Shown: private WS | Shown: WS | Minimized: private WS | Minimized: WS | Private bytes |
+| --- | --- | --- | --- | --- | --- |
+| Before | 14.6 MB | 58.0 MB | 14.5 MB | 61.0 MB | 58.4 MB |
+| `app::release_process_memory` | 14.6 MB | 58.0 MB | 0.4 MB | 1.3 MB | 57.3 MB |
+
+Restored, the window draws its frame at once and holds 13 MB until it touches more. An animating window (a canvas
+drawn every frame and 40 rows updated each second) resumes at the same CPU after a restore. About 36 MB of the private
+bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp64.dll`), which any Direct3D device
+brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
+examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
+
 ## Cross-platform baseline sampler (`bench.py`)
 
 `examples/gallery/tools/bench.py` measures fresh processes from outside, in one versioned format (`nsh-bench/1`,
-`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`) and `memory.py` (smaps by file):
+`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`), `android_perf.py` (per-page
+`gfxinfo` frames, `am start -W` and `meminfo` of the packaged gallery on an Android device) and `memory.py` (smaps by file):
 
 - `startup --runs 10`: one new process per run; `window_ms` is when the compositor maps a window of the process tree
   (Hyprland), never a test handshake. First presented frame and interactive are `null`: nothing outside the app
@@ -1731,3 +2387,43 @@ either way; paint and frame times are what it resolves.
 Every process runs in its own group and is killed with its descendants (SIGTERM, then SIGKILL) after each sample;
 timeouts, exits and leaked processes stay in the samples and the summary counts them apart. Tests:
 `python3 examples/gallery/tools/bench_test.py`. Compare optimizations with alternating A/B runs on the same machine.
+
+## macOS runtime size
+
+`nsh-macos-app`, stripped (`strip -o`), arm64. Measured on a Mac mini with the repo's release profile (fat LTO, one
+codegen unit) against `bcb84f154`, so before and after differ only by the change; the shipped runner is built
+differently (below). "Code" is `__text`, attributed by crate from `nm -n` sizes and `c++filt` (Rust v0 names).
+
+| Build | Before | After | Change | Code before → after |
+| --- | --- | --- | --- | --- |
+| Default features | 44.86 MB | 43.50 MB | −1.35 MB (−3.0%) | 32.78 → 31.48 MB |
+| `--no-default-features --features js,svg` | 25.38 MB | 24.59 MB | −0.79 MB (−3.1%) | 19.40 → 18.63 MB |
+
+Where the code went: `nsh_base` −553 KB and `nsh_core` −180 KB (one copy each of `Owner::run`, `create_root`,
+`batch` and `untracked` instead of one per closure); `naga` −206 KB, `usvg` −91 KB, `rustls` −79 KB, `tiny_skia`
+−42 KB and the image decoders −68 KB (`opt-level = "s"`); `curve25519_dalek` and its siblings exist once
+(ed25519-dalek 3 only).
+
+What is left, by crate, with default features: `nsh_core` 7.2 MB (`element` 4.5 MB: closures made per component and
+inlined into their reactive wrappers, `reactive::erased` ×1496 and `Compute::run` ×1084 about 1 MB each), `nsh_base`
+5.6 MB (`rich_editor` 1.8 MB, `editor` 0.7 MB, `text_view` 0.5 MB, `plot` 0.4 MB), `core`/`alloc`/`std`/`hashbrown`
+4.3 MB, the JS engine and its standard library 2.9 MB, `naga` and `wgpu` 1.6 MB. Outside `__text`: `__eh_frame`
+2.9 MB and `__gcc_except_tab` 1.5 MB (unwinding is kept: the JS bridge catches panics), `__const` 4.4 MB.
+
+The shipped runner differs from these builds: `cargo xtask dist` builds it without LTO and with 16 codegen units, so
+`nsh package` can link it again from its link kit with only what an app imports (#1644). The nightly `b36c783` runner
+is 53.72 MB (`__text` 37.5 MB, `__eh_frame` 4.8 MB): the fat-LTO build of a nearby commit (`bcb84f154`, above) is 8.9 MB smaller, but
+leaves no per-crate objects for the kit.
+
+That last part does not hold on macOS: the kit of a fat-LTO runner (one codegen unit) is the one object LTO makes, and
+ld64 drops a part an app does not import from it as from per-crate objects, since each function is an atom of its own
+(`.subsections_via_symbols`). `cargo xtask dist` now builds the macOS arm64 runner that way. Measured on a Mac mini
+against `ffedff7ab`, stripped: the runner with every part 53.33 → 43.54 MB (−18.4%), relinked with the core only (what
+`examples/counter` imports) 31.81 → 27.26 MB (−14.3%); the kit 187 → 75 MB; relinking takes about a second either way.
+The relinked fat-LTO runner starts and runs a packaged app. Linux and Windows still build theirs without LTO.
+
+`examples/counter`, packaged by the nightly `b36c783` CLI (`nsh package --target macos`, built from source with the
+features the app imports, no link kit installed): 31.05 MB stripped, `__text` 22.2 MB. The editor, plots, shaders and
+math are gone; `nsh_core` (5.7 MB), `nsh_base` (2.1 MB), the JS engine (2.4 MB) and fonts/shaping/SVG stay, and so do
+`html5ever` (0.14 MB) and `markdown` (0.17 MB), although `TextView` itself is not linked: they are not optional
+dependencies of `nsh-base`, and a path outside the gated parts still reaches them (not traced yet).

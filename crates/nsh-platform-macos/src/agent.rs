@@ -50,13 +50,13 @@ const GESTURE_STEP: f64 = 20.0;
 /// as its next click (the window server's own distance is not public).
 const CLICK_DISTANCE: f64 = 4.0;
 
-/// A left button press: where, when (seconds since the system started)
-/// and its click count.
+/// A left button press in window coordinates and its click count.
 #[derive(Clone, Copy)]
 struct Click {
-    x: f64,
-    y: f64,
-    time: f64,
+    window: isize,
+    at: NSPoint,
+    /// Moved forward by each automatic settle since the press.
+    time: Instant,
     count: isize,
 }
 
@@ -87,22 +87,26 @@ impl MacNative {
     /// tell double and triple clicks by it. A press close to the last one
     /// within the system's double-click interval is its next click, as the
     /// window server counts them (on and on, not back to 1 after 3).
-    fn click_count(&self, x: f64, y: f64) -> isize {
-        let now = synth::timestamp();
+    fn click_count(&self, window: &NSWindow, x: f64, y: f64) -> isize {
+        let (window, at) = crate::popup::window_at(window, synth::to_window(window, x, y));
+        let window = window.windowNumber();
+        let interval = Duration::from_secs_f64(NSEvent::doubleClickInterval());
+        let now = Instant::now();
         let mut last = self.last_click.lock().unwrap_or_else(|e| e.into_inner());
         let count = match *last {
             Some(last)
-                if now - last.time <= NSEvent::doubleClickInterval()
-                    && (x - last.x).abs() <= CLICK_DISTANCE
-                    && (y - last.y).abs() <= CLICK_DISTANCE =>
+                if window == last.window
+                    && now - last.time <= interval
+                    && (at.x - last.at.x).abs() <= CLICK_DISTANCE
+                    && (at.y - last.at.y).abs() <= CLICK_DISTANCE =>
             {
                 last.count + 1
             }
             _ => 1,
         };
         *last = Some(Click {
-            x,
-            y,
+            window,
+            at,
             time: now,
             count,
         });
@@ -233,11 +237,11 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
     };
     match kind {
         NSEventType::LeftMouseDown => {
-            let focused = window
+            let focused = crate::popup::focus_window(window)
                 .firstResponder()
                 .is_some_and(|f| std::ptr::eq(Retained::as_ptr(&f).cast(), Retained::as_ptr(&web)));
             if !focused {
-                window.makeFirstResponder(Some(&web));
+                crate::popup::make_first_responder(window, Some(&web));
             }
             web.mouseDown(&event);
         }
@@ -299,9 +303,14 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     if ns.isHiddenOrHasHiddenAncestor() {
         return None;
     }
-    // Window coordinates (from the bottom left), as the content view's are.
-    let rect = ns.convertRect_toView(rect, None);
-    let height = window.contentView()?.frame().size.height;
+    // Window coordinates (from the bottom left), as the content view's are;
+    // a view of an overlay's panel, in its window's ([`crate::popup`]).
+    let mut rect = ns.convertRect_toView(rect, None);
+    let owner = crate::popup::key_window(window.clone());
+    if owner != window {
+        rect = owner.convertRectFromScreen(window.convertRectToScreen(rect));
+    }
+    let height = owner.contentView()?.frame().size.height;
     Some(Bounds::new(
         point(
             Points(rect.origin.x as f32),
@@ -395,11 +404,18 @@ impl Native for MacNative {
         .unwrap_or(Size::new(Points(0.0), Points(0.0)))
     }
 
+    fn did_settle(&self, elapsed: Duration) {
+        let mut last = self.last_click.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = last.as_mut() {
+            last.time += elapsed;
+        }
+    }
+
     fn press(&self, at: Point<Points>) {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
         self.on_target(|_, window| {
-            let clicks = self.click_count(x, y);
+            let clicks = self.click_count(window, x, y);
             // A real pointer arrives before it presses (hover state).
             synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
             mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
@@ -411,7 +427,7 @@ impl Native for MacNative {
         self.activate();
         let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
         let clicks = self.on_target(|_, window| {
-            let clicks = self.click_count(x, y);
+            let clicks = self.click_count(window, x, y);
             synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
             mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
             clicks
@@ -459,7 +475,7 @@ impl Native for MacNative {
         let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
         let clicks = self
             .on_target(move |_, window| {
-                let clicks = self.click_count(x, y);
+                let clicks = self.click_count(window, x, y);
                 synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
                 mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
                 clicks
@@ -533,6 +549,13 @@ impl Native for MacNative {
             .unwrap_or_else(|| Err("the window is gone".to_owned()))
     }
 
+    fn system_menu_open(&self) -> bool {
+        // An input's edit menu (`Command::OpenEditMenu`): an `NSMenu` the
+        // app's model does not hold.
+        self.on_main(|_, _| crate::edit_menu::is_open())
+            .unwrap_or(false)
+    }
+
     fn close_menu(&self) -> Result<(), String> {
         self.on_main(|_, _| crate::chrome::close_open_menu())
             .unwrap_or_else(|| Err("the window is gone".to_owned()))
@@ -568,7 +591,6 @@ impl Native for MacNative {
     }
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
-        let (x, y) = (at.x.0, at.y.0);
         let target = self.target();
         let dropped = self.on_target(move |surface, _| {
             let root = (target != ROOT_ID)
@@ -579,13 +601,14 @@ impl Native for MacNative {
             // is picked again where the pointer is (a hover in this window
             // included), not in the main window.
             let pointer = crate::input::enter(surface, root);
-            let dropped = crate::file_drop::drop_uris(surface, x, y, uris);
+            let dropped = crate::file_drop::drop_test_urls(surface, at, uris);
             crate::input::enter(surface, pointer);
             dropped
         });
         match dropped {
-            Some(true) => Ok(()),
-            Some(false) => Err("no view there listens to `onFileDrop`".into()),
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => Err("no view there listens to `onFileDrop`".into()),
+            Some(Err(error)) => Err(error),
             None => Err("the window is gone".into()),
         }
     }
@@ -640,15 +663,20 @@ impl Native for MacNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // Escape, as a user goes back: in a focused field it only leaves
-        // it, so then once more.
+        // Escape, as a user goes back: in a focused field of a window without
+        // `closeOnEscape`, the first Escape only leaves the field, so send a
+        // second one if—and only if—the first actually ended editing (not when
+        // IME composition or a key binding consumed Escape and kept focus).
         self.on_key(|surface, window| {
             // The field of the window the keys go to: the input's window is
             // where the pointer last was (a hover elsewhere included).
-            if crate::text_input::editing_in(&crate::input::root_in(surface, window)) {
+            let root = crate::input::root_in(surface, window);
+            let blur_only = crate::text_input::editing_in(&root)
+                && !crate::window::closes_on_escape(surface, &root);
+            synth::key(surface, window, "Escape");
+            if blur_only && !crate::text_input::editing_in(&root) {
                 synth::key(surface, window, "Escape");
             }
-            synth::key(surface, window, "Escape");
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
@@ -727,6 +755,10 @@ impl Native for MacNative {
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
+        // As with the main window: the window server shows a commit a
+        // frame or two after it is made.
+        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
+        std::thread::sleep(PRESENT);
         self.on_main(move |surface, _| {
             let window =
                 crate::window::window_of(surface, window).ok_or("no such window is open")?;

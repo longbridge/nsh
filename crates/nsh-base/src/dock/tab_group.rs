@@ -119,8 +119,11 @@ fn bar_part(
         let value = value.get()?;
         let part = render.render(value.panel.to_string(), value);
         Some(match grow {
-            // No narrower than what it draws: the tabs scroll first.
-            true => part.flex_1(),
+            // From what it draws, it grows into the room the tabs leave
+            // and never shrinks below it: the tabs scroll first. Not
+            // `flex-1`, whose zero basis lets it collapse to nothing
+            // and its content draw over the tabs.
+            true => part.flex_grow(1.0).flex_shrink_0(),
             false => part,
         })
     })
@@ -129,13 +132,15 @@ fn bar_part(
 /// The tabs of a tab bar: `tabs` in a row in a horizontal scroll view, so
 /// tabs that do not fit scroll instead of running past the bar's end. The
 /// scroll view is as wide as its tabs and shrinks to the room the bar
-/// leaves it.
-pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
+/// leaves it. Its laid-out width goes to `width`, for the displayed tab
+/// to come back into view when the bar narrows.
+pub(crate) fn tab_strip(width: Signal<Option<Points>>, tabs: impl IntoElement) -> AnyElement {
     scroll()
         .horizontal()
         .scrollbar(false)
         .flex_shrink(1.0)
         .min_w(px(0.0))
+        .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
         .child(view().flex_row().child(tabs))
         .into_element()
 }
@@ -161,6 +166,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
     };
     a.register(refs.clone());
     let tab_refs = refs.tabs.clone();
+    let strip = signal(None::<Points>);
     let content = refs.content.expect("a group's content");
     view()
         .flex_1()
@@ -176,18 +182,21 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                 .app_class(a.props.tab_bar_class)
                 .inline_style(a.props.tab_bar_style)
                 .child(prefix(a, group))
-                .child(tab_strip(each(
-                    move || tabs.get(),
-                    |panel: &PanelId| panel.clone(),
-                    move |panel, _| {
-                        let id = panel.get_untracked();
-                        let value = {
-                            let id = id.clone();
-                            computed(move || tab_value(a, &id))
-                        };
-                        tab(a, id, Some(node), value, content, tab_refs.clone())
-                    },
-                )))
+                .child(tab_strip(
+                    strip,
+                    each(
+                        move || tabs.get(),
+                        |panel: &PanelId| panel.clone(),
+                        move |panel, _| {
+                            let id = panel.get_untracked();
+                            let value = {
+                                let id = id.clone();
+                                computed(move || tab_value(a, &id))
+                            };
+                            tab(a, id, Some(node), value, content, tab_refs.clone(), strip)
+                        },
+                    ),
+                ))
                 .child(toolbar(a, group)),
         )
         .child(
@@ -419,6 +428,7 @@ pub(crate) fn tab(
     value: Memo<Option<DockTab>>,
     content: ElementRef,
     tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+    strip: Signal<Option<Points>>,
 ) -> View {
     let me = element_ref();
     tabs.borrow_mut().push((panel.clone(), me));
@@ -446,9 +456,17 @@ pub(crate) fn tab(
     let selected = move || value.with(|v| v.as_ref().is_some_and(|v| v.active));
     // The tab that becomes the displayed one (a press in another group,
     // the ref's `selectPanel`, a panel added) comes into view in its bar's
-    // scroll view, by as little as shows it.
+    // scroll view, by as little as shows it; and again when that scroll
+    // view changes width, so a bar that narrows keeps it in view (#4713).
+    // A bar that widens leaves the strip where it is: the user may have
+    // scrolled it.
+    let last = Cell::new((false, None::<Points>));
     effect(move || {
-        if selected() {
+        let width = strip.get();
+        let now = selected();
+        let (was, before) = last.replace((now, width));
+        let narrowed = matches!((before, width), (Some(b), Some(w)) if w < b);
+        if now && (!was || narrowed || before.is_none()) {
             me.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
         }
     });
@@ -741,7 +759,9 @@ impl AreaCx {
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
         {
-            return self.resolve_bar(drag, zone, at);
+            return self
+                .resolve_bar(drag, zone, at)
+                .filter(|t| !self.is_own_slot(drag, t));
         }
         if !self.droppable() {
             return None;
@@ -766,6 +786,19 @@ impl AreaCx {
                 line: None,
             })
         })
+    }
+
+    /// Whether `target` is the slot `drag`'s panel already holds: a drop
+    /// there moves nothing, so it shows no insertion line (as the source
+    /// group's own content shows no indicator) and drops nothing.
+    fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
+        target.side.is_none()
+            && self.area.with(|area| {
+                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
+                    && area.group(target.group).is_some_and(|g| {
+                        g.panels.iter().position(|p| *p == drag.panel) == target.index
+                    })
+            })
     }
 
     /// Over a tab bar: the slot the pointer is at. The compact strip lists

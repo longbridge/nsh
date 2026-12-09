@@ -279,6 +279,107 @@ fn a_tables_grid_takes_the_apps_frame() {
     );
 }
 
+#[component]
+fn GrowingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let phase = signal(0);
+    view().flex_col()
+        .child(text("Update").on_press(move || phase.update(|p| *p += 1)))
+        .child(text_view().options(MarkdownOptions { streaming: true, ..Default::default() })
+            .markdown(move || {
+                let markdown = match phase.get() {
+                    0 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n",
+                    1 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Second |",
+                    2 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Changed |",
+                    3 => "| Key |\n| --- |\n| Narrow |",
+                    _ => "Following paragraph",
+                };
+                Some(SharedString::from(markdown))
+            }))
+}
+
+#[test]
+fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingTable>(),
+    ))
+    .unwrap();
+    app.wait_for("Retained").unwrap();
+    let id = app.screen().id("Retained").unwrap();
+    for text in ["Second", "Changed"] {
+        app.press("Update").unwrap();
+        app.wait_for(text).unwrap();
+        assert_eq!(app.screen().id("Retained").unwrap(), id);
+    }
+    app.press("Update").unwrap();
+    app.wait_for("Narrow").unwrap();
+    assert!(!app.shows("Retained"));
+    assert!(!app.shows("Changed"));
+    app.press("Update").unwrap();
+    app.wait_for("Following paragraph").unwrap();
+    assert!(!app.shows("Narrow"));
+}
+
+/// A Rust block streaming in, 20 lines a press, with an action.
+#[component]
+fn GrowingCode() -> impl IntoElement {
+    use nsh_base::text_view::{MarkdownOptions, TextViewCodeAction, TextViewCodeActionEvent};
+    let lines = signal(300usize);
+    let exported = signal(String::new());
+    view()
+        .flex_col()
+        .child(text("More").on_press(move || lines.update(|n| *n += 20)))
+        .child(text(move || format!("Exported {}", exported.get())))
+        .child(
+            text_view()
+                .options(MarkdownOptions {
+                    streaming: true,
+                    ..Default::default()
+                })
+                .code_block_actions(vec![TextViewCodeAction::new("export").with_label("Export")])
+                .on_code_block_action(move |e: &TextViewCodeActionEvent| {
+                    let last = e
+                        .code
+                        .code
+                        .lines()
+                        .next_back()
+                        .unwrap_or_default()
+                        .to_owned();
+                    exported.set(format!("{} lines, {last}", e.code.code.lines().count()));
+                })
+                .markdown(move || {
+                    let mut markdown = String::from("```rust\n");
+                    for n in 0..lines.get() {
+                        markdown.push_str(&format!("let value_{n} = {n};\n"));
+                    }
+                    Some(SharedString::from(markdown))
+                }),
+        )
+}
+
+/// A streamed code block shows every line as it grows (its settled lines'
+/// spans kept, the last ones made again), and its actions get the block as
+/// it is when pressed, not as it was when they were made.
+#[test]
+fn a_streamed_code_block_hands_its_actions_its_latest_code() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingCode>(),
+    ))
+    .unwrap();
+    app.wait_for("text:/value_299 = 299;/").unwrap();
+    for lines in [320, 340] {
+        app.press("More").unwrap();
+        let last = lines - 1;
+        app.wait_for(&format!("text:/value_{last} = {last};/"))
+            .unwrap();
+        app.press("label:Export >> nth=0").unwrap();
+        app.wait_for(&format!(
+            "Exported {lines} lines, let value_{last} = {last};"
+        ))
+        .unwrap();
+    }
+}
+
 /// A paragraph with two links, and a stop after it; what the links
 /// reported and where the focus came, on screen.
 #[component]
@@ -840,6 +941,89 @@ mod streaming {
         if let Ok(path) = std::env::var("NSH_BENCH_ITEMS") {
             std::fs::write(path, counts).unwrap();
         }
+    }
+
+    thread_local! {
+        /// Ordered Markdown snapshots stepped through by [`Stepped`].
+        static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Advances to the next Markdown snapshot in [`STEPS`] on each press.
+    #[component]
+    fn Stepped() -> impl IntoElement {
+        let step = signal(0usize);
+        view()
+            .flex_1()
+            .on_press(move || step.update(|n| *n += 1))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let i = step.get();
+                        STEPS.with_borrow(|steps| steps.get(i).cloned().map(SharedString::from))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    }),
+            )
+    }
+
+    fn run_steps(snapshots: Vec<String>) -> Vec<usize> {
+        let count = snapshots.len();
+        STEPS.set(snapshots);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root_with::<Stepped>(|| ()));
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        let mut items = Vec::with_capacity(count.saturating_sub(1));
+        for _ in 1..count {
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            let batch = core.commit();
+            items.push(batch.map_or(0, |b| b.items.len()));
+        }
+        items
+    }
+
+    #[test]
+    fn streaming_updates_keep_settled_blocks_mounted() {
+        let prefix = |sections: usize| {
+            let block = "## Heading\n\nParagraph text.\n\n- item one\n- item two\n\n```rust\nlet x = 1;\n```\n\n> A quote.\n\n---\n\n";
+            block.repeat(sections)
+        };
+        let snapshots = |sections: usize| {
+            let base = prefix(sections);
+            vec![
+                format!("{base}Tail paragraph"),
+                format!("{base}Tail paragraph with more words"),
+                format!("{base}Tail paragraph with more words\n\n| Col A | Col B |\n"),
+                format!(
+                    "{base}Tail paragraph with more words\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n"
+                ),
+            ]
+        };
+
+        // Both documents exceed the viewport height so the root emits the same
+        // single overflow update alongside the tail's mount items.
+        let medium = run_steps(snapshots(3));
+        let long = run_steps(snapshots(12));
+        // Settled blocks before the tail keep their rows and emit zero mount
+        // items regardless of how many blocks precede the update.
+        assert_eq!(medium, long);
+        assert!(
+            medium.iter().all(|&n| n > 0),
+            "each step updates the tail: {medium:?}"
+        );
     }
 }
 
@@ -1444,6 +1628,266 @@ fn KitchenSinkSelectable() -> impl IntoElement {
         .child(text(move || format!("Html: {}", html.get())))
 }
 
+#[component]
+fn DeferredOrderedList() -> impl IntoElement {
+    let markdown = (0..240)
+        .map(|i| {
+            if i == 55 {
+                format!("{}. [Entry {i}](https://example.com)", i + 7)
+            } else {
+                format!("{}. **Entry {i}**", i + 7)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A prop the rows read: flipping it renders every row again.
+    let bars = signal(true);
+    view()
+        .size_full()
+        .child(
+            text("Render again")
+                .label("Render again")
+                .on_press(move || bars.update(|b| *b = !*b)),
+        )
+        .child(
+            scroll().flex_1().test_id("history").child(
+                text_view()
+                    .markdown(markdown)
+                    .table_scrollbar(bars)
+                    .selectable(true),
+            ),
+        )
+}
+
+const BREAK_LIST_ITEMS: usize = 128;
+const BREAK_LIST_ITEM: usize = 100;
+const BREAK_LIST_START: u32 = 7;
+
+fn break_list_document(ordered: bool) -> nsh_base::text_view::Document {
+    use nsh_base::text_view::{Block, Document, Inline, ListItem};
+
+    let items = (0..BREAK_LIST_ITEMS)
+        .map(|i| {
+            let content = if i == BREAK_LIST_ITEM {
+                vec![
+                    Inline::text(format!("alpha {i}")),
+                    Inline::Break,
+                    Inline::text(format!("beta {i}")),
+                ]
+            } else {
+                vec![Inline::text(format!("entry {i}"))]
+            };
+            ListItem::new(vec![Block::paragraph(content)])
+        })
+        .collect();
+    Document::new(vec![Block::List {
+        ordered,
+        start: BREAK_LIST_START,
+        loose: false,
+        items,
+    }])
+}
+
+fn break_list_copy(ordered: bool) -> String {
+    (0..BREAK_LIST_ITEMS)
+        .map(|i| {
+            let marker = if ordered {
+                format!("{}.", BREAK_LIST_START + i as u32)
+            } else {
+                "•".to_owned()
+            };
+            let text = if i == BREAK_LIST_ITEM {
+                format!("alpha {i}\nbeta {i}")
+            } else {
+                format!("entry {i}")
+            };
+            format!("{marker} {text}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn break_list_app(ordered: bool, full_rows: bool) -> AnyElement {
+    let area = element_ref();
+    let mut content = text_view()
+        .document(break_list_document(ordered))
+        .selectable(true);
+    if full_rows {
+        // Any non-default classes disable the deferred representation; this
+        // one does not change what selection copies.
+        content = content.classes(TextViewClasses {
+            paragraph: Some("text-left".into()),
+            ..Default::default()
+        });
+    }
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text("Select all")
+                .label("Select all")
+                .on_press(move || area.select_all()),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        drop(set_clipboard_text(e.text.to_string()));
+                    })
+                    .child(content),
+            ),
+        )
+        .into_element()
+}
+
+#[component]
+fn DeferredOrderedBreakList() -> impl IntoElement {
+    break_list_app(true, false)
+}
+
+#[component]
+fn FullOrderedBreakList() -> impl IntoElement {
+    break_list_app(true, true)
+}
+
+#[component]
+fn DeferredUnorderedBreakList() -> impl IntoElement {
+    break_list_app(false, false)
+}
+
+#[component]
+fn FullUnorderedBreakList() -> impl IntoElement {
+    break_list_app(false, true)
+}
+
+fn copied_break_list<C: nsh_core::element::Component>(ordered: bool, deferred: bool) -> String
+where
+    C::Props: Default,
+{
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<C>());
+    config.viewport = Size::new(px(500.0), px(350.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("entry 0").unwrap();
+    // A run before the hard break is still deferred: its marker is embedded
+    // in the item's single text rather than mounted as a row's marker text.
+    let embedded = if ordered {
+        format!("{}. entry 60", BREAK_LIST_START + 60)
+    } else {
+        "• entry 60".to_owned()
+    };
+    if deferred {
+        assert!(
+            app.screen().texts().iter().any(|t| t == &embedded),
+            "no deferred run text {embedded:?}; texts: {:?}",
+            app.screen().texts()
+        );
+    }
+    app.press("Select all").unwrap();
+    app.screen()
+        .clipboard()
+        .expect("selecting all writes the copy text")
+        .to_owned()
+}
+
+fn deferred_break_list_copy_matches_full_rows<CDeferred, CFull>(ordered: bool)
+where
+    CDeferred: nsh_core::element::Component,
+    CDeferred::Props: Default,
+    CFull: nsh_core::element::Component,
+    CFull::Props: Default,
+{
+    let expected = break_list_copy(ordered);
+    let full = copied_break_list::<CFull>(ordered, false);
+    assert_eq!(full, expected, "full rows copy");
+    let deferred = copied_break_list::<CDeferred>(ordered, true);
+    assert_eq!(deferred, full, "deferred and full copies differ");
+    assert_eq!(deferred, expected, "deferred copy");
+}
+
+#[test]
+fn deferred_ordered_list_with_a_hard_break_copies_like_full_rows() {
+    deferred_break_list_copy_matches_full_rows::<DeferredOrderedBreakList, FullOrderedBreakList>(
+        true,
+    );
+}
+
+#[test]
+fn deferred_unordered_list_with_a_hard_break_copies_like_full_rows() {
+    deferred_break_list_copy_matches_full_rows::<DeferredUnorderedBreakList, FullUnorderedBreakList>(
+        false,
+    );
+}
+
+#[component]
+fn ShortList() -> impl IntoElement {
+    let markdown = (0..95)
+        .map(|i| format!("{}. Entry {i}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll()
+        .size_full()
+        .child(text_view().markdown(markdown).selectable(true))
+}
+
+#[test]
+fn deferred_list_keeps_every_selectable_line_and_materializes_its_original_number() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<DeferredOrderedList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let mut copy_lines = Vec::new();
+    let mut pending_marker: Option<&str> = None;
+    for t in &texts {
+        if t.selectable == Some(false) {
+            pending_marker = Some(t.text.trim());
+            continue;
+        }
+        let marker = pending_marker.take();
+        for line in t.text.lines() {
+            if let Some(m) = marker {
+                copy_lines.push(format!("{m} {line}"));
+            } else {
+                copy_lines.push(line.to_owned());
+            }
+        }
+    }
+    let expected: Vec<String> = (0..240).map(|i| format!("{}. Entry {i}", i + 7)).collect();
+    assert_eq!(copy_lines, expected);
+    let marker_count = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert!(
+        marker_count > 0 && marker_count < 120,
+        "{marker_count} markers mounted"
+    );
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredOrderedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1").unwrap();
+    assert!(!app.shows("127."));
+    app.scroll("id:history", px(3450.)).unwrap();
+    app.wait_for("127.").unwrap();
+    assert!(app.shows("Entry 120"));
+    // A render of the rows again keeps the runs a scroll brought in.
+    app.press("label:Render again").unwrap();
+    app.settle();
+    assert!(app.shows("127."), "a shown run went back to its text");
+}
+
+#[test]
+fn a_list_under_the_threshold_mounts_every_row() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<ShortList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let markers = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert_eq!(markers, 95, "every item has its own marker row");
+}
+
 /// A text under a batch's selectable view: its content, its `userSelect`
 /// and its top in the view's points.
 struct AreaText {
@@ -1474,6 +1918,11 @@ fn selectable_area_texts(items: &[MountItem]) -> Vec<AreaText> {
                 match before.and_then(|b| kids.iter().position(|&id| id == b)) {
                     Some(at) => kids.insert(at, *child),
                     None => kids.push(*child),
+                }
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                for siblings in children.values_mut() {
+                    siblings.retain(|child| child != id);
                 }
             }
             MountItem::ViewProps { id, props } if props.selectable_view => area = Some(*id),
@@ -2262,4 +2711,410 @@ fn no_items_leave_a_links_right_click_to_the_platform() {
     app.wait_for("the guide").unwrap();
     app.right_click("the guide").unwrap();
     assert!(app.menu().is_none());
+}
+
+#[component]
+fn DeferredMixedList() -> impl IntoElement {
+    let markdown = (0..350)
+        .map(|i| {
+            if i % 7 == 3 {
+                format!(
+                    "{}. A long entry {i} that wraps past the width of the view, with *emphasis*, **strong** text and `inline code` along the way to a second line",
+                    i + 1
+                )
+            } else {
+                format!("{}. Entry **{i}** with *style* and `code`", i + 1)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll().size_full().test_id("history").child(
+        view()
+            .flex_col()
+            .child(view().h(px(1.0)).test_id("start"))
+            .child(text_view().markdown(markdown).selectable(true))
+            .child(view().h(px(1.0)).test_id("end")),
+    )
+}
+
+#[test]
+fn a_deferred_run_is_as_tall_as_its_rows() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredMixedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1 with style and code").unwrap();
+    // The distance from above the view to below it, before and after
+    // a scroll to the end shows every run.
+    let height = |app: &Headless| {
+        let screen = app.screen();
+        let start = screen.layout("id:start").unwrap().unwrap().bounds;
+        let end = screen.layout("id:end").unwrap().unwrap().bounds;
+        f32::from(end.origin.y - start.origin.y)
+    };
+    let deferred = height(&app);
+    app.scroll("id:history", px(20000.)).unwrap();
+    app.settle();
+    assert!(app.shows("340."), "every run is shown");
+    let shown = height(&app);
+    assert!(
+        (deferred - shown).abs() <= 1.0,
+        "deferred {deferred}pt, shown {shown}pt"
+    );
+}
+
+/// Images alone in aligned blocks: a centered `<p>`, a right-aligned one,
+/// and a README's `<div align="center">` around Markdown.
+#[component]
+fn AlignedImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().markdown(concat!(
+        "<p align=\"center\"><img src=\"https://example.com/a.png\" alt=\"Middle\" width=\"40\" height=\"10\"></p>\n\n",
+        "<p align=\"right\"><img src=\"https://example.com/b.png\" alt=\"End\" width=\"40\" height=\"10\"></p>\n\n",
+        "<div align=\"center\">\n\n# Title\n\n<img src=\"https://example.com/c.png\" alt=\"Logo\" width=\"40\" height=\"10\">\n\n</div>\n\n",
+        "<p><img src=\"https://example.com/d.png\" alt=\"Start\" width=\"40\" height=\"10\"></p>\n",
+    )))
+}
+
+#[test]
+fn images_line_up_as_their_block_aligns() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AlignedImages>(),
+    ))
+    .unwrap();
+    app.wait_for("label:Start").unwrap();
+    let x = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        let nodes = app.screen().layout_nodes();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let start = x("label:Start");
+    let middle = x("label:Middle");
+    let end = x("label:End");
+    let logo = x("label:Logo");
+    assert_eq!(start.origin.x, px(0.0), "{start:?}");
+    let center = |b: Bounds<Points>| b.origin.x + b.size.width / 2.0;
+    assert!((center(middle) - px(150.0)).abs() < px(1.0), "{middle:?}");
+    assert!((center(logo) - px(150.0)).abs() < px(1.0), "{logo:?}");
+    assert!(
+        (end.origin.x + end.size.width - px(300.0)).abs() < px(1.0),
+        "{end:?}"
+    );
+}
+
+#[component]
+fn TextViewDragging() -> impl IntoElement {
+    let log = signal(String::new());
+    view()
+        .flex_1()
+        .items_start()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown("Hello dragging world")
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    log.update(|s| {
+                        if !s.is_empty() {
+                            s.push(';');
+                        }
+                        s.push_str(&format!("{}:{}", e.text, e.dragging));
+                    });
+                }),
+        )
+        .child(text(move || format!("Log {}", log.get())))
+}
+
+#[test]
+fn text_view_selection_change_forwards_dragging_state() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TextViewDragging>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Hello dragging world").unwrap();
+    app.drag(
+        "Hello dragging world",
+        point(px(50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Log "))
+        .expect("log text")
+        .trim_start_matches("Log ")
+        .to_string();
+    let events: Vec<(&str, bool)> = line
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (t, d) = item.rsplit_once(':').unwrap();
+            (t, d == "true")
+        })
+        .collect();
+    assert!(
+        events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected TextView dragging=true mid-drag, got {events:?}"
+    );
+    let &(final_text, final_dragging) = events.last().expect("final event");
+    assert!(!final_text.is_empty(), "got {events:?}");
+    assert!(
+        !final_dragging,
+        "expected dragging=false after release, got {events:?}"
+    );
+}
+
+/// Tasks of every combination of states, nested two deep under checked
+/// and unchecked parents.
+#[component]
+fn NestedTasks() -> impl IntoElement {
+    text_view().markdown(
+        "- [x] Done parent\n  - [ ] Open child\n    - [x] Done grandchild\n      - [ ] Open great\n  - [x] Done child\n  - Plain child\n- [ ] Open parent\n  - [x] Done under open\n  - [ ] Open under open",
+    )
+}
+
+#[test]
+fn a_checked_tasks_style_stays_on_its_own_text() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<NestedTasks>(),
+    ))
+    .unwrap();
+    app.wait_for("Open under open").unwrap();
+    let style = |text: &str| app.screen().span_style(&format!("text:{text}")).unwrap();
+    let open = style("Open parent");
+    let done = style("Done parent");
+    assert!(done.decoration.line_through);
+    assert!(!open.decoration.line_through);
+    assert_ne!(done.color, open.color);
+    for text in ["Open child", "Open great", "Plain child", "Open under open"] {
+        let s = style(text);
+        assert!(!s.decoration.line_through, "{text} is struck through");
+        assert_eq!(s.color, open.color, "{text} is muted");
+    }
+    for text in ["Done grandchild", "Done child", "Done under open"] {
+        let s = style(text);
+        assert!(s.decoration.line_through, "{text} is not struck through");
+        assert_eq!(s.color, done.color, "{text} is not muted");
+    }
+}
+
+mod narrow_updates {
+    //! A streamed reply leaves its footnotes as they were made, and a plain
+    //! `selectedText` is the selection the platform reported, read without
+    //! the document.
+
+    use std::{
+        cell::Cell,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use nsh_base::{
+        MarkdownOptions, TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi,
+        TextViewSelectionEvent, text_view,
+    };
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size,
+        platform::{Idiom, Os},
+        prelude::*,
+    };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{DragOptions, Headless};
+
+    thread_local! {
+        /// How many times the footnote's image was made.
+        static NOTE_RENDERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The average time of a plain `selectedText` call and the text it
+    /// gave, measured by [`LargeSelectable`] on the engine's thread.
+    static PLAIN_CALL: Mutex<Option<(Duration, String)>> = Mutex::new(None);
+
+    /// A reply whose last paragraph grows by a word with each press, with
+    /// a footnote whose image counts the times it is made.
+    #[component]
+    fn StreamedWithNote() -> impl IntoElement {
+        let words = signal(0usize);
+        view()
+            .flex_1()
+            .on_press(move || words.update(|n| *n += 1))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let mut md = String::from(
+                            "[^n]: The note ![pic](https://example.com/n.png)\n\nIntro[^n] and",
+                        );
+                        for _ in 0..words.get() {
+                            md.push_str(" word");
+                        }
+                        Some(SharedString::from(md))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..MarkdownOptions::default()
+                    })
+                    .render_image(
+                        |InContext(image, _): &InContext<
+                            nsh_base::text_view::Image,
+                            nsh_base::TextViewImageContext,
+                        >| {
+                            NOTE_RENDERS.set(NOTE_RENDERS.get() + 1);
+                            view()
+                                .test_id(&format!("image:{}", image.alt))
+                                .w(px(10.0))
+                                .h(px(10.0))
+                        },
+                    ),
+            )
+    }
+
+    /// Tokens appended to the body leave the footnotes alone: the view's
+    /// footnotes depend on the footnotes and the task count, not on every
+    /// block of the document.
+    #[test]
+    fn footnotes_are_not_made_again_for_tokens_outside_them() {
+        NOTE_RENDERS.set(0);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root_with::<StreamedWithNote>(|| ()));
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        let first = NOTE_RENDERS.get();
+        assert!(first >= 1, "the footnote's image was not made");
+        for _ in 0..8 {
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            core.commit();
+        }
+        assert_eq!(
+            NOTE_RENDERS.get(),
+            first,
+            "the footnotes were made again for tokens outside them"
+        );
+    }
+
+    /// A selectable view reporting, at each selection, whether its plain
+    /// `selectedText` (the default format and `plain` given) is the text
+    /// the event carries.
+    #[component]
+    fn PlainSelection() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let log = signal(String::new());
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                text_view()
+                    .component_ref(&doc_ref)
+                    .selectable(true)
+                    .markdown("# Title\n\nQuote **this** part, with a [link](https://x.y).")
+                    .on_selection_change(move |e: &TextViewSelectionEvent| {
+                        let (default, plain) = doc_ref
+                            .api::<TextViewApi>()
+                            .map(|r| {
+                                (
+                                    r.selected_text(None),
+                                    r.selected_text(Some(TextSelectionOptions::format(
+                                        TextSelectionFormat::Plain,
+                                    ))),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let same = default == e.text.as_str() && plain == e.text.as_str();
+                        log.set(format!("{}|{same}", e.text));
+                    }),
+            )
+            .child(text(move || format!("Plain {}", log.get())))
+    }
+
+    #[test]
+    fn plain_selected_text_is_the_reported_selection() {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<PlainSelection>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Title").unwrap();
+        app.drag("Title", point(px(120.0), px(40.0)), DragOptions::default())
+            .unwrap();
+        let line = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("Plain "))
+            .expect("the log")
+            .to_owned();
+        let (selected, same) = line.rsplit_once('|').expect("a selection was reported");
+        assert!(!selected.is_empty(), "nothing was selected: {line:?}");
+        assert_eq!(same, "true", "selectedText differs from {selected:?}");
+    }
+
+    /// A long selectable document whose first selection times plain
+    /// `selectedText` calls ([`PLAIN_CALL`]).
+    #[component]
+    fn LargeSelectable() -> impl IntoElement {
+        let doc_ref = component_ref::<TextView>();
+        let mut md = String::from("# Title\n\n");
+        for n in 0..4000 {
+            md.push_str(&format!(
+                "Paragraph {n} with **bold**, `code` and a [link](https://example.com/{n}).\n\n"
+            ));
+        }
+        let md = SharedString::from(md);
+        view().flex_1().items_start().child(
+            text_view()
+                .component_ref(&doc_ref)
+                .selectable(true)
+                .markdown(move || Some(md.clone()))
+                .on_selection_change(move |e: &TextViewSelectionEvent| {
+                    if e.text.is_empty() || PLAIN_CALL.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let Some(api) = doc_ref.api::<TextViewApi>() else {
+                        return;
+                    };
+                    const CALLS: u32 = 10_000;
+                    let start = Instant::now();
+                    let mut text = String::new();
+                    for _ in 0..CALLS {
+                        text = std::hint::black_box(api.selected_text(None));
+                    }
+                    *PLAIN_CALL.lock().unwrap() = Some((start.elapsed() / CALLS, text));
+                }),
+        )
+    }
+
+    /// `cargo test --release -p nsh-base --test base bench_plain_selected_text
+    /// -- --ignored --nocapture`: a plain `selectedText` of a 4000-block
+    /// document costs a copy of the selection, not of the document.
+    #[test]
+    #[ignore]
+    fn bench_plain_selected_text() {
+        *PLAIN_CALL.lock().unwrap() = None;
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<LargeSelectable>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Title").unwrap();
+        app.drag("Title", point(px(200.0), px(60.0)), DragOptions::default())
+            .unwrap();
+        let (per_call, text) = PLAIN_CALL
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a selection was reported");
+        println!(
+            "plain selectedText of a 4000-block document: {:.3} µs per call ({} bytes selected)",
+            per_call.as_secs_f64() * 1e6,
+            text.len()
+        );
+    }
 }

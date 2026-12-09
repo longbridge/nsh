@@ -80,6 +80,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn moved(&self, offset: Point<Points>) {
+        self.view.invalidate_culled();
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
@@ -106,6 +107,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn relayout(&self) {
+        self.view.invalidate_culled();
         self.view.queue_allocate();
     }
 
@@ -135,6 +137,17 @@ impl ScrollHost for Host<'_> {
             // Only the indicator's fade or the spinner left: they only draw.
             shared::deadline(&host, now).map_or(Next::Frame, |ms| Next::At(ms / 1000.0))
         });
+    }
+
+    fn wake_after(&self, ms: u64) -> bool {
+        let weak = Rc::downgrade(self.surface);
+        let view = self.view.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+            if let (Some(surface), Some(view)) = (weak.upgrade(), view.upgrade()) {
+                shared::hold_ended(&Host::new(&surface, &view));
+            }
+        });
+        true
     }
 
     fn settled(&self) {
@@ -471,9 +484,11 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
 }
 
 /// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
-/// a `smoothWheel` view unless the system reduces motion. `None` once it
-/// glides, else the notch for the platform's own wheel to take.
+/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
+/// `smoothWheel` view or on discrete whole-notch steps unless the system
+/// reduces motion (while fractional high-resolution deltas stay direct).
+/// `None` once it glides, else the notch for the platform's own wheel to
+/// take.
 pub(crate) fn wheel_notch(
     surface: &Rc<Surface>,
     view: &NshView,
@@ -483,7 +498,14 @@ pub(crate) fn wheel_notch(
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
-    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
+    let discrete = (line.x.0 > 0.0 && dx.abs() >= line.x.0 * 0.999)
+        || (line.y.0 > 0.0 && dy.abs() >= line.y.0 * 0.999);
+    let can_glide = host
+        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
+        .unwrap_or(false);
+    if !surface.environment.get().reduce_motion
+        && (shared::smooth_wheel(&host) || (discrete && can_glide))
+    {
         shared::wheel_smooth(&host, d);
         return None;
     }
@@ -733,5 +755,78 @@ mod tests {
         assert_eq!(key_move(Key::End, M::empty()), Some((false, KeyMove::End)));
         assert_eq!(key_move(Key::Left, M::ALT_MASK), None);
         assert_eq!(key_move(Key::a, M::empty()), None);
+    }
+
+    #[test]
+    fn discrete_wheel_notches_glide_by_default_while_hi_res_fractions_stay_direct() {
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 300.0, 400.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(300.0), Points(2000.0)),
+                    },
+                ],
+            );
+            let scroll = view(&surface, 2);
+            let line = point(Points(40.0), Points(50.0));
+
+            // Whole discrete notch glides by default when reduce_motion is off.
+            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+
+            // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+                Some((0.0, 6.25))
+            );
+
+            // Explicit smoothWheel glides fractional steps too.
+            let smooth = ScrollBehavior {
+                smooth_wheel: true,
+                ..Default::default()
+            };
+            behavior(&surface, &scroll, &smooth);
+            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
+
+            // Paging disables smooth gliding so notches snap directly.
+            let paging = ScrollBehavior {
+                paging: true,
+                ..Default::default()
+            };
+            behavior(&surface, &scroll, &paging);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                Some((0.0, 50.0))
+            );
+
+            // reduce_motion disables gliding on discrete notches too.
+            behavior(&surface, &scroll, &ScrollBehavior::default());
+            let mut env = surface.environment.get();
+            env.reduce_motion = true;
+            surface.environment.set(env);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                Some((0.0, 50.0))
+            );
+        });
     }
 }

@@ -239,6 +239,18 @@ pub(crate) enum Cursor {
     ResizeNwse,
     /// Resize northeast and southwest.
     ResizeNesw,
+    /// A column divider (arrows on both sides of a bar).
+    ResizeColumn,
+    /// A row divider.
+    ResizeRow,
+    /// Move the top edge up.
+    ResizeUp,
+    /// Move the bottom edge down.
+    ResizeDown,
+    /// Move the left edge left.
+    ResizeLeft,
+    /// Move the right edge right.
+    ResizeRight,
     /// Busy.
     Wait,
     /// Working in the background.
@@ -490,7 +502,7 @@ impl Wheel {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds.
 fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
-    crate::rt::after_ms(ms, f);
+    let _ = crate::rt::after_ms(ms, f);
 }
 
 // --- The views' hooks ---------------------------------------------------------------
@@ -693,10 +705,17 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
-        C::ColResize => Cursor::ResizeEw,
-        C::RowResize => Cursor::ResizeNs,
-        C::NwseResize => Cursor::ResizeNwse,
-        C::NeswResize => Cursor::ResizeNesw,
+        C::ColResize => Cursor::ResizeColumn,
+        C::RowResize => Cursor::ResizeRow,
+        C::EwResize => Cursor::ResizeEw,
+        C::NsResize => Cursor::ResizeNs,
+        C::NResize => Cursor::ResizeUp,
+        C::SResize => Cursor::ResizeDown,
+        C::WResize => Cursor::ResizeLeft,
+        C::EResize => Cursor::ResizeRight,
+        // GPUI has no single-arrow diagonal cursors.
+        C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
+        C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
 }
@@ -1412,7 +1431,13 @@ pub(crate) fn key_now_raw(
     let editing = crate::text_input::focused(surface).is_some();
     let mut handled = shortcut
         || crate::system::key(surface, &event)
-        || crate::keymap::key_stroke(surface, &event, editing, source);
+        || crate::keymap::key_stroke(
+            surface,
+            &event,
+            editing,
+            source,
+            raw.as_ref().and_then(|r| r.typed()),
+        );
     // The focused view hears the key as the source reported it, and a
     // capture rule over it runs no native default. A text field or a
     // native component owns its keys: its ancestors hear none of them.
@@ -1527,6 +1552,9 @@ pub(crate) fn notify_raw(surface: &Surface, raw: &crate::keys::RawKey) -> bool {
     // the platform's default, so the mounted rules are read here.
     let captured = captures(surface, &view, raw.stroke());
     event.default_prevented = captured;
+    // GPUI gives a key no time of its own: it is timed as it arrives, on
+    // the clock of the pointer's touches.
+    event.timestamp = surface.clock() * 1000.0;
     let kind = if raw.down {
         EventKind::KeyDown
     } else {
@@ -1585,7 +1613,7 @@ pub(crate) fn component_key(
         crate::text_input::disarm(surface);
     }
     let handled = surface.shortcuts.borrow().iter().any(|f| f(&event))
-        || crate::keymap::key_stroke(surface, &event, true, source)
+        || crate::keymap::key_stroke(surface, &event, true, source, raw.and_then(|r| r.typed()))
         || crate::chrome::shortcut(surface, &event);
     if handled && event.modifiers.alt {
         surface.input.alt_combo.set(true);
@@ -1599,7 +1627,8 @@ pub(crate) fn component_key(
 /// its text selected, as in Windows' dialogs. Past the last field (the
 /// first with Shift) the key is not taken: the window's focus moves on to
 /// the embedding app's next tab stop, or wraps around when there is none
-/// ([`crate::app`], [`tab_to_edge`]).
+/// ([`crate::app`], [`tab_to_edge`]). In a modal it wraps around: nothing
+/// behind the modal takes the focus.
 fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if event.vk != VK_TAB || m.ctrl || m.alt || m.meta {
@@ -1618,8 +1647,10 @@ fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         .or_else(|| crate::native::focused_component(surface).and_then(|id| surface.view(id)))
         .or_else(|| crate::key_focus::focused(surface));
     let current = focused.and_then(|f| stops.iter().position(|v| *v == f));
-    // Past the ends the window's focus moves on ([`tab_to_edge`]).
-    let Some(next) = input::tab_stop(current, stops.len(), m.shift, false) else {
+    // Past the ends the window's focus moves on ([`tab_to_edge`]), except
+    // in a modal, which keeps it.
+    let wrap = crate::navigation::focus_in_modal(surface);
+    let Some(next) = input::tab_stop(current, stops.len(), m.shift, wrap) else {
         return false;
     };
     focus_stop(surface, &stops[next]);
@@ -2992,13 +3023,27 @@ fn hover_link(
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((view, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             let (lx, ly) = local(&view, x, y);
             let event = nsh_core::MouseEvent::new(
@@ -4090,6 +4135,13 @@ mod tests {
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
+        // Dividers keep their barred cursors; edges get plain arrows (#4535).
+        assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
+        assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));
+        assert_eq!(css_cursor(C::EwResize), Some(Cursor::ResizeEw));
+        assert_eq!(css_cursor(C::NsResize), Some(Cursor::ResizeNs));
+        assert_eq!(css_cursor(C::EResize), Some(Cursor::ResizeRight));
+        assert_eq!(css_cursor(C::NResize), Some(Cursor::ResizeUp));
     }
 
     #[test]

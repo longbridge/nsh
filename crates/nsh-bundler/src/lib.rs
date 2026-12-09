@@ -12,6 +12,8 @@ mod bundle;
 #[cfg(feature = "bundle")]
 mod classes;
 mod compile;
+#[cfg(feature = "bundle")]
+mod coverage;
 mod hot;
 mod jsx;
 #[cfg(feature = "bundle")]
@@ -57,9 +59,17 @@ pub fn compile_module(
     let path = std::path::Path::new(name);
     let source_type = oxc::span::SourceType::from_path(path).map_err(|e| e.to_string())?;
     let modules = compile::NativeModules::new(ui_sets);
-    let compiled =
-        compile::compile_native(path, source_type, source, None, None, Some(name), &modules)
-            .map_err(|e| compile::strip_ansi(&e))?;
+    let compiled = compile::compile_native(
+        path,
+        source_type,
+        source,
+        None,
+        compile::Instrumentation::Build { hot_key: None },
+        Some(name),
+        &modules,
+        None,
+    )
+    .map_err(|e| compile::strip_ansi(&e))?;
     for d in &compiled.destructured {
         log::warn!(target: "nsh::build", "{name}:{}:{}: {}", d.line, d.column, d.message());
     }

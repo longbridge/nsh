@@ -130,6 +130,10 @@ const copies = await Ledger.copies(); // Accessor<Copies>, once, at module level
 - Get the accessor once (module level, or a store module) and share it. Each call makes a Rust effect that lives
   until TSX lets that accessor go and Rust changes the value twice.
 
+**High-frequency numeric streams (meters, shaders, scrubbers): bridge `AnimatedValue`.** Pass TSX `AnimatedValue`s
+into Rust as `AnimatedRef` (or return a Rust `AnimatedValue` from a `cx` / `async` call) and drive them with
+`target.set(value)` / `target.stop()` inside core tasks so updates commit natively without waking JS per frame.
+
 **Per-instance state: mirror it with a listener.** Rust owns the balance. TSX keeps a signal that only mirrors it, updated by a listener, and writes only through
 methods. The mirror is the one permitted copy: Rust state is invisible to the reactive graph, so TSX needs a signal to
 re-render a binding.
@@ -289,6 +293,11 @@ All of these rows were compiled and called from TSX. A wrong argument names the 
 - **`async`** gets the core's services: `timer`, `fetch`, dialogs. Move blocking work off the thread with `blocking(..)`, and async work with `background(..)`; those two are for native targets. It runs on the engine thread, so a long synchronous stretch inside a task freezes updates.
 
 A synchronous call that blocks freezes the app too. A synchronous call costs about what a JS method call does, so crossing is rarely a reason to move code. Embedded under limits, a call over its budget (default 2 s) is cut off.
+
+In a Rust module function use `nsh_core::data_dir()` for the NSH app's persistent files and
+`nsh_core::cache_dir()` for files it can regenerate. These per-app paths are available in synchronous calls
+during startup. The data path matches `process.dataDir`. Read the paths on the engine thread and move them
+into background work if needed.
 
 ### Argument and result types
 

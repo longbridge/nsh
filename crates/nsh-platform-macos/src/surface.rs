@@ -31,7 +31,9 @@
 //! content and showed its background in the new area until the animation
 //! ended. An engine that misses the deadline (JS busy) is not waited for
 //! again until it catches up, so a slow app resizes as before, a frame or
-//! more behind.
+//! more behind; meanwhile each step applies, without waiting, what the
+//! engine finished since the last one, or an animated resize would show
+//! the size of the step that missed until it ended (#4353).
 
 use std::{
     cell::{Cell, RefCell},
@@ -80,6 +82,27 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+}
+
+/// A batch with `rasters` is about to wait behind `queued`: the batches
+/// waiting right before it (back to the first message that is not a batch,
+/// which may read what they mount) let go of the texts it painted again
+/// ([`crate::text::Rasters::supersede`]). While the main thread falls
+/// behind (a busy machine, a label that ticks on every batch), each
+/// waiting batch held a 4–8 MiB atlas of pictures that would show for a
+/// frame at most, and what the queue held grew with it; now only the last
+/// batch to paint a text holds its picture.
+fn supersede(queued: &mut VecDeque<Message>, rasters: &crate::text::Rasters) {
+    let mut later: rustc_hash::FxHashSet<NodeId> = rasters.ids().collect();
+    for message in queued.iter_mut().rev() {
+        if later.is_empty() {
+            break;
+        }
+        let Message::Batch(batch, _, earlier) = message else {
+            break;
+        };
+        earlier.supersede(&mut batch.items, &mut later);
+    }
 }
 
 /// How long the main thread waits for the layout at a new window size
@@ -238,6 +261,15 @@ pub(crate) struct Surface {
     pub(crate) root: NshView,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
+    /// The mounter's view table while it applies a scroll item
+    /// ([`Mounter::lend_views`]): the mounter is borrowed then, and the
+    /// scroll view looks up its sticky cells here.
+    pub(crate) lent_views: RefCell<Option<FxHashMap<NodeId, NshView>>>,
+    /// How many times a sticky cell was looked up by walking the scroll
+    /// view's subtree, with no view table at hand: a test hook
+    /// ([`crate::AppView::sticky_cell_walks`]).
+    #[cfg(feature = "dev")]
+    pub(crate) cell_walks: Cell<usize>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -358,6 +390,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in panels of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// An embedded AppView opts out of painting a surface background
     /// ([`crate::AppOptions::transparent`]). Standalone windows instead
     /// track their live transparency in `main_window`.
@@ -420,8 +455,8 @@ impl From<bool> for Next {
 }
 
 impl Surface {
-    /// A surface with no app yet.
-    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+    /// A surface with no app yet, not registered for the event monitors.
+    fn detached(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let root = NshView::new(mtm, ROOT_ID, nsh_core::ViewKind::View);
         let surface = Rc::new(Surface {
@@ -429,6 +464,9 @@ impl Surface {
             mtm,
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
+            lent_views: RefCell::new(None),
+            #[cfg(feature = "dev")]
+            cell_walks: Cell::new(0),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -473,6 +511,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
@@ -490,17 +529,33 @@ impl Surface {
             shaders: Default::default(),
             gpu: Default::default(),
         });
-        SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
+        root.set_surface(Rc::downgrade(&surface));
+        surface
+    }
+
+    /// A surface with no app yet.
+    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+        let surface = Self::detached(mtm, environment);
+        SURFACES.with(|s| s.borrow_mut().insert(surface.key, Rc::downgrade(&surface)));
         // CoreText's first use loads fonts and caches (tens of
         // milliseconds): done off the main thread before the first text.
         static PREWARM: std::sync::Once = std::sync::Once::new();
         PREWARM.call_once(|| {
             std::thread::spawn(crate::text::prewarm);
         });
-        root.set_surface(Rc::downgrade(&surface));
         crate::keyboard::install(&surface);
         crate::input::install(&surface);
         surface
+    }
+
+    /// A surface without the process-wide event monitors, for unit tests
+    /// that mount views without starting AppKit.
+    #[cfg(test)]
+    pub(crate) fn detached_for_tests(
+        mtm: MainThreadMarker,
+        environment: Environment,
+    ) -> Rc<Surface> {
+        Self::detached(mtm, environment)
     }
 
     /// The surface's key ([`Surface::with_key`]).
@@ -708,6 +763,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::shader::root_resized(self, &self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -722,10 +778,7 @@ impl Surface {
     /// batches are being applied or the windows are borrowed: a resize
     /// from there would apply batches inside them.
     pub(crate) fn await_layout(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
-        if self.resize_late.get()
-            || self.mounter.try_borrow_mut().is_err()
-            || self.windows.try_borrow_mut().is_err()
-        {
+        if self.mounter.try_borrow_mut().is_err() || self.windows.try_borrow_mut().is_err() {
             return;
         }
         let Some(rx) = self.rx.borrow().clone() else {
@@ -734,27 +787,42 @@ impl Surface {
         if self.control.borrow().is_none() {
             return;
         }
+        // An engine behind is not waited for, but what it finished since
+        // the last step is applied now: in AppKit's animated resizes the
+        // main queue does not drain, and a missed deadline left the content
+        // at that step's size until the animation ended (#4353).
+        let late = self.resize_late.get();
         let deadline = Instant::now() + RESIZE_WAIT;
         let monitor = self.perf.borrow().clone();
         let mut applied = false;
         // Measured as main-thread work: the wait is part of the frame.
         self.measure(true, || {
             quiet(|| {
-                // What waited for a frame comes before the new layout.
-                let queued = std::mem::take(&mut *self.queued.borrow_mut());
-                for message in queued {
-                    applied |= self.handle(message, monitor.as_deref());
-                }
+                // What waited for a frame comes before the new layout:
+                // one at a time, as in [`Surface::drain`], for a nested
+                // pass takes what follows.
                 loop {
-                    let Ok(message) = rx.recv_deadline(deadline) else {
-                        self.resize_late.set(true);
+                    let Some(message) = self.queued.borrow_mut().pop_front() else {
                         break;
                     };
-                    let done = matches!(message, Message::Resized(i, s) if i == id && s == size);
                     applied |= self.handle(message, monitor.as_deref());
-                    if done {
+                }
+                let mut done = false;
+                while !done {
+                    let message = match late {
+                        true => rx.try_recv().ok(),
+                        false => rx.recv_deadline(deadline).ok(),
+                    };
+                    let Some(message) = message else {
                         break;
-                    }
+                    };
+                    done = matches!(message, Message::Resized(i, s) if i == id && s == size);
+                    applied |= self.handle(message, monitor.as_deref());
+                }
+                // Only the layout at this size catches the engine up: one
+                // of an earlier step, applied above, does not.
+                if !done {
+                    self.resize_late.set(true);
                 }
                 if applied {
                     self.write_animations();
@@ -803,13 +871,21 @@ impl Surface {
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
         self.pending.borrow().store(false, Ordering::Release);
-        let messages: Vec<Message> = match &*self.rx.borrow() {
-            Some(rx) => rx.try_iter().collect(),
-            None => return,
+        let Some(rx) = self.rx.borrow().clone() else {
+            return;
         };
         let mut applied = false;
         quiet(|| {
-            for message in messages {
+            // Taken one at a time, never collected first: applying one may
+            // wait for a layout in a nested pass that reads what follows
+            // (a window AppKit resizes as it shows, [`Surface::await_layout`],
+            // #4389), and what this pass would then apply after it is older
+            // than what it already applied. What came by the start is all
+            // this pass takes, so a busy engine cannot hold it.
+            for _ in 0..rx.len() {
+                let Ok(message) = rx.try_recv() else {
+                    break;
+                };
                 // A batch waits while the platform's own animations run;
                 // whatever follows a waiting batch waits behind it, which
                 // keeps the order (a frame request only sets a flag).
@@ -819,7 +895,11 @@ impl Surface {
                     _ => !self.queued.borrow().is_empty(),
                 };
                 if wait {
-                    self.queued.borrow_mut().push_back(message);
+                    let mut queued = self.queued.borrow_mut();
+                    if let Message::Batch(_, _, rasters) = &message {
+                        supersede(&mut queued, rasters);
+                    }
+                    queued.push_back(message);
                     continue;
                 }
                 applied |= self.handle(message, monitor.as_deref());
@@ -952,16 +1032,18 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
-        crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
             self.set_raster_scale(window.backingScaleFactor());
         }
-        crate::access::batch_applied();
-        crate::window::batch_applied(self);
+        // Before a window shows: AppKit may resize it as it does, and the
+        // batches of its new layout apply then ([`Surface::await_layout`]).
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
         }
+        crate::access::batch_applied();
+        crate::window::batch_applied(self);
+        crate::popup::sync(self);
     }
 
     /// Writes the animated values to the views and reports finished
@@ -1069,6 +1151,7 @@ impl Surface {
         self.anim.borrow().finishing()
             || self.frame_callbacks.borrow().len() > self.cosmetic_frames.get()
             || !self.queued.borrow().is_empty()
+            || self.native.hosted_content_loading()
     }
 
     /// Keeps the model the agent's steps see of the app
@@ -1112,6 +1195,15 @@ impl Surface {
     /// that shows ([`crate::window::link_root`]): the window it followed
     /// may have hidden, closed or been covered since it last ran, and its
     /// link would not fire.
+    /// Whether the surface's display link is currently unpaused and ticking.
+    #[cfg(feature = "dev")]
+    pub(crate) fn display_link_running(&self) -> bool {
+        self.link
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| !l.link.isPaused())
+    }
+
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
             if self.perf.borrow().is_none() {
@@ -1427,12 +1519,17 @@ impl Surface {
     /// ([`nsh_core::animation::Animator::tick_frame`]).
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
         let applied = self.apply_queued(FRAME_BATCHES);
-        if self.anim.borrow().animating() {
+        let ticked = if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
             } else {
                 self.anim.borrow_mut().tick(now);
             }
+            true
+        } else {
+            false
+        };
+        if applied || ticked {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1485,9 +1582,6 @@ impl Surface {
                 break;
             };
             applied |= self.handle(message, monitor.as_deref());
-        }
-        if applied {
-            self.write_animations();
         }
         applied
     }

@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Rc,
     sync::{
         Arc,
@@ -141,6 +142,7 @@ pub struct Host {
     budget: Budget,
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
+    coverage: RefCell<Option<crate::CoverageSink>>,
 }
 
 /// How a VM is set up.
@@ -228,6 +230,7 @@ impl Host {
             budget,
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
+            coverage: RefCell::new(None),
         })
     }
 
@@ -284,6 +287,12 @@ impl Host {
         Some(result)
     }
 
+    /// Collects test coverage before this VM is retired.
+    #[doc(hidden)]
+    pub fn set_coverage_sink(&mut self, sink: Option<crate::CoverageSink>) {
+        *self.coverage.get_mut() = sink;
+    }
+
     /// Retire native work and JS together while retaining the core's rendered
     /// snapshot and already queued operations. Never called under a JS entry.
     fn stop_work(&self) {
@@ -294,6 +303,10 @@ impl Host {
         self.shared.timers.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
         if self.cx.is_live() {
+            if let Some(sink) = self.coverage.borrow_mut().take() {
+                let _running = self.budget.run(Phase::Load);
+                self.cx.with(|cx| sink.collect(cx));
+            }
             self.cx.with(|cx| crate::state::uninstall(&cx));
             self.cx.retire();
         }
@@ -591,6 +604,17 @@ impl Host {
                     crate::window::platform_event(cx.as_raw().as_ptr(), id, window);
                     return;
                 }
+                let raw = cx.as_raw().as_ptr();
+                // Nodes hold their handlers natively: check before allocating
+                // JS payload objects for unhandled events.
+                let Some(handler) = crate::dom::handler(raw, id, event) else {
+                    return;
+                };
+                // SAFETY: an owned function value of this context.
+                let handler = unsafe { Value::from_raw(cx.clone(), handler) };
+                let Some(f) = handler.into_function() else {
+                    return;
+                };
                 let payload = match (event, payload) {
                     // `onChange({ value })`: the text, in one object as every
                     // event (`api-naming.md` "Payloads").
@@ -604,10 +628,7 @@ impl Host {
                     // `onContentSizeChange({ size })`.
                     (EventKind::ContentSizeChange, EventPayload::Map(fields)) => {
                         rquickjs::Object::new(cx.clone()).and_then(|o| {
-                            o.set(
-                                "size",
-                                payload_object(&cx, &EventPayload::Map(fields.clone()))?,
-                            )?;
+                            o.set("size", map_object(&cx, fields)?)?;
                             Ok(o.into_value())
                         })
                     }
@@ -638,19 +659,9 @@ impl Host {
                     }
                     _ => payload_object(&cx, payload),
                 };
-                let raw = cx.as_raw().as_ptr();
                 let result = payload.and_then(|payload| {
-                    // Nodes hold their handlers natively.
-                    let Some(handler) = crate::dom::handler(raw, id, event) else {
-                        return Ok(());
-                    };
                     grant_user_files(raw, event, payload_in);
-                    // SAFETY: an owned function value of this context.
-                    let handler = unsafe { Value::from_raw(cx.clone(), handler) };
-                    match handler.into_function() {
-                        Some(f) => f.call::<_, ()>((payload,)),
-                        None => Ok(()),
-                    }
+                    f.call::<_, ()>((payload,))
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -1158,6 +1169,23 @@ impl Host {
         });
     }
 
+    /// Publishes what the user last gave the surface input with to JS
+    /// (`nsh`'s `inputModality()`). Call on every change; without a call
+    /// it is `null`.
+    pub fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                let result = match crate::env::set_input_modality(raw, modality) {
+                    Ok(()) => Ok(()),
+                    Err(()) => Err(rquickjs::Error::Exception),
+                };
+                self.report(&cx, result);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Publishes the design tokens the app is drawn with to JS (`token()`
     /// of `nsh`). Call before evaluating the bundle, then on every change.
     pub fn set_tokens(&self, tokens: std::sync::Arc<nsh_core::element::Tokens>) {
@@ -1190,6 +1218,15 @@ impl Host {
         self.cx.with(|cx| {
             crate::env::set_package_app_info(cx.as_raw().as_ptr(), info);
         });
+    }
+
+    /// The release of NSH the evaluated bundle was built for (`target`
+    /// of `nsh:rt`); [`Release::FIRST_COMPATIBLE`] for one that names none.
+    /// A behavior change applies to bundles built for its release or later.
+    ///
+    /// [`Release::FIRST_COMPATIBLE`]: crate::Release::FIRST_COMPATIBLE
+    pub fn target(&self) -> crate::Release {
+        self.cx.with(|cx| crate::env::target(cx.as_raw().as_ptr()))
     }
 
     /// True if JS asked for a display frame (`requestAnimationFrame`).
@@ -1346,6 +1383,7 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
             EventKind::FileDrop,
             EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
         ) => uris,
+        (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
@@ -1360,10 +1398,17 @@ fn text_selection<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let ends = nsh_core::selection::ITEM_FIELDS;
     let obj = rquickjs::Object::new(cx.clone())?;
+    let mut has_dragging = false;
     for (key, value) in fields {
         if !ends.iter().any(|(k, o)| key == k || key == o) {
+            if *key == "dragging" {
+                has_dragging = true;
+            }
             obj.set(*key, payload_value(cx, value)?)?;
         }
+    }
+    if !has_dragging {
+        obj.set("dragging", false)?;
     }
     let field = |name: &str| fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
     for ((key, offset), name) in ends.into_iter().zip(["anchor", "focus"]) {
@@ -1379,15 +1424,24 @@ fn text_selection<'js>(
 
 /// The JS object handed to event handlers.
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
-    let obj = rquickjs::Object::new(cx.clone())?;
-    match payload {
+    // Payloads that are not an object of their own fields return before
+    // one is made, rather than allocating one to drop.
+    let obj = match payload {
         EventPayload::None => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Value(value) => return payload_value(cx, value),
-        EventPayload::Map(fields) => {
-            for (key, value) in fields {
-                obj.set(*key, payload_value(cx, value)?)?;
-            }
-        }
+        EventPayload::Map(fields) => return map_object(cx, fields),
+        // Handled natively (`crate::window`).
+        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
+        EventPayload::Json(value) => return json_value(cx, value),
+        _ => rquickjs::Object::new(cx.clone())?,
+    };
+    match payload {
+        // Returned above.
+        EventPayload::None
+        | EventPayload::Value(_)
+        | EventPayload::Map(_)
+        | EventPayload::Window(_)
+        | EventPayload::Json(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1426,6 +1480,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("modifiers", modifiers_object(cx, &event.modifiers)?)?;
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
+            obj.set("timestamp", event.timestamp)?;
+            obj.set("cancelled", event.cancelled)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;
@@ -1466,18 +1522,29 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("mimeTypes", types)?;
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
+            obj.set("links", rquickjs::Array::new(cx.clone())?)?;
             if let EventPayload::FileDropAt { page_position, .. } = payload {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
-            obj.set("uris", rquickjs::Array::new(cx.clone())?)?;
+            let uris = rquickjs::Array::new(cx.clone())?;
             let types = rquickjs::Array::new(cx.clone())?;
-            for (index, mime) in drop.mime_types.iter().enumerate() {
-                types.set(index, mime.as_str())?;
+            for (index, uri) in drop.uris.iter().enumerate() {
+                uris.set(index, uri.as_str())?;
+                types.set(index, nsh_core::platform::file_mime_type(uri))?;
             }
+            for (index, mime) in drop.mime_types.iter().enumerate() {
+                types.set(drop.uris.len() + index, mime.as_str())?;
+            }
+            obj.set("uris", uris)?;
             obj.set("mimeTypes", types)?;
+            let links = rquickjs::Array::new(cx.clone())?;
+            for (index, link) in drop.links.iter().enumerate() {
+                links.set(index, link.as_str())?;
+            }
+            obj.set("links", links)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in drop.files.iter().enumerate() {
                 let entry = rquickjs::Object::new(cx.clone())?;
@@ -1559,13 +1626,10 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         EventPayload::CanvasImage { id, .. } => obj.set("id", *id)?,
         // And sounds' and players' events (their objects' listeners).
         EventPayload::Audio { id, .. } => obj.set("id", *id)?,
-        // Handled natively (`crate::window`).
-        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Native { name, data } => {
             obj.set("name", &**name)?;
             obj.set("data", json_value(cx, data)?)?;
         }
-        EventPayload::Json(value) => return json_value(cx, value),
         EventPayload::TextLayout(lines) => {
             let list = rquickjs::Array::new(cx.clone())?;
             for (i, l) in lines.iter().enumerate() {
@@ -1688,6 +1752,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
     Ok(obj.into_value())
 }
 
+/// A map payload's fields as one object, in their order.
+fn map_object<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        obj.set(*key, payload_value(cx, value)?)?;
+    }
+    Ok(obj.into_value())
+}
+
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
     // SAFETY: a context reference; the value's ownership moves out.
@@ -1757,17 +1833,29 @@ fn bounds_object<'js>(
     Ok(obj)
 }
 
+/// The fields of a JS `Modifiers` object (GPUI's names) with their values
+/// in `m`: the one mapping for every event that carries modifiers, the
+/// rquickjs builder here and the raw one of touch events.
+pub(crate) fn modifier_fields(m: &nsh_core::keymap::Modifiers) -> [(&'static CStr, bool); 5] {
+    [
+        (c"control", m.ctrl),
+        (c"alt", m.alt),
+        (c"shift", m.shift),
+        (c"platform", m.cmd),
+        (c"altGraph", m.alt_graph),
+    ]
+}
+
 /// `Modifiers` (`{ control, alt, shift, platform, altGraph }`, GPUI's names).
 fn modifiers_object<'js>(
     cx: &Ctx<'js>,
     m: &nsh_core::keymap::Modifiers,
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
     let obj = rquickjs::Object::new(cx.clone())?;
-    obj.set("control", m.ctrl)?;
-    obj.set("alt", m.alt)?;
-    obj.set("shift", m.shift)?;
-    obj.set("platform", m.cmd)?;
-    obj.set("altGraph", m.alt_graph)?;
+    for (key, value) in modifier_fields(m) {
+        // The keys are ASCII literals: borrowed, never replaced.
+        obj.set(&*key.to_string_lossy(), value)?;
+    }
     Ok(obj)
 }
 
@@ -1859,6 +1947,16 @@ declare class DOMException extends Error {
 }
 "#;
 
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
+
 fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
@@ -1873,14 +1971,13 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             Function::new(
                 cx.clone(),
                 move |callback: Function<'_>, delay: Opt<f64>| -> u32 {
-                    let ms = delay.0.unwrap_or(0.0);
-                    let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                        ms / 1000.0
-                    } else {
-                        0.0
-                    });
-                    let callback = Persistent::save(&callback.ctx().clone(), callback);
-                    s.timers.borrow_mut().add(callback, delay, repeat)
+                    match timer_delay(delay.0.unwrap_or(0.0)) {
+                        Some(delay) => {
+                            let callback = Persistent::save(&callback.ctx().clone(), callback);
+                            s.timers.borrow_mut().add(callback, delay, repeat)
+                        }
+                        None => s.timers.borrow_mut().next_id(),
+                    }
                 },
             )?,
         )?;
@@ -1949,6 +2046,92 @@ mod tests {
     };
 
     use super::*;
+
+    /// A bundle names the release it is built for; one that names none, or
+    /// one the runtime cannot read, is the first compatible release's.
+    #[test]
+    fn the_bundle_names_the_release_it_is_built_for() {
+        use crate::Release;
+        assert_eq!(Release::parse("0.10.2"), Some(Release(0, 10, 2)));
+        assert_eq!(Release::parse("1.0.0-beta.1"), Some(Release(1, 0, 0)));
+        for text in ["", "1.0", "1.0.0.0", "x.1.2"] {
+            assert_eq!(Release::parse(text), None, "{text}");
+        }
+        assert!(Release(0, 10, 0) > Release::FIRST_COMPATIBLE);
+
+        let host = Host::new().unwrap();
+        assert_eq!(host.target(), Release::FIRST_COMPATIBLE);
+        host.eval_source(r#"import { target } from "nsh:rt"; target("not a release");"#)
+            .unwrap();
+        assert_eq!(host.target(), Release::FIRST_COMPATIBLE);
+        host.eval_source(r#"import { target } from "nsh:rt"; target("0.11.3");"#)
+            .unwrap();
+        assert_eq!(host.target(), Release(0, 11, 3));
+        // Per VM: another host keeps its own.
+        assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
+    }
+
+    /// An interval keeps its rate when the engine wakes late: the next run
+    /// is due an interval after this one was due, not after it ran; one
+    /// run later than a whole interval starts again from then, without a
+    /// burst of catch-up runs.
+    #[test]
+    fn an_interval_keeps_its_rate_when_runs_wake_late() {
+        let host = Host::new().unwrap();
+        host.eval_source("globalThis.runs = 0; setInterval(() => globalThis.runs++, 33);")
+            .unwrap();
+        let ms = Duration::from_millis;
+        let first = host.next_timer().unwrap();
+        host.run_timers(first + ms(5));
+        assert_eq!(host.next_timer(), Some(first + ms(33)));
+        host.run_timers(first + ms(33) + ms(40));
+        assert_eq!(host.next_timer(), Some(first + ms(33) + ms(40) + ms(33)));
+        let runs: i32 = host.cx.with(|cx| cx.globals().get("runs").unwrap());
+        assert_eq!(runs, 2);
+    }
+
+    /// Nodes inserted before what follows them link in O(1) without scanning
+    /// siblings, and arrive in exact order between `before` and `after`.
+    #[test]
+    fn rows_inserted_before_a_last_child_link_in_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { append, element, insert, text } from "nsh:rt";
+            const view = element("view");
+            append(view, text("before"));
+            const after = text("after");
+            append(view, after);
+            insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut children = Vec::new();
+        let mut texts = std::collections::HashMap::new();
+        for op in ops {
+            match op {
+                nsh_core::Op::CreateText { id, text } => {
+                    texts.insert(id, text);
+                }
+                nsh_core::Op::Insert {
+                    parent: 2,
+                    child,
+                    before,
+                } => {
+                    let pos = before
+                        .and_then(|b| children.iter().position(|&c| c == b))
+                        .unwrap_or(children.len());
+                    children.insert(pos, child);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(children.len(), 402);
+        assert_eq!(texts[&children[0]], "before");
+        assert_eq!(texts[&children[1]], "0");
+        assert_eq!(texts[&children[400]], "399");
+        assert_eq!(texts[&children[401]], "after");
+    }
 
     #[test]
     fn strings_outside_a_text_are_reported_once_per_element() {
@@ -2019,6 +2202,52 @@ effect(() => report(`${{user.state()}}|${{user() ?? ""}}|${{user.error() ?? ""}}
         // Three loads in all: none for the unset source.
         host.eval_source("if (loads.length !== 3) throw new Error(`${loads.length} loads`);")
             .unwrap();
+    }
+
+    #[test]
+    fn resource_function_source_skips_reload_when_value_is_unchanged() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+import {{ resource, signal }} from "nsh";
+const route = signal("settings");
+const loads = [];
+globalThis.route = route;
+globalThis.loads = loads;
+globalThis.r = resource(
+  () => route().startsWith("settings"),
+  (active, info) => new Promise((resolve) => {{
+    loads.push({{ active, resolve, info }});
+    report(`load ${{loads.length}}:${{active}}:${{info.refetching}}`);
+    info.signal.addEventListener("abort", () => report(`abort ${{loads.length}}`));
+  }}),
+);
+const throwing = (() => {{
+  try {{
+    resource(() => {{ throw new Error("bad source"); }}, () => 1);
+    return "no-throw";
+  }} catch (e) {{
+    return String(e);
+  }}
+}})();
+report(throwing);"#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["load 1:true:false", "Error: bad source"]);
+        let step = |code: &str| {
+            host.eval_source(code).unwrap();
+            reported(&host)
+        };
+        // Route changes while derived boolean stays `true`: neither aborts nor reloads.
+        assert!(step(r#"route.set("settings/badges");"#).is_empty());
+        // Explicit refetch still reloads and aborts the previous in-flight load.
+        assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
+        // Changing to `false` aborts without starting a load; back to `true` loads again.
+        assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
+        assert_eq!(
+            step(r#"route.set("settings/account");"#),
+            ["load 3:true:false"]
+        );
     }
 
     #[test]
@@ -2129,7 +2358,7 @@ const report = (v) => text(String(v));
             .collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn native_future_wakes_engine_and_resumes_without_idle_polling() {
         let host = Host::new().unwrap();
@@ -2164,7 +2393,7 @@ const report = (v) => text(String(v));
         assert!(!host.has_system_tasks());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn dropping_host_cancels_pending_native_future_and_wake_callback() {
         struct Dropped(Arc<AtomicBool>);
@@ -2202,7 +2431,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn stopping_host_cancels_native_work_without_dropping_snapshot() {
         struct Dropped(Arc<AtomicBool>);
@@ -2259,7 +2488,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn top_level_await_resumes_and_reports_rejection_on_native_wake() {
         let mut host = Host::new().unwrap();
@@ -2295,7 +2524,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn oom_retires_pending_native_future_without_dropping_host() {
         struct Dropped(Arc<AtomicBool>);
@@ -2645,6 +2874,33 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn file_contents_payload_delivers_local_uris_and_web_links() {
+        let host = Host::new().unwrap();
+        let uris = vec!["file:///tmp/notes.txt".to_owned()];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+            .with_uris(uris.clone())
+            .with_links(links.clone());
+        host.cx.with(|cx| {
+            let value =
+                payload_object(&cx, &EventPayload::FileContents(Box::new(contents))).unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(obj.get::<_, Vec<String>>("uris").unwrap(), uris);
+            assert_eq!(
+                obj.get::<_, Vec<String>>("mimeTypes").unwrap(),
+                ["text/plain"]
+            );
+            assert_eq!(obj.get::<_, Vec<String>>("links").unwrap(), links);
+            let local = payload_object(&cx, &EventPayload::FileDrop(uris.clone())).unwrap();
+            let none: Vec<String> = local.as_object().unwrap().get("links").unwrap();
+            assert!(none.is_empty());
+        });
+    }
+
+    #[test]
     fn paste_payload_hands_files_over_as_file_objects() {
         let host = Host::new().unwrap();
         let mut paste = nsh_core::PasteEvent::new("hi");
@@ -2829,6 +3085,406 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.ListFormat` joins a list by its count with the language's
+    /// conjunction, disjunction or unit pattern, and reports the type and
+    /// style it resolved.
+    #[test]
+    fn formats_lists() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "ja", "tr"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = (options) => new Intl.ListFormat("en", options);
+            report(JSON.stringify(en().format([])));
+            report(en().format(["apples"]));
+            report(en().format(["apples", "oranges"]));
+            report(en().format(["apples", "oranges", "pears"]));
+            report([
+              en({{ type: "conjunction", style: "long" }}),
+              en({{ type: "conjunction", style: "short" }}),
+              en({{ type: "conjunction", style: "narrow" }}),
+              en({{ type: "disjunction", style: "long" }}),
+              en({{ type: "disjunction", style: "short" }}),
+              en({{ type: "disjunction", style: "narrow" }}),
+              en({{ type: "unit", style: "long" }}),
+              en({{ type: "unit", style: "short" }}),
+              en({{ type: "unit", style: "narrow" }}),
+            ].map((f, i) => f.format(i < 6 ? ["apples", "oranges", "pears"] : ["10", "m", "s"])).join(" | "));
+            report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
+            try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ type: "and" }}); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            report(JSON.stringify(new Intl.ListFormat("tr", {{ type: "disjunction", style: "short" }}).resolvedOptions()));
+            report(new Intl.ListFormat("xx").resolvedOptions().locale);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#""""#,
+                "apples",
+                "apples and oranges",
+                "apples, oranges, and pears",
+                "apples, oranges, and pears | apples, oranges, & pears | apples, oranges, pears | apples, oranges, or pears | apples, oranges, or pears | apples, oranges, or pears | 10, m, s | 10, m, s | 10 m s",
+                "Ali, Ayşe ve Mehmet",
+                "Ali, Ayşe und Mehmet",
+                "Ali、Ayşe、Mehmet",
+                r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
+                r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                r#"{"locale":"tr","type":"disjunction","style":"short"}"#,
+                "en-US",
+            ]
+        );
+    }
+
+    /// A host with the language data of `languages`, registered as the
+    /// bundle's `i18n` registers it (`nsh-i18n`).
+    fn host_with_languages(languages: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let mut data = serde_json::Map::new();
+        for lang in languages {
+            let value = nsh_i18n::language_data(lang).unwrap();
+            data.insert((*lang).into(), serde_json::from_str(value).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), data));
+        host
+    }
+
+    /// `Intl.RelativeTimeFormat` writes past and future counts for every
+    /// unit, with the unit's plural.
+    #[test]
+    fn relative_times_format_past_and_future_for_every_unit() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("en");
+            const cases = [
+              ["second", -3, 2], ["minute", -3, 2], ["hour", -3, 2],
+              ["day", -3, 2], ["week", -3, 2], ["month", -3, 2],
+              ["quarter", -3, 2], ["year", -3, 2],
+            ];
+            for (const [unit, past, future] of cases) {{
+              report(f.format(past, unit) + " / " + f.format(future, unit));
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "3 seconds ago / in 2 seconds",
+                "3 minutes ago / in 2 minutes",
+                "3 hours ago / in 2 hours",
+                "3 days ago / in 2 days",
+                "3 weeks ago / in 2 weeks",
+                "3 months ago / in 2 months",
+                "3 quarters ago / in 2 quarters",
+                "3 years ago / in 2 years",
+            ]
+        );
+    }
+
+    /// `numeric: "auto"` writes the named times a language has, and the
+    /// count where it has none.
+    #[test]
+    fn relative_times_auto_uses_the_named_times() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("en", {{ numeric: "auto" }});
+            report(f.format(-1, "day"));
+            report(f.format(1, "day"));
+            report(f.format(0, "day"));
+            report(f.format(-0, "day"));
+            report(f.format(0, "second"));
+            report(f.format(0, "minute"));
+            report(f.format(-1, "minute"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "yesterday",
+                "tomorrow",
+                "today",
+                "today",
+                "now",
+                "this minute",
+                "1 minute ago",
+            ]
+        );
+    }
+
+    /// Each `style` writes its own pattern.
+    #[test]
+    fn relative_times_write_every_style() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const style of ["long", "short", "narrow"]) {{
+              const f = new Intl.RelativeTimeFormat("en", {{ style }});
+              report(style + ": " + f.format(-3, "second") + " / " + f.format(2, "day"));
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "long: 3 seconds ago / in 2 days",
+                "short: 3 sec. ago / in 2 days",
+                "narrow: 3s ago / in 2d",
+            ]
+        );
+    }
+
+    /// The shipped languages write their own patterns and plural forms.
+    #[test]
+    fn relative_times_use_other_languages() {
+        let host = host_with_languages(&["de", "ja", "pl", "ru", "tr"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = (locale, options) => new Intl.RelativeTimeFormat(locale, options);
+            report(f("tr").format(-5, "minute"));
+            report(f("de").format(-3, "day"));
+            report(f("de", {{ numeric: "auto" }}).format(2, "day"));
+            report(f("ru").format(-1, "minute"));
+            report(f("ru").format(-2, "minute"));
+            report(f("ru").format(-5, "minute"));
+            report(f("pl").format(-5, "minute"));
+            report(f("ja").format(-2, "week"));
+            report(f("ja", {{ numeric: "auto" }}).format(0, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "5 dakika önce",
+                "vor 3 Tagen",
+                "übermorgen",
+                "1 минуту назад",
+                "2 минуты назад",
+                "5 минут назад",
+                "5 minut temu",
+                "2 週間前",
+                "今日",
+            ]
+        );
+    }
+
+    /// `formatToParts` gives the number and literal parts in order, the
+    /// number parts naming their unit; `resolvedOptions` reports the
+    /// style, numeric and numbering system.
+    #[test]
+    fn relative_times_report_their_parts_and_options() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = new Intl.RelativeTimeFormat("en");
+            report(JSON.stringify(en.formatToParts(-1000, "day")));
+            report(JSON.stringify(en.formatToParts(-1, "day")));
+            const auto = new Intl.RelativeTimeFormat("en", {{ numeric: "auto" }});
+            report(JSON.stringify(auto.formatToParts(-1, "day")));
+            const options = new Intl.RelativeTimeFormat("en", {{ style: "short", numeric: "auto" }}).resolvedOptions();
+            report([options.locale, options.style, options.numeric, options.numberingSystem].join());
+            report(en.format(-0, "day") + " / " + en.format(0, "day") + " / " + en.format(1.5, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#"[{"type":"integer","value":"1","unit":"day"},{"type":"group","value":",","unit":"day"},{"type":"integer","value":"000","unit":"day"},{"type":"literal","value":" days ago"}]"#,
+                r#"[{"type":"integer","value":"1","unit":"day"},{"type":"literal","value":" day ago"}]"#,
+                r#"[{"type":"literal","value":"yesterday"}]"#,
+                "en,short,auto,latn",
+                "0 days ago / in 0 days / in 1.5 days",
+            ]
+        );
+    }
+
+    /// `resolvedOptions().numberingSystem` names a language's own digits
+    /// where a class reports it.
+    #[test]
+    fn resolved_options_report_the_numbering_system() {
+        let host = host_with_languages(&["fa", "de"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(new Intl.DateTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.DateTimeFormat("de").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("de").resolvedOptions().numberingSystem);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["arabext", "arabext", "latn", "latn"]);
+    }
+
+    /// A tag's numbering system (`-u-nu-`) is honored where CLDR has its
+    /// digits: `NumberFormat`, `DateTimeFormat` and `RelativeTimeFormat`
+    /// write them, report the tag with the system, and ignore one browsers
+    /// spell by rules. The values are Node 26's (ICU 78.3), on the Gregorian
+    /// calendar and in UTC.
+    #[test]
+    fn a_tags_numbering_system_is_honored() {
+        let host = host_with_languages(&["fa", "de", "ko", "vi"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const nf = (tag, options) => new Intl.NumberFormat(tag, options);
+            const date = new Date(Date.UTC(2026, 0, 5, 14, 3, 7));
+            const dt = (tag, options) => new Intl.DateTimeFormat(tag, {{ timeZone: "UTC", ...options }}).format(date);
+            const resolved = (f) => [f.resolvedOptions().locale, f.resolvedOptions().numberingSystem].join(" ");
+            // Persian with Latin digits: Latin separators, a space after the currency.
+            report(nf("fa-u-nu-latn").format(1234567.89));
+            report(nf("fa-u-nu-latn", {{ style: "percent" }}).format(0.5));
+            report(nf("fa-u-nu-latn", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report((1234567.89).toLocaleString("fa-u-nu-latn"));
+            // CLDR root's `arab` where a language has no symbols of its own, and the
+            // language's symbols with any other system's digits.
+            report(nf("en-US-u-nu-arab").format(1234567.89));
+            report(nf("en-US-u-nu-arab", {{ notation: "scientific" }}).format(12345));
+            report(nf("en-US-u-nu-arab", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report(nf("de-DE-u-nu-beng").format(1234567.89));
+            // A system browsers spell by rules is ignored, as `fa`'s keyword with
+            // several values is.
+            report(nf("en-US-u-nu-roman").format(1234567.89));
+            report(resolved(nf("en-US-u-nu-roman")));
+            report(resolved(nf("fa-u-nu-latn-arab")));
+            // Dates take the digits; names keep theirs.
+            report(dt("fa-u-nu-latn", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("fa-u-nu-arab", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("en-US-u-nu-arab", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("ko-u-nu-fullwide", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("vi-u-nu-fullwide", {{ day: "numeric", month: "long" }}));
+            report(dt("fa-u-nu-arab", {{ hour: "numeric", minute: "numeric", second: "numeric", fractionalSecondDigits: 3 }}));
+            report(date.toLocaleDateString("fa-u-nu-arab", {{ timeZone: "UTC" }}));
+            report(date.toLocaleTimeString("fa-u-nu-latn", {{ timeZone: "UTC" }}));
+            // The classes that honor the system report the tag with it.
+            report(resolved(nf("fa-u-nu-latn")));
+            report(resolved(nf("fa-IR-u-nu-arabext")));
+            report(resolved(new Intl.DateTimeFormat("fa-u-nu-latn")));
+            report(resolved(new Intl.RelativeTimeFormat("fa-u-nu-latn")));
+            report(new Intl.ListFormat("fa-u-nu-latn").resolvedOptions().locale);
+            report(new Intl.RelativeTimeFormat("fa-u-nu-latn").format(-3, "day"));
+            report(new Intl.RelativeTimeFormat("en-US-u-nu-arab").format(-3, "day"));
+            // The canonical tag keeps the keyword.
+            report(JSON.stringify(Intl.getCanonicalLocales("FA-u-nu-LATN")));
+            report(JSON.stringify(Intl.getCanonicalLocales("en-US-u-nu-roman")));
+            report(JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["fa-u-nu-latn"])));
+            // A sign's mark is a literal of its own, as the currency's is.
+            report(JSON.stringify(nf("fa").formatToParts(-1234.5)));
+            report(JSON.stringify(nf("en-US-u-nu-arab", {{ style: "percent" }}).formatToParts(0.5)));
+            report(JSON.stringify(new Intl.DateTimeFormat("ko-u-nu-fullwide", {{ timeZone: "UTC", year: "numeric", month: "long", day: "numeric" }}).formatToParts(date)));
+            "#,
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1,234,567.89",
+                "50%",
+                "\u{200e}$\u{a0}1,234.50",
+                "1,234,567.89",
+                "١٬٢٣٤٬٥٦٧٫٨٩",
+                "١٫٢٣٥اس٤",
+                "١٬٢٣٤٫٥٠\u{a0}$",
+                "১.২৩৪.৫৬৭,৮৯",
+                "1,234,567.89",
+                "en-US latn",
+                "fa arabext",
+                "2026/1/5",
+                "٢٠٢٦/١/٥",
+                "January ٥, ٢٠٢٦",
+                "２０２６년 1월 ５일",
+                "５ tháng 1",
+                "١٤:٠٣:٠٧٫٠٠٠",
+                "٢٠٢٦/١/٥",
+                "14:03:07",
+                "fa-u-nu-latn latn",
+                "fa-IR-u-nu-arabext arabext",
+                "fa-u-nu-latn latn",
+                "fa-u-nu-latn latn",
+                "fa",
+                "3 روز پیش",
+                "٣ days ago",
+                "[\"fa-u-nu-latn\"]",
+                "[\"en-US-u-nu-roman\"]",
+                "[\"fa-u-nu-latn\"]",
+                "[{\"type\":\"literal\",\"value\":\"\u{200e}\"},{\"type\":\"minusSign\",\"value\":\"−\"},{\"type\":\"integer\",\"value\":\"۱\"},{\"type\":\"group\",\"value\":\"٬\"},{\"type\":\"integer\",\"value\":\"۲۳۴\"},{\"type\":\"decimal\",\"value\":\"٫\"},{\"type\":\"fraction\",\"value\":\"۵\"}]",
+                "[{\"type\":\"integer\",\"value\":\"٥٠\"},{\"type\":\"percentSign\",\"value\":\"٪\"},{\"type\":\"literal\",\"value\":\"\u{61c}\"}]",
+                r#"[{"type":"year","value":"２０２６"},{"type":"literal","value":"년 "},{"type":"month","value":"1월"},{"type":"literal","value":" "},{"type":"day","value":"５"},{"type":"literal","value":"일"}]"#,
+            ]
+        );
+    }
+
+    /// An invalid value, unit, style or numeric option throws, and
+    /// `format` needs a `RelativeTimeFormat`.
+    #[test]
+    fn relative_times_reject_invalid_arguments() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = new Intl.RelativeTimeFormat("en");
+            try {{ en.format(NaN, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(Infinity, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(undefined, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(-1, "fortnight"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(-1, "DAY"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(1n, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ new Intl.RelativeTimeFormat("en", {{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            try {{ new Intl.RelativeTimeFormat("en", {{ numeric: "sometimes" }}); }} catch (e) {{ report(e.name); }}
+            try {{ Intl.RelativeTimeFormat("en"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+            ]
+        );
+    }
+
+    /// A locale without data resolves to English, as the other formats do.
+    #[test]
+    fn relative_times_fall_back_to_english() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("xx");
+            report(f.resolvedOptions().locale);
+            report(f.format(2, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["en-US", "in 2 days"]);
+    }
+
     /// A named zone the app ships (nsh.json `timeZones`, packed into the
     /// bundle's `i18n` by `nsh-i18n`) formats at its offset at each
     /// instant: across daylight saving time in New York, at half an hour
@@ -2900,6 +3556,124 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// A host with `zones` shipped and `time(zone, name)` formatting an
+    /// hour and minute in `en`.
+    fn host_with_zones(zones: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let zones = zones
+            .iter()
+            .map(|zone| (*zone).to_owned())
+            .collect::<Vec<_>>();
+        let bundle =
+            nsh_i18n::bundle_json(&Default::default(), None, &zones, |w| panic!("{w}")).unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ i18n }} from "nsh:rt";
+            i18n({bundle:?});
+            globalThis.time = (timeZone, timeZoneName) => new Intl.DateTimeFormat("en", {{
+              timeZone, timeZoneName, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+            }});
+            "#
+        ))
+        .unwrap();
+        host
+    }
+
+    /// `timeZoneName: "long"` writes the English long name for a North
+    /// American zone by the instant's daylight saving time.
+    #[test]
+    fn long_zone_names_follow_daylight_saving_time() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "long").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "long").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("America/New_York", "long").resolvedOptions().timeZoneName);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "12:00 Eastern Standard Time",
+                "12:00 Eastern Daylight Time",
+                "long",
+            ]
+        );
+    }
+
+    /// A zone without a bundled long name writes its long offset, and the
+    /// offset forms ignore the abbreviation.
+    #[test]
+    fn long_zone_names_fall_back_to_the_long_offset() {
+        let host = host_with_zones(&["Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("Asia/Kolkata", "long").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "longOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "shortOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["05:30 GMT+05:30", "05:30 GMT+05:30", "05:30 GMT+5:30",]
+        );
+    }
+
+    /// `timeZoneName: "short"` writes what it did before long names.
+    #[test]
+    fn short_zone_names_are_unchanged() {
+        let host = host_with_zones(&["America/New_York", "Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "short").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "short").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("Asia/Kolkata", "short").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["12:00 EST", "12:00 EDT", "05:30 GMT+5:30"]
+        );
+    }
+
+    /// `Intl.supportedValuesOf("timeZone")` lists the shipped zones,
+    /// sorted, as a new array.
+    #[test]
+    fn supported_values_of_lists_the_shipped_zones_sorted() {
+        let host = host_with_zones(&[
+            "America/New_York",
+            "Asia/Kolkata",
+            "Australia/Lord_Howe",
+            "Europe/Istanbul",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const list = Intl.supportedValuesOf("timeZone");
+            report(list.join(","));
+            report([list.includes("America/New_York"), list.includes("Europe/Istanbul")].join());
+            report([...list].sort().join(",") === list.join(","));
+            report(list.length);
+            report(Intl.supportedValuesOf("timeZone") !== list);
+            try {{ Intl.supportedValuesOf("calendar"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "America/New_York,Asia/Kolkata,Australia/Lord_Howe,Europe/Istanbul",
+                "true,true",
+                "true",
+                "4",
+                "true",
+                "RangeError",
+            ]
+        );
+    }
+
     #[test]
     fn timers_fire_in_order_and_cancel() {
         let host = Host::new().unwrap();
@@ -2956,6 +3730,42 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
+    }
+
+    #[test]
+    fn large_and_non_finite_timer_delays_do_not_panic() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            const huge = [
+                setTimeout(() => log.push("huge1"), 1e308),
+                setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
+                setTimeout(() => log.push("huge3"), 1e22),
+                setInterval(() => log.push("huge4"), 1e308),
+            ];
+            if (!huge.every((id) => id > 0)) throw new Error("expected positive ids");
+            "#,
+        )
+        .unwrap();
+        // Unrepresentable delays are skipped instead of panicking or waking the loop.
+        assert!(host.next_timer().is_none());
+        host.eval_source(
+            r#"
+            setTimeout(() => log.push("nan"), NaN);
+            setTimeout(() => log.push("inf"), Infinity);
+            setTimeout(() => log.push("ninf"), -Infinity);
+            setTimeout(() => log.push("neg"), -5);
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["nan,inf,ninf,neg"]);
     }
 
     fn sandboxed(limits: Limits) -> Host {
@@ -3179,6 +3989,19 @@ const report = (v) => text(String(v));
             .is_err()
         );
         assert!(host.fatal().unwrap().contains("more than 1000 changes"));
+    }
+
+    #[test]
+    fn running_out_of_node_ids_stops_the_vm() {
+        let host = sandboxed(Limits::default());
+        host.with_raw(|cx| crate::dom::set_next_id(cx, u32::MAX - 3));
+        // Two ids are left (MAX - 3, MAX - 1); the third element stops it
+        // with an error instead of a panic across the FFI entry point.
+        let result = host.eval_source(
+            r#"import { element } from "nsh:rt"; for (let i = 0; i < 3; i++) element("view");"#,
+        );
+        assert!(result.is_err());
+        assert!(host.fatal().unwrap().contains("NSH node ids ran out"));
     }
 
     #[test]
@@ -3542,5 +4365,229 @@ const report = (v) => text(String(v));
         assert_eq!(errors.borrow().len(), 1, "{:?}", errors.borrow());
         assert!(errors.borrow()[0].contains("limited to 16 MB"));
         assert_eq!(rejections(&logs::take()), Vec::<&String>::new());
+    }
+
+    #[test]
+    fn dispatch_event_without_handler_allocates_no_payload_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element } from "nsh:rt";
+            globalThis.node = element("view");
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+            point(px(10.0), px(20.0)),
+            point(px(110.0), px(120.0)),
+            nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            Some(nsh_core::MouseButton::Left),
+        ));
+        let scroll = EventPayload::Scroll(point(px(0.0), px(42.0)));
+
+        let (bytes_before, objs_before) = host.heap_usage();
+        for _ in 0..1_000 {
+            host.dispatch_event(id, EventKind::MouseMove, &mouse);
+            host.dispatch_event(id, EventKind::Scroll, &scroll);
+            host.dispatch_event(999_998, EventKind::MouseMove, &mouse);
+        }
+        let (bytes_after, objs_after) = host.heap_usage();
+        assert_eq!(
+            objs_after, objs_before,
+            "unhandled events must not allocate JS objects"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "unhandled events must not grow the JS heap"
+        );
+
+        // Once a handler is attached, the event payload is constructed and delivered.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.seen = "";
+            prop(globalThis.node, "onMouseMove", (e) => {
+                globalThis.seen = `${e.position.x},${e.pagePosition.y},${e.modifiers.shift}`;
+            });
+            "#,
+        )
+        .unwrap();
+        host.dispatch_event(id, EventKind::MouseMove, &mouse);
+        let seen: String = host.cx.with(|cx| cx.eval("globalThis.seen").unwrap());
+        assert_eq!(seen, "10,120,true");
+    }
+
+    #[test]
+    fn payloads_without_their_own_fields_convert_without_an_object() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            let json = |payload: &EventPayload| -> String {
+                let value = payload_object(&cx, payload).unwrap();
+                cx.globals().set("payload", value).unwrap();
+                cx.eval("payload === undefined ? 'undefined' : JSON.stringify(payload)")
+                    .unwrap()
+            };
+            assert_eq!(json(&EventPayload::None), "undefined");
+            assert_eq!(json(&EventPayload::Value(PayloadValue::Number(7.5))), "7.5");
+            assert_eq!(
+                json(&EventPayload::Value(PayloadValue::Str("ok".into()))),
+                r#""ok""#
+            );
+            assert_eq!(
+                json(&EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(320.0)),
+                    ("height", PayloadValue::Number(48.5)),
+                    ("label", PayloadValue::Str("x".into())),
+                ])),
+                r#"{"width":320,"height":48.5,"label":"x"}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Json(
+                    serde_json::json!({ "detent": "large", "n": [1, 2] })
+                )),
+                r#"{"detent":"large","n":[1,2]}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Window(Box::new(
+                    nsh_core::desktop::WindowEvent::TitleBar(nsh_core::geometry::Edges::default())
+                ))),
+                "undefined"
+            );
+        });
+    }
+
+    #[test]
+    fn handled_events_get_undefined_json_and_a_nested_content_size() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onFocus", (...args) => {
+                globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
+            });
+            prop(node, "onDetentChange", (e) => {
+                globalThis.seen.push(`detent:${e.detent}`);
+            });
+            prop(node, "onContentSizeChange", (e) => {
+                globalThis.seen.push(
+                    `size:${Object.keys(e)}:${Object.keys(e.size)}:${e.size.width}x${e.size.height}`,
+                );
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(id, EventKind::Focus, &EventPayload::None);
+        host.dispatch_event(
+            id,
+            EventKind::DetentChange,
+            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(48.5)),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+        );
+    }
+
+    /// Micro-benchmark for handled events whose payload is no object of its
+    /// own fields, or a size map nested in one (`cargo test --release -p nsh-js
+    /// --lib bench_handled_event_payloads -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_handled_event_payloads() {
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        const WARM: usize = 1_000;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.count = 0;
+            const count = () => {
+                globalThis.count += 1;
+            };
+            for (const name of ["onFocus", "onDetentChange", "onContentSizeChange"]) {
+                prop(node, name, count);
+            }
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let none = EventPayload::None;
+        let json = EventPayload::Json(serde_json::json!({ "detent": "large" }));
+        let size = EventPayload::Map(vec![
+            ("width", PayloadValue::Number(320.0)),
+            ("height", PayloadValue::Number(48.5)),
+        ]);
+        let cases = [
+            ("focus (none)", EventKind::Focus, &none),
+            ("detentChange (json)", EventKind::DetentChange, &json),
+            (
+                "contentSizeChange (map)",
+                EventKind::ContentSizeChange,
+                &size,
+            ),
+        ];
+        for (name, kind, payload) in cases {
+            for _ in 0..WARM {
+                host.dispatch_event(id, kind, payload);
+            }
+            let t0 = Instant::now();
+            for _ in 0..N {
+                host.dispatch_event(id, kind, payload);
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / N as f64;
+            println!("{N} handled {name}: {ns:.1} ns/event");
+        }
+        let count: f64 = host.cx.with(|cx| cx.eval("globalThis.count").unwrap());
+        assert_eq!(count, (cases.len() * (N + WARM)) as f64);
     }
 }

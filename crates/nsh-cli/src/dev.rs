@@ -28,20 +28,29 @@ const DEBOUNCE: Duration = Duration::from_millis(30);
 pub(crate) struct DevSession {
     entry: PathBuf,
     src_dir: PathBuf,
+    /// The app's directory (`nsh.json`, `locales/`, assets), which may
+    /// sit above `src_dir` when `nsh.json` names `"entry"`.
+    app_dir: PathBuf,
     /// Directories `nsh.json`'s `"watch"` skips: events inside them are
     /// not the app's.
     watch_ignored: Vec<PathBuf>,
     release: bool,
+    /// The platform ID shared with the host for this run.
+    app_id: Option<String>,
     server: DevServer,
     /// Whether other machines may connect.
     devices: Arc<Devices>,
-    /// The modules of the last good development build: updates are
+    /// The modules of the last development build whose update went out
+    /// (also when its bytecode then failed to compile): updates are
     /// computed against it.
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
     /// Files read by the last good build (imports may be outside the app).
-    watch_files: std::cell::RefCell<Vec<PathBuf>>,
+    watch_files: std::cell::RefCell<HashSet<PathBuf>>,
     /// Good builds so far: the first one is "built", the next "rebuilt".
     builds: Cell<u32>,
+    /// Whether the last build failed; when true, fall back to directory-level
+    /// source matching so creating a missing imported file recovers.
+    build_failed: Cell<bool>,
     /// A Rust app (`nsh.json` `"root"`): nothing to bundle, the hosts run
     /// its root; the session serves its assets, its web page and its logs.
     rust_root: bool,
@@ -78,6 +87,7 @@ impl DevSession {
         listen: Listen,
         release: bool,
         limits: Option<nsh_core::js::HostLimits>,
+        app_id: Option<&str>,
     ) -> anyhow::Result<DevSession> {
         let entry = dunce::canonicalize(entry)
             .with_context(|| format!("entry not found: {}", entry.display()))?;
@@ -123,13 +133,16 @@ impl DevSession {
         let session = DevSession {
             entry,
             src_dir,
+            app_dir,
             watch_ignored,
             release,
+            app_id: app_id.map(str::to_owned),
             server,
             devices,
             hot: Default::default(),
             watch_files: Default::default(),
             builds: Cell::new(0),
+            build_failed: Cell::new(false),
             rust_root,
             _attach: attach,
         };
@@ -236,10 +249,18 @@ impl DevSession {
             }
         }
         let mut imported_dirs = HashSet::new();
+        if self.app_dir != self.src_dir && imported_dirs.insert(self.app_dir.clone()) {
+            watcher.watch(&self.app_dir, RecursiveMode::NonRecursive)?;
+            ui::debug(format!("watching {}", ui::path(&self.app_dir)));
+        }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());
+            }
+            // The developer reloaded a host that offered the new build.
+            if self.devices.reload.swap(false, Ordering::Relaxed) {
+                return Err(crate::rust_app::Restart.into());
             }
             let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) else {
                 continue;
@@ -255,9 +276,12 @@ impl DevSession {
                     .iter()
                     .any(|p| app.is_rust(p) && !app.in_watch_ignore(p))
             {
-                return Err(crate::rust_app::Restart.into());
+                if self.rust_changed(app) == RustChange::Restart {
+                    return Err(crate::rust_app::Restart.into());
+                }
+                continue;
             }
-            if !is_source(&event, &self.src_dir, &self.watch_ignored) {
+            if !self.should_rebuild(&event) {
                 continue;
             }
             // A Rust change saved with this one (a checkout, a formatter)
@@ -268,12 +292,41 @@ impl DevSession {
                 rust.as_ref()
                     .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
             };
-            if rust_changed_until(&rx, deadline, is_rust) {
-                return Err(crate::rust_app::Restart.into());
+            if rust_changed_until(&rx, deadline, is_rust)
+                && let Some(app) = &rust
+            {
+                if self.rust_changed(app) == RustChange::Restart {
+                    return Err(crate::rust_app::Restart.into());
+                }
+                continue;
             }
             self.rebuild();
             self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
+    }
+
+    /// The app's Rust code changed. Without a host that asks before
+    /// reloading, the session starts again now. Otherwise its hosts are
+    /// built anew while the running ones stay up, and the hosts offer the
+    /// developer to reload ([`DevServer::restart_ready`]); a build that
+    /// fails is reported to them, and the app keeps running.
+    fn rust_changed(&self, app: &crate::rust_app::RustApp) -> RustChange {
+        rust_change(
+            self.server.prompting_clients(),
+            || {
+                ui::note("the app's Rust code changed: building it while the app runs");
+                self.server.building();
+                app.prebuild()
+            },
+            || {
+                ui::done("built the app's Rust code: reload in the app to run it");
+                self.server.restart_ready();
+            },
+            |error| {
+                ui::report(&error);
+                self.server.publish_error(format!("{error:#}"));
+            },
+        )
     }
 
     /// Watch the directories of shared imports, so atomic saves and new
@@ -320,14 +373,21 @@ impl DevSession {
             return;
         }
         self.server.building();
+        let id = || {
+            self.app_id
+                .clone()
+                .or_else(|| crate::package::app_id(&self.entry).ok())
+        };
         if self.release {
-            match build::compile(&self.entry, true) {
+            match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
-                    self.watch_files.replace(built.watch_files.clone());
+                    self.watch_files
+                        .replace(built.watch_files.iter().cloned().collect());
                     self.serve_assets(&built);
                     let capabilities = built.capabilities_json();
-                    let summary = self.summary(&built);
+                    let summary =
+                        self.summary(built.code.len(), built.bytecode.len(), built.elapsed);
                     self.server.publish(
                         built.bytecode,
                         built.code,
@@ -335,7 +395,7 @@ impl DevSession {
                         nsh_dev::AppInfo {
                             capabilities,
                             url_schemes: built.url_schemes,
-                            id: crate::package::app_id(&self.entry).ok(),
+                            id: id(),
                             window: crate::package::window_json(&self.entry),
                             application: crate::package::application_json(&self.entry),
                         },
@@ -348,14 +408,15 @@ impl DevSession {
             }
             return;
         }
+        let start = Instant::now();
         match build::compile_hot(&self.entry) {
             Ok((built, hot)) => {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
-                self.watch_files.replace(built.watch_files.clone());
+                self.watch_files
+                    .replace(built.watch_files.iter().cloned().collect());
                 self.serve_assets(&built);
-                let summary = self.summary(&built);
                 // Other capabilities: the app starts again under them.
                 let patch = self
                     .hot
@@ -372,22 +433,34 @@ impl DevSession {
                     Some(nsh_bundler::HotPatch::Reload) | None => None,
                 };
                 let capabilities = built.capabilities_json();
-                self.server.publish(
-                    built.bytecode,
+                let code = built.code.len();
+                let mut bytecode = 0;
+                // Hosts running the last build need only the update: it goes
+                // out before the script compiles to bytecode.
+                let published = self.server.publish_hot(
                     built.code,
                     built.source_map,
                     nsh_dev::AppInfo {
                         capabilities,
                         url_schemes: built.url_schemes,
-                        id: crate::package::app_id(&self.entry).ok(),
+                        id: id(),
                         window: crate::package::window_json(&self.entry),
                         application: crate::package::application_json(&self.entry),
                     },
                     patch,
                     built.ui_sets,
+                    |script| build::hot_bytecode(script).inspect(|b| bytecode = b.len()),
                 );
+                // Hosts may run its update even when its bytecode did not
+                // compile: the next update is computed from it.
                 *self.hot.borrow_mut() = Some(hot);
-                self.published(summary);
+                match published {
+                    Ok(()) => {
+                        let summary = self.summary(code, bytecode, start.elapsed());
+                        self.published(summary);
+                    }
+                    Err(err) => self.failed(err),
+                }
             }
             Err(err) => self.failed(err),
         }
@@ -404,17 +477,20 @@ impl DevSession {
         crate::rust_app::set_dev_bundle_web_view(bundle || kept());
     }
 
-    /// What the line of a good build says after its path.
-    fn summary(&self, built: &build::Built) -> String {
+    /// What the line of a good build says after its path: its sizes (`code`
+    /// bytes of JS, `bytecode` bytes of bytecode, 0 when it kept the last
+    /// build's) and `elapsed` the first time, then `elapsed` alone.
+    fn summary(&self, code: usize, bytecode: usize, elapsed: Duration) -> String {
         if self.builds.get() == 0 {
-            built.summary("")
+            build::summary(code, bytecode, 0, "", elapsed)
         } else {
-            ui::dim(format!("({})", ui::duration(built.elapsed)))
+            ui::dim(format!("({})", ui::duration(elapsed)))
         }
     }
 
     /// `✓ built App.tsx (...)`, then `✓ rebuilt App.tsx (18ms), 2 devices`.
     fn published(&self, summary: String) {
+        self.build_failed.set(false);
         let entry = ui::path(&self.entry);
         let builds = self.builds.get();
         self.builds.set(builds + 1);
@@ -430,9 +506,21 @@ impl DevSession {
     }
 
     fn failed(&self, err: build::BuildError) {
+        self.build_failed.set(true);
         let plain = err.plain.clone();
         ui::report(&err.into_error(&self.entry));
         self.server.publish_error(plain);
+    }
+
+    fn should_rebuild(&self, event: &notify::Event) -> bool {
+        should_rebuild(
+            event,
+            &self.src_dir,
+            &self.app_dir,
+            &self.watch_ignored,
+            &self.watch_files.borrow(),
+            self.build_failed.get(),
+        )
     }
 }
 
@@ -450,6 +538,9 @@ struct Devices {
     connected: Mutex<Vec<String>>,
     /// The session ends.
     closing: AtomicBool,
+    /// A host asked to start the session again with the app's Rust code
+    /// built anew ([`ClientEvent::Reload`]).
+    reload: AtomicBool,
 }
 
 impl Devices {
@@ -499,6 +590,11 @@ impl Devices {
                     several,
                 };
                 logger::device(&device, log.level, &log.target, &log.message);
+            }
+            ClientEvent::Reload { device } => {
+                let label = short_name(&self.connected(), &device);
+                ui::event(format!("{label} reloads the app"));
+                self.reload.store(true, Ordering::Relaxed);
             }
             // Only a test session's traced app sends its batches.
             ClientEvent::Trace { .. } => {}
@@ -579,6 +675,34 @@ fn start_server(
 /// arriving until `deadline` changes the app's Rust code (`is_rust`; the
 /// first that does ends the wait). Reads change nothing, as in the watch
 /// loop.
+/// What a change to the app's Rust code does to a development session.
+#[derive(Debug, PartialEq, Eq)]
+enum RustChange {
+    /// It starts again now.
+    Restart,
+    /// It keeps running until a host reloads ([`ClientEvent::Reload`]).
+    Wait,
+}
+
+/// A change to the app's Rust code with `prompting` hosts that ask before
+/// reloading: none starts the session again; else `prebuild` builds what
+/// the next one runs, then `ready` offers it or `failed` reports its error.
+fn rust_change(
+    prompting: usize,
+    prebuild: impl FnOnce() -> anyhow::Result<()>,
+    ready: impl FnOnce(),
+    failed: impl FnOnce(anyhow::Error),
+) -> RustChange {
+    if prompting == 0 {
+        return RustChange::Restart;
+    }
+    match prebuild() {
+        Ok(()) => ready(),
+        Err(error) => failed(error),
+    }
+    RustChange::Wait
+}
+
 fn rust_changed_until(
     rx: &mpsc::Receiver<notify::Event>,
     deadline: Instant,
@@ -594,16 +718,93 @@ fn rust_changed_until(
     false
 }
 
-fn is_source(event: &notify::Event, root: &Path, ignored: &[PathBuf]) -> bool {
-    event.paths.iter().any(|p| {
-        !p.components()
-            .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-            && !in_nested_checkout(root, p)
-            && !ignored.iter().any(|dir| p.starts_with(dir))
-            && matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx" | "js" | "jsx" | "json")
-            )
+/// Normalizes an event path so deletions and renames match canonical entries in
+/// `watch_files` even when the leaf path no longer exists on disk.
+fn normalize_event_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut canonical) = dunce::canonicalize(parent)
+        {
+            for part in missing.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+        || in_nested_checkout(root, path)
+        || ignored.iter().any(|dir| path.starts_with(dir))
+}
+
+fn is_source_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "json")
+    )
+}
+
+fn is_locale_path(path: &Path, app_dir: &Path) -> bool {
+    path.starts_with(app_dir.join("locales"))
+        && matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml" | "json" | "toml")
+        )
+}
+
+fn is_app_config(path: &Path, src_dir: &Path, app_dir: &Path) -> bool {
+    path == app_dir.join("nsh.json")
+        || path == src_dir.join("nsh.json")
+        || path == app_dir.join("nsh.lock")
+}
+
+/// Decides whether `event` should trigger a JS/TSX rebuild.
+///
+/// After a successful build (`!build_failed && !watch_files.is_empty()`), only
+/// exact recorded bundler inputs, app configuration files, and `locales/` files
+/// rebuild so unimported scripts or test fixtures in the same directory do not
+/// reload the app. After a build error, matching widens to any non-ignored
+/// source extension so creating a missing import recovers automatically.
+fn should_rebuild(
+    event: &notify::Event,
+    src_dir: &Path,
+    app_dir: &Path,
+    ignored: &[PathBuf],
+    watch_files: &HashSet<PathBuf>,
+    build_failed: bool,
+) -> bool {
+    let filter_by_inputs = !build_failed && !watch_files.is_empty();
+    event.paths.iter().any(|raw| {
+        let path = normalize_event_path(raw);
+        if is_excluded_path(raw, src_dir, ignored) || is_excluded_path(&path, src_dir, ignored) {
+            return false;
+        }
+        if is_app_config(&path, src_dir, app_dir)
+            || is_app_config(raw, src_dir, app_dir)
+            || is_locale_path(&path, app_dir)
+            || is_locale_path(raw, app_dir)
+        {
+            return true;
+        }
+        if filter_by_inputs {
+            watch_files.contains(&path) || watch_files.contains(raw)
+        } else {
+            is_source_extension(&path)
+        }
     })
 }
 
@@ -788,7 +989,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let entry = dir.join("App.tsx");
         std::fs::write(&entry, "export default function App() { return null; }\n").unwrap();
-        let session = super::DevSession::start(&entry, on_network(0), false, None).unwrap();
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
         let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
         assert_eq!(session.loopback_url(), expected);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -893,32 +1094,48 @@ mod tests {
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
         };
         let no_ignored: Vec<std::path::PathBuf> = Vec::new();
-        assert!(super::is_source(
+        let no_watch_files = std::collections::HashSet::new();
+        assert!(super::should_rebuild(
             &saved(dir.join("App.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("src/view.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(nested.join("App.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(nested.join("src/view.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
         // The app's own `.git` is not a checkout below it.
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("App.tsx")),
             &dir,
-            &no_ignored
+            &dir,
+            &no_ignored,
+            &no_watch_files,
+            false,
         ));
         // What `watch.ignore` names is skipped, however it is spelled.
         let ignored = super::ignored_dirs(
@@ -937,21 +1154,302 @@ mod tests {
                 dir.join(".worktrees/feature")
             ]
         );
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(dir.join("vendor/lib.ts")),
             &dir,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(!super::is_source(
+        assert!(!super::should_rebuild(
             &saved(dir.join("third/jpeg/turbo.ts")),
             &dir,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            false,
         ));
-        assert!(super::is_source(
+        assert!(super::should_rebuild(
             &saved(dir.join("third/png.ts")),
             &dir,
-            &ignored
+            &dir,
+            &ignored,
+            &no_watch_files,
+            false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watcher_filters_unimported_files_and_recovers_after_failed_builds() {
+        use std::collections::HashSet;
+
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind, RemoveKind},
+        };
+
+        let raw_root =
+            std::env::temp_dir().join(format!("nsh-watch-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw_root);
+        let raw_app = raw_root.join("app");
+        let raw_sub = raw_app.join("nested");
+        let raw_shared = raw_root.join("shared");
+        std::fs::create_dir_all(&raw_sub).unwrap();
+        std::fs::create_dir_all(&raw_shared).unwrap();
+        std::fs::create_dir_all(raw_app.join("locales")).unwrap();
+        std::fs::create_dir_all(raw_app.join("tests/fixture")).unwrap();
+        std::fs::write(raw_app.join("App.tsx"), "export {};\n").unwrap();
+        std::fs::write(raw_sub.join("dep.ts"), "export const dep = 1;\n").unwrap();
+        std::fs::write(raw_shared.join("used.ts"), "export const used = 1;\n").unwrap();
+        std::fs::write(raw_shared.join("unused.ts"), "export const unused = 1;\n").unwrap();
+        std::fs::write(raw_app.join("logo.png"), b"png").unwrap();
+
+        let app_dir = dunce::canonicalize(&raw_app).unwrap();
+        let src_dir = app_dir.clone();
+        let watch_files: HashSet<std::path::PathBuf> = [
+            dunce::canonicalize(raw_app.join("App.tsx")).unwrap(),
+            dunce::canonicalize(raw_sub.join("dep.ts")).unwrap(),
+            dunce::canonicalize(raw_shared.join("used.ts")).unwrap(),
+            dunce::canonicalize(raw_app.join("logo.png")).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+
+        let modified = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let created = |path: std::path::PathBuf| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+        };
+        let removed = |path: std::path::PathBuf| {
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+
+        // Unimported scripts, fixtures, and sibling files do not trigger.
+        for path in [
+            raw_app.join("tests/unused.ts"),
+            raw_app.join("scripts/build.ts"),
+            raw_app.join("generated/probe.js"),
+            raw_app.join("target/info.json"),
+            raw_app.join("tests/fixture/nsh.json"),
+            raw_shared.join("unused.ts"),
+            raw_app.clone(),
+        ] {
+            assert!(
+                !super::should_rebuild(
+                    &modified(path.clone()),
+                    &src_dir,
+                    &app_dir,
+                    &no_ignored,
+                    &watch_files,
+                    false
+                ),
+                "unexpected rebuild for {}",
+                path.display()
+            );
+        }
+
+        // Imported sources, assets, configs, and new locale files trigger.
+        for event in [
+            modified(raw_app.join("App.tsx")),
+            modified(raw_shared.join("used.ts")),
+            modified(raw_app.join("logo.png")),
+            created(raw_app.join("nsh.json")),
+            created(raw_app.join("locales/fr.yml")),
+        ] {
+            assert!(
+                super::should_rebuild(&event, &src_dir, &app_dir, &no_ignored, &watch_files, false),
+                "expected rebuild for {event:?}"
+            );
+        }
+        assert!(!super::should_rebuild(
+            &created(raw_app.join("locales/README.md")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            false,
+        ));
+
+        // Deleting an imported file (or its parent directory) still matches
+        // its canonical entry in `watch_files` even via non-canonical paths.
+        std::fs::remove_dir_all(&raw_sub).unwrap();
+        assert!(super::should_rebuild(
+            &removed(raw_sub.join("dep.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            false,
+        ));
+        assert!(!super::should_rebuild(
+            &removed(raw_app.join("tests/unused.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            false,
+        ));
+
+        // After a build failure, newly created source files trigger recovery
+        // while ignored paths and non-source files stay skipped.
+        assert!(super::should_rebuild(
+            &created(raw_app.join("missing-import.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+        assert!(!super::should_rebuild(
+            &created(raw_app.join("README.md")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+        assert!(!super::should_rebuild(
+            &created(raw_app.join(".nsh/types/nsh/index.d.ts")),
+            &src_dir,
+            &app_dir,
+            &no_ignored,
+            &watch_files,
+            true,
+        ));
+
+        let _ = std::fs::remove_dir_all(&raw_root);
+    }
+
+    #[test]
+    fn dev_session_filters_by_watch_files_and_recovers_across_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind, RemoveKind},
+        };
+
+        for release in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-dev-watch-lifecycle-{release}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("tests")).unwrap();
+            std::fs::create_dir_all(dir.join("locales")).unwrap();
+            std::fs::write(
+                dir.join("nsh.json"),
+                r#"{
+                    "name": "Watch lifecycle",
+                    "theme": "theme.json",
+                    "resolve": { "alias": { "./label": "./active-label.ts" } }
+                }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("theme.json"),
+                r#"{"cssVars":{"theme":{},"light":{},"dark":{}}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("locales/en.json"), r#"{"hello":"Hello"}"#).unwrap();
+            std::fs::write(dir.join("label.ts"), "export const label = 'shadowed';\n").unwrap();
+            std::fs::write(
+                dir.join("active-label.ts"),
+                "export const label = 'active';\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("tests/unused.ts"), "export const unused = true;\n").unwrap();
+            let entry = dir.join("App.tsx");
+            let initial_app = "import { mount, Text } from 'nsh';\n\
+                import { label } from './label';\n\
+                mount(() => <Text>{label}</Text>);\n";
+            std::fs::write(&entry, initial_app).unwrap();
+
+            let session =
+                super::DevSession::start(&entry, super::Listen::new(0, false), release, None, None)
+                    .unwrap();
+            assert!(!session.build_failed.get());
+
+            let modified = |path: std::path::PathBuf| {
+                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+            };
+            let removed = |path: std::path::PathBuf| {
+                Event::new(EventKind::Remove(RemoveKind::File)).add_path(path)
+            };
+            let created = |path: std::path::PathBuf| {
+                Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+            };
+
+            assert!(!session.should_rebuild(&modified(dir.join("tests/unused.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("label.ts"))));
+            assert!(session.should_rebuild(&modified(dir.join("active-label.ts"))));
+            assert!(session.should_rebuild(&modified(dir.join("nsh.json"))));
+            assert!(session.should_rebuild(&modified(dir.join("theme.json"))));
+            assert!(session.should_rebuild(&modified(dir.join("locales/en.json"))));
+            assert!(session.should_rebuild(&created(dir.join("locales/ja.yml"))));
+
+            std::fs::remove_file(dir.join("active-label.ts")).unwrap();
+            assert!(session.should_rebuild(&removed(dir.join("active-label.ts"))));
+
+            // Point App.tsx at a missing module so the rebuild fails, then verify
+            // creating the missing file triggers recovery and restores strict filtering.
+            std::fs::write(&entry, initial_app.replace("./label", "./new-label")).unwrap();
+            session.rebuild();
+            assert!(session.build_failed.get());
+
+            std::fs::write(
+                dir.join("new-label.ts"),
+                "export const label = 'recovered';\n",
+            )
+            .unwrap();
+            assert!(session.should_rebuild(&created(dir.join("new-label.ts"))));
+
+            session.rebuild();
+            assert!(!session.build_failed.get());
+            assert!(session.should_rebuild(&modified(dir.join("new-label.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("tests/unused.ts"))));
+            assert!(!session.should_rebuild(&modified(dir.join("active-label.ts"))));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_rust_change_waits_for_a_reload_when_a_host_asks() {
+        use super::{Devices, RustChange, rust_change};
+        // No host asks: the session starts again at once, building nothing.
+        assert_eq!(
+            rust_change(0, || panic!("no prebuild"), || panic!(), |_| panic!()),
+            RustChange::Restart
+        );
+        // A host asks: the build runs while the app does, and the session
+        // goes on until the host reloads.
+        let mut offered = false;
+        assert_eq!(
+            rust_change(1, || Ok(()), || offered = true, |_| panic!()),
+            RustChange::Wait
+        );
+        assert!(offered);
+        // A build that fails is reported, and the session goes on too.
+        let mut reported = None;
+        assert_eq!(
+            rust_change(
+                1,
+                || Err(anyhow::anyhow!("error[E0308]")),
+                || panic!(),
+                |e| reported = Some(e.to_string())
+            ),
+            RustChange::Wait
+        );
+        assert_eq!(reported.as_deref(), Some("error[E0308]"));
+        // The host's reload is what ends it.
+        let devices = Devices::default();
+        assert!(!devices.reload.load(std::sync::atomic::Ordering::Relaxed));
+        devices.on_event(nsh_dev::ClientEvent::Reload {
+            device: "macOS".into(),
+        });
+        assert!(devices.reload.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

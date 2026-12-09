@@ -83,7 +83,7 @@ use gpui::{
     WindowAppearance, px,
 };
 use nsh_core::{
-    Color, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    Color, Command, AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
     Points, ROOT_ID,
     platform::{Appearance, clipboard},
 };
@@ -1533,6 +1533,12 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
+        // The app's design tokens, for the platform's own controls: the
+        // dialogs drawn here keep the Windows backend's colors and the
+        // system's accent (`Palette`), the menus and title row their own
+        // (`chrome::Theme`), and the app's views already have the tokens
+        // resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("gpui", &other),
     }
 }
@@ -2836,7 +2842,7 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];

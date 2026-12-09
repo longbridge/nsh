@@ -31,9 +31,9 @@
 use std::sync::Arc;
 
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Gradient, KeyframeAnimation,
-    Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform, Transition,
-    TransitionProps, ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
+    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
+    TransformKind, Transition, TransitionProps, ViewStyle,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
 
@@ -122,6 +122,51 @@ impl Live {
             && !self.color.running()
             && self.presence.is_none()
             && self.keyframes.is_none()
+    }
+
+    /// When this `Live` is actively animating only a pure 2D translation,
+    /// returns `Some((target_dx, target_dy))` — the remaining point delta from
+    /// `current.transform` to the style track's resting target (`(0, 0)` when
+    /// only a same-size frame move or vertical-shift keyframe runs).
+    /// Returns `None` if idle or if any active track changes opacity, color,
+    /// size, non-transform style properties, scale, rotation, skew, or
+    /// perspective.
+    #[doc(hidden)]
+    pub fn pure_translation(&self, current: &ViewStyle) -> Option<(Points, Points)> {
+        if self.idle()
+            || self.color.running()
+            || self.presence.is_some()
+            || self.opacity != 1.0
+            || self.extra.scale != 1.0
+            || self.extra.rotate.0 != 0.0
+        {
+            return None;
+        }
+        if self
+            .keyframes
+            .as_ref()
+            .is_some_and(|run| !matches!(run.animation.keyframes, Keyframes::Bounce))
+        {
+            return None;
+        }
+        if let Some(ft) = &self.frame
+            && ft.from.size != ft.to.size
+        {
+            return None;
+        }
+        let (cur_tx, cur_ty) = pure_2d_translation(&current.transform)?;
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        if let Some(st) = &self.style {
+            let non_transform = TransitionProps(st.props.0 & !TransitionProps::TRANSFORM);
+            if differs(&st.from, &st.to, non_transform) {
+                return None;
+            }
+            let _ = pure_2d_translation(&st.from.transform)?;
+            let (to_tx, to_ty) = pure_2d_translation(&st.to.transform)?;
+            dx += to_tx - cur_tx;
+            dy += to_ty - cur_ty;
+        }
+        Some((Points(dx), Points(dy)))
     }
 
     /// When what animates next ends (ms, the clock [`Live::step`] is
@@ -379,26 +424,46 @@ pub fn restyle(
     style: &mut Box<ViewStyle>,
     reduce_motion: bool,
 ) -> Option<Restyle> {
+    restyle_supported(
+        old,
+        style,
+        reduce_motion,
+        TransitionProps(TransitionProps::ALL),
+    )
+}
+
+/// Like [`restyle`], but restricts animated properties to `supported` without
+/// altering `style.transition` so final-frame writes keep the declared policy.
+#[doc(hidden)]
+pub fn restyle_supported(
+    old: &ViewStyle,
+    style: &mut Box<ViewStyle>,
+    reduce_motion: bool,
+    supported: TransitionProps,
+) -> Option<Restyle> {
     // Keyframes restart only when the animation itself changes, as in CSS.
     let keyframes_changed = style.animation != old.animation;
-    let transition = style.transition.filter(|t| {
-        !reduce_motion
+    let transition = style.transition.and_then(|t| {
+        let props = TransitionProps(t.properties.0 & supported.0);
+        (!reduce_motion
             && t.run_ms() + t.delay > 0.0
-            && differs(old, style, t.properties)
+            && props.0 != 0
+            && differs(old, style, props)
             // A view's first style does not transition from the defaults.
-            && *old != ViewStyle::default()
+            && *old != ViewStyle::default())
+        .then_some((t, props))
     });
     if transition.is_none() && !keyframes_changed {
         return None;
     }
     let keyframes = keyframes_changed.then(|| style.animation.filter(|_| !reduce_motion));
-    let track = transition.map(|t| {
+    let track = transition.map(|(t, props)| {
         let to = style.clone();
-        lerp_style(style, old, &to, t.properties, 0.0);
+        lerp_style(style, old, &to, props, 0.0);
         StyleTrack {
             from: Box::new(old.clone()),
             to,
-            props: t.properties,
+            props,
             timing: Timing::transition(&t),
         }
     });
@@ -870,6 +935,22 @@ pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
+/// Total `(tx, ty)` when `t` evaluates to a pure 2D translation (no scale,
+/// rotation, skew, perspective, or unresolved size fractions).
+fn pure_2d_translation(t: &Transform) -> Option<(f32, f32)> {
+    let mut tx = 0.0f32;
+    let mut ty = 0.0f32;
+    for op in t.ops() {
+        match op.kind {
+            TransformKind::TranslateX => tx += op.value,
+            TransformKind::TranslateY => ty += op.value,
+            _ if op.value == op.kind.identity() => {}
+            _ => return None,
+        }
+    }
+    Some((tx, ty))
+}
+
 /// Interpolates transform lists entry by entry when their kinds match (an
 /// empty list stands for the identity of the other); `None` when they
 /// cannot be interpolated and the new list applies at once.
@@ -933,6 +1014,20 @@ fn box_shadows(s: &ViewStyle) -> &[BoxShadow] {
     s.effects.as_deref().map_or(&[], |e| &e.box_shadows)
 }
 
+/// Only a lone `blur()` (or `none`) has a scalar radius here; other filter
+/// lists apply at once.
+fn blur_radius(style: &ViewStyle) -> Option<Points> {
+    match style
+        .effects
+        .as_deref()
+        .map_or(&[][..], |e| e.filters.as_slice())
+    {
+        [] => Some(Points::ZERO),
+        [Filter::Blur(radius)] => Some(*radius),
+        _ => None,
+    }
+}
+
 fn mask_images(s: &ViewStyle) -> &[Gradient] {
     s.effects.as_deref().map_or(&[], |e| &e.mask_images)
 }
@@ -948,7 +1043,7 @@ fn lerp_masks(a: &[Gradient], b: &[Gradient], t: f32) -> Option<Vec<Gradient>> {
     a.iter().zip(b).map(|(a, b)| a.lerp(b, t)).collect()
 }
 
-/// True if `a` and `b` differ in what `props` animates.
+/// Whether the selected property groups have an interpolable change.
 fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
     (props.has(TransitionProps::COLORS)
         && (a.background_color != b.background_color
@@ -958,6 +1053,8 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
         || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
+        || (props.has(TransitionProps::FILTER)
+            && matches!((blur_radius(a), blur_radius(b)), (Some(a), Some(b)) if a != b))
         // To or from `none` it changes at once, as in CSS.
         || (props.has(TransitionProps::CLIP_PATH)
             && a.clip_path().is_some()
@@ -1010,22 +1107,36 @@ fn lerp_style(
             out.effects = Some(Arc::new(effects));
         }
     }
+    if props.has(TransitionProps::FILTER)
+        && let (Some(a), Some(b)) = (blur_radius(from), blur_radius(to))
+        && a != b
+    {
+        // Preserve other effects already interpolated, including box shadows.
+        let radius = lerp_points(a, b, t).max(Points::ZERO);
+        if radius > Points::ZERO {
+            Arc::make_mut(out.effects.get_or_insert_with(Default::default)).filters =
+                vec![Filter::Blur(radius)];
+        } else if let Some(effects) = out.effects.as_mut() {
+            Arc::make_mut(effects).filters.clear();
+            if **effects == Effects::default() {
+                out.effects = None;
+            }
+        }
+    }
     if props.has(TransitionProps::CLIP_PATH)
         && let (Some(a), Some(b)) = (from.clip_path(), to.clip_path())
         && a != b
     {
-        let mut effects = out.effects.as_deref().cloned().unwrap_or_default();
+        let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
         effects.clip_path = Some(a.lerp(b, t));
-        out.effects = Some(Arc::new(effects));
     }
     if props.has(TransitionProps::MASK) {
         let (ma, mb) = (mask_images(from), mask_images(to));
         if ma != mb
             && let Some(masks) = lerp_masks(ma, mb, t)
         {
-            let mut effects = out.effects.as_deref().cloned().unwrap_or_default();
+            let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
             effects.mask_images = masks;
-            out.effects = Some(Arc::new(effects));
         }
     }
     if props.has(TransitionProps::SHAPE) {
@@ -1074,6 +1185,116 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    fn foreground_style(filter: &str) -> Box<ViewStyle> {
+        let mut style = crate::Style::default();
+        style.set("filter", crate::StyleValue::Str(filter)).unwrap();
+        style
+            .set("transitionProperty", crate::StyleValue::Str("filter"))
+            .unwrap();
+        style
+            .set("transitionDuration", crate::StyleValue::Number(280.0))
+            .unwrap();
+        style
+            .set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+        Box::new(style.view)
+    }
+
+    #[test]
+    fn foreground_blur_reaches_none_in_280ms() {
+        let old = foreground_style("blur(18px)");
+        let mut style = foreground_style("none");
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        assert_eq!(blur_radius(&style), Some(Points(18.0)));
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        assert!(close(blur_radius(&style).unwrap().0, 9.0));
+        assert!(live.step(280.0, &mut frame, &mut style).finished);
+        assert!(style.effects.is_none());
+    }
+
+    #[test]
+    fn foreground_blur_reverses_from_the_displayed_radius() {
+        let old = foreground_style("blur(18px)");
+        let mut style = foreground_style("blur(0px)");
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        let mut reversed = foreground_style("blur(18px)");
+        live.restyle(restyle(&style, &mut reversed, false).unwrap());
+        assert!(close(blur_radius(&reversed).unwrap().0, 9.0));
+        live.step(140.0, &mut frame, &mut reversed);
+        live.step(280.0, &mut frame, &mut reversed);
+        assert!(close(blur_radius(&reversed).unwrap().0, 13.5));
+        assert!(live.step(420.0, &mut frame, &mut reversed).finished);
+        assert_eq!(blur_radius(&reversed), Some(Points(18.0)));
+    }
+
+    #[test]
+    fn foreground_blur_skips_motion_when_reduced_or_unchanged() {
+        let mut initial = foreground_style("blur(18px)");
+        assert!(restyle(&ViewStyle::default(), &mut initial, false).is_none());
+        assert_eq!(blur_radius(&initial), Some(Points(18.0)));
+        let old = foreground_style("blur(18px)");
+        let mut style = foreground_style("none");
+        assert!(restyle(&old, &mut style, true).is_none());
+        assert_eq!(blur_radius(&style), Some(Points::ZERO));
+        let old = foreground_style("none");
+        let mut style = foreground_style("blur(0px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+        let mut style = foreground_style("brightness(0.5) blur(18px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+    }
+
+    #[test]
+    fn foreground_blur_preserves_sibling_effects_and_zero_clears_effects() {
+        let mut from = crate::Style::default();
+        from.set("boxShadow", crate::StyleValue::Str("0 2px 4px #000000"))
+            .unwrap();
+        from.set("filter", crate::StyleValue::Str("blur(16px)"))
+            .unwrap();
+        from.set("transitionProperty", crate::StyleValue::Str("all"))
+            .unwrap();
+        from.set("transitionDuration", crate::StyleValue::Number(200.0))
+            .unwrap();
+        from.set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+
+        let mut to = crate::Style::default();
+        to.set("boxShadow", crate::StyleValue::Str("0 10px 20px #000000"))
+            .unwrap();
+        to.set("filter", crate::StyleValue::Str("none")).unwrap();
+        to.set("transitionProperty", crate::StyleValue::Str("all"))
+            .unwrap();
+        to.set("transitionDuration", crate::StyleValue::Number(200.0))
+            .unwrap();
+        to.set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+
+        let mut style = Box::new(to.view);
+        let mut live = Live::default();
+        live.restyle(restyle(&from.view, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(100.0, &mut frame, &mut style);
+        assert!(close(blur_radius(&style).unwrap().0, 8.0));
+        let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
+        assert!(close(shadow.offset_y.0, 6.0));
+        assert!(close(shadow.blur.0, 12.0));
+
+        // Transitioning from `none` to `blur(18px)` starts with `effects: None`
+        // at t = 0 instead of attaching a zero-radius blur layer during a delay.
+        let mut delayed = foreground_style("blur(18px)");
+        delayed.transition.as_mut().unwrap().delay = 100.0;
+        let old_none = foreground_style("none");
+        let _ = restyle(&old_none, &mut delayed, false).unwrap();
+        assert!(delayed.effects.is_none());
     }
 
     #[test]
@@ -1933,5 +2154,80 @@ mod tests {
         assert!(color.step(1200.0));
         assert!(!color.running() && color.value().is_none());
         assert!(!color.step(1216.0));
+    }
+
+    #[test]
+    fn pure_translation_accepts_only_pure_2d_translation_tracks() {
+        let mut from_style = ViewStyle {
+            background_color: Color::rgba(255, 255, 255, 255),
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::ALL),
+                duration: 200.0,
+                delay: 0.0,
+                easing: [0.0, 0.0, 1.0, 1.0],
+                spring: None,
+            }),
+            ..ViewStyle::default()
+        };
+        let _ = from_style.transform.push(TransformKind::TranslateX, 0.0);
+
+        // Pure translateX transition reports remaining delta.
+        let mut to_style = Box::new(from_style.clone());
+        to_style.transform = Transform::IDENTITY;
+        let _ = to_style.transform.push(TransformKind::TranslateX, 80.0);
+        let mut live = Live::default();
+        live.restyle(restyle(&from_style, &mut to_style, false).expect("transitions"));
+        assert_eq!(
+            live.pure_translation(&to_style),
+            Some((Points(80.0), Points(0.0)))
+        );
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut to_style);
+        live.step(100.0, &mut frame, &mut to_style);
+        assert_eq!(
+            live.pure_translation(&to_style),
+            Some((Points(40.0), Points(0.0)))
+        );
+        live.step(200.0, &mut frame, &mut to_style);
+        assert!(live.idle());
+        assert_eq!(live.pure_translation(&to_style), None);
+
+        // Concurrent color transition rejects pure translation.
+        let mut colored = Box::new(from_style.clone());
+        colored.transform = Transform::IDENTITY;
+        let _ = colored.transform.push(TransformKind::TranslateX, 80.0);
+        colored.background_color = Color::BLACK;
+        let mut live = Live::default();
+        live.restyle(restyle(&from_style, &mut colored, false).expect("transitions"));
+        assert_eq!(live.pure_translation(&colored), None);
+
+        // Concurrent rotation rejects pure translation.
+        let mut rotated = Box::new(from_style.clone());
+        let _ = rotated.transform.push(TransformKind::Rotate, 45.0);
+        let mut live = Live::default();
+        live.restyle(restyle(&from_style, &mut rotated, false).expect("transitions"));
+        assert_eq!(live.pure_translation(&rotated), None);
+
+        // Same-size frame move is pure translation; resize is not.
+        let mut live = Live::default();
+        let f0 = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let f1 = Bounds::new(
+            point(Points(40.0), Points(10.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let f2 = Bounds::new(
+            point(Points(40.0), Points(10.0)),
+            size(Points(120.0), Points(50.0)),
+        );
+        live.move_frame(f0, f1, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        assert_eq!(
+            live.pure_translation(&from_style),
+            Some((Points(0.0), Points(0.0)))
+        );
+        live.move_frame(f0, f2, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        assert_eq!(live.pure_translation(&from_style), None);
     }
 }

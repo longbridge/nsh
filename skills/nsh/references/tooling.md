@@ -221,6 +221,8 @@ nsh package --target linux            # <Name>/ and <Name>.tar.gz
 nsh package --target windows          # <Name>\ and <Name>.zip
 nsh package --target ios-simulator --run
 nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" --profile AppStore.mobileprovision
+nsh package --target macos --format pkg --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile MacAppStore.provisionprofile --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
 nsh package --target android --keystore release.jks --key-alias upload
 nsh package --target web              # static site
 ```
@@ -228,6 +230,7 @@ nsh package --target web              # static site
 - Output goes to `.nsh/out/`, or `-o`.
 - `nsh.json` gives `name`, `id` (required), `version`, `build`, `icon`. Flags override them: `--name`, `--id`, `--app-version`, `--build`, `--icon`. What NSH cannot read (unknown keys, values of an unknown form) is warned of and left out. A `com.example.` id warns.
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
+- A Mac App Store package (`--format pkg`) needs `"com.apple.security.app-sandbox": true` in `macos.entitlements`, `macos.infoPlist.LSApplicationCategoryType` and an `icon`; it leaves out `updater`.
 - Android defaults to the debug key and to `arm64-v8a` and `armeabi-v7a`. `--abi` changes them. `NSH_KEYSTORE_PASSWORD` holds the password.
 - A TSX entry adds its name: `nsh package App.tsx --target ...`. A mixed app is run from its directory the same way, with Cargo building its runner.
 

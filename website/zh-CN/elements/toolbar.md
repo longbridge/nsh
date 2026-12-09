@@ -157,6 +157,8 @@ fn formatting() -> impl IntoElement {
 </Toolbar>
 ```
 
+键盘所在的项目变成禁用时（例如已经没有可重做内容的“重做”），焦点交给后面下一个可用的项目，没有就交给前一个，键盘仍然留在工具栏里。
+
 ## 无障碍
 
 - `Toolbar` 的角色是 `"toolbar"`，名字来自 `accessibilityLabel`，并把 `axis` 报告为它的方向；它的项目仍然各自是一个元素。在 iOS 上工具栏是 VoiceOver 进入的语义分组。

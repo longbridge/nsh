@@ -220,6 +220,7 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `lineHeight` | Points | `.line_height(px(..))` |
 | `letterSpacing` | Points | `.letter_spacing(px(..))` |
 | `textAlign` | `"auto"`, `"left"`, `"center"`, `"right"`, `"justify"`, `"start"`, `"end"`: `left` and `right` keep their sides right to left, `start` and `end` follow the direction | `.text_left()`, `.text_center()`, `.text_right()`, `.text_justify()` |
+| `textIndent` | Points, or `em` of the font size (`"2em"`): how far the first line of every paragraph starts in from the leading edge; a negative value is 0 (the first line does not hang into the margin) | `.text_indent(px(..))` |
 | `textAlignVertical` | `"auto"`, `"top"`, `"center"`, `"bottom"`: where text shorter than its box sits | |
 | `textTransform` | `"none"`, `"uppercase"`, `"lowercase"`, `"capitalize"` | `.normal_case()`, `.uppercase()`, `.lowercase()`, `.capitalize()` |
 | `textDecorationLine` | `"none"`, `"underline"`, `"line-through"`, `"underline line-through"` | `.no_underline()`, `.underline()`, `.line_through()` |
@@ -228,6 +229,9 @@ baseline. A view without text (an image, a colored box) stands on its bottom edg
 | `textShadow` | CSS's `text-shadow`, a shadow behind the glyphs: `"2px 2px 4px rgb(0 0 0 / 0.6)"` (offsets, blur, color), or its layers as numbers, `[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`; several layers draw as the widest | `.text_shadow([TextShadow { .. }])`, `.text_shadow_sm()`, ..., `.text_shadow_color(..)` |
 | `fontVariant` | OpenType features: `["tabular-nums"]`, `"small-caps"`, `"oldstyle-nums"`, `"lining-nums"`, `"proportional-nums"` | `.tabular_nums()`, `.small_caps()`, `.oldstyle_nums()`, `.lining_nums()`, `.proportional_nums()` |
 | `writingDirection` | `"auto"`, `"ltr"`, `"rtl"`: the base direction of the paragraph | `.writing_direction(WritingDirection::Rtl)` |
+| `fontSmoothing` | Inherited glyph rendering. The default is `"auto"`, which uses platform rendering. Choose `"antialiased"` for lighter grayscale rendering on macOS. | `.font_smoothing(FontSmoothing::Antialiased)` |
+
+The browser setting takes effect on macOS. Web text and `<Input>` follow CSS inheritance when unset. Set `"auto"` (or the `subpixel-antialiased` class) to reset an inherited value. The native macOS `<Input>` uses AppKit's font rendering.
 
 A text element is also a view: it takes backgrounds, borders, corners, padding and the other [view styles](./styling.md).
 
@@ -271,7 +275,7 @@ text(file_path).number_of_lines(1).text_overflow(EllipsizeMode::Middle)
 | Style key / prop | Rust | Description |
 |---|---|---|
 | `numberOfLines` (style) | `.number_of_lines(n)` | The most lines shown; `0` (default) shows them all |
-| `textOverflow` (style) | `.text_overflow(EllipsizeMode::Middle)` | How text that does not fit is cut: an ellipsis at the end (`"ellipsis"`, default), at the start (`"ellipsis-start"`) or in the middle (`"ellipsis-middle"`), or `"clip"` |
+| `textOverflow` (style) | `.text_overflow(EllipsizeMode::Middle)` | How text that does not fit is cut: an ellipsis at the end (`"ellipsis"`, default; it follows the last word or character shown, never a space), at the start (`"ellipsis-start"`) or in the middle (`"ellipsis-middle"`), or `"clip"` |
 | `adjustsFontSizeToFit` | `.shrink_to_fit(min_scale)` | Shrink the font until the text fits its lines and box |
 | `minimumFontScale` | | How far `adjustsFontSizeToFit` may shrink (0–1) |
 
@@ -291,7 +295,7 @@ text(move || total.get())
 
 The Tailwind classes `line-clamp-*`, `text-ellipsis` and `text-clip` set the same keys, and `truncate` (`.truncate()`) is one line cut with an ellipsis; as style keys they also take state styles and variants.
 
-`whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line. `text-pretty` (`.text_pretty()`) wraps without leaving a word or two alone on the last line: a last line shorter than a quarter of the box takes words from the lines above, without adding a line. `whitespace-normal` (`.whitespace_normal()`) wraps as usual. Set on a view, they reach the texts inside it, as CSS's `white-space` does:
+`whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line; with `overflow-hidden text-ellipsis` that line ends in an ellipsis, as with `truncate`. `text-pretty` (`.text_pretty()`) wraps without leaving a word or two alone on the last line: a last line shorter than a quarter of the box takes words from the lines above, without adding a line. With `line-clamp-*` it does the same while the text fits within the clamp, and leaves a text cut at the clamp as it is. `whitespace-normal` (`.whitespace_normal()`) wraps as usual. Set on a view, they reach the texts inside it, as CSS's `white-space` does:
 
 ```tsx tabs
 <Text class="text-pretty">{description}</Text>
@@ -336,7 +340,7 @@ In desktop browsers text is selectable by default, as on a web page, except insi
 text(order_number).select_text().selection_color(rgb(0x7c3aed))
 ```
 
-To copy from code (a Copy button), use `set_clipboard(..)` in Rust or [`Clipboard`](../modules/nsh.md#clipboard) in TSX.
+To copy from code (a Copy button), use `set_clipboard_text(..)` in Rust or [`Clipboard`](../modules/nsh.md#clipboard) in TSX.
 
 In the terminal host, drag across a selectable view or Text to select whole graphemes; a double click selects a word and a triple click its paragraph, and dragging on from either extends the selection by words or paragraphs.
 Selected Cells use reversed colors. Copy with Ctrl+C, Ctrl+Shift+C, Ctrl+Insert, Alt+W or Cmd+C; the host sends the

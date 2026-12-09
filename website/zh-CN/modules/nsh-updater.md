@@ -38,7 +38,7 @@ interface UpdatePromptOptions {
 }
 ```
 
-像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。
+像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。这个窗口属于 NSH，不属于应用：不需要 `nsh.json` 声明 `capabilities.windows`，也不计入它的 `max`。
 
 提示把用户选择的「跳过这个版本」和「以后自动下载并安装更新」保存在应用的数据目录。传 `quiet: true`（启动时或后台检查）时，已是最新版本、检查失败或用户跳过了这个版本都不显示任何东西；用户选择自动更新后，更新会在后台下载，并在应用退出时安装，不再询问。不传时（「检查更新…」菜单项），用户也会看到已是最新版本或检查失败的提示。提示显示后或没有需要显示的内容时 resolve，从不 reject。
 
@@ -101,19 +101,35 @@ const update = await checkForUpdate(wantsBeta() ? { channel: "beta" } : undefine
 ## downloadUpdate
 
 ```ts
-function downloadUpdate(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+function downloadUpdate(
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+  options?: DownloadUpdateOptions | null,
+): Promise<void>;
 
 interface UpdateProgress {
   received: number;
   total?: number | null;
 }
+
+interface DownloadUpdateOptions {
+  signal?: AbortSignal | null;
+}
 ```
 
 把上一次 `checkForUpdate` 找到的更新压缩包下载到应用的数据目录，收到数据时调用 `onProgress`（服务器未给出大小时没有 `total`），然后按清单校验大小和 SHA-256。下载中途中断后会按资源保留分片文件，下次调用时在服务器支持的情况下通过 HTTP `Range` 请求断点续传；服务器忽略 `Range` 或资源已变更时则从头下载。没有找到更新或 `canInstall` 为 false 时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；下载失败或校验不符时也会 reject。
 
+`signal` 取消下载，和它取消 `fetch` 一样：信号一触发，Promise 就以 `AbortError`（`error.name`，code 为 `ABORT_ERR`）reject，服务器不发数据或正在等待重试时也一样；分片文件会被删除，下一次 `downloadUpdate` 从头下载。已经触发的信号在发出任何请求之前就 reject。取消后马上开始的下载会等被取消的传输放开文件（服务器没有响应时最多等到 60 秒的停滞超时）。
+
 ```tsx
 const progress = signal(0);
 await downloadUpdate(({ received, total }) => progress.set(total ? received / total : 0));
+
+// 进度条旁的「取消」按钮。
+const controller = new AbortController();
+downloadUpdate(onProgress, { signal: controller.signal }).catch((e) => {
+  if (e.name !== "AbortError") throw e;
+});
+controller.abort();
 ```
 
 ## installAndRestart

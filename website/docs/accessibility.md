@@ -54,7 +54,7 @@ view()
 | `.accessibility_level(..)` | `accessibilityLevel` | `number` | The level of a heading (1 the top), the depth of a tree item (1 at the top). |
 | `.accessibility_value(..)` | `accessibilityValue` | `{ min?, max?, now?, text? }` | The value of a range or textual element. |
 | `.accessibility_active_descendant(..)` | `accessibilityActiveDescendant` | `ViewRef \| null` | The item that is active inside the focused element: a combo box's highlighted option, a list's cursor row. |
-| `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| null` | The element whose content this one controls: a combo box's list. |
+| `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| readonly ViewRef[] \| null` | The elements this control operates, such as the direct rows a disclosure expands. |
 | `.accessibility_described_by(..)` | `accessibilityDescribedBy` | `ViewRef \| null` | The element whose text describes this one: a field's error line. |
 | `.accessibility_actions(..)` | `accessibilityActions` | `{ name, label? }[]` | Actions offered to assistive technologies. |
 | `.on_accessibility_action(..)` | `onAccessibilityAction` | `(e: { actionName }) => void` | An action was performed (Rust: its name). |
@@ -64,6 +64,8 @@ view()
 | `.test_id(..)` | `testID` | `string` | An identifier for UI tests (the accessibility identifier on iOS, the resource id on Android); not read aloud. |
 
 Give every icon-only control a label: a screen reader cannot read a glyph or an image. Keep labels short and do not include the role ("Play", not "Play button"): the role is announced on its own.
+
+A component (`<Switch>`, `switch()`) takes these on its own element, with no view around it. In TSX they are its props, as `tooltip` and `focusable` are; in Rust its element has `.test_id(..)`, `.accessibility_label(..)`, `.accessibility_description(..)`, `.accessibility_value(..)`, `.accessibility_actions(..)` with `.on_accessibility_action(..)`, `.accessibility_active_descendant(..)` and `.accessibility_controls(..)`, and also `.tooltip(..)` and `.focusable(..)`. They go on the element the component draws as its root, over what the component says of it, the outermost first where components nest; actions add to the component's own, and one left unset (`None` or an empty target list) keeps the component's. The role and state stay the component's: they say what it is. A component that declares a prop of the same name (a `Switch`'s `accessibilityLabel`) takes it as that prop: its meaning is the component's, and in Rust its setter comes before the element's method.
 
 ### Roles
 
@@ -148,6 +150,8 @@ On iOS and Android, NSH supplies the words read for the states the system has no
 ### The active item of a focused element
 
 A control can keep the keyboard focus while the user moves through items inside it: a combo box's field stays focused as the arrow keys walk its list, a list moves a cursor row. `accessibilityActiveDescendant` names the item that is active now, and `accessibilityControls` names the element the control drives, so a screen reader reads each item as it becomes active while the focus stays where the user types. Both take a ref of the element named (a `ViewRef` in TSX, an `ElementRef` in Rust), which may be rendered later than the control, as a virtualized list's rows are; while the element named is not on screen, the relation names nothing.
+
+A disclosure can name its direct rows with an array of mounted refs, such as `accessibilityControls={[design(), docs()].filter((row): row is ViewRef => row != null)}` from `signal<ViewRef>()` refs in TSX, or `.accessibility_controls(vec![design, docs])` in Rust. Web, macOS, Windows and Linux expose the mounted targets in the given order. Each target appears once. An empty array or `null` clears the relation on a view.
 
 ```tsx tabs
 // A list that keeps the focus and moves a cursor row.
@@ -280,6 +284,8 @@ Some action names are standard and map to the platforms' own gestures:
 | `escape` | Two-finger Z scrub | |
 
 An element with `increment` or `decrement` is adjustable whatever its role: a chart keeps its `"image"` role and steps through its points with VoiceOver's swipes and TalkBack's scrolls, its `accessibilityValue` read after each step.
+
+On macOS, `activate` is the element's press and `increment` / `decrement` are its standard adjustable actions.
 
 Any other name becomes a custom action, listed in VoiceOver's actions rotor and TalkBack's actions menu with its `label` (or its name). Custom actions are the accessible form of swipe-to-delete and similar gestures:
 

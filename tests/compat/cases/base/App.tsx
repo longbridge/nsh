@@ -28,8 +28,10 @@ import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
+import BaseEditorProps from "./base-editor-props";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
+import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
 import BaseNavHeaderItems from "./base-nav-header-items";
@@ -48,9 +50,12 @@ import BaseTable from "./base-table";
 import BaseRadio from "./base-radio";
 import BaseResizable from "./base-resizable";
 import BaseRichEditorContentSize from "./base-rich-editor-content-size";
+import BaseRichEditorScroll from "./base-rich-editor-scroll";
 import BaseRichEditorExtensions from "./base-rich-editor-extensions";
 import BaseRichEditorAccessory from "./base-rich-editor-accessory";
 import BaseRichEditorComposition from "./base-rich-editor-composition";
+import BaseRichEditorCorrections from "./base-rich-editor-corrections";
+import BaseRichEditorDetails from "./base-rich-editor-details";
 import BaseRichEditorKit from "./base-rich-editor-kit";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
@@ -62,10 +67,23 @@ import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
+import BaseCalendarParts from "./base-calendar-parts";
+import BasePlotPaint from "./base-plot-paint";
+import BaseDataTableProps from "./base-data-table-props";
+import BaseDataTableRows from "./base-data-table-rows";
+import BaseTerminalProps from "./base-terminal-props";
+import BaseDiffProps from "./base-diff-props";
 import BaseCommand from "./base-command";
+import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
+import BaseTimeFieldParts from "./base-time-field-parts";
+import BaseCalendarYears from "./base-calendar-years";
+import BaseCalendarDefaultMonth from "./base-calendar-default-month";
+import BaseDatePickerParts from "./base-date-picker-parts";
 import BaseEmojiPicker from "./base-emoji-picker";
+import BaseEmojiPickerParts from "./base-emoji-picker-parts";
 import BaseScrollbar from "./base-scrollbar";
 import BaseSelect from "./base-select";
 import BaseSelectableView from "./base-selectable-view";
@@ -84,6 +102,8 @@ import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
 import BaseTransitionShader from "./base-transition-shader";
+import BaseFieldDescribedBy from "./base-field-described-by";
+import BaseMenuPresentation from "./base-menu-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -106,8 +126,10 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
   "base-editor-blocks": BaseEditorBlocks,
+  "base-editor-props": BaseEditorProps,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
+  "base-host-props": BaseHostProps,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
   "base-nav-header-items": BaseNavHeaderItems,
@@ -127,9 +149,12 @@ const cases: Record<string, () => JSX.Element> = {
   "base-radio": BaseRadio,
   "base-resizable": BaseResizable,
   "base-rich-editor-content-size": BaseRichEditorContentSize,
+  "base-rich-editor-scroll": BaseRichEditorScroll,
   "base-rich-editor-extensions": BaseRichEditorExtensions,
   "base-rich-editor-composition": BaseRichEditorComposition,
   "base-rich-editor-accessory": BaseRichEditorAccessory,
+  "base-rich-editor-corrections": BaseRichEditorCorrections,
+  "base-rich-editor-details": BaseRichEditorDetails,
   "base-rich-editor-kit": BaseRichEditorKit,
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
@@ -153,10 +178,23 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
+  "base-calendar-parts": BaseCalendarParts,
+  "base-plot-paint": BasePlotPaint,
+  "base-data-table-props": BaseDataTableProps,
+  "base-data-table-rows": BaseDataTableRows,
+  "base-terminal-props": BaseTerminalProps,
+  "base-diff-props": BaseDiffProps,
   "base-command": BaseCommand,
+  "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,
+  "base-time-field-parts": BaseTimeFieldParts,
+  "base-calendar-years": BaseCalendarYears,
+  "base-calendar-default-month": BaseCalendarDefaultMonth,
+  "base-date-picker-parts": BaseDatePickerParts,
   "base-emoji-picker": BaseEmojiPicker,
+  "base-emoji-picker-parts": BaseEmojiPickerParts,
   "base-scrollbar": BaseScrollbar,
   "base-select": BaseSelect,
   "base-slider": BaseSlider,
@@ -166,6 +204,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-token": BaseToken,
   "base-set-theme": BaseSetTheme,
   "base-transition-shader": BaseTransitionShader,
+  "base-field-described-by": BaseFieldDescribedBy,
+  "base-menu-presentation": BaseMenuPresentation,
 };
 const shown = signal("");
 

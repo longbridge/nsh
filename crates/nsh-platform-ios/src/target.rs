@@ -564,13 +564,12 @@ define_class!(
         #[unsafe(method(scrollViewDidEndZooming:withView:atScale:))]
         fn scroll_view_did_end_zooming(
             &self,
-            _scroll: &UIScrollView,
-            view: Option<&UIView>,
+            scroll: &UIScrollView,
+            _view: Option<&UIView>,
             scale: objc2_core_foundation::CGFloat,
         ) {
-            if let Some(view) = view {
-                crate::zoom::sharpen(view, scale);
-            }
+            let id = scroll.tag() as NodeId;
+            self.with_mounter(move |m| m.zoom_ended(id, scale));
         }
 
         #[unsafe(method(scrollViewDidEndDecelerating:))]
@@ -1009,6 +1008,19 @@ impl EventTarget {
             )
         });
         self.caret_moved(view);
+    }
+
+    /// `onFloatingCursor` of input `id`: the keyboard's trackpad's `phase`,
+    /// and where it points in the input (`at`; none at the end).
+    pub(crate) fn floating_cursor(&self, id: NodeId, phase: &'static str, at: Option<CGPoint>) {
+        let mut fields = vec![("phase", nsh_core::PayloadValue::Str(phase.to_owned()))];
+        if let Some(at) = at {
+            let position = point(px(at.x as f32), px(at.y as f32));
+            fields.push(("position", nsh_core::PayloadValue::Point(position)));
+        }
+        self.with_mounter(move |m| {
+            m.input_event(id, EventKind::FloatingCursor, EventPayload::Map(fields))
+        });
     }
 
     /// `onPaste` of input `id`: what the user pasted.

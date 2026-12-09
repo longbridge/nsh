@@ -172,9 +172,25 @@ fn specs_of<A: Api>(types: &mut TsTypes) -> Vec<MethodSpec> {
             params: m
                 .params
                 .iter()
-                .map(|(n, ts, optional)| (*n, ts(types), *optional))
+                .map(|(n, ts, optional)| {
+                    (
+                        *n,
+                        if super::DECLARATIONS {
+                            ts(types)
+                        } else {
+                            String::new()
+                        },
+                        *optional,
+                    )
+                })
                 .collect(),
-            returns: m.returns.map(|ts| ts(types)),
+            returns: m.returns.map(|ts| {
+                if super::DECLARATIONS {
+                    ts(types)
+                } else {
+                    String::new()
+                }
+            }),
             call: m.call,
         })
         .collect()
@@ -405,8 +421,9 @@ pub struct ComponentSpec {
 
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
-/// id, its accessibility, its tooltip, layout, file drop, mouse and context
-/// menu events, and the actions assistive technologies perform.
+/// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
+/// file drop, mouse and context menu events, the actions assistive
+/// technologies perform, and the platform-only props (`android={{ ripple }}`).
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -434,6 +451,7 @@ pub const HOST_PROPS: &[&str] = &[
     "accessibilityControls",
     "accessibilityDescribedBy",
     "tooltip",
+    "focusable",
     "onLayout",
     "onFileDragEnter",
     "onFileDragLeave",
@@ -444,6 +462,12 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseUp",
     "onContextMenu",
     "onAccessibilityAction",
+    "ios",
+    "android",
+    "macos",
+    "windows",
+    "desktop",
+    "web",
 ];
 
 /// What makes a component's props', events' and methods' specs.
@@ -575,8 +599,9 @@ pub(crate) trait AnyInstance {
     fn failure_owner(&self) -> super::Owner;
     /// Made by JS (where no owner is): its view will be made under
     /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context.
-    fn adopt(&mut self, parent: super::Owner);
+    /// so it sees that one's context, and goes with `keeper`, that
+    /// component's view.
+    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
     /// It is the component of `host`, made where `parent` owns.
     fn place(&mut self, host: crate::NodeId, parent: super::Owner);
 }
@@ -799,7 +824,7 @@ impl Root {
     }
 
     /// The status bar's default (`nsh.json` `"statusBar"`), under what
-    /// pages and dialogs set (`Screen::status_bar`, `Modal::status_bar`).
+    /// pages and dialogs set (`Screen::status_bar`, `Dialog::status_bar`).
     pub fn status_bar(mut self, setting: crate::StatusBarSetting) -> Self {
         self.status_bar = Some(setting);
         self
@@ -1358,6 +1383,20 @@ impl Registry {
         out
     }
 
+    /// What the set and its submodules register that their description
+    /// leaves out (the names of their fakes and GPU renderers, how many
+    /// setups they have, whether they have tokens and scroll bars): with
+    /// it, two ways of making a set compare in full (`describe_split`).
+    pub(crate) fn undescribed(&self) -> String {
+        let sets = self.sets().into_iter().map(|set| {
+            let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
+            let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
+            let sources = (set.tokens.is_some(), set.scrollbars.is_some());
+            (fakes, renderers, set.setups.len(), sources)
+        });
+        format!("{:?}", Vec::from_iter(sets))
+    }
+
     /// Exports `values` `nsh-js` makes for the set (`NavStack`, `NavPage`),
     /// declared by hand rather than generated from a spec.
     pub fn native_values(&mut self, values: &[&'static str]) -> &mut Self {
@@ -1603,6 +1642,9 @@ impl Registry {
     /// component or a function of its name, or exported flat, by that
     /// component or function, or its functions).
     pub fn undocumented(&self) -> Vec<String> {
+        if !super::DECLARATIONS {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let specs = self.specs();
         for c in &specs {
@@ -1721,6 +1763,9 @@ fn of_set(set: Option<&str>) -> String {
 /// declares them, building on the module (`BackHandlerModule & ...`), as
 /// it declares the re-exports and native values it makes.
 pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
+    if !super::DECLARATIONS {
+        return String::new();
+    }
     let specs = registry.specs();
     let modules = registry.module_specs();
     let classes = registry.class_specs();

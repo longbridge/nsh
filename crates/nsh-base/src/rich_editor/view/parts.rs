@@ -38,13 +38,6 @@ pub struct RichEditorClasses {
     /// The background of selected text (the theme's selection color).
     #[prop(skip_none)]
     pub selection: Option<SharedString>,
-    /// The matches of the search (a translucent amber).
-    #[prop(skip_none)]
-    pub search_match: Option<SharedString>,
-    /// The match the selection is on, after `searchMatch` (a stronger
-    /// amber).
-    #[prop(skip_none)]
-    pub current_search_match: Option<SharedString>,
     /// The placeholder, a span after the empty textblock's (empty) text,
     /// in the block's typography (in the theme's `muted-foreground`).
     #[prop(skip_none)]
@@ -80,13 +73,17 @@ pub struct RichEditorClasses {
     /// A node a node selection holds (after its node's classes).
     #[prop(skip_none)]
     pub selected_node: Option<SharedString>,
-    /// The marker of a list's item (`•`, `◦`, `▪` by depth, or `1.`, `a.`, `i.`), for
-    /// lists whose node spec's `extra.listMarker` is `"bullet"` or
-    /// `"ordered"`: placed in the indent before the item, its end against
-    /// it (in the list's indent, the list's node classes', as a browser
-    /// indents `ul`).
+    /// The marker of a bulleted list's item (`•`, `◦`, `▪` by depth), for
+    /// lists whose node spec's `extra.listMarker` is `"bullet"`: placed in
+    /// the indent before the item, its end against it (in the list's
+    /// indent, the list's node classes', as a browser indents `ul`).
     #[prop(skip_none)]
-    pub list_marker: Option<SharedString>,
+    pub bullet_marker: Option<SharedString>,
+    /// The marker of a numbered list's item (`1.`, `a.`, `i.` by depth),
+    /// for lists whose node spec's `extra.listMarker` is `"ordered"`,
+    /// placed as `bulletMarker`.
+    #[prop(skip_none)]
+    pub ordered_marker: Option<SharedString>,
     /// Over each cell a cell selection holds (the theme's selection
     /// color by default).
     #[prop(skip_none)]
@@ -141,12 +138,6 @@ pub struct RichEditorStyles {
     /// The background of selected text.
     #[prop(skip_none)]
     pub selection: Option<PartStyle>,
-    /// The matches of the search.
-    #[prop(skip_none)]
-    pub search_match: Option<PartStyle>,
-    /// The match the selection is on, after `searchMatch`.
-    #[prop(skip_none)]
-    pub current_search_match: Option<PartStyle>,
     /// The placeholder.
     #[prop(skip_none)]
     pub placeholder: Option<PartStyle>,
@@ -172,9 +163,12 @@ pub struct RichEditorStyles {
     /// A node a node selection holds.
     #[prop(skip_none)]
     pub selected_node: Option<PartStyle>,
-    /// The marker of a list's item.
+    /// The marker of a bulleted list's item.
     #[prop(skip_none)]
-    pub list_marker: Option<PartStyle>,
+    pub bullet_marker: Option<PartStyle>,
+    /// The marker of a numbered list's item.
+    #[prop(skip_none)]
+    pub ordered_marker: Option<PartStyle>,
     /// Over a selected cell.
     #[prop(skip_none)]
     pub selected_cell: Option<PartStyle>,
@@ -242,12 +236,11 @@ pub(crate) enum Part {
     Content,
     Caret,
     Selection,
-    SearchMatch,
-    CurrentSearchMatch,
     Placeholder,
     Composition,
     SelectedNode,
-    ListMarker,
+    BulletMarker,
+    OrderedMarker,
     GapCursor,
     DropCursor,
     TaskCheckbox,
@@ -269,12 +262,11 @@ impl RichEditorClasses {
             Part::Content => self.content.as_ref(),
             Part::Caret => self.caret.as_ref(),
             Part::Selection => self.selection.as_ref(),
-            Part::SearchMatch => self.search_match.as_ref(),
-            Part::CurrentSearchMatch => self.current_search_match.as_ref(),
             Part::Placeholder => self.placeholder.as_ref(),
             Part::Composition => self.composition.as_ref(),
             Part::SelectedNode => self.selected_node.as_ref(),
-            Part::ListMarker => self.list_marker.as_ref(),
+            Part::BulletMarker => self.bullet_marker.as_ref(),
+            Part::OrderedMarker => self.ordered_marker.as_ref(),
             Part::GapCursor => self.gap_cursor.as_ref(),
             Part::DropCursor => self.drop_cursor.as_ref(),
             Part::TaskCheckbox => self.task_checkbox.as_ref(),
@@ -292,18 +284,29 @@ impl RichEditorClasses {
 }
 
 impl RichEditorStyles {
+    /// Whether the styles a block picks have typed styles (a Rust app's):
+    /// a node's, or the selected or focused node's.
+    pub(crate) fn blocks_typed(&self) -> bool {
+        [&self.selected_node, &self.focused_node]
+            .into_iter()
+            .any(|s| s.as_ref().is_some_and(|s| s.0.is_typed()))
+            || self
+                .nodes
+                .as_ref()
+                .is_some_and(|n| n.0.values().any(Style::is_typed))
+    }
+
     pub(crate) fn part(&self, part: Part) -> Option<&Style> {
         let style = match part {
             Part::Root => &self.root,
             Part::Content => &self.content,
             Part::Caret => &self.caret,
             Part::Selection => &self.selection,
-            Part::SearchMatch => &self.search_match,
-            Part::CurrentSearchMatch => &self.current_search_match,
             Part::Placeholder => &self.placeholder,
             Part::Composition => &self.composition,
             Part::SelectedNode => &self.selected_node,
-            Part::ListMarker => &self.list_marker,
+            Part::BulletMarker => &self.bullet_marker,
+            Part::OrderedMarker => &self.ordered_marker,
             Part::GapCursor => &self.gap_cursor,
             Part::DropCursor => &self.drop_cursor,
             Part::TaskCheckbox => &self.task_checkbox,

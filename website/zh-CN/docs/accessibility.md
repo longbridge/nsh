@@ -54,7 +54,7 @@ view()
 | `.accessibility_level(..)` | `accessibilityLevel` | `number` | 标题的级别（1 为最高），树节点的深度（顶层为 1）。 |
 | `.accessibility_value(..)` | `accessibilityValue` | `{ min?, max?, now?, text? }` | 范围类或文本类元素的值。 |
 | `.accessibility_active_descendant(..)` | `accessibilityActiveDescendant` | `ViewRef \| null` | 获得焦点的元素里当前活动的那一项：组合框高亮的选项、列表的光标行。 |
-| `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| null` | 内容由这个元素控制的元素：组合框的列表。 |
+| `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| readonly ViewRef[] \| null` | 控件操作的元素，例如展开按钮对应的直接子行。 |
 | `.accessibility_described_by(..)` | `accessibilityDescribedBy` | `ViewRef \| null` | 文字用来说明这个元素的元素：输入框的错误提示行。 |
 | `.accessibility_actions(..)` | `accessibilityActions` | `{ name, label? }[]` | 提供给辅助技术的操作。 |
 | `.on_accessibility_action(..)` | `onAccessibilityAction` | `(e: { actionName }) => void` | 执行了某个操作（Rust：操作名称）。 |
@@ -64,6 +64,8 @@ view()
 | `.test_id(..)` | `testID` | `string` | UI 测试用的标识（iOS 上的 accessibility identifier，Android 上的 resource id）；不会被朗读。 |
 
 给每个只有图标的控件加上标签：屏幕阅读器无法朗读一个符号或一张图片。标签保持简短，不要包含角色（写 "Play"，不要写 "Play button"）：角色会单独播报。
+
+组件（`<Switch>`、`switch()`）直接在自己的元素上接受这些属性，不用在外面再包一层视图。TSX 里它们是组件的 props，`tooltip` 和 `focusable` 也一样；Rust 里它的元素有 `.test_id(..)`、`.accessibility_label(..)`、`.accessibility_description(..)`、`.accessibility_value(..)`、`.accessibility_actions(..)` 配 `.on_accessibility_action(..)`、`.accessibility_active_descendant(..)` 和 `.accessibility_controls(..)`，还有 `.tooltip(..)` 与 `.focusable(..)`。它们落在组件作为根画出的那个元素上，覆盖组件自己给的值，组件层层嵌套时以最外层为准；动作则加在组件自己的动作之后，不设（`None` 或空目标列表）时保留组件自己的值。角色和状态仍由组件决定：它们说明组件是什么。组件自己声明了同名 prop 时（如 `Switch` 的 `accessibilityLabel`），按那个 prop 处理：含义由组件决定，Rust 里它的 setter 先于元素上的同名方法。
 
 ### 角色
 
@@ -145,6 +147,8 @@ view()
 ### 获得焦点的元素里的活动项
 
 有的控件在用户浏览其中各项时一直保有键盘焦点：方向键走过组合框的列表时，焦点仍在它的输入框里；列表移动的是一行光标。`accessibilityActiveDescendant` 指出当前活动的那一项，`accessibilityControls` 指出控件所控制的元素，这样焦点留在用户打字的地方，屏幕阅读器也会在每一项变为活动时读出它。两者都接受被指元素的 ref（TSX 中是 `ViewRef`，Rust 中是 `ElementRef`），被指的元素可以比控件晚渲染，例如虚拟化列表的行；被指的元素不在屏幕上时，这个关系不指向任何元素。
+
+展开按钮可以用一组已挂载的 ref 指向直接子行：在 TSX 中，若用 `signal<ViewRef>()` 保存目标 ref，可写 `accessibilityControls={[design(), docs()].filter((row): row is ViewRef => row != null)}`；Rust 中对应 `.accessibility_controls(vec![design, docs])`。Web、macOS、Windows 和 Linux 按给定顺序暴露已挂载的目标，重复的目标只出现一次。空数组或 `null` 可清除视图的关系。
 
 ```tsx tabs
 // 一直保有焦点、移动光标行的列表。
@@ -277,6 +281,8 @@ function Quantity() {
 | `escape` | 双指 Z 字形擦除 | |
 
 带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
+
+在 macOS 上，`activate` 是元素的按下操作，`increment` / `decrement` 是它的标准可调整操作。
 
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 

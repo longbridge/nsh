@@ -134,10 +134,11 @@ mod imp {
             host.set_host_bridge(system.host);
             host.set_lazy_rows(system.lazy_rows);
             host.set_stop_flag(stop.clone());
+            host.set_coverage_sink(bundle.coverage.clone());
             let exit_requested = Rc::new(Cell::new(false));
             let request = exit_requested.clone();
             host.set_exit_handler(Rc::new(move |_code| request.set(true)));
-            let symbolicator = Rc::new(RefCell::new(Symbolicator::new(bundle.source_map.clone())));
+            let symbolicator = Rc::new(RefCell::new(Symbolicator::from_bundle(bundle)));
             let (map, errors, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
             let package = bundle.package.clone();
             host.set_error_handler(Box::new(move |err| {
@@ -365,6 +366,10 @@ mod imp {
             self.host.set_perf_stats(stats);
         }
 
+        pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+            self.host.set_input_modality(modality);
+        }
+
         pub(crate) fn set_tokens(&self, tokens: Arc<nsh_core::element::Tokens>) {
             self.host.set_tokens(tokens);
         }
@@ -547,6 +552,10 @@ mod stub {
         }
 
         pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {
             match *self {}
         }
 

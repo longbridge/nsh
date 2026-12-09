@@ -58,6 +58,12 @@ mount of every block; it grows linearly with `LINES`:
 echo 'await app.wait(100)' | nsh test examples/bench/RichEditorLongDocument.tsx --trace
 ```
 
+`RichEditorWideTables.tsx` holds about 1,200 top-level blocks of headings, paragraphs, lists and four-column tables
+whose CJK cells wrap (`SECTIONS`, `ROWS`; `FULL_WIDTH` sets the tables' `fullWidth`), so the view mounts only the
+blocks near the viewport and mounts more as it scrolls. Open it with `nsh run examples/bench/RichEditorWideTables.tsx
+--target web` and scroll quickly with the wheel while a browser profiler records the main thread's long tasks and
+frame gaps. Results: `docs/dev/performance.md`.
+
 `MarkdownDefinitions.tsx` sets about 40 KB of Markdown with link and footnote definitions, then replaces text
 near the start on each press. The replacement is prepared before the press, and keeps the document's shape:
 
@@ -102,3 +108,12 @@ Compare the presses' commits. The core's own control is
 `jank/` is the end-to-end jank benchmark: startup to the first frame, and the frame gaps while animations run and a
 10,000-row List scrolls, on the desktop's development host (`python3 examples/bench/jank/jank.py`). It fails over the
 budgets in `docs/dev/performance.md` (End-to-end jank), where its baselines are.
+
+`push-sidebar/` pushes a dense 72 × 28 formatted 2D-scrollable grid (2,016 cells, 8,064 text runs, bordered status pills,
+vector gridlines `<Canvas>`, and `<Input>` formula bar) aside with Left (240 pt) and Right (260 pt) sidebars over native
+360 ms `translateX` transitions in a 1280 × 800 desktop window. Run with `--fps -v --release` to measure idle, active
+sliding, and post-settle paint cost and memory:
+
+```sh
+nsh test examples/bench/push-sidebar/slide.test.tsx --target windows --fps -v --release
+```

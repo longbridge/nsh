@@ -1,13 +1,13 @@
 ---
-title: AI Chat Preview (MCP)
-description: Connect Claude or ChatGPT to the Native Shell MCP server at https://mcp.nsh.dev, describe a UI in the chat, and use it as a live NSH preview, then download the project.
+title: NSH MCP Server
+description: The Native Shell MCP server at https://mcp.nsh.dev gives Claude, ChatGPT and coding agents the NSH docs of a release and renders the UI they write as a live, interactive NSH app in the chat, ready to download as an nsh project.
 order: 59.5
 group: tools
 ---
 
-# AI Chat Preview (MCP)
+# NSH MCP Server
 
-NSH Preview, the Native Shell MCP server, lets you build NSH UI from an AI chat. You describe a screen in Claude or ChatGPT. The model writes it as NSH TSX, and the chat shows it running on NSH's web runtime. You can tap through it, switch to a phone size or dark mode, send errors back to the model, and download the project to keep working on it with `nsh`.
+The NSH MCP server (NSH Preview) connects AI models to Native Shell. It gives the model the NSH documentation of one release, so the code it writes matches the APIs that release has. In Claude or ChatGPT, it also runs that code: you describe a screen, the model writes it as NSH TSX, and the chat shows a live NSH app you can tap through, switch to a phone size or dark mode, and send errors from back to the model. The result downloads as an `nsh init` project that runs on every NSH target.
 
 The server address is:
 
@@ -19,14 +19,14 @@ Open that address in a browser for the same connection steps, with copy buttons.
 
 MCP (Model Context Protocol) is the standard way chat apps and coding agents connect to outside tools. The live preview uses MCP Apps, the MCP extension that lets a tool result show an interactive page in the chat. The server needs no account, key or sign-in.
 
-The server is for trying out UI in a chat. To build an app in your own project, use the `nsh` CLI and the NSH skills instead ([Develop locally](#develop-locally)).
+Coding agents such as Claude Code and Codex use the same server for the docs, and pair it with the `nsh` CLI and the NSH skills in your project ([Develop locally](#develop-locally)).
 
 ## Connect a client
 
 | Client | How you add it | Shows the live preview |
 |---|---|---|
-| [Claude](#claude-web-and-desktop) (web and desktop) | Custom connector | Yes |
 | [ChatGPT](#chatgpt) (web) | App in developer mode | Yes |
+| [Claude](#claude-web-and-desktop) (web and desktop) | Custom connector | Not yet: the docs, and the preview's controls without the running app |
 | [Claude Code](#claude-code) | `claude mcp add` | No: the docs and text results |
 | [Codex](#codex) | `codex mcp add` | No: the docs and text results |
 | [Other clients](#other-clients) (Cursor, VS Code, …) | JSON config | Only if the client renders MCP Apps |
@@ -34,6 +34,8 @@ The server is for trying out UI in a chat. To build an app in your own project, 
 Claude and ChatGPT connect from their own servers, so they need the public HTTPS address above. They can't reach `localhost`.
 
 ### Claude (web and desktop)
+
+Claude doesn't run the live preview yet. The preview runs the app in a frame from `https://mcp-preview.nsh.dev`, and Claude doesn't allow frames from other addresses inside an app, whatever the app declares ([anthropics/claude-ai-mcp#40](https://github.com/anthropics/claude-ai-mcp/issues/40)). The preview shows its controls and says the app can't run here. The model still reads the docs and writes the project, which you can download and run with `nsh run` ([Keep working on it](#keep-working-on-it)). Once Claude allows these frames, the preview works there with no change on your side. Until then, use [ChatGPT](#chatgpt) for the live preview.
 
 1. Open **Customize → Connectors** in Claude (`claude.ai/customize/connectors`).
 2. Click **Add custom connector**. Enter `NSH Preview` as the name and `https://mcp.nsh.dev` as the server URL.
@@ -96,7 +98,7 @@ curl -s https://mcp.nsh.dev/health
 Ask for the UI you want in plain words. The model first reads the NSH docs, then calls `preview` with the code. The preview appears under the model's reply:
 
 ```text
-┌ NSH web preview · Calculator · Running        [Desktop|Phone] [Dark] [Restart] [Source] [Download] ┐
+┌ Calculator · Running                                                     [▭|▯]  ☾  ↻  <>  ↓  ⤢ ┐
 │                                                                                                    │
 │                         your UI, running on NSH's web runtime                                      │
 │                                                                                                    │
@@ -104,13 +106,16 @@ Ask for the UI you want in plain words. The model first reads the NSH docs, then
 └ [Send errors to AI]  [Ask for a change…                                                   ] [Send] ┘
 ```
 
+The toolbar buttons are icons; hover one for its name.
+
 | Control | What it does |
 |---|---|
-| **Desktop / Phone** | Runs the UI at a desktop size or in a phone-sized frame with the phone idiom. It restarts the UI. |
-| **Light / Dark** | Switches the UI's theme. |
-| **Restart** | Starts the UI again from a clean state. |
-| **Source** | Shows the files the model wrote. |
-| **Download** | Saves the project as a ZIP (see [Keep working on it](#keep-working-on-it)). |
+| **Desktop / Phone** (monitor, phone) | Resizes the running UI to a desktop size or a phone-sized frame, keeping its state. The idiom is the one the UI started with; **Restart** runs it with the current size's idiom. |
+| **Dark / Light** (moon, sun) | Switches the UI's theme. The preview starts in the chat's theme. |
+| **Restart** (circular arrow) | Starts the UI again from a clean state. |
+| **Source** (`<>`) | Shows the files the model wrote, with syntax highlighting. |
+| **Download** (down arrow) | Saves the project as a ZIP (see [Keep working on it](#keep-working-on-it)). |
+| **Full screen** (expand arrows) | Shows the preview over the whole chat, in chats that offer it. |
 | **Send errors to AI** | Sends the compile or runtime errors to the model, which fixes them and calls `preview` again. |
 | **Ask for a change** | Sends your request, with the current errors, to the model. |
 
@@ -172,7 +177,7 @@ Some chats block downloads from the preview. In that case, the preview says so a
 
 ## Develop locally
 
-NSH Preview is for trying out UI in a chat. For an app you keep developing, work in a project on your machine with the `nsh` CLI. Coding agents such as Claude Code and Codex use the same CLI:
+A design that starts in a chat continues in a project on your machine. There, you and coding agents such as Claude Code and Codex work with the `nsh` CLI:
 
 ```sh
 curl -fsSL https://nsh.dev/install.sh | sh     # Windows: irm https://nsh.dev/install.ps1 | iex
@@ -182,7 +187,7 @@ cd my-app
 nsh run
 ```
 
-The CLI gives you and your agent what a chat preview can't:
+In a project, the CLI adds:
 
 - **Type checking** against the declarations generated for your NSH release (`.nsh/types`).
 - **Every target**: `nsh run --target ios`, `android`, `macos`, `windows`, `linux` or `web`.
@@ -228,7 +233,7 @@ Shows a project in the chat. It validates the project and returns it with its re
 | `project.entry` | string | The entry file, usually `App.tsx`. |
 | `project.files` | object | Every file, by relative path, as text. |
 | `preview.viewport` | `"desktop"` or `"phone"`, optional | How the preview starts. Default `desktop`. |
-| `preview.theme` | `"light"` or `"dark"`, optional | How the preview starts. Default `light`. |
+| `preview.theme` | `"light"` or `"dark"`, optional | How the preview starts. Default: the chat's theme. |
 
 The revision is the first 16 hex digits of a SHA-256 hash of the project. The same code always gets the same revision.
 
@@ -250,7 +255,7 @@ A project over a limit gets "Invalid project" and a message that names the file 
 - **The server stores nothing.** It checks the project and returns it in the tool result. The chat app keeps the conversation, the server keeps no copy. It runs no code and calls no model.
 - **The code runs in your browser,** in a frame from its own address, `https://mcp-preview.nsh.dev`. That address has no cookies or sign-in. The browser keeps the code away from the chat page and from the preview's controls.
 - **The code can't reach the internet.** The preview's content security policy allows connections to its own address only.
-- Each restart, viewport change and new version gets a new frame. The old frame and everything running in it are removed.
+- Each restart and new version gets a new frame. The old frame and everything running in it are removed.
 
 A UI that never yields, such as a `while (true)` loop, can freeze the preview until you close it.
 
@@ -259,7 +264,7 @@ A UI that never yields, such as a `while (true)` loop, can freeze the preview un
 | Problem | What to do |
 |---|---|
 | The model answers without a preview | Check that the NSH Preview connector or app is turned on in this chat. A client without MCP Apps support shows only the text result. |
-| "The preview runner did not load from https://mcp-preview.nsh.dev" | The chat blocked the preview's frame. Reload the chat. If it keeps happening, the chat doesn't allow embedded frames for this app. |
+| "This chat doesn't allow the preview's frame from https://mcp-preview.nsh.dev" | The chat doesn't allow frames from other addresses inside an app. Claude doesn't yet ([Claude](#claude-web-and-desktop)). Use ChatGPT for the live preview, or download the project and run it with `nsh run`. |
 | "runtimeVersion … is not available; this server runs NSH …" | The model named another NSH release. The model sees this error in the tool result and usually resubmits with the server's release by itself. |
 | Download does nothing | The chat blocks downloads. Copy the files from **Source**. |
 | Runtime error lines don't match the code | Runtime errors point at the compiled code, so a line can be a few lines off from the TSX. Compile errors point at the TSX. |

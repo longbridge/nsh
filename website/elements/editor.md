@@ -602,6 +602,12 @@ it near the bottom of the window):
 - Accepting replaces the item's `range` (else the query) with its `insertText` (else its label), as one step undo
   takes back, at the caret and at every other caret with the same text before it, and reports
   `onCompletionAccept({ item })`.
+- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
+  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
+  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
+  default text. The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
+  number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
+  placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
 - The list closes as the caret leaves the word, on a space or other punctuation, when the editor loses the focus and
   when the caret scrolls out of view.
 
@@ -764,7 +770,9 @@ const scrolled = signal(false);
 `ref={editor}` gives the editor's methods (`EditorRef`), for the app's buttons, menus and keys. Methods that return a
 value (`value()`, `selections()`, `replaceAll()`, `canUndo()`, `caretBounds()`, `folds()`, ...) return a `Promise` of it in JS, so `await`
 them: `const text = await editor.value()`. A method given a line past the text (`fold`, `scrollToLine`, `goToLine`,
-...) changes nothing and logs a warning naming the method and the line.
+...) changes nothing and logs a warning naming the method and the line. `scrollToLine`, `revealPosition` and `goToLine`
+called before the editor is first laid out (from an effect on the ref as it mounts) scroll once it has a size; the
+last one called wins, and `setScrollOffset` drops a waiting one.
 
 | Method | Description |
 |---|---|
@@ -898,7 +906,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `deprecatedText` | The text of a `deprecated` diagnostic | Struck through |
 | `whitespace` | The marks of spaces and tabs (`showWhitespaces`) | `·` and `→`, `muted-foreground` at 60 % |
 | `ruler` | The lines of `rulers` | A 1 point line of `border` |
-| `selectionHandle` | The knobs of the handles at the ends of a touch selection | A 10pt dot of `primary` |
+| `selectionHandle` | The knobs of the handles at the ends of a touch selection | A 10pt dot of `primary`; on iOS it ends a 2pt stem along the end's line, of the knob's color |
 | `selectionHandleStart`, `selectionHandleEnd` | The start's knob (above its line) and the end's (below), after `selectionHandle` | |
 | `completionMenu` | The completion list's box | `popover`, a 1pt `border`, rounded, a shadow |
 | `completionItem` | Every item of the list | A row's height, 8pt of padding |

@@ -394,7 +394,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     if !c.standalone.get()
         && !matches!(
             command,
-            DesktopCommand::PopupMenu { .. } | DesktopCommand::SetMenuLabels(_)
+            DesktopCommand::PopupMenu { .. }
+                | DesktopCommand::ClosePopupMenu
+                | DesktopCommand::SetMenuLabels(_)
         )
     {
         return;
@@ -406,6 +408,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::OpenWindow(_) => {}
         DesktopCommand::SetQuitOnRequest(quit) => c.intercept_quit.set(!quit),
         DesktopCommand::Quit => quit(surface),
+        DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // The backend for embedding: when the app restarts is the embedding
         // app's to decide.
         DesktopCommand::Restart => {}
@@ -437,6 +440,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             };
             menus::open(surface, menus::Kind::App, items.clone(), anchor, false);
         }
+        // The owner that showed it went (#4484): it closes, nothing chosen.
+        DesktopCommand::ClosePopupMenu => menus::close_app(surface),
         // The host app owns the tray and global shortcuts.
         DesktopCommand::SetTray(_)
         | DesktopCommand::RegisterGlobalShortcut { .. }
@@ -1885,17 +1890,15 @@ mod tests {
 
         let (surface, target, other, _app) = cx.update(|cx| {
             let app = crate::rt::init_test_app(cx);
-            let target = cx
-                .open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
-                .unwrap();
-            let other = cx
-                .open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty))
-                .unwrap();
-            other
-                .update(cx, |_, window, _| window.activate_window())
-                .unwrap();
+            let target = cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty));
+            let other = cx.open_window(Default::default(), |_, cx| cx.new(|_| gpui::Empty));
             (Surface::new(Default::default()), target, other, app)
         });
+        let target = cx.foreground_executor().block_test(target).unwrap();
+        let other = cx.foreground_executor().block_test(other).unwrap();
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
         cx.run_until_parked();
         command(
             &surface,

@@ -315,10 +315,12 @@ pub struct Accessibility {
     /// option, a list's cursor row. Resolved by the core from the element
     /// the app names; `None` when it names none or that element is gone.
     pub active_descendant: Option<crate::NodeId>,
-    /// `accessibilityControls`: the view (its native id) whose content
-    /// this one controls (ARIA's `aria-controls`): a combo box's listbox,
-    /// a tab's panel. Resolved as [`Accessibility::active_descendant`].
-    pub controls: Option<crate::NodeId>,
+    /// `accessibilityControls`: the live views (their native ids) whose
+    /// content this one controls, in declaration order with duplicates
+    /// removed (ARIA's `aria-controls`): a combo box's listbox, a
+    /// disclosure button's direct rows. Resolved as
+    /// [`Accessibility::active_descendant`].
+    pub controls: Vec<crate::NodeId>,
     /// `accessibilityDescribedBy`: the view (its native id) whose text
     /// describes this one (ARIA's `aria-describedby`): a field's error
     /// line. Resolved as [`Accessibility::active_descendant`]; its text is
@@ -428,10 +430,11 @@ pub enum AccessibilityProp {
     /// list's cursor row. Screen readers read it as it changes.
     #[prop(js = "accessibilityActiveDescendant", with = crate::js::host_values::active_descendant, reset = AccessibilityProp::ActiveDescendant(None), ts = "ViewRef | null")]
     ActiveDescendant(Option<crate::element::ElementTarget>),
-    /// `accessibilityControls`: the element whose content this one
-    /// controls (ARIA's `aria-controls`): a combo box's listbox.
-    #[prop(js = "accessibilityControls", with = crate::js::host_values::accessibility_controls, reset = AccessibilityProp::Controls(None), ts = "ViewRef | null")]
-    Controls(Option<crate::element::ElementTarget>),
+    /// `accessibilityControls`: the elements whose content this one
+    /// controls, in declaration order (ARIA's `aria-controls`): a combo
+    /// box's listbox, a disclosure button's direct rows.
+    #[prop(js = "accessibilityControls", with = crate::js::host_values::accessibility_controls, reset = AccessibilityProp::Controls(Vec::new()), ts = "ViewRef | readonly ViewRef[] | null")]
+    Controls(Vec<crate::element::ElementTarget>),
     /// `accessibilityDescribedBy`: the element whose text describes this
     /// one (ARIA's `aria-describedby`): a field's error or help line,
     /// placed apart from it. Screen readers read that text after the
@@ -462,6 +465,14 @@ pub struct Ripple {
 pub struct ViewProps {
     /// Resolved overlay placement for native grid projection; ordinary views have none.
     pub overlay_anchor: Option<crate::overlay::PlacedAnchor>,
+    /// An anchored overlay the platform shows beyond its root view, in the
+    /// area it gave for that root view's overlays
+    /// ([`crate::Core::set_root_overlay_area`]): a desktop draws it in a
+    /// popup window of its own over its frame, which it keeps in the root
+    /// view's coordinates. Set by the core; the view stays in its root view's
+    /// tree for focus, keys, hit testing and accessibility.
+    #[doc(hidden)]
+    pub beyond_root: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its
@@ -504,6 +515,13 @@ pub struct ViewProps {
     pub pan_activation: Option<PanActivation>,
     /// A vertical pan cooperates with descendant scroll views on iOS.
     pub pan_scroll_handoff: bool,
+    /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
+    #[doc(hidden)]
+    pub sheet_scroll_handoff: bool,
+    /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
+    /// which takes the context menu of a link inside it on the web.
+    #[doc(hidden)]
+    pub context_menu_trigger: bool,
     /// `windowDrag` (desktops): pressing the view drags the window; `None`
     /// leaves it to the views around it.
     pub window_drag: Option<bool>,

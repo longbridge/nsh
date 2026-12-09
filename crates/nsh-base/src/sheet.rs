@@ -26,6 +26,13 @@ fn detent_height(detent: SheetDetent, room: Points, screen: Points) -> Points {
     Points(height.0.clamp(0.0, room))
 }
 
+#[cfg(any(target_os = "android", test))]
+fn has_movable_detents(heights: &[Points]) -> bool {
+    heights
+        .split_first()
+        .is_some_and(|(first, rest)| rest.iter().any(|height| height != first))
+}
+
 /// The props of [`Sheet`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct SheetProps {
@@ -51,13 +58,20 @@ pub struct SheetProps {
     /// On iOS, a scroll inside it hands the same drag over at its top.
     #[prop(default)]
     pub close_on_swipe: Prop<bool>,
+    /// Opening it gives the keyboard focus to the first control in its
+    /// panel (default true; desktops and the web). With `false` no control
+    /// in it has the focus until Tab moves it in; Tab still goes round the
+    /// panel, and closing gives the focus back as before.
+    #[prop(default = true)]
+    pub auto_focus: Prop<bool>,
     /// The heights a bottom sheet rests at (none by default: as tall as
     /// its content). The panel is as tall as the largest and stands lower
     /// for a smaller one; a drag moves it between them, following the
     /// finger, and a release springs it to the nearest, or on in the
     /// direction of a flick; past the smallest it closes when
-    /// `closeOnSwipe` allows. On iOS, a scroll inside it hands the
-    /// downward drag over at its top. While the software keyboard is up,
+    /// `closeOnSwipe` allows. On iOS and Android, a vertical scroll inside
+    /// it hands the downward drag over at its top. On Android, an upward
+    /// drag expands the sheet first. While the software keyboard is up,
     /// it rests at the largest, and back at its detent once the keyboard
     /// goes (the grabber goes on from that detent). Given to an open sheet
     /// that had none, or all taken away, or a `side` changing between the
@@ -85,6 +99,8 @@ pub struct SheetProps {
     /// The inline style of the grabber, over its classes.
     #[prop(default)]
     pub grabber_style: Prop<Style>,
+    /// Decoration inside the grabber, separate from its touch and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
     /// What screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What shows at the bottom of the panel, after the content (an input
@@ -150,6 +166,14 @@ const FLICK: f32 = 500.0;
 const CLOSE_VELOCITY: f32 = 800.0;
 const CLOSE_SHARE: f32 = 0.3;
 
+/// How far the panel follows a finger that pulls it up past its largest
+/// detent: the pull (points above the largest detent's place, from the
+/// farthest) and the distance the panel moves for it, tightening towards
+/// about 48 points as UIKit's rubber band does (`(1 - 1 / (0.55 x / 48 +
+/// 1)) * 48`). Further up it stays at the last distance.
+const PULL: [f32; 6] = [-600.0, -300.0, -150.0, -75.0, -30.0, 0.0];
+const STRETCH: [f32; 6] = [-41.9, -37.2, -30.3, -22.2, -12.3, 0.0];
+
 /// Where a release at `at` (how far the panel stands below its top) at
 /// `velocity` (downward, points per second) goes: the index of one of
 /// `offsets` (each detent's distance below the top, smallest first: the
@@ -201,7 +225,8 @@ fn action(name: &str) -> AccessibilityActionDef {
 ///
 /// It is a modal dialog, as [`crate::dialog`] is, on every platform: screen
 /// readers hear a dialog named by `accessibilityLabel` and keep to it, the
-/// keyboard focus leaves what is under it and Tab goes round its stops
+/// keyboard focus goes to the first control in its panel on the desktops
+/// and the web (unless `autoFocus` is false), Tab goes round its stops
 /// (where the keyboard moves between views), and the focus goes back where
 /// it was as it goes.
 #[component]
@@ -263,7 +288,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&fade)
+                // The pointer's alone: no stop of Tab, and nothing for
+                // assistive technologies (an unnamed button), which close
+                // the sheet with Escape, a swipe or its own controls.
                 .focusable(false)
+                .accessibility_elements_hidden(true)
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {
@@ -385,6 +414,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                         motion.come_in();
                     }
                 });
+            #[cfg(target_os = "android")]
+            if footer_stop.is_some() {
+                panel = panel
+                    .sheet_scroll_handoff(move || detents.heights.with(|h| has_movable_detents(h)));
+            }
             // These bindings change in place when the permission changes;
             // children and scroll positions keep their state.
             panel = panel.bind_translate_y(&translate);
@@ -414,6 +448,7 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .animation(nsh_core::ModalAnimation::None)
                 .close_on_escape(false)
                 .close_on_swipe(false)
+                .auto_focus(props.auto_focus)
                 .on_cancel(move || {
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_escape.get_untracked() {
@@ -435,6 +470,7 @@ struct Detents {
     detent: Prop<Option<SheetDetent>>,
     grabber_class: Prop<Option<SharedString>>,
     grabber_style: Prop<Style>,
+    grabber_content: Prop<Option<Slot>>,
     grabber_label: Prop<Option<SharedString>>,
     cx: Scope<SheetEvent>,
     motion: SheetMotion,
@@ -507,6 +543,7 @@ impl Detents {
             detent,
             grabber_class: props.grabber_class,
             grabber_style: props.grabber_style,
+            grabber_content: props.grabber_content,
             grabber_label: props.grabber_accessibility_label,
             cx,
             motion,
@@ -612,11 +649,22 @@ impl Detents {
             }
         });
         let motion = self.motion;
+        // Between the largest detent and the lowest place the panel follows
+        // the finger; above the largest it follows with resistance.
         let held_y = motion
             .drag_y
             .div(&limit)
             .interpolate(&[0.0, 1.0], &[0.0, 1.0])
-            .mul(&limit);
+            .mul(&limit)
+            .add(&motion.drag_y.interpolate_with(
+                &PULL,
+                AnimationOutput::Numbers(STRETCH.to_vec()),
+                Interpolation {
+                    extrapolate_left: Extrapolate::Clamp,
+                    extrapolate_right: Extrapolate::Clamp,
+                    easing: Easing::Linear,
+                },
+            ));
         let translate = height
             .mul(&motion.fade.interpolate(&[0.0, 1.0], &[1.0, 0.0]))
             .add(&held_y.mul(&motion.fade));
@@ -849,6 +897,7 @@ impl Detents {
                 _ => {}
             })
             .on_press(move || self.cycle())
+            .child(self.grabber_content.place(|content| content))
     }
 }
 
@@ -902,5 +951,17 @@ mod tests {
             detent_height(SheetDetent::Fraction(Percentage(0.5)), room, screen),
             Points(398.5)
         );
+    }
+
+    #[test]
+    fn android_scroll_handoff_requires_two_distinct_detent_heights() {
+        assert!(!has_movable_detents(&[]));
+        assert!(!has_movable_detents(&[Points(400.0)]));
+        assert!(!has_movable_detents(&[Points(400.0), Points(400.0)]));
+        assert!(has_movable_detents(&[
+            Points(400.0),
+            Points(400.0),
+            Points(280.0),
+        ]));
     }
 }

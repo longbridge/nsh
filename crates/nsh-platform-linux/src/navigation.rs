@@ -16,7 +16,9 @@
 //! with the content laid out below it; it is kept above the content. The
 //! other header items (the native header's slots on iOS and Android) stay
 //! hidden. Under the app's content each screen has an opaque backdrop in
-//! the window's color, so a screen sliding over another hides it.
+//! the window's color, so a screen sliding over another hides it; a page
+//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
+//! what is under the stack shows through it.
 //!
 //! Going back (Escape, Alt+Left, the Back key, the mouse's back button;
 //! Escape in a focused text field or page only leaves it; the others go
@@ -538,9 +540,20 @@ impl ScreenNav {
     /// Places the background, and shows the `header` item (where the core
     /// put it) and only that one.
     fn layout(&mut self) {
-        let (w, h) = {
-            let f = self.view.state().frame;
-            (f.size.width.0, f.size.height.0)
+        let ((w, h), opaque) = {
+            let st = self.view.state();
+            (
+                (st.frame.size.width.0, st.frame.size.height.0),
+                st.background().0 & 0xff == 0xff,
+            )
+        };
+        // `contentBackground={false}`: none, so what is under the stack shows through.
+        // An opaque background on the screen itself hides screens below it without
+        // covering the screen's own background or borders.
+        let (w, h) = if self.config.content_background && !opaque {
+            (w, h)
+        } else {
+            (0.0, 0.0)
         };
         if self.backdrop_size != (w, h) {
             self.backdrop_size = (w, h);
@@ -1433,6 +1446,13 @@ pub(crate) fn key_pressed_in(
     };
     if back
         && key == gdk::Key::Escape
+        && crate::text_input::cancel_composition_in(&crate::window::host_root(surface, window))
+    {
+        return true;
+    }
+    if back
+        && key == gdk::Key::Escape
+        && !crate::window::closes_on_escape(surface, window)
         && let Some(root) = focused_field_in(&crate::window::host_root(surface, window))
     {
         root.set_focus(None::<&gtk::Widget>);
@@ -1946,6 +1966,32 @@ mod tests {
                 }
                 window.destroy();
             }
+        });
+    }
+
+    /// GTK hands a window's focus to its first field as it shows: an input
+    /// without `autoFocus` gives it back, so no caret blinks (and repaints)
+    /// until the user or the app picks a field; `focus()` still focuses it.
+    #[test]
+    fn a_shown_window_leaves_an_input_without_auto_focus_unfocused() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            mount_target(&surface, 10, TargetKind::Input);
+            let window = show(&surface);
+            let target = view(&surface, 10);
+            assert!(wait_until(|| target.is_mapped()));
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            wait_until(|| std::time::Instant::now() >= until);
+            assert!(
+                !has_target_focus(&window, &target, TargetKind::Input),
+                "GTK's initial focus is given back"
+            );
+            focus_target(&target, TargetKind::Input);
+            assert!(
+                wait_until(|| has_target_focus(&window, &target, TargetKind::Input)),
+                "focus() still focuses the input"
+            );
+            window.destroy();
         });
     }
 

@@ -1,7 +1,7 @@
 ---
-// An App Stories detail page: the app's README from the catalog, rendered
-// by the catalog's own `renderReadme`, below its links and the screenshots
-// the README does not show itself.
+// An App Stories detail page, one for every app: its links, the screenshots
+// its README does not show itself, then the README from the catalog (when it
+// has one), rendered by the catalog's own `renderReadme`.
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Nav from './Nav.astro';
 import SiteFooter from './SiteFooter.astro';
@@ -18,7 +18,7 @@ export interface Props {
 const { app, lang } = Astro.props;
 const zh = lang === 'zh-CN';
 const media = url(`apps/${app.id}`);
-const html = await getShowcaseReadme(app, media);
+const html = app.hasReadme ? await getShowcaseReadme(app, media) : '';
 // Screenshots the README places in its text appear there, not twice.
 const external = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>';
 const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`));
@@ -50,7 +50,7 @@ const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`
     <div class="showcase-detail__previews">
       {previews.map((name, index) => <img src={`${media}/${name}`} alt={`${app.name} — ${index + 1}`} loading={index ? 'lazy' : 'eager'} decoding="async" />)}
     </div>
-    <div class="showcase-detail__readme" lang="en" set:html={html} />
+    {html && <div class="showcase-detail__readme" lang="en" set:html={html} />}
   </main>
   <SiteFooter lang={lang} />
 </BaseLayout>

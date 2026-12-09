@@ -48,7 +48,8 @@ Checks for a newer version as [`checkForUpdate`](#checkforupdate) does (`channel
 asks the user in NSH's built-in prompt, as macOS apps' Sparkle does: the new version, its release notes, "Skip This
 Version", "Remind Me Later" and "Install Update", then the download's progress and "Install and Relaunch" or "Install on
 Quit". On the desktops it is a small window of its own; on iOS and Android, where `canInstall` is false, it is the
-system's alert, and "Update" opens the update's `url`. Its look is fixed.
+system's alert, and "Update" opens the update's `url`. Its look is fixed. The window is NSH's, not the app's: it needs
+no `capabilities.windows` in `nsh.json` and does not count toward its `max`.
 
 The prompt keeps the user's "Skip This Version" and "Automatically download and install updates in the future" in the
 app's data directory. With `quiet: true`, for a check at startup or in the background, nothing shows when the app is up
@@ -132,11 +133,18 @@ archives' relative URLs resolve next to its own manifest.
 ## downloadUpdate
 
 ```ts
-function downloadUpdate(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+function downloadUpdate(
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+  options?: DownloadUpdateOptions | null,
+): Promise<void>;
 
 interface UpdateProgress {
   received: number;
   total?: number | null;
+}
+
+interface DownloadUpdateOptions {
+  signal?: AbortSignal | null;
 }
 ```
 
@@ -147,9 +155,22 @@ with an HTTP `Range` request when the server supports it, restarting from the be
 or the asset changed. A dropped connection, a body that stalls for 60 seconds, a truncated response or a `5xx`/`408`/`429` is retried on its own from the bytes already on disk, waiting longer between tries, and fails after five tries in a row that bring no new bytes. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when no update was found or `canInstall` is
 false, and when the download fails or does not match.
 
+`signal` cancels the download, as it cancels `fetch`: the promise rejects with an `AbortError` (`error.name`, code
+`ABORT_ERR`) as soon as the signal aborts, also while the server sends nothing or a retry waits, and the partial file is
+deleted, so the next `downloadUpdate` starts from the beginning. A signal that already aborted rejects before any
+request. A download started right after a cancel waits until the cancelled transfer has let go of its file (at most
+the 60-second stall timeout when the server went silent).
+
 ```tsx
 const progress = signal(0);
 await downloadUpdate(({ received, total }) => progress.set(total ? received / total : 0));
+
+// A "Cancel" button beside the progress bar.
+const controller = new AbortController();
+downloadUpdate(onProgress, { signal: controller.signal }).catch((e) => {
+  if (e.name !== "AbortError") throw e;
+});
+controller.abort();
 ```
 
 ## installAndRestart

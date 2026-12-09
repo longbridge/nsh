@@ -13,7 +13,8 @@
 //! with WIC (COM initialized on each decoding thread) for PNG / JPEG /
 //! BMP / TIFF / ICO / HEIF / WebP when a codec is installed, shrunk by
 //! WIC's scaler; GIF and WebP animations, and what WIC cannot read, with
-//! the `image` crate. A view that grows past its bucket loads the next one.
+//! the `image` crate (WebP with the feature `webp`: without it only WIC
+//! reads one). A view that grows past its bucket loads the next one.
 //! SVG images (sniffed from their bytes) are drawn by [`nsh_core::svg`] at
 //! the bucket's size; their picture keeps their intrinsic size in points,
 //! which they are laid out with and report. Canvases draw them as their
@@ -22,8 +23,10 @@
 //! A [`Frame`] keeps its pixels (premultiplied BGRA) and makes its Direct2D
 //! bitmap when first drawn, on each UI thread that draws it (a bitmap is a
 //! device resource, and each UI thread has its own device: after a device
-//! loss, [`crate::gfx::generation`] changes and the bitmap is made again
-//! from the pixels). The bitmap counts in its picture's entry once made
+//! loss [`crate::gfx::generation`] changes, and when every window on the
+//! thread hides [`crate::gfx::trim`] drops the thread's cached bitmaps, so
+//! the bitmap is made again from the pixels on the next draw). The bitmap
+//! counts in its picture's entry once made
 //! ([`nsh_core::image::MemoryCache::add_cost`]; once, however many threads
 //! made one) and goes with it: evicting a picture releases its bitmaps on
 //! every thread that holds one. Bitmaps are
@@ -261,7 +264,7 @@ impl Frame {
     }
 
     /// Its bitmap on `dc`'s device, made on first use and again after a
-    /// device loss (UI thread).
+    /// device loss or [`crate::gfx::trim`] (UI thread).
     pub(crate) fn bitmap(&self, dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
         let generation = crate::gfx::generation();
         let made = BITMAPS.with_borrow(|b| {
@@ -534,7 +537,7 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 
 /// Decodes an encoded image at `target` (a decoding thread): SVG with the
 /// shared rasterizer, GIF and WebP with the `image` crate (every frame of
-/// animations), others with WIC first.
+/// animations; WebP with the feature `webp`), others with WIC first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     let longest = target.longest;
     if nsh_core::svg::sniff(bytes) {
@@ -553,6 +556,15 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         Ok(picture) => return Ok(picture),
         Err(e) => e,
     };
+    // Without `webp` a WebP is WIC's alone, and this Windows has no codec
+    // for it.
+    #[cfg(not(feature = "webp"))]
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Err(format!(
+            "{wic_error}; WebP images need the Windows runtime's feature `webp`, which it was \
+             built without, or a WebP codec in Windows"
+        ));
+    }
     let image = image::load_from_memory(bytes).map_err(|e| format!("{wic_error}; {e}"))?;
     let (w, h) = (image.width(), image.height());
     let image = match scaled((w, h), longest) {
@@ -927,8 +939,10 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Its loads wait for the view's first frame.
     deferred: bool,
-    /// Bumped on every source change: older loads are stale.
+    /// Bumped on every source change: older source loads are stale.
     generation: u64,
+    /// Bumped on every placeholder change: older placeholder loads are stale.
+    placeholder_epoch: u64,
     /// The image's opacity while it fades in.
     alpha: f32,
     fade: Option<Fade>,
@@ -1023,10 +1037,15 @@ pub(crate) fn after(wait: Duration, f: impl FnOnce() + 'static) -> Option<usize>
 }
 
 /// Stops a timer of [`after`].
-fn cancel(id: usize) {
+pub(crate) fn cancel(id: usize) {
     // SAFETY: a thread timer this thread made.
     let _ = unsafe { KillTimer(None, id) };
-    TIMERS.with(|t| t.borrow_mut().remove(&id));
+    let _ = TIMERS.try_with(|t| t.borrow_mut().remove(&id));
+}
+
+#[cfg(test)]
+pub(crate) fn pending_timer_count() -> usize {
+    TIMERS.with(|t| t.borrow().len())
 }
 
 unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
@@ -1194,16 +1213,18 @@ pub(crate) fn set(
             resized(surface, view);
             return;
         }
-        image.generation += 1;
         if !same_source {
+            image.generation += 1;
             image.source = source.cloned();
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.alpha = 1.0;
             image.fade = None;
             image.playback = None;
         }
         if !same_placeholder {
+            image.placeholder_epoch += 1;
             image.placeholder = None;
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
@@ -1215,29 +1236,33 @@ pub(crate) fn set(
         frame.width.0 > 0.0 || frame.height.0 > 0.0
     };
     if laid_out {
+        if let Some(image) = view.state_mut().image.as_mut() {
+            image.deferred = false;
+        }
         start(surface, view);
         return;
     }
     // A new view's frame comes after its source in the same batch: its
     // loads start once it has one (posted, so after the batch), so they
     // decode at the size it shows them.
-    let (generation, owner) = {
+    let owner = {
         let mut s = view.state_mut();
         let Some(image) = s.image.as_mut().filter(|i| !i.deferred) else {
             return;
         };
         image.deferred = true;
-        (image.generation, image.owner)
+        image.owner
     };
     surface.ui_thread().invoke(move || {
         let (Some(surface), Some(view)) = (Surface::by_key(owner.0), owner_view(owner)) else {
             return;
         };
-        let current = view.state_mut().image.as_mut().is_some_and(|i| {
-            i.deferred = false;
-            i.generation == generation
-        });
-        if current {
+        let should_start = view
+            .state_mut()
+            .image
+            .as_mut()
+            .is_some_and(|i| std::mem::take(&mut i.deferred));
+        if should_start {
             start(&surface, &view);
         }
     });
@@ -1326,25 +1351,45 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
         let wanted = i.image.is_none() && i.placeholder.is_none() && i.placeholder_load.is_none();
-        i.options.placeholder.clone().filter(|_| wanted)
+        i.options
+            .placeholder
+            .clone()
+            .filter(|_| wanted)
+            .map(|p| (i.placeholder_epoch, p))
     });
-    if let Some(placeholder) = placeholder {
+    if let Some((placeholder_epoch, placeholder)) = placeholder {
         let done = move |result: Result<(Picture, Lease), String>| {
             let Some(view) = owner_view(owner) else {
                 return;
             };
             match result {
                 Ok((picture, lease)) => {
-                    if let Some(i) = view.state_mut().image.as_mut()
-                        && i.generation == generation
+                    let changed = if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
                     {
-                        i.placeholder = Some(picture);
-                        i.placeholder_lease = lease;
+                        i.placeholder_load = None;
+                        if i.image.is_none() || i.fade.is_some() {
+                            i.placeholder = Some(picture);
+                            i.placeholder_lease = lease;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        view.changed();
+                    }
+                }
+                Err(message) => {
+                    if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
+                    {
                         i.placeholder_load = None;
                     }
-                    view.changed();
+                    log::warn!("image placeholder failed: {message}");
                 }
-                Err(message) => log::warn!("image placeholder failed: {message}"),
             }
         };
         let load = fetch(
@@ -1358,7 +1403,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         );
         if let Some(load) = load
             && let Some(i) = view.state_mut().image.as_mut()
-            && i.generation == generation
+            && i.placeholder_epoch == placeholder_epoch
         {
             i.placeholder_load = Some(load);
         }
@@ -1610,6 +1655,35 @@ thread_local! {
     static EFFECTS: RefCell<Option<Effects>> = const { RefCell::new(None) };
 }
 
+/// Drops this UI thread's cached Direct2D image bitmaps while leaving
+/// decoded CPU pixels in the shared cache (e.g. when [`crate::gfx::trim`]
+/// releases GPU resources while all windows are hidden or minimized).
+pub(crate) fn clear_bitmaps() {
+    let dropped = BITMAPS
+        .try_with(|b| std::mem::take(&mut *b.borrow_mut()))
+        .ok();
+    drop(dropped);
+}
+
+pub(crate) fn clear_thread_cache() {
+    let dropped = EFFECTS.try_with(|e| e.borrow_mut().take()).ok();
+    drop(dropped);
+    clear_bitmaps();
+}
+
+#[cfg(test)]
+pub(crate) fn bitmap_cache_stats() -> (usize, usize) {
+    BITMAPS.with_borrow(|b| {
+        let mut bytes = 0usize;
+        for (_, bitmap) in b.values() {
+            // SAFETY: COM call on a live Direct2D bitmap.
+            let size = unsafe { bitmap.GetPixelSize() };
+            bytes += size.width as usize * size.height as usize * 4;
+        }
+        (b.len(), bytes)
+    })
+}
+
 /// True when `dc` records into a command list: what it draws is played back
 /// later, through the effects as they are then.
 fn recording(dc: &ID2D1DeviceContext) -> bool {
@@ -1850,6 +1924,44 @@ impl ImageState {
             ..ImageState::default()
         }
     }
+
+    /// Whether a decoded picture is still retained on this image view.
+    pub(crate) fn has_picture_for_test(&self) -> bool {
+        self.image.is_some()
+    }
+}
+
+/// Simulates an asynchronous image decode finishing on `view` through the
+/// production [`loaded`] completion path (unit tests only).
+#[cfg(test)]
+pub(crate) fn finish_load_for_test(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    pixels: u32,
+    points: f32,
+    bgra: [u8; 4],
+) {
+    use nsh_core::geometry::{px, size};
+    let generation = view.state().image.as_ref().map_or(0, |i| i.generation);
+    let mut data = Vec::with_capacity((pixels * pixels * 4) as usize);
+    for _ in 0..(pixels * pixels) {
+        data.extend_from_slice(&bgra);
+    }
+    let picture = Picture::still(
+        Pixels {
+            width: pixels,
+            height: pixels,
+            data,
+        },
+        Natural::Vector(size(px(points), px(points))),
+    );
+    loaded(
+        surface,
+        view,
+        generation,
+        Ok((picture, Lease::default())),
+        false,
+    );
 }
 
 #[cfg(test)]
@@ -1859,6 +1971,216 @@ mod tests {
     use nsh_core::image::loader::{Location, resolve};
 
     use super::*;
+
+    #[test]
+    fn deferred_source_change_and_placeholder_epoch_races() {
+        use nsh_core::{
+            MountItem, ViewKind,
+            image::{Budget, MemoryCache},
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            },
+        );
+        let view = surface.view(2).unwrap();
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let red = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        let budget = Budget::new(0);
+        let cache = MemoryCache::<u8, ()>::new(&budget);
+        let pump_ui = || {
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            // SAFETY: dispatching messages posted to this test thread's queue.
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    None,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                    windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        // 1. Replacing `src` while the view is still 0x0 (deferred) must still
+        //    start loading the replacement source once the deferred callback runs.
+        let replacement = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-deferred-second".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0f0"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/deferred-first.svg")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        set(
+            &surface,
+            &view,
+            Some(&replacement),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view.state().image.as_ref().unwrap().image.is_none()
+            && std::time::Instant::now() < deadline
+        {
+            pump_ui();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            view.state().image.as_ref().unwrap().image.is_some(),
+            "deferred load must start the latest source even after src changed while 0x0"
+        );
+
+        // 2. Placeholder epoch is independent of source generation, and a late
+        //    placeholder arriving during an active fade settles placeholder_load.
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        let late_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-late-ph".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        let fade_options = ImageOptions {
+            placeholder: Some(late_ph),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let src_gen = view.state().image.as_ref().unwrap().generation;
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        let other_ph_options = ImageOptions {
+            placeholder: Some(source("asset:/other-ph.svg")),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        let ph_epoch_before = view.state().image.as_ref().unwrap().placeholder_epoch;
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &other_ph_options,
+        );
+        assert_eq!(view.state().image.as_ref().unwrap().generation, src_gen);
+        assert!(view.state().image.as_ref().unwrap().placeholder_epoch > ph_epoch_before);
+
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade-2.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let gen2 = view.state().image.as_ref().unwrap().generation;
+        loaded(
+            &surface,
+            &view,
+            gen2,
+            Ok((red, cache.insert(1, (), 16))),
+            true,
+        );
+        assert!(view.state().image.as_ref().unwrap().fade.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            pump_ui();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "late placeholder during fade must clear placeholder_load"
+        );
+        assert!(
+            img.placeholder.is_some(),
+            "late placeholder during fade still populates the fade underlay"
+        );
+        drop(s);
+
+        // 3. A failing async placeholder load also clears placeholder_load on matching epoch.
+        let bad_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-bad-ph".into(),
+            data: Some(nsh_core::ImageData::new(b"not an image".to_vec())),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/bad-ph-src.svg")),
+            ResizeMode::Contain,
+            &ImageOptions {
+                placeholder: Some(bad_ph),
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            pump_ui();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "failed placeholder load must clear placeholder_load"
+        );
+        assert!(img.placeholder.is_none());
+    }
 
     /// Where `uri` resolves on Windows, as a path (`None`: not a file).
     fn file(uri: &str, base: Option<&AssetBase>) -> Option<PathBuf> {
@@ -2071,6 +2393,10 @@ mod tests {
             ("bounce.gif", image::ImageFormat::Gif),
             ("spinner.webp", image::ImageFormat::WebP),
         ] {
+            // A WebP animates only with its decoder (the feature `webp`).
+            if format == image::ImageFormat::WebP && cfg!(not(feature = "webp")) {
+                continue;
+            }
             let bytes = std::fs::read(dir.join(name)).unwrap();
             assert_eq!(animation::format(&bytes), Some(format));
             let picture = animation(&bytes, format, 0).unwrap().unwrap();
@@ -2083,6 +2409,21 @@ mod tests {
             assert_eq!(small.natural, picture.natural);
             let (w, h) = small.frame.size();
             assert!(w.max(h) <= 8);
+        }
+    }
+
+    // Without `webp` a WebP is WIC's: one frame where Windows has a codec
+    // for it, else a failure naming the feature.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn a_webp_is_left_to_wic_without_the_feature() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/spinner.webp");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(animation::format(&bytes), None);
+        match decoded(&bytes, 0) {
+            Ok(picture) => assert!(picture.animation.is_none()),
+            Err(e) => assert!(e.contains("feature `webp`"), "{e}"),
         }
     }
 
@@ -2305,5 +2646,246 @@ mod tests {
             assert_eq!(left, [0, 0, 255, 255]);
             assert_eq!(right, [255, 0, 0, 255]);
         }
+    }
+
+    #[test]
+    fn trim_drops_cached_bitmaps_and_recreates_on_redraw() {
+        use windows::Win32::Graphics::Direct2D::{
+            Common::{D2D_POINT_2U, D2D_RECT_U},
+            D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+            D2D1_BITMAP_OPTIONS_TARGET, D2D1_MAP_OPTIONS_READ,
+        };
+        use windows_numerics::Matrix3x2;
+
+        std::thread::spawn(|| {
+            let Ok(gfx) = crate::gfx::get() else {
+                return;
+            };
+            let surface = Surface::new(Default::default());
+
+            // 32x32 bottom-up 32-bit uncompressed BGRA BMP (solid opaque green),
+            // decoded via WIC so it runs even with `--no-default-features`.
+            let (w, h) = (32u32, 32u32);
+            let pixel_bytes = w * h * 4;
+            let mut bmp = Vec::with_capacity(54 + pixel_bytes as usize);
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(54 + pixel_bytes).to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(w as i32).to_le_bytes());
+            bmp.extend_from_slice(&(h as i32).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+            bmp.extend_from_slice(&[0u8; 16]);
+            for _ in 0..(w * h) {
+                bmp.extend_from_slice(&[0, 255, 0, 255]);
+            }
+            assert_eq!(Natural::of(&bmp), Some(Natural::Pixels(w, h)));
+
+            let source = ImageSource {
+                uri: "data:image/bmp;nsh-key=trim-test-bmp".into(),
+                data: Some(ImageData::new(bmp)),
+                ..Default::default()
+            };
+            let ctx = context(&surface, &source.uri);
+            let location = ctx.locate(&source).expect("memory image location");
+            let request = Request {
+                location,
+                context: ctx,
+                declared: source.size,
+                want: Want::natural(1.0),
+                frames: Frames::First,
+                priority: Priority::Visible,
+                progress: None,
+            };
+
+            let loaded_slot = Rc::new(RefCell::new(None));
+            let slot = loaded_slot.clone();
+            let _load = fetch(
+                &surface,
+                &source,
+                Want::natural(1.0),
+                Frames::First,
+                Priority::Visible,
+                None,
+                Box::new(move |res| {
+                    *slot.borrow_mut() = Some(res);
+                }),
+            );
+            let pump_ui = || {
+                let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+                // SAFETY: dispatching messages posted to this isolated test thread's queue.
+                unsafe {
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                        &mut msg,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                        windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                    }
+                }
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while loaded_slot.borrow().is_none() && std::time::Instant::now() < deadline {
+                pump_ui();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (picture, _lease) = loaded_slot
+                .borrow_mut()
+                .take()
+                .expect("BMP image load completed")
+                .expect("BMP image decoded");
+            assert!(images().cached(&request).is_some());
+
+            let white = Frame::from_bgra(16, 16, vec![255u8; 16 * 16 * 4]);
+            let props = |options: D2D1_BITMAP_OPTIONS| D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: options,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let draw_pair = |gfx: &crate::gfx::Gfx, tint: nsh_core::Color| -> Option<Vec<u8>> {
+                let bmp_gpu = picture.frame.bitmap(&gfx.dc)?;
+                let white_gpu = white.bitmap(&gfx.dc)?;
+                let target_size = D2D_SIZE_U {
+                    width: 64,
+                    height: 32,
+                };
+                // SAFETY: COM calls on live single-threaded graphics devices;
+                // `EndDraw` follows `BeginDraw` and the readback stays mapped only while read.
+                unsafe {
+                    let target = gfx
+                        .dc
+                        .CreateBitmap(target_size, None, 0, &props(D2D1_BITMAP_OPTIONS_TARGET))
+                        .ok()?;
+                    gfx.dc.SetTarget(&target);
+                    gfx.dc.BeginDraw();
+                    gfx.dc.Clear(None);
+                    gfx.dc.SetTransform(&Matrix3x2::identity());
+                    gfx.dc.DrawBitmap(
+                        &bmp_gpu,
+                        Some(&rect_f(0.0, 0.0, 32.0, 32.0)),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    gfx.dc.SetTransform(&Matrix3x2::translation(32.0, 0.0));
+                    let white_img: ID2D1Image = white_gpu.cast().ok()?;
+                    with_effects(&gfx.dc, |effects| {
+                        draw_through(
+                            &gfx.dc,
+                            effects,
+                            white_img,
+                            Some(tint),
+                            0.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                        );
+                    })?;
+                    gfx.dc.SetTransform(&Matrix3x2::identity());
+                    gfx.dc.EndDraw(None, None).ok()?;
+                    gfx.dc.SetTarget(None);
+
+                    let read = gfx
+                        .dc
+                        .CreateBitmap(
+                            target_size,
+                            None,
+                            0,
+                            &props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+                        )
+                        .ok()?;
+                    read.CopyFromBitmap(
+                        Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                        &target,
+                        Some(&D2D_RECT_U {
+                            left: 0,
+                            top: 0,
+                            right: 64,
+                            bottom: 32,
+                        }),
+                    )
+                    .ok()?;
+                    let mapped = read.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+                    let mut out = Vec::with_capacity(64 * 32 * 4);
+                    for row in 0..32usize {
+                        let ptr = mapped.bits.add(row * mapped.pitch as usize);
+                        out.extend_from_slice(std::slice::from_raw_parts(ptr, 64 * 4));
+                    }
+                    read.Unmap().ok()?;
+                    Some(out)
+                }
+            };
+
+            let initial = draw_pair(&gfx, nsh_core::Color::rgba(255, 0, 0, 255))
+                .expect("initial draw with cached bitmaps");
+            assert_eq!(
+                &initial[(4 * 64 + 4) * 4..(4 * 64 + 4) * 4 + 4],
+                &[0, 255, 0, 255]
+            );
+            assert_eq!(
+                &initial[(4 * 64 + 36) * 4..(4 * 64 + 36) * 4 + 4],
+                &[0, 0, 255, 255]
+            );
+            assert_eq!(bitmap_cache_stats(), (2, 32 * 32 * 4 + 16 * 16 * 4));
+            assert!(picture.frame.counted.load(Ordering::Relaxed));
+            assert_eq!(picture.frame.bitmap_threads.lock().unwrap().len(), 1);
+            drop(gfx);
+
+            crate::gfx::trim();
+            assert!(crate::gfx::is_trimmed());
+            assert_eq!(
+                bitmap_cache_stats(),
+                (0, 0),
+                "gfx::trim() must drop cached image GPU BITMAPS"
+            );
+            assert!(
+                images().cached(&request).is_some(),
+                "decoded picture must remain in CPU image cache across gfx::trim()"
+            );
+            assert_eq!(picture.frame.data().len(), 32 * 32 * 4);
+
+            // Restore: re-acquiring Gfx and drawing lazily recreates GPU bitmaps
+            // from CPU pixels cleanly without re-decoding or duplicating thread records.
+            let gfx = crate::gfx::get().expect("reacquire gfx after trim");
+            assert!(!crate::gfx::is_trimmed());
+            let restored = draw_pair(&gfx, nsh_core::Color::rgba(0, 0, 255, 255))
+                .expect("restored draw recreates bitmaps");
+            assert_eq!(
+                &restored[(4 * 64 + 4) * 4..(4 * 64 + 4) * 4 + 4],
+                &[0, 255, 0, 255]
+            );
+            assert_eq!(
+                &restored[(4 * 64 + 36) * 4..(4 * 64 + 36) * 4 + 4],
+                &[255, 0, 0, 255]
+            );
+            assert_eq!(bitmap_cache_stats(), (2, 32 * 32 * 4 + 16 * 16 * 4));
+            assert_eq!(picture.frame.bitmap_threads.lock().unwrap().len(), 1);
+            assert!(picture.frame.counted.load(Ordering::Relaxed));
+            drop(gfx);
+
+            // Repeated hide -> trim cycle drops recreated bitmaps again.
+            crate::gfx::trim();
+            assert_eq!(bitmap_cache_stats(), (0, 0));
+
+            drop(_lease);
+            drop(picture);
+            drop(white);
+            drop(surface);
+        })
+        .join()
+        .expect("isolated image trim thread panicked");
     }
 }

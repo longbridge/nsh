@@ -16,7 +16,8 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `controller.rs` | `Ed`: the state, the revisions bindings subscribe to, and what props, keys, typing, presses, the clipboard and the ref do to them; scrolling the caret into view; scheduling the highlighter |
 | `state.rs` | `State`: what the editor holds between frames, outside the reactive graph (buffer, selections, display map, highlighter, marks, matches); what the view draws of each row (`row_content`, `gutter_row`, the rectangles of selections, matches, brackets, diagnostics, indent guides) |
 | `view.rs` | The view: the scroll views, the gutter, the rows' box and its layers, the sink |
-| `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, inline completion, and the list's overlay and ghost text |
+| `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, snippet placeholders, inline completion, and the list's overlay and ghost text |
+| `snippet.rs` | LSP snippet syntax for completion items: the inserted text, its placeholders and the tab stops they make |
 | `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
@@ -32,7 +33,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `line_break.rs` | Where soft-wrapped text may break, shared with `DiffView`'s soft wrap |
 | `fold.rs` | Where folds can start, by indentation |
 | `fold_set.rs` | Folds as sets of ranges: the app's `foldRanges` normalized and carried through edits, the folded set after an edit, levels, nesting, the outermost folds |
-| `search.rs` | Find and replace on `regex`: matches, replacements with groups, the next and previous match |
+| `search.rs` | Find and replace on the rope with `regex-cursor` (`regex`'s engine reading the rope's chunks): matches, found again after an edit only on its lines when no match can hold a line break; replacements with groups, the next and previous match |
 | `diagnostics.rs` | `Mark<T>`: the app's ranges resolved to byte ranges once (line by line, an ASCII line's columns taken as bytes) and carried through edits (only the marks from the first change on, in order); the gutter's severities by binary search |
 | `highlight.rs` | `Highlighter`: the highlighting pipeline (tokens by line, jobs off the engine thread, guesses, edits), `Syntax` (what highlights a language), the built-in highlighter on syntect (feature `highlight`) |
 | `highlighter.rs` | `EditorHighlighter`, the trait of the app's highlighters, and what crosses it: `EditorText`, `EditorTextEdit`, `EditorTokens`; `EditorToken::from_scope` |
@@ -137,7 +138,8 @@ is emitted whether or not the app listens; an event with no handler is dropped b
 
 Revisions (`Signal<u64>` in `Ed`) keep a change to the parts that depend on it: `text_rev` (the text or its layout),
 `hl_rev` (highlighting progressed), `sel_rev` (selections), `marks_rev` (diagnostics, decorations, matches),
-`composition_rev` (what an input method composes). `composing` holds where a composition shows; each row and mark
+`current_match_rev` (the search's current match after a caret move, read by the matches' layer alone, so a move
+does not lay out every row in view again), `composition_rev` (what an input method composes). `composing` holds where a composition shows; each row and mark
 painter reads that, so a composing keystroke recomputes only the composing row's content. The state
 itself lives in an `Rc<RefCell<State>>` outside the reactive graph.
 
@@ -192,7 +194,9 @@ so the block keeps its columns past the end of short rows, which select what the
 or a platform's click count of 2) or a long press selects the word under the finger (a long press on blank space places
 the caret), and the range it made becomes the touch selection. While it is the selection (one selection, exactly that
 range) and the editor has the focus, a handle stands at each end: a hit area 32 points wide over the end's line and
-the knob's room (above the start's line, below the end's), holding the `selectionHandle` knob. A handle claims its
+the knob's room (above the start's line, below the end's), holding the `selectionHandle` knob
+(and, but on Android, a 2-point stem along the line, painted by a view with the knob's parts clipped to the stem, so
+the knob's color styles it and its size does not). A handle claims its
 touches on start and keeps them from the scroll views (as a resize handle does), so the text around it still scrolls
 with a finger; dragging moves that end (`drag_selection`: the other end stays, the end stops at the other one, and
 passing it swaps them), scrolling near the viewport's edges as the caret shows. Anything else that changes the
@@ -225,7 +229,12 @@ case first); the matched characters of the label are the `completionMatch` part.
 it and a press accepts it (on the desktops at the press down, before anything could take the focus; on touch screens
 at the tap). Accepting replaces the item's `range` (default from the query's start to the caret) with
 `insertText ?? label` as one undo step, at the primary caret and at every other caret preceded by the same text (as VS
-Code does; the others stay), without asking again, then reports `onCompletionAccept`; snippets go in as plain text.
+Code does; the others stay), without asking again, then reports `onCompletionAccept`. An item of kind `snippet` is
+inserted at the primary caret as its LSP snippet (`snippet.rs`): `$n`, `${n}`, `${n:default}`, `${n|one,two|}`,
+variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice and a variable insert their default
+text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
+the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
+Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
 The list is an overlay (`<Overlay>`, which never takes the focus) anchored to a 1 point view at the query's start on
 the caret's row, in the rows' box, so the core places it below (above without room) and follows the scrolling; it
 makes only the rows in view of its own scroll view (ten at most show), sized to the widest label and detail in the
@@ -336,15 +345,26 @@ again for the echo of a controlled `value`. Building it is the one cost of an ed
 
 `search` is a prop: its matches (at most 10 000) are found again on every change of it and every edit, highlighted
 (`searchMatch`, `currentSearchMatch` for the one the primary selection is on), and reported with `onSearchChange`
-(`{ count, current, error }`). A plain query is escaped into a regular expression, so both kinds run on `regex`:
-Unicode case folding, linear time whatever the query, `^` / `$` at every line's start and end, whole words by word
-boundaries. `findNext` / `findPrevious` (commands) select the next / previous match from the primary selection,
-wrapping; `replace(text)` replaces the current match and selects the next, `replaceAll(text)` replaces every match as
+(`{ count, current, error }`). A plain query is escaped into a regular expression, so both kinds run on `regex`'s
+engine, in `regex-cursor`'s port of it that reads the rope's chunks where they lie (no copy of the whole text, and a
+search stops at its 10 000th match): Unicode case folding, linear time whatever the query, `^` / `$` at every line's
+start and end, whole words by word boundaries. `findNext` / `findPrevious` (commands) select the next / previous
+match from the primary selection, wrapping; `replace(text)` replaces the current match and selects the next, `replaceAll(text)` replaces every match as
 one edit and returns `{ count }` (`EditorReplaceAll`), how many. Replacements expand `$1` and `${name}` for regular expressions. `inSelection` keeps
 the matches inside a scope: what was selected when the search turned to the selection (the carets' lines when nothing
 was), kept while it stays on and carried through edits as marks are (`State::set_search`). The find bar is the app's;
 `findWithSelection` (`cmd+e`) reports the selected text (a caret: its word) with `onFindWithSelection` for it to take
 as its query.
+
+An edit finds again only on the lines it changed when no match of the search can hold a line break, which
+`search::holds_line_break` tells once per query from the regex's syntax tree (`regex-syntax`'s HIR: no literal or
+class with `\n`, so not `\s`, `[^a]`, `\W` or `(?s:.)`). Each match then lies on one line and depends on that line
+alone: a look-around (`^`, `$`, `\b`, `\A`, `\z`) sees one char past either end, a line break or the text's edge,
+which an edit of other lines leaves as it was. The matches before the lines stay, those after them move by the edit's
+length, and when the limit had cut the matches off and fewer are left, the search goes on from the last one
+(`search::Found::edited`). A search that can match a line break, a new query, and an edit of a text the matches were
+not found in just before search the whole text again. The matches are kept before `inSelection` keeps those in its
+scope, so a change of the scope alone searches nothing.
 
 ### Diagnostics and decorations
 
@@ -354,11 +374,15 @@ the linter has not answered yet. A diagnostic underlines its text with a 1 point
 Kit draws it: the spans are cut at its bounds and carry the most serious severity over them (`SpanTags`), so the text
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
-bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text, its `fontFamily` / `fontSize` the font
+bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
 the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
-classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations by two
-binary searches over the marks (sorted by start): those starting from the longest mark's length before the row
-(`decoration_reach`) up to its end, so thousands of short ones (semantic tokens) cost a row only its own.
+classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
+buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
+marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before
+those (`decoration_reach`, their indexes, carried through edits with the marks) one by one, so thousands of short
+ones (semantic tokens) cost a row only its own, and a whole-file mark does not make every row look through them all,
+as one reach of the longest mark's length would.
 
 A decoration's `gutter` and `overviewRuler` marks follow GPUI Kit's gutter and overview ruler decorations (#3704) on
 the decorations NSH already has, as Monaco puts both on one decoration: one list keeps one place for a range and its
@@ -395,8 +419,8 @@ the text. Ranges over a line break, empty ones and ones overlapping an earlier l
 A diagnostic is LSP's `Diagnostic` with names for its enums: `codeDescription` and `relatedInformation` are data the
 hover hands back (related ranges as the app gave them, as they may be in other documents), and `tags` style its text.
 A tagged diagnostic's text is cut into spans as a decoration's is, in the same pass of `State::row_content`: the row
-finds the tagged diagnostics over it by the same two binary searches (`app_highlight::near`, with `tag_reach`, the
-longest tagged diagnostic's length, kept with the marks), and each span carries the union of their tags
+finds the tagged diagnostics over it by the same lookup (`app_highlight::near`, with `tag_reach`, the long
+diagnostics' indexes, kept with the marks), and each span carries the union of their tags
 (`SpanTags`). The view gives an `unnecessary` span `muted-foreground` and a `deprecated` one a line through, then the
 `unnecessaryText` / `deprecatedText` parts' classes and styles and the span's decorations' over them: one text run
 per span, no view per diagnostic. A hint with a tag draws no mark under it, as language clients show such hints in
@@ -476,7 +500,7 @@ The defaults are the theme's tokens (`crate::theme()`), so a theme and the dark 
 | `unnecessaryText` / `deprecatedText` | The text of tagged diagnostics: `muted-foreground` / struck through |
 | `whitespace` | `·` per space, `→` per tab, `muted-foreground` at 60 %, while `showWhitespaces` |
 | `ruler` | A 1 point line of `border` at each of `rulers`' columns |
-| `selectionHandle` / `selectionHandleStart` / `selectionHandleEnd` | A 10 point dot of `primary`, centered in the knob's 16 point room |
+| `selectionHandle` / `selectionHandleStart` / `selectionHandleEnd` | A 10 point dot of `primary`, centered in the knob's 16 point room (at the stem's end where there is one) |
 | `completionMenu` | `popover` with `popover-foreground` text, a 1 point `border`, radius `radius - 2`, `shadow-md`; as wide as the widest label and detail (160 to 480 points), ten rows tall at most |
 | `completionItem` | A row's height, 8 points of padding, the kind, label and detail 6 points apart |
 | `selectedCompletionItem` | `accent` behind, `accent-foreground` text |

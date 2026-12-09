@@ -239,7 +239,8 @@ fn text_target(surface: &Surface, view: &NshView) -> Option<NshView> {
     while let Some(view) = current {
         let rule = {
             let state = view.state();
-            !state.props.accessibility.state.disabled && state.props.key_capture.types_into_input()
+            !state.props().accessibility.state.disabled
+                && state.props().key_capture.types_into_input()
         };
         if rule {
             return first_input(&view);
@@ -254,7 +255,7 @@ fn first_input(view: &NshView) -> Option<NshView> {
     for child in view.child_views() {
         {
             let state = child.state();
-            if state.style.hidden || state.props.accessibility.state.disabled {
+            if state.style().hidden || state.props().accessibility.state.disabled {
                 continue;
             }
             if state.kind == ViewKind::Input {
@@ -276,7 +277,7 @@ fn move_into(surface: &Surface, input: &NshView, event: &NSEvent) -> bool {
     let Some(window) = event.window(surface.mtm) else {
         return false;
     };
-    window
+    crate::popup::focus_window(&window)
         .firstResponder()
         .and_then(|r| r.downcast::<NSView>().ok())
         .is_some_and(|editor| {
@@ -306,7 +307,7 @@ fn type_into(surface: &Surface, event: &NSEvent) {
     let Some(window) = event.window(surface.mtm) else {
         return;
     };
-    if let Some(responder) = window.firstResponder() {
+    if let Some(responder) = crate::popup::focus_window(&window).firstResponder() {
         // SAFETY: the responder's own key handling, on the main thread.
         let _: () = unsafe { objc2::msg_send![&*responder, keyDown: event] };
     }
@@ -380,6 +381,7 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
     key.key = SharedString::new_static(name);
     key.code = SharedString::new_static(dom_code(event.keyCode()));
     key.modifiers = crate::input::modifiers(event.modifierFlags());
+    key.timestamp = crate::input::event_time(event);
     key.default_prevented = captures(surface, &view, event);
     let kind = if down {
         EventKind::KeyDown
@@ -422,7 +424,7 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     // Nothing focused (the window itself, or the root, is the first
     // responder): the window's root hears the key and it bubbles from
     // there, as a browser reports it at `document.body`.
-    let Some(responder) = window.firstResponder() else {
+    let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
         return Some(root);
     };
     let Some(ns) = responder.downcast_ref::<NSView>() else {
@@ -433,7 +435,7 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     if ns == root.ns() {
         return Some(root);
     }
-    if !ns.isDescendantOf(root.ns()) {
+    if !crate::view::is_descendant(ns, root.ns()) {
         return None;
     }
     let view = NshView::from_ns(ns)?;
@@ -443,7 +445,7 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     {
         let state = view.state();
         if !state
-            .props
+            .props()
             .focus_stop(state.events.contains(EventKind::Press))
         {
             return None;
@@ -470,7 +472,7 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
 /// logical ancestor, and capturing through it would take an unrelated
 /// view's rule.
 fn key_ancestor(surface: &Surface, view: &NshView) -> Option<NshView> {
-    let logical = view.state().props.key_parent;
+    let logical = view.state().props().key_parent;
     match logical {
         Some(id) => surface
             .mounter
@@ -483,7 +485,7 @@ fn key_ancestor(surface: &Surface, view: &NshView) -> Option<NshView> {
 
 /// The core's logical content view of an unfocused window.
 fn key_start(surface: &Surface, view: &NshView) -> NshView {
-    let content = view.state().props.key_content;
+    let content = view.state().props().key_content;
     content
         .and_then(|id| surface.mounter.try_borrow().ok()?.views.get(&id).cloned())
         .unwrap_or_else(|| view.clone())
@@ -499,7 +501,7 @@ fn listens(surface: &Surface, view: &NshView) -> bool {
             let state = view.state();
             let raw = state.events.contains(EventKind::KeyDown)
                 || state.events.contains(EventKind::KeyUp);
-            if raw || !state.props.key_capture.is_none() {
+            if raw || !state.props().key_capture.is_none() {
                 return true;
             }
         }
@@ -527,9 +529,9 @@ fn captures(surface: &Surface, view: &NshView, event: &NSEvent) -> bool {
     let mut current = Some(key_start(surface, view));
     while let Some(view) = current {
         let state = view.state();
-        if !state.props.accessibility.state.disabled
-            && !state.props.key_capture.is_none()
-            && rule_captures(&state.props.key_capture, stroke.as_ref())
+        if !state.props().accessibility.state.disabled
+            && !state.props().key_capture.is_none()
+            && rule_captures(&state.props().key_capture, stroke.as_ref())
         {
             return true;
         }
@@ -567,6 +569,7 @@ enum Phase {
 /// the key's physical place on any layout (`"KeyA"` for code 0, whatever
 /// character the layout gives it), and `""` for a code this backend has
 /// no name for. It is never derived from the typed character.
+/// `timestamp` is the event's, in milliseconds, as touches' are.
 fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
     let down = matches!(phase, Phase::Down);
     let modifiers = crate::input::modifiers(event.modifierFlags());
@@ -575,6 +578,7 @@ fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
     key.code = SharedString::new_static(dom_code(event.keyCode()));
     key.modifiers = modifiers;
     key.repeat = down && event.isARepeat();
+    key.timestamp = crate::input::event_time(event);
     key
 }
 
@@ -919,6 +923,39 @@ mod tests {
             code,
         )
         .expect("a key event")
+    }
+
+    /// A key's time is its event's, on the clock of the touches the
+    /// mouse's events report.
+    #[test]
+    fn a_key_is_timed_as_a_touch_is() {
+        let key = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            12.5,
+            0,
+            None,
+            &NSString::from_str("a"),
+            &NSString::from_str("a"),
+            false,
+            0,
+        )
+        .expect("a key event");
+        let mouse = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            12.5,
+            0,
+            None,
+            0,
+            1,
+            1.0,
+        )
+        .expect("a mouse event");
+        assert_eq!(key_event(&key, Phase::Down).timestamp, 12_500.0);
+        assert_eq!(crate::input::event_time(&mouse), 12_500.0);
     }
 
     /// `captureKeys="text"` (#2933): which keys move into the input.

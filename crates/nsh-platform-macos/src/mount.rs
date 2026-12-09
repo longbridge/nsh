@@ -54,6 +54,10 @@ pub(crate) struct Mounter {
     /// The pictures of the batch's texts the engine thread painted
     /// ([`crate::text::prerender`]), until their items are applied.
     pub(crate) rasters: crate::text::Rasters,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
@@ -78,6 +82,7 @@ impl Mounter {
             drawn: RefCell::default(),
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
+            stale_values: Vec::new(),
         }
     }
 
@@ -106,7 +111,10 @@ impl Mounter {
         // Already waiting: it was out of sight, and anything that could
         // show it since (a move, a batch) has the frame revisit it. Charts
         // below the fold get new values on every frame of their appear.
+        // No picture waits for it: one kept would hold its whole atlas
+        // until the view shows, if ever.
         if view.is_stale() {
+            crate::text::drop_raster(view);
             return;
         }
         // A batch's texts change by the hundred (a table's quotes): each
@@ -130,6 +138,10 @@ impl Mounter {
                 Damage::Rect(r) => view.redraw_rect(r),
                 _ => view.redraw(),
             }
+            // A picture the redraw did not show (a part redrawn in Core
+            // Animation's backing store, no content layer yet) is of no use
+            // to a later one: only a text's first drawing may show it.
+            crate::text::drop_raster(view);
         } else {
             // Drawn when it shows, if ever: no picture waits for it.
             crate::text::drop_raster(view);
@@ -176,6 +188,7 @@ impl Mounter {
         for (view, damage, shown) in decided {
             // Put off by an earlier change of the same batch.
             if view.is_stale() {
+                crate::text::drop_raster(&view);
                 continue;
             }
             self.draw_or_wait(&view, damage, shown);
@@ -303,6 +316,39 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        // The cells of the batch (#2066): their role comes after their
+        // `Insert`, as the mount is bottom-up.
+        crate::view::CELL_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                if let MountItem::ViewProps { id, props } = item {
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
+                        ids.insert(*id);
+                    } else {
+                        ids.remove(id);
+                    }
+                }
+            }
+        });
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                let (id, view) = match item {
+                    MountItem::Events { id, events } => (id, *events != Default::default()),
+                    MountItem::TrackStates { id, states } => (id, *states != 0),
+                    MountItem::ViewProps { id, props } => (id, {
+                        let mut props = (**props).clone();
+                        props.accessibility = Default::default();
+                        props.test_id = None;
+                        props != Default::default()
+                    }),
+                    _ => continue,
+                };
+                if view {
+                    ids.insert(*id);
+                }
+            }
+        });
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -314,18 +360,43 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        // Texts the batch left alone, painted again out of sparse atlases.
+        for (id, moved, from) in self.rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();
         crate::view::compact_gone_leaves();
         self.deleting.clear();
         self.layout_animation = None;
+        self.stale_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
-        crate::input::content_moved(surface, false);
+        crate::input::content_moved(surface, None);
         crate::selectable_view::end_batch(surface);
         release_later(surface, &self.released);
+    }
+
+    /// Runs `f`, a scroll item's work, with the view table lent to
+    /// `surface` ([`Surface::lent_views`]): moving an offset pins the scroll
+    /// view's sticky cells, looked up by node id, and the mounter is
+    /// borrowed while it applies the batch. (The cells of a list in the
+    /// viewport are deeper than the scroll view's children.)
+    fn lend_views(&mut self, surface: &Surface, f: impl FnOnce()) {
+        let views = std::mem::take(&mut self.views);
+        let lent = surface.lent_views.replace(Some(views));
+        debug_assert!(lent.is_none(), "views lent twice");
+        f();
+        self.views = surface
+            .lent_views
+            .take()
+            .expect("the views lent to the surface");
     }
 
     fn get(&self, id: NodeId) -> Option<&NshView> {
@@ -337,9 +408,32 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        // A plain view is made with no backing layer (#2066). Items that
+        // write only to its view, its state, its frame or its leaves' box
+        // can come before it has one; any other item about it gets it its
+        // layer first. Items about no view only reach views that already
+        // have their layer, or write state that `ensure_backed` reads.
+        if !matches!(
+            item,
+            MountItem::Create { .. }
+                | MountItem::Insert { .. }
+                | MountItem::Remove { .. }
+                | MountItem::Delete { .. }
+                | MountItem::Frame { .. }
+                | MountItem::ViewStyle { .. }
+                | MountItem::Text { .. }
+                | MountItem::Events { .. }
+                | MountItem::TrackStates { .. }
+                | MountItem::ViewProps { .. }
+                | MountItem::AccessibilityLabel { .. }
+                | MountItem::Overflow { .. }
+        ) && let Some(view) = item.view().and_then(|id| self.views.get(&id))
+        {
+            view.ensure_backed();
+        }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::new(surface.mtm, *id, *kind);
+                let view = NshView::mounted(surface.mtm, *id, *kind);
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
@@ -485,8 +579,12 @@ impl Mounter {
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 // Plain views go through `place_shown`, which needs no
-                // answer from anything they contain.
+                // answer from anything they contain. Not a view never
+                // placed: left at its parent's origin, what it holds would
+                // show over the view there (a virtual list's new cell over
+                // its first row) until the resize ends.
                 if self.live_resize
+                    && view.placed_once()
                     && self.layout_animation.is_none()
                     && matches!(view.kind(), ViewKind::View | ViewKind::Text)
                     && view.state().live.is_none()
@@ -524,7 +622,17 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
-                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                let next =
+                    (**style != *crate::view::ViewState::default_style()).then(|| style.clone());
+                let old = std::mem::replace(&mut view.state_mut().style, next);
+                let old = old
+                    .as_deref()
+                    .unwrap_or(crate::view::ViewState::default_style());
+                // A decoration a box cannot draw (a border, a shadow,
+                // effects) needs its layer.
+                if !crate::decor::boxable(&view.state()) {
+                    view.ensure_backed();
+                }
                 if old.hidden != style.hidden {
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.
@@ -533,13 +641,13 @@ impl Mounter {
                     }
                     view.sync_hidden();
                 }
-                crate::input::style_changed(surface, view, &old);
-                crate::transition::style_changed(surface, view, &old);
+                crate::input::style_changed(surface, view, old);
+                crate::transition::style_changed(surface, view, old);
                 view.moved();
-                crate::decor::style_changed(view, &old);
+                crate::decor::style_changed(view, old);
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
-                crate::access::style_changed(view, &old);
+                crate::access::style_changed(view, old);
             }
             MountItem::Text {
                 id,
@@ -607,14 +715,16 @@ impl Mounter {
                 }
             }
             MountItem::ScrollBy { id, dx, dy } => {
-                if let Some(view) = self.get(*id) {
-                    crate::scroll::scroll_by(surface, view, dx.0, dy.0);
+                if let Some(view) = self.get(*id).cloned() {
+                    self.lend_views(surface, || {
+                        crate::scroll::scroll_by(surface, &view, dx.0, dy.0);
+                    });
                 }
             }
             MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = self.get(*id) {
-                    view.state_mut().overflow = *extent;
+                    view.state_mut().overflow = extent.map(Box::new);
                 }
             }
             MountItem::Appearance { appearance } => {
@@ -627,20 +737,26 @@ impl Mounter {
                 }
             }
             MountItem::StickyCells { id, cells } => {
-                if let Some(view) = self.get(*id) {
-                    crate::scroll::sticky(surface, view, cells.clone());
+                if let Some(view) = self.get(*id).cloned() {
+                    self.lend_views(surface, || {
+                        crate::scroll::sticky(surface, &view, cells);
+                    });
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {
-                if let Some(view) = self.get(*id) {
-                    crate::scroll::behavior(surface, view, behavior);
+                if let Some(view) = self.get(*id).cloned() {
+                    self.lend_views(surface, || {
+                        crate::scroll::behavior(surface, &view, behavior);
+                    });
                     // Its content insets are part of how far it scrolls.
-                    crate::access::scroll_bar::moved(view);
+                    crate::access::scroll_bar::moved(&view);
                 }
             }
             MountItem::Refreshing { id, refreshing } => {
-                if let Some(view) = self.get(*id) {
-                    crate::scroll::refreshing(surface, view, *refreshing);
+                if let Some(view) = self.get(*id).cloned() {
+                    self.lend_views(surface, || {
+                        crate::scroll::refreshing(surface, &view, *refreshing);
+                    });
                 }
             }
             MountItem::Canvas { id, drawing } => {
@@ -681,9 +797,14 @@ impl Mounter {
             }
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
-                let old = std::mem::replace(&mut view.state_mut().props, props.clone());
+                let next =
+                    (**props != *crate::view::ViewState::default_props()).then(|| props.clone());
+                let old = std::mem::replace(&mut view.state_mut().props, next);
+                let old = old
+                    .as_deref()
+                    .unwrap_or(crate::view::ViewState::default_props());
                 view.settle_leaf();
-                crate::input::props_changed(surface, view, &old);
+                crate::input::props_changed(surface, view, old);
                 crate::access::props_changed(view);
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
@@ -693,8 +814,11 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                let stale = self
+                    .get(*id)
+                    .is_some_and(|view| crate::text_input::value(view, text, *count));
+                if stale {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -757,7 +881,7 @@ impl Mounter {
         }
     }
 
-    fn command(&self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
+    fn command(&mut self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
         let view = self.views.get(&id);
         match command {
             // An input edits; a pressable takes the keyboard focus as Tab
@@ -767,22 +891,31 @@ impl Mounter {
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
+            // A view that is not an input lets go of its own focus only: an
+            // input editing elsewhere (a dialog's field that just took the
+            // focus) keeps it. The root (`dismiss_keyboard`) ends any
+            // editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if id != ROOT_ID => {
-                    crate::input::blur_control(surface, view);
-                    crate::text_input::blur_all(surface);
-                }
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::input::blur_control(surface, view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
             Command::InsertText(text) => {
                 if let Some(view) = view {
                     crate::text_input::insert_text(view, text);
+                }
+            }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
                 }
             }
             Command::ScrollTo { y, animated, .. }
@@ -794,8 +927,10 @@ impl Mounter {
             | Command::ScrollToEnd { .. }
             | Command::ScrollToIndex { .. }
             | Command::ZoomTo { .. } => {
-                if let Some(view) = view {
-                    crate::scroll::command(surface, view, command);
+                if let Some(view) = view.cloned() {
+                    self.lend_views(surface, || {
+                        crate::scroll::command(surface, &view, command);
+                    });
                 }
             }
             // Here, with the view at hand: `Surface::view` would borrow the
@@ -805,6 +940,12 @@ impl Mounter {
                     crate::access::focus(view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::edit_menu::open(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::edit_menu::close(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             // A window of the app's own (`Window.open`) shows dialog root
             // `id`.
@@ -859,7 +1000,12 @@ impl crate::sight::Tree for MounterViews<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        let parent = self.0.get(node)?.parent_id()?;
+        let view = self.0.get(node)?;
+        // An overlay in a panel of its own is the top of what shows there.
+        if crate::popup::any_open() && crate::popup::adopted(view) {
+            return None;
+        }
+        let parent = view.parent_id()?;
         self.0.contains_key(&parent).then_some(parent)
     }
 

@@ -275,6 +275,8 @@ struct Spec {
     invalid: bool,
     /// The current value of a range.
     now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    controls: Vec<NodeId>,
     live: LiveRegion,
 }
 
@@ -570,6 +572,7 @@ fn spec_of(s: &ViewState) -> Spec {
         busy: a.state.busy,
         invalid: a.state.invalid,
         now: a.value.as_ref().and_then(|v| v.now),
+        controls: a.controls.clone(),
         live: a.live_region,
     }
 }
@@ -756,6 +759,8 @@ pub(crate) struct Exposed {
     pub(crate) invalid: bool,
     /// A range's value.
     pub(crate) now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    pub(crate) controls: Vec<NodeId>,
 }
 
 fn exposed_of(s: &Spec) -> Exposed {
@@ -770,6 +775,7 @@ fn exposed_of(s: &Spec) -> Exposed {
         busy: s.busy,
         invalid: s.invalid,
         now: s.now,
+        controls: s.controls.clone(),
     }
 }
 
@@ -862,6 +868,48 @@ pub(crate) fn announce(surface: &Rc<Surface>, text: &str) {
     if clients_listening() {
         uia::notify(surface, None, text, false);
     }
+}
+
+/// The dev host's update prompt showed: it is the window's last element,
+/// and assistive technologies read that a build waits.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_shown(surface: &Rc<Surface>) {
+    if clients_listening() {
+        uia::prompt_shown(surface);
+    }
+}
+
+/// The dev host's update prompt went away; `focused` when it had the focus,
+/// which goes back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_hidden(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    if focused {
+        dev_prompt_focus(surface, false);
+    }
+}
+
+/// The dev host's update prompt took the keyboard focus (F6), or gave it
+/// back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_focus(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    if focused {
+        uia::prompt_focused(surface);
+    } else if let Some(view) = focused_view(surface) {
+        uia::focus_changed(surface, &view);
+    }
+}
+
+#[cfg(feature = "dev")]
+fn focused_view(surface: &Surface) -> Option<NshView> {
+    let view = focused(surface)?;
+    exposed(&view).ok().flatten()
 }
 
 /// Activates an element as a tap would: its `activate` action when it
@@ -1101,7 +1149,7 @@ mod tests {
     ///   └ 22 text "Footer"
     fn tree() -> (NshView, Vec<NshView>) {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let plain = view(2, ViewKind::View, Accessibility::default());
         let title = text(4, "Title");
         let button = pressable(6, Accessibility::default());
@@ -1202,7 +1250,7 @@ mod tests {
     #[test]
     fn a_scroll_views_content_is_read_in_screen_order() {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let list = view(2, ViewKind::Scroll, Accessibility::default());
         list.insert_before(&root, None);
         for (id, y) in [(4, 160.0), (6, 200.0), (8, 80.0), (10, 120.0)] {

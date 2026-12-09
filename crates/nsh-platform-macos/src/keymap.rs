@@ -78,37 +78,106 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     };
     // Before a binding acts: the focus it moves shows (`focus-visible:`).
     surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
+    let control = || crate::input::control_activation_target(surface, event).is_some();
+    let Some((window_root, focus)) = focus_in(surface, &window, root, control) else {
+        return false;
+    };
+    // A key another layout types no US key for (`keystroke` is none) can
+    // still type text.
+    let stroke = keystroke(event);
+    // The dev host's Cmd+R reloads, whatever the app binds.
+    if cfg!(feature = "dev") && stroke.is_some_and(|k| k.reloads(Os::MacOs)) {
+        return false;
+    }
+    let repeat = event.isARepeat();
+    let found = match stroke {
+        Some(keystroke) => table.find_with(window_root, keystroke, focus, repeat),
+        None => nsh_core::keymap::KeyMatch::None,
+    };
+    if let Some(id) = found.fired() {
+        surface.event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(id as f64)),
+        );
+    }
+    if found == nsh_core::keymap::KeyMatch::None && table.takes_typed() {
+        // What the key types on the layout in use, in its case (Option's
+        // characters too); a dead key types none yet.
+        let text = event
+            .characters()
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        let modifiers = crate::input::modifiers(event.modifierFlags());
+        let typed = table.find_typed(window_root, &text, modifiers, focus, repeat, true);
+        if let Some(id) = typed.fired() {
+            surface.event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, &text),
+            );
+        }
+        return typed.consumed();
+    }
+    found.consumed()
+}
+
+/// The window root and the focus the bindings of a key in `window` are
+/// matched for; none when the key is not the surface's (a modal blocks
+/// it, the focus is in another surface's views, an input method is
+/// composing). `control`: whether the focus is on a control taking Return
+/// and Space, asked once the input is in `window`.
+fn focus_in(
+    surface: &Rc<Surface>,
+    window: &NSWindow,
+    root: crate::view::NshView,
+    control: impl FnOnce() -> bool,
+) -> Option<(nsh_core::NodeId, nsh_core::keymap::KeyFocus)> {
     let own = root.ns() != surface.root.ns();
     let window_root = root.id();
     if crate::window::blocked(surface, own.then_some(&root)) {
-        return false;
+        return None;
     }
     crate::input::enter(surface, own.then_some(root));
-    let Some(editing) = editing(surface, &window) else {
-        return false;
-    };
-    if composing(&window) {
-        return false;
-    }
-    // Return and Space on a focused control fire only the focus' own
-    // bindings; else the control takes them (`input::key`).
-    let control = crate::input::control_activation_target(surface, event).is_some();
-    let Some(keystroke) = keystroke(event) else {
-        return false;
-    };
-    // The dev host's Cmd+R reloads, whatever the app binds.
-    if cfg!(feature = "dev") && keystroke.reloads(Os::MacOs) {
-        return false;
+    let editing = editing(surface, window)?;
+    if composing(window) {
+        return None;
     }
     // Only the bindings of the window the key is in (and JS's) take it.
     // A focus a dialog covers has no keys of its own: the dialog's take
-    // them.
+    // them. Return and Space on a focused control fire only the focus'
+    // own bindings; else the control takes them (`input::key`).
     let mut focus = nsh_core::keymap::KeyFocus::default();
     focus.editing = editing;
-    focus.control = control;
+    focus.control = control();
     focus.covered = crate::input::focus_covered(surface);
-    let found = table.find_with(window_root, keystroke, focus, event.isARepeat());
-    if let Some(id) = found.fired() {
+    Some((window_root, focus))
+}
+
+/// An Edit menu command chosen with the mouse (or by accessibility) in
+/// `window`, whose standard shortcut is `stroke` (Copy's Cmd+C): the
+/// bindings that key would fire where the focus is decide, as they do when
+/// the key is pressed (the monitor runs them before the menu's key
+/// equivalent), so a focused table copies its cells. Reports the binding
+/// when `fire`; whether one takes the command (one passing its key
+/// through does not: the default still runs).
+pub(crate) fn command(
+    surface: &Rc<Surface>,
+    window: &NSWindow,
+    stroke: Keystroke,
+    fire: bool,
+) -> bool {
+    let Some(table) = surface.keymap.table.borrow().clone() else {
+        return false;
+    };
+    let Some(root) = crate::window::root_in(surface, window) else {
+        return false;
+    };
+    let Some((window_root, focus)) = focus_in(surface, window, root, || false) else {
+        return false;
+    };
+    let found = table.find_with(window_root, stroke, focus, false);
+    if fire && let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
@@ -118,31 +187,52 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     found.consumed()
 }
 
+/// The keystroke of a menu command's standard shortcut on a Mac (Copy's
+/// Cmd+C).
+pub(crate) fn menu_keystroke(role: nsh_core::desktop::MenuRole) -> Option<Keystroke> {
+    let shortcut = role.shortcut(true)?;
+    let nsh_core::desktop::Key::Char(c) = shortcut.key else {
+        return None;
+    };
+    Some(Keystroke {
+        modifiers: Modifiers {
+            ctrl: shortcut.ctrl,
+            alt: shortcut.alt,
+            shift: shortcut.shift,
+            cmd: shortcut.meta,
+            alt_graph: false,
+        },
+        key: Key::Char(c),
+    })
+}
+
 /// Whether an input method is composing in the focused input client (it has
 /// marked text: pinyin, kana). Every key is then the input method's:
 /// Backspace deletes a letter of the composition, Return and Space
 /// commit it, arrows move through its candidates. A binding taking one
 /// first would leave the composition stuck.
 fn composing(window: &NSWindow) -> bool {
-    window.firstResponder().is_some_and(|responder| {
-        // Hosted inputs can implement the text input protocol without
-        // inheriting from NSTextView (a terminal, for example).
-        if !responder.conformsToProtocol(
-            <dyn NSTextInputClient>::protocol().expect("AppKit's text input protocol"),
-        ) {
-            return false;
-        }
-        // SAFETY: The responder conforms to NSTextInputClient, whose required
-        // hasMarkedText method is called on the main thread.
-        unsafe { msg_send![&*responder, hasMarkedText] }
-    })
+    crate::popup::focus_window(window)
+        .firstResponder()
+        .is_some_and(|responder| {
+            // Hosted inputs can implement the text input protocol without
+            // inheriting from NSTextView (a terminal, for example).
+            if !responder.conformsToProtocol(
+                <dyn NSTextInputClient>::protocol().expect("AppKit's text input protocol"),
+            ) {
+                return false;
+            }
+            // SAFETY: The responder conforms to NSTextInputClient, whose required
+            // hasMarkedText method is called on the main thread.
+            unsafe { msg_send![&*responder, hasMarkedText] }
+        })
 }
 
 /// Where the keyboard focus is: `Some(true)` in a text input or hosted
 /// view of the surface (an AppKit view of its own), `Some(false)` on one
 /// of nsh's views or nowhere, `None` in another surface's views.
 fn editing(surface: &Surface, window: &NSWindow) -> Option<bool> {
-    let Some(responder) = window.firstResponder() else {
+    let Some(responder) = crate::popup::focus_window(window).firstResponder() else {
         return Some(false);
     };
     // The window itself: nothing has the focus.
@@ -151,7 +241,7 @@ fn editing(surface: &Surface, window: &NSWindow) -> Option<bool> {
     };
     let root = crate::input::event_root(surface);
     let root = root.ns();
-    if !view.isDescendantOf(root) {
+    if !crate::view::is_descendant(view, root) {
         return None;
     }
     Some(!crate::view::is_ours(view))
@@ -189,7 +279,7 @@ pub(crate) fn keystroke(event: &NSEvent) -> Option<Keystroke> {
         121 => Key::PageDown,
         _ => match function_key(code) {
             Some(n) => Key::F(n),
-            None => Key::Char(character(event, modifiers.shift)?),
+            None => Key::Char(character(event, modifiers)?),
         },
     };
     Some(Keystroke { modifiers, key })
@@ -203,8 +293,14 @@ pub(crate) fn reloads(event: &NSEvent) -> bool {
 
 /// The character `event`'s key types without modifiers (Shift included:
 /// Shift+/ is `shift+/`), in lower case; on a layout that types no ASCII
-/// there, the US layout's character of the key, as menus match it.
-fn character(event: &NSEvent, shift: bool) -> Option<char> {
+/// there, the US layout's character of the key, as menus match it. With
+/// Command or Control, a number row key is its US digit, as menus match it
+/// too: Czech types `+` on the 1 key and AZERTY `&` (#3859).
+fn character(event: &NSEvent, modifiers: Modifiers) -> Option<char> {
+    if let Some(digit) = shortcut_digit(event.keyCode(), modifiers) {
+        return Some(digit);
+    }
+    let shift = modifiers.shift;
     // A letter is the same key with Shift or without: the event's own
     // letter, as without Shift. Applying no modifiers translates the key
     // code again through the current layout, which for a key code from
@@ -224,6 +320,15 @@ fn character(event: &NSEvent, shift: bool) -> Option<char> {
         Some(c) if c.is_ascii_graphic() => Some(c.to_ascii_lowercase()),
         _ => crate::input::us_key(event.keyCode()),
     }
+}
+
+/// The US digit of the number row key `code` when `modifiers` make the key
+/// a shortcut (Command or Control): none for another key or without them.
+fn shortcut_digit(code: u16, modifiers: Modifiers) -> Option<char> {
+    if !(modifiers.cmd || modifiers.ctrl) {
+        return None;
+    }
+    crate::input::us_key(code).filter(char::is_ascii_digit)
 }
 
 /// The letter, in lower case, that `typed` (an event's characters) starts
@@ -256,6 +361,23 @@ pub(crate) fn function_key_code(n: u8) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    /// An Edit menu command runs the bindings of the key an app writes for
+    /// it (`mod+c` for Copy, #4177).
+    #[test]
+    fn a_menu_command_is_the_key_its_bindings_name() {
+        use nsh_core::{desktop::MenuRole, keymap::Keystroke, platform::Os};
+        for (role, keys) in [
+            (MenuRole::Copy, "mod+c"),
+            (MenuRole::Cut, "mod+x"),
+            (MenuRole::Paste, "mod+v"),
+            (MenuRole::SelectAll, "mod+a"),
+        ] {
+            let bound = Keystroke::parse(keys, Os::MacOs).unwrap();
+            assert_eq!(super::menu_keystroke(role), Some(bound), "{role:?}");
+        }
+        assert_eq!(super::menu_keystroke(MenuRole::About), None);
+    }
     #[test]
     fn function_keys() {
         assert_eq!(super::function_key(122), Some(1));
@@ -281,5 +403,37 @@ mod tests {
         assert_eq!(super::letter("1"), None);
         assert_eq!(super::letter("é"), None);
         assert_eq!(super::letter(""), None);
+    }
+
+    /// With Command or Control, a number row key is its US digit whatever
+    /// the layout types there (Czech `+` on 1, #3859); without them, the
+    /// layout's own character decides.
+    #[test]
+    fn a_number_row_shortcut_is_its_us_digit() {
+        use nsh_core::keymap::Modifiers;
+        let cmd = Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        // kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_0.
+        assert_eq!(super::shortcut_digit(18, cmd), Some('1'));
+        assert_eq!(super::shortcut_digit(19, ctrl), Some('2'));
+        assert_eq!(super::shortcut_digit(29, cmd_shift), Some('0'));
+        // Not the number row: kVK_ANSI_A, kVK_ANSI_Equal.
+        assert_eq!(super::shortcut_digit(0, cmd), None);
+        assert_eq!(super::shortcut_digit(24, cmd), None);
+        // No shortcut modifier.
+        assert_eq!(super::shortcut_digit(18, Modifiers::default()), None);
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(super::shortcut_digit(18, alt_shift), None);
     }
 }

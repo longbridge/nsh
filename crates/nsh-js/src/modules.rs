@@ -116,6 +116,7 @@ pub(crate) struct NativeModule {
 const NSH: &[Item] = &[
     crate::env::TOKEN_EXPORT,
     crate::env::SET_THEME_EXPORT,
+    crate::env::SET_SNAP_TO_WINDOW_MARGIN_EXPORT,
     crate::env::APP_INFO_EXPORT,
     (
         "signal",
@@ -193,7 +194,7 @@ const NSH: &[Item] = &[
         "mount",
         Export::Function(dom::mount, 2),
         Ts::function(
-            "Renders `app` as the app root. On the desktops `app` declares its windows with\n`<Window>` (a plain root or no window is an error); off them it renders the app's one\nsurface. Returns a function that removes it.",
+            "Renders `app` as the app root. On the desktops `app` declares its windows with\n`<Window>`; a plain root (no `<Window>`) renders in the implicit first window `main`.\nOff them it renders the app's one surface. Returns a function that removes it.",
             &["<P extends object>(app: Component<P>, props?: P): () => void"],
         ),
     ),
@@ -365,8 +366,9 @@ export interface Tokens {}
 
 /**
  * A theme, as `nsh.json`'s `"theme"` writes it: shadcn/ui's `cssVars`, the
- * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths in
- * `px` or `rem`, font family lists for `font-*`). `theme`'s apply in both
+ * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths and
+ * numbers in `px` or `rem` with `var()` and `calc()`, font family lists for
+ * `font-*`). `theme`'s apply in both
  * appearances, `light`'s in the light one and in the dark one where `dark`
  * leaves them out, `dark`'s in the dark one.
  */

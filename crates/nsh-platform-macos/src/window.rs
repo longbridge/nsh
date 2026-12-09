@@ -171,8 +171,10 @@ define_class!(
                 return self.sendEvent(&placed);
             }
             if !self.ivars().background.get() || !self.pass_title_bar_press(event) {
-                // SAFETY: NSWindow's own dispatch of the event.
-                unsafe { msg_send![super(self), sendEvent: event] }
+                crate::navigation::with_key_event(event, || {
+                    // SAFETY: NSWindow's own dispatch of the event.
+                    let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+                });
             }
         }
     }
@@ -270,8 +272,10 @@ define_class!(
             if let Some(placed) = crate::synth::placed(event) {
                 return self.sendEvent(&placed);
             }
-            // SAFETY: NSWindow's own dispatch of the event.
-            unsafe { msg_send![super(self), sendEvent: event] }
+            crate::navigation::with_key_event(event, || {
+                // SAFETY: NSWindow's own dispatch of the event.
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            });
         }
     }
 );
@@ -426,6 +430,19 @@ impl Held {
     /// Whether nothing is painted behind the root.
     pub(crate) fn transparent(&self) -> bool {
         self.transparent.get()
+    }
+}
+
+/// A resignation awaiting AppKit's choice of the next key window.
+struct PendingBlur(NodeId);
+
+impl PendingBlur {
+    fn capture(id: NodeId, held: &Held) -> Option<Self> {
+        held.close_on_blur.get().then_some(Self(id))
+    }
+
+    fn closes(&self, held: &Held, key: Option<NodeId>, parent: Option<NodeId>) -> bool {
+        held.close_on_blur.get() && key != Some(self.0) && parent != Some(self.0)
     }
 }
 
@@ -826,6 +843,7 @@ fn with_held<R>(surface: &Surface, id: NodeId, f: impl FnOnce(&Held) -> R) -> Op
 
 /// The root node of the window `window` is, if it is the surface's.
 fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if surface.root.ns().window().as_deref() == Some(window) {
         return Some(ROOT_ID);
     }
@@ -836,15 +854,19 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .map(|(id, _)| *id)
 }
 
-/// The window an event of root `root` (`None`: the surface's) happened in,
-/// as a root node id.
-fn event_window(surface: &Surface) -> NodeId {
-    let root = crate::input::event_root(surface);
+/// The window of root view `root` as a root node id.
+fn window_id(surface: &Surface, root: &NshView) -> NodeId {
     if root.ns() == surface.root.ns() {
         ROOT_ID
     } else {
         root.id()
     }
+}
+
+/// The window an event of root `root` (`None`: the surface's) happened in,
+/// as a root node id.
+fn event_window(surface: &Surface) -> NodeId {
+    window_id(surface, &crate::input::event_root(surface))
 }
 
 // --- Commands -----------------------------------------------------------------------------
@@ -1320,6 +1342,7 @@ pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
         .unwrap_or(true)
     };
     if now {
+        crate::input::window_hidden(surface, id);
         window.orderOut(None);
         lost_key(surface, window);
     }
@@ -1335,6 +1358,7 @@ pub(crate) fn hidden_after_full_screen(surface: &Surface, target: Target) {
     let Some(window) = window_of(surface, id) else {
         return;
     };
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     report(surface, id);
@@ -1571,7 +1595,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     // holds the keyboard, so becoming key (a press, `focus()`) never lets
     // AppKit pick the first key view (a field, its text selected).
     window.setInitialFirstResponder(Some(view.ns()));
-    window.makeFirstResponder(Some(view.ns()));
+    crate::popup::make_first_responder(&window, Some(view.ns()));
     let parent = open.parent;
     let parent_window = parent.and_then(|p| window_of(surface, p));
     // Where it opens.
@@ -2002,6 +2026,7 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         }
     }
     view.state_mut().frame = Bounds::new(point(Points(0.0), Points(0.0)), size);
+    crate::shader::root_resized(surface, view);
     surface.control(|c| c.set_root_size(id, size, EdgeInsets::default()));
     crate::navigation::window_resized(surface, view);
     // The primary window's size is the app's `windowSize()`.
@@ -2032,16 +2057,35 @@ thread_local! {
     /// no window of an app that never activates key, so the app keeps
     /// which one would be, the one the test agent's keys go to.
     static BACKGROUND_KEY: RefCell<Option<objc2::rc::Weak<NSWindow>>> = const { RefCell::new(None) };
+    /// Whether the app runs in the background ([`in_background`]), once
+    /// known: told by [`set_activation_policy`] or asked of AppKit once.
+    static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether the app runs in the background: it never activates, and AppKit
-/// gives none of its windows the keyboard. Costly: AppKit asks Launch
-/// Services for the policy on every call (a round trip to another process,
-/// 0.5 ms and more), so checks that run per batch ask it last, after
-/// [`background_key`] (only ever set in such an app).
+/// gives none of its windows the keyboard. AppKit asks Launch Services for
+/// the policy on every call (a round trip to another process, 0.5 ms and
+/// more): a background app's display link asked it on every frame
+/// ([`is_key`], from [`link_root`]), so it is asked once and kept. Only
+/// [`crate::run_app`] makes an app Prohibited, and it says so
+/// ([`set_activation_policy`]).
 fn in_background(mtm: MainThreadMarker) -> bool {
-    NSApplication::sharedApplication(mtm).activationPolicy()
-        == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+    BACKGROUND.with(|b| {
+        *b.get().get_or_insert_with(|| {
+            NSApplication::sharedApplication(mtm).activationPolicy()
+                == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+        })
+    })
+}
+
+/// The app was given an activation policy: it runs in the background when
+/// that is `Prohibited` ([`in_background`]).
+pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivationPolicy) {
+    BACKGROUND.with(|b| {
+        b.set(Some(
+            policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
+        ))
+    });
 }
 
 fn background_key() -> Option<Retained<NSWindow>> {
@@ -2053,6 +2097,8 @@ fn background_key() -> Option<Retained<NSWindow>> {
 fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     NSApplication::sharedApplication(mtm)
         .keyWindow()
+        // An overlay's panel holds the keyboard for its window.
+        .map(crate::popup::key_window)
         .or_else(|| background_key().filter(|_| in_background(mtm)))
 }
 
@@ -2060,6 +2106,7 @@ fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
 /// key window, or the one that would be in a background app.
 pub(crate) fn is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
+        || crate::popup::panel_is_key(window)
         || (background_key().is_some_and(|k| &*k == window)
             && in_background(MainThreadMarker::from(window)))
 }
@@ -2081,8 +2128,10 @@ pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
         && let Some(id) = id_of(surface, &old)
     {
         report(surface, id);
-        if id != ROOT_ID {
-            resigned_key(surface, id);
+        if id != ROOT_ID
+            && let Some(blur) = pending_blur(surface, id)
+        {
+            resigned_key(surface, blur);
         }
     }
     if let Some(id) = id_of(surface, window) {
@@ -2253,6 +2302,7 @@ fn dismiss(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
     }
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     for child in children(surface, id) {
@@ -2276,10 +2326,18 @@ fn children(surface: &Surface, id: NodeId) -> Vec<NodeId> {
         .unwrap_or_default()
 }
 
-/// Escape reached window `id` with nothing in it taking it: with
+/// Whether `root`'s window opts into dismissal by an unused Escape.
+pub(crate) fn closes_on_escape(surface: &Surface, root: &NshView) -> bool {
+    with_held(surface, window_id(surface, root), |h| {
+        h.close_on_escape.get()
+    })
+    .unwrap_or(false)
+}
+
+/// Escape reached `root`'s window with nothing in it taking it: with
 /// `closeOnEscape` it closes. Whether it did.
-pub(crate) fn escape(surface: &Rc<Surface>) -> bool {
-    let id = event_window(surface);
+pub(crate) fn escape(surface: &Rc<Surface>, root: &NshView) -> bool {
+    let id = window_id(surface, root);
     if !with_held(surface, id, |h| h.close_on_escape.get()).unwrap_or(false) {
         return false;
     }
@@ -2293,28 +2351,23 @@ pub(crate) fn escape(surface: &Rc<Surface>) -> bool {
 
 /// Window `id` stopped being the key window: with `closeOnBlur` it
 /// closes, unless the focus went to a window it owns.
-fn resigned_key(surface: &Surface, id: NodeId) {
-    if !with_held(surface, id, |h| h.close_on_blur.get()).unwrap_or(false) {
-        return;
-    }
+fn pending_blur(surface: &Surface, id: NodeId) -> Option<PendingBlur> {
+    with_held(surface, id, |held| PendingBlur::capture(id, held)).flatten()
+}
+
+fn resigned_key(surface: &Surface, blur: PendingBlur) {
+    let id = blur.0;
     let Some(window) = window_of(surface, id) else {
         return;
     };
     if !window.isVisible() {
         return;
     }
-    let key = app_key_window(surface.mtm);
-    let to_child = key
+    let key = app_key_window(surface.mtm)
         .as_deref()
-        .and_then(|k| id_of(surface, k))
-        .is_some_and(|k| {
-            surface
-                .windows
-                .borrow()
-                .get(&k)
-                .is_some_and(|w| w.parent == Some(id))
-        });
-    if !to_child {
+        .and_then(|w| id_of(surface, w));
+    let parent = key.and_then(|k| surface.windows.borrow().get(&k)?.parent);
+    if with_held(surface, id, |held| blur.closes(held, key, parent)) == Some(true) {
         dismiss(surface, id, WindowCloseCause::Blur);
     }
 }
@@ -2344,6 +2397,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
 /// The surface stops (its main window closed, or its app ended): its
 /// windows go with it.
 pub(crate) fn close_all(surface: &Surface) {
+    crate::popup::clear(surface);
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
     for (id, w) in windows {
         dock::set(surface.key(), id, None);
@@ -2440,6 +2494,8 @@ pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
 
 /// The root `window` shows, if it is one of the surface's windows.
 pub(crate) fn root_in(surface: &Surface, window: &NSWindow) -> Option<NshView> {
+    // An overlay's panel is in its window's ([`crate::popup`]).
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if surface.root.ns().window().as_deref() == Some(window) {
         return Some(surface.root.clone());
     }
@@ -2624,10 +2680,14 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
+            let Some(blur) = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id))
+            else {
+                return;
+            };
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
                 if let Some(surface) = Surface::with_key(key) {
-                    resigned_key(&surface, id);
+                    resigned_key(&surface, blur);
                 }
             });
         }
@@ -2739,6 +2799,26 @@ pub(crate) mod dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_blur_respects_the_policy_when_focus_was_lost() {
+        let held = Held::default();
+        let blur = PendingBlur::capture(4, &held);
+        held.close_on_blur.set(true);
+        assert!(!blur.is_some_and(|blur| blur.closes(&held, None, None)));
+    }
+
+    #[test]
+    fn deferred_blur_checks_where_focus_settled() {
+        let held = Held::default();
+        held.close_on_blur.set(true);
+        let blur = PendingBlur::capture(4, &held).unwrap();
+        assert!(blur.closes(&held, None, None));
+        assert!(!blur.closes(&held, Some(5), Some(4)));
+        assert!(!blur.closes(&held, Some(4), None));
+        held.close_on_blur.set(false);
+        assert!(!blur.closes(&held, None, None));
+    }
 
     #[test]
     fn a_window_opens_where_the_app_asks() {

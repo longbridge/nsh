@@ -49,7 +49,7 @@ view()
 ## 类如何组合
 
 - **后写的生效。** 同一变体层级的工具类中，字符串里靠后的那个生效：`"p-4 p-2"` 等于 `p-2`。组件可以接收 `class` 属性并直接拼接到自己的类后面，不需要 `tailwind-merge`。
-- **变体在普通工具类之后应用**，顺序与 Tailwind 的变体顺序一致：`group-*:`（先按状态，再按组名）、`selection:`、`placeholder:`、位置（`first:` 等）、`checked:`、`indeterminate:`、`selected:`、`focus-within:`、`hover:`、`focus:`、`focus-visible:`、`active:`、`enabled:`、`disabled:`、`aria-busy:`、`aria-checked:`、`aria-expanded:`、`aria-pressed:`、`aria-selected:`、`data-*:`（按名称）、动效偏好、从宽到窄的 `max-*:` 断点、按宽度升序的断点、方向（横竖屏）、书写方向、`dark:`、`pointer-coarse:`、`pointer-fine:`，最后是平台（`terminal:` 最后）。与 Tailwind 的排序一样，先比较类中顺序最靠后的变体，再比较次靠后的变体，多一个变体的排在后面（`dark:hover:` 在 `dark:` 之后）。因此 `"active:bg-red-500 bg-blue-500"` 按下时是红色。
+- **变体在普通工具类之后应用**，顺序与 Tailwind 的变体顺序一致：`group-*:`（先按状态，再按组名）、`selection:`、`placeholder:`、位置（`first:` 等）、`checked:`、`indeterminate:`、`selected:`、`focus-within:`、`hover:`、`focus:`、`focus-visible:`、`active:`、`enabled:`、`disabled:`、`aria-busy:`、`aria-checked:`、`aria-expanded:`、`aria-pressed:`、`aria-selected:`、`data-*:`（按名称）、动效偏好、从宽到窄的 `max-*:` 断点、按宽度升序的断点、从宽到窄的 `@max-*:` 容器查询、按宽度升序的容器查询、方向（横竖屏）、书写方向、`dark:`、`pointer-coarse:`、`pointer-fine:`，最后是平台（`terminal:` 最后）。与 Tailwind 的排序一样，先比较类中顺序最靠后的变体，再比较次靠后的变体，多一个变体的排在后面（`dark:hover:` 在 `dark:` 之后）。因此 `"active:bg-red-500 bg-blue-500"` 按下时是红色。
 - **`style` 优先于类。** 内联 `style` 叠加在解析后的类之上。样式键就是与它同名的 CSS 属性，也就是工具类设置的那个属性，因此它只替换这一个属性：`style={{ paddingLeft: 8 }}` 胜过 `pl-4`，并保留 `pr-4`。重要标记的工具类（`!p-4` 或 `p-4!`）连内联样式也能覆盖。
 - **文字样式会继承。** 写在视图上的文字类（`text-white`、`font-bold`、`text-center` 等）会像 CSS 一样传给其中的 `<Text>` 和 `<Input>`。
 - **display 遵循 CSS。** `flex` 和 `inline-flex` 是横向排列，除非有方向类另行指定，且与其在字符串中的位置无关（`flex-col flex` 是纵向）。样式中的 `display: "flex"` 同样是横向；未设置 display 的视图保持 NSH 默认的纵向排列。
@@ -115,7 +115,7 @@ view()
 | `hidden` | `display: "none"` |
 | `relative`、`absolute` | `position` |
 | `static` | `position: "static"`：留在文档流中，忽略其偏移；绝对定位后代以最近的非 static 祖先为包含块 |
-| `sticky` | `position: "sticky"`：留在文档流中，父视图可见时按 `top`（水平滚动视图中为 `left`）吸附在外层滚动视图中 |
+| `sticky` | `position: "sticky"`：留在文档流中，父视图可见时按 `top`（水平滚动视图中为 `left`）吸附在外层滚动视图中，或按 `bottom`（`right`）在正常位置越过视口末端时停在视口末端 |
 | `fixed` | `position: "fixed"`：元素在其根视图（窗口或所在模态框）的范围内布局，位于该根视图的子元素之上，周围内容滚动时保持不动 |
 | `inset-<n>`、`inset-x-<n>`、`inset-y-<n>` | `top` / `right` / `bottom` / `left` |
 | `top-<n>`、`right-<n>`、`bottom-<n>`、`left-<n>` | 对应的偏移 |
@@ -205,6 +205,7 @@ view()
 | `font-[<weight>]`、`font-[<family>]` | 数字为字重，否则为字体族：`font-[650]`、`font-[Inter]` |
 | `italic`、`not-italic` | `fontStyle` |
 | `normal-nums`、`small-caps`、`oldstyle-nums`、`lining-nums`、`tabular-nums`、`proportional-nums` | `fontVariant`（可组合；`normal-nums` 重置数字形式） |
+| `antialiased`、`subpixel-antialiased` | `fontSmoothing: "antialiased"` / `"auto"`，与 Tailwind 写的 `-webkit-font-smoothing` 相同 |
 
 ### 字号、颜色与行高
 
@@ -236,6 +237,7 @@ view()
 | `leading-[<number>]` | `lineHeight`，字号的倍数（`leading-[1.5]`），子元素继承该倍数；`em` 和 `%` 先按当前字号计算为长度，再继承该长度 |
 | `tracking-tighter`（-0.05em）、`tracking-tight`（-0.025em）、`tracking-normal`（0）、`tracking-wide`（0.025em）、`tracking-wider`（0.05em）、`tracking-widest`（0.1em） | 相对字号的 `letterSpacing` |
 | `tracking-[<value>]` | `letterSpacing`：`tracking-[0.2em]`、`tracking-[1px]` |
+| `indent-<n>`、`indent-[<length>]` | `textIndent`，单位为点（`indent-4` = 16），即每个段落第一行缩进的距离；`indent-[2em]` 相对字号；负值按 0 处理（没有 `-indent-*`） |
 
 ### 对齐、大小写与换行
 
@@ -369,6 +371,7 @@ view()
 | `backdrop-blur`、`backdrop-blur-<size>`、`backdrop-blur-[<length>]` | 模糊视图背后的内容 |
 | `backdrop-brightness-<n>`、`backdrop-contrast-<n>`、`backdrop-grayscale`、`backdrop-hue-rotate-<deg>`、`backdrop-invert`、`backdrop-opacity-<n>`、`backdrop-saturate-<n>`、`backdrop-sepia` | 背景滤镜 |
 | `backdrop-filter-none` | 去掉背景滤镜 |
+| `glass`、`glass-clear`、`glass-none` | `glassEffect`：`"regular"`、`"clear"`、`"none"`（iOS 26 和 macOS 26 上的 Liquid Glass；配合 `backdrop-blur-*` 给其他系统回退） |
 
 > [!WARNING]
 > iOS 上视图只支持 `opacity`、不超过 1 的 `brightness` 和 `drop-shadow`；`<Image>` 支持所有颜色滤镜和 `blur`。Android 上 `blur`、`drop-shadow` 和背景模糊需要 API 31。见 [样式参考](./style-reference.md#滤镜与混合)。
@@ -431,7 +434,7 @@ view()
 
 ## 可写但不起作用
 
-以下工具类是渲染提示，或描述的正是每个原生视图本来的样子；它们可以通过解析、不会产生警告，也不改变任何东西：`antialiased`、`subpixel-antialiased`、`isolation-auto`、`box-border`、`appearance-none`、`appearance-auto`、`will-change-auto`、`will-change-scroll`、`will-change-contents`、`will-change-transform`、`will-change-[<value>]`、`transform`、`transform-gpu`、`transform-cpu`、`transform-flat`。滚动、吸附和越界滚动是 [scroll](../elements/scroll.md) 的属性。
+以下工具类是渲染提示，或描述的正是每个原生视图本来的样子；它们可以通过解析、不会产生警告，也不改变任何东西：`isolation-auto`、`box-border`、`appearance-none`、`appearance-auto`、`will-change-auto`、`will-change-scroll`、`will-change-contents`、`will-change-transform`、`will-change-[<value>]`、`transform`、`transform-gpu`、`transform-cpu`、`transform-flat`。滚动、吸附和越界滚动是 [scroll](../elements/scroll.md) 的属性。
 
 ## 不支持
 
@@ -474,6 +477,16 @@ view()
 | `max-[<length>]:` | `max-[400px]:text-sm` | 宽度 < 该长度 |
 
 竖屏手机（宽 390 点）不匹配任何默认断点；平板或横屏手机会匹配其中几个。在 Rust 中，断点是关于窗口的条件：`.style_when(move || window().width >= px(768.0), |s| s.p_8())` 即 `md:p-8`。
+
+容器查询比较的是最近的 `@container` 祖先的内容区宽度（`@container/name` 为它命名），而不是窗口（[Tailwind](../docs/tailwind.md#容器查询)）：
+
+| 形式 | 示例 | 生效条件 |
+|---|---|---|
+| `@<size>:` | `@md:flex-row` | 容器 ≥ 该尺寸（`@3xs` 256 … `@7xl` 1280 点） |
+| `@max-<size>:` | `@max-md:flex-col` | 容器 < 该尺寸 |
+| `@[<length>]:`、`@min-[<length>]:` | `@[480px]:gap-4` | 容器 ≥ 该长度 |
+| `@max-[<length>]:` | `@max-[320px]:hidden` | 容器 < 该长度 |
+| `…/<name>:` | `@md/sidebar:p-4` | 同上，比较 `@container/sidebar` |
 
 ### 交互状态
 

@@ -114,7 +114,6 @@ const HELPERS: &[&str] = &[
     "cond",
     "each",
     "merge",
-    "setup",
     "metaUrl",
     "ref",
 ];
@@ -155,7 +154,8 @@ fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
 }
 
 /// Compiles the JSX of `program` (TypeScript already removed; `scoping`
-/// its scopes). `prologue` is JS run first (the entry's setup). Errors come
+/// its scopes). `prologue` is JS run first (the entry's imports of the
+/// modules that set the runtime up). Errors come
 /// back rendered with a code frame of `source`.
 pub(crate) fn transform<'a>(
     allocator: &'a Allocator,
@@ -181,24 +181,20 @@ pub(crate) fn transform<'a>(
     if let Some(err) = compiler.errors.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
     }
-    let mut head = String::new();
-    if let Some(prologue) = prologue {
-        compiler.used[helper("setup")] = true;
-        head.push_str(prologue);
-    }
     let imports: Vec<String> = HELPERS
         .iter()
         .zip(compiler.used)
         .filter(|(_, used)| *used)
         .map(|(name, _)| format!("{name} as _${name}"))
         .collect();
-    if imports.is_empty() {
+    if imports.is_empty() && prologue.is_none() {
         return Ok(());
     }
-    let text = format!(
-        "import {{ {} }} from \"nsh:rt\";\n{head}",
-        imports.join(", ")
-    );
+    let mut text = String::new();
+    if !imports.is_empty() {
+        text = format!("import {{ {} }} from \"nsh:rt\";\n", imports.join(", "));
+    }
+    text.push_str(prologue.unwrap_or_default());
     let text = allocator.alloc_str(&text);
     let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
     if let Some(err) = parsed.diagnostics.into_iter().next() {
@@ -348,6 +344,12 @@ fn decode_entities(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Whether cleaned JSX text is only spacing: what is left of whitespace
+/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+fn is_spacing(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 /// How many values `children` give (text that is not only whitespace,
@@ -817,10 +819,11 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         }
-        if core != "text" {
+        let shows_text = core == "text";
+        if !shows_text {
             self.check_unshown_text(core, &el.children);
         }
-        self.host_children(&v, el.children, g, body);
+        self.host_children(&v, el.children, shows_text, g, body);
         v
     }
 
@@ -834,8 +837,8 @@ impl<'a> Compiler<'a, '_> {
         for child in children {
             let (text, span) = match child {
                 JSXChild::Text(t) => match clean_text(&t.value) {
-                    Some(text) => (text, trimmed_span(t.span, &t.value)),
-                    None => continue,
+                    Some(text) if !is_spacing(&text) => (text, trimmed_span(t.span, &t.value)),
+                    _ => continue,
                 },
                 JSXChild::ExpressionContainer(c) => match &c.expression {
                     JSXExpression::StringLiteral(s) => (s.value.to_string(), s.span),
@@ -957,11 +960,14 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// A host element's children: static ones made and appended in order,
-    /// runs of dynamic ones inserted before the next static one.
+    /// runs of dynamic ones inserted before the next static one. Spacing
+    /// between children (`<Text>a</Text> <Text>b</Text>`) is kept only where
+    /// text shows: elsewhere it would be a node that shows nothing.
     fn host_children(
         &mut self,
         v: &str,
         children: oxc::allocator::Vec<'a, JSXChild<'a>>,
+        shows_text: bool,
         g: &mut Gen<'a>,
         body: &mut String,
     ) {
@@ -973,7 +979,9 @@ impl<'a> Compiler<'a, '_> {
         for child in children {
             match child {
                 JSXChild::Text(t) => {
-                    if let Some(text) = clean_text(&t.value) {
+                    if let Some(text) = clean_text(&t.value)
+                        && (shows_text || !is_spacing(&text))
+                    {
                         let tv = self.var();
                         let make = self.use_helper("text");
                         body.push_str(&format!("const {tv} = {make}({});", quote(&text)));
@@ -1217,10 +1225,12 @@ impl<'a> Compiler<'a, '_> {
                             // expression is: `else={label()}` follows `label`
                             // (an element is made once, as before).
                             let kept = name == "else"
-                                && !matches!(
-                                    c.expression,
-                                    JSXExpression::JSXElement(_) | JSXExpression::JSXFragment(_)
-                                );
+                                && !c.expression.as_expression().is_some_and(|e| {
+                                    matches!(
+                                        e.without_parentheses(),
+                                        Expression::JSXElement(_) | Expression::JSXFragment(_)
+                                    )
+                                });
                             match self.expression(c.expression) {
                                 Some(e) if kept => self.value(e, g, Mode::Value),
                                 Some(e) => g.hole(e),
@@ -1349,10 +1359,9 @@ impl<'a> Compiler<'a, '_> {
 fn lone_function_child(children: &[JSXChild<'_>]) -> bool {
     let mut meaningful = children.iter().filter(|c| !is_blank_child(c));
     match (meaningful.next(), meaningful.next()) {
-        (Some(JSXChild::ExpressionContainer(c)), None) => matches!(
-            c.expression,
-            JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_)
-        ),
+        (Some(JSXChild::ExpressionContainer(c)), None) => {
+            c.expression.as_expression().is_some_and(is_function)
+        }
         _ => false,
     }
 }
@@ -1415,9 +1424,10 @@ mod tests {
             SourceType::tsx(),
             source,
             None,
-            None,
+            crate::compile::Instrumentation::Build { hot_key: None },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&[nsh_base::registry().into()]),
+            None,
         )
         .map(|c| c.code)
     }
@@ -1781,6 +1791,28 @@ mod tests {
     }
 
     #[test]
+    fn spacing_between_children_stays_only_where_text_shows() {
+        // A space between elements on one line used to be reported as unshown
+        // text, with a reversed label span (a panic in debug builds).
+        let code = flat(
+            &compile(
+                r#"import { Text, View } from "nsh";
+            export const a = <View><Text>a</Text> <Text>b</Text></View>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(!code.contains(r#"(" ")"#), "{code}");
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            export const a = <Text><Text>a</Text> <Text>b</Text></Text>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(code.contains(r#"(" ")"#), "{code}");
+    }
+
+    #[test]
     fn an_if_with_a_function_child_hands_it_an_accessor_of_when() {
         let code = flat(
             &compile(
@@ -1808,6 +1840,45 @@ mod tests {
             "{code}"
         );
         assert!(code.contains("))(() => user());"), "{code}");
+    }
+
+    #[test]
+    fn parenthesized_function_child_of_if_hands_it_an_accessor_of_when() {
+        for (child, prefix) in [
+            (
+                "{((u) => <Text>{u().name}</Text>)}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {",
+            ),
+            (
+                "{(((u) => <Text>{u().name}</Text>))}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {",
+            ),
+            (
+                "{(function(u) { return <Text>{u().name}</Text>; })}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return (function(u) { return (() => {",
+            ),
+            (
+                "{((function(u) { return <Text>{u().name}</Text>; }))}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return (function(u) { return (() => {",
+            ),
+        ] {
+            let code = flat(
+                &compile(&format!(
+                    r#"import {{ Text }} from "nsh";
+            declare const user: () => {{ name: string }} | null;
+            export const a = <If when={{user()}}>{child}</If>;"#
+                ))
+                .unwrap(),
+            );
+            assert!(code.contains(prefix), "{child}: {code}");
+            assert!(
+                code.contains(
+                    "(() => { const __nsh_hx = __nsh_hw(); \
+                     return __nsh_hx ? __nsh_hl = __nsh_hx : __nsh_hl; }); }))(() => user());"
+                ),
+                "{child}: {code}"
+            );
+        }
     }
 
     #[test]
@@ -1869,6 +1940,44 @@ mod tests {
         // An element is made once, as before.
         assert!(
             code.contains("_$cond(() => on(), () => \"on\", () => (() => {"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn parenthesized_if_else_unwraps_jsx_and_keeps_dynamic_expressions() {
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            declare const on: () => boolean, label: () => string;
+            export const a = <If when={on()} else={(<Text>off</Text>)}>on</If>;
+            export const b = <If when={on()} else={((<Text>off</Text>))}>on</If>;
+            export const c = <If when={on()} else={(<><Text>off</Text></>)}>on</If>;
+            export const d = <If when={on()} else={(label())}>on</If>;"#,
+            )
+            .unwrap(),
+        );
+        // Parenthesized JSX elements and fragments are still made once,
+        // without an extra reactive closure.
+        assert!(
+            code.contains(r#"export const a = _$cond(() => on(), () => "on", () => (() => {"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"export const b = _$cond(() => on(), () => "on", () => (() => {"#),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"export const c = _$cond(() => on(), () => "on", () => [(() => {"#),
+            "{code}"
+        );
+        assert!(!code.contains("() => () => (() => {"), "{code}");
+        assert!(!code.contains("() => () => ["), "{code}");
+        // A parenthesized dynamic expression still keeps its reactive wrapper.
+        assert!(
+            code.contains(
+                r#"export const d = _$cond(() => on(), () => "on", () => () => label());"#
+            ),
             "{code}"
         );
     }

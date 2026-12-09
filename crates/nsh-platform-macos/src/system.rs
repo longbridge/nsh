@@ -42,7 +42,11 @@
 //!   `visible`: its windows minimized or covered), `active` while it is the
 //!   active app, `inactive` otherwise; live, from `NSApplication`'s
 //!   activation, hiding and occlusion notifications. An embedded surface
-//!   follows the embedding app's, which is the application;
+//!   follows the embedding app's, which is the application. Entering
+//!   `background` trims unleased decoded image caches and marks idle
+//!   text-raster surfaces volatile once per stay there; OS memory pressure
+//!   (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) also drops encoded image bytes
+//!   and remembered load failures;
 //! - the wake count (`wakeCount()`): one more on every
 //!   `NSWorkspaceDidWakeNotification`, for every surface;
 //! - the network (`network()`): the system's path monitor
@@ -77,10 +81,14 @@ use std::{
 };
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{
+    _dispatch_source_type_memorypressure, DispatchObject, DispatchQoS, DispatchQueue,
+    DispatchRetained, DispatchSource, GlobalQueueIdentifier, dispatch_function_t,
+    dispatch_source_memorypressure_flags_t,
+};
 use nsh_core::{
-    Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
-    geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    ROOT_ID, geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -102,7 +110,7 @@ use objc2_app_kit::{
     NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
     NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
     NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSWorkspace,
+    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -125,6 +133,19 @@ struct Shown {
     order: Vec<usize>,
     /// Where it shows.
     shows: Shows,
+    /// Where the keyboard focus was in the surface's window when it
+    /// showed: the view (an input or another key stop), or `None` for no
+    /// view (the root or the window). It goes back there when the alert
+    /// closes, as on Linux and in AppKit's own panels; else AppKit's key
+    /// window change can hand it to the window's first key view (the
+    /// first text field, a settings page's search).
+    focus_before: Option<FocusBefore>,
+}
+
+/// The focus to restore when an alert closes ([`Shown::focus_before`]).
+struct FocusBefore {
+    window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
+    view: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
@@ -138,6 +159,43 @@ enum Shows {
     Alone,
 }
 
+/// Keeps a `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` monitor alive and cancels it
+/// cleanly on drop.
+struct MemoryPressureWatcher(DispatchRetained<DispatchSource>);
+
+impl MemoryPressureWatcher {
+    fn start(handler: dispatch_function_t) -> Self {
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::Utility,
+        ));
+        let mask = (dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_WARN.0
+            | dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_CRITICAL.0)
+            as usize;
+        // SAFETY: `_dispatch_source_type_memorypressure` is an immutable
+        // libdispatch descriptor constant; `handle` is 0 for memory pressure
+        // sources per `dispatch_source_create`; `mask` selects the documented
+        // warn/critical flags; `queue` is a valid global queue. The source is
+        // activated below before it can ever be dropped.
+        let source = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_memorypressure).cast_mut(),
+                0,
+                mask,
+                Some(&queue),
+            )
+        };
+        source.set_event_handler_f(handler);
+        source.activate();
+        Self(source)
+    }
+}
+
+impl Drop for MemoryPressureWatcher {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Default)]
 struct System {
     installed: bool,
@@ -146,12 +204,16 @@ struct System {
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     /// Observes `NSWorkspace.voiceOverEnabled`.
     voice_over: Option<Retained<Observer>>,
+    /// Monitors OS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
+    memory_pressure: Option<MemoryPressureWatcher>,
     /// The dialogs shown or waiting to show, oldest first.
     dialogs: Vec<Shown>,
 }
 
 thread_local! {
     static SYSTEM: RefCell<System> = RefCell::default();
+    /// Whether idle caches were let go since the app last showed.
+    static TRIMMED: Cell<bool> = const { Cell::new(false) };
 }
 
 define_class!(
@@ -281,6 +343,7 @@ fn install(mtm: MainThreadMarker) {
         )
     };
     // Whether the app is in use (`lifecycle`).
+    let lifecycle_block = RcBlock::new(|_: NonNull<NSNotification>| lifecycle_changed());
     // SAFETY: as above.
     let observers = observers.into_iter().chain([zone_observer]).chain(
         unsafe {
@@ -300,7 +363,7 @@ fn install(mtm: MainThreadMarker) {
                     Some(name),
                     None,
                     Some(&queue),
-                    &block,
+                    &lifecycle_block,
                 )
             }
         }),
@@ -350,10 +413,12 @@ fn install(mtm: MainThreadMarker) {
             std::ptr::null_mut(),
         );
     }
+    let memory_pressure = MemoryPressureWatcher::start(on_memory_pressure);
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.observers = observers;
         s.voice_over = Some(observer);
+        s.memory_pressure = Some(memory_pressure);
     });
 }
 
@@ -370,6 +435,77 @@ fn surfaces() -> Vec<Rc<Surface>> {
 fn system_changed() {
     for surface in surfaces() {
         update(&surface);
+    }
+}
+
+/// The application activated, resigned, hid, unhid, or changed occlusion
+/// state: tells every surface, and trims idle caches once every live surface
+/// is in the background.
+fn lifecycle_changed() {
+    let surfaces = surfaces();
+    let mut background = !surfaces.is_empty();
+    for surface in &surfaces {
+        background &= update(surface) == Lifecycle::Background;
+    }
+    trim_background(background);
+}
+
+/// Refreshes every surface's [`Lifecycle`] after a window visibility change
+/// and trims idle caches once every live surface is in the background,
+/// without re-reading locale or system settings.
+pub(crate) fn sync_lifecycle() {
+    let surfaces = surfaces();
+    let mut background = !surfaces.is_empty();
+    for surface in &surfaces {
+        let mut env = surface.environment.get();
+        env.lifecycle = lifecycle(surface.mtm, surface.testing());
+        background &= env.lifecycle == Lifecycle::Background;
+        surface.set_environment(env);
+    }
+    trim_background(background);
+}
+
+/// Transitions the background-trim latch for `background`, invoking `trim`
+/// once upon entering the background until a visible state resets it.
+fn sync_background_trim(trimmed: &Cell<bool>, background: bool, trim: impl FnOnce()) -> bool {
+    if trimmed.replace(background) || !background {
+        return false;
+    }
+    trim();
+    true
+}
+
+/// Lets go of what is only kept to draw faster (decoded images no view holds,
+/// idle text-raster surfaces) once the app is in the background, once per
+/// stay there.
+fn trim_background(background: bool) {
+    TRIMMED.with(|trimmed| {
+        sync_background_trim(trimmed, background, trim_background_caches);
+    });
+}
+
+/// Releases caches kept only to draw faster when the app is hidden or fully
+/// occluded: unleased decoded images (L4) and idle text-raster surfaces.
+fn trim_background_caches() {
+    nsh_core::image::budget().clear();
+    crate::text::trim_raster_pool();
+}
+
+/// Releases rebuildable caches under OS memory pressure
+/// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
+/// (L4), encoded image bytes and cached failures (L3), and idle text-raster
+/// surfaces.
+fn trim_on_memory_pressure() {
+    nsh_core::image::budget().clear();
+    nsh_core::image::loader::loader().clear();
+    crate::text::trim_raster_pool();
+}
+
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
+extern "C" fn on_memory_pressure(_context: *mut std::ffi::c_void) {
+    // A panic must not unwind across libdispatch's C ABI boundary.
+    if std::panic::catch_unwind(trim_on_memory_pressure).is_err() {
+        log::error!("macos: memory pressure cache clear panicked");
     }
 }
 
@@ -408,8 +544,8 @@ pub(crate) fn testing_started(surface: &Surface) {
 }
 
 /// Writes the system's settings and the surface's own values into its
-/// environment.
-fn update(surface: &Surface) {
+/// environment, returning the resulting [`Lifecycle`].
+fn update(surface: &Surface) -> Lifecycle {
     let workspace = NSWorkspace::sharedWorkspace();
     let mut env: Environment = surface.environment.get();
     env.color_scheme = color_scheme(surface);
@@ -430,6 +566,10 @@ fn update(surface: &Surface) {
     env.window_state = crate::window_state::read(surface);
     env.network = nsh_platform_apple::network::network(surface.mtm);
     surface.set_environment(env);
+    if env.lifecycle != Lifecycle::Background {
+        TRIMMED.with(|t| t.set(false));
+    }
+    env.lifecycle
 }
 
 /// The system's time zone: its IANA name.
@@ -763,6 +903,10 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress => {}
+        // The app's design tokens, for the platform's own controls: here
+        // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
+        // look, and the app's views already have the tokens resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
 }
@@ -916,7 +1060,7 @@ impl DialogAnswer {
 
 /// The text field of `dialog`'s input, made to be `alert`'s accessory view
 /// (an alert's only), focused as it shows.
-fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>> {
+fn text_field(alert: &NSAlert, dialog: &AlertDialogRequest) -> Option<Retained<NSTextField>> {
     let input = dialog.input.as_ref().filter(|_| !dialog.sheet)?;
     let mtm = MainThreadMarker::from(alert);
     let field = NSTextField::textFieldWithString(&NSString::from_str(&input.text), mtm);
@@ -937,7 +1081,12 @@ fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>>
 /// text as it takes the focus, so without `select_all` the caret goes
 /// after it once the alert shows; while a required field is empty only
 /// the cancel buttons are enabled (`order` as in [`Shown::order`]).
-fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: &DialogAnswer) {
+fn follow_text_field(
+    alert: &NSAlert,
+    dialog: &AlertDialogRequest,
+    order: &[usize],
+    answer: &DialogAnswer,
+) {
     let (Some(field), Some(input)) = (&answer.field, &dialog.input) else {
         return;
     };
@@ -1006,7 +1155,7 @@ fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: 
 /// its window) shows its alert on its own too, app-modal in the app that
 /// embeds it, as the open and save panels do. Answers the button's index;
 /// -1 when it closes without one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let mtm = surface.mtm;
     let alert = NSAlert::new(mtm);
     let answer = Rc::new(DialogAnswer {
@@ -1080,6 +1229,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
             alert: alert.clone(),
             answer,
             order,
+            focus_before: focus_before(surface),
             shows: if window.is_some() {
                 Shows::Sheet
             } else {
@@ -1112,7 +1262,76 @@ fn closed(alert: &NSAlert, response: NSModalResponse) {
         Some(s.dialogs.remove(at))
     });
     if let Some(shown) = shown {
+        // Before the answer: a focus the app moves in answer to it wins.
+        if let (Some(surface), Some(before)) = (shown.surface.upgrade(), &shown.focus_before) {
+            restore_focus(&surface, before);
+        }
         shown.answer.answer(answered_index(&shown.order, response));
+    }
+}
+
+/// The NSH view holding the keyboard focus in `window`: the first
+/// responder's view or, for a field's field editor, its nearest NSH
+/// ancestor (the input). `None` when the window or no view holds it.
+fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let mut view = responder.downcast::<NSView>().ok()?;
+    loop {
+        if crate::view::NshView::from_ns(&view).is_some() {
+            return Some(view);
+        }
+        view = crate::view::superview(&view)?;
+    }
+}
+
+/// Where the focus is in `surface`'s window as an alert shows
+/// ([`Shown::focus_before`]); `None` for a surface in no window.
+fn focus_before(surface: &Surface) -> Option<FocusBefore> {
+    let window = surface.root.ns().window()?;
+    let root = crate::input::root_in(surface, &window);
+    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    Some(FocusBefore {
+        window: objc2::rc::Weak::from_retained(&window),
+        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+    })
+}
+
+/// Puts the focus back where it was when the alert showed: in the view
+/// that had it, the caret of an input at the end (as `focus()` puts it,
+/// AppKit would select its whole text), or on the root when no view had it
+/// or that view is gone, hidden or no longer focusable.
+fn restore_focus(surface: &Surface, before: &FocusBefore) {
+    let Some(window) = before.window.load() else {
+        return;
+    };
+    let root = crate::input::root_in(surface, &window);
+    let previous = before
+        .view
+        .as_ref()
+        .and_then(|w| w.load())
+        .filter(|v| {
+            v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
+                && !v.isHiddenOrHasHiddenAncestor()
+        })
+        .and_then(|v| crate::view::NshView::from_ns(&v));
+    let now = focused_view(&window);
+    if let Some(view) = previous {
+        if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
+            return;
+        }
+        if view.kind() == nsh_core::ViewKind::Input {
+            if view.seen_by_keys() {
+                crate::text_input::focus(&view);
+                return;
+            }
+        } else if crate::input::is_key_stop(&view)
+            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        {
+            return;
+        }
+    }
+    if now.is_some_and(|v| !std::ptr::eq(&*v, root.ns())) {
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
 }
 
@@ -1632,13 +1851,18 @@ fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use objc2::runtime::AnyObject;
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::{
         NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
     };
 
-    use super::{Shows, answered_index, has_pasted_types, next_alone, paste_item, pasted_html};
+    use super::{
+        MemoryPressureWatcher, Shows, answered_index, has_pasted_types, next_alone,
+        on_memory_pressure, paste_item, pasted_html, sync_background_trim, trim_background_caches,
+    };
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
@@ -1822,5 +2046,97 @@ mod tests {
             // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
             let _: () = unsafe { objc2::msg_send![pb, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn background_trim_runs_once_per_background_stay() {
+        let trimmed = Cell::new(false);
+        let mut clears = 0usize;
+
+        // Visible states never trim.
+        assert!(!sync_background_trim(&trimmed, false, || clears += 1));
+        assert_eq!(clears, 0);
+
+        // Entering background trims once; repeated notifications while hidden are no-ops.
+        assert!(sync_background_trim(&trimmed, true, || clears += 1));
+        assert!(!sync_background_trim(&trimmed, true, || clears += 1));
+        assert_eq!(clears, 1);
+
+        // Returning to foreground re-arms the latch for the next background stay.
+        assert!(!sync_background_trim(&trimmed, false, || clears += 1));
+        assert!(sync_background_trim(&trimmed, true, || clears += 1));
+        assert_eq!(clears, 2);
+    }
+
+    #[test]
+    fn background_and_pressure_reclaim_unleased_images_and_keep_leased_ones() {
+        use std::sync::mpsc;
+
+        use nsh_core::image::loader::{Context, Location, Priority, loader};
+
+        let cache = nsh_core::image::MemoryCache::new(nsh_core::image::budget());
+        let visible = cache.insert("macos-system-visible", 1_u8, 4096);
+        drop(cache.insert("macos-system-offscreen-bg", 2_u8, 4096));
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(cache.contains(&"macos-system-offscreen-bg"));
+
+        let path =
+            std::env::temp_dir().join(format!("nsh-macos-pressure-l3-{}.bin", std::process::id()));
+        std::fs::write(&path, b"encoded-image-bytes").unwrap();
+        let location = Location::File(path.clone());
+        let key = location.key();
+        let (tx, rx) = mpsc::channel();
+        let ticket = loader().read(
+            location,
+            &Context::default(),
+            Priority::Visible,
+            None,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let bytes = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader read completed")
+            .expect("file read succeeded");
+        drop(ticket);
+        assert_eq!(bytes.bytes(), b"encoded-image-bytes");
+        assert!(loader().encoded(&key).is_some());
+
+        // Background evicts unleased L4 entries while keeping leased L4 entries
+        // and keeping L3 encoded bytes warm.
+        trim_background_caches();
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(!cache.contains(&"macos-system-offscreen-bg"));
+        assert!(loader().encoded(&key).is_some());
+
+        // Memory pressure evicts unleased L4 entries and L3 encoded bytes while
+        // preserving leased L4 entries.
+        drop(cache.insert("macos-system-offscreen-pressure", 3_u8, 4096));
+        assert!(cache.contains(&"macos-system-offscreen-pressure"));
+        on_memory_pressure(std::ptr::null_mut());
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(!cache.contains(&"macos-system-offscreen-pressure"));
+        assert!(loader().encoded(&key).is_none());
+
+        // Repeated calls with no unleased entries are idempotent and preserve leases.
+        trim_background_caches();
+        on_memory_pressure(std::ptr::null_mut());
+        assert!(cache.contains(&"macos-system-visible"));
+
+        drop(visible);
+        cache.clear();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn memory_pressure_watcher_activates_and_cancels_cleanly() {
+        extern "C" fn noop(_: *mut std::ffi::c_void) {}
+
+        let watcher = MemoryPressureWatcher::start(noop);
+        let source = watcher.0.clone();
+        assert_eq!(source.testcancel(), 0);
+        drop(watcher);
+        assert_ne!(source.testcancel(), 0);
     }
 }

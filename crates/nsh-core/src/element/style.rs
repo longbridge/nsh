@@ -795,6 +795,14 @@ impl Entries {
         Rc::make_mut(self.0.get_or_insert_default())
     }
 
+    /// Gives back the room a builder reserved past its declarations, when
+    /// this is the only copy.
+    fn shrink_to_fit(&mut self) {
+        if let Some(v) = self.0.as_mut().and_then(Rc::get_mut) {
+            v.shrink_to_fit();
+        }
+    }
+
     fn into_vec(self) -> Vec<(Variant, Declaration)> {
         self.0.map(Rc::unwrap_or_clone).unwrap_or_default()
     }
@@ -1000,10 +1008,26 @@ impl StyleRefinement {
         out
     }
 
+    /// Whether it holds the same declarations as `other`, not a copy.
+    #[cfg(test)]
+    pub(crate) fn shares_declarations(&self, other: &Self) -> bool {
+        matches!((&self.entries.0, &other.entries.0), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+    }
+
+    /// Itself with no room kept past its declarations: what a view keeps of
+    /// an element for as long as the element lives.
+    pub(crate) fn shrunk(mut self) -> Self {
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self
+    }
+
     pub(crate) fn push(&mut self, decl: Declaration) {
-        // Elements take several declarations: no regrowth for the first.
+        // Room for a few declarations, what most elements take. A style lives as
+        // long as its element, so a larger first reserve is kept unused by
+        // every short one (a text label in a long list).
         if self.entries.capacity() == 0 {
-            self.entries.reserve(8);
+            self.entries.reserve(4);
         }
         self.entries.push((Variant::default(), decl));
     }
@@ -1075,11 +1099,18 @@ impl StyleRefinement {
             }
             self.entries.push((v.within(variant), d));
         }
-        // Bound parts apply in the variant too.
+        // Bound parts apply in the variant too. They run into whatever
+        // refinement resolves them, so the variant's group goes by name:
+        // its index is only valid in `self.names`.
+        let group = (variant.group != 0).then(|| self.names[variant.group as usize - 1]);
         for part in other.bound {
             self.bound.push(Rc::new(move |s| {
                 let mut inner = StyleRefinement::default();
                 part(&mut inner);
+                let mut variant = variant;
+                if let Some(name) = group {
+                    variant.group = s.name(name);
+                }
                 s.extend_as(variant, inner);
             }));
         }
@@ -2942,7 +2973,7 @@ pub trait Styled: Sized {
     /// values create no binding.
     /// `.mask_linear(deg(90.0), [transparent_black(), black(), transparent_black()])`.
     /// An empty stop vector clears the mask reactively. Includes backdrop filters.
-    /// Not drawn on Windows and GPUI.
+    /// Not drawn on GPUI.
     fn mask_linear(
         mut self,
         angle: impl IntoReactive<Radians>,
@@ -3170,10 +3201,14 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere.
-    fn glass_effect(mut self, glass: crate::GlassEffect) -> Self {
-        self.style()
-            .value(StyleKey::GlassEffect, PropertyValue::GlassEffect(glass));
+    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
+    /// on macOS 27 and later (`"regular interactive"`).
+    fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
+        self.style().value(
+            StyleKey::GlassEffect,
+            PropertyValue::GlassEffect(glass.into()),
+        );
         self
     }
 
@@ -3192,9 +3227,10 @@ pub trait Styled: Sized {
 
     /// The pointer's look over the element (`cursor`; desktops, and iPad
     /// and Android with a mouse).
-    fn cursor(mut self, cursor: Cursor) -> Self {
-        self.style()
-            .value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+    fn cursor(mut self, cursor: impl IntoReactive<Cursor>) -> Self {
+        self.style().bind_value(cursor, |s, cursor: Cursor| {
+            s.value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+        });
         self
     }
 
@@ -3204,7 +3240,7 @@ pub trait Styled: Sized {
         self.cursor(Cursor::Pointer)
     }
 
-    /// Changes of colors, opacity, shadows and transforms animate
+    /// Changes of colors, opacity, shadows, transforms and filters animate
     /// (Tailwind's `transition`: 150ms, ease-in-out by default).
     fn transition(self) -> Self {
         transition(
@@ -3212,7 +3248,8 @@ pub trait Styled: Sized {
             TransitionProps::COLORS
                 | TransitionProps::OPACITY
                 | TransitionProps::SHADOW
-                | TransitionProps::TRANSFORM,
+                | TransitionProps::TRANSFORM
+                | TransitionProps::FILTER,
         )
     }
 
@@ -3252,6 +3289,12 @@ pub trait Styled: Sized {
     /// by stop; any other change applies at once.
     fn transition_mask(self) -> Self {
         transition(self, TransitionProps::MASK)
+    }
+
+    /// Changes of a lone `blur()` filter animate (CSS's `transition-property:
+    /// filter`), including to or from `none`; other filter lists apply at once.
+    fn transition_filter(self) -> Self {
+        transition(self, TransitionProps::FILTER)
     }
 
     /// Changes jump.
@@ -3936,6 +3979,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Explicit OpenType feature settings (an empty list resets inheritance).
+    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
+        self.style().value(
+            StyleKey::FontFeatureSettings,
+            PropertyValue::FontFeatureSettings(Some(settings)),
+        );
+        self
+    }
+
     /// Italic text.
     fn italic(mut self) -> Self {
         self.style()
@@ -4177,6 +4229,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// How its texts' glyph edges are smoothed (`fontSmoothing`; classes
+    /// `antialiased` / `subpixel-antialiased`). A view's reaches the texts
+    /// in it.
+    fn font_smoothing(mut self, smoothing: crate::FontSmoothing) -> Self {
+        self.style().value(
+            StyleKey::FontSmoothing,
+            PropertyValue::FontSmoothing(Some(smoothing)),
+        );
+        self
+    }
+
     /// The text's base direction (by default its content's).
     fn writing_direction(mut self, direction: WritingDirection) -> Self {
         self.style().value(
@@ -4277,6 +4340,20 @@ pub trait Styled: Sized {
             StyleKey::TextAlign,
             PropertyValue::TextAlign(Some(crate::TextAlign::Right), true),
         );
+        self
+    }
+
+    /// The first line of every paragraph indented by `indent` from the
+    /// leading edge (CSS's `text-indent`); a negative value is 0, the first
+    /// line not hanging into the margin.
+    fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style()
+            .bind_value(indent, |s, indent: AbsoluteLength| {
+                s.value(
+                    StyleKey::TextIndent,
+                    PropertyValue::TextIndent(Some(crate::geometry::px(points(indent))), None),
+                );
+            });
         self
     }
 
@@ -5287,6 +5364,20 @@ mod tests {
         let mut nested = s();
         nested.extend_as(Variant::ACTIVE, s().dark(|s| s.opacity(0.5)));
         same(nested, "dark:active:opacity-50");
+    }
+
+    /// A bound value in a named group variant nested in another variant
+    /// keeps its group: its part runs into a fresh refinement, whose
+    /// group names start empty.
+    #[test]
+    fn bound_values_keep_their_named_group_when_nested() {
+        let opacity = 0.5_f32;
+        let mut hovered = s();
+        hovered.extend_as(
+            Variant::HOVER,
+            s().group_active_named("card", |s| s.opacity(move || opacity)),
+        );
+        same(hovered.resolved(), "hover:group-active/card:opacity-50");
     }
 
     /// Styles that differ only in a value, as the widths of a list's rows

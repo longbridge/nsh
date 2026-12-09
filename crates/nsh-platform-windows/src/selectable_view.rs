@@ -275,6 +275,7 @@ struct Selected {
     /// The anchor's and the focus's text nodes and offsets
     /// (`SelectionModel::ends`), which the core places in list items.
     ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
 }
 
 impl Current {
@@ -435,11 +436,14 @@ fn report(surface: u64) {
             Selected::default()
         } else {
             let texts = Texts::of(&current.area);
+            let text = current.model.text(&texts);
+            let dragging = !text.is_empty() && current.dragging;
             Selected {
-                text: current.model.text(&texts),
+                text,
                 start: current.model.start_offset(&texts),
                 bounds: current.model.selected_bounds(&texts),
                 ends: current.model.ends(&texts),
+                dragging,
             }
         };
         if selected != current.reported {
@@ -460,6 +464,7 @@ fn send(surface: &Surface, id: NodeId, selected: Selected) {
     let mut fields = vec![
         ("text", PayloadValue::Str(selected.text)),
         ("start", PayloadValue::Number(f64::from(selected.start))),
+        ("dragging", PayloadValue::Bool(selected.dragging)),
     ];
     if let Some(bounds) = selected.bounds {
         fields.push(("bounds", PayloadValue::Bounds(bounds)));
@@ -506,6 +511,25 @@ pub(crate) fn clear_in(view: &NshView) {
 pub(crate) fn clear() {
     if let Some(current) = CURRENT.take() {
         end(current);
+    }
+}
+
+/// Drops any TLS area selection owned by `surface_key` when that surface
+/// stops or drops so its view cannot outlive the surface.
+pub(crate) fn clear_for(surface_key: u64) {
+    let removed = CURRENT
+        .try_with(|c| {
+            let mut slot = c.borrow_mut();
+            if slot.as_ref().is_some_and(|cur| cur.surface == surface_key) {
+                slot.take()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(mut current) = removed {
+        current.unhighlight();
     }
 }
 
@@ -947,4 +971,43 @@ fn in_control(view: &NshView) -> bool {
         current = v.parent_view();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_surface_clears_only_its_tls_area_selection() {
+        std::thread::spawn(|| {
+            let s1 = Surface::new(Default::default());
+            let s2 = Surface::new(Default::default());
+            let area1 = NshView::new(201, nsh_core::ViewKind::View);
+            let area2 = NshView::new(202, nsh_core::ViewKind::View);
+
+            CURRENT.set(Some(Current::new(s1.key(), area1.clone())));
+            assert!(CURRENT.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cur| cur.surface == s1.key() && cur.area == area1)
+            }));
+
+            // Dropping a sibling surface leaves s1's selection alone.
+            drop(s2);
+            assert!(CURRENT.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cur| cur.surface == s1.key() && cur.area == area1)
+            }));
+
+            // Dropping s1 releases its strong NshView from TLS CURRENT.
+            drop(s1);
+            assert!(CURRENT.with_borrow(|c| c.is_none()));
+
+            let s3 = Surface::new(Default::default());
+            CURRENT.set(Some(Current::new(s3.key(), area2.clone())));
+            drop(s3);
+            assert!(CURRENT.with_borrow(|c| c.is_none()));
+        })
+        .join()
+        .expect("isolated selectable_view teardown thread panicked");
+    }
 }

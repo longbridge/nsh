@@ -29,20 +29,21 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIApplication, UIApplicationDidBecomeActiveNotification,
-    UIApplicationDidEnterBackgroundNotification, UIApplicationState,
-    UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
-    UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
-    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
-    UIKeyboardWillHideNotification, UIPress, UIPressesEvent, UIResponder, UISceneActivationState,
-    UISceneDidActivateNotification, UISceneDidEnterBackgroundNotification,
-    UISceneWillDeactivateNotification, UISceneWillEnterForegroundNotification, UITraitCollection,
-    UITraitEnvironment, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
+    UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification,
+    UIApplicationState, UIApplicationWillEnterForegroundNotification,
+    UIApplicationWillResignActiveNotification, UIDevice, UIFocusAnimationCoordinator,
+    UIFocusUpdateContext, UIFont, UIFontTextStyleBody, UIKeyboardAnimationCurveUserInfoKey,
+    UIKeyboardAnimationDurationUserInfoKey, UIKeyboardFrameEndUserInfoKey,
+    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIResponder, UISceneActivationState, UISceneDidActivateNotification,
+    UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
+    UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
+    UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
     UIViewLayoutRegionAdaptivityAxis, UIWindowScene,
 };
 
 use crate::{
-    image::AssetBase,
+    image::{AssetBase, Trim},
     mount::{Mounter, SharedMounter},
     text::CoreTextEngine,
 };
@@ -193,6 +194,18 @@ define_class!(
         fn layout_subviews(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            let shared = self
+                .ivars()
+                .running
+                .borrow()
+                .as_ref()
+                .map(|r| r.mounter.clone());
+            if let Some(shared) = shared
+                && let Ok(mut slot) = shared.get(self.mtm()).try_borrow_mut()
+                && let Some(mounter) = slot.as_mut()
+            {
+                mounter.root_shader_layout(self);
+            }
             let size = self.bounds().size;
             if size.width <= 0.0 || size.height <= 0.0 {
                 return;
@@ -772,6 +785,12 @@ impl RootView {
                     target.keyboard().clear();
                 }
                 view.publish_environment();
+                // Nothing of the surface shows until it comes back: its
+                // decoded images no view holds only add to what the
+                // system weighs when it ends background apps.
+                if state == Lifecycle::Background {
+                    view.trim_images(Trim::Background);
+                }
             }
         });
         // SAFETY: immutable UIKit constants.
@@ -798,6 +817,62 @@ impl RootView {
                     Some(&NSOperationQueue::mainQueue()),
                     &block,
                 )
+            });
+        }
+    }
+
+    /// Under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`)
+    /// the surface lets go of the images it keeps only to show them faster;
+    /// the process's own caches go in [`crate::system::observe_memory`].
+    fn observe_memory_warning(this: &Retained<Self>) {
+        let center = NSNotificationCenter::defaultCenter();
+        let weak = Weak::from_retained(this);
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            let Some(view) = weak.load() else { return };
+            view.trim_images(Trim::Pressure);
+        });
+        // SAFETY: an immutable UIKit constant; the block only touches the
+        // view on the main queue it is delivered on, and the observer is
+        // removed when the view stops.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(UIApplicationDidReceiveMemoryWarningNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            )
+        };
+        this.ivars().observers.borrow_mut().push(observer);
+    }
+
+    /// Lets go of the images the surface keeps only to show them faster
+    /// ([`Mounter::trim_images`]); what its views show stays.
+    fn trim_images(&self, trim: Trim) {
+        let Some(mounter) = self
+            .ivars()
+            .running
+            .borrow()
+            .as_ref()
+            .map(|r| r.mounter.clone())
+        else {
+            return;
+        };
+        // A batch being applied holds the mounter: then on the next turn.
+        let busy = match mounter.get(self.mtm()).try_borrow() {
+            Ok(m) => {
+                if let Some(m) = m.as_ref() {
+                    m.trim_images(trim);
+                }
+                false
+            }
+            Err(_) => true,
+        };
+        if busy {
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main queue");
+                if let Some(m) = mounter.get(mtm).borrow().as_ref() {
+                    m.trim_images(trim);
+                }
             });
         }
     }
@@ -1265,6 +1340,8 @@ impl Surface {
         let view = RootView::new(mtm, frame, app.into(), options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
+        RootView::observe_memory_warning(&view);
+        crate::system::observe_memory();
         RootView::observe_time_zone(&view);
         RootView::observe_locale(&view);
         RootView::observe_network(&view);

@@ -5,7 +5,10 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind};
+use nsh_core::{
+    Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform, TransformKind, ViewKind,
+    ViewStyle,
+};
 use rustc_hash::FxHashMap;
 
 use crate::{surface::Surface, view::NshView};
@@ -25,11 +28,24 @@ impl Views {
         self.0.borrow().get(&id).cloned()
     }
 
+    /// The live shader views (including the root for a screen effect) at
+    /// device readiness. None if an outer callback still borrows the tree;
+    /// the caller installs nothing until the whole snapshot can be taken.
+    pub(crate) fn try_shader_views(&self) -> Option<Vec<NshView>> {
+        let mut shaders = Vec::new();
+        for view in self.0.try_borrow().ok()?.values() {
+            if view.try_state_mut()?.shader.is_some() {
+                shaders.push(view.clone());
+            }
+        }
+        Some(shaders)
+    }
+
     fn insert(&self, id: NodeId, view: NshView) {
         self.0.borrow_mut().insert(id, view);
     }
 
-    fn remove(&self, id: NodeId) -> Option<NshView> {
+    pub(crate) fn remove(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow_mut().remove(&id)
     }
 
@@ -49,6 +65,10 @@ pub(crate) struct Mounter {
     pub(crate) layout_animation: Option<LayoutAnimation>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 impl Mounter {
@@ -60,6 +80,7 @@ impl Mounter {
             root,
             layout_animation: None,
             rtl: false,
+            stale_values: Vec::new(),
         }
     }
 
@@ -77,6 +98,9 @@ impl Mounter {
         // A screen effect's or transition's layer is the root's: it goes
         // with the views that mounted it.
         root.state_mut().shader = None;
+        if root.has_motion_cache() {
+            crate::render::drop_view_motion_cache(&root);
+        }
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
     }
@@ -84,9 +108,12 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.layout_animation = None;
+        self.stale_values.clear();
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        // Overlays shown, moved or gone: their popup windows follow.
+        crate::popup::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {
@@ -209,7 +236,12 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
-                view.moved();
+                let same_size = old.size == frame.size;
+                if same_size {
+                    view.moved_translation_only();
+                } else {
+                    view.moved();
+                }
                 crate::transition::frame_changed(
                     surface,
                     view,
@@ -218,7 +250,7 @@ impl Mounter {
                 );
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
-                    ViewKind::Canvas => view.changed(),
+                    ViewKind::Canvas if !same_size => view.changed(),
                     ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
                         crate::native::resized(view)
                     }
@@ -238,7 +270,13 @@ impl Mounter {
                 }
                 crate::transition::style_changed(surface, view, &old);
                 crate::access::style_changed(view, &old);
-                view.moved();
+                let pure_translation_only = only_pure_translation_style_changed(&old, style)
+                    && only_pure_translation_style_changed(&old, &view.state().style);
+                if pure_translation_only {
+                    view.moved_translation_only();
+                } else {
+                    view.moved();
+                }
             }
             MountItem::Text {
                 id,
@@ -249,6 +287,7 @@ impl Mounter {
                 if let Some(view) = &self.get(*id) {
                     let old = view.state().text.as_ref().map(|t| t.text.clone());
                     crate::text::set(view, text, layout, *content);
+                    crate::input::text_changed(surface, view);
                     if let Some(old) = old {
                         crate::transition::text_changed(surface, view, &old, text);
                     }
@@ -373,8 +412,10 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                if let Some(view) = &self.get(*id)
+                    && crate::text_input::value(view, text, *count)
+                {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -460,13 +501,19 @@ impl Mounter {
                 }
                 _ => {}
             },
+            // A view that is not an input lets go of its own focus only: a
+            // field editing elsewhere keeps it. The root (`dismiss_keyboard`)
+            // ends any editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if view.id() != ROOT_ID && crate::keyboard::blur(surface, view) => {}
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::keyboard::blur(surface, view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
@@ -483,6 +530,11 @@ impl Mounter {
             Command::InsertText(text) => {
                 if let Some(view) = view {
                     crate::text_input::insert_text(view, text);
+                }
+            }
+            Command::CommitComposition => {
+                if let Some(view) = view {
+                    crate::text_input::commit_composition(view);
                 }
             }
             Command::ScrollTo { y, .. } if view.is_some_and(|v| v.kind() == ViewKind::Input) => {
@@ -503,6 +555,12 @@ impl Mounter {
                     crate::access::focus(surface, view);
                 }
             }
+            Command::OpenEditMenu { bounds, actions } => {
+                if let Some(view) = view.filter(|v| v.kind() == ViewKind::Input) {
+                    crate::text_input::open_edit_menu(surface, view, *bounds, actions);
+                }
+            }
+            Command::CloseEditMenu => crate::chrome::close_edit_menu(surface),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, id, command);
@@ -512,6 +570,9 @@ impl Mounter {
             | Command::GoForward
             | Command::StopLoading
             | Command::InjectJavaScript(_)
+            | Command::Evaluate { .. }
+            | Command::CancelEvaluate { .. }
+            | Command::SendInput(_)
             | Command::PostMessage(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)
@@ -539,6 +600,29 @@ impl Mounter {
             other => crate::system::command(surface, id, other),
         }
     }
+}
+
+/// True when `t` evaluates to a pure 2D translation (no scale, rotation,
+/// skew, perspective, or unresolved size fractions).
+fn is_pure_2d_translation(t: &Transform) -> bool {
+    t.ops().iter().all(|op| {
+        matches!(
+            op.kind,
+            TransformKind::TranslateX | TransformKind::TranslateY
+        ) || op.value == op.kind.identity()
+    })
+}
+
+/// True when `a` and `b` differ at most in `transform` (both pure 2D
+/// translations) and `transition` metadata.
+fn only_pure_translation_style_changed(a: &ViewStyle, b: &ViewStyle) -> bool {
+    if !is_pure_2d_translation(&a.transform) || !is_pure_2d_translation(&b.transform) {
+        return false;
+    }
+    let mut normalized = b.clone();
+    normalized.transform = a.transform;
+    normalized.transition = a.transition;
+    *a == normalized
 }
 
 /// What a mount item may change on screen.
@@ -574,10 +658,12 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::ProjectStates { .. }
         | MountItem::Shader { .. }
         | MountItem::GpuView { .. }
-        | MountItem::NavShader { .. } => Redraw::Nothing,
-        MountItem::Frame { id, .. }
-        | MountItem::ViewStyle { id, .. }
-        | MountItem::Text { id, .. }
+        | MountItem::NavShader { .. }
+        // `Frame` and `ViewStyle` call `moved()` or `moved_translation_only()`
+        // themselves so pure 2D translations keep `content_changes` intact.
+        | MountItem::Frame { .. }
+        | MountItem::ViewStyle { .. } => Redraw::Nothing,
+        MountItem::Text { id, .. }
         | MountItem::Image { id, .. }
         | MountItem::ScrollConfig { id, .. }
         | MountItem::ScrollContent { id, .. }
