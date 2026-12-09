@@ -170,6 +170,20 @@ test("a textbox role is ARIA's textbox", () => {
   assert.equal(el.attrs.get("role"), "textbox");
 });
 
+test("a status role is ARIA's status", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    attrs,
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  el._props = { role: "status" };
+  player.updateAria(el);
+  assert.equal(el.attrs.get("role"), "status");
+});
+
 test("a text box input is its field, multi-line as ARIA says", () => {
   const { player } = fakePlayer();
   const element = () => {

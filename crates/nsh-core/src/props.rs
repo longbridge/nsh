@@ -60,6 +60,9 @@ pub enum AccessibilityRole {
     Summary,
     /// An alert.
     Alert,
+    /// A status message: advisory information that is not urgent enough
+    /// to be an [`Alert`](Self::Alert).
+    Status,
     /// A checkbox.
     Checkbox,
     /// A combo box.
