@@ -4,6 +4,27 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Batched scroll `front_sticky` across all six native platforms (`nsh-platform-{android,ios,macos,linux,windows,gpui}`,
+2026-12-09, Linux x86_64, AMD Ryzen 9 7950X, release, against `9e5cf94dc`):
+
+- Every `MountItem::Insert` into a scroll view with `S` sticky cells immediately re-raised all `S` sticky cells
+  (`O(N² · S)` on batch mounts and appends). All six native backends now record dirty scroll containers during the
+  batch and flush `front_sticky` once at the start of `end_batch` / after the batch loop. Windows and GPUI also
+  replace per-cell `unparent` + `insert_before` with a single-pass `O(N)` `NshView::move_children_to_end`, Linux and
+  macOS scan once with a stack/set membership check, and Android skips `bringToFront` when direct sticky children
+  already form the exact suffix of `content`.
+
+`xvfb-run -a cargo test --release -p nsh-platform-linux --lib scroll::tests::bench_sticky_insert_batch -- --ignored --nocapture`
+and `cargo test --manifest-path crates/gpui/Cargo.toml --release -p nsh-platform-gpui --lib scroll::tests::bench_sticky_insert_batch -- --ignored --nocapture`
+(three alternating rounds of saved baseline and optimized binaries, min–max ms):
+
+| Workload (`sticky = 20`) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| Linux GTK4 `mount` (1,000 / 2,000 rows) | 18.77–20.42 / 61.15–62.87 ms | 3.93–4.03 / 6.11–6.14 ms | 5.0× / 10.2× |
+| Linux GTK4 `append_200` (after 1,000 / 2,000 rows) | 6.71–7.11 / 11.79–12.09 ms | 0.87–0.92 / 0.82–0.88 ms | 7.7× / 14.1× |
+| GPUI `mount` (1,000 / 2,000 rows) | 9.16–9.30 / 28.54–29.87 ms | 2.30–2.59 / 2.48–2.70 ms | 3.6× / 11.0× |
+| GPUI `append_200` (after 1,000 / 2,000 rows) | 3.29–3.50 / 5.75–6.26 ms | 0.46–0.56 / 0.47–0.53 ms | 7.0× / 12.0× |
+
 Linear native placement, in-place `Core::retag` and batched bulk unmount (`nsh-core` `core/mod.rs`, `core/cull.rs`,
 `core/pace.rs`, `core/layout_tree.rs`, 2026-12-08, Linux x86_64, Ryzen 9 7950X, release, against `d01542d43`). Three
 tree operations scaled quadratically on large containers (`Node` stays 304 B):
