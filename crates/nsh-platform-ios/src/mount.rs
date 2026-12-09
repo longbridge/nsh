@@ -1175,6 +1175,7 @@ impl Mounter {
                 (slot.parent == Some(nsh_core::ROOT_ID) && std::ptr::eq(slot.native.view(), &*view))
                     .then_some((id, slot))
             });
+        let mounted = candidate.is_some();
         let (color, waiting) = candidate.map_or((None, None), |(id, slot)| {
             let (color, pending) = backdrop_color(slot, viewport, &self.animator);
             (color, pending.then_some(id))
@@ -1192,6 +1193,12 @@ impl Mounter {
             })
             .map(|(id, _)| (id, color));
         self.wait_for_backdrop(waiting);
+        // Until the app's first view settles (none mounted yet, or one still
+        // animating in), the window keeps the launch screen's color: white
+        // in between would flash after a dark launch screen.
+        if color.is_none() && (waiting.is_some() || !mounted) && controller.shows_launch_color() {
+            return;
+        }
         controller.set_backdrop(&window, color);
     }
 
