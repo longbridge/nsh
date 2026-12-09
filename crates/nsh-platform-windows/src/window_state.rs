@@ -170,10 +170,16 @@ fn frame_margins(hwnd: HWND, rect: RECT) -> Option<Margins> {
 /// rectangle) gives and takes. A maximized or full screen window's frame
 /// is not its normal one; what it was the last time the window was in
 /// the normal mode is ([`crate::window::normal_margins`]), else what the
-/// system's frame leaves invisible.
+/// system's frame leaves invisible. A window not shown yet has no frame
+/// in the compositor (its extended frame bounds are its whole rectangle),
+/// so its answer is not asked for.
 fn normal_margins(hwnd: HWND) -> Margins {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let dpi = window::dpi(hwnd);
-    if !zoomed(hwnd)
+    // SAFETY: a plain query of a window handle.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if visible
+        && !zoomed(hwnd)
         && !window::is_full_screen(hwnd)
         && let Some(m) = window_rect(hwnd).and_then(|rect| frame_margins(hwnd, rect))
     {
