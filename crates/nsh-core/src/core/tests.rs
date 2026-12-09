@@ -77553,6 +77553,29 @@ fn work_counts_tell_cache_hits_from_misses() {
         (0, 1),
         "{work:?}"
     );
+    // A view without classes has no class style to resolve.
+    let before = c.work_counts();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let work = c.work_counts().since(before);
+    assert_eq!(
+        (work.style_cache_hits, work.style_cache_misses),
+        (0, 0),
+        "{work:?}"
+    );
 
     // A list hands out the cells of its window and overscan.
     let mut c = core();

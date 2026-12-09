@@ -2678,7 +2678,10 @@ impl<M: TextEngine> Core<M> {
         if self.try_resolve_cached(key, position) {
             return;
         }
-        self.work.style_cache_misses += 1;
+        // A node without classes has no class style to resolve.
+        if self.nodes[key as usize].classes.is_some() {
+            self.work.style_cache_misses += 1;
+        }
         let mut base = Style::default();
         // The synthetic root stays sized to the host's viewport when restyled.
         if key == self.root {
