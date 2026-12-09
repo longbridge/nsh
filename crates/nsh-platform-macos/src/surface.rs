@@ -1125,9 +1125,10 @@ impl Surface {
     }
 
     /// The frame callback running now moves no input's pad: a scroll step,
-    /// whose views with inputs move their bounds live (AppKit moves the
-    /// pads with them, `crate::scroll`), while a pad hosted above
-    /// transforms is followed anyway ([`Self::inputs_lifted`]). Such a
+    /// whose views carry their inputs' pads with them (by the container
+    /// layer's transform, or by live bounds around an edited input,
+    /// `crate::scroll`), while a pad hosted above transforms is followed
+    /// anyway ([`Self::inputs_lifted`]). Such a
     /// frame skips [`crate::text_input::sync`]'s walk of the tree, which
     /// would otherwise run on every frame of a scroll (T-H0195).
     pub(crate) fn leaves_inputs(&self) {
