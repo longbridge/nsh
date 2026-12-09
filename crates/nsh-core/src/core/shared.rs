@@ -184,7 +184,11 @@ impl<M: TextEngine> Core<M> {
         let taken = self.nodes[key as usize].id;
         let mut pending = vec![key];
         while let Some(k) = pending.pop() {
-            pending.extend_from_slice(&self.nodes[k as usize].children);
+            for &c in &self.nodes[k as usize].children {
+                if self.nodes.get(c as usize).is_some_and(|n| n.parent == k) {
+                    pending.push(c);
+                }
+            }
             let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) else {
                 continue;
             };
@@ -422,12 +426,11 @@ impl<M: TextEngine> Core<M> {
     /// putting it back costs the platform a pass over its whole subtree.
     fn set_shared_z(&mut self, key: Key, z: i32) {
         let parent = self.nodes[key as usize].parent;
-        let placed = |core: &Self| (parent != NO_KEY).then(|| core.native_before(parent, key));
-        let was = placed(self);
+        let was = (parent != NO_KEY).then(|| self.native_before(parent, key));
         self.nodes[key as usize].z_index = z;
-        if placed(self) == was {
-            self.rank_noted(key);
-        } else {
+        self.sync_rank(key, None);
+        let now = (parent != NO_KEY).then(|| self.native_before(parent, key));
+        if now != was {
             self.restack(key);
         }
     }
@@ -674,7 +677,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(scroll) = node.scroll.as_deref()
             && !node.list.as_ref().is_some_and(|l| l.parent)
         {
-            let (dx, dy) = self.content_offset(scroll, node.list.as_deref());
+            let (dx, dy) = self.content_offset(node, scroll);
             let z = if scroll.zoom > 0.0 { scroll.zoom } else { 1.0 };
             x = (x + dx) / z;
             y = (y + dy) / z;
@@ -689,7 +692,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Where `key`'s frame lies in the window, its viewports not cutting
     /// it (the coordinates its children are placed in).
-    fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
+    pub(super) fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, false)
     }
 
@@ -709,7 +712,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(scroll) = n.scroll.as_deref()
                 && !n.list.as_ref().is_some_and(|l| l.parent)
             {
-                let (x, y) = self.content_offset(scroll, n.list.as_deref());
+                let (x, y) = self.content_offset(n, scroll);
                 let z = scroll.zoom;
                 frame.origin = point(px(frame.origin.x.0 * z - x), px(frame.origin.y.0 * z - y));
                 frame.size.width = px(frame.size.width.0 * z);

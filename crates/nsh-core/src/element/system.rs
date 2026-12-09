@@ -78,7 +78,7 @@ pub struct System {
     /// serves the files over HTTP) and on iOS and Android, where a bundled
     /// file cannot run.
     pub asset_base: Option<crate::image::AssetBase>,
-    /// The host's anchors of `${pluginDir}` and `${homeDir}`.
+    /// The host's anchors of `${pluginDir}`, `${homeDir}` and `${cacheDir}`.
     pub paths: TrustedPaths,
     /// The VM's counts of limited resources.
     pub quotas: Quotas,
@@ -200,7 +200,6 @@ impl System {
         self
     }
 
-    /// Uses the host virtual filesystem.
     /// Sets what `nsh/updater` runs on.
     pub fn with_updater(mut self, updater: Option<Arc<dyn crate::runtime::UpdaterHost>>) -> Self {
         self.updater = updater;

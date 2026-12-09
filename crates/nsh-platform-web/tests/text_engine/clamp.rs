@@ -65,6 +65,62 @@ fn clamped_last_line_is_cut_at_the_box() {
     }
 }
 
+/// An end ellipsis follows no whitespace on any backend (#4681). The web
+/// cuts its clamped line itself, so the rule is its own: at every width the
+/// line shows the text up to a word's end or inside a word, never up to a
+/// space, and the ellipsis stands against it.
+#[test]
+fn a_clamped_line_never_ends_in_a_space_before_the_ellipsis() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let long = "Cache layer for the catalogue  service and the details of it";
+    let (mut word_end, mut inside) = (0, 0);
+    for half in 6..=70 {
+        let box_width = half as f32 * w / 2.0;
+        for max_lines in [1, 2] {
+            let t = clamped(long, max_lines);
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(Points(box_width)));
+            let layout = engine.layout(&p, size);
+            let lines = engine.lines(&layout);
+            let last = lines.last().unwrap();
+            let shown: String = layout
+                .downcast::<WebLayout>()
+                .unwrap()
+                .runs
+                .iter()
+                .filter(|r| r.y >= last.y.0 - 0.01)
+                .map(|r| r.text.as_str())
+                .collect();
+            let Some(text) = shown.strip_suffix('…') else {
+                continue;
+            };
+            assert!(
+                !text.ends_with(char::is_whitespace),
+                "{box_width}pt, {max_lines} lines: {shown:?}"
+            );
+            // The next character the line cut is a space when the line
+            // ends at a word.
+            let start = last.start as usize;
+            if long[start..]
+                .get(text.len()..)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            {
+                word_end += 1;
+            } else {
+                inside += 1;
+            }
+        }
+    }
+    assert!(
+        word_end >= 10 && inside >= 10,
+        "{word_end} cuts at a word's end, {inside} inside one: the widths prove nothing"
+    );
+}
+
 /// What of a link a clamped line shows is the link's, and the ellipsis is
 /// no link's: a link the box cuts keeps its drawn characters (a press there
 /// is the link's, as on the native backends), one wholly past the box draws
@@ -210,5 +266,64 @@ fn a_cut_text_is_spoken_whole() {
     assert_eq!(
         spoken(&t, 150.0).as_deref(),
         Some("The quick brown fox jumps over the lazy dog")
+    );
+}
+
+/// A clamp whose last line ends its paragraph (a preview holding a line
+/// break) is measured with room for the ellipsis `layout` puts after it,
+/// so the line's own words are not cut: "First line,…", not "First li…".
+#[test]
+fn a_clamped_line_ending_its_paragraph_keeps_its_words() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let box_width = 40.0 * w;
+    let t = clamped("First line,\n\nthe second paragraph goes on", 1);
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, Some(Points(box_width)));
+    assert!(size.width.0 < box_width, "the box hugs its line: {size:?}");
+    let layout = engine.layout(&p, size);
+    let lines = engine.lines(&layout);
+    assert_eq!(lines.len(), 1);
+    let shown: String = layout
+        .downcast::<WebLayout>()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(shown, "First line,…");
+    assert!(
+        lines[0].x.0 + lines[0].width.0 <= size.width.0 + 0.01,
+        "{:?}",
+        lines[0]
+    );
+}
+
+/// The same without a width (a text sized to its content): the line is
+/// measured with its ellipsis too.
+#[test]
+fn a_clamped_line_ending_its_paragraph_keeps_its_words_without_a_width() {
+    let engine = WebTextEngine::default();
+    let t = clamped("First line,\n\nthe second paragraph goes on", 1);
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, None);
+    let layout = engine.layout(&p, size);
+    let lines = engine.lines(&layout);
+    assert_eq!(lines.len(), 1);
+    let shown: String = layout
+        .downcast::<WebLayout>()
+        .unwrap()
+        .runs
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(shown, "First line,…");
+    assert!(
+        lines[0].x.0 + lines[0].width.0 <= size.width.0 + 0.01,
+        "{:?}",
+        lines[0]
     );
 }

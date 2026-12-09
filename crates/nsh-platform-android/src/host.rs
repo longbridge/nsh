@@ -597,7 +597,9 @@ impl Assets for ViewAssets {
 
 /// # Safety
 ///
-/// `handle` must be a live handle returned by `nativeCreate`.
+/// `handle` must be a live handle: one `Native.create` returned that
+/// `destroy` has not freed, or one `Native.retain` returned that `release`
+/// has not freed.
 pub(crate) unsafe fn host<'a>(handle: jlong) -> &'a Arc<Host> {
     // SAFETY: guaranteed by the caller.
     unsafe { &*(handle as *const Arc<Host>) }
@@ -1167,6 +1169,19 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
         .unwrap_or_else(|_| JByteArray::default())
 }
 
+/// `Native.trimCaches()`: the app is in the background or the system runs
+/// short of memory (`Caches.java`). Drops the process's decoded images and
+/// drawings no element shows, as the desktop backends do in the background.
+/// Called on the UI thread: the budget's caches are only locked for as long
+/// as an entry is looked up or added, never across an engine's turn.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_trimCaches<'local>(
+    _: JNIEnv<'local>,
+    _: JClass<'local>,
+) {
+    nsh_core::image::budget().clear();
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     mut env: JNIEnv<'_>,
@@ -1183,6 +1198,44 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
     crate::component::destroy_surface(&mut env, &host);
+}
+
+/// `Native.retain`: a handle of its own to the host of `handle` (0 for 0),
+/// for work off the UI thread that may outlive `NshView.destroy` (an image
+/// download, a pick being read). The work passes it where it would pass the
+/// view's handle and gives it back with `Native.release`, never `destroy`.
+/// It keeps the host alive, not its engine, which `destroy` stops. Called on
+/// the UI thread, where `destroy` runs, so the handle Java reads there is
+/// live or 0.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_retain(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Java passes its live handle, read on the UI thread, where
+    // `destroy` frees it.
+    let host = unsafe { host(handle) };
+    Box::into_raw(Box::new(Arc::clone(host))) as jlong
+}
+
+/// `Native.release`: gives back a handle from `retain` (0: none) after its
+/// last use. Any thread: once `destroy` has run, the host holds nothing
+/// tied to the UI thread, so the last handle may drop it anywhere.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_release(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    if handle != 0 {
+        // SAFETY: a handle `retain` returned, which Java releases exactly
+        // once, after its last use.
+        drop(unsafe { Box::from_raw(handle as *mut Arc<Host>) });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1423,6 +1476,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     // `wm density` or a display change: `NshView` resized the viewport in
     // dp, and every value it converted to pixels is sent again.
     let remount = host.density.set(environment.pixel_ratio);
+    if remount {
+        host.ui.lock().expect("ui").invalidate_sent();
+    }
     if let Some(control) = host.control() {
         control.set_environment(environment);
         if remount {
@@ -1526,6 +1582,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
     }
 }
 
+/// The pointer behind a hover (`Native.mouse`'s `pointer`, a touch's kind): a
+/// finger, a pen or a mouse.
+fn pointer_type(kind: jint) -> nsh_core::PointerType {
+    match kind {
+        1 => nsh_core::PointerType::Pen,
+        2 => nsh_core::PointerType::Mouse,
+        _ => nsh_core::PointerType::Touch,
+    }
+}
+
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
 /// `onMouseMove` or `onMouseLeave`.
 #[unsafe(no_mangle)]
@@ -1541,6 +1607,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     page_x: jfloat,
     page_y: jfloat,
     modifiers: jint,
+    pointer: jint,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1565,7 +1632,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
         point(px(page_x), px(page_y)),
         modifiers,
         None,
-    );
+    )
+    .with_pointer(pointer_type(pointer), 0.0, 0.0, 0.0);
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, EventPayload::Mouse(event));
     }
@@ -1689,11 +1757,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 page: point(px(c[0]), px(c[1])),
                 location: point(px(c[2]), px(c[3])),
                 changed: flags[i] != 0,
-                pointer_type: match c[7] as u8 {
-                    1 => nsh_core::PointerType::Pen,
-                    2 => nsh_core::PointerType::Mouse,
-                    _ => nsh_core::PointerType::Touch,
-                },
+                pointer_type: pointer_type(c[7] as jint),
                 // The lifted finger reports its last pressure: 0 as the DOM.
                 pressure: if flags[i] != 0 && phase >= 2 {
                     0.0
@@ -1743,10 +1807,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     }
 }
 
-/// `onPaste`: the text, the images opened (read here into native memory,
+/// `onPaste`: the text, the files opened (read here into native memory,
 /// each a `File` in JS, the bytes never through JS strings; one larger than
 /// `max_bytes` or than memory holds by name, type and size in `tooLarge`)
-/// and local files' `file:` URLs.
+/// and local files' `file:` URLs. An image is named and typed from its
+/// bytes, as a screenshot is; another file keeps its provider's name and
+/// type.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_paste(
@@ -1772,8 +1838,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
         crate::picker::read_opened_files(&mut env, &names, &types, &fds, &offsets, &lengths, max)
     {
         match file.read {
-            crate::picker::Opened::Read(bytes) => {
+            crate::picker::Opened::Read(bytes) if file.mime.starts_with("image/") => {
                 paste.files.push(nsh_core::PastedFile::image(bytes));
+            }
+            crate::picker::Opened::Read(bytes) => {
+                let mime = if file.mime.is_empty() {
+                    "application/octet-stream".to_owned()
+                } else {
+                    file.mime
+                };
+                paste
+                    .files
+                    .push(nsh_core::PastedFile::new(file.name, mime, bytes));
             }
             crate::picker::Opened::TooLarge(len) => {
                 paste
@@ -2337,8 +2413,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     if !refusals.is_empty()
         && let Some(control) = host.control()
     {
-        for (id, revision) in refusals {
-            control.shader_pipeline_refused(id, revision);
+        for (id, revision, first_frame) in refusals {
+            if first_frame {
+                control.shader_first_frame(id, revision);
+            } else {
+                control.shader_pipeline_refused(id, revision);
+            }
         }
     }
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
@@ -2363,6 +2443,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderSize(
     ui.shaders
         .resized(id as u32, width, height, host.density.get());
     ui.shaders.wants_frame().into()
+}
+
+/// Shader view `id`'s frames go to `surface` (its `TextureView`'s
+/// `Surface`) with no read-back, or are read back again (null). Whether they
+/// are presented to it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_shaderWindow(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    surface: JObject<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let window = if surface.is_null() {
+        None
+    } else {
+        match crate::shader::NativeWindow::from_surface(&env, &surface) {
+            Some(w) => Some(w),
+            None => return false.into(),
+        }
+    };
+    let mut ui = host.ui.lock().expect("ui");
+    ui.shaders.set_window(id as u32, window).into()
 }
 
 /// Keeps the virtual list rows holding nodes `ids` rendered wherever they

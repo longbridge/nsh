@@ -258,11 +258,17 @@ pub struct Graph<H: Host> {
     free: Vec<u32>,
     listener: u32,
     owner: u32,
+    /// The innermost running computation ([`NONE`] outside any run,
+    /// [`DISPOSED`] once it was disposed while it ran).
+    running: u32,
     /// Solid's `Updates`: computations to run in this round (`None`: not
     /// in a round).
     updates: Option<Vec<u32>>,
     /// Solid's `Effects`.
     effects: Option<Vec<u32>>,
+    /// Emptied `updates`/`effects` queues kept for the next round, so a
+    /// round allocates no queue of its own ([`Graph::queue`]).
+    spare: Vec<Vec<u32>>,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -286,8 +292,10 @@ impl<H: Host> Graph<H> {
             free: Vec::new(),
             listener: NONE,
             owner: NONE,
+            running: NONE,
             updates: None,
             effects: None,
+            spare: Vec::new(),
             exec: 0,
             runs: 0,
             run_seq: 0,
@@ -300,8 +308,30 @@ impl<H: Host> Graph<H> {
     fn alloc(&mut self, kind: Kind) -> u32 {
         match self.free.pop() {
             Some(id) => {
-                let generation = self.nodes[id as usize].generation.wrapping_add(1).max(1);
-                self.nodes[id as usize] = Node::new(kind, generation);
+                // Reset in place: the link lists keep their room, so a slot
+                // reused by a node of the same shape allocates nothing.
+                let n = &mut self.nodes[id as usize];
+                debug_assert!(n.cleanups.is_empty(), "a freed slot kept cleanups");
+                n.kind = kind;
+                n.generation = n.generation.wrapping_add(1).max(1);
+                n.state = CLEAN;
+                n.value = H::empty();
+                n.func = None;
+                n.equals = Equals::Default;
+                n.updated_at = None;
+                reuse_list(&mut n.sources);
+                reuse_list(&mut n.observers);
+                n.owner = NONE;
+                n.owner_generation = 0;
+                reuse_list(&mut n.owned);
+                reuse_list(&mut n.cleanups);
+                n.context = None;
+                n.handle = false;
+                n.disposed = false;
+                n.disposing = false;
+                n.failed = false;
+                n.last_run = 0;
+                n.orphaned = false;
                 id
             }
             None => {
@@ -488,6 +518,21 @@ impl<H: Host> Graph<H> {
         self.nodes[id as usize].state != CLEAN
     }
 
+    /// Whether `id` is a live memo that needs updating before its value is
+    /// read (stale, pending, or failed on its last run).
+    #[inline]
+    pub(crate) fn needs_update(&self, id: u32) -> bool {
+        let n = &self.nodes[id as usize];
+        n.kind == Kind::Memo && !n.disposed && (n.state != CLEAN || n.failed)
+    }
+
+    /// Node `id`'s generation when it has observers to notify after a write.
+    #[inline]
+    pub(crate) fn observed_generation(&self, id: u32) -> Option<u32> {
+        let n = &self.nodes[id as usize];
+        (!n.observers.is_empty()).then_some(n.generation)
+    }
+
     /// Whether slot `id` no longer holds the node of generation
     /// `generation`: freed, or made another node since.
     fn left(&self, id: u32, generation: u32) -> bool {
@@ -629,6 +674,41 @@ impl<H: Host> Graph<H> {
         self.listener = self.kept(saved, NONE);
     }
 
+    /// Makes `id` the running computation; returns the previous one with its
+    /// generation, to put back with [`Self::leave_running`].
+    #[inline]
+    fn enter_running(&mut self, id: u32) -> (u32, u32) {
+        let previous = std::mem::replace(&mut self.running, id);
+        let generation = if is_node(previous) {
+            self.nodes[previous as usize].generation
+        } else {
+            0
+        };
+        (previous, generation)
+    }
+
+    /// Puts back the running computation [`Self::enter_running`] saved:
+    /// [`DISPOSED`] if it was disposed meanwhile.
+    #[inline]
+    fn leave_running(&mut self, (id, generation): (u32, u32)) {
+        self.running = if !is_node(id) {
+            id
+        } else {
+            let n = &self.nodes[id as usize];
+            if n.kind != Kind::Free && n.generation == generation && !n.disposed {
+                id
+            } else {
+                DISPOSED
+            }
+        };
+    }
+
+    /// Whether the innermost running computation was disposed while it ran.
+    #[inline]
+    pub(crate) fn running_disposed(&self) -> bool {
+        self.running == DISPOSED
+    }
+
     /// Whether a live owner owns what runs now.
     pub fn has_owner(&self) -> bool {
         self.is_live_owner(self.owner)
@@ -700,15 +780,70 @@ impl<H: Host> Graph<H> {
     pub fn queue_effect(&mut self, id: u32) {
         match &mut self.effects {
             Some(q) => q.push(id),
-            None => self.effects = Some(vec![id]),
+            None => {
+                let mut q = self.queue();
+                q.push(id);
+                self.effects = Some(q);
+            }
         }
     }
 
     fn queue_update(&mut self, id: u32) {
         match &mut self.updates {
             Some(q) => q.push(id),
-            None => self.updates = Some(vec![id]),
+            None => {
+                let mut q = self.queue();
+                q.push(id);
+                self.updates = Some(q);
+            }
         }
+    }
+
+    /// An empty queue, from the spare ones when there is one.
+    #[inline]
+    fn queue(&mut self) -> Vec<u32> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    /// Keeps queue `q` for a later round, unless it is large (a burst
+    /// should not pin its room) or enough are kept already.
+    ///
+    /// `MAX_QUEUE` sits above the queue one write to a signal with a
+    /// thousand observers fills, so steady fan-out reuses its queue instead
+    /// of freeing and regrowing it on every write.
+    #[inline]
+    fn recycle(&mut self, q: Option<Vec<u32>>) {
+        const MAX_QUEUE: usize = 4096;
+        const MAX_SPARE: usize = 8;
+        if let Some(mut q) = q
+            && q.capacity() != 0
+            && q.capacity() <= MAX_QUEUE
+            && self.spare.len() < MAX_SPARE
+        {
+            q.clear();
+            self.spare.push(q);
+        }
+    }
+
+    /// Opens a new, empty `updates` queue, keeping the one it replaces.
+    fn open_updates(&mut self) {
+        let q = self.queue();
+        let old = self.updates.replace(q);
+        self.recycle(old);
+    }
+
+    /// Opens a new, empty `effects` queue, keeping the one it replaces.
+    fn open_effects(&mut self) {
+        let q = self.queue();
+        let old = self.effects.replace(q);
+        self.recycle(old);
+    }
+
+    /// Puts back the `updates` phase a nested round took
+    /// (`run_top`, [`read`]), keeping the queue that round left.
+    fn restore_updates(&mut self, saved: Option<Vec<u32>>) {
+        let inner = std::mem::replace(&mut self.updates, saved);
+        self.recycle(inner);
     }
 
     fn track(&mut self, id: u32) {
@@ -856,6 +991,16 @@ impl<H: Host> Graph<H> {
     }
 }
 
+/// Empties a freed slot's list for its next node, letting a large room go
+/// (one huge former node should not pin it in a slot reused by small ones).
+fn reuse_list<T>(v: &mut Vec<T>) {
+    const KEEP: usize = 64;
+    v.clear();
+    if v.capacity() > KEEP {
+        v.shrink_to(KEEP);
+    }
+}
+
 /// Lets `v`'s room go when it is more than twice what it holds (and more
 /// than a small arena's), keeping a quarter more for growth.
 fn shrink_spare<T>(v: &mut Vec<T>) {
@@ -890,19 +1035,19 @@ pub fn run_updates<H: Host, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
 /// function is little more than its closure (one per closure, hundreds in
 /// all): `None` inside a running round, else whether the effects wait for
 /// an outer round.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
+#[inline(never)]
+pub(crate) fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
     let graph = g(h);
     if graph.updates.is_some() {
         return None;
     }
     if !init {
-        graph.updates = Some(Vec::new());
+        graph.open_updates();
     }
     let wait = if graph.effects.is_some() {
         true
     } else {
-        graph.effects = Some(Vec::new());
+        graph.open_effects();
         false
     };
     graph.exec += 1;
@@ -910,8 +1055,8 @@ fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
 }
 
 /// The end of a [`run_updates`] round.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn end_updates<H: Host>(h: H, wait: bool) {
+#[inline(never)]
+pub(crate) fn end_updates<H: Host>(h: H, wait: bool) {
     complete_updates(h, wait);
     if !wait {
         // The round ended: the runaway count starts over. The JS host also
@@ -933,14 +1078,16 @@ fn complete_updates<H: Host>(h: H, wait: bool) {
         let graph = g(h);
         let effects = graph.effects.take().unwrap_or_default();
         if effects.is_empty() {
+            graph.recycle(Some(effects));
             break;
         }
         // `run_updates(false, || run_effects(..))` at the end of a round:
         // no round runs, and the effects were taken.
-        graph.updates = Some(Vec::new());
-        graph.effects = Some(Vec::new());
+        graph.open_updates();
+        graph.open_effects();
         graph.exec += 1;
         run_effects(h, &effects);
+        g(h).recycle(Some(effects));
         run_queued_updates(h);
     }
 }
@@ -955,7 +1102,9 @@ fn run_queued_updates<H: Host>(h: H) {
         }
         run_top(h, next);
     }
-    g(h).updates = None;
+    let graph = g(h);
+    let q = graph.updates.take();
+    graph.recycle(q);
 }
 
 /// Counts a run; false (with an error) once a flush runs away.
@@ -965,13 +1114,13 @@ fn count_run<H: Host>(h: H) -> bool {
     if graph.runs <= MAX_RUNS {
         return true;
     }
-    graph.updates = Some(Vec::new());
+    graph.open_updates();
     // Keep collecting effects: `effects` is also how a nested memo read
     // knows that an outer round exists. If it became `None`, that read would
     // end as the outermost round, reset `runs`, and let the aborted flush
     // resume. Effects made after the abort run at once instead of joining a
     // queue this round discards.
-    graph.effects = Some(Vec::new());
+    graph.open_effects();
     if graph.runs == MAX_RUNS + 1 {
         h.runaway();
     }
@@ -1025,7 +1174,7 @@ fn run_top<H: Host>(h: H, id: u32) {
         } else if n.state == PENDING {
             let updates = g(h).updates.take();
             run_updates(h, false, || look_upstream(h, node, id));
-            g(h).updates = updates;
+            g(h).restore_updates(updates);
         }
     }
 }
@@ -1094,6 +1243,7 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     // `NONE`/`DISPOSED` when it returns.
     let listener = graph.enter_listener(id);
     let owner = graph.enter_owner(id);
+    let running = graph.enter_running(id);
     graph.run_seq += 1;
     let run = graph.run_seq;
     let n = &mut graph.nodes[id as usize];
@@ -1104,6 +1254,7 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     let graph = g(h);
     graph.leave_listener(listener);
     graph.leave_owner(owner);
+    graph.leave_running(running);
     // The run let the node go (its owner was disposed: a list letting a
     // cell's content go) and its slot was freed, maybe made another node
     // since: the result is no one's.
@@ -1188,19 +1339,25 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
         h.free(next);
         return;
     }
-    let old = g(h).replace_value(id, next);
-    finish_write(h, id, || h.free(old));
+    let (old, observed) = {
+        let graph = g(h);
+        let old = graph.replace_value(id, next);
+        let observed = graph.observed_generation(id);
+        (old, observed)
+    };
+    h.free(old);
+    if let Some(generation) = observed {
+        notify_after_write(h, id, generation);
+    }
 }
 
-/// The new value is in the graph. Release the old one before observers run.
-pub(crate) fn finish_write<H: Host>(h: H, id: u32, release: impl FnOnce()) {
-    let n = &g(h).nodes[id as usize];
-    let (observed, generation) = (!n.observers.is_empty(), n.generation);
-    release();
-    if !observed || !g(h).live(id, generation, u32::MAX) {
-        return;
+/// Notifies observers of `id` once its new value is in the graph and its old
+/// value has been released, if the node of `generation` is still live.
+#[inline(never)]
+pub(crate) fn notify_after_write<H: Host>(h: H, id: u32, generation: u32) {
+    if g(h).live(id, generation, u32::MAX) {
+        notify_observers(h, id);
     }
-    notify_observers(h, id);
 }
 
 fn notify_observers<H: Host>(h: H, id: u32) {
@@ -1247,7 +1404,7 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
         } else {
             let updates = g(h).updates.take();
             run_updates(h, false, || look_upstream(h, id, NONE));
-            g(h).updates = updates;
+            g(h).restore_updates(updates);
         }
         // Bringing it up to date let the memo go (what it read disposed its
         // owner, as a list lets a cell's content go) and freed its slot,
@@ -1311,13 +1468,17 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     // going, its cleanups, a flush they start) neither tracks into it, runs
     // it again nor disposes it again. Each would leave links to its slot
     // once the slot is freed, or free the slot twice.
-    let n = &mut g(h).nodes[id as usize];
+    let graph = g(h);
+    let n = &mut graph.nodes[id as usize];
     n.disposed = true;
     n.disposing = true;
     // Code running under it goes on under no owner it could reuse the slot
     // of: what it makes from now on goes at once (its cleanups' too).
-    if g(h).owner == id {
-        g(h).owner = DISPOSED;
+    if graph.owner == id {
+        graph.owner = DISPOSED;
+    }
+    if graph.running == id {
+        graph.running = DISPOSED;
     }
     clean_node(h, id);
     let graph = g(h);
@@ -1394,14 +1555,14 @@ pub fn untracked<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 
 /// Makes `listener` the graph's, returning the previous one (out of line
 /// for the generic functions around closures).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
+#[inline(never)]
+pub(crate) fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
     g(h).enter_listener(listener)
 }
 
 /// Puts back the listener [`enter_listener`] saved (out of line as it is).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
+#[inline(never)]
+pub(crate) fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
     g(h).leave_listener(saved)
 }
 
@@ -1421,8 +1582,8 @@ pub fn with_owner<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> R {
 
 /// The start of [`with_owner`]: `owner` current, no listener; what was
 /// before, for [`leave_owner_untracked`].
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) {
+#[inline(never)]
+pub(crate) fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) {
     let graph = g(h);
     let previous_owner = graph.enter_owner(owner);
     let previous_listener = graph.enter_listener(NONE);
@@ -1430,8 +1591,8 @@ fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) 
 }
 
 /// The end of [`with_owner`]: the owner and listener before it back.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn leave_owner_untracked<H: Host>(
+#[inline(never)]
+pub(crate) fn leave_owner_untracked<H: Host>(
     h: H,
     (previous_owner, previous_listener): (SavedOwner, SavedOwner),
 ) {
@@ -1452,8 +1613,8 @@ pub fn with_root<H: Host, R>(h: H, f: impl FnOnce() -> R) -> (u32, R) {
 }
 
 /// The root [`with_root`] runs under: a new one, or [`DISPOSED`].
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn new_root<H: Host>(h: H) -> u32 {
+#[inline(never)]
+pub(crate) fn new_root<H: Host>(h: H) -> u32 {
     let graph = g(h);
     if graph.owner == DISPOSED {
         DISPOSED

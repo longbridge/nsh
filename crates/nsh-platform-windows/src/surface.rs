@@ -267,9 +267,16 @@ pub(crate) struct Surface {
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
     testing: Cell<bool>,
+    /// How far the animation clock is from the time since the surface was
+    /// made: what the test's holds of the app's clock leave behind, so that
+    /// the animations go on from where they stood ([`Surface::clock`]).
+    #[cfg(feature = "dev")]
+    held_by: Cell<f64>,
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
+    /// The last key's time ([`Surface::event_time`]): keys never go back.
+    key_time: Cell<f64>,
     epoch: std::time::Instant,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
@@ -389,7 +396,10 @@ impl Surface {
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
+            #[cfg(feature = "dev")]
+            held_by: Cell::new(0.0),
             now: Cell::new(0.0),
+            key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
@@ -596,9 +606,74 @@ impl Surface {
         self.now.get()
     }
 
-    /// Seconds since the surface was made (the animation clock).
+    /// Seconds since the surface was made (the animation clock). While a test
+    /// holds the app's clock (`nsh test`'s `clock.pause()`,
+    /// [`Surface::held_clock`]), it is the engine's clock from where it was
+    /// held: the animations stand still until the test moves the clock, and
+    /// go on from where they stood once it lets go, the real time that
+    /// passed meanwhile not counting ([`Surface::held_by`]).
     pub(crate) fn clock(&self) -> f64 {
-        self.epoch.elapsed().as_secs_f64()
+        let real = self.epoch.elapsed().as_secs_f64();
+        #[cfg(not(feature = "dev"))]
+        {
+            real
+        }
+        #[cfg(feature = "dev")]
+        {
+            let model = self.test_model.borrow();
+            if let Some(model) = model.as_ref() {
+                if let Some(held) = self.held_clock(model) {
+                    return held;
+                }
+                if let Some(released) = model.take_release() {
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    // (All that ended since this clock was last read with no
+                    // hold on: one that began before that does not lose it.)
+                    self.held_by.set(self.held_by.get() + released.by());
+                }
+            }
+            real + self.held_by.get()
+        }
+    }
+
+    /// The animation clock while a test holds the app's manual clock
+    /// (`model`): where this one stood when the hold began, on
+    /// [`Surface::held_by`]'s clock, plus what the engine's clock did since,
+    /// which is only what the test moved it (`clock.runFor`), so a frame it
+    /// runs comes out at that time. Where this one stood includes what the
+    /// holds before it left, which no frame has taken yet: a hold can begin
+    /// before one reads this clock without a hold on. `None` when no test
+    /// holds it.
+    #[cfg(feature = "dev")]
+    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
+        let held = model.hold()?;
+        let then = held.at.saturating_duration_since(self.epoch).as_secs_f64()
+            + self.held_by.get()
+            + model.release_by();
+        let now = model.clock()?.now();
+        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
+    }
+
+    /// When a key message posted at `time` (`GetMessageTime`,
+    /// `GetTickCount`'s milliseconds; `None` for input the backend made,
+    /// timed now) happened, in milliseconds on [`Self::clock`], the clock of
+    /// the touches' timestamps. The tick count is 32 bits and wraps after
+    /// 49.7 days, so only its distance back from now is used, never its
+    /// value. It is as precise as the system tick (about 16 ms), and never
+    /// earlier than the key before: a release read just across a tick from
+    /// its press would otherwise be timed before it.
+    pub(crate) fn event_time(&self, time: Option<u32>) -> f64 {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        let now = self.clock() * 1000.0;
+        let at = match time {
+            // SAFETY: a plain query.
+            Some(time) => now - message_age(unsafe { GetTickCount() }, time),
+            None => now,
+        };
+        let at = at.max(self.key_time.get());
+        self.key_time.set(at);
+        at
     }
 
     /// Measures the surface's frames and commits from now on; one
@@ -1022,6 +1097,7 @@ impl Surface {
         if let Some(c) = self.composition() {
             c.release_surfaces();
         }
+        crate::render::clear_surface_motion_caches(self.key());
         self.damage.whole();
         self.invalid.set(false);
         self.repaint.set(false);
@@ -1178,7 +1254,9 @@ impl Surface {
         self.base.borrow().is_some()
             && crate::window::shell(self.hwnd()).is_none_or(|shell| {
                 let attrs = shell.attrs();
-                attrs.transparent || attrs.backdrop != nsh_core::desktop::Backdrop::None
+                attrs.transparent
+                    || crate::shell::system_backdrop(attrs.backdrop)
+                        != nsh_core::desktop::Backdrop::None
             })
     }
 
@@ -1388,6 +1466,9 @@ impl Surface {
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
         if !finished.is_empty() {
+            if !self.anim.borrow().animating() {
+                crate::render::drop_anim_motion_caches(self.key());
+            }
             self.control(|c| c.animations_finished(finished));
         }
     }
@@ -1486,6 +1567,25 @@ impl Surface {
     #[cfg(test)]
     pub(crate) fn has_frame_deadline_for_test(&self) -> bool {
         self.deadline(self.clock()).is_some()
+    }
+
+    /// Steps all registered frame clients at a deterministic timestamp `now`
+    /// (seconds), for unit tests verifying transitions without sleeping.
+    #[cfg(test)]
+    pub(crate) fn step_frame_clients_at(self: &Rc<Self>, now: f64) {
+        self.now.set(now);
+        let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.retain_mut(|(f, deadline)| {
+            *deadline = match f(self, now) {
+                Next::Done => return false,
+                Next::Frame => None,
+                Next::At(at) => Some(at),
+            };
+            true
+        });
+        let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
+        clients.append(&mut added);
+        *self.frame_clients.borrow_mut() = clients;
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1642,6 +1742,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::render::clear_surface_motion_caches(key);
         crate::canvas::cancel_offscreen(key);
         crate::text::clear_selected_for(key);
         crate::selectable_view::clear_for(key);
@@ -1980,6 +2081,14 @@ mod damage_tests {
     }
 }
 
+/// How long ago, in milliseconds, a message posted at tick `time` was
+/// when the tick count reads `ticks`: their distance across a wrap of the
+/// 32-bit count, and never in the future (a message's time is taken
+/// before it is handled; a tick read in between is the only way back).
+fn message_age(ticks: u32, time: u32) -> f64 {
+    f64::from((ticks.wrapping_sub(time) as i32).max(0))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1995,6 +2104,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_message_age_counts_across_the_tick_wrap() {
+        assert_eq!(message_age(1_000, 990), 10.0);
+        // The tick count started over after 49.7 days.
+        assert_eq!(message_age(5, u32::MAX - 4), 10.0);
+        // A message stamped a tick after the count was read is not weeks old.
+        assert_eq!(message_age(1_000, 1_002), 0.0);
+    }
+
+    /// A key message's time lands on the clock the touches use
+    /// (`Surface::clock`), back by its age.
+    #[test]
+    fn a_key_message_is_timed_on_the_touches_clock() {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        let surface = Surface::new(Environment::default());
+        let before = surface.clock() * 1000.0;
+        // SAFETY: a plain query.
+        let posted = unsafe { GetTickCount() }.wrapping_sub(500);
+        let at = surface.event_time(Some(posted));
+        let after = surface.clock() * 1000.0;
+        // The tick count moves by its resolution (about 16 ms).
+        assert!(
+            at >= before - 500.0 - 20.0 && at <= after - 500.0 + 20.0,
+            "{before} {at} {after}"
+        );
+        // A key made by the backend is timed now.
+        let now = surface.event_time(None);
+        assert!(now >= after && now <= surface.clock() * 1000.0);
+        // A key posted before it is not timed before it.
+        assert_eq!(surface.event_time(Some(posted)), now);
+    }
 
     /// Dispatches what this thread's queue holds, as a modal loop does
     /// (`ShellExecuteW`'s, a COM call's to another process).
@@ -3745,12 +3886,16 @@ mod tests {
     /// (including partial source repaints and clipping against B's client rect).
     #[test]
     fn items_placed_qualifies_hides_by_owner_hwnd() {
-        use windows::Win32::Graphics::Gdi::MapWindowPoints;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, IsWindowVisible,
-            WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+        use windows::{
+            Win32::{
+                Graphics::Gdi::MapWindowPoints,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, IsWindowVisible,
+                    WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+                },
+            },
+            core::w,
         };
-        use windows::core::w;
 
         // 1. Verify `items_placed` drops `placed.borrow_mut()` before calling
         //    `placed_in` so re-entrant teardown clearing `placed` never panics,
@@ -4150,5 +4295,96 @@ mod tests {
             surface.views.get(502).is_none(),
             "deferred stop must clear mounted views once nav borrow drops"
         );
+    }
+
+    #[test]
+    fn hiding_window_drops_cached_image_bitmaps_and_repaints_on_restore() {
+        use nsh_core::{Point, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        std::thread::spawn(|| {
+            if crate::gfx::get().is_err() {
+                return;
+            }
+            let surface = Surface::new(Environment::default());
+            let window = TestWindow(
+                crate::window::create(&surface, "NSH image bitmap trim", (160, 120), None, false)
+                    .unwrap(),
+            );
+            let hwnd = window.0;
+            pump();
+
+            let (w, h) = surface.size();
+            let img = NshView::new(2, ViewKind::Image);
+            img.insert_before(&surface.root, None);
+            {
+                let mut s = img.state_mut();
+                s.frame = Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(w), Points(h)),
+                );
+                s.image = Some(crate::image::ImageState::loaded_for_test(64, 64.0));
+            }
+
+            // Show and paint -> uploads the 64x64 image GPU bitmap into `BITMAPS`.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            pump();
+            surface.invalidate();
+            surface.paint();
+            assert!(surface.swap.borrow().is_some());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (1, 64 * 64 * 4),
+                "painting an image view must cache its GPU bitmap"
+            );
+
+            // Hide -> releases swap chain, trims gfx, and must drop cached image GPU bitmaps
+            // while keeping the decoded CPU picture on the image view.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            pump();
+            assert!(surface.swap.borrow().is_none());
+            assert!(crate::gfx::is_trimmed());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (0, 0),
+                "hiding last paintable window must drop cached image GPU BITMAPS"
+            );
+            assert!(
+                img.state()
+                    .image
+                    .as_ref()
+                    .is_some_and(crate::image::ImageState::has_picture_for_test),
+                "hiding window must preserve decoded CPU picture on the view"
+            );
+
+            // Show again -> message loop repaints and lazily recreates the GPU bitmap.
+            // SAFETY: the test's own window.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            assert!(
+                pump_until(std::time::Duration::from_secs(2), || {
+                    surface.swap.borrow().is_some()
+                }),
+                "restoring hidden window must repaint its swap chain"
+            );
+            assert!(!crate::gfx::is_trimmed());
+            assert_eq!(
+                crate::image::bitmap_cache_stats(),
+                (1, 64 * 64 * 4),
+                "restoring hidden window must lazily recreate the cached image GPU bitmap"
+            );
+
+            drop(window);
+            drop(surface);
+        })
+        .join()
+        .expect("isolated surface image trim thread panicked");
     }
 }

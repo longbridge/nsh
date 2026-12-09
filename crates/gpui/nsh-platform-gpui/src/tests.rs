@@ -32,6 +32,59 @@ impl NativeComponent for Square {
     }
 }
 
+/// A native component that only shows a picture under the app's own
+/// controls: it leaves the pointer to nsh.
+struct Screen;
+
+impl NativeComponent for Screen {
+    fn render(&mut self, _: &mut Window, _: &mut GpuiApp) -> Option<AnyElement> {
+        Some(div().size_full().into_any_element())
+    }
+
+    fn takes_pointer(&self) -> bool {
+        false
+    }
+
+    fn set_prop(
+        &mut self,
+        _: &str,
+        _: Option<&serde_json::Value>,
+        _: &mut Window,
+        _: &mut GpuiApp,
+    ) {
+    }
+}
+
+/// A view laid over each component that records its presses: over a
+/// `Square` (which takes the pointer), then over a `Screen` (which does not).
+const OVERLAYS_ON_COMPONENTS: &str = r#"
+import { mount, nativeComponent, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+const Square = nativeComponent<{}, {}>("test.square", { props: [], events: [] });
+const Screen = nativeComponent<{}, {}>("test.screen", { props: [], events: [] });
+const cover = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
+
+function App() {
+  const text = signal("none");
+  const pressed = (name: string) => text.set(`${text()} ${name}`);
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ height: 40 }}>
+        <Square style={{ flex: 1 }} />
+        <View focusable={false} onPress={() => pressed("square")} style={cover} />
+      </View>
+      <View style={{ height: 40 }}>
+        <Screen style={{ flex: 1 }} />
+        <View focusable={false} onPress={() => pressed("screen")} style={cover} />
+      </View>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
 /// A component and, after it, a focused field.
 const FIELD_AFTER_COMPONENT: &str = r#"
 import { mount, signal, View } from "nsh";
@@ -259,9 +312,10 @@ mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexSh
     }
 
     let (done, settled) = std::sync::mpsc::channel();
-    let window = cx.update(|cx| {
-        crate::open_app_window(crate::AppSource::Bundle(bundle), inline_options(), cx).unwrap()
+    let opening = cx.update(|cx| {
+        crate::open_app_window(crate::AppSource::Bundle(bundle), inline_options(), cx)
     });
+    let window = cx.foreground_executor().block_test(opening).unwrap();
     window
         .update(cx, |view, _, _| acknowledge_mount(view, done))
         .unwrap();
@@ -293,6 +347,7 @@ fn windows(cx: &mut TestAppContext) {
     plain_js_root_respects_inline_opt_in(cx);
     crate::surface::tests::committed_content_height_reaches_host_observers(cx);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
+    views_over_a_component_that_leaves_the_pointer_take_presses(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
@@ -302,6 +357,7 @@ fn windows(cx: &mut TestAppContext) {
     files_dropped_after_a_key_press_still_reach_the_view_under_them(cx);
     presses_carry_the_modifier_keys_and_click_count(cx);
     mouse_events_carry_the_position_button_and_modifiers(cx);
+    the_cursor_follows_the_view_under_the_mouse(cx);
     a_view_removed_under_the_mouse_hears_no_leave(cx);
     an_embedded_surface_takes_the_keyboard_when_its_app_focuses_a_field(cx);
     text_typed_ahead_of_enter_or_a_binding_lands_in_the_next_field(cx);
@@ -355,6 +411,28 @@ fn keys_reach_the_fields_of_a_surface_showing_a_native_component(cx: &mut TestAp
     wait_for(&view, cx, "bc");
     cx.simulate_keystrokes("right shift-right backspace");
     wait_for(&view, cx, "b");
+}
+
+fn views_over_a_component_that_leaves_the_pointer_take_presses(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", OVERLAYS_ON_COMPONENTS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| {
+        view.register_component("test.square", Rc::new(|_| Box::new(Square)));
+        view.register_component("test.screen", Rc::new(|_| Box::new(Screen)));
+        view.load(App::Js(Bundle::source(code)));
+    });
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
+    // The square keeps its box: the view over it hears nothing. The
+    // screen leaves its box to nsh: the view over it is pressed.
+    for top in [20.0, 60.0] {
+        cx.simulate_click(
+            gpui::point(gpui::px(x + 20.0), gpui::px(y + top)),
+            gpui::Modifiers::default(),
+        );
+    }
+    wait_for(&view, cx, "none screen");
 }
 
 mod captured_keys {
@@ -2195,6 +2273,85 @@ fn mouse_events_carry_the_position_button_and_modifiers(cx: &mut TestAppContext)
         cx,
         "enter 20 15 in 30 25 null false | move 40 20 in 50 30 null false | leave 110 20 in 120 30 null false",
     );
+}
+
+/// A row of 40 × 20 boxes from the window's corner, one per CSS cursor
+/// keyword (#4535), over a focused field that shows `ready`.
+const CURSORS: &str = r#"
+import { mount, View } from "nsh";
+import { Input } from "nsh/base";
+
+const cursors = [
+  "default", "pointer", "text", "crosshair", "not-allowed", "col-resize", "row-resize",
+  "n-resize", "e-resize", "s-resize", "w-resize", "ns-resize", "ew-resize",
+  "ne-resize", "nw-resize", "se-resize", "sw-resize", "nesw-resize", "nwse-resize",
+];
+
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ flexDirection: "row", height: 20 }}>
+        {cursors.map((c) => <View style={{ width: 40, height: 20, cursor: c as any }} />)}
+      </View>
+      <Input autoFocus value="ready" style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// The cursor GPUI shows where the mouse is: each box's own, as GPUI's
+/// cursor styles (the shapes the platforms draw for them), and the arrow
+/// past the boxes.
+fn the_cursor_follows_the_view_under_the_mouse(cx: &mut TestAppContext) {
+    use gpui::CursorStyle as S;
+    let code = nsh_bundler::compile_module("App.tsx", CURSORS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "ready");
+    let id = cx.update(|window, _| window.window_handle().window_id().as_u64());
+    let mut cursor_at = |x: f32, y: f32| -> Option<S> {
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(x), gpui::px(y)),
+            None,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        let state = std::ops::DerefMut::deref_mut(cx).update(|cx: &mut GpuiApp| cx.debug_state());
+        let window = state["windows"]
+            .as_array()
+            .and_then(|w| w.iter().find(|w| w["id"].as_u64() == Some(id)))
+            .expect("the window's state");
+        serde_json::from_value(window["cursor_style"].clone()).unwrap()
+    };
+    let expected = [
+        S::Arrow,
+        S::PointingHand,
+        S::IBeam,
+        S::Crosshair,
+        S::OperationNotAllowed,
+        S::ResizeColumn,
+        S::ResizeRow,
+        S::ResizeUp,
+        S::ResizeRight,
+        S::ResizeDown,
+        S::ResizeLeft,
+        S::ResizeUpDown,
+        S::ResizeLeftRight,
+        // GPUI has no single-arrow diagonal cursors.
+        S::ResizeUpRightDownLeft,
+        S::ResizeUpLeftDownRight,
+        S::ResizeUpLeftDownRight,
+        S::ResizeUpRightDownLeft,
+        S::ResizeUpRightDownLeft,
+        S::ResizeUpLeftDownRight,
+    ];
+    let shown: Vec<_> = (0..expected.len())
+        .map(|i| cursor_at(i as f32 * 40.0 + 20.0, 10.0))
+        .collect();
+    assert_eq!(shown, expected.map(Some));
+    assert_eq!(cursor_at(900.0, 10.0), Some(S::Arrow));
 }
 
 /// Pad A at (10, 10), 100 × 40, replaced by pad B in the same place when

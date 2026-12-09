@@ -289,8 +289,9 @@ pub struct ProcessGrants {
     pub env: Vec<String>,
 }
 
-/// Filesystem roots an app may read or write. `${dataDir}` is resolved by
-/// the host to this app's own data directory, never to a JS supplied root.
+/// Filesystem roots an app may read or write. `${dataDir}` and `${cacheDir}`
+/// are resolved by the host to this app's own data and cache directories,
+/// never to a JS supplied root.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct FileGrants {
@@ -308,6 +309,9 @@ pub struct TrustedPaths {
     pub plugin_dir: Option<PathBuf>,
     /// The native user's home directory, when known.
     pub home_dir: Option<PathBuf>,
+    /// This app's cache directory ([`crate::cache_dir`]), when it keeps
+    /// one. `None` (the web, disk caching off) grants nothing.
+    pub cache_dir: Option<PathBuf>,
 }
 impl TrustedPaths {
     /// Expand one manifest root against host anchors. Relative roots are
@@ -318,6 +322,7 @@ impl TrustedPaths {
             ("${dataDir}", Some(data_dir)),
             ("${pluginDir}", self.plugin_dir.as_deref()),
             ("${homeDir}", self.home_dir.as_deref()),
+            ("${cacheDir}", self.cache_dir.as_deref()),
         ] {
             if let Some(tail) = root.strip_prefix(placeholder) {
                 let anchor = anchor
@@ -343,6 +348,52 @@ impl TrustedPaths {
             within(anchor, &path, root)
         }
     }
+}
+
+/// `roots` as the platform reads them: on Windows, whose paths start at a
+/// drive, `"/"` is every local drive (`C:\`, `D:\`, ...; not network
+/// ones), so one manifest grants the whole file system everywhere (#4851).
+/// Each other root is itself.
+pub(crate) fn fs_roots(roots: &[String]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    roots.iter().flat_map(|root| {
+        let drives = if cfg!(windows) && root == "/" {
+            local_drives()
+        } else {
+            Vec::new()
+        };
+        let own = drives
+            .is_empty()
+            .then_some(std::borrow::Cow::Borrowed(root.as_str()));
+        own.into_iter()
+            .chain(drives.into_iter().map(std::borrow::Cow::Owned))
+    })
+}
+
+/// The roots of this machine's local drives (`C:\`, ...): fixed,
+/// removable and optical ones, never a mapped network share.
+#[cfg(windows)]
+fn local_drives() -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM; never DRIVE_REMOTE (4),
+    // DRIVE_RAMDISK is 6.
+    const LOCAL: [u32; 4] = [2, 3, 5, 6];
+    // SAFETY: no arguments; a bit mask of the drive letters in use.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated root path.
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            LOCAL.contains(&kind)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn local_drives() -> Vec<String> {
+    Vec::new()
 }
 
 /// `path` without `.` and `..`, resolved by its text.
@@ -458,12 +509,9 @@ impl MediaFiles {
             }
             let data = data_dir.map(Path::to_path_buf).unwrap_or_default();
             let roots = |grants: &Capabilities| {
-                grants
-                    .fs
-                    .read
-                    .iter()
+                fs_roots(&grants.fs.read)
                     .filter_map(|root| {
-                        let expanded = lexical(&paths.resolve_root(root, &data).ok()?);
+                        let expanded = lexical(&paths.resolve_root(&root, &data).ok()?);
                         let canonical = resolved(&expanded).ok()?;
                         Some((expanded, canonical))
                     })
@@ -814,7 +862,7 @@ pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     let unambiguous = !uri.contains('\\') && !uri.bytes().any(|b| b.is_ascii_control());
     if scheme_of(uri).is_none() && uri.starts_with("//") && unambiguous {
         let resolved = base
-            .and_then(|base| url::Url::parse(base).ok())
+            .and_then(|base| crate::url_host::ParsedUrl::parse(base).ok())
             .and_then(|base| base.join(uri).ok());
         return match resolved {
             Some(url) => grant_advice(url.as_str(), "network"),
@@ -956,7 +1004,7 @@ fn path_as_sent(path: &str) -> Option<String> {
     if dots {
         return None;
     }
-    let url = url::Url::parse(&format!("http://h{path}")).ok()?;
+    let url = crate::url_host::ParsedUrl::parse(&format!("http://h{path}")).ok()?;
     Some(url.path().to_owned())
 }
 
@@ -1044,7 +1092,7 @@ fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
 /// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
 /// `MediaPlayer` opens it through the provider (#4075). Other providers'
 /// `content://` URIs stay refused: they can be another app's files.
-fn is_media_store(uri: &str) -> bool {
+pub(crate) fn is_media_store(uri: &str) -> bool {
     starts_with_ignoring_case(uri, "content://media/")
 }
 
@@ -1915,7 +1963,7 @@ fn validate_path_pattern(path: &str) -> Result<(), String> {
     }) {
         return Err("use ${homeDir} for the native home directory".into());
     }
-    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}"]
+    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}", "${cacheDir}"]
         .into_iter()
         .find(|prefix| path.starts_with(prefix));
     let tail = placeholder.and_then(|prefix| path.strip_prefix(prefix));
@@ -2326,9 +2374,9 @@ impl Access {
         let resolved = resolved_path(&requested).map_err(FileRefusal::Invalid)?;
         let allowed = self.each(|c| {
             let roots = if write { &c.fs.write } else { &c.fs.read };
-            roots.iter().any(|root| {
+            fs_roots(roots).any(|root| {
                 paths
-                    .resolve_root(root, data_dir)
+                    .resolve_root(&root, data_dir)
                     .and_then(|r| resolved_path(&r))
                     .is_ok_and(|root| resolved.starts_with(root))
             })
@@ -2386,9 +2434,8 @@ impl Access {
         }
         match read_url(url) {
             // A URL WHATWG's parser cannot read is none the loaders load.
-            Ok(parts) => {
-                url::Url::parse(url).is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg))
-            }
+            Ok(parts) => crate::url_host::ParsedUrl::parse(url)
+                .is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg)),
             // Whatever host a parser reads, a grant of every host covers it.
             Err(Unread::Ambiguous(scheme)) => {
                 self.each(|c| c.allows_http_anywhere(method, &scheme))
@@ -2401,7 +2448,7 @@ impl Access {
     /// a rule's paths are matched against the path a server is sent, dot
     /// segments, percent-encoded ones too, resolved as that parser resolves
     /// them.
-    fn allows_parsed(&self, method: &str, url: &str, whatwg: &url::Url) -> bool {
+    fn allows_parsed(&self, method: &str, url: &str, whatwg: &crate::url_host::ParsedUrl) -> bool {
         match read_url(url) {
             Ok(parts) => self.allows_parts(method, parts, whatwg),
             Err(Unread::Ambiguous(scheme)) => {
@@ -2413,7 +2460,12 @@ impl Access {
 
     /// Whether the rules grant `parts` with the path WHATWG's parse of the
     /// URL, `whatwg`, sends.
-    fn allows_parts(&self, method: &str, parts: UrlParts<'_>, whatwg: &url::Url) -> bool {
+    fn allows_parts(
+        &self,
+        method: &str,
+        parts: UrlParts<'_>,
+        whatwg: &crate::url_host::ParsedUrl,
+    ) -> bool {
         let parts = UrlParts {
             path: whatwg.path(),
             ..parts
@@ -2428,7 +2480,7 @@ impl Access {
         if url.starts_with("asset:") {
             return Some(Cow::Borrowed(url));
         }
-        let whatwg = url::Url::parse(url).ok()?;
+        let whatwg = crate::url_host::ParsedUrl::parse(url).ok()?;
         self.allows_parsed(method, whatwg.as_str(), &whatwg)
             .then(|| written_or(url, whatwg.into()))
     }
@@ -2505,7 +2557,7 @@ impl Access {
             return (base.is_some() || uri.trim().is_empty()).then_some(Cow::Borrowed(uri));
         }
         // Only a source without a scheme takes the base's.
-        let base = || base.and_then(|b| url::Url::parse(b).ok());
+        let base = || base.and_then(|b| crate::url_host::ParsedUrl::parse(b).ok());
         // Spaces and C0 controls around it, which WHATWG's parser drops,
         // are dropped here too, and the loader gets the serialization, never
         // the source as written. What other parsers read another way (a
@@ -2526,7 +2578,7 @@ impl Access {
                 .then_some(Cow::Borrowed(uri));
         }
         let parsed = match scheme {
-            Some(_) => url::Url::parse(trimmed),
+            Some(_) => crate::url_host::ParsedUrl::parse(trimmed),
             None => base()?.join(trimmed),
         }
         .ok()?;
@@ -2773,7 +2825,7 @@ impl Access {
 /// URL the next hop requests. A base that is no URL leaves the location as
 /// written, which no check grants.
 pub fn resolve_reference(base: &str, location: &str) -> String {
-    match url::Url::parse(base).and_then(|base| base.join(location)) {
+    match crate::url_host::ParsedUrl::parse(base).and_then(|base| base.join(location)) {
         Ok(url) => url.into(),
         Err(_) => location.to_owned(),
     }
@@ -2783,17 +2835,44 @@ pub fn resolve_reference(base: &str, location: &str) -> String {
 /// a scheme's default port included), as WHATWG's parser reads them. A URL
 /// it cannot read, or one with an opaque origin, shares none.
 pub fn is_same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => {
-            let origin = a.origin();
-            origin.is_tuple() && origin == b.origin()
-        }
+    match (
+        crate::url_host::ParsedUrl::parse(a),
+        crate::url_host::ParsedUrl::parse(b),
+    ) {
+        (Ok(a), Ok(b)) => a.same_origin(&b),
         _ => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slash_is_every_local_drive_on_windows() {
+        use std::path::Path;
+
+        use super::{TrustedPaths, inside};
+        let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
+        let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
+        if cfg!(windows) {
+            assert!(got.iter().any(|r| r == "C:\\"), "{got:?}");
+            assert!(!got.iter().any(|r| r == "/"), "{got:?}");
+            let paths = TrustedPaths::default();
+            let read = |file: &str| {
+                got.iter().any(|root| {
+                    paths
+                        .resolve_root(root, Path::new("C:\\data"))
+                        .is_ok_and(|r| inside(Path::new(file), &r).is_some())
+                })
+            };
+            assert!(read("C:\\Windows\\win.ini"));
+            assert!(read("c:\\users\\a\\f.txt"));
+            assert!(!read("\\\\srv\\share\\f"));
+        } else {
+            assert_eq!(got, roots);
+        }
+        assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
@@ -2842,6 +2921,7 @@ mod tests {
         let paths = super::TrustedPaths {
             plugin_dir: Some(app.clone()),
             home_dir: None,
+            cache_dir: None,
         };
         let root = paths.resolve_root("${pluginDir}/a//b/", &app).unwrap();
         assert_eq!(root, app.join("a").join("b"));
@@ -3027,14 +3107,20 @@ mod tests {
         let anchors = TrustedPaths {
             plugin_dir: Some(root.clone()),
             home_dir: Some(root.join("native-home")),
+            cache_dir: Some(root.join("native-cache")),
         };
         let access = Access {
             declared: caps(
-                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content"]}}"#,
+                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content","${cacheDir}/thumbs"]}}"#,
             ),
             granted: None,
         };
-        for path in ["assets/file", "native-home/settings/file", "content/file"] {
+        for path in [
+            "assets/file",
+            "native-home/settings/file",
+            "content/file",
+            "native-cache/thumbs/file",
+        ] {
             assert!(
                 access
                     .authorize_file_with_paths(&root.join(path), &root, &anchors, false)
@@ -3054,6 +3140,12 @@ mod tests {
         assert!(
             TrustedPaths::default()
                 .resolve_root("${homeDir}/settings", &root)
+                .is_err()
+        );
+        // No cache directory (the web, disk caching off): nothing granted.
+        assert!(
+            TrustedPaths::default()
+                .resolve_root("${cacheDir}/thumbs", &root)
                 .is_err()
         );
         assert!(

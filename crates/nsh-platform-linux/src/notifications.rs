@@ -33,8 +33,7 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 
-use crate::image::AssetBase;
-use crate::surface::Surface;
+use crate::{image::AssetBase, surface::Surface};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";

@@ -343,7 +343,7 @@ pub enum CloseRequest {
 ///             view
 ///         })
 ///     })
-///     .unwrap();
+///     .detach();
 /// });
 /// ```
 pub struct AppView {
@@ -1064,13 +1064,15 @@ fn initial_environment() -> Environment {
 }
 
 /// Opens a window showing `source` in an [`AppView`] (in a running GPUI
-/// app).
+/// app). As GPUI's `App::open_window`, the window opens as the returned
+/// task runs: await it for the handle, or detach it (dropping it before it
+/// ran opens no window).
 pub fn open_app_window(
     source: AppSource,
     options: AppOptions,
     cx: &mut GpuiApp,
-) -> anyhow::Result<gpui::WindowHandle<AppView>> {
-    open(source, options, cx).map(|(handle, _)| handle)
+) -> gpui::Task<anyhow::Result<gpui::WindowHandle<AppView>>> {
+    open(source, options, cx).0
 }
 
 /// [`open_app_window`], and whether the window shows as it opens.
@@ -1078,7 +1080,10 @@ fn open(
     source: AppSource,
     mut options: AppOptions,
     cx: &mut GpuiApp,
-) -> anyhow::Result<(gpui::WindowHandle<AppView>, bool)> {
+) -> (
+    gpui::Task<anyhow::Result<gpui::WindowHandle<AppView>>>,
+    bool,
+) {
     // A standalone launch keeps the implicit desktop window.
     options.inline_root = false;
     // nsh.json `window` (a JS bundle's or a Rust root's), read before the
@@ -1140,7 +1145,7 @@ fn open(
         }
         _ => None,
     };
-    let handle = cx.open_window(window_options, move |window, cx| {
+    let opening = cx.open_window(window_options, move |window, cx| {
         let view: Entity<AppView> = cx.new(|cx| AppView::new(options, window, cx));
         view.read(cx).own_window(window, cx);
         crate::chrome::refresh_native_menu_later(view.read(cx).surface());
@@ -1166,8 +1171,8 @@ fn open(
             crate::window::observe_main(view.read(cx).surface(), window, cx);
         }
         view
-    })?;
-    Ok((handle, shown))
+    });
+    (opening, shown)
 }
 
 /// GPUI shows a window as it opens on Linux (X11, Wayland), whatever
@@ -1330,25 +1335,30 @@ pub fn run_app(source: AppSource, options: AppOptions) -> std::process::ExitCode
             crate::window::run_in_background(cx);
         }
         crate::window::place_windows(options.display, options.keep_size, cx);
-        match open(source, options, cx) {
-            Ok((handle, shown)) => {
-                #[cfg(target_os = "macos")]
-                reopen.set(Some(handle));
-                if shown && background {
-                    // Give it the keyboard without activating the app.
-                    let _ = handle.update(cx, |_, window, cx| {
-                        crate::window::show_window(window, true, cx)
-                    });
-                } else if shown {
-                    cx.activate(true);
+        let (opening, shown) = open(source, options, cx);
+        cx.spawn(async move |cx| {
+            let opened = opening.await;
+            cx.update(|cx| match opened {
+                Ok(handle) => {
+                    #[cfg(target_os = "macos")]
+                    reopen.set(Some(handle));
+                    if shown && background {
+                        // Give it the keyboard without activating the app.
+                        let _ = handle.update(cx, |_, window, cx| {
+                            crate::window::show_window(window, true, cx)
+                        });
+                    } else if shown {
+                        cx.activate(true);
+                    }
                 }
-            }
-            Err(err) => {
-                log::error!("cannot open a window: {err}");
-                ok.set(false);
-                cx.quit();
-            }
-        }
+                Err(err) => {
+                    log::error!("cannot open a window: {err}");
+                    ok.set(false);
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
     if result.get() {
         std::process::ExitCode::SUCCESS

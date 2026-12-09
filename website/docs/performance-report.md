@@ -374,15 +374,15 @@ individual samples, selected file mappings and excluded experiments.
 A hello world app made by `nsh init` with each template, and two apps people use, as `nsh package --target linux`
 builds them for x86_64. The runner is the app's one executable; the archive is the `.tar.gz` it ships as. The hello
 worlds are built with link-time optimization and stripped (`CARGO_PROFILE_RELEASE_LTO=fat`,
-`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, `CARGO_PROFILE_RELEASE_STRIP=true`):
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, `CARGO_PROFILE_RELEASE_STRIP=true`), measured on 2026-12-07 at main `968b7abd7`:
 
 <div class="data-table">
 
 | App | Written in | Runner | Archive |
 |---|---|---|---|
-| Hello world (`--template rust`) | Rust | 21.5 MB | 9.7 MB |
-| Hello world (`--template ts`) | TSX, on QuickJS | 25.7 MB | 11.6 MB |
-| Hello world (`--template mixed`) | TSX and a Rust crate | 25.8 MB | 11.7 MB |
+| Hello world (`--template rust`) | Rust | 24.3 MB | 11.1 MB |
+| Hello world (`--template ts`) | TSX, on QuickJS | 23.1 MB | 10.8 MB |
+| Hello world (`--template mixed`) | TSX and a Rust crate | 43.6 MB | 19.7 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 20.9 MB stripped | 9.7 MB |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 22.3 MB | 9.8 MB |
 
@@ -426,8 +426,17 @@ FPS columns show the locked display's rate, not what NSH can draw.
 Stocks is slower than before. On the MacBook Pro it drew all 120 frames a second at a p95 of 2.7–3.7 ms and 33–36%
 CPU; here it draws 36–38 of the display's 52, its main thread spends 8.0–8.7 ms a frame in ticks (2.5 ms of them
 replaying the canvases) and the GPU column reads 0%. The gallery's first page, which shows the same kind of live data,
-reads the same (31–33 frames a second, a p95 of 14.9–15.8 ms, 53–54% CPU). Whether the cause is 0.8.1 or the locked
-screen of this machine is not known yet; the numbers have to be read again on the MacBook Pro.
+reads the same (31–33 frames a second, a p95 of 14.9–15.8 ms, 53–54% CPU).
+
+Read again on the MacBook Pro (Apple M3, its 120 Hz display awake and unlocked, released 0.8.1 and the `v0.8.1`
+gallery), Stocks draws 116–119 of 120 frames a second at a p95 of 6.7–6.8 ms, 2% of the frames over one refresh, and
+67–71% CPU, the main thread spending 2.9 ms a frame in ticks; Canvas draws 111–119 at 3.8–5.0 ms and 12–17%,
+Animations 119 at 1.0–2.8 ms and 14–18%. The 36–38 frames on the Mac mini most likely came from its locked screen. The same machine ran released 0.8.0
+(whose gallery has the same Stocks page) in turns with 0.8.1: in the quieter rounds 0.8.0 read 6.8–6.9 ms at 67–73% and
+0.8.1 9.0 ms at 73%, against 6.7–6.8 ms for 0.8.1's first run above, and in the busier rounds both read 8.3–36 ms. The
+machine was busy with other work while it measured (a load of 10–16 on 8 cores, more than 100 in the last rounds), so
+these differences are within its noise and no clear regression of 0.8.1 shows; the numbers are upper bounds. Why Stocks
+takes about twice the time and CPU of the earlier MacBook Pro numbers has to be read on an idle machine.
 
 ### Every page
 
@@ -531,13 +540,14 @@ page drew no frame the test could read while it scrolled (404 s at 25–41% CPU)
 
 At rest, 3 s after start, release runtime. *Footprint* is the memory macOS charges the process (what Activity Monitor
 shows); *resident* adds the pages of the system's shared libraries. The TSX counter and the AppKit window were
-measured again with 0.8.1 on the Mac mini; the Rust app was not:
+measured again with 0.8.1 on the Mac mini, the Rust app on 2026-12-07 (0.8.1 from crates.io, `cargo build --release`,
+the footprint read by `top`):
 
 <div class="data-table">
 
 | App | Window | Footprint | Resident (RSS) |
 |---|---|---|---|
-| Rust app (`nsh init --template rust`), before 0.8.1 | 1200 × 800 | ~19 MB | ~86 MB |
+| Rust app (`nsh init --template rust`) | 480 × 640 | ~22 MB | ~100 MB |
 | TSX counter (`examples/counter`) | its own | ~26.5 MB | ~108 MB |
 | AppKit window with one label, for reference | 480 × 640 | ~18.8 MB | ~80 MB |
 
@@ -552,16 +562,21 @@ images, bounded at 128 MB; documents) and the frameworks it loads on first use (
 
 The hello world apps made by `nsh init` with each template, as `nsh package --target macos` builds them for Apple
 silicon (arm64), with link-time optimization and stripped as on Linux, and the two apps above as they ship for Apple
-silicon. The executable is the runner inside the `.app`; the zip is the `.app` compressed (`ditto -c -k`). These
-sizes were not measured again with 0.8.1:
+silicon. The executable is the runner inside the `.app`; the zip is the `.app` compressed (`ditto -c -k`). The templates
+were measured with the nightly of 2026-12-05 (`2e42bb9`), which has the size work 0.8.1 lacks part of (#3856, #3857,
+#4193). The Rust template is measured with the `Cargo.toml` #4846 generates: it names only the `svg` feature of
+`nsh-platform-macos`, and the packaged runner adds only the features the app's code uses. Before #4846 the template
+turned on every feature (editor, rich editor, plot, terminal, math, highlighting, shader, ...) and its executable was
+19.0 MB (9.1 MB zipped), larger than the TSX template's. The mixed template is measured with #4848 on main of
+2026-12-07 (`4e7cd3f`): its runner keeps only the `nsh/base` components the bundle imports, as a TSX app's does.
 
 <div class="data-table">
 
 | App | Written in | Executable | Zipped `.app` |
 |---|---|---|---|
-| Hello world (`--template rust`) | Rust | 12.4 MB | 6.0 MB |
-| Hello world (`--template ts`) | TSX, on QuickJS | 19.8 MB | 9.5 MB |
-| Hello world (`--template mixed`) | TSX and a Rust crate | 19.8 MB | 9.5 MB |
+| Hello world (`--template rust`) | Rust | 13.8 MB | 6.6 MB |
+| Hello world (`--template ts`) | TSX, on QuickJS | 17.6 MB | 8.6 MB |
+| Hello world (`--template mixed`) | TSX and a Rust crate | 18.2 MB | 8.8 MB |
 | [sysmon](https://github.com/huacnlee/sysmon) 0.1.3 | Rust | 21.6 MB | 8.4 MB (its release's `.tar.gz`) |
 | [Omasend](https://github.com/huacnlee/omasend) 0.2.0 | Rust | 18.4 MB | 9.7 MB (its release's `.tar.gz`) |
 
@@ -680,8 +695,8 @@ the zip is the `.zip` written beside its directory:
 
 | App | Written in | Executable | Zip |
 |---|---|---|---|
-| Hello world (`--template rust`) | Rust | 25.3 MB | 10.7 MB |
-| Hello world (`--template ts`) | TSX, on QuickJS | 28.6 MB | 12.4 MB |
+| Hello world (`--template rust`) | Rust | 27.4 MB | 11.7 MB |
+| Hello world (`--template ts`) | TSX, on QuickJS | 25.3 MB | 10.9 MB |
 | Hello world (`--template mixed`) | TSX and a Rust crate | 26.3 MB | 11.5 MB |
 
 </div>
@@ -701,47 +716,105 @@ What makes these numbers:
 
 ## iOS (UIKit)
 
-Measured before 0.8.1, not yet measured again with it. Measured in the iOS simulator (an iPhone 18 Pro Max, on the MacBook Pro above), release builds, with the same tour
-(`perf.py --target ios`: `nsh test --target ios --fps`, a finger's touches as UIKit gets them). The simulator presents
+Measured with NSH 0.8.1 (the released `nsh`, its prebuilt iOS runtime `nsh-ios-macos-arm64` and the `v0.8.1` gallery)
+in the iOS simulator (an iPhone 18 Pro, iOS 27.0, on the MacBook Pro above), with the same tour (`perf.py --target ios`:
+`nsh test --target ios --fps`, a finger's touches as UIKit gets them), in parts that each open the gallery anew. The
+`v0.8.1` `perf.py` asks for a window size, which `--target ios` refuses, so the runs left it out. The simulator presents
 at 60 Hz; on an iPhone with a ProMotion screen NSH's display links run at the screen's 120 Hz (apps that `nsh package`
 builds and the development host ask for it with `CADisableMinimumFrameDurationOnPhone`). The phases are *tick* (native
 animations), *drain* (applying the engine's batches) and *scroll* (what follows a scroll view: lists, sticky cells,
-bound values).
+bound values). The Mac was busy with other work while it measured (other simulators and builds, a load of 30 to more
+than 250 on its 8 cores), so the CPU and frame times are upper bounds.
 
 <div class="data-table">
 
-| Page | Frames come from | FPS | Frame p95 | CPU |
-|---|---|---|---|---|
-| Home, scrolling | Scroll | 60 | 0.1 ms | 6% |
-| Stocks | Live data, native loops | 60 | 0.3 ms | 22% |
-| Stocks, scrolling | Live data, scroll | 60 | 0.3 ms | 25% |
-| Photos, scrolling | Scroll | 60 | 1.2 ms | 6% |
-| Lists, scrolling | Scroll | 60 | 1.1 ms | 8% |
-| Scrolling, scrolling | Scroll | 60 | 0.1 ms | 7% |
-| Navigation, scrolling | Scroll | 60 | 0.2 ms | 7% |
-| Form, scrolling | Scroll | 60 | 0.3 ms | 7% |
-| Gestures | Springs, a pulsing ring | 60 | 0.3 ms | 3% |
-| Animations | Native loops | 60 | 0.7 ms | 6% |
-| Canvas | Native loops | 60 | 0.4 ms | 16% |
-| Styles | A swaying transform | 60 | 0.4 ms | 4% |
-| Tailwind, scrolling | Scroll | 60 | 0.2 ms | 7% |
-| Text, scrolling | Scroll | 60 | 0.1 ms | 7% |
-| Text View, scrolling | Scroll | 60 | 0.1 ms | 6% |
-| Images, scrolling | Scroll | 60 | 0.1 ms | 5% |
-| Components, scrolling | Scroll | 60 | 0.2 ms | 6% |
-| Overlays, scrolling | Scroll | 60 | 0.1 ms | 6% |
-| Menus, scrolling | Scroll | 60 | 0.2 ms | 7% |
-| Controls, scrolling | Scroll, transitions | 60 | 0.2 ms | 5% |
-| Web and video, scrolling | Scroll | 60 | 0.1 ms | 8% |
-| System | `requestAnimationFrame`, timers | 60 | 0.3 ms | 4% |
-| Standard APIs, scrolling | Scroll | 60 | 0.1 ms | 7% |
-| Storage, scrolling | Scroll | 60 | 0.1 ms | 8% |
+| Page | Frames come from | FPS | Frame p95 | Over one refresh | CPU |
+|---|---|---|---|---|---|
+| Home, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Text, scrolling | Scroll | 60 | 0.1 ms | 0% | 5% |
+| Image, scrolling | Scroll | 60 | 0.2 ms | 0% | 8% |
+| Scroll, scrolling | Scroll | 60 | 0.1 ms | 1% | 6% |
+| List, scrolling | Scroll | 60 | 1.2 ms | 0% | 10% |
+| Canvas | Moves at rest | 60 | 0.3 ms | 0% | 11% |
+| Canvas, scrolling | Scroll | 60 | 0.3 ms | 0% | 14% |
+| Shader | Moves at rest | 60 | 0.2 ms | 0% | 13% |
+| Shader, scrolling | Scroll | 60 | 0.2 ms | 0% | 8% |
+| WebView, scrolling | Scroll | 60 | 0.2 ms | 1% | 8% |
+| Video, scrolling | Scroll | 60 | 0.1 ms | 1% | 8% |
+| Accordion, scrolling | Scroll | 60 | 0.2 ms | 0% | 8% |
+| Avatar, scrolling | Scroll | 60 | 0.3 ms | 0% | 9% |
+| Button, scrolling | Scroll | 60 | 0.3 ms | 0% | 8% |
+| Carousel | Moves at rest | 60 | 0.4 ms | 1% | 3% |
+| Carousel, scrolling | Scroll | 60 | 0.3 ms | 0% | 8% |
+| Checkbox, scrolling | Scroll | 60 | 0.4 ms | 0% | 9% |
+| Collapsible, scrolling | Scroll | 60 | 0.1 ms | 0% | 9% |
+| Combobox, scrolling | Scroll | 60 | 0.4 ms | 1% | 11% |
+| DataTable | Moves at rest | 30 | 0.2 ms | 0% | 20% |
+| DataTable, scrolling | Scroll | 30 | 0.2 ms | 0% | 20% |
+| DatePicker, scrolling | Scroll | 60 | 0.2 ms | 0% | 6% |
+| DiffView, scrolling | Scroll | 60 | 0.1 ms | 1% | 8% |
+| Dock, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Editor, scrolling | Scroll | 60 | 0.2 ms | 1% | 12% |
+| EmojiPicker, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
+| HoverCard, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Input, scrolling | Scroll | 60 | 0.5 ms | 0% | 11% |
+| Link, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Menu, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| NavStack, scrolling | Scroll | 60 | 0.2 ms | 0% | 11% |
+| NumberInput, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
+| OtpInput, scrolling | Scroll | 60 | 0.2 ms | 0% | 12% |
+| Pagination, scrolling | Scroll | 60 | 0.3 ms | 0% | 9% |
+| Plot, scrolling | Scroll | 60 | 0.7 ms | 0% | 19% |
+| Popover, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
+| Progress | Moves at rest | 60 | 0.4 ms | 0% | 5% |
+| Progress, scrolling | Scroll | 60 | 0.3 ms | 0% | 7% |
+| Radio, scrolling | Scroll | 60 | 0.3 ms | 0% | 6% |
+| RichEditor, scrolling | Scroll | 60 | 0.1 ms | 2% | 9% |
+| Select, scrolling | Scroll | 60 | 0.2 ms | 0% | 7% |
+| Sheet, scrolling | Scroll | 60 | 0.3 ms | 0% | 11% |
+| Slider, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
+| SplitView, scrolling | Scroll | 60 | 0.2 ms | 1% | 11% |
+| Switch, scrolling | Scroll | 60 | 0.2 ms | 0% | 7% |
+| Tabs, scrolling | Scroll | 60 | 0.1 ms | 0% | 6% |
+| Terminal, scrolling | Scroll | 60 | 0.1 ms | 1% | 7% |
+| TextView, scrolling | Scroll | 60 | 0.1 ms | 0% | 6% |
+| Toast, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
+| Toggle, scrolling | Scroll | 60 | 0.3 ms | 0% | 10% |
+| Toolbar, scrolling | Scroll | 60 | 0.2 ms | 0% | 11% |
+| Tooltip, scrolling | Scroll | 60 | 0.2 ms | 0% | 7% |
+| Standard APIs, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Sound, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| URL scheme, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Windows, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Tray, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Global shortcut, scrolling | Scroll | 60 | 0.1 ms | 0% | 8% |
+| Tree, scrolling | Scroll | 60 | 0.2 ms | 0% | 9% |
+| Stocks | Moves at rest | 60 | 0.3 ms | 0% | 21% |
+| Stocks, scrolling | Scroll | 60 | 0.3 ms | 0% | 22% |
+| Photos, scrolling | Scroll | 60 | 0.8 ms | 2% | 5% |
+| Block editor, scrolling | Scroll | 60 | 0.2 ms | 0% | 10% |
+| Styles | Moves at rest | 60 | 0.2 ms | 1% | 3% |
+| Styles, scrolling | Scroll | 60 | 0.5 ms | 0% | 8% |
+| Tailwind, scrolling | Scroll | 60 | 0.3 ms | 0% | 9% |
+| Patterns, scrolling | Scroll | 60 | 0.3 ms | 1% | 5% |
+| Animations | Moves at rest | 60 | 0.6 ms | 0% | 5% |
+| Animations, scrolling | Scroll | 60 | 0.6 ms | 0% | 9% |
+| Gestures | Moves at rest | 60 | 0.2 ms | 0% | 2% |
+| Gestures, scrolling | Scroll | 60 | 0.3 ms | 0% | 8% |
+| Collapsing header, scrolling | Scroll | 60 | 1.6 ms | 0% | 10% |
+| System | Moves at rest | 60 | 0.2 ms | 0% | 4% |
+| System, scrolling | Scroll | 60 | 0.2 ms | 0% | 5% |
+| Storage, scrolling | Scroll | 60 | 0.2 ms | 1% | 8% |
+| Updater, scrolling | Scroll | 60 | 0.1 ms | 0% | 10% |
 
 </div>
 
-*FPS* is the rate while something moves, as above: at the simulator's 60, every frame comes one refresh after the
-last. Every page with nothing moving draws no frame and uses 1–2% CPU at rest. The process holds 40 MB on the
-gallery's home page and ~180 MB after the whole tour (images cached on purpose, the Text View page's documents).
+*FPS* is the rate while something moves, as above (one frame per median gap between drawn frames): at the simulator's
+60, every frame comes one refresh after the last. A page with nothing moving draws no frame and uses 1–2% CPU at rest;
+its row is left out. The Command page is not in the tour (`label:Command` matches two views) and the phone's index has
+no Keyboard page. The tour ran in five parts, each opening the gallery anew (Tree to Notifications, Text to Input, Link to SplitView, Switch to TextView, Toast to Global shortcut); a part ended when the simulator's development host dropped its connection, and the next one went on from the page after. The local `perf.py` steps back to the index after launch and scrolls the index until a page's row shows before pressing it. The Notifications page has no scrolling reading: the host stopped taking steps while it scrolled. The process holds 90–96 MB on the gallery's home page; it grows to 229 MB over the 24 pages of
+the part from Text to Input (images cached on purpose, the editors' documents). DataTable draws 30 frames a second: its frames follow its
+29–30 commits a second.
 
 On an iPhone 17 Pro (ProMotion, 120 Hz), with the development host and one demo on the screen, the animated pages
 draw every refresh:

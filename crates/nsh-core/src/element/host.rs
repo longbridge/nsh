@@ -204,18 +204,6 @@ host_element! {
     Dialog
 }
 
-/// The old name of [`NavStack`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
-pub type Stack = NavStack;
-
-/// The old name of [`NavPage`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
-pub type Screen = NavPage;
-
-/// The old name of [`Dialog`].
-#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
-pub type Modal = Dialog;
-
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
     /// of `nsh/ios`), made by [`input_accessory_view`]: its children are its
@@ -598,6 +586,14 @@ impl ShaderView {
             listener.into_listener(),
             events::shader_error,
         )
+    }
+
+    /// The first frame for the current source was drawn (a `shader()`
+    /// fill or a `shader_effect()`). Called once per source; uniform
+    /// changes do not repeat it, and a refused pipeline ([`Self::on_error`])
+    /// never reports it.
+    pub fn on_ready<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.listen(EventKind::Ready, listener.into_listener(), events::unit)
     }
 
     /// The program that draws its box, compiled once with
@@ -1475,6 +1471,24 @@ impl Overlay {
     #[doc(hidden)]
     pub fn stays_open_on_press_outside(self, stays: impl IntoReactive<bool>) -> Self {
         self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
+    }
+
+    /// Internal (components): while `closing` (a popup on its way out),
+    /// [`Self::on_cancel`] hears no Escape or back and
+    /// [`Self::on_press_outside`] hears no presses outside: they go to
+    /// what is under it, as if it were gone.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
+    }
+
+    /// Internal (components): [`Self::on_cancel`] hears Escape but not the
+    /// back button or VoiceOver's escape gesture (a toast stack, which the
+    /// app shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    pub fn escape_only(self, escape_only: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(escape_only, |e| Prop::Overlay(OverlayProp::EscapeOnly(e)))
     }
 
     /// Escape or the Android back button, while it is the top overlay

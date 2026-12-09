@@ -10,7 +10,8 @@
 //! view shows it ([`Want`]: the size bucket covering its box in device
 //! pixels, never above its natural size), with the `image` crate when it
 //! shrinks and GDK's own PNG / JPEG / TIFF loaders otherwise (GIF and WebP
-//! with the `image` crate); a view that grows past its bucket loads the
+//! with the `image` crate; WebP with the feature `webp`: without it only
+//! GDK reads one); a view that grows past its bucket loads the
 //! next one. A texture's GPU copy lives as long as the texture: GSK drops
 //! it when the last reference (the cache's, the views') goes. SVG images
 //! (sniffed from their bytes) are drawn by [`nsh_core::svg`] at the
@@ -254,8 +255,8 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
 
 /// Decodes an encoded image at `target` (any thread): SVG with the shared
 /// rasterizer, GIF and WebP with the `image` crate (every frame of
-/// animations), an image that shrinks with the `image` crate, others with
-/// GDK's loaders first.
+/// animations; WebP with the feature `webp`), an image that shrinks with
+/// the `image` crate, others with GDK's loaders first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     if nsh_core::svg::sniff(bytes) {
         return decode_svg(bytes, target.longest);
@@ -286,6 +287,15 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         Ok(texture) => return Ok(Picture::still(texture)),
         Err(e) => e,
     };
+    // Without `webp` a WebP is GDK's alone, and this system has no loader
+    // for it.
+    #[cfg(not(feature = "webp"))]
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Err(format!(
+            "{gdk_error}; WebP images need the Linux runtime's feature `webp`, which it was \
+             built without, or a gdk-pixbuf loader of WebP in the system"
+        ));
+    }
     let image = image::load_from_memory(bytes).map_err(|e| format!("{gdk_error}; {e}"))?;
     Ok(Picture::still(texture(image.into_rgba8())))
 }
@@ -766,7 +776,7 @@ fn step(view: &NshView, serial: u64) {
 
 /// Sets up an image view.
 pub(crate) fn create(view: &NshView) {
-    view.state_mut().image = Some(ImageState::default());
+    view.state_mut().image = Some(Box::default());
 }
 
 /// The size `view` shows its image at: its box in device pixels, fitted by
@@ -794,7 +804,7 @@ pub(crate) fn set(
 ) {
     {
         let mut s = view.state_mut();
-        let image = s.image.get_or_insert_with(ImageState::default);
+        let image = s.image.get_or_insert_with(Box::default);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
         image.mode = mode;
@@ -1367,8 +1377,10 @@ mod tests {
     }
 
     fn deferred_source_change_and_placeholder_epoch_races_inner() {
-        use nsh_core::image::{Budget, MemoryCache};
-        use nsh_core::{MountItem, ViewKind};
+        use nsh_core::{
+            MountItem, ViewKind,
+            image::{Budget, MemoryCache},
+        };
 
         let surface = crate::gtk_test::surface();
         crate::gtk_test::apply(
@@ -1774,12 +1786,31 @@ mod tests {
             ("bounce.gif", image::ImageFormat::Gif),
             ("spinner.webp", image::ImageFormat::WebP),
         ] {
+            // A WebP animates only with its decoder (the feature `webp`).
+            if format == image::ImageFormat::WebP && cfg!(not(feature = "webp")) {
+                continue;
+            }
             let bytes = std::fs::read(dir.join(name)).unwrap();
             assert_eq!(animation::format(&bytes), Some(format));
             let picture = animation(&bytes, format, 0).unwrap().unwrap();
             let animation = picture.animation.expect(name);
             assert!(animation.len() > 1, "{name}");
             assert!(animation.delays.iter().all(|&d| d >= 20));
+        }
+    }
+
+    // Without `webp` a WebP is GDK's: one frame where the system has a
+    // gdk-pixbuf loader for it, else a failure naming the feature.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn a_webp_is_left_to_gdk_without_the_feature() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/spinner.webp");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(animation::format(&bytes), None);
+        match decoded(&bytes, 0) {
+            Ok(picture) => assert!(picture.animation.is_none()),
+            Err(e) => assert!(e.contains("feature `webp`"), "{e}"),
         }
     }
 

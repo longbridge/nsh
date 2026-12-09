@@ -12,6 +12,7 @@ pub use crate::element::{
     Align,
     Animated,
     AnimatedNode,
+    AnimatedRef,
     AnimatedValue,
     Animation,
     AnimationOutput,
@@ -270,8 +271,6 @@ pub use crate::element::{
     AudioFailure, AudioPlayer, PlayerState, Sound, SoundSource, audio_available, audio_player,
     load_sound,
 };
-#[allow(deprecated)]
-pub use crate::element::{Modal, Screen, Stack};
 #[allow(deprecated)]
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::element::{background, blocking};
