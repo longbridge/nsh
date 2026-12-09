@@ -518,7 +518,7 @@ fn resolve_number_inner(
     let Some(value) = vars.get(name) else {
         return Ok(base.number(name));
     };
-    if name.starts_with("font-") {
+    if is_font_family_name(name) {
         return Ok(None);
     }
     if !seen.insert(name.to_owned()) {
@@ -805,6 +805,13 @@ impl<'a> NumberParser<'a> {
     }
 }
 
+/// Whether a theme file's `name` is a font family: a `font-*` name, as
+/// Tailwind 4's `--font-*` variables, but for `font-weight-*`, which are
+/// numbers there (`--font-weight-medium: 500`) and here.
+fn is_font_family_name(name: &str) -> bool {
+    name.starts_with("font-") && !name.starts_with("font-weight-")
+}
+
 /// The family of a CSS `font-family` list that the platform draws with:
 /// its first, unquoted (`None`: a generic family, the system's font).
 fn font_family(value: &str) -> Option<&str> {
@@ -933,7 +940,7 @@ fn apply_css_vars(
     names.sort();
     names.dedup();
     for name in names {
-        if name.starts_with("font-") {
+        if is_font_family_name(name) {
             if let Some(family) = dark_vars.get(name).and_then(|v| font_family(v)) {
                 tokens.set_font(name, family);
             }
@@ -1110,7 +1117,7 @@ impl ColorResolver<'_> {
                 .color(name)
                 .map(|c| if self.dark { c.dark } else { c.light }));
         };
-        if name.starts_with("font-")
+        if is_font_family_name(name)
             || value
                 .trim_start()
                 .get(..5)
@@ -1613,6 +1620,27 @@ mod tests {
                 "`from-tracking`: var(--letter-spacing, #ff0000) is no color or number",
             ]
         );
+    }
+
+    /// `font-weight-*` are numbers, as Tailwind 4's `--font-weight-*` are,
+    /// which `var()` and `calc()` name; the other `font-*` stay families.
+    #[test]
+    fn font_weights_are_numbers() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": { "theme": {
+                "font-sans": "Inter, sans-serif",
+                "font-weight-medium": "500",
+                "font-weight-strong": "calc(var(--font-weight-medium) + 100)",
+                "label-font-weight": "var(--font-weight-medium)"
+            } } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(theme.number("font-weight-medium"), Some(500.0));
+        assert_eq!(theme.number("font-weight-strong"), Some(600.0));
+        assert_eq!(theme.number("label-font-weight"), Some(500.0));
+        assert_eq!(theme.font("font-weight-medium"), None);
+        assert_eq!(theme.font("font-sans").as_deref(), Some("Inter"));
     }
 
     #[test]
