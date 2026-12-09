@@ -104,6 +104,8 @@ import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
+import BaseForm from "./base-form";
+import BaseSheetNonModal from "./base-sheet-non-modal";
 import BaseMenuPresentation from "./base-menu-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
@@ -207,6 +209,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-set-theme": BaseSetTheme,
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
+  "base-form": BaseForm,
+  "base-sheet-non-modal": BaseSheetNonModal,
   "base-menu-presentation": BaseMenuPresentation,
 };
 const shown = signal("");

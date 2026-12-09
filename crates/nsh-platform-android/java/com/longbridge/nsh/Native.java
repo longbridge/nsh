@@ -107,6 +107,7 @@ final class Native {
     static final int BACK_PROGRESS = 95;
     static final int FLOATING_CURSOR = 96;
     static final int READY = 97;
+    static final int PREFETCH = 98;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

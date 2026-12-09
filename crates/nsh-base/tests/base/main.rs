@@ -27,6 +27,7 @@ mod editor_languages;
 #[cfg(feature = "emoji-picker")]
 mod emoji_picker;
 mod focus_within;
+mod form;
 mod hover_card;
 mod link;
 mod menu;

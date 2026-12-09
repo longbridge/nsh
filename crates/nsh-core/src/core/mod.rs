@@ -7910,6 +7910,14 @@ impl<M: TextEngine> Core<M> {
                     list.start_threshold = threshold.max(0.0);
                 }
             }
+            Prop::PrefetchLookahead(rows) => {
+                if let Some(list) = node.list.as_mut()
+                    && list.prefetch_lookahead != rows
+                {
+                    list.prefetch_lookahead = rows;
+                    list.dirty = true;
+                }
+            }
             Prop::CellIndex(index) => {
                 let parent = node.parent;
                 if let Some(list) = self
@@ -14760,6 +14768,21 @@ impl<M: TextEngine> Core<M> {
                     EventPayload::Map(vec![
                         ("first", PayloadValue::Number(first)),
                         ("last", PayloadValue::Number(last)),
+                    ]),
+                ));
+            }
+        }
+        // Raised only for lists that listen: the rows next in the
+        // direction of travel, off the frame that scrolled (JS hears it
+        // after this commit's batch).
+        if events.contains(EventKind::Prefetch) {
+            for (first, last) in list.prefetch().into_iter().flatten() {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Prefetch,
+                    EventPayload::Map(vec![
+                        ("first", PayloadValue::Number(f64::from(first))),
+                        ("last", PayloadValue::Number(f64::from(last))),
                     ]),
                 ));
             }

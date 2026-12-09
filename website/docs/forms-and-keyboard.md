@@ -10,7 +10,7 @@ demo: guide-forms
 
 Text entry is the input element, `input()` in Rust and `<Input>` in TSX: a UITextField or UITextView on iOS, an EditText on Android. Typing, the caret, selection, autocorrection and autofill are the platform's own; your app gets the text through events and can control it. NSH also keeps focused inputs above the software keyboard on its own, and gives you the keyboard's height as a reactive value for the cases it cannot handle by itself.
 
-An input takes styles like any view (typed style methods in Rust, styles and Tailwind classes in TSX), so the fields of a form have your app's own look. A labeled field is a short component of your own:
+An input takes styles like any view (typed style methods in Rust, styles and Tailwind classes in TSX), so the fields of a form have your app's own look. [Form](../elements/form.md) wires labels, descriptions, errors and a submit for screen readers and the keyboard; a labeled field on its own is a short component:
 
 ```tsx tabs
 import { signal, Text, View } from "nsh";
