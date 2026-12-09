@@ -431,6 +431,9 @@ pub(crate) struct Surface {
     /// What is held of the main window: its policies, title bar and look
     /// ([`crate::window`]).
     pub(crate) main_window: crate::window::Held,
+    /// Window requests waiting for a main queue turn outside the batches,
+    /// in the order asked ([`crate::window`]).
+    pub(crate) window_requests: RefCell<VecDeque<(NodeId, nsh_core::desktop::WindowRequest)>>,
     /// The window observed for its bounds ([`crate::window_state`]).
     pub(crate) window: crate::window_state::Watch,
     /// Videos, web views and registered native components.
@@ -547,6 +550,7 @@ impl Surface {
             file_drop: Default::default(),
             chrome: Default::default(),
             main_window: Default::default(),
+            window_requests: RefCell::default(),
             window: Default::default(),
             shaders: Default::default(),
             gpu: Default::default(),

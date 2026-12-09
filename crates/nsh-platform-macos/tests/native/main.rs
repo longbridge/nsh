@@ -167,6 +167,8 @@ mod window_alert;
 #[cfg(target_os = "macos")]
 mod window_blur;
 #[cfg(target_os = "macos")]
+mod window_bounds_animation;
+#[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
 mod window_escape;
@@ -387,6 +389,8 @@ fn main() {
                 nested_run_loop::run();
             } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
                 window_mode_layout::run();
+            } else if std::env::var_os("NSH_WINDOW_BOUNDS_ANIMATION_CHECK_ONLY").is_some() {
+                window_bounds_animation::run();
             } else if std::env::var_os("NSH_WINDOW_TAB_LAYOUT_CHECK_ONLY").is_some() {
                 window_tab_layout::run();
             } else if std::env::var_os("NSH_PRESENTING_CHECK_ONLY").is_some() {
@@ -426,6 +430,7 @@ fn main() {
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
+                window_bounds_animation::run();
                 window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
