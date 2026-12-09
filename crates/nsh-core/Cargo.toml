@@ -87,6 +87,10 @@ websocket = [
 woff-gate = []
 # The stock TSX page always lays out in CSS pixels. Other hosts can supply a cell grid.
 web-page-layout = []
+# Terminal cell-grid layout (`core::terminal_layout`): opt-in so GUI runtimes
+# (macOS, iOS, Linux, Windows, Android, web) dead-strip the TUI layout engine.
+# Enabled by `nsh-platform-tui` and `nsh-testing`.
+terminal-layout = []
 # URL parsing from the host (`url_host`): the runtime gets it from
 # `url_host::set_parser` (the browser's `URL`), so a web runtime can leave
 # `url`, `idna` and ICU's normalization tables out of a blank app's main
