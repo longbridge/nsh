@@ -306,6 +306,7 @@ fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         if captured || listens {
             let mut reported = down;
             reported.default_prevented = captured;
+            reported.is_composing = crate::input::is_composing(view);
             target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(reported));
         }
         state.down(usage);
@@ -370,6 +371,7 @@ fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         if listens || was_held {
             let mut reported = up;
             reported.default_prevented = captures(view, &target, stroke.as_ref());
+            reported.is_composing = crate::input::is_composing(view);
             target.dispatch(view.id(), EventKind::KeyUp, EventPayload::Key(reported));
             handled = true;
         }
@@ -747,6 +749,7 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         // timed now, on the system uptime clock of `UITouch.timestamp`.
         event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
         event.default_prevented = captured;
+        event.is_composing = crate::input::is_composing(view);
         target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(event));
     }
     if captured {
@@ -830,6 +833,7 @@ pub(crate) fn root_raw(
         let stroke = crate::keymap::keystroke(&key);
         let captured = target.captures_stroke(id, stroke.as_ref());
         reported.default_prevented = captured;
+        reported.is_composing = crate::input::is_composing(view);
         let kind = if down {
             EventKind::KeyDown
         } else {
