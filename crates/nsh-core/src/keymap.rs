@@ -165,7 +165,8 @@ impl Key {
 
     /// The key of USB HID keyboard usage `usage` (usage page 7, which
     /// UIKit's `UIKey.keyCode` is): the key's place on the US layout,
-    /// whatever layout types on it; the keypad's digits and Enter too.
+    /// whatever layout types on it; the keypad's digits, operators and
+    /// Enter too.
     pub fn from_hid_usage(usage: u16) -> Option<Key> {
         Some(match usage {
             4..=29 => Key::Char(char::from(b'a' + (usage - 4) as u8)),
@@ -187,8 +188,15 @@ impl Key {
             80 => Key::Left,
             81 => Key::Down,
             82 => Key::Up,
+            // The keypad's operators.
+            84 => Key::Char('/'),
+            85 => Key::Char('*'),
+            86 => Key::Char('-'),
+            87 => Key::Char('+'),
             89..=97 => Key::Char(char::from(b'1' + (usage - 89) as u8)),
             98 => Key::Char('0'),
+            // The keypad's decimal point.
+            99 => Key::Char('.'),
             104..=115 => Key::F((usage - 91) as u8),
             _ => {
                 return HID_KEYS
@@ -1422,8 +1430,14 @@ mod tests {
         assert_eq!(Key::from_hid_usage(88), Some(Key::Enter));
         assert_eq!(Key::from_hid_usage(104), Some(Key::F(13)));
         assert_eq!(Key::from_hid_usage(225), None);
-        // The keypad's keys have the main keyboard's usages back.
-        for usage in (0..=0xFF).filter(|u| !(88..=98).contains(u)) {
+        assert_eq!(Key::from_hid_usage(84), Some(Key::Char('/')));
+        assert_eq!(Key::from_hid_usage(85), Some(Key::Char('*')));
+        assert_eq!(Key::from_hid_usage(86), Some(Key::Char('-')));
+        assert_eq!(Key::from_hid_usage(87), Some(Key::Char('+')));
+        assert_eq!(Key::from_hid_usage(99), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's usage.
+        for usage in (0..=0xFF).filter(|u| !(84..=99).contains(u)) {
             if let Some(key) = Key::from_hid_usage(usage) {
                 assert_eq!(key.hid_usage(), Some(usage), "{key:?}");
             }
