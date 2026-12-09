@@ -2430,6 +2430,7 @@ fn build(
         )]);
     }
     let default = ResolvedTextStyle::default();
+    let px = device_pixel();
     for run in &layout.runs {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
@@ -2455,10 +2456,20 @@ fn build(
             let mut string = pango::GlyphString::new();
             string.set_size(glyphs.len() as i32);
             let mut width = 0;
+            // Glyphs start on whole device pixels (rounding the pen, so the
+            // run keeps its laid out width): GSK rasterizes a glyph once
+            // per sub-pixel phase it is drawn at, and up to four phases made
+            // the first frame's glyph work several times what it needs.
+            let origin = (x / px).round() * px;
+            let mut pen = x - origin;
+            let mut snapped = 0.0f32;
             for (info, g) in string.glyph_info_mut().iter_mut().zip(glyphs) {
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                geometry.set_width(g.width);
+                pen += from_pango(g.width);
+                let next = (pen / px).round() * px;
+                geometry.set_width(pango::units_from_double(f64::from(next - snapped)));
+                snapped = next;
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
@@ -2471,7 +2482,7 @@ fn build(
                 &font,
                 &string,
                 &crate::decor::rgba(style.color),
-                &graphene::Point::new(x, baseline),
+                &graphene::Point::new(origin, baseline),
             ) {
                 snapshot.append_node(node);
             }
