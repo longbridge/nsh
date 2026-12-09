@@ -1795,6 +1795,12 @@ fn mark_canvas_with(
     before_layout: impl Fn() -> Painter + 'static,
     draw: impl Fn(Painter, f32) -> Painter + 'static,
 ) -> CanvasView {
+    // Its key, for an observer of what the marks record.
+    let canvas_key = DRAWINGS.with(|d| {
+        let key = d.next.get();
+        d.next.set(key + 1);
+        key
+    });
     // A terminal lays the canvas out in whole Cells: an inset of a few
     // points past the plot rounds to none on one side and a Cell on the
     // other, so the drawing, moved by the bleed, would reach into the
@@ -1812,7 +1818,13 @@ fn mark_canvas_with(
             return before_layout();
         }
         let b = bleed();
-        draw(Painter::new().translate(b, b), b)
+        let painter = draw(Painter::new().translate(b, b), b);
+        DRAWINGS.with(|d| {
+            if let Some(observer) = d.observer.borrow().as_ref() {
+                observer(canvas_key);
+            }
+        });
+        painter
     })
     .absolute()
     .pointer_events(PointerEvents::None)
@@ -1822,6 +1834,34 @@ fn mark_canvas_with(
         let b = px(-bleed());
         s.left(b).top(b).right(b).bottom(b)
     })
+}
+
+/// What [`observe_mark_drawings`] calls with a canvas's key.
+type DrawingObserver = Rc<dyn Fn(u64)>;
+
+/// The marks' canvases on this thread, for [`observe_mark_drawings`].
+struct Drawings {
+    /// The next canvas's key.
+    next: std::cell::Cell<u64>,
+    observer: std::cell::RefCell<Option<DrawingObserver>>,
+}
+
+thread_local! {
+    static DRAWINGS: Drawings = const {
+        Drawings {
+            next: std::cell::Cell::new(0),
+            observer: std::cell::RefCell::new(None),
+        }
+    };
+}
+
+/// Calls `observer` with a mark canvas's key (unique on the thread) each
+/// time a mark's canvas made on this thread records its drawing (`None`:
+/// no longer): how the plot's tests and benchmarks count what an update
+/// records. Not part of the API.
+#[doc(hidden)]
+pub fn observe_mark_drawings(observer: Option<Rc<dyn Fn(u64)>>) {
+    DRAWINGS.with(|d| *d.observer.borrow_mut() = observer);
 }
 
 #[cfg(test)]
