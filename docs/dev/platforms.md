@@ -101,6 +101,16 @@ surface's points (a fold that divides the display, a camera that shows through i
 change: iOS reads UIKit's reserved regions; other platforms leave the list empty until they have a source (Android's
 folding display features would map to `ReservedRegionKind::Division`).
 
+`Environment::fold_state`, `foldable`, `orientation` and `device_class` (TS: `foldState()`, `foldable()`,
+`orientation()`, `platform.deviceClass`) say what the device is. iOS reads the hinge through a `UIHingeInteraction`
+(`UIHinge.status`) and the window scene's interface orientation (`UIWindowScene.effectiveGeometry`, or the scene's
+directly); Android reads the window manager's folding feature through Window Extensions by reflection
+(`DeviceFacts`, so the runtime depends on no AndroidX; a device without the library reports no fold) and
+`Configuration.orientation`. A fold seen makes `foldable` true for the app's run (only `true` is reliable);
+`orientation` is the window's own, never derived from its size, and `Unknown` on desktops and browsers; a
+`device_class` of `None` derives from the idiom (`device_class()`), Android estimating a pad from a 600dp window on a
+device that does not fold.
+
 `Environment::platform` names a platform built outside NSH (`Some("miniprogram")`); NSH's own platforms leave it
 `None`. Apps read it as `platform.name` (TSX) and `platform_name()` (Rust, `nsh_core::prelude`), which is the OS's
 name (`ios`, `web`, ...) on NSH's own platforms (`Environment::platform_name`), and `platform.select(spec)` checks
