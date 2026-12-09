@@ -3850,7 +3850,12 @@ lto = \"fat\"
 codegen-units = 1
 strip = true
 panic = \"abort\"
-
+# Its build scripts and proc-macros keep their symbols: a profile's `strip`
+# reaches them too unless `build-override` says otherwise, and on macOS the
+# `rust-objcopy` of older toolchains an app may pin (nightly-2026-04-16's)
+# leaves some proc-macro dylibs with a mis-aligned LINKEDIT string pool that
+# rustc cannot load (\"can't find crate\"). They are never shipped, so
+# stripping them saves nothing.
 [profile.web.build-override]
 strip = \"none\"
 
@@ -9947,11 +9952,13 @@ lto = \"fat\"
 codegen-units = 1
 strip = true
 panic = \"abort\"
-
-[profile.web.build-override]
-strip = \"none\"
 ";
         assert!(manifest.contains(web), "{manifest}");
+        // Its build scripts and proc-macros keep their symbols.
+        assert!(
+            manifest.contains("[profile.web.build-override]\nstrip = \"none\"\n"),
+            "{manifest}"
+        );
         assert_eq!(
             manifest.matches("[profile.web.package.").count(),
             0,
