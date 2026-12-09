@@ -125,6 +125,21 @@ pub(crate) struct SelectionRectIvars {
 }
 
 impl SelectionRect {
+    /// One left-to-right line's rect that holds both ends of its range
+    /// (a rich editor sink's selection for accessibility clients,
+    /// `input::SinkMirror`).
+    pub(crate) fn line(mtm: MainThreadMarker, rect: CGRect) -> Retained<UITextSelectionRect> {
+        Self::make(
+            mtm,
+            SelectionRectIvars {
+                rect,
+                direction: NSWritingDirection::LeftToRight,
+                start: true,
+                end: true,
+            },
+        )
+    }
+
     fn make(mtm: MainThreadMarker, ivars: SelectionRectIvars) -> Retained<UITextSelectionRect> {
         let this = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: NSObject's `init`.
