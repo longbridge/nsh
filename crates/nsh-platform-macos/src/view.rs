@@ -1226,9 +1226,24 @@ define_class!(
             }
         }
 
+        /// The Edit menu's Undo (Cmd+Z): what the focused view binds to the
+        /// key (an editor's history, an app's own canvas), else the
+        /// responders above (the window's undo manager, a text field's).
+        #[unsafe(method(undo:))]
+        fn undo(&self, sender: Option<&AnyObject>) {
+            self.history_command(MenuRole::Undo, sel!(undo:), sender);
+        }
+
+        /// The Edit menu's Redo (Shift+Cmd+Z): as Undo.
+        #[unsafe(method(redo:))]
+        fn redo(&self, sender: Option<&AnyObject>) {
+            self.history_command(MenuRole::Redo, sel!(redo:), sender);
+        }
+
         /// Copy is enabled when it copies something: a binding of its key
         /// where the focus is, or selected text; Cut and Paste when their
-        /// key has a binding there.
+        /// key has a binding there; Undo and Redo also when the responders
+        /// above enable them.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &objc2_app_kit::NSMenuItem) -> objc2::runtime::Bool {
             let action = item.action();
@@ -1238,6 +1253,15 @@ define_class!(
                 MenuRole::Cut
             } else if action == Some(sel!(paste:)) {
                 MenuRole::Paste
+            } else if let Some(action) = action
+                && let Some(role) = history_role(action)
+            {
+                // A binding where the focus is, else what the responders
+                // above say (a text field's undo manager).
+                let bound = self
+                    .content_surface()
+                    .is_some_and(|surface| self.menu_binding(&surface, role, false));
+                return objc2::runtime::Bool::new(bound || self.next_validates(item, action));
             } else {
                 return objc2::runtime::Bool::YES;
             };
@@ -1897,6 +1921,45 @@ impl ViewObj {
         }
         crate::input::enter(&surface, Some(root));
         Some(surface)
+    }
+
+    /// Undo or Redo chosen from the menu: the binding of its key where the
+    /// focus is, else the next responder that answers `action` (the
+    /// window's undo manager, which a focused text field's edits use).
+    fn history_command(&self, role: MenuRole, action: Sel, sender: Option<&AnyObject>) {
+        if let Some(surface) = self.input_surface()
+            && self.menu_binding(&surface, role, true)
+        {
+            return;
+        }
+        // SAFETY: AppKit's responder chain, read and sent a standard
+        // action on the main thread.
+        unsafe {
+            if let Some(next) = self.nextResponder() {
+                next.tryToPerform_with(action, sender);
+            }
+        }
+    }
+
+    /// Whether the first responder above this view that answers `action`
+    /// enables `item`, as AppKit would have asked without this view.
+    fn next_validates(&self, item: &objc2_app_kit::NSMenuItem, action: Sel) -> bool {
+        // SAFETY: AppKit's responder chain, read on the main thread.
+        let mut next = unsafe { self.nextResponder() };
+        while let Some(responder) = next {
+            if responder.respondsToSelector(action) {
+                if !responder.respondsToSelector(sel!(validateMenuItem:)) {
+                    return true;
+                }
+                // SAFETY: an NSMenuItemValidation method returning BOOL.
+                let enabled: objc2::runtime::Bool =
+                    unsafe { msg_send![&*responder, validateMenuItem: item] };
+                return enabled.as_bool();
+            }
+            // SAFETY: as above.
+            next = unsafe { responder.nextResponder() };
+        }
+        false
     }
 
     /// An Edit menu command chosen in the menu rather than by its key
@@ -5179,6 +5242,17 @@ pub(crate) fn backing_scale_of(view: &NSView) -> CGFloat {
         scale
     } else {
         2.0
+    }
+}
+
+/// The Edit menu's history command an action is (`undo:`, `redo:`).
+fn history_role(action: Sel) -> Option<MenuRole> {
+    if action == sel!(undo:) {
+        Some(MenuRole::Undo)
+    } else if action == sel!(redo:) {
+        Some(MenuRole::Redo)
+    } else {
+        None
     }
 }
 
