@@ -130,6 +130,26 @@ pub(crate) fn warn_locales(entry: &Path) {
     }
 }
 
+/// Warns of each unknown class in the static `class`, `classList` and
+/// `contentContainerClass` values of the app's TSX and JSX modules, with
+/// its position, as building the app does: the type check takes any
+/// string (#5123).
+pub(crate) fn warn_classes(entry: &Path) {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let root = match entry.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match nsh_bundler::unknown_class_warnings(&app, root) {
+        Ok(warnings) => {
+            for warning in warnings {
+                crate::ui::warn(warning);
+            }
+        }
+        Err(err) => crate::ui::warn(err),
+    }
+}
+
 /// Warns about each `capabilities.fs` root of the app's `nsh.json` that
 /// grants nothing on some platform because it names a path only another
 /// one has (#4851).

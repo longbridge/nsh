@@ -2,6 +2,8 @@
 //! `classList` attributes are parsed with the core's own parser and theme,
 //! and unknown classes are reported with their source position.
 
+use std::path::{Path, PathBuf};
+
 use nsh_core::tailwind::{Theme, parse};
 use oxc::{
     ast::ast::{
@@ -43,6 +45,74 @@ pub(crate) fn check_source(
     let allocator = oxc::allocator::Allocator::default();
     let parsed = oxc::parser::Parser::new(&allocator, source, source_type).parse();
     check(&parsed.program, source, theme)
+}
+
+/// The unknown classes of the TSX and JSX modules under `root` (the
+/// entry's directory), checked against the theme of the app in `dir` (its
+/// app directory), as `path:line:column: unknown class` lines with paths
+/// relative to `dir`: what a build warns of, for `nsh check`, which
+/// bundles nothing. Directories that are not the app's code
+/// (`node_modules`, `target`, hidden ones such as `.nsh`, another app's,
+/// with an `nsh.json` of its own) are skipped; a module that does not
+/// parse is left to the type check.
+pub fn unknown_class_warnings(dir: &Path, root: &Path) -> Result<Vec<String>, crate::BundleError> {
+    let theme = crate::bundle::class_theme(dir)?;
+    let mut files = Vec::new();
+    jsx_files(root, &mut files);
+    files.sort();
+    let mut warnings = Vec::new();
+    for path in files {
+        let Ok(source) = crate::app_dir::read(&path) else {
+            continue;
+        };
+        let Ok(source_type) = oxc::span::SourceType::from_path(&path) else {
+            continue;
+        };
+        let allocator = oxc::allocator::Allocator::default();
+        let parsed = oxc::parser::Parser::new(&allocator, &source, source_type).parse();
+        if !parsed.diagnostics.is_empty() {
+            continue;
+        }
+        let rel = path.strip_prefix(dir).unwrap_or(&path);
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        for u in check(&parsed.program, &source, &theme) {
+            warnings.push(format!(
+                "{rel}:{}:{}: unknown class `{}`",
+                u.line, u.column, u.class
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
+/// The `.tsx` and `.jsx` files under `dir`, but in `node_modules`,
+/// `target`, hidden directories and directories with an `nsh.json` (other
+/// apps). Symbolic links are not followed.
+fn jsx_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if !name.starts_with('.')
+                && !matches!(&*name, "node_modules" | "target")
+                && !path.join("nsh.json").exists()
+            {
+                jsx_files(&path, out);
+            }
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx"))
+        {
+            out.push(path);
+        }
+    }
 }
 
 /// Yields `(byte_offset, token)` for each ASCII-whitespace-separated token in
@@ -220,6 +290,80 @@ export function A(p: { on: boolean }) {
         )
         .unwrap();
         assert!(check_source(source, SourceType::tsx(), &themed(theme)).is_empty());
+    }
+
+    /// The classes #5123 found dropped without a message: arbitrary
+    /// `max()` values and a bracketed `line-clamp` are unknown;
+    /// `tint-muted-foreground` is a class (`tintColor`, which `<Image>` and
+    /// navigation headers take; other elements ignore it).
+    #[test]
+    fn reports_classes_of_issue_5123() {
+        let source = r#"<View>
+  <Image class="tint-muted-foreground" />
+  <View class="w-[max(120px,50%)] max-w-[max(200px,40%)]" />
+  <Text class="line-clamp-[12]" />
+</View>
+"#;
+        let mut theme = Theme::default();
+        theme.set_tokens(&nsh_base::Theme::default().into_tokens());
+        let found = check_source(source, SourceType::tsx(), &theme);
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("w-[max(120px,50%)]", 3, 16),
+                ("max-w-[max(200px,40%)]", 3, 35),
+                ("line-clamp-[12]", 4, 16),
+            ]
+        );
+    }
+
+    #[test]
+    fn app_warnings_cover_its_jsx_modules() {
+        let dir = std::env::temp_dir().join(format!("nsh-app-classes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["src", "node_modules/x", ".nsh", "other"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let bad = "export const A = () => <View class=\"p-4 line-clamp-[12]\" />;\n";
+        std::fs::write(
+            dir.join("App.tsx"),
+            "export const App = () => <View class=\"bg-primary nope\" />;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/Row.jsx"), bad).unwrap();
+        // Not the app's: skipped.
+        std::fs::write(dir.join("node_modules/x/A.tsx"), bad).unwrap();
+        std::fs::write(dir.join(".nsh/A.tsx"), bad).unwrap();
+        // Another app's, with a theme of its own.
+        std::fs::write(dir.join("other/nsh.json"), "{}").unwrap();
+        std::fs::write(dir.join("other/App.tsx"), bad).unwrap();
+        // Does not parse: the type check reports it.
+        std::fs::write(dir.join("src/Broken.tsx"), "<View class=\"nope\"").unwrap();
+        // The app's theme adds its tokens.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r##"{ "theme": { "cssVars": { "light": { "brand": "#ff0000" } } } }"##,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/Brand.tsx"), "<View class=\"bg-brand\" />;\n").unwrap();
+        let warnings = unknown_class_warnings(&dir, &dir).unwrap();
+        // From the entry's directory, relative to the app's.
+        assert_eq!(
+            unknown_class_warnings(&dir, &dir.join("src")).unwrap(),
+            ["src/Row.jsx:1:41: unknown class `line-clamp-[12]`"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            warnings,
+            [
+                "App.tsx:1:50: unknown class `nope`",
+                "src/Row.jsx:1:41: unknown class `line-clamp-[12]`",
+            ]
+        );
     }
 
     #[test]
