@@ -71038,6 +71038,73 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
 }
 
 #[test]
+fn shared_bounds_restores_an_active_layout_animation() {
+    use StyleValue::Number;
+    let mut c = core();
+    shared_scene(&mut c);
+    apply(
+        &mut c,
+        vec![
+            style_op(8, &[("width", Number(20.0)), ("height", Number(20.0))]),
+            Op::SetProp {
+                id: 8,
+                prop: Prop::SharedBounds(Some("card".into())),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let active = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 1,
+                command: Command::LayoutAnimation(active),
+            },
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedBounds(Some("card".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let last_layout = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            MountItem::LayoutAnimation(a) => Some(*a),
+            _ => None,
+        })
+        .expect("a layout animation");
+    assert_eq!(last_layout, active);
+    let at = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::Remove { id: 8 }))
+        .expect("the old view is removed");
+    assert!(matches!(
+        batch.items[at + 1],
+        MountItem::LayoutAnimation(a) if a == active
+    ));
+}
+
+#[test]
 fn a_shared_element_does_not_crossfade() {
     let mut c = core();
     shared_scene(&mut c);

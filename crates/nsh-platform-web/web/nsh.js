@@ -3499,7 +3499,7 @@ class Player {
     if (kind === "screen") el.classList.add("nsh-screen");
     if (kind === "modal") el.classList.add("nsh-modal");
     if (kind === "stack") el.classList.add("nsh-clip");
-    if (this.layoutAnimation?.create) this.appearing.push(el);
+    if (this.layoutAnimation?.create) this.appearing.push([el, this.layoutAnimation.create]);
     this.views.set(id, el);
   }
 
@@ -3550,27 +3550,58 @@ class Player {
     }
   }
 
-  /// Puts `child` before `ref` in `host`. A restack (`zIndex` changed)
-  /// re-inserts a view already there; moving the node holding the focus
-  /// would drop it (and fire blur), so its siblings move around it instead.
+  /// Puts `child` before `ref` in `host`. Moving an already-connected view
+  /// (a `zIndex` / `sharedElement` restack, or `sharedBounds` reparenting its
+  /// fading view) uses atomic `moveBefore` when available so iframes do not
+  /// reload and focus, scroll offsets, and animations stay intact. Without
+  /// `moveBefore`, a same-parent restack preserves focus first (never moving
+  /// whichever side holds `document.activeElement`), and otherwise spares an
+  /// iframe inside `child` by moving its siblings when none of them hold
+  /// focus or an iframe.
   placeChild(host, child, ref) {
-    const active = document.activeElement;
-    if (child.parentNode !== host || !active || active === document.body || !child.contains(active)) {
+    ref ??= null;
+    if (child.parentNode === host && (child === ref || child.nextSibling === ref)) return;
+    if (
+      typeof host.moveBefore === "function"
+      && child.isConnected
+      && host.isConnected
+      && child.getRootNode?.() === host.getRootNode?.()
+    ) {
+      host.moveBefore(child, ref);
+      return;
+    }
+    if (child.parentNode !== host) {
       host.insertBefore(child, ref);
       return;
     }
-    if (child === ref || child.nextSibling === ref) return;
-    const moved = [];
-    let forward = false;
-    for (let n = child.nextSibling; n; n = n.nextSibling) {
-      if (n === ref) { forward = true; break; }
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const hasFocus = (el) => !!active && active !== document.body && el.contains(active);
+    const hasFrame = (el) => el._kind === "web" || !!el.querySelector?.("iframe");
+    const keepFocus = hasFocus(child);
+    const keepFrame = !keepFocus && hasFrame(child);
+    if (!keepFocus && !keepFrame) {
+      host.insertBefore(child, ref);
+      return;
     }
-    if (ref === null) forward = true;
+    const moved = [];
+    let forward = ref === null;
+    if (!forward) {
+      for (let n = child.nextSibling; n; n = n.nextSibling) {
+        if (n === ref) { forward = true; break; }
+      }
+    }
     if (forward) {
       for (let n = child.nextSibling; n && n !== ref; n = n.nextSibling) moved.push(n);
-      for (const n of moved) host.insertBefore(n, child);
     } else {
       for (let n = ref; n && n !== child; n = n.nextSibling) moved.push(n);
+    }
+    if (keepFrame && moved.some((n) => hasFocus(n) || hasFrame(n))) {
+      host.insertBefore(child, ref);
+      return;
+    }
+    if (forward) {
+      for (const n of moved) host.insertBefore(n, child);
+    } else {
       const anchor = child.nextSibling;
       for (const n of moved) host.insertBefore(n, anchor);
     }
@@ -3636,9 +3667,10 @@ class Player {
       el._removedFrom = parent;
       this.changedStacks.add(parent);
     } else if (this.layoutAnimation?.delete && parent && !this.navigated(el, parent)) {
-      el._dying = true;
+      const entry = [el, this.layoutAnimation.delete];
+      el._dying = entry;
       el.style.pointerEvents = "none";
-      this.disappearing.push(el);
+      this.disappearing.push(entry);
     } else {
       el._removing = true;
       this.removals.push(el);
@@ -4674,18 +4706,23 @@ class Player {
   /** The batch is applied: views it created appear, those it removed
    * disappear. */
   endLayoutAnimation() {
-    const t = this.layoutAnimation;
     this.layoutAnimation = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
     if (disappearing.length) this.disappearing = [];
-    if (t?.create) {
-      for (const el of appearing) {
-        if (el.parentNode && !el._dying && !this.navigated(el, el.parentNode)) this.appear(el, t.create);
-      }
+    for (const [el, transition] of appearing) {
+      if (el.parentNode && !el._dying && !this.navigated(el, el.parentNode)) this.appear(el, transition);
     }
-    for (const el of disappearing) {
+    for (const entry of disappearing) {
+      const [el, transition] = entry;
+      // Revived by a later insert in the same batch, or superseded by a later removal.
+      if (el._dying !== entry) continue;
+      if (!el.parentNode) {
+        el._dying = false;
+        el.style.pointerEvents = "";
+        continue;
+      }
       // A view inside one that disappears goes with it.
       let up = el.parentNode;
       while (up && up !== this.root && !up._dying) up = up.parentNode;
@@ -4694,7 +4731,7 @@ class Player {
         el._leftWith = up;
         continue;
       }
-      this.disappear(el, t.delete);
+      this.disappear(el, transition);
     }
   }
 
