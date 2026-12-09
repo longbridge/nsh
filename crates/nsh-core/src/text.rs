@@ -1155,10 +1155,15 @@ impl AttributedText {
         self.attachments.iter().any(|a| a.height <= Points::ZERO)
     }
 
-    /// Whether the character at UTF-16 offset `at` is the glue of a span's
-    /// padding ([`PADDING_GLUE`]): a word joiner beside an empty
-    /// attachment.
-    pub(crate) fn is_padding_glue(&self, at: u32, c: char) -> bool {
+    /// Whether the character `c` at UTF-16 offset `at` is the glue of a
+    /// span's padding: a U+2060 WORD JOINER beside an empty attachment,
+    /// which the core puts on the inner side of a padded span's spacers so
+    /// a line never breaks between them and its characters. Like the
+    /// spacers, it is no content: copies and what screen readers read
+    /// ([`Self::visible_text`], [`Self::text_without_attachments`]) leave
+    /// it out, and a platform mapping offsets in those back into the text
+    /// skips it.
+    pub fn is_padding_glue(&self, at: u32, c: char) -> bool {
         let empty = |index: u32| {
             self.attachments
                 .binary_search_by_key(&index, |a| a.index)

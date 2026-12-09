@@ -244,7 +244,8 @@
   that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:
   `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen
   readers and `text_without_attachments` leave the glue out with the padding (`AttributedText::is_padding_glue`:
-  a word joiner beside an empty attachment).
+  a word joiner beside an empty attachment, which macOS's link elements also skip when they map VoiceOver's label
+  offsets back into the text).
 - **Baseline shift**: `verticalAlign` on a nested `<Text>` moves its characters off its parent's baseline, as CSS
   shifts an inline box: `sub` and `super` (a fifth or a third of the parent's font size and a point, rounded down
   to whole points, Blink's and WebKit's offsets), a length in points (`4`, `"0.25rem"`, negative lowers) or a

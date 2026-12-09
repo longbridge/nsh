@@ -90,7 +90,8 @@ pub enum TextAlign {
 /// it reaches past that font (`TextAttachment::extent`).
 ///
 /// On a nested `<Text>` (a span) only the values that move a baseline
-/// apply: [`Self::Sub`], [`Self::Super`] and [`Self::Length`] raise or
+/// apply: [`Self::Sub`], [`Self::Super`], [`Self::Length`] and
+/// [`Self::Percent`] raise or
 /// lower the span's characters from its parent's baseline
 /// ([`crate::text::ResolvedTextStyle::baseline_shift`]), as CSS shifts an
 /// inline box. A span takes the others as the baseline, as CSS aligns an
