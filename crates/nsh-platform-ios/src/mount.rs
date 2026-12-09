@@ -7591,7 +7591,7 @@ mod tests {
     impl CountingLayer {
         fn new() -> Retained<Self> {
             let this = Self::alloc().set_ivars(Cell::new(0));
-            // SAFETY: NSObject's designated initializer.
+            // SAFETY: CALayer's designated initializer.
             unsafe { objc2::msg_send![super(this), init] }
         }
 
