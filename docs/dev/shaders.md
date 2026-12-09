@@ -130,7 +130,7 @@ uniforms) and the render pipelines by source hash (`None` for one the device ref
 warning). A backend opens it the first time a shader is mounted on a surface (Android: on the `NshView`, kept across
 app loads), so an app without shaders opens no device. `Renderer::new` requests a low-power adapter with WebGL 2's
 downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: Direct3D 12, then every backend at
-once; Android: Vulkan, then OpenGL ES; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
+once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
 WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
 a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Android a Vulkan adapter whose driver is known to crash the app is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
