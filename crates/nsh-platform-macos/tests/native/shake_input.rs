@@ -3,8 +3,8 @@
 //! identity: the pad stays in the input view (no lift, and no walk every
 //! frame). While the view is moved, the pad is hosted above it and draws
 //! where the field shows; back at rest it goes home. Every move between
-//! hosts keeps the edit, its selection and typing, and a scroll while the
-//! field is focused moves it with the content.
+//! hosts keeps the edit, its selection and typing, and sends no blur or
+//! focus; a scroll while the field is focused moves it with the content.
 
 use std::{
     cell::RefCell,
@@ -32,6 +32,10 @@ const SHAKE: f32 = 14.0;
 
 /// What the page does next (taken by its interval).
 static STEP: AtomicUsize = AtomicUsize::new(0);
+
+/// The focus and blur events JS (here the component) received.
+static FOCUSES: AtomicUsize = AtomicUsize::new(0);
+static BLURS: AtomicUsize = AtomicUsize::new(0);
 
 /// A field in a shaking view, in a scroll view taller than its viewport.
 #[component]
@@ -75,6 +79,12 @@ fn Page() -> impl IntoElement {
                                 .w(px(200.0))
                                 .h(px(30.0))
                                 .test_id("field")
+                                .on_focus(|| {
+                                    FOCUSES.fetch_add(1, Ordering::SeqCst);
+                                })
+                                .on_blur(|| {
+                                    BLURS.fetch_add(1, Ordering::SeqCst);
+                                })
                                 .default_value("Hello world"),
                         ),
                 ),
@@ -355,6 +365,15 @@ pub(super) fn run() {
         fail(format!(
             "typing after the scroll gave {:?}",
             field.stringValue().to_string()
+        ));
+    }
+
+    // Every move between hosts kept the focus as the app sees it: one
+    // focus from the click, no blur.
+    let (focuses, blurs) = (FOCUSES.load(Ordering::SeqCst), BLURS.load(Ordering::SeqCst));
+    if focuses != 1 || blurs != 0 {
+        fail(format!(
+            "the shake sent focus events: {focuses} focus, {blurs} blur (want 1 and 0)"
         ));
     }
 

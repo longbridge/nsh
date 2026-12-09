@@ -446,6 +446,10 @@ pub(crate) struct InputState {
     /// editing and start it again in the same field (#3028): that end is
     /// not a blur.
     restyling: Cell<bool>,
+    /// `place_pad` is moving the pad to another host. AppKit takes the
+    /// focus off a removed view and `place_pad` gives it back: that round
+    /// trip is not a blur and a focus for JS (T-H0195).
+    rehosting: Cell<bool>,
     /// The modifiers of the key a text view is handling (its commands do
     /// not say which were held).
     key_mods: Cell<NSEventModifierFlags>,
@@ -829,6 +833,10 @@ impl Ctx {
                 let color = input.text_color();
                 apply_field_text(field, &color, spacing, locale);
             }
+        }
+        // The pad changing hosts keeps the focus as far as JS can tell.
+        if input.rehosting.get() {
+            return;
         }
         if input.focused.replace(focused) == focused {
             return;
@@ -3332,6 +3340,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             editing: Cell::new(false),
             focusing: Cell::new(false),
             restyling: Cell::new(false),
+            rehosting: Cell::new(false),
             key_mods: Cell::new(NSEventModifierFlags::empty()),
             anim_color: Cell::new(None),
             cx,
@@ -5027,10 +5036,22 @@ fn place_pad(
     }
     // Another host: move it, and put the field editor back if the move
     // took the focus off the window.
-    let (focused, selection) = {
+    let (focused, selection, composing) = {
         let editor = input.editor.borrow();
-        (editor.focused(), editor.selection())
+        (
+            editor.focused(),
+            editor.selection(),
+            editor.marked_text().is_some(),
+        )
     };
+    // Removing the pad ends the field editor's session, which commits an
+    // input method's marked text: a composition keeps its host until it
+    // ends, and a later sync moves the pad (a shake that starts while
+    // composing shows the field moving without its text for its run).
+    if focused && composing {
+        return;
+    }
+    input.rehosting.set(true);
     if let Some(old) = input.lift.borrow_mut().take()
         && let Some(old) = old.host.load().and_then(|v| NshView::from_ns(&v))
     {
@@ -5054,6 +5075,11 @@ fn place_pad(
         if let Some((start, end)) = selection {
             editor.select(start, end);
         }
+    }
+    input.rehosting.set(false);
+    // The focus did not come back after all: that is a blur.
+    if focused && !editor.focused() {
+        input.cx.focus_changed(false);
     }
 }
 
