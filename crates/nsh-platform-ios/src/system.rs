@@ -126,17 +126,19 @@ fn trim_background_caches() {
 }
 
 /// Lets go of every rebuildable image cache under memory pressure: each
-/// surface's decoded images and fetched bytes, then the decoded images and
-/// drawings no view holds (L4), and the encoded bytes and remembered
-/// failures (L3). The budget clears after the surfaces, as in the
-/// background.
+/// surface's decoded images and fetched bytes, the encoded bytes and
+/// remembered failures (L3), then the decoded images and drawings no view
+/// holds (L4). The budget clears last, as in the background, so the memory
+/// it hands back includes everything freed before it.
 fn trim_on_memory_pressure() {
     trim_surface_images(Trim::Pressure);
-    nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
+    nsh_core::image::budget().clear();
 }
 
-/// Trims the image caches of this thread's surfaces.
+/// Trims the image caches of this thread's surfaces: UIKit posts the
+/// memory and background notifications on the main thread, where the
+/// surfaces register their caches.
 fn trim_surface_images(trim: Trim) {
     let caches: Vec<_> = SURFACE_IMAGES.with(|surfaces| {
         let mut surfaces = surfaces.borrow_mut();
