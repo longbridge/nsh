@@ -179,6 +179,12 @@ impl NshTabBar {
             ty: offset,
         };
         self.setTransform(transform);
+        // Moving it is not enough to hide it: a host collapsed to nothing
+        // (`display: none` around the bar) sits at the top of its parent, so
+        // the offset leaves the bar on screen, and its badges draw outside its
+        // bounds anyway. Fading it as it slides hides all it draws wherever
+        // the host is, and animates (and scrubs) with the slide.
+        self.setAlpha(if hidden { 0.0 } else { 1.0 });
         // Back in place: the frame may have been left stale while hidden.
         if !hidden
             && let Some(host) = self.superview()
