@@ -261,6 +261,15 @@ pub(crate) struct Surface {
     pub(crate) root: NshView,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
+    /// The mounter's view table while it applies a scroll item
+    /// ([`Mounter::lend_views`]): the mounter is borrowed then, and the
+    /// scroll view looks up its sticky cells here.
+    pub(crate) lent_views: RefCell<Option<FxHashMap<NodeId, NshView>>>,
+    /// How many times a sticky cell was looked up by walking the scroll
+    /// view's subtree, with no view table at hand: a test hook
+    /// ([`crate::AppView::sticky_cell_walks`]).
+    #[cfg(feature = "dev")]
+    pub(crate) cell_walks: Cell<usize>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -455,6 +464,9 @@ impl Surface {
             mtm,
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
+            lent_views: RefCell::new(None),
+            #[cfg(feature = "dev")]
+            cell_walks: Cell::new(0),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),

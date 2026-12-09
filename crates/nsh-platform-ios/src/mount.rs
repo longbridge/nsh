@@ -6691,13 +6691,16 @@ impl Mounter {
             let Some(s) = self.slot(c.cell) else { continue };
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
-            let travel = c.end.0 - c.start.0;
-            let t = (offset + extra - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
-            let (x, y) = if l.horizontal { (t, 0.0) } else { (0.0, t) };
-            s.native
-                .view()
-                .layer()
-                .setTransform(CATransform3D::new_translation(x, y, 0.0));
+            let pin = sticky_transform(c, offset + extra, l.horizontal);
+            // Most cells rest at either end of their travel while the list
+            // scrolls: setting the same transform again would still mark
+            // the layer changed for the frame's commit. The layer is read
+            // rather than a value kept here: restyles and layout write its
+            // transform too (`apply_dynamic`), and the next pin restores it.
+            let layer = s.native.view().layer();
+            if !transform_eq(&layer.transform(), &pin) {
+                layer.setTransform(pin);
+            }
         }
     }
 
@@ -7152,6 +7155,16 @@ fn compute_transform(
     }
 }
 
+/// Where sticky cell `c` shows at scroll offset `offset` (along the list's
+/// axis, its animated value added): moved `offset - start` past its place,
+/// clamped to its travel (`end - start`, negative for an end inset).
+fn sticky_transform(c: &StickyCell, offset: f32, horizontal: bool) -> CATransform3D {
+    let travel = c.end.0 - c.start.0;
+    let t = (offset - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
+    let (x, y) = if horizontal { (t, 0.0) } else { (0.0, t) };
+    CATransform3D::new_translation(x, y, 0.0)
+}
+
 fn transform_eq(a: &CATransform3D, b: &CATransform3D) -> bool {
     let bits = |v: CGFloat| (v as f64).to_bits();
     bits(a.m11) == bits(b.m11)
@@ -7545,6 +7558,47 @@ mod tests {
     use nsh_core::geometry::px;
 
     use super::*;
+
+    /// Three section headers, each pushed out by the next: as the list
+    /// scrolls past them, the headers resting at either end of their
+    /// travel keep their transform, so a pin sets only the moving one's.
+    #[test]
+    fn sticky_cells_at_rest_keep_their_transform() {
+        let header = |start: f32, end: f32| {
+            let mut c = StickyCell::default();
+            c.start = Points(start);
+            c.end = Points(end);
+            c
+        };
+        let cells = [
+            header(0.0, 100.0),
+            header(100.0, 200.0),
+            header(200.0, f32::INFINITY),
+        ];
+        let mut layers = [CATransform3D::new_translation(0.0, 0.0, 0.0); 3];
+        let (mut pins, mut sets) = (0, 0);
+        for step in 0..=30 {
+            let offset = step as f32 * 10.0;
+            for (c, layer) in cells.iter().zip(&mut layers) {
+                let pin = sticky_transform(c, offset, false);
+                pins += 1;
+                if !transform_eq(layer, &pin) {
+                    *layer = pin;
+                    sets += 1;
+                }
+            }
+            // Each header sticks within its section.
+            for (c, layer) in cells.iter().zip(&layers) {
+                let travel = c.end.0 - c.start.0;
+                let t = (offset - c.start.0).clamp(0.0, travel);
+                assert_eq!(layer.m42, t as CGFloat);
+            }
+        }
+        assert_eq!(pins, 93);
+        // One header moves at a time: 10 steps each for the first two,
+        // 10 for the last (from 210 on).
+        assert_eq!(sets, 30);
+    }
 
     #[test]
     fn only_an_opaque_view_covering_the_viewport_supplies_a_backdrop() {
