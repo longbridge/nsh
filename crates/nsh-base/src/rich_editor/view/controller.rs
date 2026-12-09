@@ -35,7 +35,7 @@ use super::{
     node_view::{NodeView, NodeViewEvent},
     render::{WINDOWED_BLOCKS, estimate_block_rect, unmounted_block_index},
     session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
-    table::{TableGesture, TablePreview},
+    table::{TableGesture, TableMemo, TablePreview},
 };
 use crate::{
     autoscroll::{self, AutoScroll},
@@ -510,6 +510,12 @@ pub(crate) struct Rv {
     /// Per-table layout revisions, of the tables whose controls are drawn
     /// (`Rv::watch_table`), moved only for the tables a layout changes.
     pub(crate) table_revs: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<u64>>>>,
+    /// Memoized per-table data (map, widths, cell rects, placements) keyed
+    /// by the table's block id (`Rv::track_table`).
+    pub(crate) table_views: Rc<RefCell<FxHashMap<u64, TableMemo>>>,
+    /// Block ids of cells currently covered by a `CellSelection` (empty
+    /// otherwise); `PartialEq` skips cell updates when none is active.
+    pub(crate) selected_cells: Memo<Rc<FxHashSet<u64>>>,
     /// Position of the current `NodeSelection`, `None` for any other selection.
     pub(crate) node_sel_pos: Signal<Option<usize>>,
     /// The fold of each `details` block, by block id: its spec's `open` is
@@ -527,17 +533,40 @@ impl Rv {
         let mac = apple_keys();
         let base_keymap = Keymap::new(base_keymap_for(mac), &KeymapOptions { mac: Some(mac) })
             .unwrap_or_default();
+        let st: Rc<RefCell<EditorState>> = Rc::new(RefCell::new(state.clone()));
+        let tree: Rc<RefCell<Tree>> = Rc::default();
+        let doc_rev = signal(0);
+        let sel_rev = signal(0);
+        let selected_cells = {
+            let st = st.clone();
+            let tree = tree.clone();
+            computed(move || {
+                sel_rev.get();
+                let state = st.borrow();
+                let Some(cells) = state.selection().as_custom::<CellSelection>() else {
+                    return Rc::new(FxHashSet::default());
+                };
+                doc_rev.get();
+                let tree = tree.borrow();
+                let set: FxHashSet<u64> = cells
+                    .positions()
+                    .iter()
+                    .filter_map(|&pos| tree.id_at(pos))
+                    .collect();
+                Rc::new(set)
+            })
+        };
         let rv = Rv {
             node_views: Rc::new(RefCell::new(session.node_views())),
             session,
             props,
             cx,
-            st: Rc::new(RefCell::new(state.clone())),
-            tree: Rc::default(),
+            st,
+            tree,
             geo: Rc::default(),
             decorations: Rc::default(),
-            doc_rev: signal(0),
-            sel_rev: signal(0),
+            doc_rev,
+            sel_rev,
             deco_rev: signal(0),
             layout_rev: signal(0),
             doc_frames_rev: signal(0),
@@ -583,6 +612,8 @@ impl Rv {
             active_blocks: Rc::default(),
             sel_rects: Rc::default(),
             table_revs: Rc::default(),
+            table_views: Rc::default(),
+            selected_cells,
             node_sel_pos: signal(None),
             details: Rc::default(),
         };
@@ -4927,12 +4958,11 @@ pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let start = p.start(p.depth);
     let text = inline_text(p.parent());
     let off = pos - start;
+    let end = utf16_len(&text);
     let mut at = 0;
     for w in text.split_word_bounds() {
         let len = w.encode_utf16().count();
-        if off >= at && off < at + len
-            || (off == at + len && at + len == text.encode_utf16().count())
-        {
+        if off >= at && off < at + len || (off == at + len && at + len == end) {
             return Some((start + at, start + at + len));
         }
         at += len;
@@ -6238,6 +6268,86 @@ mod tests {
         assert!(!tree.table_holders.contains_key(&top));
         assert!(!tree.table_holders.contains_key(&inner));
         assert_eq!(tree.table_holders.len(), 3);
+    }
+
+    /// `word_at` as it was: the text's UTF-16 length counted again for
+    /// each word.
+    fn word_at_counting_per_word(doc: &Node, pos: usize) -> Option<(usize, usize)> {
+        let p = doc.resolve(pos).ok()?;
+        if !p.parent().inline_content() {
+            return None;
+        }
+        let start = p.start(p.depth);
+        let text = inline_text(p.parent());
+        let off = pos - start;
+        let mut at = 0;
+        for w in text.split_word_bounds() {
+            let len = w.encode_utf16().count();
+            if off >= at && off < at + len
+                || (off == at + len && at + len == text.encode_utf16().count())
+            {
+                return Some((start + at, start + at + len));
+            }
+            at += len;
+        }
+        Some((pos, pos))
+    }
+
+    #[test]
+    fn the_word_at_each_position_is_the_one_found_before() {
+        use crate::rich_editor::tables::test_util::{doc, p, schema};
+        let s = schema();
+        let hard_break = s
+            .node("hardBreak", None, Fragment::empty(), vec![])
+            .unwrap();
+        let mixed = s
+            .node(
+                "paragraph",
+                None,
+                Fragment::from(vec![
+                    s.text("one two, 😀 three", vec![]),
+                    hard_break,
+                    s.text("four", vec![]),
+                ]),
+                vec![],
+            )
+            .unwrap();
+        let d = doc(vec![p("hello world"), p(""), p("a"), mixed, p("end. ")]);
+        for pos in 0..=d.content().size() {
+            assert_eq!(
+                word_at(&d, pos),
+                word_at_counting_per_word(&d, pos),
+                "at {pos}"
+            );
+        }
+        // The end of a paragraph's text is in its last word.
+        assert_eq!(word_at(&d, 12), Some((7, 12)));
+    }
+
+    /// Run with `--ignored --nocapture` in release for the numbers: the
+    /// word at the end of a long paragraph (a double click, a long press).
+    #[test]
+    #[ignore = "timing"]
+    fn bench_word_at_the_end_of_a_long_paragraph() {
+        use std::{hint::black_box, time::Instant};
+
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let d = doc(vec![p(&"word ".repeat(4_000))]);
+        let end = d.content().size() - 1;
+        let at = Instant::now();
+        let mut before = None;
+        for _ in 0..5 {
+            before = black_box(word_at_counting_per_word(&d, end));
+        }
+        let before_time = at.elapsed() / 5;
+        let at = Instant::now();
+        let mut after = None;
+        for _ in 0..5 {
+            after = black_box(word_at(&d, end));
+        }
+        let after_time = at.elapsed() / 5;
+        assert_eq!(before, after);
+        eprintln!("4,000 words: counted per word {before_time:?}, counted once {after_time:?}");
     }
 }
 

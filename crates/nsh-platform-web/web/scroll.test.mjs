@@ -70,6 +70,38 @@ test('scrollbar={false} hides the bar on either axis', () => {
   }
 });
 
+test('a scroll reports its current offset without reading layout after painting the thumb', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  const actions = [];
+  p.showBar = () => actions.push('thumb');
+  p.schedule = () => {};
+  p.wasm = { nsh_scroll: (...args) => actions.push(args) };
+  let top = 80;
+  const el = {
+    _id: 3, _applied: 1, _pull: 2,
+    get scrollLeft() { actions.push('left'); return 5; },
+    get scrollTop() { actions.push('top'); return top; },
+  };
+  p.scrolled(el);
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 78, 1]]);
+
+  // A notification raised inside an engine call observes the offset and
+  // the applied command together when it can enter the engine again.
+  actions.length = 0;
+  p.call(() => {
+    p.scrolled(el);
+    top = 100;
+    el._applied = 2;
+  });
+  assert.deepEqual(actions, ['left', 'top', 'thumb', [3, 5, 98, 2]]);
+
+  actions.length = 0;
+  p.trapped = true;
+  p.scrolled(el);
+  assert.deepEqual(actions, ['thumb']);
+});
+
 test('scrollbarInset keeps the bar clear of bars floating over the view', () => {
   shown.length = 0;
   const el = scroll();
@@ -866,7 +898,8 @@ function moving(t) {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { p, el, full } = scroller();
-  Object.assign(p, { shaderViews: new Set(), call() {}, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+  // A test step calls into the engine as any call does (`call`).
+  Object.assign(p, { shaderViews: new Set(), call(f) { f(this.wasm); }, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
   Object.assign(p.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
   p.root.getAnimations = () => [];
   const animating = () => p.testStep({ query: { query: 'animating' } }).value;

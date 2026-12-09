@@ -204,6 +204,8 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
+引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
+
 ## 命令
 
 命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。
@@ -230,6 +232,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 ```
 
 ## 会话
+
+`createRichEditor(options)` 返回一个 `RichEditorSession`，即 `RichEditor` 显示的对象（`editor={…}`）：
 
 | 成员 | 含义 |
 | --- | --- |
@@ -464,6 +468,33 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 - `withMention(schema, { name?, char? })` 添加 Tiptap 的提及节点：带 `id`、`label` 和触发字符的行内原子节点，在文本中写作 `@label`，在 HTML 中写作 `<span data-type="mention">`。`insertMention(range, id, label?)` 用一个提及和一个空格替换建议的范围。
 
 弹出层属于应用：它读取建议的状态，放在 `coordsAtPos(range.from)` 处，并以自己的方式绘制条目。
+
+## 查找与替换
+
+`search` 插件就是 ProseMirror 的 [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search)，名称与它一致：设置查询后，所有匹配都会高亮，再用命令在匹配之间移动和替换。
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// 查找栏的输入变化时：
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // 选中下一个匹配（Enter），到末尾回到开头
+editor.run(findPrev()); // 上一个（Shift-Enter）
+editor.run(replaceNext()); // 替换选中的匹配，并选中下一个
+editor.run(replaceAll()); // 全部替换，一次撤销
+```
+
+- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
+- `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
+- `editor.getSearchState()` 返回 `{ query, range }`（没有插件时为 `null`）；`editor.getMatchHighlights()` 按顺序返回各匹配的范围，「第 3 个，共 12 个」就是选区在其中的位置。在 `transaction` 事件里读取。
+- 匹配用 `matchClass`（`bg-amber-400/30`）绘制，选中的匹配用 `activeMatchClass`（`bg-amber-400/70`）：`search({ matchClass, activeMatchClass })`。`search({ initialQuery, initialRange })` 可以带初始查询。
+
+查找栏由应用自己实现：输入框、快捷键（Mod-f、Enter、Escape）和显示位置。
 
 ## 块编辑器
 

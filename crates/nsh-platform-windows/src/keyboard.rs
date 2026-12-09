@@ -900,6 +900,7 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key.modifiers.alt_graph = alt_graph(event);
     key.repeat = down && event.repeat;
     key.default_prevented = default_prevented;
+    key.is_composing = event.vk == crate::keymap::VK_PROCESSKEY;
     key
 }
 
@@ -916,6 +917,7 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, true, captured);
+    key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
@@ -1066,6 +1068,7 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
     let mut key = core_event(event, false, captured);
+    key.is_composing |= crate::text_input::is_composing(&view);
     key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyUp, EventPayload::Key(key));
 }
@@ -1132,12 +1135,11 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
 mod tests {
     use nsh_core::{
         EventMask, MountItem, ROOT_ID, ViewProps,
-        keymap::{Keystroke, Modifiers as CoreModifiers},
+        keymap::{Key, Keystroke, Modifiers as CoreModifiers},
     };
 
     use super::*;
     use crate::{geom::rect, input::Modifiers};
-    use nsh_core::keymap::Key;
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
         for item in items {
@@ -1618,6 +1620,9 @@ mod tests {
         assert_eq!(reported.key.as_str(), "Escape");
         assert_eq!(reported.code, "");
         assert!(reported.default_prevented);
+        assert!(!reported.is_composing);
+        let composing = core_event(&key(crate::keymap::VK_PROCESSKEY), true, false);
+        assert!(composing.is_composing);
         // An unrelated sibling portal has no such ancestor: nothing is
         // heard or captured, and a key there is not consumed.
         let sibling = under(&surface, ROOT_ID, 8, false);

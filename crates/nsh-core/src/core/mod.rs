@@ -214,6 +214,8 @@ struct RootState {
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
+    /// Slot in [`Core::roots`] for non-overlay layout roots (O(1) removal).
+    root_slot: Option<usize>,
 }
 
 /// Paragraph settings of a text block (or input).
@@ -576,6 +578,8 @@ struct ShaderNode {
     layer: Option<Arc<crate::shader::ShaderLayer>>,
     /// The fill source revision whose pipeline refusal was already reported.
     refused_revision: u64,
+    /// The source revision whose first frame was reported (`onReady`).
+    ready_revision: u64,
 }
 
 /// How long a shader transition runs by default.
@@ -677,7 +681,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…), kept in a byte: the core keeps one record per node.
+/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
+/// core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -691,9 +696,22 @@ impl Positional {
     /// Its children take its own position among its siblings
     /// (`Prop::PassPosition`), which `position_used` keeps while known.
     const PASS: Self = Self(4);
+    /// Its `space-*` children moved and wait in `Core::position_parents`
+    /// for their spacing margins to be synced (`classes.rs` `flush_positions`).
+    const SPACING: Self = Self(8);
+    /// It is styled with the margin its parent's `space-*` gives it.
+    const SPACED: Self = Self(16);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
+    }
+
+    fn set(&mut self, flag: Self, on: bool) {
+        if on {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
     }
 
     fn remove(&mut self, flag: Self) {
@@ -741,14 +759,23 @@ struct Node {
     /// (`ElementRef::hover_at`): its classes and the `group-hover:`
     /// classes inside it read it with its own states.
     passed_hover: bool,
+    /// How many nodes inside it (not itself) read a group's states: their
+    /// classes have `group-*:` variants or they show a group's press
+    /// (`classes.rs` `count_group_readers`). A group whose subtree has none
+    /// is not walked when its states change.
+    group_inside: u32,
+    /// A group's: the states the `group-*:` classes inside it were last
+    /// told of (`classes.rs` `states_changed`): only the readers of the bits
+    /// that differ from these are restyled. Kept here, not with what only
+    /// some nodes have, as every group row of a list sets it on its first
+    /// hover: that must not allocate.
+    group_seen: u16,
     /// What only some nodes have: state styles, the styles of a page's
     /// header or a list's content ([`classes::NodeParts`]).
     parts: Option<Box<classes::NodeParts>>,
-    /// What its children's positions among them are to it
-    /// ([`Positional`]).
+    /// What its children's positions among them are to it, and whether
+    /// it is spaced among its siblings ([`Positional`]).
     positional: Positional,
-    /// Styled with the margin its parent's `space-*` gives it.
-    spaced: bool,
     /// What the views above it passed on to it, as it took it last
     /// ([`Core::inherit`]): its texts, inputs and drawings read it, and its
     /// classes its color (`currentColor`). Taken out of the tree, it keeps
@@ -863,6 +890,19 @@ struct Node {
     /// [`Self::children`]: every index `>= created_end` has no created rank-0
     /// child, so tail appends and culling avoid scanning uncreated siblings.
     created_end: u32,
+    /// Number of overlay nodes (`Node::is_overlay`) in this node's subtree,
+    /// including itself: lets inserts, unlinks, and `display: none` toggles
+    /// skip overlay work in O(1) when zero.
+    subtree_overlays: u32,
+    /// Whether this node itself keeps its native view across scroll culling
+    /// (`cull.rs` `node_keeps_view`).
+    reclaim_self: bool,
+    /// Count of nodes in this subtree (not crossing uncreated overlays) with
+    /// [`Self::reclaim_self`] set: lets `reclaimable` reject in O(1).
+    unreclaimable_count: u32,
+    /// Count of nodes in this subtree visited by `reclaimable` (not crossing
+    /// uncreated overlays): lets `RECLAIM_MAX_NODES` be checked in O(1).
+    reclaim_nodes: u32,
     /// What few nodes set ([`Rare`]); `None` while all of it is default.
     rare: Option<Box<Rare>>,
 }
@@ -1035,6 +1075,11 @@ thread_local! {
 }
 
 impl Node {
+    /// It is styled with the margin its parent's `space-*` gives it.
+    fn spaced(&self) -> bool {
+        self.positional.has(Positional::SPACED)
+    }
+
     /// Its rare parts, the defaults while it has set none.
     fn rare(&self) -> &Rare {
         match &self.rare {
@@ -1170,6 +1215,12 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
+        // A text without a transition of its own eases the color it
+        // inherits with the view that sets it ([`Inherited::color_transition`]).
+        if self.kind == Kind::Text && style.transition.is_none() && self.text_style.color.is_none()
+        {
+            style.transition = self.inherits.color_transition;
+        }
         style.shows_label = self.rare().cell_label != terminal_layout::Labelled::No;
         style.label_arrow_only = self.rare().cell_label == terminal_layout::Labelled::Arrow;
         if let Some(sides) = self.rare().cell_border {
@@ -1272,9 +1323,10 @@ impl Node {
             },
             projected: 0,
             passed_hover: false,
+            group_inside: 0,
+            group_seen: 0,
             parts: None,
             positional: Positional::NONE,
-            spaced: false,
             inherits: inherited.clone(),
             ch: 0.0,
             reads_ch: false,
@@ -1309,6 +1361,10 @@ impl Node {
             overlay_watched: 0,
             detached_children: false,
             created_end: 0,
+            subtree_overlays: 0,
+            reclaim_self: false,
+            unreclaimable_count: 0,
+            reclaim_nodes: 1,
             rare: Rare::of(kind),
             dirty: 0,
             queued: false,
@@ -1370,9 +1426,34 @@ struct TextContext<P> {
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
-    /// ([`pretty_width`]), with the last width asked for and what it gave
-    /// (`NAN` for none). Boxed: few texts say it.
-    pretty: Option<Box<(f32, Points)>>,
+    /// ([`pretty_width`]). Boxed: few texts say it.
+    pretty: Option<Box<Pretty<P>>>,
+}
+
+/// What `text-pretty` keeps of a text between layouts ([`pretty_width`]).
+struct Pretty<P> {
+    /// The last width asked for (`NAN` for none) and the width it gave.
+    asked: f32,
+    gave: Points,
+    /// A clamped text prepared without its clamp, made the first time it is
+    /// needed and dropped with [`TextContext::prepared`].
+    unclamped: Option<P>,
+}
+
+impl<P> Pretty<P> {
+    fn new() -> Self {
+        Self {
+            asked: f32::NAN,
+            gave: Points::ZERO,
+            unclamped: None,
+        }
+    }
+
+    /// Forgets what it worked out: the text, or how it is typeset, changed.
+    fn reset(&mut self) {
+        self.asked = f32::NAN;
+        self.unclamped = None;
+    }
 }
 
 /// A text measures `size` at every maximum width from `narrowest` to
@@ -1413,6 +1494,24 @@ struct Inherited {
     indent: Option<Points>,
     /// The paint properties ([`Core::resolved_paint`]).
     paint: PaintStyle,
+    /// The color transition of the nearest view that sets `color`: a text
+    /// without a `transition` of its own eases its inherited color with
+    /// it, as CSS's inherited `color` follows its parent's animated value
+    /// ([`Node::mounted_view_style`]).
+    color_transition: Option<crate::effects::Transition>,
+}
+
+/// The part of `style`'s transition that eases colors, which the texts
+/// inside take for the color they inherit.
+fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
+    let t = style.transition?;
+    use crate::effects::{Transition, TransitionProps};
+    t.properties
+        .has(TransitionProps::COLORS)
+        .then_some(Transition {
+            properties: TransitionProps(TransitionProps::COLORS),
+            ..t
+        })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's
@@ -1710,12 +1809,12 @@ pub struct Core<M: TextEngine> {
     /// culling looked at the scroll views among them (`cull.rs`).
     cells_framed: bool,
     /// The walk of [`Core::sync_culled`], kept for its buffer: each view
-    /// with where it is in the scroll view's content and how far the
-    /// transforms around it may move it (`cull.rs`).
-    cull_scratch: Vec<(Key, f32, f32, f32, f32)>,
-    /// The walk of `Core::reclaimable`, kept for its buffer: it runs for
-    /// every made view far away on each scroll (`cull.rs`).
-    reclaim_scratch: Vec<Key>,
+    /// with where it is in the scroll view's content, how far the
+    /// transforms around it may move it, and its active settle candidate (`cull.rs`).
+    cull_scratch: Vec<(Key, f32, f32, f32, f32, Option<Key>)>,
+    /// Reused buffers for [`Core::reclaim`].
+    cull_reclaim_stack: Vec<Key>,
+    cull_reclaim_order: Vec<Key>,
     /// The walk of `queue_overlays_in`, kept for its buffer.
     overlay_scratch: Vec<Key>,
     /// Raised by whatever may move a scroll view's content or change which
@@ -1723,6 +1822,16 @@ pub struct Core<M: TextEngine> {
     /// op, a layout, a frame set, a view made elsewhere. The columns
     /// culling found are kept while it stays (`cull.rs`).
     cull_epoch: u64,
+    /// Raised when any node's intrinsic reclaimability changes without a
+    /// `cull_epoch` bump (hover/press/focus state or overlay creation).
+    reclaim_epoch: u64,
+    /// Off-screen unreclaimable containers whose reclaimable descendants have
+    /// already been reclaimed under `(cull_settled_epoch, cull_settled_reclaim_epoch,
+    /// cull_settled_holders)`: skipped on subsequent scroll frames (`cull.rs`).
+    cull_settled: rustc_hash::FxHashSet<Key>,
+    cull_settled_epoch: u64,
+    cull_settled_reclaim_epoch: u64,
+    cull_settled_holders: Vec<Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,
@@ -1788,7 +1897,7 @@ pub struct Core<M: TextEngine> {
     shared: shared::SharedElements,
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
-    relators: Vec<relations::Relator>,
+    relators: relations::Relators,
     /// What they follow, or frames around them, changed since they were
     /// placed.
     follow_changed: bool,
@@ -1821,8 +1930,12 @@ pub struct Core<M: TextEngine> {
     /// pictures: what is above them changed though their mount items no
     /// longer lead there ([`Core::mark_shader_inputs`]).
     unlinked_from: Vec<NodeId>,
-    /// Live screens, modals and header items.
+    /// Live screens, modals and header items (non-overlay layout roots).
     roots: Vec<Key>,
+    /// Number of live `Kind::Modal` nodes; skips `sync_hidden_modals` when 0.
+    modal_count: u32,
+    /// A modal or an ancestor of one moved or toggled `display: none`.
+    modals_dirty: bool,
     /// Attached input accessories by `nativeID`.
     accessories: rustc_hash::FxHashMap<Box<str>, NodeId>,
     /// Height of the native header bar of screens: normal and large title.
@@ -2059,6 +2172,11 @@ pub struct Core<M: TextEngine> {
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
     position_parents: Vec<Key>,
+    /// Settled sibling counts per positional parent for O(1) tail-append updates.
+    positional_parents: rustc_hash::FxHashMap<Key, classes::PositionalParent>,
+    /// Children whose `space-*` margin may have changed since the last
+    /// [`Core::flush_positions`]: `(key, id, was_spaced_before_insert)`.
+    spacing_moved: Vec<(Key, NodeId, bool)>,
     /// Views whose `onContextMenu` yields to one around them
     /// ([`Prop::ContextMenuFallback`]).
     context_menu_fallbacks: rustc_hash::FxHashSet<NodeId>,
@@ -2238,9 +2356,15 @@ impl<M: TextEngine> Core<M> {
             cull_made: false,
             cells_framed: false,
             cull_scratch: Vec::new(),
-            reclaim_scratch: Vec::new(),
+            cull_reclaim_stack: Vec::new(),
+            cull_reclaim_order: Vec::new(),
             overlay_scratch: Vec::new(),
             cull_epoch: 0,
+            reclaim_epoch: 0,
+            cull_settled: Default::default(),
+            cull_settled_epoch: u64::MAX,
+            cull_settled_reclaim_epoch: u64::MAX,
+            cull_settled_holders: Vec::new(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             columns_epoch: 0,
@@ -2264,7 +2388,7 @@ impl<M: TextEngine> Core<M> {
             sticky_changed: false,
             followers: Vec::new(),
             shared: shared::SharedElements::default(),
-            relators: Vec::new(),
+            relators: relations::Relators::default(),
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,
@@ -2276,6 +2400,8 @@ impl<M: TextEngine> Core<M> {
             pictured: Default::default(),
             unlinked_from: Vec::new(),
             roots: Vec::new(),
+            modal_count: 0,
+            modals_dirty: false,
             accessories: Default::default(),
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
@@ -2353,6 +2479,8 @@ impl<M: TextEngine> Core<M> {
             inheriting: Vec::new(),
             queue: Vec::new(),
             position_parents: Vec::new(),
+            positional_parents: Default::default(),
+            spacing_moved: Vec::new(),
             context_menu_fallbacks: Default::default(),
             needs_layout: true,
             tailwind: Tailwind::new(),
@@ -2735,6 +2863,21 @@ impl<M: TextEngine> Core<M> {
         self.components.runtime.set_updater(updater);
     }
 
+    /// Warns (once per page) of a `NavPage` put anywhere but in a
+    /// `NavStack`: only a stack shows its pages, so it would be blank.
+    fn warn_misplaced_page(&mut self, parent: NodeId, child: NodeId) {
+        let (Ok(p), Ok(c)) = (self.key(parent), self.key(child)) else {
+            return;
+        };
+        if self.nodes[c as usize].kind == Kind::Screen && self.nodes[p as usize].kind != Kind::Stack
+        {
+            self.deny(format!(
+                "a `NavPage` (node {child}) is rendered outside a `NavStack`: it is not shown; \
+                 render it from a `NavStack`'s route, or use a `View`"
+            ));
+        }
+    }
+
     /// Logs (once) that the app was refused `what`.
     fn deny(&mut self, what: String) {
         if self.denied.len() < 256 && self.denied.insert(what.clone()) {
@@ -2763,6 +2906,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.measure_cache.resizing = None;
+        self.measure_cache.clear_prepared();
         let keys: Vec<(Key, LayoutId)> = self
             .nodes
             .iter()
@@ -2772,6 +2916,10 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
+            cx.prepared = None;
+            if let Some(field) = &mut cx.field {
+                field.prepared = None;
+            }
             if std::mem::take(&mut cx.held) {
                 self.layout.mark_dirty(layout);
                 self.needs_layout = true;
@@ -2967,12 +3115,18 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id))
             .map(|(key, _)| key);
         holders.extend(focus);
-        // A shown overlay is in the view: not every hint of a document.
+        // A shown overlay is in `shown_overlays`: not every hint of a document.
         let at = holders.len();
-        holders.extend(self.overlay_state.near.iter().copied().filter(|&key| {
-            self.overlay(key)
-                .is_some_and(|o| o.host.is_some() && o.config.hint.is_none())
-        }));
+        holders.extend(
+            self.overlay_state
+                .shown_overlays
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    self.overlay(key)
+                        .is_some_and(|o| o.host.is_some() && o.config.hint.is_none())
+                }),
+        );
         holders[at..].sort_unstable();
         let mut kept: Vec<(Key, u32)> = Vec::new();
         for &holder in &holders {
@@ -3304,6 +3458,9 @@ impl<M: TextEngine> Core<M> {
             cx.same_lines = None;
             cx.no_ahead = false;
             cx.laid_out = None;
+            if let Some(p) = &mut cx.pretty {
+                p.reset();
+            }
             if let Some(field) = &mut cx.field {
                 field.prepared = None;
                 field.cache = None;
@@ -3587,7 +3744,7 @@ impl<M: TextEngine> Core<M> {
                         && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
                     if overlay_listeners {
-                        self.dirty_overlay_listeners();
+                        self.dirty_overlay_watch();
                     }
                     if key_events {
                         self.key_ancestry_dirty = true;
@@ -3625,6 +3782,7 @@ impl<M: TextEngine> Core<M> {
                 before,
             } => {
                 self.insert(parent, child, before)?;
+                self.warn_misplaced_page(parent, child);
                 // Its corners follow its new parent's.
                 if let Ok(key) = self.key(child)
                     && self.nodes[key as usize].rare().parent_corners
@@ -4112,9 +4270,16 @@ impl<M: TextEngine> Core<M> {
     /// (`set_root_size`), else, for the root of a window of the app's own,
     /// the window's size as the core knows it (its content's with
     /// `sizeToContent`, the placement's or `defaultSize`), else a dialog's
+    /// window's: that of the window of the app's own it shows in, or the
     /// main window's. `None`: a window whose size only its platform knows,
     /// laid out at its content's size until the platform reports it, never
     /// at the main window's.
+    ///
+    /// A dialog in a window of the app's own is first laid out before the
+    /// platform reports its size: at the main window's (the surface's,
+    /// which an app showing its content in `<Window>` never resizes), its
+    /// first frame would show its content placed for that size, as a
+    /// side sheet flashing away from its edge (#5124).
     pub(crate) fn root_view_size(&self, key: Key) -> Option<Size<Points>> {
         let node = &self.nodes[key as usize];
         if let Some(size) = node.root.as_ref().and_then(|r| r.reported) {
@@ -4122,6 +4287,13 @@ impl<M: TextEngine> Core<M> {
         }
         if self.window_ids.values().any(|(id, _)| *id == node.id) {
             return self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+        }
+        let window = self.window_of(key);
+        if window != crate::ROOT_ID
+            && let Ok(window) = self.key(window)
+            && let Some(size) = self.root_view_size(window)
+        {
+            return Some(size);
         }
         Some(self.viewport)
     }
@@ -4318,7 +4490,9 @@ impl<M: TextEngine> Core<M> {
             let starts = std::mem::take(&mut self.transition_starts);
             self.mount.splice(0..0, starts);
         }
-        if std::mem::take(&mut self.tab_places_stale) && !self.overlays.is_empty() {
+        if std::mem::take(&mut self.tab_places_stale)
+            && !self.overlay_state.shown_overlays.is_empty()
+        {
             self.order_overlays_for_tab();
         }
         if std::mem::take(&mut self.tree_order_changed) {
@@ -4426,8 +4600,7 @@ impl<M: TextEngine> Core<M> {
         self.sync_colors();
         self.sync_ch();
         self.sync_fixed();
-        // Before `sync_overlays`, which clears the flag both read.
-        if self.overlay_state.hosts_dirty {
+        if std::mem::take(&mut self.modals_dirty) && self.modal_count > 0 {
             self.sync_hidden_modals();
         }
         self.sync_overlays();
@@ -4437,7 +4610,10 @@ impl<M: TextEngine> Core<M> {
         }
         // The rows holding the focus or an open overlay stay rendered,
         // before the lists update their windows.
-        if self.focus.is_some() || !self.overlays.is_empty() || !self.kept_lists.is_empty() {
+        if self.focus.is_some()
+            || !self.overlay_state.shown_overlays.is_empty()
+            || !self.kept_lists.is_empty()
+        {
             self.sync_kept();
         }
         self.sync_back();
@@ -4523,7 +4699,7 @@ impl<M: TextEngine> Core<M> {
         if !self.decorated.is_empty() {
             self.layout_scrollbars();
         }
-        if !self.overlays.is_empty() {
+        if !self.overlay_state.shown_overlays.is_empty() {
             self.place_overlays();
         }
         if !self.fitted_pending.is_empty() {
@@ -4941,7 +5117,7 @@ impl<M: TextEngine> Core<M> {
         let key = self.nodes.insert(Node::new(id, kind, &self.base_inherited)) as Key;
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this id for the first time.
-        self.dirty_overlay_listeners();
+        self.note_explicit_anchor_id(id, false);
         Ok(key)
     }
 
@@ -4958,7 +5134,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this alias for the first time.
-        self.dirty_overlay_listeners();
+        self.note_explicit_anchor_id(alias, true);
         Ok(())
     }
 
@@ -4971,7 +5147,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
-            self.dirty_overlay_listeners();
+            self.note_explicit_anchor_id(id, false);
         }
     }
 
@@ -5292,8 +5468,8 @@ impl<M: TextEngine> Core<M> {
         {
             self.scrollbars_pending.push(key);
         }
-        if kind.is_root() {
-            self.roots.push(key);
+        if kind.is_root() && kind != Kind::Overlay {
+            self.add_root(key);
         }
         if kind == Kind::Input {
             self.measure_input(key);
@@ -5303,7 +5479,39 @@ impl<M: TextEngine> Core<M> {
         {
             self.overlay_made(key, layout);
         }
+        self.sync_reclaim_self(key);
         self.sync_layout_style(key);
+    }
+
+    /// Registers a non-overlay layout root (`Screen`, `Modal`, `HeaderItem`,
+    /// `InputAccessory`) with an O(1) back-index in [`RootState::root_slot`].
+    fn add_root(&mut self, key: Key) {
+        let slot = self.roots.len();
+        self.roots.push(key);
+        let node = &mut self.nodes[key as usize];
+        if let Some(root) = node.root.as_mut() {
+            root.root_slot = Some(slot);
+        }
+        if node.kind == Kind::Modal {
+            self.modal_count += 1;
+            self.modals_dirty = true;
+        }
+    }
+
+    /// Removes a non-overlay layout root from [`Self::roots`] in O(1).
+    fn remove_root_slot(&mut self, slot: usize, is_modal: bool) {
+        if slot < self.roots.len() {
+            self.roots.swap_remove(slot);
+            if let Some(&moved) = self.roots.get(slot)
+                && let Some(root) = self.nodes[moved as usize].root.as_mut()
+            {
+                root.root_slot = Some(slot);
+            }
+        }
+        if is_modal {
+            self.modal_count -= 1;
+            self.modals_dirty = true;
+        }
     }
 
     /// Node `id`, a view no child is in yet, becomes a `tag` (a component's
@@ -5351,6 +5559,12 @@ impl<M: TextEngine> Core<M> {
         });
         if !in_place && parent != NO_KEY {
             self.unlink_inner(key, false, false, false);
+        } else if parent != NO_KEY
+            && self.nodes[parent as usize]
+                .positional
+                .has(Positional::CHILDREN)
+        {
+            self.positional_parents.remove(&parent);
         }
         // Its `Create` and `Insert` so far go, with the other retagged
         // views' in one pass ([`Self::drop_retagged`]).
@@ -5386,7 +5600,7 @@ impl<M: TextEngine> Core<M> {
         // What it passes on follows its kind (a text passes on its color,
         // alignment and indent only).
         self.repass(key);
-        self.dirty_overlays();
+        self.note_explicit_anchor_id(id, false);
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -5744,7 +5958,8 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id)?;
         let node = &mut self.nodes[key as usize];
         node.set_rare(patch, |r| &mut r.inline_style);
-        if node.classes.is_some() || node.spaced || node.rare().inline_style.reads_current_color() {
+        if node.classes.is_some() || node.spaced() || node.rare().inline_style.reads_current_color()
+        {
             self.restyle(key);
             return Ok(());
         }
@@ -6028,6 +6243,11 @@ impl<M: TextEngine> Core<M> {
         // ... and so is the content's of a render placed there.
         let content_align_changed = node.vertical_align != vertical_align && !node.inline;
         let accent_changed = !view_same && node.view_style.accent_color != new_view.accent_color;
+        // The color transition the texts inside ease their inherited color
+        // with ([`Inherited::color_transition`]).
+        let color_transition_changed = !view_same
+            && text.get().color.is_some()
+            && color_transition(&node.view_style) != color_transition(new_view);
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -6036,6 +6256,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.vertical_align = vertical_align;
+        if !view_same || animation_changed {
+            self.sync_reclaim_self(key);
+        }
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
         if clip_changed {
@@ -6080,7 +6303,13 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
-            self.dirty_overlays();
+            if self.nodes[key as usize].subtree_overlays > 0 {
+                self.queue_overlays_in(key, true);
+            }
+            if self.modal_count > 0 {
+                self.modals_dirty = true;
+                self.dirty_overlay_watch();
+            }
         }
         // Children taking its corners (inside its borders and padding)
         // take the new ones.
@@ -6147,6 +6376,8 @@ impl<M: TextEngine> Core<M> {
         // the change, and the nodes inside take what it passes on now.
         if paint_changed || text_changed {
             self.mark_painted(key);
+            self.repass(key);
+        } else if color_transition_changed {
             self.repass(key);
         }
         if flipped {
@@ -6293,7 +6524,7 @@ impl<M: TextEngine> Core<M> {
             list.set_mirrored(mirrored);
         }
         // A spaced child's margin is on its end side.
-        let logical = node.has_logical || node.spaced;
+        let logical = node.has_logical || node.spaced();
         let kind = node.kind;
         if let Some(base) = node
             .rare
@@ -7018,6 +7249,32 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Takes the `onReady` of a mounted fill or effect whose first frame
+    /// for `revision` was drawn: once per source assignment, never for a
+    /// replaced source or a view off the tree.
+    #[doc(hidden)]
+    pub fn shader_first_frame(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        let state = node.rare().shader.as_ref()?;
+        if revision == 0
+            || state.ready_revision == revision
+            || state.layer.as_ref()?.source_revision != revision
+        {
+            return None;
+        }
+        if !node.created || !self.in_tree(key) || !node.mounted_events().contains(EventKind::Ready)
+        {
+            return None;
+        }
+        self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())?
+            .ready_revision = revision;
+        Some(EventPayload::None)
+    }
+
     /// Resubmits retained fills' results after a commit reattaches them.
     /// Delivery rechecks the revision and tree after earlier queued input.
     #[doc(hidden)]
@@ -7118,7 +7375,7 @@ impl<M: TextEngine> Core<M> {
                     .with_role(state.role)
                     .with_overflow(state.overflow)
                     .with_progress(progress, animated);
-            if state.role == R::Fill {
+            if matches!(state.role, R::Fill | R::Effect) {
                 layer.source_revision = match &state.layer {
                     Some(old) if old.shader == layer.shader => old.source_revision,
                     _ => {
@@ -8223,12 +8480,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Overlay(crate::OverlayProp::Trigger(trigger)) => {
-                if let Some(state) = self.overlay_mut(key)
-                    && state.trigger != trigger
-                {
-                    state.trigger = trigger;
-                    self.dirty_overlay_listeners();
-                }
+                self.set_overlay_trigger(key, trigger);
                 return Ok(());
             }
             Prop::Overlay(crate::OverlayProp::StaysOpen(stays)) => {
@@ -8236,7 +8488,7 @@ impl<M: TextEngine> Core<M> {
                     && state.stays_open != stays
                 {
                     state.stays_open = stays;
-                    self.dirty_overlay_listeners();
+                    self.dirty_overlay_watch();
                 }
                 return Ok(());
             }
@@ -8251,7 +8503,7 @@ impl<M: TextEngine> Core<M> {
                     {
                         self.mark(key, dirty::EVENTS);
                     }
-                    self.dirty_overlay_listeners();
+                    self.dirty_overlay_watch();
                 }
                 return Ok(());
             }
@@ -8260,7 +8512,7 @@ impl<M: TextEngine> Core<M> {
                     && state.escape_only != escape_only
                 {
                     state.escape_only = escape_only;
-                    self.dirty_overlay_listeners();
+                    self.dirty_overlay_watch();
                 }
                 return Ok(());
             }
@@ -8269,13 +8521,15 @@ impl<M: TextEngine> Core<M> {
                 // A hint makes an overlay a tooltip's, which counts among no
                 // siblings (`is_element_child`): theirs move.
                 let parent = node.parent;
-                if matches!(prop, OverlayProp::Hint(_))
-                    && parent != NO_KEY
-                    && self.nodes[parent as usize]
+                if matches!(prop, OverlayProp::Hint(_)) && parent != NO_KEY {
+                    if self.nodes[parent as usize]
                         .positional
                         .has(Positional::CHILDREN)
-                {
-                    self.queue_positions(parent);
+                    {
+                        self.positional_parents.remove(&parent);
+                        self.queue_positions(parent);
+                    }
+                    self.queue_spacing(parent, NO_KEY, None);
                 }
                 self.set_overlay_config(key, |c| match prop {
                     OverlayProp::Anchor(v) => c.anchor = v,
@@ -8733,6 +8987,259 @@ impl<M: TextEngine> Core<M> {
         Ok(())
     }
 
+    /// Replaces an uncreated `RowPlaceholder` node (`old_id`) in `parent_id`
+    /// with a single detached node (`new_id`) at the same slot in both
+    /// `parent.children` and `layout.children` in O(1), without shifting child
+    /// vectors or deferring a detach compaction. Returns `false` when any
+    /// precondition does not hold so the caller falls back to general insert
+    /// and release.
+    pub(super) fn replace_placeholder_node_in_place(
+        &mut self,
+        parent_id: NodeId,
+        old_id: NodeId,
+        new_id: NodeId,
+        slot: usize,
+        parent_offset: &mut usize,
+    ) -> bool {
+        let (Ok(parent), Ok(old_key), Ok(new_key)) =
+            (self.key(parent_id), self.key(old_id), self.key(new_id))
+        else {
+            return false;
+        };
+        if old_key == self.root || new_key == self.root {
+            return false;
+        }
+        self.flush_detached_node(parent);
+        if (!self.runs.is_empty() || !self.folded.is_empty())
+            && (self.folded.contains_key(&parent)
+                || self.runs.contains_key(&old_id)
+                || self.runs.contains_key(&new_id))
+        {
+            return false;
+        }
+        let parent_layout = {
+            let p = &self.nodes[parent as usize];
+            if p.kind == Kind::Text
+                || p.list.is_some()
+                || p.rare().shader.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.role,
+                        crate::shader::ShaderRole::Screen
+                            | crate::shader::ShaderRole::ScreenTransition
+                    )
+                })
+            {
+                return false;
+            }
+            let Some(layout) = p.layout else {
+                return false;
+            };
+            layout
+        };
+        let old_layout = {
+            let old = &self.nodes[old_key as usize];
+            if old.parent != parent
+                || !old.placeholder
+                || old.kind != Kind::View
+                || old.created
+                || old.inline
+                || old.is_layout_root()
+                || old.is_overlay()
+                || old.stack_rank() != (0, false)
+                || !old.children.is_empty()
+                || old.rare.is_some()
+                || old.root.is_some()
+                || old.scroll.is_some()
+                || old.list.is_some()
+                || old.input.is_some()
+                || old.class_props.is_some()
+                || old.reads_ch
+                || old.states != 0
+            {
+                return false;
+            }
+            let Some(layout) = old.layout else {
+                return false;
+            };
+            layout
+        };
+        let new_layout = {
+            let new = &self.nodes[new_key as usize];
+            if new.parent != NO_KEY
+                || new.created
+                || new.inline
+                || new.is_layout_root()
+                || new.is_overlay()
+                || new.stack_rank() != (0, false)
+                || matches!(
+                    new.kind,
+                    Kind::InputAccessory | Kind::HeaderItem | Kind::Modal | Kind::RawText
+                )
+            {
+                return false;
+            }
+            let Some(layout) = new.layout else {
+                return false;
+            };
+            layout
+        };
+        let Some(depth) = self.depth_outside(new_key, parent) else {
+            return false;
+        };
+        let max = MAX_TREE_DEPTH as u32;
+        if depth + self.nodes[new_key as usize].height > max
+            && depth + self.count_heights(new_key) > max
+        {
+            return false;
+        }
+        let pos = {
+            let children = &self.nodes[parent as usize].children;
+            let hint = slot.saturating_add(*parent_offset);
+            if children.get(hint) == Some(&old_key) {
+                hint
+            } else if let Some((found, looked)) = position_from_ends(children, &old_key) {
+                self.placing(looked);
+                *parent_offset = found.saturating_sub(slot);
+                found
+            } else {
+                return false;
+            }
+        };
+        let layout_pos = {
+            let layout_children = self.layout.children(parent_layout);
+            if layout_children.get(pos) == Some(&old_layout) {
+                pos
+            } else if let Some((found, looked)) = position_near(layout_children, &old_layout, pos) {
+                self.placing(looked);
+                found
+            } else {
+                return false;
+            }
+        };
+
+        // Tear down the replaced placeholder without deferring a detach pass.
+        let old_row_asked = self.nodes[old_key as usize].row_asked;
+        self.resize_settling |= old_row_asked;
+        if !self.shared.views.is_empty() {
+            self.shared_leaving(old_key);
+        }
+        if !self.pictured.is_empty() {
+            self.unlinked_from.push(parent_id);
+        }
+        if !self.overlay_state.tooltips.is_empty() {
+            self.tooltip_released(old_id);
+        }
+        if !self.shared.views.is_empty()
+            || !self.shared.zooming.is_empty()
+            || !self.shared.lifted.is_empty()
+        {
+            self.shared_released(old_key);
+        }
+        if !self.relators.is_empty() {
+            self.release_relator(old_key);
+        }
+        if self
+            .shared_passes
+            .as_ref()
+            .is_some_and(|(k, ..)| *k == old_key)
+        {
+            self.shared_passes = None;
+        }
+        self.dirty_overlay_listeners();
+        self.rust_rows.remove(&old_id);
+        self.group_readers_linked(old_key, false);
+        self.nodes[old_key as usize].parent = NO_KEY;
+
+        // Swap the slot in place in both logical and layout child vectors.
+        self.cull_epoch += 1;
+        self.nodes[parent as usize].children[pos] = new_key;
+        self.nodes[new_key as usize].parent = parent;
+        self.group_readers_linked(new_key, true);
+        self.layout
+            .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
+        self.needs_layout = true;
+
+        let _ = self.nodes.remove(old_key as usize);
+        self.slots.remove(old_id as usize);
+        self.layout.remove(old_layout);
+        self.components.owners.remove(&old_id);
+        self.forget_node_extras(old_id);
+
+        // Apply the new child's attachment bookkeeping (mirroring `insert_with_mode`).
+        self.set_hidden_in_text(new_key, false);
+        if let Some(retags) = self.retags.as_deref_mut() {
+            retags.invalidate_parent(parent);
+        }
+        self.dirty_overlays();
+        self.raise_heights(new_key);
+        self.key_content_changed(parent);
+        self.sync_rank(new_key, Some(pos));
+        self.tree_order_changed |= self.track_tree_order;
+        self.tab_places_stale = true;
+        if self.nodes[new_key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
+            self.focus_moved = true;
+        }
+        self.ch_changed(new_key);
+        self.status_bars_moved |= !self.status_bar_nodes.is_empty();
+        self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
+        self.sticky_changed |= !self.sticky_nodes.is_empty();
+        self.update_direction(new_key);
+        if self.nodes[parent as usize]
+            .rare()
+            .child_perspective
+            .is_some()
+        {
+            self.mark(new_key, dirty::VIEW | dirty::ANIMATION);
+        }
+        self.take_from(new_key, parent);
+        self.groups_changed(new_key, parent);
+        if !self.containers.is_empty() {
+            self.container_moved(new_key);
+        }
+        let child_node = &self.nodes[new_key as usize];
+        if child_node
+            .classes
+            .as_ref()
+            .is_some_and(|c| c.deps() & crate::tailwind::deps::POSITION != 0)
+            || (child_node.positional.has(Positional::PASS)
+                && child_node.positional.has(Positional::CHILDREN))
+        {
+            self.reads_positions(parent);
+        }
+        if self.nodes[parent as usize]
+            .positional
+            .has(Positional::CHILDREN)
+        {
+            self.queue_positions(parent);
+        }
+        self.spacing_changed(parent, new_key);
+        if self.pointer_none_classes > 0 {
+            self.pointer_events_moved(parent);
+        }
+        if self.nodes[parent as usize].created
+            && !{
+                let scope = self.cull_scope(parent);
+                self.hold_back(scope, new_key)
+            }
+        {
+            self.ensure_created(new_key);
+            self.note_created_child(parent, new_key, pos);
+            let before = self.native_before_at(parent, new_key, pos);
+            self.mount.push(MountItem::Insert {
+                parent: parent_id,
+                child: new_id,
+                before,
+            });
+            if let Some(root) = self.nodes[new_key as usize].root.as_mut() {
+                root.held = false;
+            }
+        }
+        if self.nodes[new_key as usize].rare().parent_corners {
+            self.mark(new_key, dirty::VIEW);
+        }
+        true
+    }
+
     fn insert_with_mode<const IN_REORDER_BATCH: bool>(
         &mut self,
         parent_id: NodeId,
@@ -8867,10 +9374,29 @@ impl<M: TextEngine> Core<M> {
             self.set_hidden_in_text(child, false);
         }
         self.nodes[child as usize].parent = parent;
+        self.group_readers_linked(child, true);
         if self.nodes[child as usize].kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
+        let prev_last = if self.nodes[parent as usize]
+            .class_props
+            .as_ref()
+            .is_some_and(|p| p.space.is_some())
+        {
+            self.nodes[parent as usize]
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| self.is_element_child(c))
+        } else {
+            None
+        };
+        let is_tail_append = !IN_REORDER_BATCH
+            && before.is_none()
+            && old_parent != parent
+            && !self.nodes[parent as usize].detached_children;
         if !IN_REORDER_BATCH {
             let child_created_rank0 = {
                 let c = &self.nodes[child as usize];
@@ -8889,7 +9415,38 @@ impl<M: TextEngine> Core<M> {
                 retags.invalidate_parent(parent);
             }
         }
-        self.dirty_overlays();
+        if !is_tail_append
+            && self.nodes[parent as usize]
+                .positional
+                .has(Positional::CHILDREN)
+        {
+            self.positional_parents.remove(&parent);
+        }
+        let child_overlays = self.nodes[child as usize].subtree_overlays;
+        if child_overlays > 0 {
+            self.adjust_subtree_overlays(parent, child_overlays as i32);
+            self.queue_subtree_overlays(child);
+            if inline || old_parent != NO_KEY {
+                self.dirty_overlay_hints();
+            }
+        } else if inline && !self.overlay_state.explicit_anchors.is_empty() {
+            self.dirty_overlay_hints();
+        }
+        if !self.opaque_overlay(child) {
+            let (u, n) = {
+                let c = &self.nodes[child as usize];
+                (c.unreclaimable_count as i32, c.reclaim_nodes as i32)
+            };
+            self.adjust_reclaim_ancestors(parent, u, n);
+        }
+        if self.modal_count > 0 {
+            self.modals_dirty = true;
+            if self.nodes[child as usize].kind == Kind::Modal
+                || !self.overlay_state.shown_overlays.is_empty()
+            {
+                self.dirty_overlay_watch();
+            }
+        }
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.sync_rank(child, Some(pos));
@@ -8935,7 +9492,7 @@ impl<M: TextEngine> Core<M> {
         {
             self.queue_positions(parent);
         }
-        self.spacing_changed(parent, child);
+        self.queue_spacing(parent, child, prev_last);
         if self.pointer_none_classes > 0 {
             self.pointer_events_moved(parent);
         }
@@ -9114,10 +9671,34 @@ impl<M: TextEngine> Core<M> {
             .positional
             .has(Positional::CHILDREN)
         {
+            self.positional_parents.remove(&parent);
             self.queue_positions(parent);
         }
+        let child_overlays = self.nodes[key as usize].subtree_overlays;
+        if child_overlays > 0 {
+            self.adjust_subtree_overlays(parent, -(child_overlays as i32));
+        }
+        if !self.opaque_overlay(key) {
+            let (u, n) = {
+                let c = &self.nodes[key as usize];
+                (c.unreclaimable_count as i32, c.reclaim_nodes as i32)
+            };
+            self.adjust_reclaim_ancestors(parent, -u, -n);
+        }
+        let was_inline = self.nodes[key as usize].inline;
+        self.group_readers_linked(key, false);
         self.nodes[key as usize].parent = NO_KEY;
-        self.dirty_overlays();
+        if child_overlays > 0 {
+            self.queue_subtree_overlays(key);
+        } else if was_inline && !self.overlay_state.explicit_anchors.is_empty() {
+            self.dirty_overlay_hints();
+        }
+        if self.modal_count > 0 {
+            self.modals_dirty = true;
+            if kind == Kind::Modal || !self.overlay_state.shown_overlays.is_empty() {
+                self.dirty_overlay_watch();
+            }
+        }
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -9131,7 +9712,7 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::VIEW | dirty::ANIMATION);
         }
         if !defer {
-            self.spacing_changed(parent, NO_KEY);
+            self.queue_spacing(parent, NO_KEY, None);
         }
         if self.pointer_none_classes > 0 && self.pointer_region(parent).is_some() {
             // It no longer inherits the region's `none`.
@@ -9246,7 +9827,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(retags) = self.retags.as_deref_mut() {
             retags.invalidate_parent(parent);
         }
-        self.spacing_changed(parent, NO_KEY);
+        self.queue_spacing(parent, NO_KEY, None);
     }
 
     /// Compacts all parents with deferred detaches.
@@ -9366,10 +9947,14 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
-        if self.nodes[key as usize].is_overlay() {
-            self.dirty_overlays();
+        let watched_bits = self.nodes[key as usize].overlay_watched;
+        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST) != 0 {
+            self.dirty_overlay_watch();
         }
-        self.dirty_overlay_listeners();
+        if watched_bits & overlay::watch::HINT != 0 {
+            self.dirty_overlay_hints();
+        }
+        self.note_explicit_anchor_id(id, false);
         // What it passed on is not another node's made with its key.
         if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
             self.shared_passes = None;
@@ -9395,6 +9980,9 @@ impl<M: TextEngine> Core<M> {
         if node.rare().follow.is_some() {
             self.release_follower(key);
         }
+        if node.positional.has(Positional::CHILDREN) {
+            self.positional_parents.remove(&key);
+        }
         if !self.relators.is_empty() {
             self.release_relator(key);
         }
@@ -9414,11 +10002,11 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
-        if node.is_layout_root() {
-            self.roots.retain(|&k| k != key);
+        if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
+            self.remove_root_slot(slot, node.kind == Kind::Modal);
         }
-        if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper, state.host.is_some());
+        if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_deref()) {
+            self.overlay_released(key, state);
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -9554,6 +10142,8 @@ impl<M: TextEngine> Core<M> {
             if let Some(root) = self.nodes[key as usize].root.as_mut() {
                 root.held = !shown;
             }
+            self.dirty_overlay_watch();
+            self.queue_overlays_in(key, true);
             self.note_restructured(parent);
         }
     }
@@ -9995,7 +10585,7 @@ impl<M: TextEngine> Core<M> {
             {
                 return Some(id);
             }
-            return if !self.overlays.is_empty() {
+            return if !self.overlay_state.shown_overlays.is_empty() {
                 self.first_overlay_in(parent)
             } else {
                 None
@@ -10006,7 +10596,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(id) = self.first_ranked_in_range(parent, child, z, true, None, in_parent) {
                 return Some(id);
             }
-            return if !self.overlays.is_empty() {
+            return if !self.overlay_state.shown_overlays.is_empty() {
                 self.first_overlay_in(parent)
             } else {
                 None
@@ -10040,7 +10630,7 @@ impl<M: TextEngine> Core<M> {
             return Some(id);
         }
         // Below the overlays shown in it, when it is a root view.
-        if !self.overlays.is_empty() {
+        if !self.overlay_state.shown_overlays.is_empty() {
             self.first_overlay_in(parent)
         } else {
             None
@@ -10385,10 +10975,16 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, dirty::TEXT_BUILD);
             }
         }
+        self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
         // watched span changing its inline context can change the block that
         // listens for its hint.
-        self.dirty_overlay_listeners();
+        let node = &self.nodes[key as usize];
+        let id = node.id;
+        if node.subtree_overlays > 0 || node.overlay_watched & overlay::watch::HINT != 0 {
+            self.dirty_overlay_hints();
+        }
+        self.note_explicit_anchor_id(id, false);
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -10399,11 +10995,24 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             return;
         }
+        let was_opaque_overlay = node.is_overlay();
+        let (parent, u, n) = (
+            node.parent,
+            node.unreclaimable_count as i32,
+            node.reclaim_nodes as i32,
+        );
         node.created = true;
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
         }
+        if was_opaque_overlay {
+            if parent != NO_KEY {
+                self.adjust_reclaim_ancestors(parent, u, n);
+            }
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        let node = &mut self.nodes[key as usize];
         // The frame it was given while culled, its view's first.
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
@@ -10489,6 +11098,13 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(frame) = culled_frame {
             self.nodes[key as usize].frame = frame;
+            if self.nodes[key as usize]
+                .view_style
+                .transform
+                .has_fractions()
+            {
+                self.sync_reclaim_self(key);
+            }
             self.mount.push(MountItem::Frame { id, frame });
             // And its content size, before any scroll it is made for: the
             // platform clamps a scroll to the content it knows.
@@ -10525,7 +11141,7 @@ impl<M: TextEngine> Core<M> {
         self.mark(key, flags);
         // What the listeners are built from may be in it (a link a hint's
         // anchor is in); they are built from the overlays in the view.
-        self.dirty_overlay_listeners();
+        self.note_explicit_anchor_id(id, false);
         // The overlays its view hosts now (in it, or in its spans).
         self.queue_overlays_in(key, false);
         if !kind.is_container() {
@@ -10590,8 +11206,13 @@ impl<M: TextEngine> Core<M> {
     fn mount_state(&mut self, key: Key) -> u32 {
         let node = &mut self.nodes[key as usize];
         let kind = node.kind;
+        let has_fractions = node.view_style.transform.has_fractions();
         node.frame = Bounds::UNSET;
         node.emitted = None;
+        if has_fractions {
+            self.sync_reclaim_self(key);
+        }
+        let node = &self.nodes[key as usize];
         if let Some(layout) = node.layout {
             self.layout.mark_stale(layout);
         }
@@ -10613,6 +11234,7 @@ impl<M: TextEngine> Core<M> {
             || node.spare
             || node.hidden_in_text
             || displays_none
+            || (kind == Kind::Text && node.inherits.color_transition.is_some())
         {
             flags |= dirty::VIEW;
         }
@@ -11138,7 +11760,11 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let size = if !placeholder {
-            measure_text(&self.text_engine, &mut self.measure_cache, cx, max)
+            let size = measure_text(&self.text_engine, &mut self.measure_cache, cx, max);
+            if self.measure_cache.resizing.is_none() {
+                cx.prepared = None;
+            }
+            size
         } else if let Some((hash, size)) = empty_line
             && hash == cx.layout_hash
         {
@@ -11255,6 +11881,11 @@ impl<M: TextEngine> Core<M> {
                 Some(own) => own.inherit(&inherited.paint),
                 None => inherited.paint.clone(),
             },
+            color_transition: if node.text_style.color.is_some() {
+                color_transition(&node.view_style)
+            } else {
+                inherited.color_transition
+            },
         }
     }
 
@@ -11360,6 +11991,7 @@ impl<M: TextEngine> Core<M> {
             // A drawing reads the paint and the text color
             // ([`Core::resolved_paint`]), not the font or the wrapping.
             let paint = old.paint != new.paint || old.style.color != new.style.color;
+            let eases = old.color_transition != new.color_transition;
             // Styled again as the commit starts, where the color it was
             // styled with is not the one it inherits then (a subtree built
             // from the inside out passes through several).
@@ -11373,6 +12005,10 @@ impl<M: TextEngine> Core<M> {
             {
                 node.color_queued = true;
                 self.color_changed.push((k, node.id));
+            }
+            let node = &self.nodes[k as usize];
+            if eases && node.kind == Kind::Text && node.created {
+                self.mark(k, dirty::VIEW);
             }
             let node = &self.nodes[k as usize];
             match node.kind {
@@ -11589,7 +12225,7 @@ impl<M: TextEngine> Core<M> {
         cx.spacers = spacers;
         let pretty_changed = cx.pretty.is_some() != pretty;
         if pretty_changed {
-            cx.pretty = pretty.then(|| Box::new((f32::NAN, Points::ZERO)));
+            cx.pretty = pretty.then(|| Box::new(Pretty::new()));
             cx.laid_out = None;
         }
         if *cx.text == text && cx.alignments == alignments && cx.options == options {
@@ -11643,7 +12279,7 @@ impl<M: TextEngine> Core<M> {
         cx.min_content = None;
         cx.laid_out = None;
         if let Some(p) = &mut cx.pretty {
-            p.0 = f32::NAN;
+            p.reset();
         }
         if !same_layout {
             cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
@@ -11898,7 +12534,12 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 return None;
             };
-            let baseline = text_baseline(engine, cx, width.max(0.0))?;
+            let had_prepared = cx.prepared.is_some();
+            let baseline = text_baseline(engine, cx, width.max(0.0));
+            if !had_prepared && cx.prepared.is_some() {
+                self.measure_cache.record_prepared(layout);
+            }
+            let baseline = baseline?;
             return Some(Points(top + l.border.top + l.padding.top) + baseline);
         }
         let children = self.nodes[key as usize].children.clone();
@@ -12220,17 +12861,16 @@ impl<M: TextEngine> Core<M> {
     /// changed, outer ones first (a stack may live in a modal), and emits
     /// their frames.
     fn layout_roots(&mut self) {
-        if self.roots.is_empty() {
+        if self.roots.is_empty() && self.overlay_state.shown_overlays.is_empty() {
             return;
         }
         let mut order: Vec<(u32, Key)> = self
             .roots
             .iter()
+            .chain(self.overlay_state.shown_overlays.iter())
             .filter(|&&k| {
                 let n = &self.nodes[k as usize];
-                n.created
-                    && n.parent != NO_KEY
-                    && (!n.is_overlay() || self.overlay(k).is_some_and(|s| s.host.is_some()))
+                n.created && n.parent != NO_KEY
             })
             .map(|&k| (self.root_depth(k), k))
             .collect();
@@ -12389,6 +13029,29 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// The borders of the screen owning a drawn `header` slot (`HeaderSlot::Header`
+    /// without a native header), so the header sits inside the screen's border box
+    /// just like the screen's body and does not cover its borders.
+    fn drawn_header_border(&self, key: Key) -> crate::Edges<Points> {
+        if self.native_header() {
+            return crate::Edges::default();
+        }
+        let node = &self.nodes[key as usize];
+        if node.kind != Kind::HeaderItem
+            || !node
+                .root
+                .as_ref()
+                .is_some_and(|r| r.slot == HeaderSlot::Header)
+        {
+            return crate::Edges::default();
+        }
+        let parent = node.parent;
+        if parent == NO_KEY {
+            return crate::Edges::default();
+        }
+        self.nodes[parent as usize].view_style.borders.widths
+    }
+
     /// Without a native header: the height of screen `key`'s `header` slot,
     /// laid out first (as wide as the screen), 0 without one.
     fn drawn_header(&mut self, key: Key) -> f32 {
@@ -12456,7 +13119,7 @@ impl<M: TextEngine> Core<M> {
                 (size, header, definite(size))
             }
             // A screen's `header` without a native header: as wide as the
-            // screen, as tall as its content.
+            // screen inside its borders, as tall as its content.
             Kind::HeaderItem if !native_header && root.slot == HeaderSlot::Header => {
                 let Some(mut screen) = self.screen_size(parent) else {
                     return;
@@ -12466,6 +13129,10 @@ impl<M: TextEngine> Core<M> {
                 // kept the hidden stack's former size) and emits its frames.
                 if self.drawn_header_hidden(key) {
                     screen = Size::default();
+                } else {
+                    let border = self.drawn_header_border(key);
+                    screen.width =
+                        Points((screen.width.0 - border.left.0 - border.right.0).max(0.0));
                 }
                 (
                     size_pt(screen.width.0, 0.0),
@@ -12530,7 +13197,13 @@ impl<M: TextEngine> Core<M> {
                 },
             ),
         };
-        let changed = root.laid_out != Some((size, header));
+        let header_border = self.drawn_header_border(key);
+        let origin_changed = kind == Kind::HeaderItem
+            && !native_header
+            && root.slot == HeaderSlot::Header
+            && !self.drawn_header_hidden(key)
+            && node.frame.origin != Point::new(header_border.left, header_border.top);
+        let changed = root.laid_out != Some((size, header)) || origin_changed;
         if !changed && !self.layout.dirty(layout) {
             return;
         }
@@ -12604,6 +13277,9 @@ impl<M: TextEngine> Core<M> {
         self.layout_root(layout, available);
         if kind == Kind::Modal {
             self.fit_window(key, layout);
+        }
+        if origin_changed {
+            self.nodes[key as usize].emitted = None;
         }
         self.emit_frames(key);
         let screen = match kind {
@@ -12931,16 +13607,83 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
-            let no_wrap = cx.text.no_wrap;
-            let typeset = |rounded: Points| match measured_width {
-                Some(measured) if !no_wrap => typeset_width(rounded, measured, ratio),
-                _ => rounded,
-            };
-            if hidden {
-                // Out of the layout (`display: none`). Its glyphs typeset
-                // in its zero box would still show where a platform does
-                // not clip text to its box (a browser), so it gets an
-                // empty layout; the text itself stays what it is.
+            'text: {
+                let no_wrap = cx.text.no_wrap;
+                let typeset = |rounded: Points| match measured_width {
+                    Some(measured) if !no_wrap => typeset_width(rounded, measured, ratio),
+                    _ => rounded,
+                };
+                if hidden {
+                    // Out of the layout (`display: none`). Its glyphs typeset
+                    // in its zero box would still show where a platform does
+                    // not clip text to its box (a browser), so it gets an
+                    // empty layout; the text itself stays what it is.
+                    if let Some((text, layout)) = cx.remount_metadata(content) {
+                        self.mount.push(MountItem::Text {
+                            id,
+                            text,
+                            layout,
+                            content,
+                        });
+                        break 'text;
+                    }
+                    if matches!(&cx.laid_out, Some(l) if l.content == content) {
+                        break 'text;
+                    }
+                    let layout =
+                        engine.layout(&engine.prepare(&AttributedText::default()), content.size);
+                    cx.laid_out = Some(LaidText {
+                        content,
+                        layout: layout.clone(),
+                        text: cx.text.clone(),
+                    });
+                    cx.metadata_changed = false;
+                    self.mount.push(MountItem::Text {
+                        id,
+                        text: cx.text.clone(),
+                        layout,
+                        content,
+                    });
+                    break 'text;
+                }
+                if cx.text.no_wrap {
+                    // One line at its natural width, past the box if need be.
+                    content.size.width = content
+                        .size
+                        .width
+                        .max(measure_text(engine, cache, cx, None).width);
+                }
+                if align_vertical > Percentage(0.0) {
+                    // Text shorter than its box: moved down within it.
+                    let height =
+                        measure_text(engine, cache, cx, Some(typeset(content.size.width).0)).height;
+                    if height < content.size.height {
+                        content.origin.y += align_vertical.of(content.size.height - height);
+                        content.size.height = height;
+                    }
+                }
+                let mut narrowed = false;
+                if cx.pretty.is_some() && fit.is_none() {
+                    // Lines broken narrower than the width they are typeset at
+                    // in the box, where they go in it as the text is aligned.
+                    let full = typeset(content.size.width);
+                    let width = pretty_width(engine, cx, full);
+                    if width < full {
+                        let spare = (content.size.width - width).max(Points::ZERO);
+                        content.origin.x += match cx.text.align {
+                            TextAlign::Center => spare * 0.5,
+                            TextAlign::Right => spare,
+                            TextAlign::Auto if cx.text.rtl => spare,
+                            _ => Points::ZERO,
+                        };
+                        content.size.width = width;
+                        narrowed = true;
+                    }
+                }
+                // Narrowed lines are typeset at the width they were broken at:
+                // within a pixel of the box Taffy measured, `typeset_width` would
+                // take that width back and put the last line's word back up.
+                let typeset = |rounded: Points| if narrowed { rounded } else { typeset(rounded) };
                 if let Some((text, layout)) = cx.remount_metadata(content) {
                     self.mount.push(MountItem::Text {
                         id,
@@ -12948,120 +13691,99 @@ impl<M: TextEngine> Core<M> {
                         layout,
                         content,
                     });
-                    continue;
+                    break 'text;
                 }
-                if matches!(&cx.laid_out, Some(l) if l.content == content) {
-                    continue;
+                let size = content.size;
+                if let Some(min) = fit {
+                    // Shrunk to fit: its own text, laid out on its own.
+                    if matches!(&cx.laid_out, Some(l) if l.content == content) {
+                        break 'text;
+                    }
+                    let text = Arc::new(fitted(
+                        engine,
+                        &cx.text,
+                        &cx.alignments,
+                        &cx.options,
+                        size,
+                        min,
+                    ));
+                    let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                    let text_layout = engine.layout(&prepared, size);
+                    commit_text(
+                        engine,
+                        &self.geometry_engine,
+                        &mut self.geometries,
+                        &mut self.events,
+                        &mut self.mount,
+                        &mut placements,
+                        cx,
+                        key,
+                        id,
+                        content,
+                        text,
+                        text_layout,
+                        report_lines,
+                    );
+                    break 'text;
                 }
-                let layout =
-                    engine.layout(&engine.prepare(&AttributedText::default()), content.size);
-                cx.laid_out = Some(LaidText {
-                    content,
-                    layout: layout.clone(),
-                    text: cx.text.clone(),
-                });
-                cx.metadata_changed = false;
-                self.mount.push(MountItem::Text {
-                    id,
-                    text: cx.text.clone(),
-                    layout,
-                    content,
-                });
-                continue;
-            }
-            if cx.text.no_wrap {
-                // One line at its natural width, past the box if need be.
-                content.size.width = content
-                    .size
-                    .width
-                    .max(measure_text(engine, cache, cx, None).width);
-            }
-            if align_vertical > Percentage(0.0) {
-                // Text shorter than its box: moved down within it.
-                let height =
-                    measure_text(engine, cache, cx, Some(typeset(content.size.width).0)).height;
-                if height < content.size.height {
-                    content.origin.y += align_vertical.of(content.size.height - height);
-                    content.size.height = height;
-                }
-            }
-            if cx.pretty.is_some() && fit.is_none() {
-                // Lines broken narrower than the box, where they go in it
-                // as the text is aligned.
-                let width = pretty_width(engine, cx, content.size.width);
-                let spare = content.size.width - width;
-                if spare > Points::ZERO {
-                    content.origin.x += match cx.text.align {
-                        TextAlign::Center => spare * 0.5,
-                        TextAlign::Right => spare,
-                        TextAlign::Auto if cx.text.rtl => spare,
-                        _ => Points::ZERO,
-                    };
-                    content.size.width = width;
-                }
-            }
-            if let Some((text, layout)) = cx.remount_metadata(content) {
-                self.mount.push(MountItem::Text {
-                    id,
-                    text,
-                    layout,
-                    content,
-                });
-                continue;
-            }
-            let size = content.size;
-            if let Some(min) = fit {
-                // Shrunk to fit: its own text, laid out on its own.
-                if matches!(&cx.laid_out, Some(l) if l.content == content) {
-                    continue;
-                }
-                let text = Arc::new(fitted(
-                    engine,
-                    &cx.text,
-                    &cx.alignments,
-                    &cx.options,
-                    size,
-                    min,
-                ));
-                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
-                let text_layout = engine.layout(&prepared, size);
-                commit_text(
-                    engine,
-                    &self.geometry_engine,
-                    &mut self.geometries,
-                    &mut self.events,
-                    &mut self.mount,
-                    &mut placements,
-                    cx,
-                    key,
-                    id,
-                    content,
-                    text,
-                    text_layout,
-                    report_lines,
-                );
-                continue;
-            }
-            // Whether its lines are taller than the box is asked of the box
-            // before rounding: rounding its edges to device pixels can take
-            // most of a pixel off a box as tall as its lines.
-            let box_height = unrounded.map_or(size.height, |u| size.height.max(u.height));
-            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), box_height) {
-                // A box shorter than its lines (a fixed height, no or a
-                // larger `numberOfLines`): the lines that fit, the last one
-                // cut as the text says (an ellipsis by default, `text-clip`
-                // none), as CoreText does in a frame. Laid out on its own,
-                // as a fitted text.
-                if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
+                // Whether its lines are taller than the box is asked of the box
+                // before rounding: rounding its edges to device pixels can take
+                // most of a pixel off a box as tall as its lines.
+                let box_height = unrounded.map_or(size.height, |u| size.height.max(u.height));
+                if let Some(lines) =
+                    lines_in_box(engine, cache, cx, typeset(size.width), box_height)
                 {
-                    continue;
+                    // A box shorter than its lines (a fixed height, no or a
+                    // larger `numberOfLines`): the lines that fit, the last one
+                    // cut as the text says (an ellipsis by default, `text-clip`
+                    // none), as CoreText does in a frame. Laid out on its own,
+                    // as a fitted text.
+                    if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
+                    {
+                        break 'text;
+                    }
+                    let mut clamped = (*cx.text).clone();
+                    clamped.max_lines = lines;
+                    let text = Arc::new(clamped);
+                    let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                    let text_layout =
+                        engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                    commit_text(
+                        engine,
+                        &self.geometry_engine,
+                        &mut self.geometries,
+                        &mut self.events,
+                        &mut self.mount,
+                        &mut placements,
+                        cx,
+                        key,
+                        id,
+                        content,
+                        text,
+                        text_layout,
+                        report_lines,
+                    );
+                    break 'text;
                 }
-                let mut clamped = (*cx.text).clone();
-                clamped.max_lines = lines;
-                let text = Arc::new(clamped);
-                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
-                let text_layout =
-                    engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                // Its lines are reported only when they were typeset again: a
+                // layout kept from before was reported when it was made.
+                let (text_layout, typeset_again) = match &cx.laid_out {
+                    Some(l) if l.content == content => break 'text,
+                    // Only moved (padding, vertical alignment): the same layout.
+                    Some(l) if l.content.size == size => (l.layout.clone(), false),
+                    // Another width with the same lines in the same places: what
+                    // a window's resize does to most text, typeset for nothing.
+                    Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
+                    _ => {
+                        let prepared = cx.prepared.get_or_insert_with(|| {
+                            engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
+                        });
+                        let layout =
+                            engine.layout(prepared, Size::new(typeset(size.width), size.height));
+                        (layout, true)
+                    }
+                };
+                let text = cx.text.clone();
                 commit_text(
                     engine,
                     &self.geometry_engine,
@@ -13075,47 +13797,35 @@ impl<M: TextEngine> Core<M> {
                     content,
                     text,
                     text_layout,
-                    report_lines,
+                    report_lines && typeset_again,
                 );
-                continue;
             }
-            // Its lines are reported only when they were typeset again: a
-            // layout kept from before was reported when it was made.
-            let (text_layout, typeset_again) = match &cx.laid_out {
-                Some(l) if l.content == content => continue,
-                // Only moved (padding, vertical alignment): the same layout.
-                Some(l) if l.content.size == size => (l.layout.clone(), false),
-                // Another width with the same lines in the same places: what
-                // a window's resize does to most text, typeset for nothing.
-                Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false),
-                _ => {
-                    let prepared = cx.prepared.get_or_insert_with(|| {
-                        engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
-                    });
-                    let layout =
-                        engine.layout(prepared, Size::new(typeset(size.width), size.height));
-                    (layout, true)
-                }
-            };
-            let text = cx.text.clone();
-            commit_text(
-                engine,
-                &self.geometry_engine,
-                &mut self.geometries,
-                &mut self.events,
-                &mut self.mount,
-                &mut placements,
-                cx,
-                key,
-                id,
-                content,
-                text,
-                text_layout,
-                report_lines && typeset_again,
-            );
+            // Release the platform typesetting state (CTFramesetter, PangoLayout,
+            // IDWriteTextLayout) once final layout is produced. Live window
+            // resizes keep it until `set_resizing(false)` to avoid re-preparing
+            // near-screen text on every drag frame.
+            if cache.resizing.is_none() {
+                cx.prepared = None;
+            }
         }
         pending.clear();
         self.pending_text = pending;
+        // Also release `prepared` for any text or input node that was measured
+        // during this commit without entering `pending_text` (e.g. inputs,
+        // uncreated nodes, or text whose frame stayed unchanged).
+        if self.measure_cache.resizing.is_none() && !self.measure_cache.prepared_layouts.is_empty()
+        {
+            let mut prepared = std::mem::take(&mut self.measure_cache.prepared_layouts);
+            for layout in prepared.drain(..) {
+                if let Some(LeafContext::Text(cx)) = self.layout.try_get_node_context_mut(layout) {
+                    cx.prepared = None;
+                }
+            }
+            if prepared.capacity() > MeasureCache::PREPARED_SCRATCH_CAP {
+                prepared.shrink_to(MeasureCache::PREPARED_SCRATCH_CAP);
+            }
+            self.measure_cache.prepared_layouts = prepared;
+        }
         for (key, layout, content) in placements {
             self.place_attachments(key, &layout, content);
         }
@@ -13322,6 +14032,12 @@ impl<M: TextEngine> Core<M> {
             let offset = Origin::default().to(origin, ratio);
             frame.origin.x.0 += offset.x;
             frame.origin.y.0 += offset.y;
+        } else {
+            let border = self.drawn_header_border(key);
+            if border.left != Points::ZERO || border.top != Points::ZERO {
+                frame.origin.x.0 += border.left.0;
+                frame.origin.y.0 += border.top.0;
+            }
         }
         if self.nodes[key as usize].rare().follow.is_some() {
             // Its frame along the main axis is the element's it follows,
@@ -13469,7 +14185,11 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
+            let has_fractions = node.view_style.transform.has_fractions();
             node.frame = frame;
+            if has_fractions && resized {
+                self.sync_reclaim_self(key);
+            }
             self.cull_epoch += 1;
             self.note_resized(key, resized);
             // What views follow may have moved.
@@ -15122,7 +15842,17 @@ fn leaf_measure<'a, M: TextEngine>(
     layout_tree::Aligned,
 ) -> taffy::LayoutOutput
 + 'a {
-    move |input, _, cx, style, aligned| measure_leaf(engine, cache, input, cx, style, aligned)
+    move |input, layout, mut cx, style, aligned| {
+        let had_prepared =
+            matches!(cx.as_deref(), Some(LeafContext::Text(t)) if t.prepared.is_some());
+        let output = measure_leaf(engine, cache, input, cx.as_deref_mut(), style, aligned);
+        if !had_prepared
+            && matches!(cx.as_deref(), Some(LeafContext::Text(t)) if t.prepared.is_some())
+        {
+            cache.record_prepared(layout);
+        }
+        output
+    }
 }
 
 /// A leaf's layout (`taffy::compute_leaf_layout`): Taffy resolves its
@@ -15325,10 +16055,12 @@ fn measure_content<M: TextEngine>(
         Some(LeafContext::Text(cx)) => {
             // An input's text scrolls in it (or wraps at its width):
             // the input's width does not come from the text.
-            let field = cx
-                .field
-                .as_deref_mut()
-                .map(|field| measure_text(engine, cache, field, None));
+            let field = cx.field.as_deref_mut().map(|field| {
+                let size = measure_text(engine, cache, field, None);
+                // `field` is only measured unconstrained and cached in `field.cache`.
+                field.prepared = None;
+                size
+            });
             let field_width = field.map(|size| size.width.0);
             let max_width = if cx.text.no_wrap {
                 None
@@ -15493,14 +16225,15 @@ fn pretty_width<M: TextEngine>(
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Points {
-    if let Some(&(w, out)) = cx.pretty.as_deref()
-        && w == width.0
+    if let Some(p) = cx.pretty.as_deref()
+        && p.asked == width.0
     {
-        return out;
+        return p.gave;
     }
     let out = narrower_lines(engine, cx, width).unwrap_or(width);
     if let Some(p) = &mut cx.pretty {
-        **p = (width.0, out);
+        p.asked = width.0;
+        p.gave = out;
     }
     out
 }
@@ -15508,18 +16241,39 @@ fn pretty_width<M: TextEngine>(
 /// How short a last line `text-pretty` leaves alone: a quarter of the box.
 const PRETTY_LAST_LINE: f32 = 0.25;
 
+/// How far inside the edge where a word moves back up `text-pretty`
+/// breaks lines, when the lines stay the same there.
+const PRETTY_MARGIN: Points = Points(2.0);
+
 fn narrower_lines<M: TextEngine>(
     engine: &M,
     cx: &mut TextContext<M::Prepared>,
     width: Points,
 ) -> Option<Points> {
     let text = &cx.text;
-    if text.no_wrap || text.max_lines > 0 || width <= Points::ZERO || text.text.contains('\n') {
+    if text.no_wrap || width <= Points::ZERO || text.text.contains('\n') {
         return None;
     }
-    let prepared = cx
-        .prepared
-        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+    // A clamped text is broken without its clamp, which its engine would
+    // cut a narrower width's lines to. That is prepared once, as its own
+    // preparation is, whatever the widths it is broken at.
+    let clamp = text.max_lines as usize;
+    let unclamped = || {
+        let mut free = crate::AttributedText::clone(&cx.text);
+        free.max_lines = 0;
+        engine.prepare_with(&free, &cx.alignments, &cx.options)
+    };
+    let local;
+    let prepared = match cx.pretty.as_deref_mut() {
+        _ if clamp == 0 => &*cx
+            .prepared
+            .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options)),
+        Some(p) => &*p.unclamped.get_or_insert_with(unclamped),
+        None => {
+            local = unclamped();
+            &local
+        }
+    };
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
     let short = |w: Points| -> Option<bool> {
@@ -15540,6 +16294,11 @@ fn narrower_lines<M: TextEngine>(
     let lines = engine
         .lines(&engine.layout(prepared, Size { width, height }))
         .len();
+    // Lines past the clamp are cut where they break at the box's width;
+    // narrowing never adds a line, so a text within its clamp stays uncut.
+    if clamp > 0 && lines > clamp {
+        return None;
+    }
     let (mut lo, mut hi) = (width * ((lines - 1) as f32 / lines as f32), width);
     let mut found = None;
     for _ in 0..8 {
@@ -15556,7 +16315,17 @@ fn narrower_lines<M: TextEngine>(
             break;
         }
     }
-    found
+    // The widest such width is within a point of the one that puts the
+    // word back up; a platform drawing its glyphs a fraction wider than it
+    // measured them would. Stepped in by a margin when that keeps the lines.
+    found.map(|w| {
+        let inner = w - PRETTY_MARGIN;
+        if short(inner) == Some(false) {
+            inner
+        } else {
+            w
+        }
+    })
 }
 
 fn keeps_lines<P>(cx: &TextContext<P>, laid: &LaidText, size: Size<Points>) -> bool {

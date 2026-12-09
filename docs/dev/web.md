@@ -30,6 +30,8 @@ signed packages, hardening and VM limits are the native hosts' (`sandbox.md`).
 
 The stock `published-page` runtime lays out its surface in CSS pixels. Its main module leaves out the TUI cell-layout algorithm. The `Terminal` component uses the same web views and text as the rest of the page. A custom Rust runtime can still supply a cell grid to its own core.
 
+Web runtimes also enable `webview-no-downloads` on `nsh-core`, leaving out the native web view download coordinator and staging file layer because browser `<iframe>` web views never report or stage native downloads.
+
 Without `browser-core` the module runs a Rust app only (`nsh_start_rust`, `rust_app!`).
 
 Browser bindings live in `src/browser/` and `web/browser/`. Rust registry descriptions generate component,
@@ -43,10 +45,18 @@ after a run as it took (`Values.schedule`, `Values.collectDelay`), so a call cos
 app holds and the accounting keeps to about a twentieth of the page's time. A string crosses in one call, encoded
 straight into Rust's buffer; a row of a table crosses in one (`JsHost::primitives` / `primitive_entries`, op 49,
 packed by `values.js` and read by `values.rs` `unpack`), and an object's keys in one (op 48).
-Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal.
+Callbacks escaping a stopped run become inert; pending module and host calls reject on disposal. A Rust class instance
+the page holds keeps one id while it is held (found by its address), and a released id goes to the next instance; the
+callbacks Rust holds are found by the identity the page gives each value, held weakly, and the entries of those let go
+are dropped whenever the table has doubled (`src/browser/handles.rs`, tested on the host in `tests/text`).
 
 Browser fetch, streams, WebCrypto, URL, timers and promises use browser implementations, including their
-CORS, secure-context and permission rules; the browser knows no `asset:` scheme, so `fetch` of the app's files
+CORS, secure-context and permission rules; `nsh-core` also parses URLs through the browser's `URL`
+(`url-host`, `nsh.parse_url`), leaving `url`, `idna` and ICU's normalization tables behind `nsh_std_url` for apps that
+import `url`'s IDNA helpers. Because web URL parsing and IDNA follow the user's browser (`new URL()` and its UTS #46 /
+Unicode version), older engines can differ from `rust-url` on non-special URLs (for example, Chromium before 130 kept
+`myapp://Host/a/../b` as an opaque path) or link-host normalization, and web parse error messages come from the
+browser's `TypeError`. The browser knows no `asset:` scheme, so `fetch` of the app's files
 (`asset:/`) goes through the engine's network in every session, which reads them as on the other platforms
 (`web/browser/fetch.js`, `src/browser/fetch.rs`). Synchronous hash/compression APIs retain Rust implementations;
 Buffer and POSIX path use pinned vendored implementations with licenses in `third_party/`. Mobile-only APIs
@@ -109,7 +119,9 @@ Chromium's `--suite interaction` checks every state style (`hoverStyle` / `activ
 `focusStyle` / `focusWithinStyle` under Tab), a list's `contentClass`, a scroll view's `contentStyle` /
 `contentClass` (children inserted before and after its content container is made), platform props and tooltips.
 It also sends mouse, pen and touch input through Wasm and the realm bootstrap to check the pointer fields
-on `onTouchMove`, `touches` and `changedTouches`.
+on `onTouchMove`, `touches` and `changedTouches`, and checks that a view with `hitSlop` stays hovered, with one
+`onMouseEnter` and one `onMouseLeave`, as the mouse moves from its slop onto a child on a page that listens to
+boundary events in the capture phase.
 `--suite all` combines the two suites. Firefox and WebKit select `lifecycle` explicitly. The website CI builds
 Wasm once and runs Chromium `all`, Firefox `lifecycle` and WebKit `lifecycle` serially, reporting all engines
 before failing the step.
@@ -170,6 +182,15 @@ The standard module `zlib` links zstd's C library, so the build needs a clang th
 `AR_wasm32_unknown_unknown=llvm-ar`). Apple's clang has no WebAssembly target: on macOS point
 `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown` at an LLVM toolchain's `clang` and `llvm-ar` (Homebrew's
 `llvm`, or the Android NDK's `toolchains/llvm/prebuilt/*/bin`).
+
+The crate's unit tests (what the runtime encodes for the page) build for `wasm32-wasip1` and run under Node's WASI,
+which `.github/ci/wasi-test.mjs` sets up as cargo's runner (with `CC_wasm32_wasip1` and `AR_wasm32_wasip1` as above
+on macOS; on Linux, `CFLAGS_wasm32_wasip1=-nostdlibinc` keeps the host's libc headers out). `--nocapture` shows a
+failed assertion's message, which a panic's abort would otherwise lose:
+
+```sh
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
+```
 
 ## The CLI's web target
 
@@ -241,7 +262,11 @@ build to the same file) and takes `nsh.js` from the crate.
   server's hello says `test`, the page calls `player.testStart()` (`nsh_test_start`): from the next bundle on, every
   batch and error of the app also goes to an `nsh_testing::agent::Model` in the module (feature `dev`, `Sink`). Its
   hello says `tests` (`player.takesTests`), so the server sends it steps; each `step` is answered at once with
-  `player.testStep`: `nsh_test_answer` answers what the model knows (selectors, texts, dialogs, activity) and whether an
+  `player.testStep`, as a call into the engine: under its guard against re-entering it (`Player.call` in
+  `nsh.js`), since a wait's clock step runs the engine (`nsh_test_answer` pumps it) and what the batch that
+  applies asks the engine for more (a screen's size, a focus it reports) waits for it to return. A step that
+  throws is answered as failed, never left for the test to time out. `nsh_test_answer` answers what the model
+  knows (selectors, texts, dialogs, activity) and whether an
   animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
   scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
   a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
@@ -271,7 +296,17 @@ constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runt
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
-the first time a font needs it; every other runtime, native or wasm32, links it.
+the first time a font needs it; every other runtime, native or wasm32, links it. `fs/promises` and the browser OPFS
+filesystem service sit behind `nsh_std_fs` (`fs-gate`), linked when the entry imports `fs/promises` or split into a
+side module when only a lazy chunk imports named or default exports from it. `Sound` and `AudioPlayer`
+(`nsh_feature_audio`, `audio-gate`) are planned per entry and chunk like `nsh_feature_shader`: linked into the main
+module when the entry imports either from `nsh`, when any chunk takes `nsh` whole or uses a computed `import(name)`,
+or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
+name; and left out otherwise.
+
+Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
+pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
+links `imagesize`.
 
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
@@ -501,7 +536,9 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
-  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. The threaded
+  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. It goes round
+  four times at most, and each round handles only what was queued when it began, then turns: input that keeps
+  coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses
@@ -602,11 +639,12 @@ what follows from any entry into the engine (the browser runtime's app code call
 the console only (`web/nsh.test.mjs`). The page needs a reload to run again.
 
 A commit becomes one batch (`src/encode.rs`) that `nsh.js` applies item by item, one `op_<name>` method per kind of
-mount item. Views are absolutely positioned at the core's frames; borders are an overlay element so they never move
-the content the core placed. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border,
-outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS border-box is never
-smaller than its borders); its children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied
-after each batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
+mount item, looked up on the player by a name made once per kind (`OP_METHODS`), not per item. Views are absolutely
+positioned at the core's frames; borders are an overlay element so they never move the content the core placed. A view
+of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border, outline or shadow of its own, as
+on the native backends, which draw inside a view's bounds (a CSS border-box is never smaller than its borders); its
+children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
+batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
 
 Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web"); effects and
 transitions (`["sht"]`, `["shi"]`, `["shn"]`) take pictures of the DOM with a 2D canvas (`paintTree`), and pages and
@@ -738,6 +776,14 @@ frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles 
 `i<id>b`, `i<id>t<style>`, …, `nsh-p<player>-` in front), in `<style id="nsh-own">`, which `op_css` replaces in
 place (a sheet of its own: the browser goes over a changed sheet again); deleting the view resets its count.
 
+The sheets stay bounded as views come and go. The engine counts the views that use each shared class; a batch ends
+with `["uncss", …names]` for the own rules of the views it deleted and, once unused shared classes outnumber the used
+ones (and a few hundred), for those. An engine that stops (another app replaces the running one) forgets its classes,
+and its player releases all it defined. `nsh.js` deletes released rules together, now and then (deleting a rule makes
+the browser go over its sheet again), keeping any an element still shows (a view animating out) for a later pass, and
+never the classes it makes itself (`cssClass`). A shared class several players defined goes when the last of their
+engines releases it.
+
 Measured in headless Chromium against inline styles (2026-10):
 
 | | inline | classes |
@@ -834,6 +880,11 @@ browsers' touches into what phones report:
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
   (`pointerDown`, `pressOut`). A tap's press waits for that focus only while the browser's mouse events of the tap
   last (`awaitFieldFocus`).
+- **Clicks with no pointer** (`element.click()`, a `click` a script makes: `detail` 0) press the view they land on as
+  Return does, with no position (`clickPress`). A pointer's click counts its clicks (`detail` 1 or more) and adds
+  nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
+  the browser's own activation. A disabled or inert view, a field and a link clicked with a modifier key take no press
+  from a click, as from a pointer.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while

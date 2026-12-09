@@ -1253,7 +1253,10 @@ unsafe extern "C" fn path_2d(
         let source = rc_str(cx, from);
         if let Some(r) = recording(cx, path) {
             r.out.push(Rec::Num(CV_SVG_PATH as f64));
-            r.out.push(Rec::Svg(Rc::new(SvgPath { source, parsed: OnceCell::new() })));
+            r.out.push(Rec::Svg(Rc::new(SvgPath {
+                source,
+                parsed: OnceCell::new(),
+            })));
         }
     } else if is_path(cx, from) {
         append_path(cx, path, from);

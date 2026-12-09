@@ -900,6 +900,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
                 UIAccessibilityTraitHeader
             }
             AccessibilityRole::Summary => UIAccessibilityTraitSummaryElement,
+            // UIKit has no status trait; a view given the role keeps no trait of
+            // its own (unlike `Summary`, which marks an app-launch summary).
+            AccessibilityRole::Status => UIAccessibilityTraitNone,
             AccessibilityRole::Progressbar | AccessibilityRole::Timer => {
                 UIAccessibilityTraitUpdatesFrequently
             }
@@ -1050,6 +1053,8 @@ mod tests {
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
+        // UIKit has no status trait to give a status element.
+        assert_eq!(traits_of(AccessibilityRole::Status, &[]), 0);
         // Without them every role keeps its traits.
         assert_eq!(traits_of(AccessibilityRole::Image, &[]), image);
         assert_eq!(

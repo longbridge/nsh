@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -73,6 +73,7 @@ function fakePlayer(options = {}) {
     assets: options.assets,
     data: options.data,
     inlineImages: new Map(),
+    heldClasses: new Set(),
     hostEvents: [],
     fileOperations: new Map(),
     requests: new Map(),
@@ -167,6 +168,20 @@ test("a textbox role is ARIA's textbox", () => {
   el._props = { role: "textbox" };
   player.updateAria(el);
   assert.equal(el.attrs.get("role"), "textbox");
+});
+
+test("a status role is ARIA's status", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    attrs,
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  el._props = { role: "status" };
+  player.updateAria(el);
+  assert.equal(el.attrs.get("role"), "status");
 });
 
 test("a text box input is its field, multi-line as ARIA says", () => {
@@ -1393,6 +1408,48 @@ test("an error that is not a trap leaves the engine taking calls", () => {
   assert.deepEqual(reached, ["later"]);
 });
 
+test("a test step is answered under the engine's guard, keeping its schedule", () => {
+  const { player } = fakePlayer();
+  // A call that returns nothing (a step's answer) keeps the pump the engine
+  // has pending.
+  const pump = setTimeout(() => {}, 1e9);
+  try {
+    player.timer = pump;
+    player.call(() => {});
+    assert.equal(player.timer, pump);
+    // A wait's clock step runs the engine, and the batch it applies asks the
+    // engine for more (a screen's size, a focus): that waits for the step's
+    // call to return, as any call made while the engine runs does.
+    const reached = [];
+    let inAnswer = false;
+    let answer = 0;
+    player.wasm.nsh_test_answer = () => {
+      inAnswer = true;
+      player.event(7, "onFocus");
+      inAnswer = false;
+      const bytes = new TextEncoder().encode('{"page":true}');
+      answer = player.wasm.nsh_alloc(bytes.length);
+      new Uint8Array(player.wasm.memory.buffer, answer, bytes.length).set(bytes);
+      return bytes.length;
+    };
+    player.wasm.nsh_test_answer_ptr = () => answer;
+    player.wasm.nsh_event = () => {
+      reached.push(inAnswer ? "inside the answer" : "after the answer");
+      return -1;
+    };
+    player.views = new Map();
+    const step = { query: { query: "bounds", id: 3 } };
+    assert.deepEqual(player.testStep(step), { outcome: "done", value: null });
+    assert.deepEqual(reached, ["after the answer"]);
+    // An engine that trapped takes no step: the step fails, it is not left
+    // unanswered.
+    player.trapped = true;
+    assert.match(player.testStep(step).message, /trapped/);
+  } finally {
+    clearTimeout(pump);
+  }
+});
+
 test("the overlay keeps the first panic, whichever entry the next one comes from", () => {
   const { player } = fakePlayer();
   const shown = [];
@@ -1651,6 +1708,7 @@ test("a native pan with a way starts only that way, and its start says where it 
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
     }]]);
     player.point = (e) => [e.x, e.y];
+    player.pointTransform = () => [0, 0, 1, 1];
     player.track = () => {};
     player.velocity = () => [0, 0];
     player.pressOut = () => {};
@@ -1660,6 +1718,71 @@ test("a native pan with a way starts only that way, and its start says where it 
     if (started) assert.deepEqual(sent[0], [12, 0, 0, 0, 0, 0, 10, 20]);
     else assert.equal(player.pointers.get(7).pan, null);
   }
+});
+
+test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
+  const { player } = fakePlayer();
+  let boxes = 0;
+  let zooms = 0;
+  player.root = { getBoundingClientRect: () => (boxes++, { left: 10, top: 20 }) };
+  player.cssZoom = () => (zooms++, 2);
+  player.pointers = new Map([[7, {
+    touchPath: [5], states: [], mode: null, gate: null, gateState: 0,
+    startX: 17, startY: 22, x: 17, y: 22, t: 0, layer: null,
+  }]]);
+  player.track = () => {};
+  player.pressOut = () => {};
+  let samples = null;
+  player.touchEvent = (phase, id) => {
+    samples = player.pointers.get(id).coalesced;
+  };
+  const at = (clientX, clientY, timeStamp) => ({ clientX, clientY, timeStamp, pressure: 0.5, tiltX: 0, tiltY: 0 });
+  player.pointerMove({
+    pointerId: 7, ...at(44, 64, 3), preventDefault() {},
+    getCoalescedEvents: () => [at(24, 44, 1), at(34, 54, 2), at(44, 64, 3)],
+  });
+  // At zoom 2 below a root at (10, 20): client (24, 44) is (24 / 2 - 5, 44 / 2 - 10).
+  assert.deepEqual(samples.map((s) => [s.pageX, s.pageY, s.time]), [[7, 12, 1], [12, 17, 2]]);
+  const p = player.pointers.get(7);
+  assert.deepEqual([p.x, p.y], [17, 22]);
+  assert.deepEqual([boxes, zooms], [1, 1]);
+});
+
+test("a pointer move reads no coalesced samples when no view listens to touches", () => {
+  const { player } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.cssZoom = () => 1;
+  player.pointers = new Map([[7, {
+    touchPath: [], states: [], mode: null, gate: null, gateState: 0,
+    startX: 5, startY: 5, x: 5, y: 5, t: 0, layer: null,
+  }]]);
+  player.track = () => {};
+  player.touchEvent = () => assert.fail("no view listens to touches");
+  player.pointerMove({
+    pointerId: 7, clientX: 6, clientY: 6, preventDefault() {},
+    getCoalescedEvents: () => assert.fail("the samples are read"),
+  });
+  const p = player.pointers.get(7);
+  assert.deepEqual([p.x, p.y, p.coalesced], [6, 6, undefined]);
+});
+
+test("a batch's items run the player's op_ methods by their names, its own first", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { changedStacks: new Set(), removals: [], endLayoutAnimation() {} });
+  const ran = [];
+  const { op_dir } = Player.prototype;
+  Player.prototype.op_dir = function ([, rtl]) {
+    ran.push(["class", this === player, rtl]);
+  };
+  try {
+    player.op_ref = ([, id, refreshing]) => ran.push(["own", id, refreshing]);
+    // A name no method of the class has: still the player's own.
+    player.op_x = () => ran.push(["x"]);
+    player.apply([["dir", true], ["ref", 4, false], ["x"], ["none", 1]]);
+  } finally {
+    Player.prototype.op_dir = op_dir;
+  }
+  assert.deepEqual(ran, [["class", true, true], ["own", 4, false], ["x"]]);
 });
 
 test("a face registered while another loads keeps the app hidden until both have loaded", async () => {
@@ -3367,6 +3490,60 @@ test("a press on a text field is its input's, after the focus it gives", (t) => 
     player.mouseDown({ target: listening, button: 0, preventDefault: () => (prevented = true) });
     assert.ok(prevented);
     assert.deepEqual(focused, ["field"]);
+  });
+});
+
+test("a click with no pointer presses the view it lands on, once", () => {
+  inPage(() => {
+    globalThis.document.elementFromPoint = () => null;
+    globalThis.document.hasFocus = () => true;
+    const { player, sent } = dialogPlayer(false);
+    const view = (id, events, props = {}, up = null) => ({
+      _id: id,
+      _events: new Set(events),
+      _props: props,
+      _tracked: 0,
+      up,
+      getBoundingClientRect: () => ({ left: 600, top: 300, right: 700, bottom: 340 }),
+      closest: () => null,
+    });
+    player.editable = () => false;
+    player.viewOf = (target) => target;
+    player.ancestors = (v) => (v.up ? [v, v.up] : [v]);
+    const button = view(9, ["onPressIn", "onPressOut", "onPress"]);
+    const click = (target, detail = 0, keys = {}) => player.clickPress({ detail, button: 0, target, ...keys });
+    const presses = () => sent.splice(0).filter(([name]) => name === "onPress").length;
+    const pointer = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 640, clientY: 320, target: button };
+    const pointerPress = () => {
+      player.pointerDown(pointer);
+      player.pointerUp({ ...pointer, buttons: 0 }, false);
+    };
+    // `element.click()` presses as Return does, with no position; each call
+    // is a press.
+    click(button);
+    assert.deepEqual(sent.splice(0), [["onPressIn", null], ["onPressOut", null], ["onPress", null]]);
+    click(button);
+    click(button);
+    assert.equal(presses(), 2);
+    // The click of a pointer's press counts its clicks: the pointer pressed.
+    pointerPress();
+    click(button, 1);
+    assert.equal(presses(), 1);
+    // A plain click on a link stays in the app, as its press.
+    const link = { ...button, closest: (selector) => (selector.startsWith("a.") ? {} : null) };
+    click(link);
+    assert.equal(presses(), 1);
+    // What a pointer cannot press, a click does not either: a disabled view
+    // (its press goes to the pressable around it), an inert one, a field, a
+    // link clicked with a modifier key (the browser opens it).
+    const card = view(10, ["onPress"]);
+    click(view(11, ["onPress"], { disabled: true }, card));
+    assert.deepEqual(sent.splice(0), [["onPress", null]]);
+    click(view(12, ["onPress"], { disabled: true }));
+    click({ ...button, closest: (selector) => (selector === "[inert], .nsh-inert" ? {} : null) });
+    click({ ...button, _field: {} });
+    click(link, 0, { ctrlKey: true });
+    assert.deepEqual(sent, []);
   });
 });
 
@@ -9576,4 +9753,282 @@ test("an insert above a container leaving in the same batch leaves its modals go
   player.showHosted(container);
   assert.deepEqual(presented, [modal]);
   assert.ok(!player.goneModals.has(modal));
+});
+
+test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow length", async () => {
+  const { player } = fakePlayer();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const savedInstantiate = WebAssembly.instantiate;
+  const sentinel = new Error("stop-after-imports");
+  let parseUrl;
+  WebAssembly.instantiate = async (_mod, imports) => {
+    parseUrl = imports.nsh.parse_url;
+    throw sentinel;
+  };
+  try {
+    await assert.rejects(
+      player.load(new Response(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))),
+      sentinel,
+    );
+  } finally {
+    WebAssembly.instantiate = savedInstantiate;
+  }
+
+  const mem = new Uint8Array(player.wasm.memory.buffer);
+  const put = (offset, s) => {
+    const bytes = encoder.encode(s);
+    mem.set(bytes, offset);
+    return [offset, bytes.length];
+  };
+  const call = (input, base, cap) => {
+    const [ip, il] = put(256, input);
+    const [bp, bl] = base ? put(512, base) : [0, 0];
+    const out = 1024;
+    mem.fill(0xaa, out, out + cap + 8);
+    const len = parseUrl(ip, il, bp, bl, out, cap);
+    const ok = len > 0 && len <= cap ? mem[out] === 0 : null;
+    const text = len > 0 && len <= cap ? decoder.decode(mem.subarray(out + 1, out + len)) : null;
+    const guardIntact = mem.subarray(out + cap, out + cap + 8).every((b) => b === 0xaa);
+    return { len, ok, text, guardIntact };
+  };
+
+  // Absolute URL with IDNA host normalization.
+  const abs = call("https://bücher.example:443/a/../b?q=1#f", null, 128);
+  assert.equal(abs.ok, true);
+  assert.equal(abs.text, "https://xn--bcher-kva.example/b?q=1#f");
+  assert.equal(abs.len, encoder.encode(abs.text).length + 1);
+  assert.equal(abs.guardIntact, true);
+
+  // Relative URL resolved against base.
+  const rel = call("../next?x=1", "https://example.com/a/b", 128);
+  assert.equal(rel.ok, true);
+  assert.equal(rel.text, "https://example.com/next?x=1");
+  assert.equal(rel.guardIntact, true);
+
+  // Invalid URL returns status 1 and the browser's TypeError message.
+  let expectedErr;
+  try {
+    new URL("ws://[::1");
+  } catch (error) {
+    expectedErr = error.message;
+  }
+  const bad = call("ws://[::1", null, 128);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.text, expectedErr);
+  assert.equal(bad.len, encoder.encode(expectedErr).length + 1);
+  assert.equal(bad.guardIntact, true);
+
+  // Buffer too small (ok and error): returns required byte length and writes nothing.
+  const want = "https://example.com/some/path";
+  const small = call(want, null, 8);
+  assert.equal(small.len, encoder.encode(want).length + 1);
+  assert.equal(small.text, null);
+  assert.equal(mem.subarray(1024, 1024 + 16).every((b) => b === 0xaa), true);
+
+  const smallErr = call("ws://[::1", null, 2);
+  assert.equal(smallErr.len, encoder.encode(expectedErr).length + 1);
+  assert.equal(smallErr.text, null);
+  assert.equal(mem.subarray(1024, 1024 + 10).every((b) => b === 0xaa), true);
+});
+
+test("measureBatch falls back to canvas without a document and updates font only on style changes", () => {
+  const fontSets = [];
+  let current = "";
+  const cx = {
+    get font() { return current; },
+    set font(v) { current = v; fontSets.push(v); },
+    measureText(text) { return { width: text.length * (current.startsWith("700") ? 10 : 8) }; },
+  };
+  const styles = [
+    ["400 16px sans-serif", "normal", "normal"],
+    ["700 16px sans-serif", "tabular-nums", "normal"],
+  ];
+  const texts = ["ab", "cde", "123", "45"];
+  const styleIndices = Uint32Array.from([0, 0, 1, 1]);
+  const out = new Float32Array(texts.length);
+  const usedCanvas = measureBatch(cx, styles, texts, styleIndices, out);
+  assert.equal(usedCanvas, true);
+  assert.deepEqual([...out], [16, 24, 30, 20]);
+  assert.deepEqual(fontSets, ["400 16px sans-serif", "700 16px sans-serif"]);
+});
+
+test("released style classes leave the sheets bounded as views come and go", () => {
+  const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
+  const savedSheets = CLASSES.sheets, savedSweepAt = CLASSES.sweepAt;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text, i) {
+      this.cssRules.splice(i, 0, { text, style: {}, parentStyleSheet: this });
+      return i;
+    }
+    deleteRule(i) { this.cssRules.splice(i, 1); }
+    replaceSync() {}
+  }
+  // The elements on the page: one view animating out after its deletion.
+  const shown = [];
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = {
+    adoptedStyleSheets: [],
+    head: { append() {} },
+    getElementsByTagName: () => shown,
+  };
+  CLASSES.sheets = {};
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    classPrefix: "nsh-p9-",
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const ruleCount = () => Object.values(CLASSES.sheets).reduce((n, sheet) => n + sheet.cssRules.length, 0);
+  try {
+    let id = 1001;
+    for (let round = 0; round < 40; round++) {
+      // 20 views, each with 16 shared classes no view had before and a
+      // rule of its own (a style animated from JS), as the engine sends
+      // them; then their deletion.
+      const css = [], released = [];
+      for (let v = 0; v < 20; v++) {
+        id += 2;
+        for (let k = 0; k < 16; k++) {
+          const name = `nsh-${(round * 1000 + v * 16 + k).toString(16).padStart(8, "0")}`;
+          css.push(["css", name, `opacity:0.${k};`]);
+          released.push(name);
+        }
+        css.push(["css", `i${id}`, "opacity:0.5;"]);
+        released.push(`i${id}`);
+      }
+      player.apply(css);
+      player.apply([["uncss", ...released]]);
+      // Without releases the sheets grow by 340 rules a round.
+      assert.ok(ruleCount() <= 256 + 340, `round ${round}: ${ruleCount()} rules`);
+    }
+    assert.ok(CLASSES.rules.size < 1000);
+
+    // A deleted view's class stays while an element still shows it, and
+    // goes in a later sweep once none does.
+    player.apply([["css", "i5", "color:red;"]]);
+    const leaving = { classList: ["nsh-v", "nsh-p9-i5"] };
+    shown.push(leaving);
+    player.apply([["uncss", "i5"]]);
+    const filler = [];
+    for (let k = 0; k < 600; k++) filler.push(`nsh-f${k.toString(16).padStart(7, "0")}`);
+    player.apply(filler.map((name) => ["css", name, "color:blue;"]));
+    player.apply([["uncss", ...filler]]);
+    assert.ok(CLASSES.rules.has("nsh-p9-i5"));
+    assert.ok(!CLASSES.rules.has(filler[0]));
+    shown.length = 0;
+    const more = filler.map((name) => name.replace("nsh-f", "nsh-e"));
+    player.apply(more.map((name) => ["css", name, "color:green;"]));
+    player.apply([["uncss", ...more]]);
+    assert.ok(!CLASSES.rules.has("nsh-p9-i5"));
+
+    // A shared class two engines defined stays until both release it.
+    const other = Object.assign(fakePlayer().player, {
+      classPrefix: "nsh-p10-", changedStacks: new Set(), removals: [], endLayoutAnimation() {},
+    });
+    player.apply([["css", "nsh-0badc0de", "color:teal;"]]);
+    other.apply([["css", "nsh-0badc0de", "color:teal;"]]);
+    player.apply([["uncss", "nsh-0badc0de"]]);
+    assert.ok(!CLASSES.unused.has("nsh-0badc0de"));
+    other.apply([["uncss", "nsh-0badc0de"]]);
+    assert.ok(CLASSES.unused.has("nsh-0badc0de"));
+
+    // A class the runtime makes itself stays when the engine releases the
+    // same text.
+    const pinned = cssClass("color:olive;");
+    player.apply([["css", pinned, "color:olive;"]]);
+    player.apply([["uncss", pinned]]);
+    assert.ok(!CLASSES.unused.has(pinned));
+    assert.ok(CLASSES.rules.has(pinned));
+
+    // A stopped engine (another app replaces the running one) forgets what
+    // it defined without deleting its views: its classes go too, but not a
+    // shared one another player's engine still has.
+    player.apply([["css", "nsh-0decade0", "color:navy;"], ["css", "i77", "color:navy;"]]);
+    other.apply([["css", "nsh-0facade0", "color:navy;"]]);
+    player.apply([["css", "nsh-0facade0", "color:navy;"]]);
+    player.stop();
+    assert.ok(CLASSES.unused.has("nsh-0decade0"));
+    assert.ok(CLASSES.unused.has("nsh-p9-i77"));
+    assert.ok(!CLASSES.unused.has("nsh-0facade0"));
+    assert.equal(player.heldClasses.size, 0);
+    // A release the engine sends for what it no longer holds changes nothing.
+    player.apply([["uncss", "nsh-0facade0"]]);
+    assert.ok(!CLASSES.unused.has("nsh-0facade0"));
+  } finally {
+    for (const name of [...CLASSES.rules.keys()]) {
+      if (CLASSES.rules.get(name)?.parentStyleSheet instanceof Sheet) {
+        CLASSES.rules.delete(name);
+        CLASSES.texts.delete(name);
+        CLASSES.holds.delete(name);
+        CLASSES.unused.delete(name);
+        CLASSES.pinned.delete(name);
+      }
+    }
+    CLASSES.sheets = savedSheets;
+    CLASSES.sweepAt = savedSweepAt;
+    globalThis.document = savedDocument;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
+test("single, batch, and metric probes share one contain:strict root and leave no sibling probe box", () => {
+  const savedDocument = globalThis.document;
+  function makeEl(tag) {
+    const el = {
+      tag,
+      children: [],
+      attrs: {},
+      style: { cssText: "" },
+      isConnected: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && n.isFrag) {
+            for (const c of n.children) this.append(c);
+          } else if (typeof n === "string") {
+            this.children.push({ nodeValue: n });
+          } else if (n) {
+            this.children.push(n);
+            n.isConnected = this.isConnected;
+          }
+        }
+      },
+      get firstChild() { return this.children[0] ?? null; },
+      get lastChild() { return this.children[this.children.length - 1] ?? null; },
+      get textContent() { return this.children.map((c) => c.nodeValue ?? "").join(""); },
+      set textContent(v) {
+        for (const c of this.children) if (c) c.isConnected = false;
+        this.children = v ? [{ nodeValue: String(v) }] : [];
+      },
+      getBoundingClientRect() { return { width: 10, height: 16, top: 0 }; },
+    };
+    return el;
+  }
+  const body = makeEl("body");
+  body.isConnected = true;
+  globalThis.document = {
+    body,
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => ({ isFrag: true, children: [], append(...n) { this.children.push(...n); } }),
+    createTextNode: (v) => ({ nodeValue: v }),
+  };
+
+  try {
+    const player = Object.create(Player.prototype);
+    const out = new Float32Array(2);
+    measureBatch(null, [["400 14px Arial", "normal", "normal"]], ["ab", "cd"], [0, 0], out);
+    player.probeRuns([["400 14px Arial", 0]]);
+    assert.equal(body.children.length, 1, "all DOM probes should live under one contain:strict root");
+    const root = body.children[0];
+    assert.equal(root.attrs["aria-hidden"], "true");
+    // Batch and probe child groups are emptied after measuring.
+    for (const child of root.children) {
+      if (child.tag === "div") assert.equal(child.children.length, 0);
+    }
+  } finally {
+    globalThis.document = savedDocument;
+  }
 });

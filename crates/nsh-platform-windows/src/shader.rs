@@ -928,6 +928,9 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
             .render_with_refusal(&renderer, now, &mut |revision| {
                 surface.control(|control| control.shader_pipeline_refused(id, revision));
             });
+        if let Some(revision) = shader.view.take_first_frame() {
+            surface.control(|control| control.shader_first_frame(id, revision));
+        }
         let ended = had_transition && !shader.view.has_transition();
         if collapsed {
             *shader.drawn.get_mut() = None;

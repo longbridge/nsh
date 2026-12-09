@@ -2035,12 +2035,16 @@ pub(crate) const OBJECT_STYLE_TYPES: &[StyleType] = &[];
 macro_rules! style_keys {
     ($($key:ident = $name:literal: $group:ident $ts:literal $($doc:literal)?),* $(,)?) => {
         /// The style properties' TypeScript declarations, in order.
-        pub(crate) const STYLE_TYPES: &[StyleType] = &[$(StyleType {
-            name: $name,
-            group: StyleGroup::$group,
-            ts: $ts,
-            doc: style_keys!(@doc $($doc)?),
-        }),*];
+        pub(crate) const STYLE_TYPES: &[StyleType] = if crate::element::DECLARATIONS {
+            &[$(StyleType {
+                name: $name,
+                group: StyleGroup::$group,
+                ts: $ts,
+                doc: style_keys!(@doc $($doc)?),
+            }),*]
+        } else {
+            &[]
+        };
 
         /// A style property, by its React Native name.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2964,7 +2968,7 @@ fn defers_current_color(key: StyleKey) -> bool {
 
 /// The color properties `currentColor` fills, by bit of
 /// `Pending::current_colors` ([`current_bits`]).
-const CURRENT_KEYS: [StyleKey; 10] = [
+const CURRENT_KEYS: [StyleKey; 11] = [
     StyleKey::BorderTopColor,
     StyleKey::BorderRightColor,
     StyleKey::BorderBottomColor,
@@ -2975,6 +2979,7 @@ const CURRENT_KEYS: [StyleKey; 10] = [
     StyleKey::BackgroundColor,
     StyleKey::TextDecorationColor,
     StyleKey::CaretColor,
+    StyleKey::TintColor,
 ];
 
 /// The bits of [`CURRENT_KEYS`] color property `key` sets (`borderColor`:
@@ -4202,6 +4207,7 @@ impl Style {
             StyleKey::BorderEndColor => self.logical.border_color[1] = Some(color),
             StyleKey::TextDecorationColor => self.text.decoration_color = Some(color),
             StyleKey::CaretColor => self.text.caret_color = Some(color),
+            StyleKey::TintColor => self.view.tint_color = Some(color),
             _ => debug_assert!(false, "set_color({key:?})"),
         }
     }
@@ -5745,9 +5751,14 @@ mod tests {
         assert_eq!(s.text.color, None);
         // Where nothing fills it in, it is no color: rejected, never black.
         assert_eq!(
-            s.set("tintColor", StyleValue::Str("currentColor")),
+            s.set("glassTintColor", StyleValue::Str("currentColor")),
             Err(StyleError::InvalidValue)
         );
+        // A template image's tint follows the text color, like an
+        // inline SVG's `fill: currentColor` (#5077).
+        s.set("tintColor", StyleValue::Str("currentColor")).unwrap();
+        s.apply_current_color(text);
+        assert_eq!(s.view.tint_color, Some(text));
         assert_eq!(crate::css::box_shadows("0 2px 4px currentColor"), None);
     }
 

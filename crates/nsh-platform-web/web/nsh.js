@@ -107,6 +107,20 @@ const TEXT_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
 function heldModifier(e) {
   return e.metaKey || e.ctrlKey || e.shiftKey || e.altKey;
 }
+
+/**
+ * Whether boundary event `e` (`pointerenter` / `pointerleave`) of view `el`
+ * has the pointer come from, or go to, somewhere in `el`: it neither entered
+ * nor left. Chromium sends boundary events to a pseudo-element the pointer is
+ * on (`hitSlop`'s `::before`) as to a child, retargeted to its view, while an
+ * ancestor listens to them in the capture phase: the mouse going from the
+ * view's slop or padding onto a child left the view, and coming back entered
+ * it. Coming in over the slop, it enters twice in one input, and going out
+ * over it leaves twice (`installMouse`).
+ */
+function withinView(el, e) {
+  return !!e.relatedTarget && el.contains(e.relatedTarget);
+}
 // What lays out a field's text, copied to the hidden copy that finds its
 // caret (`caretBounds`).
 const CARET_STYLE = [
@@ -779,15 +793,71 @@ function typedText(e) {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** The fewest released classes `sweepClasses` deletes at once: deleting a
+ * rule makes the browser go over its sheet again, so they go together. */
+const SWEEP_MIN = 256;
+
 /**
  * The style classes of the document, shared by its players: no element
  * carries an inline style but its geometry and animated values. A class
  * named after its CSS (`nsh-` and 8 hex digits of its FNV-1a hash, made by
  * the engine, `op_css`, or here, `cssClass`) is one rule whatever defines
  * it; a view's own rule (`i<id>…` from the engine, `nsh-p<player>-` in
- * front) is replaced as the view's style changes. Name -> its CSS text.
+ * front) is replaced as the view's style changes. The engine releases the
+ * classes its views no longer use (`op_uncss`). Name -> its CSS text.
  */
-const CLASSES = { sheets: {}, rules: new Map(), texts: new Map() };
+const CLASSES = {
+  sheets: {},
+  rules: new Map(),
+  texts: new Map(),
+  /** Shared class -> how many players' engines have it defined (`op_css`
+   * until `op_uncss`). */
+  holds: new Map(),
+  /** Classes the runtime makes itself (`cssClass`), kept for good. */
+  pinned: new Set(),
+  /** Released classes (`op_uncss`) whose rules `sweepClasses` deletes. */
+  unused: new Set(),
+  /** How many released classes wait before `sweepClasses` deletes them. */
+  sweepAt: SWEEP_MIN,
+};
+
+/** Deletes the rules of the released classes no element in the document
+ * has. A deleted view can still show while it animates out, or inside a
+ * screen, modal or view that does: its classes stay until a later sweep.
+ * The whole document, not each player's root: a list of roots would keep
+ * the elements of players the page has dropped. */
+function sweepClasses() {
+  const { unused } = CLASSES;
+  const shown = new Set();
+  for (const el of document.getElementsByTagName("*")) {
+    for (const name of el.classList) if (unused.has(name)) shown.add(name);
+  }
+  const doomed = new Map();
+  for (const name of unused) {
+    if (shown.has(name)) continue;
+    unused.delete(name);
+    // Taken again by the runtime's own CSS meanwhile.
+    if (CLASSES.pinned.has(name)) continue;
+    const rule = CLASSES.rules.get(name);
+    CLASSES.rules.delete(name);
+    CLASSES.texts.delete(name);
+    CLASSES.holds.delete(name);
+    const sheet = rule?.parentStyleSheet;
+    if (!sheet) continue;
+    if (!doomed.has(sheet)) doomed.set(sheet, new Set());
+    doomed.get(sheet).add(rule);
+  }
+  // From the end: the indices before a deleted rule stay.
+  for (const [sheet, rules] of doomed) {
+    const list = sheet.cssRules;
+    for (let i = list.length - 1; i >= 0 && rules.size; i--) {
+      if (rules.delete(list[i])) sheet.deleteRule(i);
+    }
+  }
+  // The classes still shown wait for the next sweep, which comes once as
+  // many more are released as are in use: deleting is linear in the sheet.
+  CLASSES.sweepAt = unused.size + Math.max(SWEEP_MIN, CLASSES.rules.size - unused.size);
+}
 
 /** A style sheet of the runtime's own, after the page's and the earlier
  * ones, holding `text`: a constructed sheet the document adopts, which a
@@ -909,6 +979,8 @@ function cssClass(text, weight = 2) {
   for (const b of encoder.encode(text)) h = Math.imul(h ^ b, 0x01000193);
   const name = `nsh-${(h >>> 0).toString(16).padStart(8, "0")}`;
   defineClass(name, text, false, weight);
+  // The engine may define and release the same text (`op_uncss`).
+  CLASSES.pinned.add(name);
   return name;
 }
 
@@ -1200,8 +1272,42 @@ function measureWidth(cx, font, text, numeric = "normal", features = "normal") {
   return cx.measureText(text).width;
 }
 
-/** The span `measureDrawnText` measures in (one for the page's players). */
+/** Shared hidden `contain: strict` root for single-run measurement (`measureSpan`),
+ * batched measurement (`measureBatchGroup`), and font/line-metric probes
+ * (`measureProbeGroup`). Keeping all DOM probes inside one containment root
+ * prevents a dirty sibling box from breaking Blink's subtree-only layout fast path. */
+let measureBox = null;
 let measureSpan = null;
+let measureTextNode = null;
+let measureBatchGroup = null;
+let measureProbeGroup = null;
+/** Last style applied to `measureSpan` so repeated single measurements skip style writes. */
+let measureSpanFont = "";
+let measureSpanNumeric = "";
+let measureSpanFeatures = "";
+
+function ensureMeasureBox() {
+  if (typeof document === "undefined" || !document.body) return false;
+  if (!measureBox?.isConnected) {
+    measureBox = document.createElement("div");
+    measureBox.setAttribute("aria-hidden", "true");
+    measureBox.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
+      + "visibility:hidden;pointer-events:none;contain:strict";
+    measureSpan = document.createElement("span");
+    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
+    measureTextNode = document.createTextNode("");
+    measureSpan.append(measureTextNode);
+    measureBox.append(measureSpan);
+    document.body.append(measureBox);
+    measureBatchGroup = null;
+    measureProbeGroup = null;
+    measureSpanFont = "";
+    measureSpanNumeric = "";
+    measureSpanFeatures = "";
+  }
+  return true;
+}
 
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
@@ -1210,26 +1316,89 @@ let measureSpan = null;
  * without a document to measure in.
  */
 function measureDrawnText(font, numeric, text, features = "normal") {
-  if (typeof document === "undefined" || !document.body) return null;
-  if (!measureSpan?.isConnected) {
-    const box = document.createElement("div");
-    box.setAttribute("aria-hidden", "true");
-    box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-      + "visibility:hidden;pointer-events:none;contain:strict";
-    measureSpan = document.createElement("span");
-    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
-      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
-    box.append(measureSpan);
-    document.body.append(box);
+  if (!ensureMeasureBox()) return null;
+  if (measureSpanFont !== font || measureSpanNumeric !== numeric || measureSpanFeatures !== features) {
+    // `font` resets the variant and feature settings: set it first, as the
+    // run's CSS does. Plain text needs no extra feature declaration.
+    measureSpan.style.letterSpacing = "normal";
+    measureSpan.style.font = font;
+    measureSpan.style.fontVariantNumeric = numeric;
+    if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
+    measureSpanFont = font;
+    measureSpanNumeric = numeric;
+    measureSpanFeatures = features;
   }
-  // `font` resets the variant and feature settings: set it first, as the
-  // run's CSS does. Plain text needs no extra feature declaration.
-  measureSpan.style.letterSpacing = "normal";
-  measureSpan.style.font = font;
-  measureSpan.style.fontVariantNumeric = numeric;
-  if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
-  measureSpan.textContent = text;
+  measureTextNode.nodeValue = text;
   return measureSpan.getBoundingClientRect().width;
+}
+
+/**
+ * Measures every string in `texts` (styled by `styles[styleIndices[i]]`) in a
+ * single DOM layout pass and writes their widths into `out`. Returns false when
+ * there is no document body to measure in.
+ */
+function measureDrawnBatch(styles, texts, styleIndices, out) {
+  if (!ensureMeasureBox()) return false;
+  if (!measureBatchGroup?.isConnected) {
+    measureBatchGroup = document.createElement("div");
+    measureBatchGroup.style.cssText = "position:absolute;left:0;top:0;";
+    measureBox.append(measureBatchGroup);
+  }
+  const styleCount = styles.length;
+  const groups = new Array(styleCount);
+  const frags = new Array(styleCount);
+  for (let s = 0; s < styleCount; s++) {
+    const [font, numeric, features] = styles[s];
+    const group = document.createElement("div");
+    group.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
+    group.style.font = font;
+    group.style.fontVariantNumeric = numeric;
+    if (features !== "normal") group.style.fontFeatureSettings = features;
+    groups[s] = group;
+    frags[s] = document.createDocumentFragment();
+  }
+  const count = texts.length;
+  const spans = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const span = document.createElement("span");
+    span.textContent = texts[i];
+    spans[i] = span;
+    // Plain inline spans separated by `<br>` share one block layout per style
+    // group while starting every token at x=0 in `white-space: pre`.
+    frags[styleIndices[i]].append(span, document.createElement("br"));
+  }
+  const rootFrag = document.createDocumentFragment();
+  for (let s = 0; s < styleCount; s++) {
+    groups[s].append(frags[s]);
+    rootFrag.append(groups[s]);
+  }
+  measureBatchGroup.append(rootFrag);
+  // Every DOM write is complete: the first read lays out `measureBox` once
+  // (`contain: strict` isolates it from the page), and all later reads reuse it.
+  for (let i = 0; i < count; i++) {
+    out[i] = spans[i].getBoundingClientRect().width;
+  }
+  measureBatchGroup.textContent = "";
+  return true;
+}
+
+/**
+ * Measures `texts` across `styles` in one DOM layout pass where there is a
+ * document, or on `cx` otherwise. Returns true when `cx` was used.
+ */
+function measureBatch(cx, styles, texts, styleIndices, out) {
+  if (measureDrawnBatch(styles, texts, styleIndices, out)) return false;
+  let lastStyle = -1;
+  for (let i = 0; i < texts.length; i++) {
+    const s = styleIndices[i];
+    if (s !== lastStyle) {
+      cx.font = styles[s][0];
+      lastStyle = s;
+    }
+    out[i] = cx.measureText(texts[i]).width;
+  }
+  return true;
 }
 
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
@@ -1251,6 +1420,7 @@ function textClusterBoxes(font, numeric, spacing, text, ranges, features = "norm
   });
   measureSpan.style.direction = "ltr";
   measureSpan.style.unicodeBidi = "normal";
+  measureSpanFont = "";
   return boxes;
 }
 
@@ -1465,6 +1635,10 @@ class Player {
     // Of the views' own style rules (`op_css`).
     document[PLAYERS] = (document[PLAYERS] ?? 0) + 1;
     this.classPrefix = `nsh-p${document[PLAYERS]}-`;
+    // The classes this player's engine has defined and not released
+    // (`op_css` until `op_uncss`), with its prefix on its own rules: the
+    // engine forgets them all when it stops (`releaseClasses`).
+    this.heldClasses = new Set();
     this.timer = 0;
     // The engine trapped: it takes no more calls (`call`).
     this.trapped = false;
@@ -1568,6 +1742,37 @@ class Player {
         },
         measure_numeric_text: (fp, fl, np, nl, ep, el, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl), this.str(ep, el)),
+        measure_text_batch: (sbp, sbl, smp, sc, tbp, tbl, imp, ic, op) => {
+          const buf = this.wasm.memory.buffer;
+          const sBytes = new Uint8Array(buf, sbp >>> 0, sbl >>> 0);
+          const sMeta = new Uint32Array(buf, smp >>> 0, sc * 6);
+          const styles = new Array(sc);
+          for (let s = 0; s < sc; s++) {
+            const b = s * 6;
+            styles[s] = [
+              decoder.decode(sBytes.subarray(sMeta[b], sMeta[b] + sMeta[b + 1])),
+              decoder.decode(sBytes.subarray(sMeta[b + 2], sMeta[b + 2] + sMeta[b + 3])),
+              decoder.decode(sBytes.subarray(sMeta[b + 4], sMeta[b + 4] + sMeta[b + 5])),
+            ];
+          }
+          const tBytes = new Uint8Array(buf, tbp >>> 0, tbl >>> 0);
+          const iMeta = new Uint32Array(buf, imp >>> 0, ic * 3);
+          const texts = new Array(ic);
+          const styleIndices = new Uint32Array(ic);
+          for (let i = 0; i < ic; i++) {
+            const b = i * 3;
+            styleIndices[i] = iMeta[b];
+            texts[i] = decoder.decode(tBytes.subarray(iMeta[b + 1], iMeta[b + 1] + iMeta[b + 2]));
+          }
+          const out = new Float32Array(buf, op >>> 0, ic);
+          if (measureBatch(this.measure, styles, texts, styleIndices, out)) {
+            this.measureUses += ic;
+            if (this.measureUses >= MEASURE_ROUNDS) {
+              this.measureUses = 0;
+              this.measure = measureContext();
+            }
+          }
+        },
         text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
@@ -1633,6 +1838,29 @@ class Player {
           const url = encoder.encode(this.asset(this.str(up, ul)));
           if (url.length <= cap) this.bytes(p, cap).set(url);
           return url.length;
+        },
+        // WHATWG URL parsing for `nsh-core` (`url-host`), using the browser's
+        // `URL` so a blank app leaves `url`, `idna` and ICU's tables out.
+        // Writes a status byte (`0` = serialized `href`, `1` = error message)
+        // followed by UTF-8 bytes; returns total bytes needed without writing
+        // when it exceeds `cap`.
+        parse_url: (ip, il, bp, bl, p, cap) => {
+          let tag = 0;
+          let text;
+          try {
+            text = (bl ? new URL(this.str(ip, il), this.str(bp, bl)) : new URL(this.str(ip, il))).href;
+          } catch (error) {
+            tag = 1;
+            text = (error && typeof error.message === "string" && error.message) || "invalid URL";
+          }
+          const bytes = encoder.encode(text);
+          const total = bytes.length + 1;
+          if (total <= cap) {
+            const out = this.bytes(p, cap);
+            out[0] = tag;
+            out.set(bytes, 1);
+          }
+          return total;
         },
         fetch_start: (id, mp, ml, up, ul, hp, hl, bp, bl, kind, follow, cp, cl) =>
           this.fetchStart(id, this.str(mp, ml), this.str(up, ul), JSON.parse(this.str(hp, hl)),
@@ -1924,11 +2152,18 @@ class Player {
   /**
    * Answers a test step (`nsh_dev::protocol::TestStep`) as an
    * `nsh_dev::protocol::StepOutcome`: the module's model answers what it
-   * knows of the app, the page's views where they are.
+   * knows of the app, the page's views where they are. As any call into
+   * the engine (`call`): a wait's clock step runs it, and what the batch
+   * it applies asks of the engine (a screen's size, a focus it reports)
+   * waits for that to return.
    */
   testStep(step) {
     if (!this.takesTests) return { outcome: "failed", message: "this runtime takes no test steps" };
-    const len = this.withStrings([JSON.stringify(step)], (p, l) => this.wasm.nsh_test_answer(p, l));
+    let len;
+    this.call((w) => {
+      len = this.withStrings([JSON.stringify(step)], (p, l) => w.nsh_test_answer(p, l));
+    });
+    if (len === undefined) return { outcome: "failed", message: "the engine trapped: it takes no more calls" };
     const answer = JSON.parse(this.str(this.wasm.nsh_test_answer_ptr(), len));
     if (step.query?.query === "animating" && "done" in answer) {
       // The native graph's, or the page's own (a screen sliding in, a
@@ -2187,14 +2422,11 @@ class Player {
    * them out lays out nothing else of a page laid out already.
    */
   probeRuns(lines) {
-    if (typeof document === "undefined" || !document.body) return null;
-    let box = this.metricsProbe;
-    if (!box?.isConnected) {
-      box = this.metricsProbe = document.createElement("div");
-      box.setAttribute("aria-hidden", "true");
-      box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-        + "visibility:hidden;pointer-events:none;contain:strict";
-      document.body.append(box);
+    if (!ensureMeasureBox()) return null;
+    if (!measureProbeGroup?.isConnected) {
+      measureProbeGroup = document.createElement("div");
+      measureProbeGroup.style.cssText = "position:absolute;left:0;top:0;";
+      measureBox.append(measureProbeGroup);
     }
     const runs = lines.map(([font, height]) => {
       const run = document.createElement("span");
@@ -2206,7 +2438,7 @@ class Player {
       const mark = document.createElement("i");
       mark.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
       run.append("Hg", mark);
-      box.append(run);
+      measureProbeGroup.append(run);
       return run;
     });
     // Reads only: the first lays the probes out, the others read that layout.
@@ -2214,7 +2446,7 @@ class Player {
       const top = run.getBoundingClientRect();
       return [top.height, run.lastChild.getBoundingClientRect().top - top.top];
     });
-    for (const run of runs) run.remove();
+    measureProbeGroup.textContent = "";
     return measured;
   }
 
@@ -2592,6 +2824,7 @@ class Player {
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
     this.storageListener = null;
     this.wasm?.nsh_stop();
+    this.releaseClasses();
     } finally { this.stopping = false; }
   }
 
@@ -2617,12 +2850,13 @@ class Player {
   }
 
   /**
-   * Calls into the engine (`f(exports)` returns its next pump delay). The
-   * engine is not reentrant: a call made while it runs (from a batch being
-   * applied) waits until it returns. After a trap (a panic) it takes no
-   * calls: the trap left it in the middle of one, its state still borrowed,
-   * so each later call would only panic again (`reportPanic` keeps the
-   * first panic's report on screen whichever entry a later one comes from).
+   * Calls into the engine (`f(exports)` returns its next pump delay, or
+   * nothing to keep it). The engine is not reentrant: a call made while it
+   * runs (from a batch being applied) waits until it returns. After a trap
+   * (a panic) it takes no calls: the trap left it in the middle of one, its
+   * state still borrowed, so each later call would only panic again
+   * (`reportPanic` keeps the first panic's report on screen whichever entry
+   * a later one comes from).
    */
   call(f) {
     if (this.trapped) return;
@@ -2631,14 +2865,16 @@ class Player {
       return;
     }
     this.depth = 1;
+    let delay;
     try {
-      this.schedule(f(this.wasm));
+      delay = f(this.wasm);
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) this.trap();
       throw err;
     } finally {
       this.depth = 0;
     }
+    if (delay !== undefined) this.schedule(delay);
     const deferred = this.deferred;
     if (deferred?.length) {
       this.deferred = [];
@@ -2981,13 +3217,15 @@ class Player {
     // for the text JS had, not for what the user typed since).
     this.staleValues = null;
     for (const item of batch) {
-      const handler = this[`op_${item[0]}`];
+      const handler = this[OP_METHODS.get(item[0]) ?? `op_${item[0]}`];
       if (handler) handler.call(this, item);
     }
     this.staleValues = null;
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
+    // After the removals: what the batch took out of the page shows no class.
+    if (CLASSES.unused.size >= CLASSES.sweepAt) sweepClasses();
     if (this.readingHosts?.size) this.orderReading();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
@@ -3513,7 +3751,42 @@ class Player {
 
   op_css([, name, text]) {
     const own = name.charCodeAt(0) === 105;
-    defineClass(own ? this.classPrefix + name : name, text, own);
+    const key = own ? this.classPrefix + name : name;
+    defineClass(key, text, own);
+    // Defined again after its release, before a sweep deleted it.
+    CLASSES.unused.delete(key);
+    if (!own) CLASSES.holds.set(key, (CLASSES.holds.get(key) ?? 0) + 1);
+    this.heldClasses.add(key);
+  }
+
+  /** Classes the engine no longer uses, after the batch's items: its
+   * deleted views' own rules, and shared classes none of its views has.
+   * Their rules go in a later sweep (`sweepClasses`). */
+  op_uncss([, ...names]) {
+    for (const name of names) this.releaseClass(this.styleClass(name));
+  }
+
+  /** Releases `key` (a class name as the sheets have it) for this player. */
+  releaseClass(key) {
+    if (!this.heldClasses.delete(key)) return;
+    if (key.startsWith(this.classPrefix)) {
+      if (CLASSES.rules.has(key)) CLASSES.unused.add(key);
+      return;
+    }
+    // Another player's engine may still have it.
+    const holds = (CLASSES.holds.get(key) ?? 1) - 1;
+    if (holds > 0) {
+      CLASSES.holds.set(key, holds);
+      return;
+    }
+    CLASSES.holds.delete(key);
+    if (CLASSES.rules.has(key) && !CLASSES.pinned.has(key)) CLASSES.unused.add(key);
+  }
+
+  /** Releases every class this player's engine holds: the engine forgets
+   * them as it stops (`nsh_stop`), and the next app defines what it uses. */
+  releaseClasses() {
+    for (const key of [...this.heldClasses]) this.releaseClass(key);
   }
 
   /** Visual style: its class replaces the previous one; the frame,
@@ -3970,17 +4243,24 @@ class Player {
    * under the mouse too, as with `:hover`), with or without a button down;
    * leaving, from where the mouse went. Whether the mouse is over `el`
    * (`_hoverIn`) also decides who hears a modifier key change
-   * (`modifiersChanged`). Moves are `mouseMoved`'s.
+   * (`modifiersChanged`). The mouse moving within `el` neither enters nor
+   * leaves it (`withinView`), and of an entry or exit a view with `hitSlop`
+   * hears twice, the second is none. Moves are `mouseMoved`'s.
    */
   installMouse(el) {
     el._mouseEvents = true;
     el.addEventListener("pointerenter", (e) => {
-      if (e.pointerType !== "mouse") return;
+      if (e.pointerType !== "mouse" || withinView(el, e)) return;
+      // The slop's own entry, the second of one input (`withinView`); a later
+      // entry while `_hoverIn` is set is one: a view taken out from under the
+      // mouse hears no leave.
+      if (el._hoverIn && el._enteredAt === e.timeStamp) return;
       el._hoverIn = true;
+      el._enteredAt = e.timeStamp;
       if (el._events.has("onMouseEnter")) this.event(el._id, "onMouseEnter", this.mouseEvent(el, e, true));
     });
     el.addEventListener("pointerleave", (e) => {
-      if (!el._hoverIn) return;
+      if (!el._hoverIn || withinView(el, e)) return;
       el._hoverIn = false;
       if (el._events.has("onMouseLeave")) this.event(el._id, "onMouseLeave", this.mouseEvent(el, e, true));
     });
@@ -4024,11 +4304,12 @@ class Player {
     if (states & HOVERED && !el._hoverListeners) this.installHover(el);
   }
 
-  /** `hover:` of view `el` (`op_ts`), from the mouse's pointer events. */
+  /** `hover:` of view `el` (`op_ts`), from the mouse's pointer events (a
+   * leave to somewhere in it is none, `withinView`). */
   installHover(el) {
     el._hoverListeners = true;
     el.addEventListener("pointerenter", (e) => e.pointerType === "mouse" && this.setState(el, HOVERED, true));
-    el.addEventListener("pointerleave", () => this.setState(el, HOVERED, false));
+    el.addEventListener("pointerleave", (e) => withinView(el, e) || this.setState(el, HOVERED, false));
   }
 
   /** Tells the core the input modality (0 the keyboard, 1 a pointer);
@@ -5417,7 +5698,7 @@ class Player {
     if (!gl || gl.isContextLost()) return false;
     const program = this.shaderProgram(gl, layer);
     const revision = layer.sourceRevision;
-    if (program === false && revision && el && el._refusedRevision !== revision) {
+    if (program === false && layer.role === 0 && revision && el && el._refusedRevision !== revision) {
       el._refusedRevision = revision;
       // The core handles attachment and listeners; only a replaced view or source is stale.
       queueMicrotask(() => {
@@ -5643,6 +5924,16 @@ class Player {
     target._2d ??= target.getContext("2d");
     target._2d.globalCompositeOperation = "copy";
     target._2d.drawImage(canvas, 0, 0, pw, ph, 0, 0, pw, ph);
+    // The first frame of this source (`onReady`), once.
+    const revision = s.layer.sourceRevision;
+    if (revision && el._drawnRevision !== revision) {
+      el._drawnRevision = revision;
+      queueMicrotask(() => {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision) {
+          this.call((w) => w.nsh_shader_first_frame(el._id, BigInt(revision)));
+        }
+      });
+    }
     // A screen effect pictures what shaders in the surface drew.
     const screen = this.screenShader;
     if (screen && screen !== el && screen._shader && role !== 3 && !s.nav) {
@@ -5987,6 +6278,7 @@ class Player {
       if (el._bar) el._bar.firstChild.style.opacity = "0";
       return;
     }
+    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     if (!el._bar) {
       el._bar = document.createElement("div");
       el._bar.className = "nsh-bar";
@@ -5994,7 +6286,6 @@ class Player {
       el.insertBefore(el._bar, el.firstChild);
     }
     const [start, len] = thumb;
-    const edge = this.barEdge(el) - BAR_THICK - BAR_MARGIN;
     el._bar.firstChild.style.cssText = el._horizontal
       ? `left:${start}px;top:${edge}px;width:${len}px;height:${BAR_THICK}px`
       : `left:${edge}px;top:${start}px;width:${BAR_THICK}px;height:${len}px`;
@@ -6072,7 +6363,6 @@ class Player {
   scrolled(el) {
     el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
-    if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
@@ -6080,8 +6370,18 @@ class Player {
       el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
+    // The page still scrolls when a trapped engine can no longer be called.
+    if (this.trapped) {
+      if (this.desktopUI) this.showBar(el);
+      return;
+    }
     // Pulled to refresh, the offset is negative, as on the native backends.
-    this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+    this.call((w) => {
+      // Reading an offset after positioning the thumb forces a layout on every scroll.
+      const { scrollLeft, scrollTop } = el;
+      if (this.desktopUI) this.showBar(el);
+      return w.nsh_scroll(el._id, scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
+    });
   }
 
   /** The browser's scrolling stopped: the end, unless the scroll is driven
@@ -10778,11 +11078,13 @@ class Player {
     // A link (`Link` with an `href`) is the app's to press: a plain click
     // stays in the app (its `onPress`), a click with a modifier or the
     // middle button opens its `href` as the browser would, and the link
-    // takes no press then (`pointerDown`).
+    // takes no press then (`pointerDown`). A click with no pointer presses
+    // what it lands on (`clickPress`).
     root.addEventListener("click", (e) => {
       const link = e.target instanceof Element ? e.target.closest(LINK_SELECTOR) : null;
       if (link && e.button === 0 && !heldModifier(e)) e.preventDefault();
       this.fieldClicked(e);
+      this.clickPress(e);
     });
     window.addEventListener("pointermove", (e) => this.pointerMove(e), { passive: false });
     window.addEventListener("pointerup", (e) => this.pointerUp(e, false));
@@ -12102,10 +12404,10 @@ class Player {
   }
 
   /** Where `e` is in the coordinates of the root view it is on: the root,
-   * or `layer`, a dialog over the window. */
-  point(e, layer = this.windowLayer(e.target)) {
-    const [left, top] = this.origin(layer);
-    const [sx, sy] = this.layerScale(layer);
+   * or `layer`, a dialog over the window. `transform` is `layer`'s
+   * (`pointTransform`), for a caller that maps several positions. */
+  point(e, layer = this.windowLayer(e.target), transform = this.pointTransform(layer)) {
+    const [left, top, sx, sy] = transform;
     return [e.clientX / sx - left, e.clientY / sy - top];
   }
 
@@ -12259,8 +12561,7 @@ class Player {
   /** The top left of `el` in the coordinates `point` gives for `layer`. */
   corner(el, layer) {
     const r = el.getBoundingClientRect();
-    const [left, top] = this.origin(layer);
-    const [sx, sy] = this.layerScale(layer);
+    const [left, top, sx, sy] = this.pointTransform(layer);
     return [r.left / sx - left, r.top / sy - top];
   }
 
@@ -12270,14 +12571,17 @@ class Player {
     return this.viewportDialogs ? node?.closest?.(".nsh-modal.nsh-viewport") ?? null : null;
   }
 
-  /** The client position of the top left of the root, or of the window for
-   * a dialog over it (`layer`), whose motion moves its views, not their
-   * layout. */
-  origin(layer) {
-    if (layer) return [0, 0];
+  /** How `point` maps a client position for `layer`: `[left, top, sx, sy]`, `(x, y)`
+   * being at `(x / sx - left, y / sy - top)`, where `left`, `top` is the top left
+   * of the root, or of the window for a dialog over it (`layer`), whose motion
+   * moves its views, not their layout. It reads the root's box and the CSS
+   * zoom (without `currentCSSZoom`, every ancestor's computed style): a
+   * pointer move reads it once for itself and its coalesced samples. */
+  pointTransform(layer) {
+    const [sx, sy] = this.layerScale(layer);
+    if (layer) return [0, 0, sx, sy];
     const r = this.root.getBoundingClientRect();
-    const [sx, sy] = this.layerScale(null);
-    return [r.left / sx, r.top / sy];
+    return [r.left / sx, r.top / sy, sx, sy];
   }
 
   touchEvent(phase, changedId, activated) {
@@ -12575,9 +12879,31 @@ class Player {
     }
   }
 
+  /** Presses the view a click with no pointer lands on: `element.click()`
+   * or a `click` a script makes (`detail` 0), as Return presses the
+   * focused view (`keyDown`), with no position. A pointer's click counts
+   * its clicks (`detail` 1 or more) and was pressed as the pointer went up
+   * (`pointerUp`). Return and Space on a focused control make no click:
+   * `keyDown` prevents the browser's own activation. What a pointer cannot
+   * press, a click does not either: an inert view, a disabled one
+   * (`pickPress`), a link with a modifier key (the browser opens it). A
+   * field's presses stay its own (`pointerDown`). */
+  clickPress(e) {
+    if (e.detail !== 0) return;
+    if (e.target?.closest?.("[inert], .nsh-inert")) return;
+    if (heldModifier(e) && e.target?.closest?.(LINK_SELECTOR)) return;
+    const target = this.viewOf(e.target);
+    if (!target || target._field) return;
+    const link = this.linkPress(e.target, target);
+    const p = link ? { press: link } : this.pickPress(this.ancestors(target));
+    if (!p.press) return;
+    this.pressIn(p);
+    this.pressOut(p, true);
+  }
+
   /** The payload of pointer `p`'s press events, `{ position, pagePosition,
    * modifiers, clicks }` as handlers get it; none for a press from the
-   * keyboard (`keyPress`), which has no pointer. */
+   * keyboard (`keyPress`) or a click (`clickPress`), which has no pointer. */
   pressPayload(p) {
     if (p.x === undefined) return null;
     const [left, top] = this.corner(p.press, p.layer);
@@ -12628,7 +12954,10 @@ class Player {
       this.dragBar(p, e);
       return;
     }
-    const [x, y] = this.point(e, p.layer);
+    // The move and the samples merged into it map with one read of the
+    // root's box and zoom.
+    const transform = this.pointTransform(p.layer);
+    const [x, y] = this.point(e, p.layer, transform);
     const now = performance.now();
     const dt = Math.max(1, now - p.t);
     p.vx = ((x - p.x) / dt) * 1000;
@@ -12642,11 +12971,14 @@ class Player {
     p.tiltX = e.tiltX || 0;
     p.tiltY = e.tiltY || 0;
     Object.assign(p, penButtons(e));
-    // The samples the browser merged into this move, but its own.
-    p.coalesced = (e.getCoalescedEvents?.() ?? []).slice(0, -1).map((c) => {
-      const [cx, cy] = this.point(c, p.layer);
-      return { pageX: cx, pageY: cy, pressure: c.pressure, tiltX: c.tiltX || 0, tiltY: c.tiltY || 0, time: c.timeStamp };
-    });
+    // The samples the browser merged into this move, but its own: only
+    // `onTouch` listeners get them (`touchEvent`).
+    if (p.touchPath.length) {
+      p.coalesced = (e.getCoalescedEvents?.() ?? []).slice(0, -1).map((c) => {
+        const [cx, cy] = this.point(c, p.layer, transform);
+        return { pageX: cx, pageY: cy, pressure: c.pressure, tiltX: c.tiltX || 0, tiltY: c.tiltY || 0, time: c.timeStamp };
+      });
+    }
     this.track(p, now);
     const tx = x - p.startX;
     const ty = y - p.startY;
@@ -13024,6 +13356,16 @@ class Player {
     this.pointers.clear();
   }
 }
+
+/** The method that applies each kind of mount item, by the item's name
+ * (`["f", …]` is `op_f`'s): the names of `Player`'s `op_` methods, made once, so a
+ * batch builds no string per item. `apply` still looks the method up on the
+ * player (a player's own one wins), and a name not here as `op_<name>`. */
+const OP_METHODS = new Map(
+  Object.getOwnPropertyNames(Player.prototype)
+    .filter((name) => name.startsWith("op_"))
+    .map((name) => [name.slice(3), name]),
+);
 
 /** A pen's eraser end (the DOM's eraser button, `buttons & 32`) and held
  * barrel button (`buttons & 2`) in pointer event `e`. */

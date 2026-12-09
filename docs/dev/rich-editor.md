@@ -39,7 +39,9 @@ the kernel; formats and commands take type names or types as parameters.
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
 against the document it applied to, maps over other changes, may merge with the next one and serializes to JSON. A
 `Transform` collects steps, the documents between them and the mapping of all of them; a step that fails leaves the
-transform unchanged.
+transform unchanged. Code that maps a few positions through part of a transform's mapping right away (the steps since a
+command began) borrows it (`Mapping::slice_ref`, `slice_from_ref`); `Mapping::slice` copies every map, which in a loop
+over blocks, cells or history items costs the square of the steps.
 
 A `Transaction` is a transform with the state's selection, stored marks, metadata and an origin
 (`TransactionOrigin`: user, input, paste, drop, remote, history, plugin, API). One user action is one transaction: a
@@ -380,6 +382,17 @@ document's tables in order, and `Tree::table_holders` those in each other box), 
 (a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
 (`drop_line`).
 
+Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
+`view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).
+`TableData` seeds its `Arc<TableMap>` from `EditorState::table_map` (so maps already built by `fix_tables` or
+toolbar `can()` checks are reused) and computes column `widths`, per-cell `rects`, and `CellPlacements` in a single
+pass. Separate `placements` and `widths` memos keep `CellPlacements::eq` and `Vec<Option<Points>>` equality stopping
+downstream cell and track updates when text changes inside a cell, while `Rv::table_data` updates `latest` on demand
+regardless of reactive flush order between `doc_blocks` and `controls` / `active_grips`. `layout_of`, `active_grips`,
+`line_selection`, `stretched`, and `table_vertical` all read `TableData` (falling back to `EditorState::table_map` for
+unmounted tables), and `Rv::selected_cells` memoizes the active `CellSelection`'s block ids so keystrokes outside a
+cell selection wake zero cells.
+
 ## The JS API (`rich_editor/js/`)
 
 ```tsx
@@ -561,6 +574,44 @@ The JS face (`js/extensions.rs`): `link`, `characterCount`, `suggestion` (plugin
 (`setSuggestionOpen` among them), and the session's
 `suggestion(key)`, `characters(mode)`, `words()` and `characterLimit`.
 
+## Find and replace (`extensions/search.rs`)
+
+A port of `prosemirror-search`, with its names: `SearchQuery` (`search`, `caseSensitive`, `literal`, `regexp`,
+`replace`, `wholeWord`), the `search(options) -> Plugin` plugin (key `search`) whose state is `SearchState { query,
+range, matches, deco }`, `set_search_state(tr, query, range)` (a `search` meta), `get_search_state(state)`,
+`get_match_highlights(state)`, and the commands `findNext`, `findNextNoWrap`, `findPrev`, `findPrevNoWrap`,
+`replaceNext`, `replaceNextNoWrap`, `replaceCurrent`, `replaceAll` (named commands of the built-in registry, with
+`setSearchState`). It is a plugin, not session API: the session knows nothing of search, as ProseMirror's core does
+not.
+
+- Matching: a textblock's text is searched a run at a time, a run being the adjacent text nodes (marks split text into
+  nodes, a match crosses them); an inline node without text ends a run, as `prosemirror-search` reads a leaf as
+  `\u{fffc}`, so a match stays in one block and is drawn as one inline decoration. A plain query is escaped into a
+  regular expression, so both kinds run on `regex` (linear time whatever the app's query, Unicode case folding,
+  `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
+  characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
+  `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
+  replacement and get no decoration.
+- State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
+  the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
+  the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
+  "3 of 12" counts `get_match_highlights`.
+- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
+  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
+  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+  and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
+  selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
+  keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
+  transaction, so one undo takes it back.
+- Classes: `prosemirror-search` draws with the CSS classes `ProseMirror-search-match` and
+  `ProseMirror-active-search-match`. NSH has no stylesheet, so `SearchOptions::match_class` /
+  `active_match_class` are the decorations' classes themselves (`bg-amber-400/30`, `bg-amber-400/70` by default,
+  `Editor`'s amber).
+
+The JS face (`js/extensions.rs`, `js/mod.rs`): `search(options?)` (a plugin spec of kind `Search` with
+`initialQuery`, `initialRange`, `matchClass`, `activeMatchClass`), `setSearchState(query, range?)` and the eight
+commands as command helpers, and the session's `getSearchState()` / `getMatchHighlights()` (ranges).
+
 ## Tables (`tables/`)
 
 A port of prosemirror-tables with Tiptap's table extensions on top. Nothing in it knows node names: a type's role
@@ -575,11 +626,18 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
   disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
-  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` caches the last 16 maps by node identity. `find_cell`,
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
+  caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
+  commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per
+  node (`view/table.rs`). `find_cell`,
   `col_count`, `next_cell`, `rect_between`, `cells_in_rect`, `position_at`, and `cells()` (each cell with its
   `Rect`), which with `column_widths(table)` is what the view lays a table out from.
 - `CellSelection` (`cell_selection.rs`): a `CustomSelection` (JSON `{type: "cell", anchor, head}`, which
-  `Selection::from_json` knows, so chains and stored states keep it) whose ranges are its cells' contents. It maps
+  `Selection::from_json` knows, so chains and stored states keep it) whose ranges are its cells' contents, and which
+  caches its `Arc<TableMap>`, `table_start`, `Rect`, and ascending `positions` so `rect()`, `cell_positions()`,
+  `contains_cell()` (`O(log K)` binary search), `for_each_cell()`, `is_row_selection()`, `cells_content()`, and
+  same-table `map()` reuse it without recomputing. It maps
   as prosemirror-tables' (a row or column selection stays one when its table changed), has a bookmark, and its
   `content()` is the rectangle as rows (`cells_content`). The `replace` hook of `CustomSelection` (added for it,
   `false` by default) fills the first cell and empties the others, so typing over and pasting into a cell

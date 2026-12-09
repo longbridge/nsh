@@ -8,6 +8,9 @@
 //! children joined or left, so mounting a long list styles each row once.
 //! Ordinary restyling takes the position its node was last styled at while
 //! its parent's children did not move since (`known_position`).
+//! A group's state change restyles only the nodes inside it that read the
+//! group name and state bits that changed, and walks only the subtrees that
+//! hold such readers (`restyle_group_readers`).
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
 use crate::{
@@ -84,6 +87,16 @@ impl ResolvedKey {
             },
         }
     }
+}
+
+/// Last settled sibling position metadata for a parent whose children read
+/// positional classes (`first:`, `last:`, `odd:`, `even:`, `only:`), allowing
+/// tail appends to update only the previous tail and newly appended siblings.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PositionalParent {
+    element_count: usize,
+    last_element: Key,
+    settled_len: usize,
 }
 
 /// An `@container` view ([`Core::sync_containers`]).
@@ -229,6 +242,77 @@ impl NodeParts {
     /// The group whose press it shows as a part.
     pub(super) fn active_group(&self) -> Option<&'static str> {
         self.active_group
+    }
+}
+
+/// Whether `node` reads a group's states: its classes have `group-*:`
+/// variants, or it shows a group's press as a part.
+pub(super) fn group_reader(node: &super::Node) -> bool {
+    node.classes
+        .as_ref()
+        .is_some_and(|c| c.deps() & deps::GROUP != 0)
+        || node
+            .parts
+            .as_ref()
+            .is_some_and(|p| p.active_group.is_some())
+}
+
+/// What changed of a group ([`Core::restyle_group_readers`]).
+struct GroupChange<'a> {
+    /// The group names whose readers it concerns; `None`: any group's (a
+    /// subtree that joined or left groups).
+    names: Option<&'a [Box<str>]>,
+    /// The [`state`] bits that changed.
+    states: u16,
+    /// The groups' `data-*` attributes changed.
+    data: bool,
+}
+
+impl GroupChange<'_> {
+    /// Whether the readers of group `name` are concerned, under groups
+    /// that hide the names set in `hidden` (bit `i`: `names[i]`; a name
+    /// past the 64th is never taken as hidden).
+    fn concerns(&self, name: &str, hidden: u64) -> bool {
+        self.names.is_none_or(|names| {
+            names
+                .iter()
+                .enumerate()
+                .any(|(i, n)| **n == *name && (i >= 64 || hidden & (1 << i) == 0))
+        })
+    }
+
+    /// Whether classes `c` read what changed of a group they read.
+    fn read_by(&self, c: &ClassList, hidden: u64) -> bool {
+        c.group_reads().iter().any(|r| {
+            (r.states & self.states != 0 || r.data && self.data) && self.concerns(&r.name, hidden)
+        })
+    }
+
+    /// `hidden`, with the names a group that is `groups` hides from the
+    /// nodes inside it.
+    fn hide(&self, groups: &[Box<str>], hidden: u64) -> u64 {
+        let Some(names) = self.names else {
+            return hidden;
+        };
+        names
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, n)| groups.contains(n))
+            .fold(hidden, |h, (i, _)| h | (1 << i))
+    }
+
+    /// Whether every name is hidden: nothing below reads this group.
+    fn all_hidden(&self, hidden: u64) -> bool {
+        match self.names {
+            Some(names) if names.len() <= 64 => {
+                let all = u64::MAX
+                    .checked_shr(u32::try_from(64 - names.len()).unwrap_or(64))
+                    .unwrap_or(0);
+                hidden & all == all
+            }
+            _ => false,
+        }
     }
 }
 
@@ -823,8 +907,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Restyles `key` if its classes read its states, and the nodes inside
-    /// it that read its group states.
+    /// it that read the group states that changed.
     pub(super) fn states_changed(&mut self, key: Key) {
+        self.sync_reclaim_self(key);
         let Some(classes) = self.nodes[key as usize].classes.clone() else {
             return;
         };
@@ -832,7 +917,20 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         if !classes.groups().is_empty() {
-            self.restyle_subtree(key, deps::GROUP);
+            let now = self.styled_states(key);
+            let node = &mut self.nodes[key as usize];
+            let changed = now ^ node.group_seen;
+            node.group_seen = now;
+            if changed != 0 {
+                self.restyle_group_readers(
+                    key,
+                    &GroupChange {
+                        names: Some(classes.groups()),
+                        states: changed,
+                        data: false,
+                    },
+                );
+            }
         }
     }
 
@@ -875,10 +973,20 @@ impl<M: TextEngine> Core<M> {
     /// The group whose press `key` shows as a part of a control
     /// (`Prop::ProjectedActive`).
     pub(super) fn set_projected_active(&mut self, key: Key, group: Option<&'static str>) {
-        let node = &mut self.nodes[key as usize];
-        if node.parts.as_ref().and_then(|p| p.active_group) == group {
+        if self.nodes[key as usize]
+            .parts
+            .as_ref()
+            .and_then(|p| p.active_group)
+            == group
+        {
             return;
         }
+        // The press it is styled with from now on: the group may be pressed
+        // already, and only a change from this is restyled later
+        // (`group_press_changed`).
+        let pressed = group.is_some_and(|g| self.group_states(key, g) & state::PRESSED != 0);
+        let node = &mut self.nodes[key as usize];
+        let was = group_reader(node);
         let base = node.classes.clone();
         let parts = node.parts.get_or_insert_with(|| {
             Box::new(NodeParts {
@@ -887,7 +995,8 @@ impl<M: TextEngine> Core<M> {
             })
         });
         parts.active_group = group;
-        parts.group_pressed = false;
+        parts.group_pressed = pressed;
+        self.group_reader_changed(key, was);
         self.states_changed(key);
     }
 
@@ -908,14 +1017,9 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         parts.group_pressed = pressed;
-        if !node
-            .classes
-            .as_ref()
-            .is_some_and(|c| c.deps() & deps::STATE != 0)
-        {
-            return;
-        }
-        self.restyle(key);
+        // Its styled states changed: its `active:` classes, and as a group
+        // the `group-active:` classes inside it.
+        self.states_changed(key);
     }
 
     /// The `data-*` attributes `key` shows as a part of a component
@@ -935,7 +1039,14 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         if !classes.groups().is_empty() {
-            self.restyle_subtree(key, deps::GROUP);
+            self.restyle_group_readers(
+                key,
+                &GroupChange {
+                    names: Some(classes.groups()),
+                    states: 0,
+                    data: true,
+                },
+            );
         }
     }
 
@@ -1324,10 +1435,8 @@ impl<M: TextEngine> Core<M> {
         if unchanged {
             return;
         }
-        let had_groups = node
-            .classes
-            .as_ref()
-            .is_some_and(|c| !c.groups().is_empty());
+        let was_reader = group_reader(node);
+        let old = node.classes.clone();
         let containers = |c: &Option<std::rc::Rc<ClassList>>| {
             c.as_ref()
                 .map(|c| c.containers().to_vec())
@@ -1335,15 +1444,37 @@ impl<M: TextEngine> Core<M> {
         };
         let had_containers = containers(&node.classes);
         node.classes = classes;
-        let has_groups = node
-            .classes
-            .as_ref()
-            .is_some_and(|c| !c.groups().is_empty());
+        let new = node.classes.clone();
         let containers_changed = had_containers != containers(&node.classes);
+        self.group_reader_changed(key, was_reader);
         self.update_tracking(key);
         self.restyle(key);
-        if had_groups || has_groups {
-            self.restyle_subtree(key, deps::GROUP);
+        // The groups it stopped or started being: the readers inside it of
+        // those names read another group now. A name it stays leaves them
+        // as they are (they read only its states and `data-*`).
+        fn groups(c: &Option<std::rc::Rc<ClassList>>) -> &[Box<str>] {
+            c.as_ref().map_or(&[], |c| c.groups())
+        }
+        let (old_groups, new_groups) = (groups(&old), groups(&new));
+        let moved: Vec<Box<str>> = old_groups
+            .iter()
+            .filter(|g| !new_groups.contains(g))
+            .chain(new_groups.iter().filter(|g| !old_groups.contains(g)))
+            .cloned()
+            .collect();
+        if !moved.is_empty() {
+            self.restyle_group_readers(
+                key,
+                &GroupChange {
+                    names: Some(&moved),
+                    states: u16::MAX,
+                    data: true,
+                },
+            );
+        }
+        if !new_groups.is_empty() {
+            let seen = self.styled_states(key);
+            self.nodes[key as usize].group_seen = seen;
         }
         // It became or stopped being a container: what `@md:` reads moved.
         if containers_changed {
@@ -1557,11 +1688,6 @@ impl<M: TextEngine> Core<M> {
             self.flush_detached_node(k);
             let node = &self.nodes[k as usize];
             stack.extend_from_slice(&node.children);
-            let follows = changed & deps::GROUP != 0
-                && node
-                    .parts
-                    .as_ref()
-                    .is_some_and(|p| p.active_group.is_some());
             if node
                 .classes
                 .as_ref()
@@ -1569,9 +1695,149 @@ impl<M: TextEngine> Core<M> {
             {
                 self.restyle(k);
             }
+        }
+    }
+
+    /// Restyles the nodes inside group `key` that read what `change` says
+    /// changed of it: only subtrees that hold readers are walked
+    /// (`Node::group_inside`), and a group inside it of the same name hides
+    /// it from the readers below (they read the nearest one).
+    fn restyle_group_readers(&mut self, key: Key, change: &GroupChange<'_>) {
+        if self.nodes[key as usize].group_inside == 0 {
+            return;
+        }
+        let mut stack: Vec<(Key, u64)> = Vec::new();
+        self.push_group_readers(key, 0, &mut stack);
+        while let Some((k, hidden)) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let reads = node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::GROUP != 0 && change.read_by(c, hidden));
+            // A part showing a group's press reads its `PRESSED`.
+            let follows = change.states & state::PRESSED != 0
+                && node
+                    .parts
+                    .as_ref()
+                    .and_then(|p| p.active_group)
+                    .is_some_and(|g| change.concerns(g, hidden));
+            let groups = node.classes.clone().filter(|c| !c.groups().is_empty());
+            if node.group_inside != 0 {
+                // Its own classes read the groups around it; those inside
+                // it read its own groups first.
+                let inner = groups
+                    .as_ref()
+                    .map_or(hidden, |c| change.hide(c.groups(), hidden));
+                if !change.all_hidden(inner) {
+                    self.push_group_readers(k, inner, &mut stack);
+                }
+            }
+            if change.names.is_none() && groups.is_some() {
+                // Every reader inside it is restyled below: they read its
+                // states as they are now.
+                let seen = self.styled_states(k);
+                self.nodes[k as usize].group_seen = seen;
+            }
+            self.group_work(1, usize::from(reads));
+            if reads {
+                self.restyle(k);
+            }
             if follows {
                 self.group_press_changed(k);
             }
+        }
+    }
+
+    /// Pushes the children of `key` that read a group's states or hold
+    /// nodes that do, with the names `hidden` from them.
+    fn push_group_readers(&mut self, key: Key, hidden: u64, stack: &mut Vec<(Key, u64)>) {
+        self.flush_detached_node(key);
+        for &c in &self.nodes[key as usize].children {
+            let n = &self.nodes[c as usize];
+            // A reorder batch lists a row before it joins (`insert`).
+            if n.parent == key && (n.group_inside != 0 || group_reader(n)) {
+                stack.push((c, hidden));
+            }
+        }
+    }
+
+    /// `looked` more nodes looked at for a group's change, `restyled` of
+    /// them restyled ([`super::components::Components::group_work`]).
+    #[cfg(test)]
+    fn group_work(&self, looked: usize, restyled: usize) {
+        let work = &self.components.group_work;
+        let (l, r) = work.get();
+        work.set((l + looked, r + restyled));
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn group_work(&self, _looked: usize, _restyled: usize) {}
+
+    /// `key` read a group's states (`was`), or not: the counts of the
+    /// nodes around it follow ([`Core::count_group_readers`]).
+    fn group_reader_changed(&mut self, key: Key, was: bool) {
+        let is = group_reader(&self.nodes[key as usize]);
+        if is != was {
+            self.count_group_readers(key, if is { 1 } else { -1 });
+        }
+    }
+
+    /// `key` joined its parent (`linked`) or is about to leave it: the
+    /// group readers in it count in the nodes around it, or no longer.
+    pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) {
+        let node = &self.nodes[key as usize];
+        // Counts wrap like the other subtree counts (`subtree_overlays`):
+        // a node holds fewer than `i32::MAX` of anything.
+        let n = node
+            .group_inside
+            .wrapping_add(u32::from(group_reader(node))) as i32;
+        if n != 0 {
+            self.count_group_readers(key, if linked { n } else { n.wrapping_neg() });
+        }
+    }
+
+    /// Adds `delta` to the group readers counted inside each node around
+    /// `key` (`Node::group_inside`). A count taken out of range is a
+    /// bookkeeping fault the debug assertion reports. It wraps, like the
+    /// other subtree counts (`subtree_overlays`): a wrapped count is exact
+    /// once out-of-order updates settle, where one clamped at zero would
+    /// stay high for good and walk that subtree for nothing.
+    fn count_group_readers(&mut self, key: Key, delta: i32) {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &mut self.nodes[k as usize];
+            debug_assert!(
+                node.group_inside.checked_add_signed(delta).is_some(),
+                "group readers counted out of range"
+            );
+            node.group_inside = node.group_inside.wrapping_add_signed(delta);
+            k = node.parent;
+        }
+    }
+
+    /// Checks every node's count of the group readers inside it
+    /// (`Node::group_inside`) against a count of them.
+    #[cfg(test)]
+    pub(super) fn assert_group_readers_counted(&self) {
+        for (k, node) in self.nodes.iter() {
+            let mut n = 0u32;
+            // Each child with the node it is listed under: a stale entry
+            // (a deferred detach) belongs to another parent now.
+            let mut stack: Vec<(Key, Key)> = node.children.iter().map(|&c| (c, k as Key)).collect();
+            while let Some((c, under)) = stack.pop() {
+                let child = &self.nodes[c as usize];
+                if child.parent != under {
+                    continue;
+                }
+                n += u32::from(group_reader(child));
+                stack.extend(child.children.iter().map(|&g| (g, c)));
+            }
+            assert_eq!(
+                node.group_inside, n,
+                "group readers inside node {}",
+                node.id
+            );
         }
     }
 
@@ -1586,7 +1852,7 @@ impl<M: TextEngine> Core<M> {
             .classes
             .as_ref()
             .is_some_and(|c| c.deps() & deps::GROUP != 0);
-        if !reads && node.children.is_empty() {
+        if !group_reader(node) && node.group_inside == 0 {
             return;
         }
         let mut k = parent;
@@ -1605,7 +1871,28 @@ impl<M: TextEngine> Core<M> {
         if reads {
             self.restyle(key);
         }
-        self.restyle_subtree(key, deps::GROUP);
+        if self.nodes[key as usize]
+            .classes
+            .as_ref()
+            .is_some_and(|c| !c.groups().is_empty())
+        {
+            let seen = self.styled_states(key);
+            self.nodes[key as usize].group_seen = seen;
+        }
+        // A part showing a group's press may have met or left a pressed
+        // one: its `active:` classes follow, and its `group_pressed` too,
+        // as later changes are restyled only from it. The walk below
+        // covers the parts inside it; this is the moved node itself, and
+        // its readers are left to that walk (`group_seen` is current).
+        self.group_press_changed(key);
+        self.restyle_group_readers(
+            key,
+            &GroupChange {
+                names: None,
+                states: u16::MAX,
+                data: true,
+            },
+        );
     }
 
     /// `parent`'s children moved (one joined or left): their positions are
@@ -1613,28 +1900,102 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn queue_positions(&mut self, parent: Key) {
         let node = &mut self.nodes[parent as usize];
         if !node.positional.has(Positional::QUEUED) {
+            let queued = node.positional.has(Positional::SPACING);
             node.positional |= Positional::QUEUED;
-            self.position_parents.push(parent);
+            if !queued {
+                self.position_parents.push(parent);
+            }
         }
     }
 
-    /// Restyles the children whose position moved, of each parent queued
-    /// since ([`Core::queue_positions`]).
+    /// `parent`'s children changed and `space-*` margins may have moved
+    /// (`moved` joined `parent`, or `NO_KEY` when one left): deferred to
+    /// [`Core::flush_positions`] so batch inserts do not restyle while
+    /// `Positional::QUEUED` is set.
+    pub(super) fn queue_spacing(&mut self, parent: Key, moved: Key, prev_last: Option<Key>) {
+        let spacing = self.nodes[parent as usize]
+            .class_props
+            .as_ref()
+            .is_some_and(|p| p.space.is_some());
+        let moved_spaced = moved != NO_KEY && self.nodes[moved as usize].spaced();
+        if !spacing && !moved_spaced {
+            return;
+        }
+        if spacing {
+            let node = &mut self.nodes[parent as usize];
+            if !node.positional.has(Positional::SPACING) {
+                let queued = node.positional.has(Positional::QUEUED);
+                node.positional |= Positional::SPACING;
+                if !queued {
+                    self.position_parents.push(parent);
+                }
+            }
+            if let Some(prev) = prev_last
+                && prev != moved
+                && !self.nodes[prev as usize].spaced()
+                && self.spacing_moved.last().map(|&(k, _, _)| k) != Some(prev)
+            {
+                let id = self.nodes[prev as usize].id;
+                self.spacing_moved.push((prev, id, false));
+            }
+        }
+        if moved != NO_KEY {
+            let id = self.nodes[moved as usize].id;
+            self.spacing_moved.push((moved, id, moved_spaced));
+        }
+    }
+
+    /// Restyles the children whose position or `space-*` margin moved, of each
+    /// parent queued since ([`Core::queue_positions`], [`Core::queue_spacing`]).
     pub(super) fn flush_positions(&mut self) {
-        if self.position_parents.is_empty() {
+        if self.position_parents.is_empty() && self.spacing_moved.is_empty() {
             return;
         }
         let mut parents = std::mem::take(&mut self.position_parents);
+        let mut spacing_parents = Vec::new();
         for &parent in &parents {
             // A released key is vacant, or another node's: that one is
             // looked at only if it was queued itself.
+            let Some(node) = self.nodes.get(parent as usize) else {
+                continue;
+            };
+            if node.detached_children {
+                self.flush_detached_node(parent);
+            }
             let Some(node) = self.nodes.get_mut(parent as usize) else {
                 continue;
             };
-            if node.positional.has(Positional::QUEUED) {
+            let had_positions = node.positional.has(Positional::QUEUED);
+            let had_spacing = node.positional.has(Positional::SPACING);
+            if had_positions {
                 node.positional.remove(Positional::QUEUED);
+            }
+            if had_spacing {
+                node.positional.remove(Positional::SPACING);
+                spacing_parents.push(parent);
+            }
+            if had_positions {
                 self.positions_changed(parent);
             }
+        }
+        for parent in spacing_parents {
+            if self.nodes.contains(parent as usize) {
+                self.spacing_changed(parent, NO_KEY);
+            }
+        }
+        let mut moved = std::mem::take(&mut self.spacing_moved);
+        for &(k, id, was_spaced) in &moved {
+            let Some(node) = self.nodes.get(k as usize).filter(|n| n.id == id) else {
+                continue;
+            };
+            let (now, was) = (self.space_of(k).is_some(), node.spaced());
+            if now != was || (was_spaced && now) {
+                self.restyle(k);
+            }
+        }
+        moved.clear();
+        if self.spacing_moved.is_empty() {
+            self.spacing_moved = moved;
         }
         parents.clear();
         if self.position_parents.is_empty() {
@@ -1654,23 +2015,99 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     fn positioning(&self, _n: usize) {}
 
+    fn needs_position_update(&self, key: Key, bits: u8) -> bool {
+        let node = &self.nodes[key as usize];
+        if node.position_used == bits {
+            return false;
+        }
+        node.positional.has(Positional::PASS)
+            || node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::POSITION != 0)
+    }
+
     /// Restyles the children of `parent` that depend on their position.
     pub(super) fn positions_changed(&mut self, parent: Key) {
         if self.passes_position(parent) {
+            self.positional_parents.remove(&parent);
             // Its children take its own position, which theirs among
             // them do not change.
             let bits = self.known_position(parent);
             self.pass_to_children(parent, bits);
             return;
         }
-        let children = self.nodes[parent as usize].children.clone();
-        self.positioning(children.len());
-        let count = children
-            .iter()
-            .filter(|&&c| self.is_element_child(c))
-            .count();
-        let mut next = 0;
-        for c in children {
+        let children_len = self.nodes[parent as usize].children.len();
+        if let Some(state) = self.positional_parents.get(&parent).copied()
+            && state.settled_len <= children_len
+            && (state.settled_len == state.element_count || state.element_count >= 2)
+        {
+            if state.settled_len == children_len {
+                return;
+            }
+            let added = children_len - state.settled_len;
+            let mut added_elements = 0usize;
+            let mut new_last = state.last_element;
+            for i in state.settled_len..children_len {
+                let c = self.nodes[parent as usize].children[i];
+                if self.is_element_child(c) {
+                    added_elements += 1;
+                    new_last = c;
+                }
+            }
+            let new_count = state.element_count + added_elements;
+            let mut updates = Vec::new();
+            let mut touched = added;
+            if added_elements > 0 && state.last_element != NO_KEY {
+                touched += 1;
+                let old_bits = Self::position_at(state.element_count - 1, new_count);
+                if self.needs_position_update(state.last_element, old_bits) {
+                    updates.push((state.last_element, old_bits));
+                }
+            }
+            let mut next = state.element_count;
+            for i in state.settled_len..children_len {
+                let c = self.nodes[parent as usize].children[i];
+                let index = if self.is_element_child(c) {
+                    let index = next;
+                    next += 1;
+                    index
+                } else {
+                    0
+                };
+                let bits = Self::position_at(index, new_count);
+                if self.needs_position_update(c, bits) {
+                    updates.push((c, bits));
+                }
+            }
+            self.positioning(touched);
+            self.positional_parents.insert(
+                parent,
+                PositionalParent {
+                    element_count: new_count,
+                    last_element: new_last,
+                    settled_len: children_len,
+                },
+            );
+            for (c, bits) in updates {
+                self.position_moved(c, bits);
+            }
+            return;
+        }
+        self.positioning(children_len);
+        let mut count = 0usize;
+        let mut last_element = NO_KEY;
+        for i in 0..children_len {
+            let c = self.nodes[parent as usize].children[i];
+            if self.is_element_child(c) {
+                count += 1;
+                last_element = c;
+            }
+        }
+        let mut updates = Vec::new();
+        let mut next = 0usize;
+        for i in 0..children_len {
+            let c = self.nodes[parent as usize].children[i];
             let index = if self.is_element_child(c) {
                 let index = next;
                 next += 1;
@@ -1679,7 +2116,21 @@ impl<M: TextEngine> Core<M> {
                 // Keep position_bits' fallback for a child that does not count.
                 0
             };
-            self.position_moved(c, Self::position_at(index, count));
+            let bits = Self::position_at(index, count);
+            if self.needs_position_update(c, bits) {
+                updates.push((c, bits));
+            }
+        }
+        self.positional_parents.insert(
+            parent,
+            PositionalParent {
+                element_count: count,
+                last_element,
+                settled_len: children_len,
+            },
+        );
+        for (c, bits) in updates {
+            self.position_moved(c, bits);
         }
     }
 
@@ -1760,6 +2211,7 @@ impl<M: TextEngine> Core<M> {
         }
         // Not yet known: counted again when asked for (`known_position`).
         node.position_used = 0;
+        self.positional_parents.remove(&key);
         if node.positional.has(Positional::CHILDREN) {
             let parent = node.parent;
             if pass && parent != NO_KEY {
@@ -1805,18 +2257,22 @@ impl<M: TextEngine> Core<M> {
         if self.passes_position(parent) {
             return self.known_position(parent);
         }
-        self.positioning(self.nodes[parent as usize].children.len());
-        let siblings: Vec<Key> = self.nodes[parent as usize]
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| self.is_element_child(c))
-            .collect();
-        let i = siblings.iter().position(|&c| c == key).unwrap_or(0);
-        Self::position_at(i, siblings.len())
+        let children = &self.nodes[parent as usize].children;
+        self.positioning(children.len());
+        let mut index = 0usize;
+        let mut count = 0usize;
+        for &c in children {
+            if self.is_element_child(c) {
+                if c == key {
+                    index = count;
+                }
+                count += 1;
+            }
+        }
+        Self::position_at(index, count)
     }
 
-    fn position_at(i: usize, n: usize) -> u8 {
+    pub(super) fn position_at(i: usize, n: usize) -> u8 {
         let mut bits = if i.is_multiple_of(2) {
             position::ODD
         } else {
@@ -2007,7 +2463,7 @@ impl<M: TextEngine> Core<M> {
 
     /// A child that counts among its siblings (`:last-child`, `first:`):
     /// not a raw text, a tooltip's overlay or a scroll view's built-in bar.
-    fn is_element_child(&self, key: Key) -> bool {
+    pub(super) fn is_element_child(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
         node.kind != Kind::RawText && !node.decoration && !self.is_tooltip_overlay(key)
     }
@@ -2020,7 +2476,7 @@ impl<M: TextEngine> Core<M> {
             .class_props
             .as_ref()
             .is_some_and(|p| p.space.is_some());
-        if !spacing && (moved == NO_KEY || !self.nodes[moved as usize].spaced) {
+        if !spacing && (moved == NO_KEY || !self.nodes[moved as usize].spaced()) {
             return;
         }
         let mut keys = [moved, NO_KEY, NO_KEY];
@@ -2035,7 +2491,7 @@ impl<M: TextEngine> Core<M> {
             if k == NO_KEY || keys[..i].contains(&k) {
                 continue;
             }
-            let (now, was) = (self.space_of(k).is_some(), self.nodes[k as usize].spaced);
+            let (now, was) = (self.space_of(k).is_some(), self.nodes[k as usize].spaced());
             // The one that moved may have left another `space-*` parent,
             // whose margin it still has.
             if now != was || i == 0 && now {
@@ -2051,7 +2507,7 @@ impl<M: TextEngine> Core<M> {
 
     fn finish_restyle_metadata(&mut self, key: Key, pos: u8, positional: bool) {
         let node = &mut self.nodes[key as usize];
-        node.spaced = false;
+        node.positional.set(Positional::SPACED, false);
         node.color_used = node.inherits.color;
         let cleared_ch = node.reads_ch;
         node.reads_ch = false;
@@ -2232,7 +2688,7 @@ impl<M: TextEngine> Core<M> {
         }
         let spaced = space.is_some();
         let node = &mut self.nodes[key as usize];
-        node.spaced = spaced;
+        node.positional.set(Positional::SPACED, spaced);
         // The color it is styled with (`currentColor`, `sync_colors`).
         node.color_used = node.inherits.color;
         // CSS's `ch` (`max-w-prose`): the `0` of the font it inherits, or of
@@ -2738,6 +3194,12 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            if self.nodes[key as usize].positional.has(Positional::QUEUED) {
+                self.nodes[key as usize]
+                    .positional
+                    .remove(Positional::QUEUED);
+                self.positions_changed(key);
+            }
             // The margins of its children.
             let children = self.nodes[key as usize].children.clone();
             for child in children {

@@ -26,7 +26,6 @@ pub mod desktop;
 mod effects;
 pub mod element;
 pub mod fake;
-mod fenwick;
 pub mod file_dialog;
 pub mod file_type;
 pub mod filesystem;
@@ -103,6 +102,9 @@ pub mod text_edit;
 pub mod time;
 mod transform;
 pub mod transition;
+/// The URL parser's slot, which a web runtime fills from the browser.
+#[doc(hidden)]
+pub mod url_host;
 pub mod url_scheme;
 pub mod web_resource;
 pub mod websocket;
@@ -111,6 +113,10 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+/// The image header reader's slot (`imagesize`), which a web runtime fills
+/// from a gate of its own.
+#[doc(hidden)]
+pub use image::header as image_header;
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;

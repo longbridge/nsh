@@ -4,6 +4,100 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+macOS footprint, launch latency, idle CPU, and binary size (`nsh-platform-macos`, `nsh-platform-apple`,
+`nsh-engine`, `nsh-core`, `nsh-cli`, `Cargo.toml`, 2026-12-09, Apple M3, macOS 27.2, release, against `93db6ae51`):
+
+- **Launch & window show (`app.rs`, `window.rs`, `system.rs`, `network.rs`)**: Window Model v2's unshown host
+  `NSWindow` now starts borderless with `defer: true` (`ensure_main_chrome` upgrades it only if ever shown), skipping
+  AppKit's `NSThemeFrame` / Liquid Glass / WindowServer backing for an invisible window. Standalone apps without
+  `Info.plist` launch-link declarations (`declares_launch_links`) start the engine before `NSApplication::run()` so
+  engine boot, layout, CoreText and text prerendering overlap `finishLaunching`. `<Window>` opens on Batch 1 when
+  AppKit's actual content size already matches core layout (`Showing::Waiting(1)`), removing an extra round-trip.
+  Locale reads are cached across launch (`locale_cache`), `NSDateFormatter::dateFormatFromTemplate("j")` (~1 MB ICU
+  `DateTimePatternGenerator`) is replaced with `NSUserDefaults` 12/24h overrides over `LocaleSettings::parse`, and
+  `nw_path_monitor` setup defers to the next main-queue turn.
+- **Text raster atlas & pure-leaf view memory (`text.rs`, `text/raster.rs`, `view.rs`, `mount.rs`, `scroll.rs`,
+  `surface.rs`)**: Single-line flush-left texts reuse their measured layout when flex-stretched wider, and off-thread
+  rasterization packs tight ink bounds (`CoreTextLayout::tight` + `paint_margins`) via `kCAGravityBottomLeft` +
+  `contentsRect` instead of full flex-box widths. `raster::State` culls off-screen scroll/overflow descendants
+  (`OFFSCREEN_MARGIN = 64.0` pt, live scroll offsets via `Surface::raster_scrolls`) and selects atlas widths from
+  `[512, 1024, 2048]` with `ATLAS_STEP = 32`. `ViewKind::Text` backing layers and
+  `setTranslatesAutoresizingMaskIntoConstraints(false)` (`_NSViewLayoutAux`) are now lazy, and plain default-prop
+  non-`Cell` `View`s box as pure `CALayer` leaves when their parent holds only leaf children (`takes_leaves`).
+- **Binary size (`Cargo.toml`, `nsh-cli`, `nsh-engine`, `nsh-core`)**: Cold/one-off crates build with
+  `opt-level = "s"` (`"z"` for web) and `[profile.*.build-override] strip = "none"` (avoiding Xcode's stripped
+  proc-macro linker error); `nsh_core::runtime::registries()` is gated behind `js-core`; terminal grid layout is
+  behind `nsh-core`'s opt-in `terminal-layout` feature.
+
+Measured on Apple M3 (macOS 27.2, release builds) across a dense dashboard (30 and 3,000 items) and a virtualized
+list (10,000 and 1,000,000 rows), Rust (`nsh-macos-app` without JS) and packaged TSX (`nsh package --target macos`):
+
+| App / Workload | Metric | Before | After | Delta |
+|---|---|---:|---:|---:|
+| Rust app | Stripped binary | 14.0 MB | 12.31 MB | -12.1% |
+| Rust dashboard (30 / 3,000 items) | Footprint | 32.00 / 41.33 MB | 23.08 / 30.41 MB | -27.9% / -26.4% |
+| Rust virtual list (10k / 1M rows) | Footprint | 32.95 / 48.05 MB | 23.42 / 36.02 MB | -28.9% / -25.0% |
+| Rust virtual list (10k rows) | Text IOSurface / `_NSViewLayoutAux` | 5,920 KB / ~700 | 2,304 KB / 110 | -61.1% / -84% |
+| Rust virtual list (10k rows) | Idle CPU / wakeups | 3.37 ms/s / 2.0/s | 0.31 ms/s / 1.0–1.3/s | -91% / -40% |
+| TSX app | Stripped binary | 18.8 MB | 17.31 MB | -8.0% |
+| TSX dashboard (30 / 3,000 items) | Footprint | 32.47 / 42.44 MB | 27.52 / 37.66 MB | -15.2% / -11.3% |
+| TSX virtual list (10k / 1M rows) | Footprint | 33.13 / 49.03 MB | 27.33 / 42.94 MB | -17.5% / -12.4% |
+| TSX virtual list (10k / 1M rows) | Window show (`window_ms`) | 276.9 / 286.8 ms | 170.5 / 210.0 ms | -38.4% / -26.8% |
+| TSX virtual list (10k rows) | Text IOSurface | 5,920 KB | 1,920 KB | -67.6% |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 983 µs, first frame 4,254 µs). `python3 examples/bench/jank/jank.py --runs 3` stays within budget (startup
+432 ms median `[410, 432, 468]`; animation 120 Hz, 0.42 ms p95, 8.33 ms p50/p95 gap; scroll 120 Hz, 1.56 ms p95,
+8.33/8.34 ms p50/p95 gap).
+
+Batched Web DOM text measurement (`nsh-platform-web` `src/{ffi.rs,text.rs}`, `web/nsh.js`, 2026-12-09, Linux x86_64,
+AMD Ryzen 9 7950X, `--profile web`, against `9e5cf94dc`):
+
+- Every uncached English word or CJK character previously crossed WASM→JS FFI and triggered a synchronous
+  `getBoundingClientRect()` browser reflow. `atomize` and `break_split` now collect unique uncached `(style, token)`
+  pairs into a single `measure_text_batch` FFI call, rendered by `measureDrawnBatch` inside one contained
+  `white-space: pre` container (`<div>` per style group, inline `<span>` + `<br>` per token) so all tokens measure
+  in one browser layout flush. `WidthCache` is now a two-level `FxHashMap<StyleKey, FxHashMap<Box<str>, f32>>`
+  (zero-allocation `&str` lookups on cache hits).
+
+Real Chromium (`--profile web` WASM + `web/nsh.js`, 1,500 background DOM nodes, three alternating rounds, min–max ms;
+every case produces byte-identical `.nsh-run` DOM layouts, net artifact size −262 B):
+
+| Web text workload | Before (flushes) | After (flushes) | Speedup (median) |
+|---|---:|---:|---:|
+| `cjk_500` (500 uncached CJK chars, cold glyphs) | 39.00–42.10 ms (500) | 30.10–32.80 ms (1) | 1.34× |
+| `cjk_1000` (1,000 uncached CJK chars) | 68.40–76.10 ms (1,000) | 48.70–49.10 ms (1) | 1.44× |
+| `english_500w` (500 uncached English words) | 8.40–8.90 ms (500) | 4.60–6.00 ms (1) | 1.79× |
+| `mixed_rich_12spans` (12 spans, 497 tokens) | 31.60–33.50 ms (492) | 23.80–30.30 ms (4) | 1.36× |
+| `cjk_500_new_size` (500 CJK chars at 17 px) | 16.80–18.10 ms (501) | 13.00–13.30 ms (2) | 1.36× |
+| `wide_url_240c` (240-char split URL) | 1.90–2.00 ms (39) | 1.70–1.80 ms (2) | 1.06× |
+| `cached_cjk_500` (warm cache hit) | 1.00–1.10 ms (0) | 0.90–1.10 ms (0) | 1.10× |
+
+In isolated Chromium DOM measurement on a 1,500–2,000-node page (excluding cold FreeType glyph rasterization and
+WASM layout), 500 uncached English words drop from 20.3–26.5 ms to 3.1–3.9 ms (6.5–6.8×) and 500 warm CJK characters
+drop from 20.8 ms to 3.7 ms (5.6×), with 0.000 px max width delta across 100 edge cases.
+
+Batched scroll `front_sticky` across all six native platforms (`nsh-platform-{android,ios,macos,linux,windows,gpui}`,
+2026-12-09, Linux x86_64, AMD Ryzen 9 7950X, release, against `9e5cf94dc`):
+
+- Every `MountItem::Insert` into a scroll view with `S` sticky cells immediately re-raised all `S` sticky cells
+  (`O(N² · S)` on batch mounts and appends). All six native backends now record dirty scroll containers during the
+  batch and flush `front_sticky` once at the start of `end_batch` / after the batch loop. Windows and GPUI also
+  replace per-cell `unparent` + `insert_before` with a single-pass `O(N)` `NshView::move_children_to_end`, Linux and
+  macOS scan once with a stack/set membership check, and Android skips `bringToFront` when direct sticky children
+  already form the exact suffix of `content`.
+
+`xvfb-run -a cargo test --release -p nsh-platform-linux --lib scroll::tests::bench_sticky_insert_batch -- --ignored --nocapture`
+and `cargo test --manifest-path crates/gpui/Cargo.toml --release -p nsh-platform-gpui --lib scroll::tests::bench_sticky_insert_batch -- --ignored --nocapture`
+(three alternating rounds of saved baseline and optimized binaries, min–max ms):
+
+| Workload (`sticky = 20`) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| Linux GTK4 `mount` (1,000 / 2,000 rows) | 18.77–20.42 / 61.15–62.87 ms | 3.93–4.03 / 6.11–6.14 ms | 5.0× / 10.2× |
+| Linux GTK4 `append_200` (after 1,000 / 2,000 rows) | 6.71–7.11 / 11.79–12.09 ms | 0.87–0.92 / 0.82–0.88 ms | 7.7× / 14.1× |
+| GPUI `mount` (1,000 / 2,000 rows) | 9.16–9.30 / 28.54–29.87 ms | 2.30–2.59 / 2.48–2.70 ms | 3.6× / 11.0× |
+| GPUI `append_200` (after 1,000 / 2,000 rows) | 3.29–3.50 / 5.75–6.26 ms | 0.46–0.56 / 0.47–0.53 ms | 7.0× / 12.0× |
+
 Linear native placement, in-place `Core::retag` and batched bulk unmount (`nsh-core` `core/mod.rs`, `core/cull.rs`,
 `core/pace.rs`, `core/layout_tree.rs`, 2026-12-08, Linux x86_64, Ryzen 9 7950X, release, against `d01542d43`). Three
 tree operations scaled quadratically on large containers (`Node` stays 304 B):
@@ -1711,6 +1805,14 @@ main thread, so the work is held by counts the backend's tests check on Xvfb, no
   no frame for it: a change that leaves the view's box as it was costs the drawing, the readback and the hash, not
   an upload and a shader frame. Each reader is listed once, however often its layer is sent (every uniform update
   sends it). Before, any change on the UI thread took every reader's backdrop again and gave it to its shader.
+- Telling whether a change on the UI thread draws behind a reader (`behind`) climbs both to where their branches
+  meet and compares the two children there, walking on from both toward the last child: as far as the nearer of the
+  other one and the end, whatever their places among their siblings. A reader already marked for the next painted
+  frame, or without a GPU device, is not looked at, so of a frame's changes behind it only the first is ordered.
+  Before, every change counted its own and every reader's place among its siblings at every level (`draw_path`, two
+  allocations): a header reading its backdrop over a list of 2,000 changing rows walked about two million siblings a
+  frame (row *i* counted the *i* rows before it), and now none (`ordering_a_change_walks_past_no_rows_before_it`).
+  `backdrop_ordering_cost` (ignored; `--release --ignored --nocapture`) times both orders over such a list.
 
 ## Continuous corners on Linux
 
@@ -2240,7 +2342,9 @@ cargo test -p nsh-cli bench_dev_startup -- --ignored --nocapture
 
 The ignored benchmark runs the unchanged counter and gallery three times, splitting hot bundling,
 script/source-map assembly and QuickJS bytecode compilation. It checks that compilation produces bytecode;
-it reports timings rather than imposing a machine-dependent startup threshold.
+it reports timings rather than imposing a machine-dependent startup threshold. The hot update goes out once
+bundling and the script are done, before the bytecode compiles (`DevServer::publish_hot`), and a rebuild of
+the same script compares it instead of compiling; the benchmark prints both.
 
 Linux x86_64, debug, revision `889872685`, three runs after building the CLI and TUI host:
 
@@ -2343,6 +2447,23 @@ stale-records part was not measured alone, as what it fixes shows when panels mo
 and this scenario moves nothing. CPU differs by −4.5 points between revisions, about one
 standard error of its own spread (3–37% within one run): this bench shows no CPU difference
 either way; paint and frame times are what it resolves.
+
+## Windows memory while minimized
+
+Measured on Windows 11 on 2026-12-08, release, 24 logical processors, NVIDIA GPU; `examples/tasks-rs` started without
+activation, 6 s after its first frame, then minimized (`SW_SHOWMINNOACTIVE`) and read 5 s later. Private working set
+is what Task Manager's Memory column shows; working set includes shared DLL pages.
+
+| Revision | Shown: private WS | Shown: WS | Minimized: private WS | Minimized: WS | Private bytes |
+| --- | --- | --- | --- | --- | --- |
+| Before | 14.6 MB | 58.0 MB | 14.5 MB | 61.0 MB | 58.4 MB |
+| `app::release_process_memory` | 14.6 MB | 58.0 MB | 0.4 MB | 1.3 MB | 57.3 MB |
+
+Restored, the window draws its frame at once and holds 13 MB until it touches more. An animating window (a canvas
+drawn every frame and 40 rows updated each second) resumes at the same CPU after a restore. About 36 MB of the private
+bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp64.dll`), which any Direct3D device
+brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
+examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
 
 ## Cross-platform baseline sampler (`bench.py`)
 

@@ -47,7 +47,7 @@ const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `nsh-icon`): an app locked to a version it matches is served.
 const NSH_ICON: &str = "^0.2";
 
-/// nsh-icon's icon sets (huacnlee/nsh-icon `sets/`). Their icons reach TSX
+/// nsh-icon's icon sets (native-shell/nsh-icon `sets/`). Their icons reach TSX
 /// as TS constants drawn by `nsh-icon`'s `<Icon>`; their
 /// `#[native_module]` registers nothing and only makes the crate an nshm
 /// (the Rust items are for Rust apps), so the host has nothing to link for

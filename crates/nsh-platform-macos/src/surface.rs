@@ -152,6 +152,10 @@ struct Sink {
     /// Live node sizes and layouts remembered across batches so updated
     /// texts without a new frame still paint off the main thread.
     raster_state: Mutex<crate::text::RasterState>,
+    /// Latest main-thread scroll offsets (`(x, y)` in points; `NaN` when
+    /// zoomed or unknown) shared with `Surface` so `prerender` can skip
+    /// off-screen overscan texts without waiting for `MountItem` echoes.
+    raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
 }
 
 impl Sink {
@@ -178,6 +182,7 @@ impl MountSink for Sink {
                 .raster_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
+            state.sync_scrolls(&self.raster_scrolls);
             crate::text::prerender(&batch, scale, &mut state)
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
@@ -261,6 +266,15 @@ pub(crate) struct Surface {
     pub(crate) root: NshView,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
+    /// The mounter's view table while it applies a scroll item
+    /// ([`Mounter::lend_views`]): the mounter is borrowed then, and the
+    /// scroll view looks up its sticky cells here.
+    pub(crate) lent_views: RefCell<Option<FxHashMap<NodeId, NshView>>>,
+    /// How many times a sticky cell was looked up by walking the scroll
+    /// view's subtree, with no view table at hand: a test hook
+    /// ([`crate::AppView::sticky_cell_walks`]).
+    #[cfg(feature = "dev")]
+    pub(crate) cell_walks: Cell<usize>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -347,6 +361,8 @@ pub(crate) struct Surface {
     /// pixel ratio until it has one), for the sink, on the engine thread,
     /// which paints the texts of a batch at it ([`crate::text::prerender`]).
     raster_scale: Arc<AtomicU64>,
+    /// Live scroll offsets shared with [`Sink`] for off-screen text culling.
+    raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
     /// Shows or hides the view's performance monitor
     /// (`setFpsEnabled`): set by its [`crate::AppView`],
     /// which owns the panel.
@@ -455,6 +471,9 @@ impl Surface {
             mtm,
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
+            lent_views: RefCell::new(None),
+            #[cfg(feature = "dev")]
+            cell_walks: Cell::new(0),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -488,6 +507,7 @@ impl Surface {
             perf: RefCell::new(None),
             perf_on: Arc::new(AtomicBool::new(false)),
             raster_scale: Arc::new(AtomicU64::new(f64::from(environment.pixel_ratio).to_bits())),
+            raster_scrolls: Arc::new(Mutex::new(FxHashMap::default())),
             perf_toggle: RefCell::new(None),
             perf_mode: RefCell::new(None),
             last_tick: Cell::new(0.0),
@@ -556,6 +576,16 @@ impl Surface {
         find(key)
     }
 
+    /// Records the latest scroll offset of scroll container `id` for off-thread
+    /// text raster culling (`None` when zoomed so culling stays conservative).
+    pub(crate) fn set_raster_scroll(&self, id: NodeId, offset: Option<(f32, f32)>) {
+        let mut scrolls = self
+            .raster_scrolls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        scrolls.insert(id, offset.unwrap_or((f32::NAN, f32::NAN)));
+    }
+
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
         self.stop();
@@ -569,6 +599,10 @@ impl Surface {
         }
         let (tx, rx) = crossbeam_channel::unbounded();
         let pending = Arc::new(AtomicBool::new(false));
+        self.raster_scrolls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
         let sink = Sink {
             key: self.key,
             tx,
@@ -577,6 +611,7 @@ impl Surface {
             chunks: self.chunks.borrow().clone(),
             raster_scale: self.raster_scale.clone(),
             raster_state: Mutex::default(),
+            raster_scrolls: self.raster_scrolls.clone(),
         };
         *self.rx.borrow_mut() = Some(rx);
         *self.pending.borrow_mut() = pending;
@@ -1507,12 +1542,17 @@ impl Surface {
     /// ([`nsh_core::animation::Animator::tick_frame`]).
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
         let applied = self.apply_queued(FRAME_BATCHES);
-        if self.anim.borrow().animating() {
+        let ticked = if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
             } else {
                 self.anim.borrow_mut().tick(now);
             }
+            true
+        } else {
+            false
+        };
+        if applied || ticked {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1565,9 +1605,6 @@ impl Surface {
                 break;
             };
             applied |= self.handle(message, monitor.as_deref());
-        }
-        if applied {
-            self.write_animations();
         }
         applied
     }

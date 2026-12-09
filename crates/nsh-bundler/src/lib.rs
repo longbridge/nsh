@@ -34,6 +34,8 @@ mod types;
 #[cfg(feature = "bundle")]
 pub use bundle::*;
 #[cfg(feature = "bundle")]
+pub use classes::unknown_class_warnings;
+#[cfg(feature = "bundle")]
 pub use link::rewrite_imports;
 #[cfg(feature = "bundle")]
 pub use minify::minify_module;
@@ -67,6 +69,7 @@ pub fn compile_module(
         compile::Instrumentation::Build { hot_key: None },
         Some(name),
         &modules,
+        None,
     )
     .map_err(|e| compile::strip_ansi(&e))?;
     for d in &compiled.destructured {

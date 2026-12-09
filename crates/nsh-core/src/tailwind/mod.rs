@@ -722,11 +722,28 @@ pub struct ClassList {
     flags: u8,
     /// The view is a `group` (`""`) or named groups (`group/item`).
     groups: Vec<Box<str>>,
+    /// The groups its `group-*:` variants read ([`GroupRead`]), one entry
+    /// per name: a group's state change restyles only the views that read
+    /// the bits it changed.
+    group_reads: Vec<GroupRead>,
     /// The view is an `@container` (`""`) or named ones
     /// (`@container/sidebar`).
     containers: Vec<Box<str>>,
     /// Classes that are not known utilities.
     unknown: Vec<Box<str>>,
+}
+
+/// What a view's `group-*:` variants read of the nearest ancestor group
+/// named [`GroupRead::name`] ([`ClassList::group_reads`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GroupRead {
+    /// The group's name (`""`: an unnamed `group`).
+    pub(crate) name: Box<str>,
+    /// The [`state`] bits its variants require (`group-hover/<name>:`).
+    pub(crate) states: u16,
+    /// Its variants read the group's `data-*` attributes
+    /// (`group-data-<name>/<group>:`).
+    pub(crate) data: bool,
 }
 
 /// Interaction states do not match a disabled view.
@@ -762,6 +779,11 @@ impl ClassList {
     /// Group names this view defines (`""`: an unnamed `group`).
     pub fn groups(&self) -> &[Box<str>] {
         &self.groups
+    }
+
+    /// What this view's `group-*:` variants read, by group name.
+    pub(crate) fn group_reads(&self) -> &[GroupRead] {
+        &self.group_reads
     }
 
     /// Container names this view defines (`""`: an unnamed `@container`):
@@ -1028,6 +1050,20 @@ impl ClassList {
     fn add(&mut self, rule: Rule) {
         let rule = normalized(rule);
         self.deps |= rule.cond.deps();
+        if let Some((name, states)) = &rule.cond.group {
+            let data = !rule.cond.group_data.is_empty();
+            match self.group_reads.iter_mut().find(|r| r.name == *name) {
+                Some(read) => {
+                    read.states |= states;
+                    read.data |= data;
+                }
+                None => self.group_reads.push(GroupRead {
+                    name: name.clone(),
+                    states: *states,
+                    data,
+                }),
+            }
+        }
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
             self.tracked |= state::FOCUS_WITHIN;

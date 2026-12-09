@@ -600,8 +600,8 @@ fn table_grips_follow_the_hovered_or_pressed_cell_by_default() {
             |s| grips(s).is_some_and(|(x, y)| x > first.0 && y > first.1),
         )
         .unwrap();
-        app.press("text:b2").unwrap();
         if idiom == Idiom::Desktop {
+            app.press("text:b2").unwrap();
             app.hover("text:above").unwrap();
             assert!(grips(app.screen()).is_some_and(|(x, y)| x > first.0 && y > first.1));
         }

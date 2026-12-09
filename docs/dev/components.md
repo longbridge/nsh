@@ -548,7 +548,7 @@ is merged into it as into a component: its functions and constants are the funct
 `describe.only(..)`: `Registry::function_members`; TS declares a namespace of the function's name, and the module is
 no export of its own). A function returning `Result` rejects
 the promise with the error (throws, when it runs in the call); a `NodeRef` parameter is a `ViewRef` in TS (the node's
-id, and its object again as a result).
+id, and its object again as a result); an `AnimatedRef` parameter is an `AnimatedValue` in TS (settable only, driven directly on the core via `set`/`stop`, and returning `AnimatedValue` from a `ModuleCx` or `async` call wraps a Rust animation node for JS).
 
 ## Classes
 

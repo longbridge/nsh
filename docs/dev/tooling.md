@@ -172,7 +172,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   imported and the UI sets' crates ship (`DevServer::serve_files`, by name, any type), and from the app's directory only
   media files (images, fonts, audio, video by extension) outside hidden directories, `.nsh`, `node_modules` and
   `target`, also after following links (`asset_in_root`); sources, `nsh.json`, `.env`, JSON and other files return
-  404. `/ws` takes native hosts (no `Origin`) and the dev server's own web page: a browser's `Origin` must be
+  404. Files go out as they are read from disk (`crates/nsh-dev/src/range.rs`, 64 KiB at a time), whole or by one
+  byte range (`Range: bytes=…`, 206), as media players (AVFoundation's) read them; `SiteServer` answers with the same
+  reader, and sends a precompressed copy (`.br`, `.gz`) only for a whole file.
+  `/ws` takes native hosts (no `Origin`) and the dev server's own web page: a browser's `Origin` must be
   `http(s)://` plus the request's `Host`, an IP address or `localhost` (`allowed_origin`), so another page open in a
   browser, even on loopback or under a name rebound to this machine, gets 403. Every other path (`/bundle.js`,
   `/assets/…`, the web host's page and files) takes only a `Host` that is an IP address or `localhost`
@@ -249,9 +252,13 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   it). The script is an ES module importing `nsh:hot` and the namespaces of the native modules the app imports statically, for the
   factories' `require`. Native `import()` expressions load on demand, so a platform branch can select its host's APIs;
   the full import catalog still checks that the host serves every required UI set. An edit importing a native module the running script did not makes the host reload. After a
-  rebuild the CLI compares the chunks with the last good build and publishes a patch (`ServerMessage::Patch`, protocol
-  v2) before the full bundle; hosts running the patch's base apply it in place (`EngineControl::hot_update`,
-  ~0.2–0.5ms) and otherwise load the bundle. The runtime runs the changed modules again, plus the importers of modules
+  rebuild the CLI compares the chunks with the last build whose update went out and publishes a patch
+  (`ServerMessage::Patch`, protocol v2) before it compiles the full bundle's bytecode (`DevServer::publish_hot`): hosts
+  running the patch's base apply it in place (`EngineControl::hot_update`, ~0.2–0.5ms) while it compiles, and the others
+  load the bundle that follows. A build whose script is the same as the last one's (a save that changes nothing, a
+  fix undoing a broken edit) keeps that bytecode; its patch (`true`) still clears the hosts' build error. When the
+  bytecode does not compile, the patch went out already: the build's error is shown and the next build's patch
+  applies to it. The runtime runs the changed modules again, plus the importers of modules
   that do not accept their own updates, up to the entry. The bundler's hot transform (`crates/nsh-bundler/src/hot.rs`,
   before the JSX is compiled) wraps top-level components (capitalized functions whose body has JSX) in stable proxies
   keyed by module and name, with a signature of their code plus the module's other code: a proxy is a memo over a
@@ -759,8 +766,8 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows and GPUI hosts take attached steps. The others
-say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows, GPUI and iOS hosts take attached steps. The
+others say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
 batch applied to a `Screen` once more on the main thread, in development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its

@@ -356,6 +356,7 @@ element::animated::AnimatedNode::interpolate(input)                   # an anima
 element::animated::AnimatedNode::interpolate(output)                  # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_colors(input)            # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_with(input)              # an animated value (any quantity)
+element::animated::AnimatedRef::set(value)                            # an animated value (any quantity)
 element::animated::AnimatedValue::decay(deceleration)                 # a rate or a physical constant of an animation
 element::animated::AnimatedValue::decay(velocity)                     # a rate or a physical constant of an animation
 element::animated::AnimatedValue::decay_within(_)                     # an animated value (any quantity)

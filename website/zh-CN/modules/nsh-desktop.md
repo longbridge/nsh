@@ -209,7 +209,7 @@ let Some(doc) = open_window(
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
 | 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）或 `"desktopIcon"`（macOS 的桌面图标层级，出现在所有空间；Windows 上移到 z 序底部）。 |
 | | `taskbar` | 它在任务栏上有按钮（Windows）。 |
-| | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。 |
+| | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。在 macOS 上，只有不激活应用的窗口（`kind` 为 `"panel"`、`"popup"` 或 `"overlay"` 且 `activate: false`，面板和浮层默认如此）才会显示在其他应用的全屏空间里；`"normal"` 窗口和会激活应用的弹出窗口只留在桌面的空间。 |
 | | `pointerEvents` | `"auto"`；`"none"`：点击穿透它到达下面的内容；或 `"box-none"`：它的根视图如同视图的 `box-none`，点在它的视图上的点击由它接收，其余的穿透下去，适合放在较大透明窗口里的小面板（[见下文](#点击穿过空白区域)）。`"none"` 和 `"box-none"` 需要 `windows` 权限的 `overlay`。 |
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |

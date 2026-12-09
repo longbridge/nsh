@@ -61,13 +61,28 @@ pub(super) const PACE_VIEWS: usize = 32;
 /// The time a turn spends making waiting views out of sight.
 pub(super) const PACE_TIME: Duration = Duration::from_millis(4);
 
+/// Off-screen view budget for the initial mount before the platform starts
+/// sending display frames ([`Core::begin_startup_mount_turn`]): large enough
+/// that a typical list's initial overscan settles on Frame 1 instead of
+/// scheduling 5-7 extra post-first-present display frames, while staying
+/// bounded for very large off-screen subtrees (such as chat replies with
+/// hundreds of views per row).
+pub(super) const STARTUP_PACE_VIEWS: usize = 384;
+
+/// Time cap paired with [`STARTUP_PACE_VIEWS`].
+pub(super) const STARTUP_PACE_TIME: Duration = Duration::from_millis(8);
+
 /// What [`Core`] keeps for pacing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Pace {
     /// Views made in this turn.
     pub(super) made: usize,
     /// Waiting views out of sight made in this turn.
     paced: usize,
+    /// Maximum waiting views out of sight this turn may make.
+    limit_views: usize,
+    /// Maximum time this turn may spend making waiting views out of sight.
+    limit_time: Duration,
     /// When the turn began making waiting views.
     started: Option<Instant>,
     /// The engine says when a turn begins ([`Core::begin_mount_turn`]):
@@ -83,10 +98,26 @@ pub(super) struct Pace {
     pub(super) culled_waiting: bool,
 }
 
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            made: 0,
+            paced: 0,
+            limit_views: PACE_VIEWS,
+            limit_time: PACE_TIME,
+            started: None,
+            in_turn: false,
+            holding: false,
+            waiting: Vec::new(),
+            culled_waiting: false,
+        }
+    }
+}
+
 impl Pace {
     /// Whether the turn may make another waiting view out of sight.
     fn left(&self) -> bool {
-        self.paced < PACE_VIEWS && self.started.is_none_or(|s| s.elapsed() < PACE_TIME)
+        self.paced < self.limit_views && self.started.is_none_or(|s| s.elapsed() < self.limit_time)
     }
 }
 
@@ -99,6 +130,17 @@ impl<M: TextEngine> Core<M> {
         self.reset_list_motion();
     }
 
+    /// Like [`Core::begin_mount_turn`], for the initial startup turn before
+    /// the platform has begun sending display frames: raises the off-screen
+    /// overscan budget so a newly mounted list settles its overscan in one
+    /// frame instead of trailing 5-7 extra post-first-present frames, while
+    /// keeping very large off-screen subtrees bounded.
+    pub fn begin_startup_mount_turn(&mut self) {
+        self.begin_mount_turn();
+        self.pace.limit_views = STARTUP_PACE_VIEWS;
+        self.pace.limit_time = STARTUP_PACE_TIME;
+    }
+
     /// This turn is not a display frame's: waiting views out of sight stay
     /// waiting, for the next frame's turn (what shows is still made at
     /// once). Call after [`Core::begin_mount_turn`]. Without it, every
@@ -108,7 +150,7 @@ impl<M: TextEngine> Core<M> {
         // Views waited when the turn began (`reset_pace`: content culling's
         // flag is cleared by then, for its window to be worked out again).
         if self.pace.made >= PACE_AFTER {
-            self.pace.paced = PACE_VIEWS;
+            self.pace.paced = self.pace.limit_views;
         }
     }
 
@@ -135,6 +177,8 @@ impl<M: TextEngine> Core<M> {
             0
         };
         self.pace.paced = 0;
+        self.pace.limit_views = PACE_VIEWS;
+        self.pace.limit_time = PACE_TIME;
         self.pace.started = None;
         if std::mem::take(&mut self.pace.culled_waiting) {
             self.cull_dirty = true;
@@ -314,11 +358,24 @@ impl<M: TextEngine> Core<M> {
                 };
                 ranked.push((far, key));
             }
+            if ranked.is_empty() {
+                break;
+            }
             ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut shown = false;
+            // Finish every visible (`far == 0.0`) view down to its leaves
+            // before spending the off-screen budget, so nearest overscan
+            // cells complete down to their leaves instead of spending the
+            // budget on empty outer wrappers first.
+            let has_shown = ranked[0].0 == 0.0;
+            let mut made_in_pass = false;
             let mut last_pos: Option<(Key, usize)> = None;
             for &(far, key) in &ranked {
                 if far > 0.0 {
+                    if has_shown {
+                        let id = self.nodes[key as usize].id;
+                        self.pace.waiting.push((key, id));
+                        continue;
+                    }
                     if self.pace.started.is_none() {
                         self.pace.started = Some(Instant::now());
                     }
@@ -328,8 +385,6 @@ impl<M: TextEngine> Core<M> {
                         continue;
                     }
                     self.pace.paced += 1;
-                } else {
-                    shown = true;
                 }
                 // One view: its children wait, ranked in the next pass.
                 self.pace.holding = true;
@@ -371,10 +426,11 @@ impl<M: TextEngine> Core<M> {
                     self.emit_frames(key);
                 }
                 made = true;
+                made_in_pass = true;
             }
-            // Only what shows goes down a level in this turn; the rest
-            // waits for the budget.
-            if !shown {
+            // Continue descending while visible views remain or while
+            // off-screen budget remains for newly uncovered children.
+            if !has_shown && (!made_in_pass || !self.pace.left()) {
                 break;
             }
         }

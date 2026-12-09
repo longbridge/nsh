@@ -164,6 +164,20 @@ pub(crate) struct Popup {
     /// An input's edit menu (`Command::OpenEditMenu`):
     /// [`close_edit_menu`] closes it.
     edit_menu: bool,
+    /// The tray icon's menu: [`tray_changed`] keeps it current while it
+    /// waits to show or is open.
+    tray: bool,
+}
+
+/// The tray icon's menu while it is open: the app replaces the tray's
+/// menu as it likes (`Tray.set` from an effect), and an item chosen from
+/// it must carry the app's current id, not one the app has let go (#5106).
+struct TrayMenu {
+    menu: HMENU,
+    /// Its items' shape ([`menu_shape`]).
+    shape: Vec<u8>,
+    /// Its commands, as [`append`] numbered them.
+    entries: Vec<Entry>,
 }
 
 /// What an item of a menu of the platform's own does.
@@ -199,6 +213,8 @@ pub(crate) struct Chrome {
     app_popup_ended: Cell<bool>,
     /// An input's edit menu is tracking now: [`close_edit_menu`] ends it.
     tracking_edit_menu: Cell<bool>,
+    /// The tray icon's menu, while it is tracking.
+    tray_menu: RefCell<Option<TrayMenu>>,
     /// The app's context menu tracking now, and the item a test chose
     /// from it (`nsh test --target windows`), carried out once it closes.
     #[cfg(feature = "dev")]
@@ -226,6 +242,7 @@ impl Chrome {
             area: self.context_area.take(),
             awaited: true,
             edit_menu: false,
+            tray: false,
         }
     }
 }
@@ -703,6 +720,7 @@ fn popup_local(
             area: None,
             awaited: false,
             edit_menu,
+            tray: false,
         },
     );
 }
@@ -722,8 +740,146 @@ pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f3
             area: None,
             awaited: false,
             edit_menu: false,
+            tray: true,
         },
     );
+}
+
+/// The app set the tray's menu to `items` (#5106). A tray menu waiting to
+/// show shows them. An open one with the same shape (the same items and
+/// submenus, in the same order) takes their ids, labels and states in
+/// place, so what is chosen is what the app has now; one whose shape
+/// changed closes, as it can no longer show what the app offers.
+pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
+    let c = &surface.chrome;
+    if let Some(popup) = c.popup.borrow_mut().as_mut().filter(|p| p.tray) {
+        popup.items = items.clone();
+    }
+    let mut open = c.tray_menu.borrow_mut();
+    let Some(open) = open.as_mut() else { return };
+    if menu_shape(items) != open.shape {
+        // SAFETY: ends the menu this thread tracks, the tray's.
+        let _ = unsafe { EndMenu() };
+        return;
+    }
+    let labels = c.labels.borrow();
+    let mut actions = Vec::new();
+    menu_actions(items, &mut actions);
+    for (i, action) in actions.into_iter().enumerate() {
+        let Some(entry) = open.entries.get_mut(i) else {
+            break;
+        };
+        *entry = Entry {
+            id: action.id,
+            role: action.role,
+        };
+        let mut text = item_text(action, &labels);
+        // SAFETY: a menu this thread tracks; its command `i + 1` is one
+        // [`append`] numbered, wherever its submenu is. The text lives
+        // through the call, which copies it.
+        unsafe {
+            let mut info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(open.menu, i as u32 + 1, false, &mut info).is_err() {
+                continue;
+            }
+            // The highlight and the default item stay as they are.
+            let mut state = info.fState.0 & !(MFS_CHECKED.0 | MFS_DISABLED.0);
+            if !action.enabled {
+                state |= MFS_DISABLED.0;
+            }
+            if action.checked == Some(true) {
+                state |= MFS_CHECKED.0;
+            }
+            let info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STATE | MIIM_STRING,
+                fState: MENU_ITEM_STATE(state),
+                dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            let _ = SetMenuItemInfoW(open.menu, i as u32 + 1, false, &info);
+        }
+    }
+    #[cfg(feature = "dev")]
+    if let Some(tracked) = c.tracked_popup.borrow_mut().as_mut() {
+        *tracked = items.clone();
+    }
+    // The open menu's windows draw the new labels and states now.
+    // SAFETY: a plain enumeration of this thread's windows; the callback
+    // only reads their class and invalidates them.
+    unsafe {
+        let _ = EnumThreadWindows(
+            windows::Win32::System::Threading::GetCurrentThreadId(),
+            Some(invalidate_menu_window),
+            LPARAM(0),
+        );
+    }
+}
+
+/// The app removed its tray icon: its open menu closes with nothing
+/// chosen, as its items are no longer the app's.
+pub(crate) fn tray_removed(surface: &Surface) {
+    if surface.chrome.tray_menu.borrow().is_some() {
+        // SAFETY: ends the menu this thread tracks, the tray's.
+        let _ = unsafe { EndMenu() };
+    }
+}
+
+/// Invalidates `hwnd` if it is a menu's window (class `#32768`).
+unsafe extern "system" fn invalidate_menu_window(hwnd: HWND, _: LPARAM) -> windows::core::BOOL {
+    let mut class = [0u16; 16];
+    // SAFETY: a window of this thread, a local buffer.
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    let menu_class = "#32768".encode_utf16();
+    if class[..n.max(0) as usize].iter().copied().eq(menu_class) {
+        // SAFETY: as above.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true) };
+    }
+    true.into()
+}
+
+/// The items [`append`] numbers, in its order.
+fn menu_actions<'a>(items: &'a [MenuItem], out: &mut Vec<&'a MenuAction>) {
+    for item in items {
+        match item {
+            MenuItem::Separator => {}
+            MenuItem::Action(action) => {
+                if !unsupported(action.role) {
+                    out.push(action);
+                }
+            }
+            MenuItem::Submenu { items, .. } => menu_actions(items, out),
+        }
+    }
+}
+
+/// The shape of `items` as [`append`] makes them: an item, a submenu's
+/// start and its end, in order (separators aside: commands go by id).
+fn menu_shape(items: &[MenuItem]) -> Vec<u8> {
+    fn walk(items: &[MenuItem], out: &mut Vec<u8>) {
+        for item in items {
+            match item {
+                MenuItem::Separator => {}
+                MenuItem::Action(action) => {
+                    if !unsupported(action.role) {
+                        out.push(0);
+                    }
+                }
+                MenuItem::Submenu { items, .. } => {
+                    out.push(1);
+                    walk(items, out);
+                    out.push(2);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &mut out);
+    out
 }
 
 /// Quits the app, as its `quit` role: the windows close without asking
@@ -2699,6 +2855,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         area,
         awaited,
         edit_menu,
+        tray,
     }) = surface.chrome.popup.borrow_mut().take()
     else {
         return;
@@ -2746,6 +2903,16 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         }
         surface.chrome.tracking_app_popup.set(awaited);
         surface.chrome.tracking_edit_menu.set(edit_menu);
+        // One tray menu at a time: one asked for while another is open
+        // does not show, and leaves the open one's state alone.
+        let tracks_tray = tray && surface.chrome.tray_menu.borrow().is_none();
+        if tracks_tray {
+            *surface.chrome.tray_menu.borrow_mut() = Some(TrayMenu {
+                menu,
+                shape: menu_shape(&items),
+                entries: std::mem::take(&mut entries),
+            });
+        }
         let chosen = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD
@@ -2760,6 +2927,9 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         );
         surface.chrome.tracking_app_popup.set(false);
         surface.chrome.tracking_edit_menu.set(false);
+        if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
+            entries = open.entries;
+        }
         drop(loads);
         let _ = DestroyMenu(menu);
         chosen.0 as usize
@@ -3107,6 +3277,7 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
         let label = view(&bar, 4, ViewKind::View, rect(10.0, 5.0, 80.0, 30.0));
         let other = view(&bar, 6, ViewKind::View, rect(100.0, 5.0, 80.0, 30.0));
 
@@ -3132,6 +3303,7 @@ mod tests {
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         let overlay = view(&bar, 8, ViewKind::View, rect(0.0, 0.0, 200.0, 40.0));
         overlay.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &overlay);
         assert!(!delivers_click(
             &label,
             crate::input::drag_view(&surface, 20.0, 15.0)
@@ -3142,12 +3314,14 @@ mod tests {
         // Turning `windowDrag` off before release suppresses the click.
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         bar.state_mut().props.window_drag = Some(false);
+        crate::input::props_changed(&surface, &bar);
         assert!(!delivers_click(
             &label,
             crate::input::drag_view(&surface, 20.0, 15.0)
         ));
         assert!(press_released(&surface, hwnd, (20.0, 15.0)));
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
 
         // Moving past the drag rectangle hands the press to the window move.
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
@@ -3182,6 +3356,7 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        crate::input::props_changed(&surface, &bar);
         let hwnd = HWND::default();
 
         // Without an `onContextMenu` listener, fall through to `DefWindowProc`
@@ -3246,6 +3421,63 @@ mod tests {
         let mut labels = MenuLabels::default();
         labels.roles.insert(MenuRole::Copy, "コピー".into());
         assert_eq!(text(&labels), "コピー\tCtrl+C\0");
+    }
+
+    fn tray_action(id: u32, label: &str, checked: Option<bool>) -> MenuItem {
+        MenuItem::Action(MenuAction {
+            id,
+            label: label.into(),
+            shortcut: None,
+            enabled: true,
+            checked,
+            role: None,
+            when: nsh_core::keymap::When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        })
+    }
+
+    /// A tray menu set again while open (#5106): new labels, states and ids
+    /// keep its shape, so the open menu takes them in place; an item added
+    /// or moved into a submenu changes it, so the open menu closes.
+    #[test]
+    fn a_tray_menu_set_again_keeps_its_shape_unless_its_items_change() {
+        let tick = |n: u32| -> Vec<MenuItem> {
+            vec![
+                tray_action(n * 10 + 1, &format!("Tick {n}"), Some(n.is_multiple_of(2))),
+                MenuItem::Separator,
+                tray_action(n * 10 + 2, "Settings", None),
+            ]
+        };
+        let (old, new) = (tick(1), tick(2));
+        assert_eq!(menu_shape(&old), menu_shape(&new));
+        let mut actions = Vec::new();
+        menu_actions(&new, &mut actions);
+        let ids: Vec<u32> = actions.iter().map(|a| a.id).collect();
+        assert_eq!(ids, [21, 22], "numbered as `append` numbers them");
+
+        // A separator more or less moves no command.
+        let mut fewer = tick(3);
+        fewer.remove(1);
+        assert_eq!(menu_shape(&old), menu_shape(&fewer));
+
+        let mut more = tick(3);
+        more.push(tray_action(99, "Quit", None));
+        assert_ne!(menu_shape(&old), menu_shape(&more));
+
+        let nested = vec![
+            tray_action(1, "Tick", None),
+            MenuItem::Submenu {
+                label: "More".into(),
+                enabled: true,
+                items: vec![tray_action(2, "Settings", None)],
+                icon: None,
+                symbol: None,
+                inline: false,
+            },
+        ];
+        assert_ne!(menu_shape(&old), menu_shape(&nested));
     }
 
     fn selectable_text(surface: &Surface) -> (NshView, NshView) {

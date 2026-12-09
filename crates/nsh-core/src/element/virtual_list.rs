@@ -182,6 +182,26 @@ pub(crate) type SeparatorFn = Rc<dyn Fn() -> AnyElement>;
 /// The rows' identities, hashed, read in a binding.
 pub(crate) type KeysFn = Rc<dyn Fn() -> Rc<[u64]>>;
 
+/// One row's identity, hashed, read in place by index without cloning or
+/// hashing every row up front ([`List::key_at`]).
+pub(crate) type KeyAtFn = Rc<dyn Fn(usize) -> u64>;
+
+/// How a component's own list identifies its rows.
+#[derive(Clone)]
+pub(crate) enum ListKeys {
+    /// Every row's key hashed up front ([`List::keys`]).
+    All(KeysFn),
+    /// One row's key hashed on demand by index ([`List::key_at`]).
+    At(KeyAtFn),
+}
+
+#[inline]
+fn hash_key<K: Hash>(key: K) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// A list of the component's own rows, as a view makes it.
 #[derive(Clone)]
 pub(crate) struct VirtualListEl {
@@ -191,7 +211,7 @@ pub(crate) struct VirtualListEl {
     pub(crate) row: RowFn,
     /// The rows' identities, for splices (rows keep their cells and sizes
     /// when rows are added or removed before them).
-    pub(crate) keys: Option<KeysFn>,
+    pub(crate) keys: Option<ListKeys>,
     /// Between rows (after each row but the last; before it, inverted).
     pub(crate) separator: Option<SeparatorFn>,
     /// Where the list scrolls before the first frame.
@@ -272,20 +292,28 @@ impl List {
     /// The rows' identities, in order (any hashable id per row), read in a
     /// binding:
     /// `.keys(move || rows.with(|r| r.iter().map(|r| r.id).collect::<Vec<_>>()))`.
+    ///
+    /// Replaces any earlier [`Self::keys`] or [`Self::key_at`]. For large
+    /// lists, prefer [`Self::key_at`] to avoid cloning and hashing every row.
     pub fn keys<K: Hash, I: IntoIterator<Item = K>>(
         mut self,
         keys: impl Fn() -> I + 'static,
     ) -> Self {
-        self.list().keys = Some(Rc::new(move || {
-            keys()
-                .into_iter()
-                .map(|k| {
-                    let mut h = rustc_hash::FxHasher::default();
-                    k.hash(&mut h);
-                    h.finish()
-                })
-                .collect()
-        }));
+        self.list().keys = Some(ListKeys::All(Rc::new(move || {
+            keys().into_iter().map(hash_key).collect()
+        })));
+        self
+    }
+
+    /// The identity of row `index` (any hashable id), read in place without
+    /// cloning or hashing every row up front:
+    /// `.key_at(move |i| rows.with(|r| r[i].id))`.
+    ///
+    /// Prefer this over [`Self::keys`] for large lists: only the live rows
+    /// and the rows around them are read when the list changes. Replaces any
+    /// earlier [`Self::keys`] or [`Self::key_at`].
+    pub fn key_at<K: Hash>(mut self, key: impl Fn(usize) -> K + 'static) -> Self {
+        self.list().keys = Some(ListKeys::At(Rc::new(move |i| hash_key(key(i)))));
         self
     }
 

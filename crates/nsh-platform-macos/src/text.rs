@@ -13,10 +13,14 @@ use nsh_core::{
     Affinity, AttributedText, Bounds, Color, EllipsizeMode, FamilyName, FontFamily, FontSmoothing,
     Point, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
 };
-use nsh_platform_apple::core_text::{
-    background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
-    run_visual_span, slant_fallbacks, strikethrough_key, stroke_decoration, truncated_line_growth,
-    underline_key, with_weights,
+use nsh_platform_apple::{
+    core_text::{
+        background_key, decoration_key, ellipsis_key, ends_paragraph, flush_factor, italic,
+        italic_face, line_ends_paragraph, reaches_past, run_visual_span, slant_fallbacks,
+        starts_rtl, strikethrough_key, stroke_decoration, truncated_line_growth, underline_key,
+        with_weights,
+    },
+    generations::Generations,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -40,11 +44,13 @@ use objc2_core_text::{
     kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
     kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
 };
-use rustc_hash::FxHashMap;
 
 mod raster;
 
-pub(crate) use raster::{Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
+pub(crate) use raster::{
+    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender,
+    trim_idle as trim_raster_pool,
+};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
 type FontKey = (
@@ -56,35 +62,31 @@ type FontKey = (
     nsh_core::FontFeatureSettings,
 );
 
-/// Caches fonts. Bounded: an app animating `fontSize` would otherwise grow
-/// it without limit.
+/// Caches fonts, two generations of 64 ([`Generations`]): an app animating
+/// `fontSize` would otherwise grow it without limit, and clearing it when
+/// full would make the fonts every other text uses again.
 #[derive(Default)]
 struct FontCache {
-    fonts: RefCell<FxHashMap<FontKey, CFRetained<CTFont>>>,
+    fonts: RefCell<Generations<FontKey, CFRetained<CTFont>, 64>>,
 }
 
 impl FontCache {
-    const MAX: usize = 64;
-
-    fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
-        let key = (
+    /// The key of `style`'s font.
+    fn key(style: &ResolvedTextStyle) -> FontKey {
+        (
             style.font_size.0.to_bits(),
             style.font_weight,
             style.font_family,
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
-        );
-        let mut fonts = self.fonts.borrow_mut();
-        if let Some(font) = fonts.get(&key) {
-            return font.clone();
-        }
-        if fonts.len() >= Self::MAX {
-            fonts.clear();
-        }
-        let font = make_font(style);
-        fonts.insert(key, font.clone());
-        font
+        )
+    }
+
+    fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
+        self.fonts
+            .borrow_mut()
+            .get_or_insert_with(Self::key(style), || make_font(style))
     }
 
     fn clear(&self) {
@@ -391,6 +393,9 @@ struct Measured {
     frame: CFRetained<CTFrame>,
     width: CGFloat,
     size: CGSize,
+    /// Whether the measured frame fit on a single line (widening the box
+    /// cannot unwrap additional lines).
+    single_line: bool,
 }
 
 // SAFETY: an immutable frame, only read, under the `typesetting` lock.
@@ -400,11 +405,13 @@ impl Measured {
     /// Whether laying the text out `width` wide and `height` tall breaks
     /// and places its lines as this frame did: as wide (or, for lines
     /// that all start at the left edge, at least as wide as its widest
-    /// line and no wider than it was measured: the same lines), and tall
-    /// enough for all of them.
+    /// line and either no wider than it was measured or a single line), and
+    /// tall enough for all of them.
     fn fits(&self, width: CGFloat, height: CGFloat, flush_left: bool) -> bool {
-        let same_lines =
-            width == self.width || (flush_left && self.size.width <= width && width <= self.width);
+        let same_lines = width == self.width
+            || (flush_left
+                && self.size.width <= width
+                && (width <= self.width || self.single_line));
         same_lines && height >= self.size.height
     }
 }
@@ -433,21 +440,26 @@ pub(crate) struct LaidLine {
 /// placeholders' places go back to the core.
 pub(crate) struct CoreTextLayout {
     laid: std::sync::OnceLock<LaidLines>,
-    framesetter: CFRetained<CTFramesetter>,
-    typesetting: std::sync::Arc<std::sync::Mutex<Option<Measured>>>,
-    string: CFRetained<CFMutableAttributedString>,
-    length: CFIndex,
-    max_lines: u32,
-    ellipsize: EllipsizeMode,
-    align: TextAlign,
-    rtl: bool,
-    writing_direction: Option<bool>,
-    strut_up: Option<CGFloat>,
-    strut_size: CGFloat,
-    placeholders: Vec<(CFIndex, CGFloat)>,
-    indent: CGFloat,
-    flush_left: bool,
+    /// What typesets the lines, until they are made: the framesetter,
+    /// string and measuring frame it shares with the core's [`Prepared`].
+    /// Taken then, so that a layout the core and views keep holds only its
+    /// lines: the core releases its [`Prepared`] once a text is laid out,
+    /// which frees the typesetting only once this lets it go too.
+    source: std::sync::Mutex<Option<Prepared>>,
     size: Size<Points>,
+    /// Intrinsic tight ink size when every line starts flush left and fits the
+    /// measured frame (computed in O(1) from `Prepared::typesetting` without
+    /// forcing `lay_out`). Used by off-thread rasterization to pack only the
+    /// painted region of wide flex-stretched text views.
+    tight: Option<CGSize>,
+}
+
+impl CoreTextLayout {
+    /// Tight ink size from the top-left of the content box when known without
+    /// forcing layout, or `None` when the full view box must be painted.
+    pub(super) fn tight_size(&self) -> Option<CGSize> {
+        self.tight
+    }
 }
 
 impl std::ops::Deref for CoreTextLayout {
@@ -455,23 +467,14 @@ impl std::ops::Deref for CoreTextLayout {
 
     fn deref(&self) -> &LaidLines {
         self.laid.get_or_init(|| {
-            let prepared = Prepared {
-                framesetter: self.framesetter.clone(),
-                typesetting: self.typesetting.clone(),
-                string: self.string.clone(),
-                length: self.length,
-                max_lines: self.max_lines,
-                ellipsize: self.ellipsize,
-                align: self.align,
-                rtl: self.rtl,
-                writing_direction: self.writing_direction,
-                strut_up: self.strut_up,
-                strut_size: self.strut_size,
-                attachments: self.placeholders.clone(),
-                indent: self.indent,
-                flush_left: self.flush_left,
-            };
-            lay_out(&prepared, self.size)
+            let mut source = self.source.lock().unwrap_or_else(|e| e.into_inner());
+            // Only the first read lays the text out (`OnceLock`), and the
+            // source goes only once that has succeeded: a read after a
+            // panicking one still finds it.
+            let prepared = source.as_ref().expect("a layout's source until it is laid");
+            let laid = lay_out(prepared, self.size);
+            *source = None;
+            laid
         })
     }
 }
@@ -489,7 +492,10 @@ pub(crate) struct LaidLines {
 
 // SAFETY: lines are immutable once created, and CoreText objects are
 // thread-safe; they are created on the engine thread and only read (drawn)
-// on the main thread.
+// on the main thread. The source is read by the one thread that lays the
+// lines out, under its lock, and typesets under the text's `typesetting`
+// lock like the engine's own measures; releasing its CoreFoundation
+// objects on whichever thread that is is thread-safe.
 unsafe impl Send for CoreTextLayout {}
 // SAFETY: see `Send`.
 unsafe impl Sync for CoreTextLayout {}
@@ -977,23 +983,14 @@ fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
 /// so texts on any thread may share one. Bounded like [`FontCache`].
 #[derive(Default)]
 struct ParagraphStyles {
-    styles: RefCell<FxHashMap<ParagraphKey, CFRetained<CTParagraphStyle>>>,
+    styles: RefCell<Generations<ParagraphKey, CFRetained<CTParagraphStyle>, 64>>,
 }
 
 impl ParagraphStyles {
-    const MAX: usize = 64;
-
     fn get(&self, key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
-        let mut styles = self.styles.borrow_mut();
-        if let Some(style) = styles.get(&key) {
-            return style.clone();
-        }
-        if styles.len() >= Self::MAX {
-            styles.clear();
-        }
-        let style = paragraph_style(key);
-        styles.insert(key, style.clone());
-        style
+        self.styles
+            .borrow_mut()
+            .get_or_insert_with(key, || paragraph_style(key))
     }
 }
 
@@ -1202,13 +1199,6 @@ impl Prepared {
     }
 }
 
-/// Whether a UTF-16 unit ends a paragraph (bidi class B: `\n`, `\r`,
-/// U+2029, ...; all in the BMP, so one unit each).
-fn ends_paragraph(unit: u16) -> bool {
-    char::from_u32(unit.into())
-        .is_some_and(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
-}
-
 /// The paragraph of a text `len` UTF-16 units long, read a unit at a time
 /// by `unit`, that holds `at`: from after the paragraph separator before
 /// it to the next separator (not included) or the text's end.
@@ -1371,15 +1361,6 @@ fn prepare_options(
     }
 }
 
-/// A strong right-to-left character (Hebrew, Arabic and the scripts near
-/// them), or one in a block that may hold one: a paragraph it starts lays
-/// out right to left.
-fn starts_rtl(c: char) -> bool {
-    matches!(c as u32,
-        0x0590..=0x08FF | 0x200F | 0x202B | 0x202E | 0x2067 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
-            | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
-}
-
 impl TextEngine for CoreTextEngine {
     type Prepared = Prepared;
 
@@ -1422,11 +1403,14 @@ impl TextEngine for CoreTextEngine {
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
         let size = match measured {
             Some((frame, size)) => {
+                // SAFETY: `frame` is a live `CTFrame`.
+                let single_line = unsafe { frame.lines().count() } <= 1;
                 // The width the frame was typeset at (`frame_size` caps it).
                 *typesetting = Some(Measured {
                     frame,
                     width: width.min(MEASURE_WIDTH),
                     size,
+                    single_line,
                 });
                 size
             }
@@ -1473,8 +1457,7 @@ impl TextEngine for CoreTextEngine {
     }
 
     fn layout(&self, prepared: &Prepared, size: Size<Points>) -> TextLayout {
-        let layout = CoreTextLayout {
-            laid: std::sync::OnceLock::new(),
+        let source = Prepared {
             framesetter: prepared.framesetter.clone(),
             typesetting: prepared.typesetting.clone(),
             string: prepared.string.clone(),
@@ -1486,10 +1469,24 @@ impl TextEngine for CoreTextEngine {
             writing_direction: prepared.writing_direction,
             strut_up: prepared.strut_up,
             strut_size: prepared.strut_size,
-            placeholders: prepared.attachments.clone(),
+            attachments: prepared.attachments.clone(),
             indent: prepared.indent,
             flush_left: prepared.flush_left,
+        };
+        let tight = if prepared.flush_left {
+            prepared.typesetting.lock().ok().and_then(|g| {
+                g.as_ref()
+                    .filter(|m| m.fits(size.width.0 as CGFloat, size.height.0 as CGFloat, true))
+                    .map(|m| m.size)
+            })
+        } else {
+            None
+        };
+        let layout = CoreTextLayout {
+            laid: std::sync::OnceLock::new(),
+            source: std::sync::Mutex::new(Some(source)),
             size,
+            tight,
         };
         if !prepared.attachments.is_empty() {
             let _ = layout.lines.len();
@@ -1898,7 +1895,7 @@ pub(crate) fn set(
         .as_ref()
         .filter(|o| o.text.text == text.text)
         .and_then(|o| o.area_range.get());
-    let selection = match old {
+    let selection = match old.map(|b| *b) {
         Some(DrawnText {
             text: old,
             selection: Some(s),
@@ -1913,7 +1910,7 @@ pub(crate) fn set(
         _ if text.is_selectable() => Some(Selection::default()),
         _ => None,
     };
-    view.state_mut().text = Some(DrawnText {
+    view.state_mut().text = Some(Box::new(DrawnText {
         text: text.clone(),
         layout: layout.clone(),
         content,
@@ -1921,7 +1918,7 @@ pub(crate) fn set(
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
-    });
+    }));
     if was != text.is_selectable() {
         // The I-beam.
         crate::input::cursor_changed(surface);
@@ -2093,6 +2090,34 @@ fn ink_margins(old: &AttributedText, new: &AttributedText) -> (CGFloat, CGFloat)
     (above as CGFloat, below as CGFloat)
 }
 
+/// Conservative right and bottom margins (in points) beyond typographic bounds
+/// for tight off-thread text rasterization: italic/glyph overhang,
+/// anti-aliasing, underlines/strikethroughs, and drop-shadow blur/offset.
+pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
+    const AA: f32 = 2.0;
+    let mut max_font = 0.0_f32;
+    let mut below = AA;
+    for span in &text.spans {
+        let style = &span.style;
+        max_font = max_font.max(style.font_size.0);
+        if style.decoration.underline || style.decoration.line_through {
+            let thickness = style
+                .decoration_thickness
+                .map_or(style.font_size.0 * 0.1, |t| t.0)
+                .max(1.0);
+            let reach = thickness * 3.0 + style.underline_offset.map_or(0.0, |o| o.0.abs());
+            below = below.max(AA + reach);
+        }
+    }
+    let mut right = (max_font * 0.35).max(4.0);
+    if let Some(shadow) = text.shadow {
+        let blur = shadow.radius.0.max(0.0) * 3.0;
+        right += blur + shadow.offset_x.0.max(0.0);
+        below += blur + shadow.offset_y.0.max(0.0);
+    }
+    (right as CGFloat, below as CGFloat)
+}
+
 /// The view draws selectable text: mouse drags over it select rather
 /// than scroll, and its pointer is the I-beam.
 pub(crate) fn selectable(state: &crate::view::ViewState) -> bool {
@@ -2116,7 +2141,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         .as_ref()
         .is_none_or(|s| s.range.get().is_none())
         && drawn.area_range.get().is_none()
-        && state.anim.color.is_none()
+        && state.anim().color.is_none()
         && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
         return false;
@@ -2171,7 +2196,7 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
     let range = drawn.selection.as_ref().and_then(|s| s.range.get());
     // An animated color, or a transition of the text's color.
     let color = state
-        .anim
+        .anim()
         .color
         .or_else(|| state.live.as_ref()?.text_color());
     paint(
@@ -2593,18 +2618,6 @@ impl<'a> LineBox<'a> {
 /// The lines of `layout` in its content box.
 fn line_boxes(layout: &CoreTextLayout) -> impl Iterator<Item = LineBox<'_>> {
     layout.lines.iter().map(|l| LineBox::of(layout, l))
-}
-
-/// Whether the characters `range` of `string` end with a paragraph
-/// separator ([`ends_paragraph`]; not U+2028, which breaks a line inside
-/// its paragraph).
-fn line_ends_paragraph(string: &CFAttributedString, range: CFRange) -> bool {
-    let end = range.location + range.length;
-    end > range.location.max(0)
-        && string.string().is_some_and(|chars| {
-            // SAFETY: an index within the string.
-            end <= chars.length() && ends_paragraph(unsafe { chars.character_at_index(end - 1) })
-        })
 }
 
 /// How many UTF-16 units of a hard line break (`\n`, `\r\n`, ...) end the
@@ -3305,7 +3318,7 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     menu.addItem(&holder);
     // The app's items (`selectionMenu`), built as its menus are: chosen,
     // each reports its id as the root's `Menu` event.
-    let items = area.map(|a| a.state().props.selection_menu.clone());
+    let items = area.map(|a| a.state().props().selection_menu.clone());
     let mut loads = Vec::new();
     if let Some(items) = items.filter(|items| !items.is_empty()) {
         let app = crate::chrome::menu(surface, "", &items, &mut loads);
@@ -5077,7 +5090,7 @@ mod tests {
         let size = engine.measure(&prepared, Some(Points(200.0)));
         let layout = engine.layout(&prepared, size);
         let mut state = crate::view::ViewState::new(1, ViewKind::Text);
-        state.text = Some(super::DrawnText {
+        state.text = Some(Box::new(super::DrawnText {
             text,
             layout,
             content: Bounds::new(Point::default(), size),
@@ -5085,7 +5098,7 @@ mod tests {
             selection: None,
             area_range: Cell::new(None),
             raster: Cell::new(None),
-        });
+        }));
 
         // Draws in a layer of `w` by `h`; `dirty` is the height a partial
         // redraw (`setNeedsDisplayInRect`) clips to.
@@ -6540,5 +6553,284 @@ mod frame_measure {
         // Left-aligned text not cut by `numberOfLines` takes the measured
         // frame.
         assert!(reused * 5 > cases * 3, "{reused} of {} boxes", cases * 3);
+    }
+
+    /// Once its lines exist a layout lets go of the framesetter, string
+    /// and measuring frame it shares with its [`Prepared`], so dropping the
+    /// prepared text (as the core does once it is laid out) frees them,
+    /// and every answer about the text still comes from its lines.
+    #[test]
+    fn a_laid_layout_releases_what_typeset_it() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        for (max_lines, width) in [(0, 120.0), (1, 60.0)] {
+            let mut t = AttributedText {
+                max_lines,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            t.push(
+                "The quick brown fox jumps over the lazy dog.\nSecond",
+                style,
+            );
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(Points(width)));
+            // The same text laid out from a prepared text kept alive.
+            let twin = engine.prepare(&t);
+            engine.measure(&twin, Some(Points(width)));
+            let expected = engine.layout(&twin, size);
+
+            let layout = engine.layout(&p, size);
+            let laid = layout.downcast::<CoreTextLayout>().unwrap();
+            let framesetter = p.framesetter.clone();
+            let typesetting = p.typesetting.clone();
+            drop(p);
+            // Ours and the layout's, until its lines are made.
+            assert_eq!(std::sync::Arc::strong_count(&typesetting), 2);
+            let retained = framesetter.retain_count();
+
+            assert_eq!(
+                shown(laid),
+                shown(expected.downcast::<CoreTextLayout>().unwrap())
+            );
+            assert!(laid.source.lock().unwrap().is_none());
+            assert_eq!(std::sync::Arc::strong_count(&typesetting), 1);
+            assert!(
+                framesetter.retain_count() < retained,
+                "{} of {retained}",
+                framesetter.retain_count()
+            );
+
+            // Hit tests, carets and range rects read only the lines.
+            for (x, y) in [(0.0, 0.0), (30.0, 8.0), (500.0, 30.0), (-5.0, 100.0)] {
+                let point = Point::new(Points(x), Points(y));
+                assert_eq!(
+                    engine.hit_test(&layout, point),
+                    engine.hit_test(&expected, point)
+                );
+            }
+            for offset in [0, 5, 20, 44, 50] {
+                let position = TextPosition::new(offset, Affinity::Upstream);
+                assert_eq!(
+                    engine.caret_rect(&layout, position),
+                    engine.caret_rect(&expected, position)
+                );
+            }
+            let (mut rects, mut twin_rects) = (Vec::new(), Vec::new());
+            engine.range_rects(&layout, 2..30, &mut rects);
+            engine.range_rects(&expected, 2..30, &mut twin_rects);
+            assert_eq!(rects, twin_rects);
+        }
+    }
+
+    /// A text with attachments is laid out at once, so its layout holds
+    /// no source even while its prepared text lives on.
+    #[test]
+    fn a_layout_with_attachments_releases_its_source_at_once() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        let mut t = AttributedText::default();
+        let mut a = AttachmentAlignments::default();
+        t.push("before ", style);
+        a.push(
+            &mut t,
+            Size::new(Points(20.0), Points(30.0)),
+            VerticalAlign::Middle,
+            style,
+        );
+        t.push(" after", style);
+        let p = prepare_options(&engine, &t, &a, None);
+        let layout = engine.layout(&p, engine.measure(&p, None));
+        let laid = layout.downcast::<CoreTextLayout>().unwrap();
+        assert!(laid.source.lock().unwrap().is_none());
+        assert_eq!(std::sync::Arc::strong_count(&p.typesetting), 1);
+        assert_eq!(engine.attachments(&layout).len(), 1);
+        assert!(engine.attachments(&layout)[0].is_some());
+    }
+
+    /// Threads reading a layout for the first time at once (the main
+    /// thread drawing, a raster thread painting) share one set of lines.
+    #[test]
+    fn threads_reading_a_layout_at_once_share_its_lines() {
+        let engine = CoreTextEngine::default();
+        let mut t = AttributedText::default();
+        t.push(
+            "Several threads read this text's lines for the first time at once.",
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                ..Default::default()
+            },
+        );
+        for _ in 0..50 {
+            let p = engine.prepare(&t);
+            let layout = engine.layout(&p, engine.measure(&p, Some(Points(90.0))));
+            drop(p);
+            let lines: Vec<usize> = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let laid = layout.downcast::<CoreTextLayout>().unwrap();
+                            std::ptr::from_ref(&laid.lines[0]) as usize
+                        })
+                    })
+                    .collect();
+                readers.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            assert!(lines.windows(2).all(|w| w[0] == w[1]), "{lines:?}");
+            let laid = layout.downcast::<CoreTextLayout>().unwrap();
+            assert!(laid.source.lock().unwrap().is_none());
+        }
+    }
+
+    /// The memory 15,000 laid-out short texts keep once their prepared
+    /// texts are dropped (as the core drops them after layout). The
+    /// baseline also keeps each text's framesetter, string and measuring
+    /// frame, as layouts did before they let them go. Run each in its own
+    /// process:
+    /// NSH_TEXT_RETENTION_BASELINE=1 cargo test --release -p nsh-platform-macos --lib bench_text_layout_retention -- --ignored --nocapture
+    /// cargo test --release -p nsh-platform-macos --lib bench_text_layout_retention -- --ignored --nocapture
+    #[test]
+    #[ignore = "15,000-text malloc retention benchmark"]
+    fn bench_text_layout_retention() {
+        const TEXTS: usize = 15_000;
+        let baseline = std::env::var_os("NSH_TEXT_RETENTION_BASELINE").is_some();
+        let in_use = || {
+            // SAFETY: plain integer fields.
+            let mut stats: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a null zone sums every zone into valid writable storage.
+            unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+            (stats.size_in_use, stats.blocks_in_use)
+        };
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(13.0),
+            ..Default::default()
+        };
+        let text = |i: usize| {
+            let mut t = AttributedText::default();
+            t.push(
+                &format!(
+                    "Row {i} \u{b7} AAPL 189.{:02} +{}.{}%",
+                    i % 100,
+                    i % 7,
+                    i % 10
+                ),
+                style,
+            );
+            t
+        };
+        let mut layouts = Vec::with_capacity(TEXTS);
+        let mut kept = Vec::with_capacity(if baseline { TEXTS } else { 0 });
+        // Fonts and paragraph styles are cached once for every text.
+        let warm = engine.prepare(&text(TEXTS));
+        let _ = engine
+            .layout(&warm, engine.measure(&warm, Some(Points(200.0))))
+            .downcast::<CoreTextLayout>()
+            .map(|l| l.lines.len());
+        drop(warm);
+        let (start, start_blocks) = in_use();
+        objc2::rc::autoreleasepool(|_| {
+            for i in 0..TEXTS {
+                let p = engine.prepare(&text(i));
+                let layout = engine.layout(&p, engine.measure(&p, Some(Points(200.0))));
+                std::hint::black_box(layout.downcast::<CoreTextLayout>().unwrap().lines.len());
+                if baseline {
+                    kept.push((
+                        p.framesetter.clone(),
+                        p.string.clone(),
+                        p.typesetting.clone(),
+                    ));
+                }
+                layouts.push(layout);
+            }
+        });
+        let (end, end_blocks) = in_use();
+        let bytes = end.saturating_sub(start);
+        println!(
+            "baseline={baseline} texts={TEXTS} in_use_mib={:.2} bytes_per_text={} blocks_per_text={:.1}",
+            bytes as f64 / 1048576.0,
+            bytes / TEXTS,
+            end_blocks.saturating_sub(start_blocks) as f64 / TEXTS as f64
+        );
+        std::hint::black_box((&layouts, &kept));
+    }
+}
+
+#[cfg(test)]
+mod font_cache {
+    use std::time::Instant;
+
+    use rustc_hash::FxHashMap;
+
+    use super::*;
+
+    /// Fonts asked for every frame beside one whose `fontSize` animates (a
+    /// new font every frame), through a cache cleared when full (as it was)
+    /// and through two generations (as it is): how many fonts each makes,
+    /// and in how long.
+    ///
+    /// `cargo test --release -p nsh-platform-macos --lib bench_font_cache -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_font_cache_with_an_animated_font_size() {
+        let steady: Vec<ResolvedTextStyle> = (0..24)
+            .map(|i| ResolvedTextStyle {
+                font_size: Points(10.0 + i as f32),
+                font_weight: if i % 2 == 0 { 400 } else { 700 },
+                ..Default::default()
+            })
+            .collect();
+        let frames: u32 = 2000;
+        let animated = |frame: u32| ResolvedTextStyle {
+            font_size: Points(40.0 + frame as f32 * 0.01),
+            ..Default::default()
+        };
+
+        let start = Instant::now();
+        let mut cleared: FxHashMap<FontKey, CFRetained<CTFont>> = FxHashMap::default();
+        let mut cleared_made = 0;
+        for frame in 0..frames {
+            let moving = animated(frame);
+            for style in steady.iter().chain(std::iter::once(&moving)) {
+                let key = FontCache::key(style);
+                if !cleared.contains_key(&key) {
+                    if cleared.len() >= 64 {
+                        cleared.clear();
+                    }
+                    cleared.insert(key, make_font(style));
+                    cleared_made += 1;
+                }
+                std::hint::black_box(&cleared[&key]);
+            }
+        }
+        let cleared_time = start.elapsed();
+
+        let start = Instant::now();
+        let mut generations: Generations<FontKey, CFRetained<CTFont>, 64> = Generations::default();
+        let mut generations_made = 0;
+        for frame in 0..frames {
+            let moving = animated(frame);
+            for style in steady.iter().chain(std::iter::once(&moving)) {
+                std::hint::black_box(generations.get_or_insert_with(FontCache::key(style), || {
+                    generations_made += 1;
+                    make_font(style)
+                }));
+            }
+        }
+        let generations_time = start.elapsed();
+
+        println!(
+            "{frames} frames of {} steady fonts and an animated size: cleared when full, \
+             {cleared_made} fonts made in {cleared_time:?}; two generations, \
+             {generations_made} made in {generations_time:?}",
+            steady.len()
+        );
+        assert!(generations_made < cleared_made);
     }
 }

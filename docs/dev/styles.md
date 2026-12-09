@@ -99,7 +99,9 @@
   the same way (`Interactive::project_group_active(group)`, `Prop::ProjectedActive`): the control is a group of an
   NSH name (`Switch`'s `nsh-switch`), so the platform reports its press, and the part's `active:` classes and active
   style apply while that group is pressed, besides the part's own press (`classes::styled_states`); a press change of
-  the group restyles those parts in its `restyle_subtree` walk (`group_press_changed`). They change as for any other
+  the group restyles those parts with its other readers (`restyle_group_readers`, `group_press_changed`). A group's
+  change restyles only the nodes inside it that read the group name and state bits that changed, and walks only the
+  subtrees that hold such readers. The parts change as for any other
   state: a transform animates with `transition-*`, a width at once, so a thumb that stretches smoothly scales
   (`origin-left active:scale-x-125` with `transition-transform`). `focus-within:` (and
   `focusWithinStyle`, `.focus_within(..)`) is the core's: the platforms report `FOCUSED` for whatever view the
@@ -144,7 +146,7 @@
   inherited `currentColor`): its layout, view, text, paint and node-prop records are `Rc`s installed by pointer
   through the same `Core::install_style` as a node's own style. A node whose style reads more than that (an inline
   style, `group-*`, `data-*`, `ch`, a `space-*` parent, `env()`, insets, an input) resolves alone. A theme or platform
-  change clears the cache; a token change drops the entries naming tokens. `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
+  change clears the cache; a token change drops the entries naming tokens. `nsh check`, `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
   unknown class '...'`, target `nsh::build`); the core logs each unknown class once at run time. Settings
   that are props in React Native are style keys here, as in CSS (`numberOfLines`, `textOverflow`, `userSelect`,
   `pointerEvents`, `objectFit`; `line-clamp-*`, `truncate`, `text-ellipsis`, `select-*`, `pointer-events-*`,

@@ -482,6 +482,31 @@ pub fn theme_tokens(dir: &std::path::Path) -> Result<nsh_core::element::Tokens, 
     }
 }
 
+/// The Tailwind theme classes are checked against: `nsh.json`'s
+/// `"tailwind"` with the tokens of its `"theme"` (the default's without
+/// one), as [`tailwind_setup`] reads them, without its warnings.
+pub(crate) fn class_theme(dir: &std::path::Path) -> Result<nsh_core::tailwind::Theme, BundleError> {
+    let mut theme = nsh_core::tailwind::Theme::default();
+    let mut tokens = nsh_base::Theme::default().into_tokens();
+    if let Ok(text) = crate::app_dir::read(&dir.join("nsh.json")) {
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| BundleError::other(format!("nsh.json: {e}")))?;
+        if let Some(tailwind) = config.get("tailwind") {
+            theme = nsh_core::tailwind::Theme::from_json_lenient(&tailwind.to_string())
+                .map_err(|e| BundleError::other(format!("nsh.json: tailwind: {e}")))?
+                .0;
+        }
+        if let Some(json) = theme_json(dir, &config)? {
+            tokens = nsh_base::Theme::from_json_lenient(&json)
+                .map_err(|e| BundleError::other(format!("nsh.json: theme: {e}")))?
+                .0
+                .into_tokens();
+        }
+    }
+    theme.set_tokens(&tokens);
+    Ok(theme)
+}
+
 /// `nsh.json`'s `"theme"`: shadcn's `cssVars` in a file (a path relative
 /// to `nsh.json`) or in place.
 fn theme_json(
@@ -2374,7 +2399,7 @@ mod tests {
         let setup =
             tailwind_setup(&app_dir(&dir.join("tests")), false, &AppInfo::default()).unwrap();
         assert_eq!(
-            crate::classes::check(code, oxc::span::SourceType::tsx(), &setup.theme),
+            crate::classes::check_source(code, oxc::span::SourceType::tsx(), &setup.theme),
             []
         );
         // An app of its own in a directory of another keeps its own.

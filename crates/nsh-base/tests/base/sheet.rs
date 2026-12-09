@@ -234,15 +234,16 @@ fn swiping_is_opt_in() {
     )
     .unwrap();
     app.wait_for("Sheet body").unwrap();
-    app.press("id:toggle").unwrap();
+    app.press_key("f9").unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(2))
         .unwrap();
 }
 
-/// A button that opens and closes a sheet holding `Sheet body`.
+/// A button that opens a sheet holding `Sheet body`; F9 closes it.
 #[component]
 fn Screen() -> impl IntoElement {
     let open = signal(false);
+    on_key("f9", move |_| open.set(false));
     view()
         .child(
             view()
@@ -269,7 +270,7 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
     app.first_render().unwrap();
     app.press("id:toggle").unwrap();
     app.wait_for("Sheet body").unwrap();
-    app.press("id:toggle").unwrap();
+    app.press_key("f9").unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
         .unwrap();
 }
@@ -1960,6 +1961,7 @@ fn HeardScreen(props: HeardProps) -> impl IntoElement {
     let open = signal(props.open);
     let heard = signal(String::from("heard:"));
     let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
+    on_key("f9", move |_| open.set(false));
     if let Some(ms) = props.close_at {
         set_timeout(Duration::from_millis(ms), move || open.set(false));
     }
@@ -2029,7 +2031,7 @@ fn a_sheet_opened_and_closed_reports_each_once() {
         );
         app.press("id:toggle").unwrap();
         app.wait_for("text:heard: open").unwrap();
-        app.press("id:toggle").unwrap();
+        app.press_key("f9").unwrap();
         app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
             .unwrap();
         app.wait_for("text:heard: open close").unwrap();

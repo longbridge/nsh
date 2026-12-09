@@ -912,6 +912,22 @@ fn arbitrary_hinted<'a>(v: &'a str, hint: &str) -> Option<&'a str> {
     v.strip_prefix(hint).and_then(|v| v.strip_prefix(':'))
 }
 
+/// Splits a bracketed value with an optional `/` modifier (`[…]/50` or `[…]`),
+/// rejecting any other trailing text after the closing `]`.
+fn bracketed_with_modifier(v: &str) -> Option<(&str, Option<&str>)> {
+    if !v.starts_with('[') {
+        return None;
+    }
+    let end = v.find(']')?;
+    let rest = &v[end + 1..];
+    let modifier = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.strip_prefix('/')?)
+    };
+    Some((&v[..=end], modifier))
+}
+
 /// A bare number as Tailwind takes one: written as JavaScript prints it
 /// (`2.5`, not `+2.5`, `.5`, `2.50` or `1e1`), not negative.
 fn num(v: &str) -> Option<f32> {
@@ -1216,8 +1232,7 @@ fn points(theme: &Theme, v: &str) -> Option<f32> {
 fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
     // `[rgb(0_0_0)]/50` or `red-500/50`: the modifier follows the base.
     let (base, modifier) = if v.starts_with('[') {
-        let end = v.find(']')?;
-        (&v[..=end], v[end + 1..].strip_prefix('/'))
+        bracketed_with_modifier(v)?
     } else {
         match v.rsplit_once('/') {
             Some((b, m)) => (b, Some(m)),
@@ -1242,10 +1257,10 @@ fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
 /// hex, `rgb()`, `hsl()`, `hwb()` or named color), which a gradient without
 /// an interpolation method mixes in sRGB; the palette's colors are OKLCH.
 fn legacy_color(v: &str) -> bool {
-    let base = match v.find(']') {
-        Some(end) if v.starts_with('[') => &v[1..end],
-        _ => return false,
+    let Some((base, _)) = bracketed_with_modifier(v) else {
+        return false;
     };
+    let base = &base[1..base.len() - 1];
     css::is_legacy_color(arbitrary_hinted(base, "color").unwrap_or(base))
 }
 
@@ -1276,14 +1291,8 @@ fn alpha_modifier(m: &str) -> Option<f32> {
 /// currentColor at an alpha.
 fn current(v: &str) -> Option<f32> {
     let (base, modifier) = if v.starts_with('[') {
-        let end = v.find(']')?;
-        let rest = &v[end + 1..];
-        let modifier = match rest.strip_prefix('/') {
-            Some(m) => Some(m),
-            None if rest.is_empty() => None,
-            None => return None,
-        };
-        let a = arbitrary(&v[..=end])?;
+        let (base, modifier) = bracketed_with_modifier(v)?;
+        let a = arbitrary(base)?;
         let a = arbitrary_hinted(&a, "color").unwrap_or(&a);
         (css::is_current_color(a).then_some("current")?, modifier)
     } else {
@@ -2176,10 +2185,7 @@ fn shadow_layers(
     if let Some(found) = sized(sizes, v, with_alpha) {
         return Some(found);
     }
-    let (base, modifier) = match v.find(']') {
-        Some(end) if v.starts_with('[') => (&v[..=end], v[end + 1..].strip_prefix('/')),
-        _ => return None,
-    };
+    let (base, modifier) = bracketed_with_modifier(v)?;
     let layers = css::box_shadows(&arbitrary(base)?)?
         .into_iter()
         .map(|s| BoxShadow {
@@ -3030,7 +3036,12 @@ static PREFIXES: &[(&str, Handler)] = &[
         };
         one(sets(K::ObjectPosition, p))
     }),
-    ("tint", |t, v, _| one(setc(K::TintColor, color(t, v)?))),
+    ("tint", |t, v, _| {
+        if let Some(a) = current(v) {
+            return one(Decl::SetCurrentColor(K::TintColor, a));
+        }
+        one(setc(K::TintColor, color(t, v)?))
+    }),
     ("accent", |t, v, _| one(setc(K::AccentColor, color(t, v)?))),
 ];
 
@@ -3282,11 +3293,8 @@ fn translate(theme: &Theme, v: &str, neg: bool) -> Option<Len> {
 /// arbitrary sizes or colors.
 fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
     let (base, line) = if v.starts_with('[') {
-        match v.find(']') {
-            Some(end) if !v[..=end].contains('#') => match v[end + 1..].strip_prefix('/') {
-                Some(l) => (&v[..=end], Some(l)),
-                None => (v, None),
-            },
+        match bracketed_with_modifier(v)? {
+            (b, Some(l)) if !b.contains('#') => (b, Some(l)),
             _ => (v, None),
         }
     } else {
@@ -3531,6 +3539,185 @@ mod tests {
         assert_eq!(
             apply("perspective-near !perspective-none", Some(800.0)).perspective,
             None
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_text_after_bracketed_color_and_shadow_values() {
+        let theme = Theme::default();
+        for utility in [
+            // Bracketed colors with trailing text after `]`.
+            "bg-[#fff]junk",
+            "bg-[#fff]foo/50",
+            "bg-[#fff]junk]",
+            "bg-[rgb(1,2,3)]foo",
+            "bg-[rgb(0_0_0/0.5)]junk",
+            "bg-[color:#fff]junk",
+            "text-[#fff]junk",
+            "text-[rgb(1_2_3)]foo",
+            "text-[color:red]foo",
+            "border-[#123]bar",
+            "outline-[#123]bar",
+            "ring-[#123]bar",
+            "from-[#fff]junk",
+            "shadow-[#fff]junk",
+            "inset-shadow-[#fff]junk",
+            "drop-shadow-[#fff]junk",
+            "text-shadow-[#fff]junk",
+            // Bracketed shadows with trailing text after `]`.
+            "shadow-[0_4px_8px_red]junk",
+            "shadow-[0_4px_8px_red]foo/20",
+            "shadow-[0_4px_8px_red]junk]",
+            "inset-shadow-[0_2px_4px_red]junk",
+            "drop-shadow-[0_4px_8px_red]junk",
+            // Empty `/` modifier or trailing text after bracketed modifier / value.
+            "bg-[#fff]/",
+            "bg-[#fff]/[0.5]junk",
+            "shadow-[0_4px_8px_red]/",
+            "shadow-[0_4px_8px_red]/[0.2]junk",
+            "text-[14px]junk",
+            "bg-[currentColor]junk",
+        ] {
+            assert_eq!(parse(&theme, utility), None, "{utility}");
+        }
+
+        assert!(!legacy_color("[#fff]junk"));
+        assert!(legacy_color("[#fff]"));
+        assert!(legacy_color("[#fff]/50"));
+    }
+
+    #[test]
+    fn accepts_valid_bracketed_color_and_shadow_values_with_modifiers() {
+        let theme = Theme::default();
+
+        assert_eq!(
+            parse(&theme, "bg-[#fff]"),
+            Some(vec![setc(K::BackgroundColor, Color(0xffff_ffff))])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[#fff]/50"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0xffff_ffff), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[#fff]/[0.5]"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0xffff_ffff), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[rgb(0_0_0/0.5)]"),
+            Some(vec![setc(K::BackgroundColor, Color(0x0000_0080))])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[rgb(0_0_0/0.5)]/50"),
+            Some(vec![setc(
+                K::BackgroundColor,
+                mixed(Color(0x0000_0080), 0.5)
+            )])
+        );
+        assert_eq!(
+            parse(&theme, "text-[rgb(1_2_3)]"),
+            Some(vec![setc(K::Color, Color::rgba(1, 2, 3, 255))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[rgb(1_2_3)]/50"),
+            Some(vec![setc(K::Color, mixed(Color::rgba(1, 2, 3, 255), 0.5))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[#fff]/50"),
+            Some(vec![setc(K::Color, mixed(Color(0xffff_ffff), 0.5))])
+        );
+        assert_eq!(
+            parse(&theme, "text-[14px]/6"),
+            Some(vec![
+                setn(K::FontSize, 14.0),
+                set(K::LineHeight, px(24.0).into()),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "border-[#123]/50"),
+            Some(vec![setc(K::BorderColor, mixed(Color(0x1122_33ff), 0.5))])
+        );
+
+        let red = Color(0xff00_00ff);
+        let shadow = |color: Color, inset: bool| BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(4.0),
+            blur: px(8.0),
+            spread: px(0.0),
+            color,
+            inset,
+        };
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]"),
+            Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
+                red, false
+            )])))])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(alpha_of(red, 0.2), false)]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_red]/[0.2]"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(alpha_of(red, 0.2), false)]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]"),
+            Some(vec![Decl::Part(Part::Shadow(Arc::from([shadow(
+                Color(0x0000_0080),
+                false
+            )])))])
+        );
+        assert_eq!(
+            parse(&theme, "shadow-[0_4px_8px_rgb(0_0_0/0.5)]/20"),
+            Some(vec![
+                Decl::Part(Part::Shadow(Arc::from([shadow(
+                    alpha_of(Color(0x0000_0080), 0.2),
+                    false
+                )]))),
+                Decl::Part(Part::ShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "inset-shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::InsetShadow(Arc::from([shadow(
+                    alpha_of(red, 0.2),
+                    true
+                )]))),
+                Decl::Part(Part::InsetShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "drop-shadow-[0_4px_8px_red]/20"),
+            Some(vec![
+                Decl::Part(Part::DropShadows(Arc::from([Filter::DropShadow {
+                    offset_x: px(0.0),
+                    offset_y: px(4.0),
+                    blur: px(8.0),
+                    color: alpha_of(red, 0.2),
+                }]))),
+                Decl::Part(Part::DropShadowAlpha(0.2)),
+            ])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[currentColor]"),
+            Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 1.0)])
+        );
+        assert_eq!(
+            parse(&theme, "bg-[currentColor]/50"),
+            Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 0.5)])
         );
     }
 }

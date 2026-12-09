@@ -28,11 +28,12 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   view starts a render thread that opens the device (high-performance adapter, the shaders' backend order, all of the
   adapter's features except the experimental ones, its limits) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due
-  (`tick`): a view whose renderer animates, or that changed. Each view renders into a `FrameTarget` (`frames.rs`, the
-  shaders' frame targets), whose lock is held only to pick a destination and to submit, never while the renderer
-  encodes. A view with no destination free (the GPU is behind) waits for the next tick: the main thread never waits
-  for the GPU or a renderer. Events the renderer emits come back with `take_events` and reach the view's
-  `NativeEvent` listeners.
+  (`tick`): a view whose renderer animates, or that changed. An animated value's command names its prop with the
+  string the view made the first time (`Names`, at most 64, gone with the view), not one made per frame. Each view
+  renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
+  and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
+  next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
+  `take_events` and reach the view's `NativeEvent` listeners.
 
 ## Platforms
 

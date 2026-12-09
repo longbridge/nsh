@@ -4,18 +4,18 @@
 //! is the input's own paste (`paste:`, reported as `onPaste` as
 //! Command+V's); the others are reported as [`EventKind::EditAction`].
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use nsh_core::{EditAction, EventKind, EventPayload, PayloadValue, desktop::MenuRole};
-use objc2::rc::Retained;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::{NSMenu, NSMenuItem};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSString};
 
-use crate::surface::Surface;
-use crate::view::NshView;
+use crate::{surface::Surface, view::NshView};
 
 define_class!(
     /// The target of an edit menu's items: keeps the chosen item's tag
@@ -197,8 +197,9 @@ fn show(surface: &Rc<Surface>, view: &NshView, items: &[Option<usize>], at: NSPo
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use EditAction as A;
+
+    use super::*;
 
     fn actions(items: &[Option<usize>]) -> Vec<Option<A>> {
         items.iter().map(|i| i.map(|i| ITEMS[i].0)).collect()
@@ -210,7 +211,13 @@ mod tests {
     fn layout_follows_appkit_order() {
         assert_eq!(
             actions(&layout(&[A::SelectAll, A::Paste, A::Copy, A::Cut])),
-            [Some(A::Cut), Some(A::Copy), Some(A::Paste), None, Some(A::SelectAll)]
+            [
+                Some(A::Cut),
+                Some(A::Copy),
+                Some(A::Paste),
+                None,
+                Some(A::SelectAll)
+            ]
         );
         assert_eq!(actions(&layout(&[A::Copy])), [Some(A::Copy)]);
         assert_eq!(actions(&layout(&[A::SelectAll])), [Some(A::SelectAll)]);

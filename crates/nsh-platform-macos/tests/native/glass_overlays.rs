@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use nsh_base::{popover, sheet};
 use nsh_core::{GlassEffect, prelude::*};
-use nsh_platform_macos::objc2::runtime::NSObjectProtocol;
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyClass},
+    objc2::{
+        MainThreadMarker, MainThreadOnly, Message,
+        rc::Retained,
+        runtime::{AnyClass, NSObjectProtocol},
+    },
     objc2_app_kit::{
         NSAccessibility, NSAppearanceCustomization, NSApplication, NSBackingStoreType, NSView,
         NSWindow, NSWindowStyleMask,

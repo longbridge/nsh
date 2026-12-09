@@ -243,7 +243,27 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// of the key is placed, and moved to a placeholder of the key placed
     /// in the same commit as the last one went.
     pub fn render(&self, key: impl Into<SharedString>, value: T) -> Rendered {
-        let mut node = ElNode::new(Tag::View);
+        self.render_with_tag(Tag::View, false, key, value)
+    }
+
+    /// The content rendered for `value`, under `key` (unique among the
+    /// component's renders of this renderer), inside an inline text span
+    /// (`Tag::Text`) rather than a view: when the app renders `<Text>`, its
+    /// characters flow and wrap seamlessly inside an enclosing `<Text>` block;
+    /// a `<View>` or `<Image>` inside still sits as an inline attachment.
+    #[doc(hidden)]
+    pub fn __render_inline(&self, key: impl Into<SharedString>, value: T) -> Rendered {
+        self.render_with_tag(Tag::Text, true, key, value)
+    }
+
+    fn render_with_tag(
+        &self,
+        tag: Tag,
+        inline: bool,
+        key: impl Into<SharedString>,
+        value: T,
+    ) -> Rendered {
+        let mut node = ElNode::new(tag);
         match &self.kind {
             Kind::Rust(r) => node
                 .children
@@ -254,6 +274,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     prop,
                     key: key.into(),
                     value: Rc::new(value),
+                    inline,
                     func: None,
                 })));
             }
@@ -263,6 +284,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                     prop,
                     key: key.into(),
                     value: Rc::new(value),
+                    inline,
                     func: Some(func.clone()),
                 })));
             }
@@ -371,6 +393,7 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
                         value: value.clone(),
                         rev: *rev,
                     }),
+                    inline: false,
                     func,
                 })))
             });
@@ -484,6 +507,9 @@ pub(crate) struct RenderPlace {
     pub(crate) prop: &'static str,
     pub(crate) key: SharedString,
     pub(crate) value: Rc<dyn RenderValue>,
+    /// Whether the placeholder and JS's holder are inline `Tag::Text` spans
+    /// (`Renderer::__render_inline`) rather than `Tag::View` containers.
+    pub(crate) inline: bool,
     /// The function to render with, held by the component
     /// ([`Renderer::__js_fn`]); `None`: the prop's.
     pub(crate) func: Option<Rc<dyn CallbackHandle>>,
@@ -506,7 +532,11 @@ impl PartialEq for RenderAt {
     fn eq(&self, other: &Self) -> bool {
         let (a, b) = (&*self.0, &*other.0);
         Rc::ptr_eq(&self.0, &other.0)
-            || (a.host == b.host && a.prop == b.prop && a.key == b.key && a.value.same(&*b.value))
+            || (a.host == b.host
+                && a.prop == b.prop
+                && a.key == b.key
+                && a.inline == b.inline
+                && a.value.same(&*b.value))
     }
 }
 

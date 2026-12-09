@@ -138,6 +138,8 @@ mod selection_autoscroll;
 mod selection_keys;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod shader_content;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
 #[cfg(target_os = "macos")]
@@ -330,6 +332,11 @@ fn main() {
                 scroll_indicator_hold::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("scroll_indicator_hold needs --features dev");
+            } else if std::env::var_os("NSH_STICKY_LOOKUP_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                sticky_lookup::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("sticky_lookup needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -441,6 +448,8 @@ fn main() {
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();
+                #[cfg(feature = "dev")]
+                sticky_lookup::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 #[cfg(feature = "dev")]

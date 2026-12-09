@@ -95,6 +95,7 @@ struct FnRender {
     holder: JsValue,
     root: u32,
     value: JsValue,
+    inline: bool,
 }
 
 impl Components {
@@ -431,6 +432,7 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             prop,
             key,
             value,
+            inline,
             func,
         } => {
             let host_js = crate::classes::host_outside_calls(cx);
@@ -456,7 +458,14 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                 }
             };
             if let Some(func) = func {
-                return fn_render(cx, host, &format!("{prop}\u{1f}{key}"), value, &*func);
+                return fn_render(
+                    cx,
+                    host,
+                    &format!("{prop}\u{1f}{key}"),
+                    value,
+                    inline,
+                    &*func,
+                );
             }
             let data = render_data(cx, prop, &key);
             let spread = if value_spread {
@@ -464,10 +473,12 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             } else {
                 qjs::JS_FALSE
             };
+            let inline_js = if inline { qjs::JS_TRUE } else { qjs::JS_FALSE };
             // SAFETY: the object takes the value.
             unsafe {
                 qjs::JS_SetPropertyStr(cx, data, c"value".as_ptr(), value);
                 qjs::JS_SetPropertyStr(cx, data, c"spread".as_ptr(), spread);
+                qjs::JS_SetPropertyStr(cx, data, c"inline".as_ptr(), inline_js);
             }
             component_event(cx, host, RENDER, data)
         }
@@ -515,13 +526,24 @@ fn fn_render(
     host: nsh_core::NodeId,
     slot: &str,
     value: JsValue,
+    inline: bool,
     func: &dyn nsh_core::element::CallbackHandle,
 ) -> Result<(), JsValue> {
     let value = Owned(cx, value);
     let key = (host, slot.to_owned());
-    if let Some(r) = components(cx).fn_renders.borrow().get(&key) {
-        reactive::set_signal(cx, r.value, value.take());
+    let reuse = components(cx)
+        .fn_renders
+        .borrow()
+        .get(&key)
+        .filter(|r| r.inline == inline)
+        .map(|r| r.value);
+    if let Some(signal) = reuse {
+        reactive::set_signal(cx, signal, value.take());
         return Ok(());
+    }
+    let old = components(cx).fn_renders.borrow_mut().remove(&key);
+    if let Some(old) = old {
+        fn_unrender(cx, host, old)?;
     }
     let js_host = crate::classes::host_outside_calls(cx);
     let Some(f) = func.value(&js_host) else {
@@ -533,6 +555,11 @@ fn fn_render(
     // Under the owner the host was made under: the content sees the
     // context around the component, as its children would.
     let owner = dom::owner_of_node(cx, host);
+    let holder_tag = if inline {
+        nsh_core::Tag::Text
+    } else {
+        nsh_core::Tag::View
+    };
     let (root, made) = reactive::untracked_with(cx, || {
         reactive::with_root_under(cx, owner, || -> Result<Owned, JsValue> {
             let props = Owned(
@@ -541,7 +568,7 @@ fn fn_render(
                     .map(|v| v.take())
                     .map_err(|_| qjs::JS_EXCEPTION)?,
             );
-            let holder = Owned(cx, dom::create_element(cx, nsh_core::Tag::View)?);
+            let holder = Owned(cx, dom::create_element(cx, holder_tag)?);
             let name = Owned(cx, new_string(cx, slot));
             dom::set_prop_value(cx, holder.1, "componentRender", name.1)?;
             let content = Owned(
@@ -569,6 +596,7 @@ fn fn_render(
             holder: holder.take(),
             root,
             value: signal.take(),
+            inline,
         },
     );
     Ok(())
@@ -1551,6 +1579,9 @@ impl Renders {
         }
         let value = Owned(ctx, get(ctx, data, "value"));
         let spread = Owned(ctx, get(ctx, data, "spread"));
+        let inline_val = Owned(ctx, get(ctx, data, "inline"));
+        // SAFETY: `inline_val` is a live JS value.
+        let inline = unsafe { qjs::JS_ToBool(ctx, inline_val.1) } > 0;
         // The function as the prop holds it now, with the value (and
         // whether the value is its arguments: an `InContext`'s).
         let call = Owned(
@@ -1570,23 +1601,41 @@ impl Renders {
         let entry = Owned(ctx, get(ctx, self.renders, &slot));
         // SAFETY: a live value.
         if unsafe { qjs::JS_IsObject(entry.1) } {
-            // SAFETY: an entry made below; the signal is its third item.
-            let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
-            reactive::set_signal(ctx, signal.1, call.take());
-            // A throw in the content's effect is the render's error.
-            let r = reactive::finish_value(ctx, UNDEFINED);
-            // SAFETY: an inline tag check.
-            return if unsafe { qjs::JS_IsException(r) } {
-                Err(r)
-            } else {
-                Ok(())
+            // SAFETY: an entry made below; item 2 is the signal and item 3 is `inline`.
+            let was_inline = unsafe {
+                let prev = Owned(ctx, qjs::JS_GetPropertyUint32(ctx, entry.1, 3));
+                qjs::JS_ToBool(ctx, prev.1) > 0
             };
+            if was_inline == inline {
+                // SAFETY: an entry made below; the signal is its third item.
+                let signal = Owned(ctx, unsafe { qjs::JS_GetPropertyUint32(ctx, entry.1, 2) });
+                reactive::set_signal(ctx, signal.1, call.take());
+                // A throw in the content's effect is the render's error.
+                let r = reactive::finish_value(ctx, UNDEFINED);
+                // SAFETY: an inline tag check.
+                return if unsafe { qjs::JS_IsException(r) } {
+                    Err(r)
+                } else {
+                    Ok(())
+                };
+            }
+            drop(entry);
+            if let Some((old_holder, old_root)) = self.take(ctx, &slot) {
+                reactive::dispose_owner(ctx, old_root);
+                let node = Owned(ctx, dom::node_value(ctx, self.host));
+                dom::remove_node(ctx, node.1, old_holder.1)?;
+            }
         }
         let signal = Owned(ctx, reactive::new_signal(ctx, call.1));
         let call_of = call_of(ctx)?;
+        let holder_tag = if inline {
+            nsh_core::Tag::Text
+        } else {
+            nsh_core::Tag::View
+        };
         let (root, made) = reactive::untracked_with(ctx, || {
             reactive::with_root_under(ctx, self.owner, || -> Result<Owned, JsValue> {
-                let holder = Owned(ctx, dom::create_element(ctx, nsh_core::Tag::View)?);
+                let holder = Owned(ctx, dom::create_element(ctx, holder_tag)?);
                 let name = Owned(ctx, new_string(ctx, &slot));
                 dom::set_prop_value(ctx, holder.1, "componentRender", name.1)?;
                 let content = Owned(
@@ -1614,6 +1663,7 @@ impl Renders {
                 V::dup(ctx, holder.1),
                 V::num(f64::from(root)),
                 V::dup(ctx, signal.1),
+                V::bool(inline),
             ],
         )
         .map_err(|_| qjs::JS_EXCEPTION)?;

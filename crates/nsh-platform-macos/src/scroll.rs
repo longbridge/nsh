@@ -1492,7 +1492,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
 }
 
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom) = {
+    let (id, x, y, applied, zoom, unzoomed) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1508,9 +1508,11 @@ fn report(surface: &Surface, view: &NshView) {
             s.live.reported_zoom = s.zoom;
             s.zoom
         });
+        let unzoomed = (s.zoom - 1.0).abs() < 1e-4;
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom)
+        (state.id, x, y, applied, zoom, unzoomed)
     };
+    surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }
@@ -2321,8 +2323,20 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
         }
         return;
     }
-    // While a batch is applied: look among the children, then deeper (the
-    // cells of a list in the scroll view's viewport are in the list).
+    // While a batch is applied the mounter is borrowed: the scroll items
+    // lend its table to the surface (`Mounter::lend_views`). A cell the
+    // batch deleted has left it, as it left the tree.
+    if let Some(views) = surface.lent_views.borrow().as_ref() {
+        if let Some(cell) = views.get(&id) {
+            f(cell);
+        }
+        return;
+    }
+    // Anything else that moves an offset while a batch is applied: look
+    // among the children, then deeper (the cells of a list in the scroll
+    // view's viewport are in the list).
+    #[cfg(feature = "dev")]
+    surface.cell_walks.set(surface.cell_walks.get() + 1);
     let mut views = view.child_views();
     if let Some(cell) = views.iter().find(|c| c.id() == id) {
         f(cell);
@@ -2355,13 +2369,14 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         } else {
             s.behavior.content_inset.top.0
         };
-        (s.sticky.clone(), main(s) - lead, s.horizontal, layered)
+        // The list is shared: this runs on every scroll frame.
+        (Rc::clone(&s.sticky), main(s) - lead, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let mut shifted = Vec::new();
-    for c in &cells {
+    for c in cells.iter() {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
         let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
         let shift = if horizontal { (t, 0.0) } else { (0.0, t) };
@@ -2410,22 +2425,55 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
-    let sticky: Vec<nsh_core::NodeId> = {
+pub(crate) fn front_sticky(view: &NshView) {
+    enum StickyIds {
+        Small([nsh_core::NodeId; 8], usize),
+        Set(rustc_hash::FxHashSet<nsh_core::NodeId>),
+    }
+    let sticky = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        s.sticky.iter().map(|c| c.cell).collect()
+        if s.sticky.is_empty() {
+            return;
+        }
+        if s.sticky.len() > 8 {
+            StickyIds::Set(s.sticky.iter().map(|c| c.cell).collect())
+        } else {
+            let mut ids = [0; 8];
+            for (dst, c) in ids.iter_mut().zip(s.sticky.iter()) {
+                *dst = c.cell;
+            }
+            StickyIds::Small(ids, s.sticky.len())
+        }
     };
-    if sticky.is_empty() {
-        return;
-    }
     let children = view.child_views();
-    let is_sticky = |v: &NshView| sticky.contains(&v.id());
-    let at_end = children.iter().rev().take_while(|v| is_sticky(v)).count();
-    let cells: Vec<&NshView> = children.iter().filter(|v| is_sticky(v)).collect();
-    if at_end == cells.len() {
+    let is_sticky = |v: &NshView| {
+        let id = v.id();
+        match &sticky {
+            StickyIds::Small(ids, len) => ids[..*len].contains(&id),
+            StickyIds::Set(set) => set.contains(&id),
+        }
+    };
+    let mut cells: Vec<&NshView> = Vec::new();
+    let mut needs_reorder = false;
+    for child in &children {
+        if is_sticky(child) {
+            cells.push(child);
+        } else if !cells.is_empty() {
+            needs_reorder = true;
+        }
+    }
+    if !needs_reorder {
         return;
     }
     let container: Retained<NSView> = view.container();
@@ -2434,12 +2482,6 @@ fn front_sticky(view: &NshView) {
         // in a scroll view's container).
         crate::surface::quiet(|| container.addSubview(cell.ns()));
     }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
 }
 
 // Mount items.
@@ -2627,17 +2669,19 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
     true
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
-        std::mem::replace(&mut s.sticky, cells)
+        std::mem::replace(&mut s.sticky, cells.into())
     };
     // Cells no longer sticky go back to their frames.
-    for c in old {
+    for c in old.iter() {
         let still = view
             .state()
             .scroll
@@ -2650,8 +2694,8 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.

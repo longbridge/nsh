@@ -25,14 +25,21 @@ pub(crate) struct Timers {
 const MIN_STALE: usize = 64;
 
 impl Timers {
+    pub(crate) fn next_id(&mut self) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
     pub(crate) fn add(
         &mut self,
         callback: Persistent<Function<'static>>,
         delay: Duration,
         repeat: bool,
     ) -> u32 {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let id = self.next_id;
+        let id = self.next_id();
+        let Some(at) = nsh_core::time::now().checked_add(delay) else {
+            return id;
+        };
         self.timers.insert(
             id,
             Timer {
@@ -40,7 +47,7 @@ impl Timers {
                 interval: repeat.then_some(delay),
             },
         );
-        self.heap.push(Reverse((nsh_core::time::now() + delay, id)));
+        self.heap.push(Reverse((at, id)));
         id
     }
 
@@ -89,9 +96,15 @@ impl Timers {
                 // cause a burst.
                 Some(interval) => {
                     let interval = interval.max(Duration::from_millis(1));
-                    let next = at + interval;
-                    let next = if next > now { next } else { now + interval };
-                    self.heap.push(Reverse((next, id)));
+                    let next = at
+                        .checked_add(interval)
+                        .filter(|&t| t > now)
+                        .or_else(|| now.checked_add(interval));
+                    if let Some(next) = next {
+                        self.heap.push(Reverse((next, id)));
+                    } else {
+                        self.timers.remove(&id);
+                    }
                 }
                 None => {
                     self.timers.remove(&id);

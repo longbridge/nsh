@@ -52,6 +52,7 @@ import BaseResizable from "./base-resizable";
 import BaseRichEditorContentSize from "./base-rich-editor-content-size";
 import BaseRichEditorScroll from "./base-rich-editor-scroll";
 import BaseRichEditorExtensions from "./base-rich-editor-extensions";
+import BaseRichEditorSearch from "./base-rich-editor-search";
 import BaseRichEditorAccessory from "./base-rich-editor-accessory";
 import BaseRichEditorComposition from "./base-rich-editor-composition";
 import BaseRichEditorCorrections from "./base-rich-editor-corrections";
@@ -103,6 +104,7 @@ import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
+import BaseMenuPresentation from "./base-menu-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -150,6 +152,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-content-size": BaseRichEditorContentSize,
   "base-rich-editor-scroll": BaseRichEditorScroll,
   "base-rich-editor-extensions": BaseRichEditorExtensions,
+  "base-rich-editor-search": BaseRichEditorSearch,
   "base-rich-editor-composition": BaseRichEditorComposition,
   "base-rich-editor-accessory": BaseRichEditorAccessory,
   "base-rich-editor-corrections": BaseRichEditorCorrections,
@@ -204,6 +207,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-set-theme": BaseSetTheme,
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
+  "base-menu-presentation": BaseMenuPresentation,
 };
 const shown = signal("");
 

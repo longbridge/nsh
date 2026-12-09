@@ -374,10 +374,11 @@ pub(crate) fn created(surface: &Surface, view: &NshView) {
 
 /// The view's props changed.
 pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
+    // Read before borrowing the state mutably: `id()` borrows it too.
+    let id = view.id();
     let test_id = {
         let mut s = view.state_mut();
         let s = &mut *s;
-        let id = view.id();
         let mut rel = surface.relations.borrow_mut();
         let controls = &s.props.accessibility.controls;
         if s.access.controls != *controls {
@@ -1010,7 +1011,7 @@ fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Gtk {
         Role::Text => Gtk::Label,
         Role::Adjustable => Gtk::Slider,
         Role::Header => Gtk::Heading,
-        Role::Summary => Gtk::Status,
+        Role::Summary | Role::Status => Gtk::Status,
         Role::Alert => Gtk::Alert,
         Role::Checkbox => Gtk::Checkbox,
         Role::Combobox => Gtk::ComboBox,
@@ -2947,6 +2948,7 @@ mod tests {
             (Role::Tablist, Gtk::TabList),
             (Role::Search, Gtk::SearchBox),
             (Role::Textbox, Gtk::TextBox),
+            (Role::Status, Gtk::Status),
             (Role::Progressbar, Gtk::ProgressBar),
             (Role::List, Gtk::List),
             (Role::Listbox, Gtk::ListBox),

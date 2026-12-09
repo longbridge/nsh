@@ -96,8 +96,25 @@ type Rows = (u32, Option<Rc<[u64]>>);
 /// content reads, and the content's owner.
 type CellRows = Rc<RefCell<CellRowMap>>;
 
+/// The index, owner, and (for [`virtual_list::ListKeys::At`]) last hashed key
+/// of one live cell part of a view's list.
+struct CellRow {
+    index: crate::element::Signal<usize>,
+    owner: crate::element::Owner,
+    key: std::cell::Cell<Option<u64>>,
+}
+
 /// The index and owner of each part of a list's cells showing a row.
-type CellRowMap = FxHashMap<NodeId, (crate::element::Signal<usize>, crate::element::Owner)>;
+type CellRowMap = FxHashMap<NodeId, CellRow>;
+
+/// Up to this many rows, [`crate::element::List::key_at`] hashes every row
+/// into a full key slice for whole-list matching; larger lists match only
+/// their live cells against a local window around them.
+const INDEXED_FULL_LIMIT: u32 = 4096;
+
+/// Rows probed on each side of the live cells' span when matching a large
+/// [`crate::element::List::key_at`] list.
+const INDEXED_WINDOW_PAD: u32 = 256;
 
 /// A component's own list.
 struct VirtualListState {
@@ -111,6 +128,9 @@ struct VirtualListState {
     row: RowFn,
     count: u32,
     keys: Option<Rc<[u64]>>,
+    /// Per-index key hasher for [`crate::element::List::key_at`], kept so
+    /// newly bound cells record their current row's key on demand.
+    key_at: Option<virtual_list::KeyAtFn>,
     separator: Option<SeparatorFn>,
     /// The cells, by recycling slot.
     cells: Vec<NodeId>,
@@ -831,6 +851,21 @@ impl Expanded {
             children: Vec::new(),
         }
     }
+
+    /// Whether this expanded element is a bare view node with no children,
+    /// text, or ref (as every `RowPlaceholder` is).
+    pub(super) fn is_plain_placeholder(&self) -> bool {
+        self.part == Part::Node
+            && self.tag == Tag::View
+            && self.children.is_empty()
+            && self.text.is_none()
+            && self
+                .attrs
+                .rare
+                .as_ref()
+                .and_then(|r| r.element_ref.as_ref())
+                .is_none()
+    }
 }
 
 #[cfg(test)]
@@ -1301,6 +1336,10 @@ pub(super) struct Components {
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
     pub(super) position_work: std::cell::Cell<usize>,
+    /// Nodes a group's change looked at, and the readers it restyled
+    /// (`Core::restyle_group_readers`).
+    #[cfg(test)]
+    pub(super) group_work: std::cell::Cell<(usize, usize)>,
     /// Watched nodes looked at to tell which start and stop listening to
     /// touches or the pointer for the overlays (`Core::rewatch`).
     #[cfg(test)]
@@ -1469,12 +1508,13 @@ pub(super) struct Components {
     pub(super) presses: Vec<(NodeId, crate::PressEvent, AnswerSlot<bool>)>,
     /// Pointers to pass on inside elements as the next commit starts
     /// ([`crate::element::ElementRef::hover_at`]); `None`: it left.
-    pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>)>,
+    pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>)>,
     /// The web views' downloads ([`crate::webview::downloads`]): the
     /// sessions, their files and the platform's replies.
     pub(super) downloads: crate::webview::downloads::Downloads,
     /// The next id of a platform command answering a web view request
     /// (shared by the downloads' commands).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     next_webview_request: u64,
     /// The components' own lists, by node.
     virtual_lists: FxHashMap<NodeId, VirtualListState>,
@@ -1570,6 +1610,8 @@ impl Default for Components {
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
+            group_work: Default::default(),
+            #[cfg(test)]
             watch_work: Default::default(),
             #[cfg(test)]
             retag_work: Default::default(),
@@ -1641,6 +1683,7 @@ impl Default for Components {
             presses: Vec::new(),
             hovers: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
+            #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
             virtual_lists: FxHashMap::default(),
             list_counts: FxHashMap::default(),
@@ -2288,6 +2331,16 @@ impl<M: TextEngine> Core<M> {
     /// of (their timers, IO and background work run on it).
     pub fn set_task_runtime(&mut self, runtime: tokio::runtime::Handle) {
         self.components.executor.set_runtime(runtime);
+    }
+
+    /// Like [`Self::set_task_runtime`], deferring runtime creation until a
+    /// component task is first polled or a blocking task starts.
+    #[doc(hidden)]
+    pub fn set_task_runtime_lazy(
+        &mut self,
+        init: impl FnOnce() -> tokio::runtime::Handle + 'static,
+    ) {
+        self.components.executor.set_lazy_runtime(init);
     }
 
     /// When the components' soonest timer is due ([`crate::element::timer`]):
@@ -3329,7 +3382,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Node `id` goes: what the views' renders and the app's classes knew
     /// of it goes too.
-    fn forget_node_extras(&mut self, id: NodeId) {
+    pub(super) fn forget_node_extras(&mut self, id: NodeId) {
         if !self.components.renders.is_empty() {
             self.forget_render_place(id);
         }
@@ -3788,11 +3841,23 @@ impl<M: TextEngine> Core<M> {
                 let parent = self.list_component_owner(list);
                 let el = self.build_cell(parent, inst, build);
                 inst.row_index = made.take();
-                if let (Some(list), Some(index), Some(owner)) =
+                if let (Some(list), Some(index_sig), Some(owner)) =
                     (list, inst.row_index, inst.cell_owner)
                     && let Some(state) = self.components.virtual_lists.get(&list)
                 {
-                    state.rows.borrow_mut().insert(host, (index, owner));
+                    let key = state
+                        .key_at
+                        .as_ref()
+                        .filter(|_| index < state.count as usize)
+                        .map(|f| crate::element::untracked(|| f(index)));
+                    state.rows.borrow_mut().insert(
+                        host,
+                        CellRow {
+                            index: index_sig,
+                            owner,
+                            key: std::cell::Cell::new(key),
+                        },
+                    );
                 }
                 match el {
                     Ok(el) => el,
@@ -3821,6 +3886,7 @@ impl<M: TextEngine> Core<M> {
                         state.rows.clone(),
                         scope,
                         state.moves,
+                        state.key_at.clone(),
                     )
                 });
                 match state {
@@ -3835,7 +3901,7 @@ impl<M: TextEngine> Core<M> {
                         inst.row_index = None;
                         ElNode::empty_view()
                     }
-                    Some((count, row, separator, rows, scope, moves)) => {
+                    Some((count, row, separator, rows, scope, moves, key_at)) => {
                         let count_signal = Some(self.list_count(list, count));
                         let made = std::cell::Cell::new(None);
                         let build = || {
@@ -3862,8 +3928,19 @@ impl<M: TextEngine> Core<M> {
                         let parent = scope.unwrap_or_else(|| self.list_component_owner(Some(list)));
                         let el = self.build_cell(parent, inst, build);
                         inst.row_index = made.take();
-                        if let (Some(index), Some(owner)) = (inst.row_index, inst.cell_owner) {
-                            rows.borrow_mut().insert(host, (index, owner));
+                        if let (Some(index_sig), Some(owner)) = (inst.row_index, inst.cell_owner) {
+                            let key = key_at
+                                .as_ref()
+                                .filter(|_| index < count)
+                                .map(|f| crate::element::untracked(|| f(index)));
+                            rows.borrow_mut().insert(
+                                host,
+                                CellRow {
+                                    index: index_sig,
+                                    owner,
+                                    key: std::cell::Cell::new(key),
+                                },
+                            );
                         }
                         match el {
                             Ok(el) => el,
@@ -5573,7 +5650,7 @@ impl<M: TextEngine> Core<M> {
     /// content of the nested component hosted by `nested`: it leaves the
     /// component's children with no native removal (deleting a view
     /// detaches it, as a plain element's does).
-    fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
+    pub(super) fn forget_nested(&mut self, nested: NodeId, child: NodeId) {
         if self.components.slot_names.remove(&child).is_some() {
             self.unslot(child);
             return;
@@ -6585,6 +6662,7 @@ impl<M: TextEngine> Core<M> {
                 row: list.row.clone(),
                 count: 0,
                 keys: None,
+                key_at: None,
                 separator: None,
                 cells: Vec::new(),
                 rows: CellRows::default(),
@@ -6616,55 +6694,138 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let cells = state.rows.clone();
+        let key_at_state = match &list.keys {
+            Some(virtual_list::ListKeys::At(f)) => Some(f.clone()),
+            _ => None,
+        };
         let bound = matches!(list.count, Reactive::Bound(_)) || list.keys.is_some();
-        let (count, keys) = (list.count, list.keys);
-        let rows = move || (count.get(), keys.as_ref().map(|k| k()));
         let mut moves = None;
         let (count, keys) = if bound {
             let count_signal = self.list_count(id, 0);
             let patches = self.components.patches.clone();
             let first: Rc<RefCell<Option<Rows>>> = Rc::default();
             let slot = first.clone();
-            let last: RefCell<Option<Rc<[u64]>>> = RefCell::new(None);
-            let made = std::cell::Cell::new(false);
-            let memo = crate::element::computed(move || {
-                let (count, keys) = rows();
-                let from = last.borrow().clone();
-                let diff = match (&from, &keys) {
-                    (Some(old), Some(new)) => {
-                        ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new)
-                    }
-                    _ => None,
-                };
-                last.replace(keys.clone());
-                if made.replace(true) {
-                    move_rows(&cells, diff.as_deref(), count);
-                    count_signal.set(count as usize);
-                    patches.borrow_mut().push(super::views::Patch::Rows {
-                        list: id,
-                        binding: crate::element::Owner::current(),
-                        count,
-                        // The list's rows are the keys this memo read
-                        // last, unless another binding changed them.
-                        diff: from
-                            .filter(|_| keys.is_some())
-                            .map(|from| super::views::RowsDiff { from, diff }),
-                        keys,
-                    });
-                } else {
-                    count_signal.set(count as usize);
-                    *slot.borrow_mut() = Some((count, keys));
+            let memo = match list.keys {
+                Some(virtual_list::ListKeys::At(key_at)) => {
+                    let count_src = list.count;
+                    let last_count = std::cell::Cell::new(0u32);
+                    let last_keys: RefCell<Option<Rc<[u64]>>> = RefCell::new(None);
+                    let made = std::cell::Cell::new(false);
+                    crate::element::computed(move || {
+                        let count = count_src.get();
+                        // Read index 0 once tracked so reactive signals read
+                        // by `key_at` invalidate this memo even when `count`
+                        // is static (e.g. sorting a fixed-length list).
+                        let first_key = (count > 0).then(|| key_at(0));
+                        let collect_keys = |n: u32, first_key: Option<u64>| -> Rc<[u64]> {
+                            crate::element::untracked(|| {
+                                (0..n)
+                                    .map(|i| {
+                                        if i == 0
+                                            && let Some(k) = first_key
+                                        {
+                                            return k;
+                                        }
+                                        key_at(i as usize)
+                                    })
+                                    .collect()
+                            })
+                        };
+                        if !made.replace(true) {
+                            last_count.set(count);
+                            let keys = (count <= INDEXED_FULL_LIMIT)
+                                .then(|| collect_keys(count, first_key));
+                            last_keys.replace(keys.clone());
+                            count_signal.set(count as usize);
+                            *slot.borrow_mut() = Some((count, keys));
+                            return;
+                        }
+                        let old_count = last_count.replace(count);
+                        let from = last_keys.borrow().clone();
+                        let (new_keys, rows_diff) = if old_count <= INDEXED_FULL_LIMIT
+                            && count <= INDEXED_FULL_LIMIT
+                            && let Some(old) = from
+                        {
+                            let new = collect_keys(count, first_key);
+                            let diff = ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new);
+                            (
+                                Some(new),
+                                Some(super::views::RowsDiff {
+                                    from: Some(old),
+                                    diff,
+                                }),
+                            )
+                        } else {
+                            let diff =
+                                diff_indexed_live(&cells, old_count, count, first_key, &key_at);
+                            let new = (count <= INDEXED_FULL_LIMIT)
+                                .then(|| collect_keys(count, first_key));
+                            (new, Some(super::views::RowsDiff { from: None, diff }))
+                        };
+                        last_keys.replace(new_keys.clone());
+                        let diff_ref = rows_diff.as_ref().and_then(|d| d.diff.as_deref());
+                        move_rows(&cells, diff_ref, count, Some(&key_at));
+                        count_signal.set(count as usize);
+                        patches.borrow_mut().push(super::views::Patch::Rows {
+                            list: id,
+                            binding: crate::element::Owner::current(),
+                            count,
+                            diff: rows_diff,
+                            keys: new_keys,
+                        });
+                    })
                 }
-            });
+                keys_kind => {
+                    let count_src = list.count;
+                    let keys_fn = match keys_kind {
+                        Some(virtual_list::ListKeys::All(f)) => Some(f),
+                        _ => None,
+                    };
+                    let last: RefCell<Option<Rc<[u64]>>> = RefCell::new(None);
+                    let made = std::cell::Cell::new(false);
+                    crate::element::computed(move || {
+                        let (count, keys) = (count_src.get(), keys_fn.as_ref().map(|k| k()));
+                        let from = last.borrow().clone();
+                        let diff = match (&from, &keys) {
+                            (Some(old), Some(new)) => {
+                                ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new)
+                            }
+                            _ => None,
+                        };
+                        last.replace(keys.clone());
+                        if made.replace(true) {
+                            move_rows(&cells, diff.as_deref(), count, None);
+                            count_signal.set(count as usize);
+                            patches.borrow_mut().push(super::views::Patch::Rows {
+                                list: id,
+                                binding: crate::element::Owner::current(),
+                                count,
+                                // The list's rows are the keys this memo read
+                                // last, unless another binding changed them.
+                                diff: from.filter(|_| keys.is_some()).map(|from| {
+                                    super::views::RowsDiff {
+                                        from: Some(from),
+                                        diff,
+                                    }
+                                }),
+                                keys,
+                            });
+                        } else {
+                            count_signal.set(count as usize);
+                            *slot.borrow_mut() = Some((count, keys));
+                        }
+                    })
+                }
+            };
             moves = Some(memo.node());
             first.take().expect("a memo runs when it is made")
         } else {
-            let (count, keys) = crate::element::untracked(rows);
+            let count = crate::element::untracked(|| list.count.get());
             // What the cells of a view (or a view's wrappers) read.
             {
                 self.list_count(id, count as usize).set(count as usize);
             }
-            (count, keys)
+            (count, None)
         };
         self.send_list_rows(id, before.as_ref(), count, keys.as_ref(), None);
         if before.is_none()
@@ -6676,6 +6837,7 @@ impl<M: TextEngine> Core<M> {
         state.row = list.row;
         state.count = count;
         state.keys = keys;
+        state.key_at = key_at_state;
         state.moves = moves;
         state.separator = list.separator;
         state.min_view = list.min_view_time;
@@ -6692,18 +6854,24 @@ impl<M: TextEngine> Core<M> {
         keys: Option<&Rc<[u64]>>,
         made: Option<super::views::RowsDiff>,
     ) {
-        if let (Some((_, Some(old))), Some(new)) = (before, keys) {
-            // A diff the binding made from these same keys is the one to send.
-            let diff = match made {
-                Some(made) if Rc::ptr_eq(&made.from, old) => made.diff,
-                _ => ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new),
-            };
-            if let Some(diff) = diff {
-                let _ = self.apply_op(Op::SetProp {
-                    id,
-                    prop: Prop::ListDiff(diff),
-                });
-            }
+        let diff = match made {
+            Some(super::views::RowsDiff { from: None, diff }) => diff,
+            made => match (before, keys) {
+                (Some((_, Some(old))), Some(new)) => match made {
+                    Some(super::views::RowsDiff {
+                        from: Some(from),
+                        diff,
+                    }) if Rc::ptr_eq(&from, old) => diff,
+                    _ => ListDiff::of_keys(old.clone(), new.clone()).map(Rc::new),
+                },
+                _ => None,
+            },
+        };
+        if let Some(diff) = diff {
+            let _ = self.apply_op(Op::SetProp {
+                id,
+                prop: Prop::ListDiff(diff),
+            });
         }
         if before.map(|(count, _)| *count) != Some(count) {
             let _ = self.apply_op(Op::SetProp {
@@ -6811,6 +6979,9 @@ impl<M: TextEngine> Core<M> {
         let cell = match state.cells.get(slot).copied().filter(|&c| c != 0) {
             Some(cell) => {
                 let content = state.contents.get(slot).copied().filter(|&c| c != 0);
+                let count = state.count as usize;
+                let key_at = state.key_at.clone();
+                let rows = state.rows.clone();
                 for part in [Some(cell), content].into_iter().flatten() {
                     if let Some(inst) = self.components.instances.get_mut(&part) {
                         match &mut inst.inner {
@@ -6824,6 +6995,14 @@ impl<M: TextEngine> Core<M> {
                             && inst.cell_owner.is_some_and(|o| o.is_live())
                         {
                             row.set(index);
+                            if let Some(key_at) = &key_at
+                                && index < count
+                                && let Some(cell_row) = rows.borrow().get(&part)
+                            {
+                                cell_row
+                                    .key
+                                    .set(Some(crate::element::untracked(|| key_at(index))));
+                            }
                             continue;
                         }
                     }
@@ -8119,7 +8298,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
-            Action::HoverAt(id, mouse) => self.components.hovers.push((id, mouse)),
+            Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
             Action::ImageInfo(uri, answer) => {
                 let id = self.components.next_image_info;
                 self.components.next_image_info += 1;
@@ -8425,16 +8604,35 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
             }
             Action::DownloadDecision {
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 node,
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 id,
+                #[cfg_attr(
+                    all(target_arch = "wasm32", feature = "webview-no-downloads"),
+                    allow(unused_variables)
+                )]
                 decision,
                 answer,
             } => {
-                let effects = self
-                    .components
-                    .downloads
-                    .decide(node, &id, decision, answer);
-                self.apply_download_effects(effects);
+                #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+                answer.borrow_mut().deliver(Err(
+                    "web view downloads are not supported on this platform".into(),
+                ));
+                #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+                {
+                    let effects = self
+                        .components
+                        .downloads
+                        .decide(node, &id, decision, answer);
+                    self.apply_download_effects(effects);
+                }
             }
             Action::PickScreenColor(answer) => {
                 if !self.components.environment.screen_color {
@@ -8485,6 +8683,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies what the downloads ask of the core
     /// ([`crate::webview::downloads::Effect`]).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn apply_download_effects(&mut self, effects: Vec<crate::webview::downloads::Effect>) {
         use crate::webview::downloads::Effect;
         for effect in effects {
@@ -8519,6 +8718,7 @@ impl<M: TextEngine> Core<M> {
 
     /// A request id no outstanding download command uses (downloads and
     /// the app's platform replies share one id space per core).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn alloc_webview_request(&mut self) -> u64 {
         loop {
             let id = self.components.next_webview_request;
@@ -8534,6 +8734,10 @@ impl<M: TextEngine> Core<M> {
     /// sessions (and their staging files) stay until the platform confirms
     /// its writer stopped, even though the node is gone: the reply or end
     /// still reaches the core, and only then is cleanup allowed.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn webview_released(&mut self, _id: NodeId) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn webview_released(&mut self, id: NodeId) {
         let effects = self.components.downloads.teardown(id);
         // The node still exists but this commit's command queue was already
@@ -8573,6 +8777,15 @@ impl<M: TextEngine> Core<M> {
     /// A platform's report of a download ([`EventKind::DownloadOffer`],
     /// `DownloadProgress`, `DownloadEnd`): consumed here, so it never
     /// reaches a listener or JS.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    fn download_event(&mut self, _id: NodeId, kind: EventKind, _payload: &EventPayload) -> bool {
+        matches!(
+            kind,
+            EventKind::DownloadOffer | EventKind::DownloadProgress | EventKind::DownloadEnd
+        )
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     fn download_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
         match kind {
             EventKind::DownloadOffer => {
@@ -8637,6 +8850,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Applies the downloads' file work and deadlines (once per commit).
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn poll_downloads(&mut self) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn poll_downloads(&mut self) {
         let effects = self.components.downloads.poll(crate::time::now());
         if !effects.is_empty() {
@@ -8650,6 +8867,10 @@ impl<M: TextEngine> Core<M> {
     /// they are cancelled ([`crate::webview::CancelReason::NoListener`]).
     /// The view stays mounted, and a listener removed and added back in the
     /// same turn changes nothing: only the mask the turn ended with counts.
+    #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+    pub(super) fn sync_download_listeners(&mut self) {}
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
     pub(super) fn sync_download_listeners(&mut self) {
         let nodes = self.components.downloads.unobserved_nodes(|node| {
             self.key(node).is_ok_and(|key| {
@@ -8665,7 +8886,14 @@ impl<M: TextEngine> Core<M> {
 
     /// When the downloads' next deadline is due (the engine wakes then).
     pub fn download_deadline(&self) -> Option<crate::time::Instant> {
-        self.components.downloads.deadline()
+        #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+        {
+            None
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+        {
+            self.components.downloads.deadline()
+        }
     }
 
     /// Native animations that ended: the components' resolve their
@@ -9309,7 +9537,7 @@ impl<M: TextEngine> Core<M> {
                 // resolves against.
                 if let Some(base) = entries.iter().find_map(|(k, v)| match v {
                     crate::PayloadValue::Str(s) if *k == crate::url_scheme::BASE => {
-                        url::Url::parse(s).ok()
+                        crate::url_host::ParsedUrl::parse(s).ok()
                     }
                     _ => None,
                 }) {
@@ -9389,6 +9617,11 @@ impl<M: TextEngine> Core<M> {
             // ([`crate::webview::WebViewRequest`]), on the node it was sent
             // to. A reply whose writer stopped is the only thing that
             // permits cleaning a staging file.
+            // `WebViewOperation` is currently download-only; narrow this if
+            // non-download web view operations are added later.
+            #[cfg(all(target_arch = "wasm32", feature = "webview-no-downloads"))]
+            EventKind::WebViewReply => true,
+            #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             EventKind::WebViewReply => {
                 let EventPayload::Json(reply) = payload else {
                     return false;
@@ -9821,10 +10054,158 @@ fn dispose_rows(rows: &std::rc::Weak<RefCell<CellRowMap>>) {
     let Some(rows) = rows.upgrade() else {
         return;
     };
-    let owners: Vec<_> = rows.borrow_mut().drain().map(|(_, (_, o))| o).collect();
+    let owners: Vec<_> = rows
+        .borrow_mut()
+        .drain()
+        .map(|(_, row)| row.owner)
+        .collect();
     for owner in owners {
         owner.dispose();
     }
+}
+
+/// Diffs a large [`crate::element::List::key_at`] list by matching only its
+/// live cells against a local window around them, avoiding cloning or hashing
+/// every row.
+fn diff_indexed_live(
+    cells: &CellRows,
+    old_count: u32,
+    new_count: u32,
+    first_key: Option<u64>,
+    key_at: &virtual_list::KeyAtFn,
+) -> Option<Rc<ListDiff>> {
+    if old_count == 0 && new_count == 0 {
+        return None;
+    }
+    if old_count == 0 {
+        return Some(Rc::new(ListDiff::splice(0, 0, 0, new_count)));
+    }
+    if new_count == 0 {
+        return Some(Rc::new(ListDiff::splice(old_count, 0, old_count, 0)));
+    }
+    let mut live: Vec<(u32, u64)> = cells
+        .borrow()
+        .values()
+        .filter(|row| row.owner.is_live())
+        .filter_map(|row| {
+            let idx = row.index.get_untracked() as u32;
+            (idx < old_count).then(|| Some((idx, row.key.get()?)))?
+        })
+        .collect();
+    live.sort_unstable_by_key(|&(idx, _)| idx);
+    live.dedup_by_key(|entry| entry.0);
+    if live.is_empty() {
+        return (old_count != new_count).then(|| {
+            let common = old_count.min(new_count);
+            Rc::new(ListDiff::splice(
+                old_count,
+                common,
+                old_count - common,
+                new_count - common,
+            ))
+        });
+    }
+    let key = |i: u32| -> u64 {
+        if i == 0
+            && let Some(k) = first_key
+        {
+            return k;
+        }
+        crate::element::untracked(|| key_at(i as usize))
+    };
+
+    // Fast path 1: every live row stayed at its exact index (e.g. tail append
+    // or truncate, or an update far outside the viewport).
+    if live.iter().all(|&(i, k)| i < new_count && key(i) == k) {
+        if old_count == new_count {
+            return None;
+        }
+        let common = old_count.min(new_count);
+        return Some(Rc::new(ListDiff::splice(
+            old_count,
+            common,
+            old_count - common,
+            new_count - common,
+        )));
+    }
+
+    // Fast path 2: every live row shifted uniformly by `new_count - old_count`
+    // (e.g. prepending or deleting rows above the viewport).
+    let delta = i64::from(new_count) - i64::from(old_count);
+    if delta != 0
+        && live.iter().all(|&(i, k)| {
+            let to = i64::from(i) + delta;
+            to >= 0 && (to as u32) < new_count && key(to as u32) == k
+        })
+    {
+        if live[0].0 == 0 && delta > 0 {
+            return Some(Rc::new(ListDiff::splice(old_count, 0, 0, delta as u32)));
+        }
+        let pairs = live
+            .iter()
+            .map(|&(i, _)| (i, (i64::from(i) + delta) as u32))
+            .collect();
+        return Some(Rc::new(ListDiff::from_sparse(old_count, new_count, pairs)));
+    }
+
+    // General path: probe a local window around the live cells' span (plus the
+    // shifted span when the length changed) and pair occurrences in order.
+    let (min_live, max_live) = (live[0].0, live[live.len() - 1].0);
+    let r1 = (
+        min_live.saturating_sub(INDEXED_WINDOW_PAD),
+        max_live
+            .saturating_add(INDEXED_WINDOW_PAD)
+            .saturating_add(1)
+            .min(new_count),
+    );
+    let mut ranges = Vec::with_capacity(2);
+    if r1.0 < r1.1 {
+        ranges.push(r1);
+    }
+    if delta != 0 {
+        let s_lo = (i64::from(min_live) + delta - i64::from(INDEXED_WINDOW_PAD))
+            .clamp(0, i64::from(new_count)) as u32;
+        let s_hi = (i64::from(max_live) + delta + i64::from(INDEXED_WINDOW_PAD) + 1)
+            .clamp(0, i64::from(new_count)) as u32;
+        if s_lo < s_hi {
+            ranges.push((s_lo, s_hi));
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+
+    let mut wanted: FxHashSet<u64> =
+        FxHashSet::with_capacity_and_hasher(live.len(), Default::default());
+    for &(_, k) in &live {
+        wanted.insert(k);
+    }
+    let mut new_by_key: FxHashMap<u64, std::collections::VecDeque<u32>> = FxHashMap::default();
+    for (lo, hi) in merged {
+        for j in lo..hi {
+            let k = key(j);
+            if wanted.contains(&k) {
+                new_by_key.entry(k).or_default().push_back(j);
+            }
+        }
+    }
+    let mut pairs = Vec::with_capacity(live.len());
+    for (old_i, old_k) in live {
+        if let Some(positions) = new_by_key.get_mut(&old_k)
+            && let Some(new_j) = positions.pop_front()
+        {
+            pairs.push((old_i, new_j));
+        }
+    }
+    Some(Rc::new(ListDiff::from_sparse(old_count, new_count, pairs)))
 }
 
 /// Moves the live cells of a view's list as its rows moved (`diff`, now
@@ -9834,11 +10215,16 @@ fn dispose_rows(rows: &std::rc::Weak<RefCell<CellRowMap>>) {
 /// disposed before its bindings could read there, so a row never shows in
 /// two cells (`ListState::adopt_orphans` in `core/list.rs`, by the same
 /// rule).
-fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
+fn move_rows(
+    cells: &CellRows,
+    diff: Option<&ListDiff>,
+    count: u32,
+    key_at: Option<&virtual_list::KeyAtFn>,
+) {
     let parts: Vec<_> = cells
         .borrow()
         .iter()
-        .map(|(&id, &(index, owner))| (id, index, owner))
+        .map(|(&id, row)| (id, row.index, row.owner))
         .collect();
     let mut gone = Vec::new();
     // The new index of each cell's row, `None` for a row that went.
@@ -9866,6 +10252,7 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
         .filter_map(|m| m.4)
         .collect();
     taken.sort_unstable();
+    let mut kept_indices: Vec<(NodeId, usize)> = Vec::new();
     for (id, index, owner, i, to) in moves {
         if !owner.is_live() {
             gone.push(id);
@@ -9878,7 +10265,12 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
             None => Some(i).filter(|i| taken.binary_search(i).is_err()),
         };
         match to {
-            Some(to) if to < count as usize => index.set(to),
+            Some(to) if to < count as usize => {
+                index.set(to);
+                if key_at.is_some() {
+                    kept_indices.push((id, to));
+                }
+            }
             _ => {
                 owner.dispose();
                 gone.push(id);
@@ -9888,6 +10280,13 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
     let mut cells = cells.borrow_mut();
     for id in gone {
         cells.remove(&id);
+    }
+    if let Some(key_at) = key_at {
+        for (id, to) in kept_indices {
+            if let Some(row) = cells.get(&id) {
+                row.key.set(Some(crate::element::untracked(|| key_at(to))));
+            }
+        }
     }
 }
 
@@ -9920,6 +10319,7 @@ fn pixels(n: f64) -> crate::geometry::DevicePixels {
 
 /// Whether `url` names content of the page itself (`data:`, `blob:`), which
 /// a download takes from the page rather than from a host.
+#[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
 fn page_content(url: &str) -> bool {
     let scheme = url.split(':').next().unwrap_or_default();
     url.contains(':')

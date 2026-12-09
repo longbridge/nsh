@@ -29,6 +29,8 @@ mod input;
 pub(crate) struct Out {
     pub(crate) s: String,
     first: bool,
+    /// The classes this batch releases, `,"name"` each (`Out::finish`).
+    released: String,
 }
 
 impl Out {
@@ -36,6 +38,7 @@ impl Out {
         Out {
             s: String::from("["),
             first: true,
+            released: String::new(),
         }
     }
 
@@ -92,6 +95,14 @@ impl Out {
     }
 
     pub(crate) fn finish(mut self) -> String {
+        CLASSES.with(|c| c.borrow_mut().release_unused(&mut self.released));
+        if !self.released.is_empty() {
+            // Last: the batch's items no longer use them.
+            let released = std::mem::take(&mut self.released);
+            self.item("uncss");
+            self.s.push_str(&released);
+            self.end();
+        }
         self.s.push(']');
         self.s
     }
@@ -111,13 +122,164 @@ impl Out {
 /// text every frame) must not grow the stylesheet by a rule a frame.
 const OWN_RULES_AFTER: u8 = 16;
 
-/// The style classes defined in the page.
+/// Shared classes no view uses that stay defined (a view that takes one
+/// again costs nothing) until they outnumber the used ones and this many.
+const KEEP_UNUSED: usize = 256;
+
+/// The style classes defined in the page, and which of them each view uses.
 #[derive(Default)]
 struct Classes {
-    /// Class key -> a second hash of its text, which tells a collision.
-    defined: FxHashMap<u32, u64>,
-    /// How many classes each view defined (by node id).
-    count: Vec<u8>,
+    shared: SharedClasses,
+    /// What each view's styles use, by node id, until it is deleted. A map,
+    /// not a `Vec` by id: the engine never reuses an id, so a `Vec` would
+    /// grow with every view the page ever had.
+    views: FxHashMap<u32, ViewClasses>,
+}
+
+/// Forgets every class: the app stopped, and `nsh.js` releases what this
+/// engine defined (`releaseClasses`), so the next app defines what it uses.
+pub(crate) fn forget_classes() {
+    CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+}
+
+/// The shared classes defined in the page.
+#[derive(Default)]
+struct SharedClasses {
+    /// Class key -> its definition.
+    defined: FxHashMap<u32, Defined>,
+    /// How many of `defined` no view part uses.
+    unused: usize,
+}
+
+struct Defined {
+    /// A second hash of its text, which tells a collision.
+    hash: u64,
+    /// How many view parts use it.
+    users: u32,
+}
+
+/// The classes of a view's styles.
+#[derive(Default)]
+struct ViewClasses {
+    /// How many classes it defined.
+    defined: u8,
+    /// The parts that have a rule of their own (`Part::own_bit`); those of
+    /// its text styles are below `own_texts`.
+    own: u8,
+    own_texts: usize,
+    /// The shared class of each part.
+    view: Option<u32>,
+    border: Option<u32>,
+    selection: Option<u32>,
+    field: Option<u32>,
+    texts: Vec<Option<u32>>,
+}
+
+impl ViewClasses {
+    fn slot(&mut self, part: Part) -> &mut Option<u32> {
+        match part {
+            Part::View => &mut self.view,
+            Part::Border => &mut self.border,
+            Part::Selection => &mut self.selection,
+            Part::Field => &mut self.field,
+            Part::Text(i) => {
+                if self.texts.len() <= i {
+                    self.texts.resize(i + 1, None);
+                }
+                &mut self.texts[i]
+            }
+        }
+    }
+
+    fn own_rule(&mut self, part: Part) {
+        match part {
+            Part::Text(i) => self.own_texts = self.own_texts.max(i + 1),
+            _ => self.own |= part.own_bit(),
+        }
+    }
+}
+
+impl SharedClasses {
+    /// A view part takes class `key`.
+    fn take(&mut self, key: u32) {
+        if let Some(d) = self.defined.get_mut(&key) {
+            if d.users == 0 {
+                self.unused -= 1;
+            }
+            d.users += 1;
+        }
+    }
+
+    /// A view part leaves class `key`.
+    fn leave(&mut self, key: u32) {
+        if let Some(d) = self.defined.get_mut(&key) {
+            d.users -= 1;
+            if d.users == 0 {
+                self.unused += 1;
+            }
+        }
+    }
+}
+
+impl Classes {
+    /// Part `part` of view `id` now has `class`.
+    fn set(&mut self, id: u32, part: Part, class: Class) {
+        let view = match class {
+            // A view that never had a class gets no entry.
+            Class::None => match self.views.get_mut(&id) {
+                Some(view) => view,
+                None => return,
+            },
+            _ => self.views.entry(id).or_default(),
+        };
+        let key = match class {
+            Class::Shared(key) => Some(key),
+            Class::Own(..) => {
+                view.own_rule(part);
+                None
+            }
+            Class::None => None,
+        };
+        let old = std::mem::replace(view.slot(part), key);
+        if old != key {
+            if let Some(key) = key {
+                self.shared.take(key);
+            }
+            if let Some(old) = old {
+                self.shared.leave(old);
+            }
+        }
+    }
+
+    /// View `id`'s text has `n` styles: those after are gone.
+    fn end_texts(&mut self, id: u32, n: usize) {
+        let Some(view) = self.views.get_mut(&id) else {
+            return;
+        };
+        if view.texts.len() > n {
+            for key in view.texts.drain(n..).flatten() {
+                self.shared.leave(key);
+            }
+        }
+    }
+
+    /// Releases the shared classes no view uses, as `,"name"` each, once
+    /// they outnumber the used ones and [`KEEP_UNUSED`].
+    fn release_unused(&mut self, out: &mut String) {
+        let shared = &mut self.shared;
+        let used = shared.defined.len() - shared.unused;
+        if shared.unused <= KEEP_UNUSED.max(used) {
+            return;
+        }
+        shared.defined.retain(|&key, d| {
+            if d.users == 0 {
+                out.push(',');
+                push_class_name(out, Class::Shared(key));
+            }
+            d.users > 0
+        });
+        shared.unused = 0;
+    }
 }
 
 thread_local! {
@@ -167,56 +329,72 @@ enum Part {
     Field,
 }
 
+impl Part {
+    /// Its bit in `ViewClasses::own` (none for text styles, which count).
+    fn own_bit(self) -> u8 {
+        match self {
+            Part::View => 1,
+            Part::Border => 2,
+            Part::Selection => 4,
+            Part::Field => 8,
+            Part::Text(_) => 0,
+        }
+    }
+}
+
 impl Out {
     /// The class of `css`, style `part` of view `id`, defining it first
     /// when the page does not have it.
     fn class(&mut self, id: u32, part: Part, css: &str) -> Class {
         if css.is_empty() {
-            return Class::None;
+            return self.no_class(id, part);
         }
         let key = class_key(css);
         let hash = text_hash(css);
-        // `Some(new)`: shared; `None`: the view's own rule.
-        let shared = CLASSES.with(|c| {
+        // `Some(new)`: shared, `new` when the page does not have it yet;
+        // `None`: the view's own rule.
+        let (class, new) = CLASSES.with(|c| {
             let mut c = c.borrow_mut();
-            match c.defined.get(&key) {
-                Some(&h) if h == hash => return Some(false),
+            let c = &mut *c;
+            let new = match c.shared.defined.get(&key) {
+                Some(d) if d.hash == hash => Some(false),
                 // Another text has this name.
-                Some(_) => return None,
-                None => {}
-            }
-            let i = id as usize;
-            if c.count.len() <= i {
-                c.count.resize(i + 1, 0);
-            }
-            if c.count[i] >= OWN_RULES_AFTER {
-                return None;
-            }
-            c.count[i] += 1;
-            c.defined.insert(key, hash);
-            Some(true)
+                Some(_) => None,
+                None => {
+                    let view = c.views.entry(id).or_default();
+                    if view.defined >= OWN_RULES_AFTER {
+                        None
+                    } else {
+                        view.defined += 1;
+                        // Unused until `set` gives it its first user.
+                        c.shared.defined.insert(key, Defined { hash, users: 0 });
+                        c.shared.unused += 1;
+                        Some(true)
+                    }
+                }
+            };
+            let class = match new {
+                Some(_) => Class::Shared(key),
+                None => Class::Own(id, part),
+            };
+            c.set(id, part, class);
+            (class, new)
         });
-        let class = match shared {
-            Some(_) => Class::Shared(key),
-            None => Class::Own(id, part),
-        };
-        if shared != Some(false) {
+        if new != Some(false) {
             self.item("css");
             self.class_arg(class).str(css).end();
         }
         class
     }
 
+    /// Part `part` of view `id` has no CSS (it has no class).
+    fn no_class(&mut self, id: u32, part: Part) -> Class {
+        CLASSES.with(|c| c.borrow_mut().set(id, part, Class::None));
+        Class::None
+    }
+
     fn push_class(&mut self, class: Class) {
-        let _ = match class {
-            Class::None => write!(self.s, "null"),
-            Class::Shared(key) => write!(self.s, "\"nsh-{key:08x}\""),
-            Class::Own(id, Part::View) => write!(self.s, "\"i{id}\""),
-            Class::Own(id, Part::Border) => write!(self.s, "\"i{id}b\""),
-            Class::Own(id, Part::Text(i)) => write!(self.s, "\"i{id}t{i}\""),
-            Class::Own(id, Part::Selection) => write!(self.s, "\"i{id}s\""),
-            Class::Own(id, Part::Field) => write!(self.s, "\"i{id}f\""),
-        };
+        push_class_name(&mut self.s, class);
     }
 
     /// Appends a class (after [`Out::class`]).
@@ -227,13 +405,50 @@ impl Out {
     }
 }
 
-/// A view was deleted: its id's next view starts afresh.
-fn forget_view(id: u32) {
-    CLASSES.with(|c| {
-        if let Some(n) = c.borrow_mut().count.get_mut(id as usize) {
-            *n = 0;
+/// `class`'s name as JSON (null for none).
+fn push_class_name(out: &mut String, class: Class) {
+    let _ = match class {
+        Class::None => write!(out, "null"),
+        Class::Shared(key) => write!(out, "\"nsh-{key:08x}\""),
+        Class::Own(id, Part::View) => write!(out, "\"i{id}\""),
+        Class::Own(id, Part::Border) => write!(out, "\"i{id}b\""),
+        Class::Own(id, Part::Text(i)) => write!(out, "\"i{id}t{i}\""),
+        Class::Own(id, Part::Selection) => write!(out, "\"i{id}s\""),
+        Class::Own(id, Part::Field) => write!(out, "\"i{id}f\""),
+    };
+}
+
+impl Out {
+    /// View `id` was deleted: the classes it used are released, its own
+    /// rules in this batch (no other view has them), shared ones once
+    /// unused ones are many (`Classes::release_unused`).
+    fn forget_view(&mut self, id: u32) {
+        let Some(view) = CLASSES.with(|c| {
+            let mut c = c.borrow_mut();
+            let view = c.views.remove(&id)?;
+            for key in [view.view, view.border, view.selection, view.field]
+                .into_iter()
+                .chain(view.texts.iter().copied())
+                .flatten()
+            {
+                c.shared.leave(key);
+            }
+            Some(view)
+        }) else {
+            return;
+        };
+        let out = &mut self.released;
+        for part in [Part::View, Part::Border, Part::Selection, Part::Field] {
+            if view.own & part.own_bit() != 0 {
+                out.push(',');
+                push_class_name(out, Class::Own(id, part));
+            }
         }
-    });
+        for i in 0..view.own_texts {
+            out.push(',');
+            push_class_name(out, Class::Own(id, Part::Text(i)));
+        }
+    }
 }
 
 /// `events` as the names of their props: `["onPress", ...]`.
@@ -407,16 +622,19 @@ fn degrees(a: Radians) -> f32 {
 fn filters(list: &[Filter]) -> String {
     let mut out = String::new();
     for f in list {
+        if !out.is_empty() {
+            out.push(' ');
+        }
         let _ = match *f {
-            Filter::Blur(v) => write!(out, "blur({}px) ", v.0),
-            Filter::Brightness(v) => write!(out, "brightness({v}) "),
-            Filter::Contrast(v) => write!(out, "contrast({v}) "),
-            Filter::Grayscale(v) => write!(out, "grayscale({v}) "),
-            Filter::HueRotate(v) => write!(out, "hue-rotate({}deg) ", degrees(v)),
-            Filter::Invert(v) => write!(out, "invert({v}) "),
-            Filter::Opacity(v) => write!(out, "opacity({v}) "),
-            Filter::Saturate(v) => write!(out, "saturate({v}) "),
-            Filter::Sepia(v) => write!(out, "sepia({v}) "),
+            Filter::Blur(v) => write!(out, "blur({}px)", v.0),
+            Filter::Brightness(v) => write!(out, "brightness({v})"),
+            Filter::Contrast(v) => write!(out, "contrast({v})"),
+            Filter::Grayscale(v) => write!(out, "grayscale({v})"),
+            Filter::HueRotate(v) => write!(out, "hue-rotate({}deg)", degrees(v)),
+            Filter::Invert(v) => write!(out, "invert({v})"),
+            Filter::Opacity(v) => write!(out, "opacity({v})"),
+            Filter::Saturate(v) => write!(out, "saturate({v})"),
+            Filter::Sepia(v) => write!(out, "sepia({v})"),
             Filter::DropShadow {
                 offset_x,
                 offset_y,
@@ -424,7 +642,7 @@ fn filters(list: &[Filter]) -> String {
                 color,
             } => write!(
                 out,
-                "drop-shadow({}px {}px {}px {}) ",
+                "drop-shadow({}px {}px {}px {})",
                 offset_x.0,
                 offset_y.0,
                 blur.0,
@@ -1143,7 +1361,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
-            forget_view(*id);
+            out.forget_view(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {
@@ -1160,7 +1378,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             let class = out.class(*id, Part::View, &css);
             let border = match &border {
                 Some(border) => out.class(*id, Part::Border, border),
-                None => Class::None,
+                None => out.no_class(*id, Part::Border),
             };
             out.item("s").num(*id).class_arg(class).class_arg(border);
             match style.tint_color {
@@ -1211,13 +1429,14 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     })
                     .collect()
             });
+            CLASSES.with(|c| c.borrow_mut().end_texts(*id, classes.len()));
             let selection = match text.selection_color {
                 Some(c) => out.class(
                     *id,
                     Part::Selection,
                     &format!("--nsh-selection:{};", css_color(c)),
                 ),
-                None => Class::None,
+                None => out.no_class(*id, Part::Selection),
             };
             out.item("t")
                 .num(*id)
@@ -1772,7 +1991,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 _ => {}
             }
         }
-        Command::Audio(command) => encode_audio(out, id, command),
+        Command::Audio(command) => crate::encode_audio_command(out, id, command),
         Command::OpenUrl { id: request, url } => out
             .item("cmd")
             .num(id)
@@ -1962,7 +2181,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
 /// An audio command as `audio*` / `player*` items for `nsh.js` (durations in
 /// seconds). `Load`'s bytes cross as base64: only `data:` sources have
 /// them, and every other source is fetched by the page (`LoadUrl`).
-fn encode_audio(out: &mut Out, id: u32, command: &nsh_core::audio::AudioCommand) {
+pub(crate) fn encode_audio(out: &mut Out, id: u32, command: &nsh_core::audio::AudioCommand) {
     use nsh_core::audio::AudioCommand as A;
     let cmd = |out: &mut Out, name: &str| {
         out.item("cmd").num(id).str(name);
@@ -2203,6 +2422,29 @@ mod tests {
         assert!(css.contains("transition-property:filter;"), "{css}");
     }
 
+    #[test]
+    fn filters_are_spaced_apart() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "filter",
+                nsh_core::StyleValue::Str("grayscale(0.5) blur(2px)"),
+            )
+            .unwrap();
+        style
+            .set(
+                "backdropFilter",
+                nsh_core::StyleValue::Str("blur(8px) saturate(1.5)"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("filter:grayscale(0.5) blur(2px);"), "{css}");
+        assert!(
+            css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
+            "{css}"
+        );
+    }
+
     fn commands(id: u32, command: DesktopCommand) -> String {
         let mut out = Out::new();
         encode_command(&mut out, id, &Command::Desktop(Box::new(command)));
@@ -2403,5 +2645,177 @@ mod tests {
             .find(|it| it[0] == "s")
             .unwrap();
         assert!(s_op[5].is_null());
+    }
+
+    /// A view style with background `rgb`.
+    fn colored(id: u32, rgb: (u8, u8, u8)) -> MountItem {
+        let mut style = ViewStyle::default();
+        style.background_color = Color::rgba(rgb.0, rgb.1, rgb.2, 255);
+        MountItem::ViewStyle {
+            id,
+            style: Box::new(style),
+        }
+    }
+
+    /// The rules the page holds after each batch, as `nsh.js` keeps them:
+    /// `css` defines (or replaces) one, `uncss` releases them.
+    #[derive(Default)]
+    struct Page {
+        rules: std::collections::HashSet<String>,
+        /// How many `css` items came.
+        defined: usize,
+        released: Vec<String>,
+    }
+
+    impl Page {
+        fn apply(&mut self, out: Out) -> Vec<serde_json::Value> {
+            let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+            let items = batch.as_array().unwrap().clone();
+            for (i, item) in items.iter().enumerate() {
+                let name = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+                match item[0].as_str().unwrap() {
+                    "css" => {
+                        self.defined += 1;
+                        self.rules.insert(name(&item[1]));
+                    }
+                    "uncss" => {
+                        assert_eq!(i, items.len() - 1, "released after the items");
+                        for v in &item.as_array().unwrap()[1..] {
+                            self.rules.remove(&name(v));
+                            self.released.push(name(v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            items
+        }
+    }
+
+    #[test]
+    fn deleted_views_leave_the_sheet_bounded() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        const VIEWS: u32 = 20;
+        const STYLES: u8 = 20;
+        let mut page = Page::default();
+        let mut next = 1_001;
+        for round in 0..40u8 {
+            let ids: Vec<u32> = (0..VIEWS)
+                .map(|_| {
+                    next += 2;
+                    next
+                })
+                .collect();
+            // Each view goes through 20 colors no view had before (a value
+            // animated from JS): 16 shared classes, then its own rule.
+            let mut out = Out::new();
+            for (n, &id) in ids.iter().enumerate() {
+                for step in 0..STYLES {
+                    encode(&mut out, &colored(id, (round, n as u8, step)));
+                }
+            }
+            let items = page.apply(out);
+            let classes: Vec<_> = items
+                .iter()
+                .filter(|it| it[0] == "s")
+                .map(|it| it[2].as_str().unwrap().to_owned())
+                .collect();
+            for (i, class) in classes.iter().enumerate() {
+                let (id, step) = (ids[i / STYLES as usize], (i % STYLES as usize) as u8);
+                if step < OWN_RULES_AFTER {
+                    assert!(class.starts_with("nsh-"), "{class}");
+                } else {
+                    assert_eq!(class, &format!("i{id}"));
+                }
+            }
+            let mut out = Out::new();
+            for &id in &ids {
+                encode(&mut out, &MountItem::Delete { id });
+            }
+            page.apply(out);
+            // Without releases the sheet grows by 17 rules a view a round.
+            assert!(
+                page.rules.len() <= KEEP_UNUSED + (VIEWS as usize) * 17,
+                "round {round}: {} rules",
+                page.rules.len()
+            );
+        }
+        // Every style is defined: 16 shared classes, then the view's own
+        // rule four times.
+        assert_eq!(page.defined, 40 * 20 * 20);
+        CLASSES.with(|c| {
+            let c = c.borrow();
+            assert!(c.views.is_empty());
+            assert!(c.shared.defined.len() <= KEEP_UNUSED);
+            assert_eq!(c.shared.unused, c.shared.defined.len());
+        });
+        // A view's own rule is released once, with the view.
+        for id in (1_003..next).step_by(2) {
+            let own = format!("i{id}");
+            assert_eq!(page.released.iter().filter(|n| **n == own).count(), 1);
+        }
+    }
+
+    #[test]
+    fn classes_live_views_use_stay_defined() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        let mut page = Page::default();
+        // A view that keeps a class, and one that goes back and forth
+        // between two (a hover), while views come and go around them.
+        let (kept, toggled) = (3, 5);
+        // The classes the views use at the end of every batch.
+        let mut out = Out::new();
+        encode(&mut out, &colored(kept, (1, 2, 3)));
+        encode(&mut out, &colored(toggled, (7, 8, 9)));
+        page.apply(out);
+        let first = page.defined;
+        let live = page.rules.iter().cloned().collect::<Vec<_>>();
+        let mut next = 101;
+        for round in 0..60u8 {
+            let mut out = Out::new();
+            encode(&mut out, &colored(toggled, (4, 5, 6)));
+            encode(&mut out, &colored(toggled, (7, 8, 9)));
+            for i in 0..10u8 {
+                next += 2;
+                encode(&mut out, &colored(next, (round, i, 200)));
+                encode(&mut out, &MountItem::Delete { id: next });
+            }
+            page.apply(out);
+        }
+        // The toggle's other class is defined once, and is unused at the
+        // end of each batch: a release of the unused classes (once more
+        // than `KEEP_UNUSED` gathered) may take it, and it is defined once
+        // more after each such release, never on every toggle.
+        let releases = 60 * 10 / KEEP_UNUSED;
+        let toggle = page.defined - first - 60 * 10;
+        assert!(
+            (1..=1 + releases).contains(&toggle),
+            "the toggle defined {toggle} classes"
+        );
+        // What the views use at the end of a batch is never released.
+        for name in &live {
+            assert!(page.rules.contains(name), "{name} was released");
+            assert!(!page.released.contains(name));
+        }
+        assert!(page.released.len() >= 60 * 10 - KEEP_UNUSED);
+    }
+
+    #[test]
+    fn the_next_app_defines_the_classes_it_uses() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        let mut page = Page::default();
+        let mut out = Out::new();
+        encode(&mut out, &colored(3, (1, 2, 3)));
+        page.apply(out);
+        let first = page.defined;
+        // The app stops without deleting its views (`nsh.js` releases
+        // what the engine defined); the next has a view with the same id
+        // and style.
+        forget_classes();
+        CLASSES.with(|c| assert!(c.borrow().views.is_empty()));
+        let mut out = Out::new();
+        encode(&mut out, &colored(3, (1, 2, 3)));
+        page.apply(out);
+        assert_eq!(page.defined, 2 * first, "the class is defined again");
     }
 }

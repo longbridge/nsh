@@ -862,7 +862,7 @@ pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     let unambiguous = !uri.contains('\\') && !uri.bytes().any(|b| b.is_ascii_control());
     if scheme_of(uri).is_none() && uri.starts_with("//") && unambiguous {
         let resolved = base
-            .and_then(|base| url::Url::parse(base).ok())
+            .and_then(|base| crate::url_host::ParsedUrl::parse(base).ok())
             .and_then(|base| base.join(uri).ok());
         return match resolved {
             Some(url) => grant_advice(url.as_str(), "network"),
@@ -1004,7 +1004,7 @@ fn path_as_sent(path: &str) -> Option<String> {
     if dots {
         return None;
     }
-    let url = url::Url::parse(&format!("http://h{path}")).ok()?;
+    let url = crate::url_host::ParsedUrl::parse(&format!("http://h{path}")).ok()?;
     Some(url.path().to_owned())
 }
 
@@ -2434,9 +2434,8 @@ impl Access {
         }
         match read_url(url) {
             // A URL WHATWG's parser cannot read is none the loaders load.
-            Ok(parts) => {
-                url::Url::parse(url).is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg))
-            }
+            Ok(parts) => crate::url_host::ParsedUrl::parse(url)
+                .is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg)),
             // Whatever host a parser reads, a grant of every host covers it.
             Err(Unread::Ambiguous(scheme)) => {
                 self.each(|c| c.allows_http_anywhere(method, &scheme))
@@ -2449,7 +2448,7 @@ impl Access {
     /// a rule's paths are matched against the path a server is sent, dot
     /// segments, percent-encoded ones too, resolved as that parser resolves
     /// them.
-    fn allows_parsed(&self, method: &str, url: &str, whatwg: &url::Url) -> bool {
+    fn allows_parsed(&self, method: &str, url: &str, whatwg: &crate::url_host::ParsedUrl) -> bool {
         match read_url(url) {
             Ok(parts) => self.allows_parts(method, parts, whatwg),
             Err(Unread::Ambiguous(scheme)) => {
@@ -2461,7 +2460,12 @@ impl Access {
 
     /// Whether the rules grant `parts` with the path WHATWG's parse of the
     /// URL, `whatwg`, sends.
-    fn allows_parts(&self, method: &str, parts: UrlParts<'_>, whatwg: &url::Url) -> bool {
+    fn allows_parts(
+        &self,
+        method: &str,
+        parts: UrlParts<'_>,
+        whatwg: &crate::url_host::ParsedUrl,
+    ) -> bool {
         let parts = UrlParts {
             path: whatwg.path(),
             ..parts
@@ -2476,7 +2480,7 @@ impl Access {
         if url.starts_with("asset:") {
             return Some(Cow::Borrowed(url));
         }
-        let whatwg = url::Url::parse(url).ok()?;
+        let whatwg = crate::url_host::ParsedUrl::parse(url).ok()?;
         self.allows_parsed(method, whatwg.as_str(), &whatwg)
             .then(|| written_or(url, whatwg.into()))
     }
@@ -2553,7 +2557,7 @@ impl Access {
             return (base.is_some() || uri.trim().is_empty()).then_some(Cow::Borrowed(uri));
         }
         // Only a source without a scheme takes the base's.
-        let base = || base.and_then(|b| url::Url::parse(b).ok());
+        let base = || base.and_then(|b| crate::url_host::ParsedUrl::parse(b).ok());
         // Spaces and C0 controls around it, which WHATWG's parser drops,
         // are dropped here too, and the loader gets the serialization, never
         // the source as written. What other parsers read another way (a
@@ -2574,7 +2578,7 @@ impl Access {
                 .then_some(Cow::Borrowed(uri));
         }
         let parsed = match scheme {
-            Some(_) => url::Url::parse(trimmed),
+            Some(_) => crate::url_host::ParsedUrl::parse(trimmed),
             None => base()?.join(trimmed),
         }
         .ok()?;
@@ -2821,7 +2825,7 @@ impl Access {
 /// URL the next hop requests. A base that is no URL leaves the location as
 /// written, which no check grants.
 pub fn resolve_reference(base: &str, location: &str) -> String {
-    match url::Url::parse(base).and_then(|base| base.join(location)) {
+    match crate::url_host::ParsedUrl::parse(base).and_then(|base| base.join(location)) {
         Ok(url) => url.into(),
         Err(_) => location.to_owned(),
     }
@@ -2831,11 +2835,11 @@ pub fn resolve_reference(base: &str, location: &str) -> String {
 /// a scheme's default port included), as WHATWG's parser reads them. A URL
 /// it cannot read, or one with an opaque origin, shares none.
 pub fn is_same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => {
-            let origin = a.origin();
-            origin.is_tuple() && origin == b.origin()
-        }
+    match (
+        crate::url_host::ParsedUrl::parse(a),
+        crate::url_host::ParsedUrl::parse(b),
+    ) {
+        (Ok(a), Ok(b)) => a.same_origin(&b),
         _ => false,
     }
 }
@@ -2844,8 +2848,9 @@ pub fn is_same_origin(a: &str, b: &str) -> bool {
 mod tests {
     #[test]
     fn slash_is_every_local_drive_on_windows() {
-        use super::{TrustedPaths, inside};
         use std::path::Path;
+
+        use super::{TrustedPaths, inside};
         let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
         let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
         if cfg!(windows) {

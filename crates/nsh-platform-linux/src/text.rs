@@ -2193,6 +2193,14 @@ thread_local! {
     static MAIN_FONTS: RefCell<Option<MainFonts>> = const { RefCell::new(None) };
 }
 
+/// Whether [`main_font`] needs a dedicated [`single_file_font_map`] for
+/// `expected_file`: only when the engine recorded a specific Fontconfig file
+/// and the default `pangocairo` font map resolved to a different file (or no
+/// Fontconfig file), e.g. because of a user `<match>` rule (#3583).
+fn should_use_single_file_map(expected_file: &str, resolved_file: Option<&str>) -> bool {
+    !expected_file.is_empty() && resolved_file != Some(expected_file)
+}
+
 /// The main thread's font for a description the engine laid text out with.
 fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
     MAIN_FONTS.with_borrow_mut(|fonts| {
@@ -2218,24 +2226,27 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
         drop(files);
         let (description, file) = desc.split_once('\n').unwrap_or((desc, ""));
         let description = pango::FontDescription::from_string(description);
-        let mut font = None;
-        if !file.is_empty() {
+        let default_font = fonts
+            .context
+            .font_map()
+            .and_then(|map| map.load_font(&fonts.context, &description));
+        let font = if should_use_single_file_map(
+            file,
+            default_font.as_ref().and_then(font_file_of).as_deref(),
+        ) {
             if fonts.files_contexts.len() >= 64 {
                 fonts.files_contexts.clear();
             }
             let file_context = fonts.files_contexts.entry(file.into()).or_insert_with(|| {
                 single_file_font_map(file).map(|map| context(&map, font_rendering(), true))
             });
-            font = file_context
+            file_context
                 .as_ref()
-                .and_then(|c| c.font_map()?.load_font(c, &description));
-        }
-        let font = font.or_else(|| {
-            fonts
-                .context
-                .font_map()
-                .and_then(|map| map.load_font(&fonts.context, &description))
-        });
+                .and_then(|c| c.font_map()?.load_font(c, &description))
+                .or(default_font)
+        } else {
+            default_font
+        };
         if font.is_none() {
             log::warn!("cannot load font {desc}");
         }
@@ -2419,6 +2430,7 @@ fn build(
         )]);
     }
     let default = ResolvedTextStyle::default();
+    let px = device_pixel();
     for run in &layout.runs {
         let Some(font) = main_font(&run.font.desc) else {
             continue;
@@ -2444,10 +2456,20 @@ fn build(
             let mut string = pango::GlyphString::new();
             string.set_size(glyphs.len() as i32);
             let mut width = 0;
+            // Glyphs start on whole device pixels (rounding the pen, so the
+            // run keeps its laid out width): GSK rasterizes a glyph once
+            // per sub-pixel phase it is drawn at, and up to four phases made
+            // the first frame's glyph work several times what it needs.
+            let origin = (x / px).round() * px;
+            let mut pen = x - origin;
+            let mut snapped = 0.0f32;
             for (info, g) in string.glyph_info_mut().iter_mut().zip(glyphs) {
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                geometry.set_width(g.width);
+                pen += from_pango(g.width);
+                let next = (pen / px).round() * px;
+                geometry.set_width(pango::units_from_double(f64::from(next - snapped)));
+                snapped = next;
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
@@ -2460,7 +2482,7 @@ fn build(
                 &font,
                 &string,
                 &crate::decor::rgba(style.color),
-                &graphene::Point::new(x, baseline),
+                &graphene::Point::new(origin, baseline),
             ) {
                 snapshot.append_node(node);
             }
@@ -4338,6 +4360,186 @@ mod tests {
             height > 0.0 && height < size * 2.0,
             "{} drawn {height}pt tall at {size}pt",
             run.font.desc
+        );
+    }
+
+    #[test]
+    fn single_file_font_map_decision() {
+        assert!(!should_use_single_file_map("", None));
+        assert!(!should_use_single_file_map(
+            "",
+            Some("/usr/share/fonts/Inter-Regular.ttf")
+        ));
+        assert!(!should_use_single_file_map(
+            "/usr/share/fonts/Inter-Regular.ttf",
+            Some("/usr/share/fonts/Inter-Regular.ttf"),
+        ));
+        assert!(should_use_single_file_map(
+            "/usr/share/fonts/NotoSansCJK-Regular.ttc",
+            Some("/usr/share/fonts/NotoSans-Regular.ttf"),
+        ));
+        assert!(should_use_single_file_map("/tmp/custom-app-font.ttf", None,));
+    }
+
+    #[test]
+    fn system_fonts_reuse_default_font_map_without_single_file_fallback() {
+        MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let styles = [
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 400,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 700,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                font_family: Some(nsh_core::FontFamily::new("monospace")),
+                ..Default::default()
+            },
+        ];
+        let mut resolved_files = Vec::new();
+        for style in styles {
+            let t = text(&[("Hello 123", style)]);
+            let prepared = engine.prepare(&t);
+            let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+            let l = layout.downcast::<LinuxLayout>().unwrap();
+            let desc = &l.runs[0].font.desc;
+            let (_, expected_file) = desc.split_once('\n').expect("system font file path");
+            let drawn = main_font(desc).expect("a font");
+            assert_eq!(font_file_of(&drawn).as_deref(), Some(expected_file));
+            resolved_files.push((desc.clone(), expected_file.to_owned()));
+        }
+        assert_eq!(
+            MAIN_FONTS.with_borrow(|f| f.as_ref().map_or(0, |m| m.files_contexts.len())),
+            0,
+            "matching system fonts must not create per-file FcConfig/PangoCairoFontMap instances"
+        );
+
+        // When the description resolves to a different file on the default map,
+        // `main_font` falls back to `single_file_font_map` to honor the shaped file.
+        if let Some((sans_file, mono_desc)) = resolved_files
+            .first()
+            .zip(resolved_files.last())
+            .filter(|(a, b)| a.1 != b.1)
+            .map(|(a, b)| (a.1.as_str(), b.0.split_once('\n').unwrap().0))
+        {
+            let mismatched: Arc<str> = format!("{mono_desc}\n{sans_file}").into();
+            let drawn = main_font(&mismatched).expect("fallback font");
+            assert_eq!(font_file_of(&drawn).as_deref(), Some(sans_file));
+            assert!(
+                MAIN_FONTS.with_borrow(|f| {
+                    f.as_ref()
+                        .is_some_and(|m| m.files_contexts.contains_key(sans_file))
+                }),
+                "mismatched file must populate the single-file font map fallback cache"
+            );
+        }
+        MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_main_font_lookup() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let styles = [
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 400,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 500,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 600,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 700,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(16.0),
+                font_weight: 300,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(14.0),
+                font_weight: 400,
+                italic: true,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(18.0),
+                font_weight: 700,
+                italic: true,
+                ..Default::default()
+            },
+            ResolvedTextStyle {
+                font_size: Points(13.0),
+                font_family: Some(nsh_core::FontFamily::new("monospace")),
+                ..Default::default()
+            },
+        ];
+        let descs: Vec<Arc<str>> = styles
+            .into_iter()
+            .map(|style| {
+                let t = text(&[("The quick brown fox 0123456789", style)]);
+                let prepared = engine.prepare(&t);
+                let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+                layout.downcast::<LinuxLayout>().unwrap().runs[0]
+                    .font
+                    .desc
+                    .clone()
+            })
+            .collect();
+
+        const ITERS: u32 = 10;
+
+        // Before: always build a per-file single_file_font_map for every distinct font file.
+        let before_start = std::time::Instant::now();
+        let mut before_maps = 0usize;
+        for _ in 0..ITERS {
+            let mut per_file: FxHashMap<&str, Option<pango::Context>> = FxHashMap::default();
+            for desc in &descs {
+                let (d, file) = desc.split_once('\n').unwrap_or((desc, ""));
+                let fd = pango::FontDescription::from_string(d);
+                let ctx = per_file.entry(file).or_insert_with(|| {
+                    single_file_font_map(file).map(|m| context(&m, font_rendering(), true))
+                });
+                let font = ctx.as_ref().and_then(|c| c.font_map()?.load_font(c, &fd));
+                assert!(font.is_some());
+            }
+            before_maps = per_file.len();
+        }
+        let before_ms = before_start.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS);
+
+        // After: `main_font` checks the default font map first and reuses it on match.
+        let after_start = std::time::Instant::now();
+        let mut after_maps = 0usize;
+        for _ in 0..ITERS {
+            MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
+            for desc in &descs {
+                assert!(main_font(desc).is_some());
+            }
+            after_maps =
+                MAIN_FONTS.with_borrow(|f| f.as_ref().map_or(0, |m| m.files_contexts.len()));
+        }
+        let after_ms = after_start.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERS);
+        MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
+
+        eprintln!(
+            "bench_main_font_lookup ({} styles): before={before_ms:.2} ms ({before_maps} single-file maps), after={after_ms:.2} ms ({after_maps} single-file maps)",
+            descs.len()
         );
     }
 

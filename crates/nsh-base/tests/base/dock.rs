@@ -4,13 +4,14 @@
 //! `render_handle` draws, and the ref's methods
 //! close panels, toggle docks and zoom; a bar's tabs that do not fit
 //! scroll and the displayed one comes into view; `render_toolbar`
-//! draws the toolbar of a group's displayed tab; a locked area moves nothing, and
+//! draws the toolbar of a group's displayed tab; `panels` keeps a panel from
+//! closing, zooming or showing; a locked area moves nothing, and
 //! at compact width the center shows one group with every panel's tab.
 //! The app controls the layout: what it shows is what the area reported.
 
 use nsh_base::dock::{
     DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockDropIndicator, DockLayout, DockNode,
-    DockPanel, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
+    DockPanel, DockPanelOptions, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
 };
 use nsh_core::{
     Size, ViewKind,
@@ -83,6 +84,24 @@ fn layout_text(layout: &DockAreaLayout) -> String {
     out
 }
 
+/// The layout of `two_groups` with the first group at 300, written as an app
+/// writes one in TSX: no node has an id (a `DockLayout` assigns them).
+fn written_without_ids() -> DockAreaLayout {
+    fn tabs(panels: &[&'static str]) -> DockNode {
+        DockNode::Tabs {
+            id: None,
+            panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+            active_index: 0,
+        }
+    }
+    DockAreaLayout::new(DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![tabs(&["a", "b"]), tabs(&["c"])],
+        sizes: vec![Some(px(300.0)), None],
+    })
+}
+
 /// Two groups side by side (`a b`, 400 wide, and `c`).
 fn two_groups() -> DockAreaLayout {
     DockAreaLayout::new(
@@ -117,6 +136,8 @@ struct WorkspaceProps {
     height: Option<f32>,
     /// The area's `compact`.
     compact: Option<bool>,
+    /// The area's `panels`.
+    panels: Vec<DockPanelOptions>,
 }
 
 /// A dock area of 800 × 600 at the top left (as narrow as the window when
@@ -134,6 +155,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
     let (width, height, compact) = (props.width, props.height, props.compact);
     let zoom = signal(String::from("none"));
     let locked = signal(false);
+    let group_a = signal(String::from("none"));
     let area = component_ref::<DockArea>();
     let api = move |f: &dyn Fn(&DockAreaApi)| {
         if let Some(api) = area.api::<DockAreaApi>() {
@@ -160,6 +182,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                         .layout(move || layout.get())
                         .locked(move || locked.get())
                         .compact(compact)
+                        .panels(props.panels.clone())
                         .tab_bar_class("flex-row h-6")
                         .render_tab(|tab: &DockTab| {
                             view()
@@ -256,6 +279,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
             format!("Sizes {}", parts.join(" "))
         }))
         .child(text(move || format!("Zoom {}", zoom.get())))
+        .child(text(move || format!("Group of a {}", group_a.get())))
         .child(
             view()
                 .flex_row()
@@ -286,6 +310,19 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                     }),
                 ))
                 .child(button("remove-x", Box::new(|a| a.remove_panel("x".into()))))
+                .child(
+                    view()
+                        .test_id("write-layout")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || layout.set(written_without_ids())),
+                )
+                .child(button(
+                    "show-group-a",
+                    Box::new(move |a| {
+                        group_a.set(format!("{:?}", a.group_of("a".into())));
+                    }),
+                ))
                 .child(button(
                     "remove-all",
                     Box::new(|a| {
@@ -325,6 +362,7 @@ fn start_in(
                 width: frame.map(|f| f.0),
                 height: frame.map(|f| f.1),
                 compact,
+                panels: Vec::new(),
             }
         }))
     };
@@ -347,6 +385,7 @@ fn start_manual(layout: DockAreaLayout, width: f32) -> Headless {
                 width: None,
                 height: None,
                 compact: None,
+                panels: Vec::new(),
             }
         }))
     };
@@ -842,6 +881,55 @@ fn a_zoomed_group_fills_the_area() {
     assert!(app.shows("Panel a"));
 }
 
+/// The workspace of `layout`, 1000 wide on a desktop, with the area's
+/// `panels`.
+fn start_with_panels(layout: DockAreaLayout, panels: Vec<DockPanelOptions>) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Workspace>(move || {
+            WorkspaceProps {
+                layout: layout.clone(),
+                width: None,
+                height: None,
+                compact: None,
+                panels: panels.clone(),
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app
+}
+
+/// `panels`: a panel listed with a flag off does not close, zoom its group
+/// or show; one listed without the flag allows it, as one not listed does.
+#[test]
+fn panels_keep_a_panel_from_closing_zooming_or_showing() {
+    let mut a = DockPanelOptions::new("a");
+    a.zoomable = Some(false);
+    let mut b = DockPanelOptions::new("b");
+    b.visible = Some(false);
+    let mut c = DockPanelOptions::new("c");
+    c.closable = Some(false);
+    let mut app = start_with_panels(two_groups(), vec![a, b, c]);
+    // `b` is hidden: only the tabs of `a` and `c` show.
+    assert!(!app.shows("Tab b"));
+    assert_eq!(app.screen().count("role:tab").unwrap(), 2);
+    // `c` does not close, and `a`'s group does not zoom while it shows.
+    app.press("id:close-c").unwrap();
+    app.press("id:zoom-a").unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Zoom none"));
+    // `a` leaves `closable` unset: it closes (`c`'s group is beside its own).
+    app.press("id:close-a").unwrap();
+    app.wait_for("Layout h([*b]:400 [*c])").unwrap();
+    app.wait_for("Removed a").unwrap();
+}
+
 #[test]
 fn at_compact_width_the_center_shows_one_group_with_every_tab() {
     let mut app = start(with_files(), 400.0);
@@ -1084,6 +1172,47 @@ fn at_compact_width_a_drag_reorders_the_tabs() {
     assert!(app.shows("Panel c"));
 }
 
+/// The id of the group holding `a`, as the area names it.
+fn group_of_a(app: &mut Headless) -> String {
+    app.press("id:show-group-a").unwrap();
+    app.screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Group of a ").map(str::to_string))
+        .expect("the group of a is shown")
+}
+
+#[test]
+fn a_layout_the_app_writes_again_keeps_its_groups() {
+    let mut app = start(two_groups(), 1000.0);
+    let before = group_of_a(&mut app);
+    assert_ne!(before, "None");
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    // The app writes the layout anew, without ids, resizing the first group.
+    app.press("id:write-layout").unwrap();
+    // The new size shows the layout was passed again.
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    assert_eq!(
+        group_of_a(&mut app),
+        before,
+        "the group of `a` is a new one"
+    );
+}
+
+#[test]
+fn a_center_emptied_of_its_last_group_takes_panels_again() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:remove-all").unwrap();
+    app.wait_for("Empty Center").unwrap();
+    app.press("id:write-layout").unwrap();
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    // A panel renders once its tab is the active one.
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Layout h([a *b]:300 [*c])").unwrap();
+    app.press("id:bump-b").unwrap();
+    app.wait_for("Count b 1").unwrap();
+}
+
 #[test]
 fn an_empty_center_shows_what_the_app_renders_for_it() {
     let mut app = start(two_groups(), 1000.0);
@@ -1171,6 +1300,7 @@ fn a_terminals_compact_sheet_gives_its_panel_the_sheets_rows() {
                 width: None,
                 height: None,
                 compact: Some(true),
+                panels: Vec::new(),
             }
         }))
     };
@@ -1210,6 +1340,7 @@ fn start_web_phone(layout: DockAreaLayout) -> Headless {
                 width: None,
                 height: None,
                 compact: None,
+                panels: Vec::new(),
             }
         }))
     };
@@ -1260,6 +1391,7 @@ fn a_compact_bottom_dock_lifted_by_the_keyboard_stays_below_the_status_bar() {
                 width: None,
                 height: None,
                 compact: Some(true),
+                panels: Vec::new(),
             }
         }))
     };

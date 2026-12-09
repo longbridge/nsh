@@ -1182,9 +1182,10 @@ pub struct UniformSlot {
 pub struct ShaderLayer {
     /// The program.
     pub shader: Shader,
-    /// Identifies this assignment of the source to a mounted fill. Uniform
-    /// updates keep it; the renderer returns it with a pipeline refusal.
-    /// Zero for layers not assigned to a fill by the core.
+    /// Identifies this assignment of the source to a mounted fill or
+    /// effect. Uniform updates keep it; the renderer returns it with a
+    /// pipeline refusal (fills) and with the first frame drawn (`onReady`).
+    /// Zero for layers not assigned by the core (transitions).
     pub source_revision: u64,
     /// The uniform buffer, `shader.uniform_size() / 4` words (bit patterns
     /// of `f32`, `i32` and `u32`).

@@ -518,6 +518,21 @@ impl<H: Host> Graph<H> {
         self.nodes[id as usize].state != CLEAN
     }
 
+    /// Whether `id` is a live memo that needs updating before its value is
+    /// read (stale, pending, or failed on its last run).
+    #[inline]
+    pub(crate) fn needs_update(&self, id: u32) -> bool {
+        let n = &self.nodes[id as usize];
+        n.kind == Kind::Memo && !n.disposed && (n.state != CLEAN || n.failed)
+    }
+
+    /// Node `id`'s generation when it has observers to notify after a write.
+    #[inline]
+    pub(crate) fn observed_generation(&self, id: u32) -> Option<u32> {
+        let n = &self.nodes[id as usize];
+        (!n.observers.is_empty()).then_some(n.generation)
+    }
+
     /// Whether slot `id` no longer holds the node of generation
     /// `generation`: freed, or made another node since.
     fn left(&self, id: u32, generation: u32) -> bool {
@@ -1020,8 +1035,8 @@ pub fn run_updates<H: Host, R>(h: H, init: bool, f: impl FnOnce() -> R) -> R {
 /// function is little more than its closure (one per closure, hundreds in
 /// all): `None` inside a running round, else whether the effects wait for
 /// an outer round.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
+#[inline(never)]
+pub(crate) fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
     let graph = g(h);
     if graph.updates.is_some() {
         return None;
@@ -1040,8 +1055,8 @@ fn begin_updates<H: Host>(h: H, init: bool) -> Option<bool> {
 }
 
 /// The end of a [`run_updates`] round.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn end_updates<H: Host>(h: H, wait: bool) {
+#[inline(never)]
+pub(crate) fn end_updates<H: Host>(h: H, wait: bool) {
     complete_updates(h, wait);
     if !wait {
         // The round ended: the runaway count starts over. The JS host also
@@ -1324,19 +1339,25 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
         h.free(next);
         return;
     }
-    let old = g(h).replace_value(id, next);
-    finish_write(h, id, || h.free(old));
+    let (old, observed) = {
+        let graph = g(h);
+        let old = graph.replace_value(id, next);
+        let observed = graph.observed_generation(id);
+        (old, observed)
+    };
+    h.free(old);
+    if let Some(generation) = observed {
+        notify_after_write(h, id, generation);
+    }
 }
 
-/// The new value is in the graph. Release the old one before observers run.
-pub(crate) fn finish_write<H: Host>(h: H, id: u32, release: impl FnOnce()) {
-    let n = &g(h).nodes[id as usize];
-    let (observed, generation) = (!n.observers.is_empty(), n.generation);
-    release();
-    if !observed || !g(h).live(id, generation, u32::MAX) {
-        return;
+/// Notifies observers of `id` once its new value is in the graph and its old
+/// value has been released, if the node of `generation` is still live.
+#[inline(never)]
+pub(crate) fn notify_after_write<H: Host>(h: H, id: u32, generation: u32) {
+    if g(h).live(id, generation, u32::MAX) {
+        notify_observers(h, id);
     }
-    notify_observers(h, id);
 }
 
 fn notify_observers<H: Host>(h: H, id: u32) {
@@ -1534,14 +1555,14 @@ pub fn untracked<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 
 /// Makes `listener` the graph's, returning the previous one (out of line
 /// for the generic functions around closures).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
+#[inline(never)]
+pub(crate) fn enter_listener<H: Host>(h: H, listener: u32) -> SavedOwner {
     g(h).enter_listener(listener)
 }
 
 /// Puts back the listener [`enter_listener`] saved (out of line as it is).
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
+#[inline(never)]
+pub(crate) fn leave_listener<H: Host>(h: H, saved: SavedOwner) {
     g(h).leave_listener(saved)
 }
 
@@ -1561,8 +1582,8 @@ pub fn with_owner<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> R {
 
 /// The start of [`with_owner`]: `owner` current, no listener; what was
 /// before, for [`leave_owner_untracked`].
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) {
+#[inline(never)]
+pub(crate) fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) {
     let graph = g(h);
     let previous_owner = graph.enter_owner(owner);
     let previous_listener = graph.enter_listener(NONE);
@@ -1570,8 +1591,8 @@ fn enter_owner_untracked<H: Host>(h: H, owner: u32) -> (SavedOwner, SavedOwner) 
 }
 
 /// The end of [`with_owner`]: the owner and listener before it back.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn leave_owner_untracked<H: Host>(
+#[inline(never)]
+pub(crate) fn leave_owner_untracked<H: Host>(
     h: H,
     (previous_owner, previous_listener): (SavedOwner, SavedOwner),
 ) {
@@ -1592,8 +1613,8 @@ pub fn with_root<H: Host, R>(h: H, f: impl FnOnce() -> R) -> (u32, R) {
 }
 
 /// The root [`with_root`] runs under: a new one, or [`DISPOSED`].
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn new_root<H: Host>(h: H) -> u32 {
+#[inline(never)]
+pub(crate) fn new_root<H: Host>(h: H) -> u32 {
     let graph = g(h);
     if graph.owner == DISPOSED {
         DISPOSED

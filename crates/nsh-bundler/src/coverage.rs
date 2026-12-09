@@ -382,6 +382,7 @@ export function App(ok: boolean) {
             },
             Some("App.tsx"),
             &NativeModules::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -425,6 +426,7 @@ export namespace Palette {
             },
             None,
             &NativeModules::default(),
+            None,
         )
         .unwrap();
         points.sort_unstable();
@@ -441,6 +443,7 @@ export namespace Palette {
             Instrumentation::Build { hot_key: None },
             Some("App.tsx"),
             &NativeModules::default(),
+            None,
         )
         .unwrap();
         assert_eq!(compiled.code.as_bytes(), b"const value = 3;\n");
@@ -794,6 +797,7 @@ function add(a: number, b: number) {
                 },
                 Some(case.name),
                 &modules,
+                None,
             )
             .unwrap_or_else(|e| panic!("{}: compile failed: {e}", case.name));
 
@@ -868,6 +872,7 @@ function add(a: number, b: number) {
                 Instrumentation::Build { hot_key: None },
                 Some(case.name),
                 &modules,
+                None,
             )
             .unwrap_or_else(|e| panic!("{}: compile_native failed: {e}", case.name));
             let baseline = crate::compile_module(case.name, case.source, &[])
