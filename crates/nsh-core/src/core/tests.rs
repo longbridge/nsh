@@ -39803,6 +39803,206 @@ mod renders {
         assert_eq!(align(&mut c), crate::VerticalAlign::TextTop);
     }
 
+    #[component]
+    fn InlineSpanMention(props: MentionProps) -> impl IntoElement {
+        text("Hi ").child(dynamic(move || -> Option<Rendered> {
+            props
+                .render_item
+                .get()
+                .map(|r| r.__render_inline("a", "Ann".to_owned()))
+        }))
+    }
+
+    #[test]
+    fn a_render_inline_text_holder_flattens_into_its_paragraph_and_a_view_stays_an_attachment() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<InlineSpanMention>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<InlineSpanMention>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderItem",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderItem",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        let asked_events = events
+            .into_iter()
+            .filter_map(|e| match e {
+                crate::element::JsEvent::Render {
+                    host,
+                    prop,
+                    key,
+                    inline,
+                    ..
+                } => Some((host, prop, key.to_string(), inline)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(asked_events, [(2, "renderItem", "a".to_owned(), true)]);
+
+        // Case 1: JS creates a Tag::Text holder (10) containing a Tag::Text span (12) -> zero attachments.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 10,
+                    tag: Tag::Text,
+                },
+                Op::SetProp {
+                    id: 10,
+                    prop: Prop::ComponentRender("renderItem\u{1f}a".into()),
+                },
+                Op::Create {
+                    id: 12,
+                    tag: Tag::Text,
+                },
+                Op::SetProp {
+                    id: 12,
+                    prop: Prop::TestId(Some("inline-span".into())),
+                },
+                Op::CreateText {
+                    id: 14,
+                    text: "Ann".into(),
+                },
+                Op::Insert {
+                    parent: 12,
+                    child: 14,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 12,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 10,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let place = parent_of(&c, 10).unwrap();
+        let paragraph = parent_of(&c, place).unwrap();
+        let p_key = c.key(paragraph).unwrap();
+        let layout = c.nodes[p_key as usize].layout.unwrap();
+        {
+            let cx = c.text_cx(layout);
+            assert_eq!(cx.text.text, "Hi Ann");
+            assert!(
+                cx.text.attachments.is_empty(),
+                "inline <Text> inside render_inline must not create an attachment: {:?}",
+                cx.text.attachments
+            );
+            assert_eq!(cx.text.test_ids.len(), 1);
+            assert_eq!(cx.text.test_ids[0].test_id.as_ref(), "inline-span");
+            assert_eq!((cx.text.test_ids[0].start, cx.text.test_ids[0].end), (3, 6));
+        }
+
+        // Case 2: Returning a <View> chip (20) inside the Tag::Text holder still renders as an attachment.
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 10,
+                    child: 12,
+                },
+                Op::Release { id: 12 },
+                Op::Release { id: 14 },
+                Op::Create {
+                    id: 20,
+                    tag: Tag::View,
+                },
+                style_op(
+                    20,
+                    &[
+                        ("width", StyleValue::Number(30.0)),
+                        ("height", StyleValue::Number(20.0)),
+                        ("verticalAlign", StyleValue::Str("middle")),
+                    ],
+                ),
+                Op::Insert {
+                    parent: 10,
+                    child: 20,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.attachments.len(), 1);
+        assert_eq!(
+            cx.alignments.get(cx.text.attachments[0].index),
+            crate::VerticalAlign::Middle
+        );
+    }
+
+    #[test]
+    fn rust_renderer_render_inline_flattens_text_span_without_attachment() {
+        #[component]
+        fn Host() -> impl IntoElement {
+            let r = Renderer::new(|name: &String| text(name.clone()).test_id("rust-inline"));
+            view().child(text("Hi ").child(r.__render_inline("k", "World".to_owned())))
+        }
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Host>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Host>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let host_key = c.key(2).unwrap();
+        let para_key = c.nodes[host_key as usize].children[0];
+        assert_eq!(c.nodes[para_key as usize].kind, Kind::Text);
+        let layout = c.nodes[para_key as usize].layout.unwrap();
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.text, "Hi World");
+        assert!(cx.text.attachments.is_empty());
+        assert_eq!(cx.text.test_ids.len(), 1);
+        assert_eq!(cx.text.test_ids[0].test_id.as_ref(), "rust-inline");
+    }
+
     /// A popup's list: a scroll view as long as its rows (up to 300 pt),
     /// the rows in its viewport, each drawn by the app's function, keyed by
     /// their items' keys.
