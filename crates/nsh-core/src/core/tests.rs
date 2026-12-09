@@ -48388,6 +48388,94 @@ fn a_baseline_row_uses_the_body_texts_root_strut() {
     );
 }
 
+/// A text in a scroll view is measured by an estimate until it gets its
+/// view, and gives no baseline while it is. One whose size the measure
+/// cache already knows (the same text and style measured elsewhere, as
+/// before switching tabs) was not estimated, yet its baseline was still
+/// left out: made, it must give it, so an `items-baseline` row lines it up
+/// with a sibling measured for real (#5238).
+#[test]
+fn a_cached_text_in_a_scroll_view_gives_its_baseline_once_made() {
+    // The tops of a 12pt label (5) and a 19pt value (7) in an
+    // `items-baseline` row (4) of a scroll view (2), seeded or not (the
+    // label's text and style measured once outside it, or nothing).
+    let tops = |seed: bool| {
+        let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let label = |id| {
+            [
+                Op::Create { id, tag: Tag::Text },
+                class_op(id, "text-[12px]"),
+                Op::CreateText {
+                    id: id + 1,
+                    text: "Label".into(),
+                },
+                insert(id, id + 1),
+            ]
+        };
+        if seed {
+            // The same row out of a scroll view, and out of flow: the
+            // scroll view stands where it does unseeded.
+            let row = [
+                Op::Create {
+                    id: 19,
+                    tag: Tag::View,
+                },
+                class_op(19, "absolute flex-row items-baseline"),
+                insert(19, 20),
+                insert(ROOT_ID, 19),
+            ];
+            apply(&mut c, label(20).into_iter().chain(row).collect());
+            c.commit().unwrap();
+        }
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(4, "flex-row items-baseline"),
+        ];
+        ops.extend(label(5));
+        ops.extend([
+            Op::Create {
+                id: 7,
+                tag: Tag::Text,
+            },
+            class_op(7, "text-[19px]"),
+            Op::CreateText {
+                id: 8,
+                text: "Value".into(),
+            },
+            insert(7, 8),
+            insert(4, 5),
+            insert(4, 7),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ]);
+        apply(&mut c, ops);
+        for _ in 0..4 {
+            c.commit();
+        }
+        let top = |c: &mut Core<_>, id| c.measure(id).unwrap().frame.origin.y.0;
+        (top(&mut c, 5), top(&mut c, 7))
+    };
+    let fresh = tops(false);
+    // On the value's baseline (19 x 0.95 below its top), the label (12 x
+    // 0.95 below its own) stands 6.65 lower; by their bottom edges (heights
+    // 23.75 and 15) it would stand 8.75 lower.
+    assert!((fresh.0 - fresh.1 - 6.65).abs() < 0.5, "{fresh:?}");
+    assert_eq!(tops(true), fresh);
+}
+
 #[test]
 fn percentage_line_heights_inherit_as_computed_lengths() {
     for (leading, expected) in [

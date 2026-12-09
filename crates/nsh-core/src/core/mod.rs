@@ -1417,8 +1417,8 @@ struct TextContext<P> {
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
-    /// Its size in the layout is that estimate: measured for real once it
-    /// is made.
+    /// Its size in the layout is that estimate, or it was asked for its
+    /// baseline and gave none: measured for real once it is made.
     estimated: bool,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
@@ -15893,6 +15893,10 @@ fn text_baseline<M: TextEngine>(
     width: f32,
 ) -> Option<Points> {
     if cx.deferred {
+        // Laid out without one, it gives it once made
+        // ([`Core::measure_for_real`]), even when its size was no estimate
+        // but known from the measure cache (#5238).
+        cx.estimated = true;
         return None;
     }
     if let Some((w, baseline)) = cx.baseline
