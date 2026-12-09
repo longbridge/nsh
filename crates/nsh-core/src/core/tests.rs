@@ -67977,14 +67977,29 @@ fn a_clamped_pretty_text_is_prepared_unclamped_once() {
     let mut cx = words_context(text, 2);
     cx.pretty = Some(Box::new(Pretty::new()));
     for width in [200.0, 204.0, 196.0, 210.0, 200.0] {
-        let narrowed = pretty_width(&engine, &mut cx, Points(width));
+        let narrowed = pretty_width(
+            &engine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(width),
+        );
         assert!(narrowed < Points(width), "at {width}: {narrowed:?}");
     }
     assert_eq!(engine.0.get(), 1, "prepared once");
     // The text changed: prepared again, once.
     cx.pretty.as_mut().unwrap().reset();
-    pretty_width(&engine, &mut cx, Points(200.0));
-    pretty_width(&engine, &mut cx, Points(206.0));
+    pretty_width(
+        &engine,
+        &mut MeasureCache::default(),
+        &mut cx,
+        Points(200.0),
+    );
+    pretty_width(
+        &engine,
+        &mut MeasureCache::default(),
+        &mut cx,
+        Points(206.0),
+    );
     assert_eq!(engine.0.get(), 2, "prepared again after a reset");
 }
 
@@ -67997,7 +68012,12 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
     let text = "aaaa bbbb cccc dddd eeee ff";
     let mut cx = words_context(text, 0);
     cx.pretty = Some(Box::new(Pretty::new()));
-    let width = pretty_width(&LinesEngine, &mut cx, Points(200.0));
+    let width = pretty_width(
+        &LinesEngine,
+        &mut MeasureCache::default(),
+        &mut cx,
+        Points(200.0),
+    );
     assert!(width < Points(200.0), "{width:?}");
     let lines = word_lines(text, width.0);
     assert_eq!(lines.len(), 2);
@@ -68010,26 +68030,57 @@ fn pretty_text_takes_words_down_to_a_short_last_line() {
     let wider = word_lines(text, width.0 + PRETTY_MARGIN.0 * 0.9);
     assert_eq!(wider, lines, "at {width:?}");
     // Asked again: the same, from what it kept.
-    assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
+    assert_eq!(
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
+        width
+    );
 
     let mut cx = words_context("aaaa bbbb cccc dddd eeee ffff gggg", 0);
     assert_eq!(
-        pretty_width(&LinesEngine, &mut cx, Points(200.0)),
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
         Points(200.0)
     );
     let mut cx = words_context("aaaa bbbb", 0);
     assert_eq!(
-        pretty_width(&LinesEngine, &mut cx, Points(200.0)),
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
         Points(200.0)
     );
     // Within its clamp, a clamped text narrows the same; cut at its clamp,
     // it keeps its lines where they are.
     let mut cx = words_context(text, 2);
     cx.pretty = Some(Box::new(Pretty::new()));
-    assert_eq!(pretty_width(&LinesEngine, &mut cx, Points(200.0)), width);
+    assert_eq!(
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
+        width
+    );
     let mut cx = words_context(text, 1);
     assert_eq!(
-        pretty_width(&LinesEngine, &mut cx, Points(200.0)),
+        pretty_width(
+            &LinesEngine,
+            &mut MeasureCache::default(),
+            &mut cx,
+            Points(200.0)
+        ),
         Points(200.0)
     );
 }
@@ -77471,4 +77522,201 @@ fn canvas_animated_values_past_the_slots_do_not_alias() {
         CanvasOp::StrokeStyle(Paint::Color(Color::TRANSPARENT))
     );
     assert_eq!(drawing.ops.len(), SLOTS + 6);
+}
+
+/// An engine that prepares as [`crate::ApproxTextEngine`] does and counts its
+/// blocks' preparations (`prepare_with`; `prepare` measures a sample), saying it prepares on several threads when `concurrent`.
+#[derive(Clone, Default)]
+struct BatchEngine {
+    concurrent: bool,
+    prepares: Rc<std::cell::Cell<usize>>,
+    /// The size of each [`TextEngine::prepare_many`] call.
+    batches: Rc<std::cell::RefCell<Vec<usize>>>,
+}
+
+impl TextEngine for BatchEngine {
+    type Prepared = crate::ApproxPrepared;
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        crate::ApproxTextEngine.prepare(text)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &crate::AttachmentAlignments,
+        options: &crate::TextOptions,
+    ) -> Self::Prepared {
+        self.prepares.set(self.prepares.get() + 1);
+        crate::ApproxTextEngine.prepare_with(text, alignments, options)
+    }
+
+    fn prepares_concurrently(&self) -> bool {
+        self.concurrent
+    }
+
+    fn prepare_many(&self, texts: &[crate::PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        self.batches.borrow_mut().push(texts.len());
+        texts
+            .iter()
+            .map(|r| self.prepare_with(r.text, r.alignments, r.options))
+            .collect()
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        crate::ApproxTextEngine.measure(prepared, max_width)
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        crate::ApproxTextEngine.layout(prepared, size)
+    }
+}
+
+/// A list of `count` rows, each a cell holding a text that says
+/// `label(index)`, bound as the runtime binds them: the mount batch of
+/// the commit that laid the rows out.
+fn list_of_labels<M: TextEngine>(
+    c: &mut Core<M>,
+    count: u32,
+    label: &dyn Fn(u32) -> String,
+) -> MountBatch {
+    apply(
+        c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(20.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(count),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    c.take_paced_list_binds(usize::MAX, &mut binds);
+    let mut next_id = 100;
+    for bind in binds {
+        for (slot, index) in bind.binds {
+            let (cell, text, leaf) = (next_id, next_id + 1, next_id + 2);
+            next_id += 3;
+            apply(
+                c,
+                vec![
+                    Op::Create {
+                        id: cell,
+                        tag: Tag::Cell,
+                    },
+                    Op::SetProp {
+                        id: cell,
+                        prop: Prop::Slot(CellSlot::Item(slot)),
+                    },
+                    Op::Insert {
+                        parent: bind.list,
+                        child: cell,
+                        before: None,
+                    },
+                    Op::Create {
+                        id: text,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: leaf,
+                        text: label(index),
+                    },
+                    Op::Insert {
+                        parent: text,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: cell,
+                        child: text,
+                        before: None,
+                    },
+                    Op::SetProp {
+                        id: cell,
+                        prop: Prop::CellIndex(index),
+                    },
+                ],
+            );
+        }
+    }
+    c.commit().expect("the rows are laid out")
+}
+
+/// The frames and text content boxes of a batch, by node id.
+fn frames_and_texts(batch: &MountBatch) -> Vec<(NodeId, Bounds<Points>)> {
+    let mut out: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Frame { id, frame } => Some((*id, *frame)),
+            MountItem::Text { id, content, .. } => Some((*id + 1_000_000, *content)),
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+#[test]
+fn equal_texts_in_a_commit_share_one_typesetting() {
+    let engine = BatchEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    list_of_labels(&mut c, 1000, &|_| "Same label".into());
+    // Every row says the same: one preparation for all of them.
+    assert_eq!(engine.prepares.get(), 1);
+    assert!(c.measure_cache.shared.hits > 0);
+    // Released with the rows' own once laid out.
+    assert_eq!(c.measure_cache.shared.len(), 0);
+
+    let engine = BatchEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    list_of_labels(&mut c, 1000, &|i| format!("Row {i}"));
+    let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
+    assert!(rows > 16, "a screen of rows: {rows}");
+    assert_eq!(engine.prepares.get(), rows);
+}
+
+#[test]
+fn cold_list_cells_prepare_their_texts_in_one_batch() {
+    let concurrent = BatchEngine {
+        concurrent: true,
+        ..Default::default()
+    };
+    let mut c = Core::new(concurrent.clone(), size_pt(320.0, 480.0));
+    let batched = list_of_labels(&mut c, 1000, &|i| format!("Row {}", i % 40));
+    let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
+    let distinct = rows.min(40);
+    assert!(distinct >= COLD_BATCH_MIN, "{distinct} distinct labels");
+    // One call for the distinct labels of the rows laid out for the first
+    // time, and nothing prepared again as layout measured them.
+    assert_eq!(*concurrent.batches.borrow(), vec![distinct]);
+    assert_eq!(concurrent.prepares.get(), distinct);
+    assert_eq!(c.measure_cache.prepares, distinct as u64);
+
+    // Laid out exactly as an engine preparing one text at a time lays them.
+    let serial = BatchEngine::default();
+    let mut s = Core::new(serial.clone(), size_pt(320.0, 480.0));
+    let one_by_one = list_of_labels(&mut s, 1000, &|i| format!("Row {}", i % 40));
+    assert!(serial.batches.borrow().is_empty());
+    assert_eq!(frames_and_texts(&batched), frames_and_texts(&one_by_one));
+
+    // A scroll binding a few rows again leaves them to layout.
+    c.set_scroll_offset(2, point(px(0.0), px(60.0)), u32::MAX);
+    c.commit();
+    assert_eq!(concurrent.batches.borrow().len(), 1);
 }

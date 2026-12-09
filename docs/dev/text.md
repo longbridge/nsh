@@ -58,6 +58,19 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Shared and concurrent preparation**: a block's typesetting state (`TextEngine::Prepared`) is an `Rc` that blocks
+  with the same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's
+  layout hash and checked against the text: equal, or equal but for colors when the engine draws them from the text).
+  The states go when the commit is laid out, as each block's own went before, so no typesetting outlives a commit
+  but during a live resize. An engine whose preparation is safe on any thread says so
+  (`TextEngine::prepares_concurrently`) and implements `prepare_many` with `nsh_core::prepare_on_threads`, which
+  splits a batch over threads scoped to the call (the calling one among them, at least `PREPARE_CHUNK` texts each).
+  Before `Core::layout_cells` lays out the cells that changed, `prepare_cold_cells` gathers their texts never
+  measured (no state, no measurement, not estimated), dedupes them and, at `COLD_BATCH_MIN` distinct texts or more,
+  prepares them in one call: each cell is a layout root of its own and preparing reads only its text, so Taffy still
+  lays the cells out on the engine thread and only the shaping moves. The macOS CoreText engine opts in (its font
+  and paragraph-style caches are behind locks; up to four threads); the other engines prepare one text at a time as
+  layout first needs it.
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile

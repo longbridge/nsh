@@ -6,7 +6,10 @@ use std::{
     ffi::c_void,
     ops::Range,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use nsh_core::{
@@ -65,9 +68,13 @@ type FontKey = (
 /// Caches fonts, two generations of 64 ([`Generations`]): an app animating
 /// `fontSize` would otherwise grow it without limit, and clearing it when
 /// full would make the fonts every other text uses again.
+///
+/// Behind a lock: the threads [`CoreTextEngine::prepare_many`] prepares
+/// on share it. Uncontended but for those, and held for one lookup (or
+/// the making of one font, which the other threads would make too).
 #[derive(Default)]
 struct FontCache {
-    fonts: RefCell<Generations<FontKey, CFRetained<CTFont>, 64>>,
+    fonts: Mutex<Generations<FontKey, CFRetained<CTFont>, 64>>,
 }
 
 impl FontCache {
@@ -85,12 +92,13 @@ impl FontCache {
 
     fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
         self.fonts
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(Self::key(style), || make_font(style))
     }
 
     fn clear(&self) {
-        self.fonts.borrow_mut().clear();
+        self.fonts.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -401,6 +409,14 @@ struct Measured {
 // SAFETY: an immutable frame, only read, under the `typesetting` lock.
 unsafe impl Send for Measured {}
 
+// SAFETY: a text's typesetting state moves once, from the thread that
+// prepared it (`CoreTextEngine::prepare_many`) to the engine thread, and
+// is used from one thread at a time after that, as before. Its string is
+// no longer changed once prepared, its framesetter is only used under its
+// `typesetting` lock, and CoreText and CoreFoundation objects may be used
+// and released on any thread.
+unsafe impl Send for Prepared {}
+
 impl Measured {
     /// Whether laying the text out `width` wide and `height` tall breaks
     /// and places its lines as this frame did: as wide (or, for lines
@@ -505,6 +521,29 @@ unsafe impl Sync for CoreTextLayout {}
 pub struct CoreTextEngine {
     fonts: FontCache,
     paragraphs: ParagraphStyles,
+    /// How many threads [`TextEngine::prepare_many`] prepares on: the
+    /// cores the process may use, up to [`PREPARE_THREADS`].
+    threads: OnceLock<usize>,
+}
+
+// SAFETY: its caches are behind locks, and what they hold (fonts,
+// paragraph styles) are immutable CoreText objects, which CoreText allows
+// any thread to use: the threads `prepare_many` prepares on share them.
+unsafe impl Sync for CoreTextEngine {}
+
+/// The most threads [`CoreTextEngine::prepare_many`] prepares on: past a
+/// few the lock on the font cache and CoreText's own locks take back what
+/// another thread gives.
+const PREPARE_THREADS: usize = 4;
+
+impl CoreTextEngine {
+    fn threads(&self) -> usize {
+        *self.threads.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(PREPARE_THREADS)
+        })
+    }
 }
 
 const WHOLE: CFRange = CFRange {
@@ -980,16 +1019,18 @@ fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
 /// Paragraph styles by their settings, shared by the texts that have them.
 /// Each attributed string retains its own, and a new one copies CoreText's
 /// default tab stops: about a kilobyte per text a page keeps. Immutable,
-/// so texts on any thread may share one. Bounded like [`FontCache`].
+/// so texts on any thread may share one. Bounded and locked like
+/// [`FontCache`].
 #[derive(Default)]
 struct ParagraphStyles {
-    styles: RefCell<Generations<ParagraphKey, CFRetained<CTParagraphStyle>, 64>>,
+    styles: Mutex<Generations<ParagraphKey, CFRetained<CTParagraphStyle>, 64>>,
 }
 
 impl ParagraphStyles {
     fn get(&self, key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
         self.styles
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(key, || paragraph_style(key))
     }
 }
@@ -1363,6 +1404,20 @@ fn prepare_options(
 
 impl TextEngine for CoreTextEngine {
     type Prepared = Prepared;
+
+    /// CoreText typesets on any thread: making a text's attributed string
+    /// and framesetter (which shapes it) reads nothing but the text, the
+    /// fonts and the paragraph styles, both behind locks. The threads are
+    /// scoped to the call ([`nsh_core::prepare_on_threads`]), so what
+    /// AppKit autoreleases on them (a font made there) is drained as each
+    /// exits.
+    fn prepares_concurrently(&self) -> bool {
+        self.threads() > 1
+    }
+
+    fn prepare_many(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
+        nsh_core::prepare_on_threads(self, texts, self.threads())
+    }
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
         prepare_options(self, text, &nsh_core::AttachmentAlignments::default(), None)
@@ -3947,6 +4002,49 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    #[test]
+    fn texts_prepared_on_threads_measure_as_texts_prepared_alone() {
+        let engine = CoreTextEngine::default();
+        let texts: Vec<AttributedText> = (0..64)
+            .map(|i| {
+                let mut t = AttributedText::default();
+                let size = Points(12.0 + (i % 5) as f32);
+                let weight = if i % 3 == 0 { 700 } else { 400 };
+                t.push(
+                    &format!("Row {i}: the quick brown fox jumps over the lazy dog"),
+                    ResolvedTextStyle {
+                        font_size: size,
+                        font_weight: weight,
+                        ..Default::default()
+                    },
+                );
+                t
+            })
+            .collect();
+        let (alignments, options) = Default::default();
+        let requests: Vec<_> = texts
+            .iter()
+            .map(|t| nsh_core::PrepareRequest::new(t, &alignments, &options))
+            .collect();
+        let together = if engine.prepares_concurrently() {
+            engine.prepare_many(&requests)
+        } else {
+            nsh_core::prepare_on_threads(&engine, &requests, 4)
+        };
+        assert_eq!(together.len(), texts.len());
+        for (prepared, text) in together.iter().zip(&texts) {
+            let alone = engine.prepare(text);
+            for width in [None, Some(Points(120.0)), Some(Points(300.0))] {
+                assert_eq!(
+                    engine.measure(prepared, width),
+                    engine.measure(&alone, width),
+                    "{:?} at {width:?}",
+                    text.text
+                );
+            }
+        }
+    }
 
     #[test]
     fn explicit_features_change_ligature_measurement() {

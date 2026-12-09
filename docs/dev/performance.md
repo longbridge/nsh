@@ -4,6 +4,22 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Shared and concurrent text preparation (`nsh-core` `text.rs`, `core/mod.rs`; `nsh-platform-macos` `text.rs`,
+2026-12-10, Apple Silicon, macOS 27.2, against `340f32387`): equal texts in a commit share one typesetting state, and
+CoreText prepares the never-measured texts of list cells laid out together on up to four scoped threads.
+
+- `nsh test examples/counter/App.tsx --trace` (debug, three runs) keeps 56 ops, 50 mount items and 15 nodes; first
+  commit 570–611 µs.
+- `nsh test examples/bench/RowsTs.tsx --trace` (debug, headless, five runs each, first commit): 1,040 ops, 912 mount
+  items, 217 nodes before and after; median 7,377 µs before, 7,471 µs after (the headless engine prepares one text at
+  a time, so only the sharing applies, and the rows' labels all differ).
+- CoreText, release, preparing `n` distinct 14 pt list labels and measuring each at 300 pt, median of 15: n = 16,
+  248 µs serial / 243 µs `prepare_many`; n = 40, 629 / 572 µs (−9%); n = 128, 2,118 / 1,771 µs (−16%). The font cache
+  lock and CoreText's own locks keep the gain well below the thread count; a batch below `COLD_BATCH_MIN` (16
+  distinct texts) stays serial.
+- A list of 1,000 rows that all say the same (`core::tests::equal_texts_in_a_commit_share_one_typesetting`) prepares
+  one text instead of one per row.
+
 macOS footprint, launch latency, idle CPU, and binary size (`nsh-platform-macos`, `nsh-platform-apple`,
 `nsh-engine`, `nsh-core`, `nsh-cli`, `Cargo.toml`, 2026-12-09, Apple M3, macOS 27.2, release, against `93db6ae51`):
 

@@ -1491,6 +1491,80 @@ impl TextOptions {
     }
 }
 
+/// One text [`TextEngine::prepare_many`] prepares: what
+/// [`TextEngine::prepare_with`] takes, borrowed.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PrepareRequest<'a> {
+    /// The text's characters, runs and attachments.
+    pub text: &'a AttributedText,
+    /// Its attachments' alignments.
+    pub alignments: &'a AttachmentAlignments,
+    /// What else the block asks of its engine.
+    pub options: &'a TextOptions,
+}
+
+impl<'a> PrepareRequest<'a> {
+    /// A request to prepare `text` as [`TextEngine::prepare_with`] would.
+    pub fn new(
+        text: &'a AttributedText,
+        alignments: &'a AttachmentAlignments,
+        options: &'a TextOptions,
+    ) -> Self {
+        Self {
+            text,
+            alignments,
+            options,
+        }
+    }
+}
+
+/// Prepares `texts` on up to `threads` threads, the calling one among
+/// them, in order: what an engine whose preparation is safe on any thread
+/// ([`TextEngine::prepares_concurrently`]) gives
+/// [`TextEngine::prepare_many`].
+///
+/// The threads are scoped to this call: no pool outlives it, so two
+/// surfaces' engines never share one. Each thread takes a run of at least
+/// [`PREPARE_CHUNK`] texts, so a short batch stays on the calling thread,
+/// where starting a thread would cost more than it saves. A panic in a
+/// thread is raised again here.
+pub fn prepare_on_threads<E>(
+    engine: &E,
+    texts: &[PrepareRequest<'_>],
+    threads: usize,
+) -> Vec<E::Prepared>
+where
+    E: TextEngine + Sync + ?Sized,
+    E::Prepared: Send,
+{
+    let prepare = |r: &PrepareRequest<'_>| engine.prepare_with(r.text, r.alignments, r.options);
+    let threads = threads.clamp(1, texts.len().div_ceil(PREPARE_CHUNK).max(1));
+    if threads == 1 {
+        return texts.iter().map(prepare).collect();
+    }
+    let chunk = texts.len().div_ceil(threads);
+    let mut chunks = texts.chunks(chunk);
+    let own = chunks.next().unwrap_or_default();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = chunks
+            .map(|chunk| scope.spawn(move || chunk.iter().map(prepare).collect::<Vec<_>>()))
+            .collect();
+        let mut out: Vec<E::Prepared> = own.iter().map(prepare).collect();
+        out.reserve(texts.len() - out.len());
+        for worker in workers {
+            match worker.join() {
+                Ok(prepared) => out.extend(prepared),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        out
+    })
+}
+
+/// The fewest texts [`prepare_on_threads`] gives one thread.
+pub const PREPARE_CHUNK: usize = 8;
+
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
 /// All methods run on the engine thread, so implementations must not touch
@@ -1526,6 +1600,27 @@ pub trait TextEngine {
     ) -> Self::Prepared {
         let _ = options;
         self.prepare_aligned(text, alignments)
+    }
+
+    /// Whether [`TextEngine::prepare_many`] prepares its texts on several
+    /// threads. The core then gathers the texts of list cells laid out for
+    /// the first time and prepares them in one call before laying the cells
+    /// out; an engine that prepares one text at a time is asked for each
+    /// as layout first needs it, as before.
+    fn prepares_concurrently(&self) -> bool {
+        false
+    }
+
+    /// Prepares each of `texts` as [`TextEngine::prepare_with`] does, in
+    /// order. The default prepares them one after the other; an engine
+    /// whose preparation (shaping) is safe on any thread overrides it with
+    /// [`prepare_on_threads`] and says so in
+    /// [`TextEngine::prepares_concurrently`].
+    fn prepare_many(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        texts
+            .iter()
+            .map(|r| self.prepare_with(r.text, r.alignments, r.options))
+            .collect()
     }
 
     /// Size of the prepared text with an optional maximum width.
@@ -1664,6 +1759,14 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         options: &TextOptions,
     ) -> Self::Prepared {
         (**self).prepare_with(text, alignments, options)
+    }
+
+    fn prepares_concurrently(&self) -> bool {
+        (**self).prepares_concurrently()
+    }
+
+    fn prepare_many(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        (**self).prepare_many(texts)
     }
 
     fn breaks_lines_greedily(&self) -> bool {
@@ -2306,7 +2409,7 @@ impl ApproxLayout {
 /// valid for one ratio and go when it changes. On a grid surface (a
 /// terminal) they are rounded up to its whole Cells instead
 /// ([`MeasureCache::set_cell`]).
-pub(crate) struct MeasureCache {
+pub(crate) struct MeasureCache<P> {
     current: FxHashMap<(u64, u32), Size<Points>>,
     previous: FxHashMap<(u64, u32), Size<Points>>,
     pixel_ratio: f32,
@@ -2325,9 +2428,137 @@ pub(crate) struct MeasureCache {
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
+    /// Typesetting states equal paragraphs share ([`SharedPrepared`]).
+    pub(crate) shared: SharedPrepared<P>,
+    /// How many times the text engine prepared a text.
+    pub(crate) prepares: u64,
 }
 
-impl Default for MeasureCache {
+/// The typesetting state ([`TextEngine::Prepared`]) of the texts a
+/// surface prepared in this commit, shared by every block whose text is
+/// the same: the rows of a list that say the same thing, the field sample
+/// of each input. Each block holds a reference while it is laid out, as it
+/// held its own state before.
+///
+/// Released once the commit is laid out (`Core::commit_items`), its
+/// rounds done, or once a live resize ends: holding no state between
+/// commits is what keeps a long page's typesetting from staying in
+/// memory. Within a commit a later round (the rows a list binds once it
+/// placed the first ones) takes the states an earlier one prepared.
+///
+/// Keyed by the block's layout hash (its text's
+/// [`AttributedText::layout_hash`] with what else preparing reads:
+/// alignments, options), and checked against the text it was prepared
+/// from: the same text, or one differing in colors alone when the engine
+/// draws them from the text ([`TextEngine::draws_colors_from_text`]).
+/// Two generations, as [`MeasureCache`]'s measurements: never more than
+/// `2 * GENERATION` states.
+pub(crate) struct SharedPrepared<P> {
+    current: FxHashMap<u64, SharedEntry<P>>,
+    previous: FxHashMap<u64, SharedEntry<P>>,
+    /// How many times a block took a state another block prepared.
+    pub(crate) hits: u64,
+}
+
+struct SharedEntry<P> {
+    text: Arc<AttributedText>,
+    alignments: AttachmentAlignments,
+    options: TextOptions,
+    prepared: std::rc::Rc<P>,
+}
+
+impl<P> Default for SharedPrepared<P> {
+    fn default() -> Self {
+        Self {
+            current: FxHashMap::default(),
+            previous: FxHashMap::default(),
+            hits: 0,
+        }
+    }
+}
+
+impl<P> SharedPrepared<P> {
+    const GENERATION: usize = 128;
+
+    /// The state kept under `key` when it was prepared from a text that
+    /// typesets as `text` does.
+    pub(crate) fn get(
+        &mut self,
+        key: u64,
+        text: &Arc<AttributedText>,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+        colors_from_text: bool,
+    ) -> Option<std::rc::Rc<P>> {
+        let fits = |e: &SharedEntry<P>| {
+            e.alignments == *alignments
+                && e.options == *options
+                && (Arc::ptr_eq(&e.text, text)
+                    || if colors_from_text {
+                        e.text.same_but_colors(text)
+                    } else {
+                        *e.text == **text
+                    })
+        };
+        if let Some(e) = self.current.get(&key) {
+            if !fits(e) {
+                return None;
+            }
+            self.hits += 1;
+            return Some(e.prepared.clone());
+        }
+        let e = self.previous.remove(&key)?;
+        if !fits(&e) {
+            return None;
+        }
+        self.hits += 1;
+        let prepared = e.prepared.clone();
+        self.insert_entry(key, e);
+        Some(prepared)
+    }
+
+    /// Keeps `prepared`, `text`'s state, for the next block with that
+    /// text in this commit.
+    pub(crate) fn insert(
+        &mut self,
+        key: u64,
+        text: &Arc<AttributedText>,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+        prepared: &std::rc::Rc<P>,
+    ) {
+        self.insert_entry(
+            key,
+            SharedEntry {
+                text: text.clone(),
+                alignments: alignments.clone(),
+                options: *options,
+                prepared: prepared.clone(),
+            },
+        );
+    }
+
+    fn insert_entry(&mut self, key: u64, entry: SharedEntry<P>) {
+        if self.current.len() >= Self::GENERATION && !self.current.contains_key(&key) {
+            self.previous = std::mem::take(&mut self.current);
+            self.current.reserve(Self::GENERATION);
+        }
+        self.current.insert(key, entry);
+    }
+
+    /// Lets every state go (the commit is laid out, the fonts changed).
+    pub(crate) fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
+impl<P> Default for MeasureCache<P> {
     fn default() -> Self {
         Self {
             current: FxHashMap::default(),
@@ -2338,11 +2569,13 @@ impl Default for MeasureCache {
             lines: Vec::new(),
             measures: 0,
             prepared_layouts: Vec::new(),
+            shared: SharedPrepared::default(),
+            prepares: 0,
         }
     }
 }
 
-impl MeasureCache {
+impl<P> MeasureCache<P> {
     const GENERATION: usize = 512;
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
@@ -2360,8 +2593,10 @@ impl MeasureCache {
         }
     }
 
-    /// Clears [`Self::prepared_layouts`] and trims oversized scratch capacity.
+    /// Clears [`Self::prepared_layouts`] and trims oversized scratch
+    /// capacity, and lets the shared states go ([`SharedPrepared`]).
     pub(crate) fn clear_prepared(&mut self) {
+        self.shared.clear();
         self.prepared_layouts.clear();
         if self.prepared_layouts.capacity() > Self::PREPARED_SCRATCH_CAP {
             self.prepared_layouts.shrink_to(Self::PREPARED_SCRATCH_CAP);
@@ -2418,6 +2653,8 @@ impl MeasureCache {
         self.current.clear();
         self.previous.clear();
         self.lines.clear();
+        // Typesetting states hold the fonts they were made with.
+        self.shared.clear();
     }
 
     /// The height of a line of text in `style` under `strut`, as measured
@@ -2547,6 +2784,127 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine safe on any thread that notes the threads it prepared on.
+    #[derive(Default)]
+    struct Threads {
+        seen: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl TextEngine for Threads {
+        type Prepared = String;
+
+        fn prepare(&self, text: &AttributedText) -> String {
+            let id = std::thread::current().id();
+            let mut seen = self.seen.lock().unwrap();
+            if !seen.contains(&id) {
+                seen.push(id);
+            }
+            text.text.clone()
+        }
+
+        fn measure(&self, _: &String, _: Option<Points>) -> Size<Points> {
+            Size::default()
+        }
+
+        fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    #[test]
+    fn prepare_on_threads_keeps_the_order_and_spreads_the_work() {
+        let texts: Vec<AttributedText> = (0..100)
+            .map(|i| AttributedText {
+                text: format!("text {i}"),
+                ..Default::default()
+            })
+            .collect();
+        let (alignments, options) = (AttachmentAlignments::default(), TextOptions::default());
+        let requests: Vec<_> = texts
+            .iter()
+            .map(|t| PrepareRequest::new(t, &alignments, &options))
+            .collect();
+        let engine = Threads::default();
+        let prepared = prepare_on_threads(&engine, &requests, 4);
+        let expected: Vec<String> = texts.iter().map(|t| t.text.clone()).collect();
+        assert_eq!(prepared, expected);
+        assert_eq!(engine.seen.lock().unwrap().len(), 4);
+        assert!(
+            engine
+                .seen
+                .lock()
+                .unwrap()
+                .contains(&std::thread::current().id())
+        );
+
+        // A batch shorter than two runs stays on the calling thread.
+        let engine = Threads::default();
+        let few = prepare_on_threads(&engine, &requests[..PREPARE_CHUNK], 8);
+        assert_eq!(few.len(), PREPARE_CHUNK);
+        assert_eq!(
+            *engine.seen.lock().unwrap(),
+            vec![std::thread::current().id()]
+        );
+        assert!(prepare_on_threads(&engine, &[], 8).is_empty());
+    }
+
+    #[test]
+    fn shared_prepared_states_match_their_text_and_stay_bounded() {
+        let red = Arc::new(AttributedText {
+            text: "label".into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 5,
+                style: ResolvedTextStyle {
+                    color: Color(0xff00_00ff),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        });
+        let mut blue = (*red).clone();
+        blue.spans[0].style.color = Color(0x0000_ffff);
+        let blue = Arc::new(blue);
+        let (alignments, options) = (AttachmentAlignments::default(), TextOptions::default());
+        let mut shared = SharedPrepared::<u32>::default();
+        let key = red.layout_hash();
+        shared.insert(key, &red, &alignments, &options, &std::rc::Rc::new(7));
+        assert_eq!(
+            shared
+                .get(key, &red, &alignments, &options, false)
+                .as_deref(),
+            Some(&7)
+        );
+        // Another color: the same state only where colors are drawn from
+        // the text.
+        assert!(
+            shared
+                .get(key, &blue, &alignments, &options, false)
+                .is_none()
+        );
+        assert_eq!(
+            shared
+                .get(key, &blue, &alignments, &options, true)
+                .as_deref(),
+            Some(&7)
+        );
+        // Other options are another preparation.
+        let indented = TextOptions::default().indent(px(4.0));
+        assert!(
+            shared
+                .get(key, &red, &alignments, &indented, true)
+                .is_none()
+        );
+        assert_eq!(shared.hits, 2);
+
+        for i in 0..1000u64 {
+            shared.insert(i, &red, &alignments, &options, &std::rc::Rc::new(0));
+        }
+        assert!(shared.len() <= 2 * SharedPrepared::<u32>::GENERATION);
+        shared.clear();
+        assert_eq!(shared.len(), 0);
+    }
 
     #[test]
     fn push_merges_and_counts_utf16() {
@@ -2728,13 +3086,13 @@ mod tests {
 
     #[test]
     fn measure_cache_is_bounded_and_promotes() {
-        let mut cache = MeasureCache::default();
+        let mut cache = MeasureCache::<()>::default();
         cache.insert(1, Some(px(100.0)), size(px(1.0), px(1.0)));
         for i in 0..10_000u64 {
             cache.insert(1000 + i, None, Size::default());
             // Keep entry 1 hot: every lookup promotes it.
             assert!(cache.get(1, Some(px(100.0))).is_some());
-            assert!(cache.len() <= 2 * MeasureCache::GENERATION);
+            assert!(cache.len() <= 2 * MeasureCache::<()>::GENERATION);
         }
         assert!(cache.get(1, Some(px(99.0))).is_none());
         assert!(cache.get(1000, None).is_none(), "cold entries are evicted");
