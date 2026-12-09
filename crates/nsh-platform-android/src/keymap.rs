@@ -197,8 +197,11 @@ fn remove(keys: &mut Vec<i32>, code: i32) -> bool {
 /// (`KeyEvent.getUnicodeChar(0)`, 0 for none), `meta` its meta state.
 /// This is the app's shortcut vocabulary, not the raw event: a key that
 /// types no ASCII there is the US layout's key of the same code.
+/// Bindings name keys by the US layout's characters, so the keypad's `+`
+/// and `*` are `shift+=` and `shift+8`, as on the main keyboard (`"+"` is
+/// no valid binding); its `-`, `/` and `.` are themselves.
 pub(crate) fn keystroke(code: i32, unicode: i32, meta: i32) -> Option<Keystroke> {
-    let modifiers = modifiers(meta);
+    let mut modifiers = modifiers(meta);
     let key = match Key::from_android_keycode(code)? {
         us @ Key::Char(c) if c != ' ' => match char::from_u32(unicode as u32) {
             Some(c) if c.is_ascii_graphic() => Key::Char(c.to_ascii_lowercase()),
@@ -206,7 +209,27 @@ pub(crate) fn keystroke(code: i32, unicode: i32, meta: i32) -> Option<Keystroke>
         },
         named => named,
     };
+    let key = match key {
+        Key::Char(c) if is_keypad_operator(code) => match c {
+            '+' => {
+                modifiers.shift = true;
+                Key::Char('=')
+            }
+            '*' => {
+                modifiers.shift = true;
+                Key::Char('8')
+            }
+            c => Key::Char(c),
+        },
+        key => key,
+    };
     Some(Keystroke { modifiers, key })
+}
+
+/// Whether key `code` is one of the keypad's operators or its decimal
+/// point (`KEYCODE_NUMPAD_DIVIDE` to `KEYCODE_NUMPAD_DOT`).
+fn is_keypad_operator(code: i32) -> bool {
+    (154..=158).contains(&code)
 }
 
 /// The core's modifiers for Android's meta state.
@@ -919,6 +942,33 @@ mod tests {
         // A layout typing another letter there (AZERTY's A on Q's key).
         assert_eq!(keystroke(45, 'a' as i32, 0), parse("a"));
         assert_eq!(keystroke(59, 0, META_SHIFT_ON), None);
+    }
+
+    /// The keypad's operators match the bindings the main keyboard's
+    /// characters do: `+` is `shift+=`, `*` is `shift+8`, and `-`, `/`
+    /// and `.` are themselves (#5083).
+    #[test]
+    fn keypad_operators_match_their_bindings() {
+        let parse = |t| Keystroke::parse(t, nsh_core::platform::Os::Android).ok();
+        // `KEYCODE_NUMPAD_ADD` etc. with `getUnicodeChar(0)` as the
+        // emulator's keyboard reports it.
+        assert_eq!(keystroke(157, '+' as i32, 0), parse("shift+="));
+        assert_eq!(keystroke(155, '*' as i32, 0), parse("shift+8"));
+        assert_eq!(keystroke(156, '-' as i32, 0), parse("minus"));
+        assert_eq!(keystroke(154, '/' as i32, 0), parse("/"));
+        // The decimal point types nothing without Num Lock.
+        assert_eq!(keystroke(158, 0, 0), parse("."));
+        assert_eq!(keystroke(158, '.' as i32, 0), parse("."));
+        // Modifiers held stay.
+        assert_eq!(
+            keystroke(157, '+' as i32, META_CTRL_ON),
+            parse("ctrl+shift+=")
+        );
+        // The keypad's digits and Enter as before; the main keyboard's
+        // minus too.
+        assert_eq!(keystroke(145, '1' as i32, 0), parse("1"));
+        assert_eq!(keystroke(160, '\n' as i32, 0), parse("enter"));
+        assert_eq!(keystroke(69, '-' as i32, 0), parse("minus"));
     }
 
     #[test]

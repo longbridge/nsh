@@ -229,7 +229,8 @@ impl Key {
     }
 
     /// The key of Android key code `code` (`KeyEvent.KEYCODE_*`); the
-    /// keypad's digits and Enter, and the D-pad's center (Enter), too.
+    /// keypad's digits, operators and Enter, and the D-pad's center
+    /// (Enter), too.
     pub fn from_android_keycode(code: i32) -> Option<Key> {
         Some(match code {
             7..=16 => Key::Char(char::from(b'0' + (code - 7) as u8)),
@@ -251,6 +252,12 @@ impl Key {
             124 => Key::Insert,
             131..=142 => Key::F((code - 130) as u8),
             144..=153 => Key::Char(char::from(b'0' + (code - 144) as u8)),
+            // The keypad's operators and decimal point.
+            154 => Key::Char('/'),
+            155 => Key::Char('*'),
+            156 => Key::Char('-'),
+            157 => Key::Char('+'),
+            158 => Key::Char('.'),
             _ => {
                 return ANDROID_KEYS
                     .iter()
@@ -1428,7 +1435,14 @@ mod tests {
         assert_eq!(Key::from_android_keycode(160), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(23), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(59), None);
-        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=153).contains(c)) {
+        assert_eq!(Key::from_android_keycode(154), Some(Key::Char('/')));
+        assert_eq!(Key::from_android_keycode(155), Some(Key::Char('*')));
+        assert_eq!(Key::from_android_keycode(156), Some(Key::Char('-')));
+        assert_eq!(Key::from_android_keycode(157), Some(Key::Char('+')));
+        assert_eq!(Key::from_android_keycode(158), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=158).contains(c)) {
             if let Some(key) = Key::from_android_keycode(code) {
                 assert_eq!(key.android_keycode(), Some(code), "{key:?}");
             }
