@@ -1572,7 +1572,8 @@ mod tests {
         // `alloc`/`core` iterator helpers that LLVM ICF merges across modules),
         // and verify each matcher actually hits in the linked graph so a stale
         // pattern cannot pass silently.
-        let matchers: &[(&str, fn(&str) -> bool)] = &[
+        type Matcher = (&'static str, fn(&str) -> bool);
+        let matchers: &[Matcher] = &[
             ("runtime::fs::Fs", |n| {
                 n.contains("7runtime2fs") && n.contains("2Fs") && !n.contains("10ModuleSpec2of")
             }),
