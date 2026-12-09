@@ -64022,6 +64022,118 @@ fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
 }
 
 #[test]
+fn a_deferred_cached_text_in_a_baseline_row_computes_its_first_baseline() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let text_ops = |id, text_id, size: f32, content: &str| {
+        [
+            Op::Create { id, tag: Tag::Text },
+            Op::SetStyle {
+                id,
+                style: style(&[("fontSize", StyleValue::Number(size))]),
+                patch: Default::default(),
+            },
+            Op::CreateText {
+                id: text_id,
+                text: content.into(),
+            },
+            insert(id, text_id),
+        ]
+    };
+
+    // First commit warms `MeasureCache` inside a `flex-row items-baseline`
+    // container so max-width queries (`None` and child widths) match what rows
+    // inside the scroll view will ask.
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        class_op(2, "flex-row items-baseline"),
+    ];
+    ops.extend(text_ops(3, 4, 20.0, "Cached"));
+    ops.extend(text_ops(5, 6, 30.0, "Title"));
+    ops.extend(text_ops(7, 8, 10.0, "Small"));
+    ops.extend([insert(2, 3), insert(2, 5), insert(2, 7), insert(ROOT_ID, 2)]);
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+
+    // Now mount a scroll view (`height = 100`) with three `items-baseline` rows:
+    // - Row 1 (in viewport): `MeasureCache`-hitting `"Cached"` (20 pt) beside uncached `"Fresh"` (20 pt).
+    // - Row 2 (in viewport): `MeasureCache`-hitting `"Title"` (30 pt) beside `MeasureCache`-hitting `"Small"` (10 pt).
+    // - Row 3 (after a 600 pt spacer, initially culled): `"Cached"` (20 pt) beside uncached `"Other"` (20 pt).
+    let mut ops = vec![
+        Op::Create {
+            id: 10,
+            tag: Tag::Scroll,
+        },
+        style_op(10, &[("height", StyleValue::Number(100.0))]),
+        Op::Create {
+            id: 11,
+            tag: Tag::View,
+        },
+        class_op(11, "flex-row items-baseline"),
+        Op::Create {
+            id: 21,
+            tag: Tag::View,
+        },
+        class_op(21, "flex-row items-baseline"),
+        Op::Create {
+            id: 30,
+            tag: Tag::View,
+        },
+        style_op(30, &[("height", StyleValue::Number(600.0))]),
+        Op::Create {
+            id: 31,
+            tag: Tag::View,
+        },
+        class_op(31, "flex-row items-baseline"),
+    ];
+    ops.extend(text_ops(12, 13, 20.0, "Cached"));
+    ops.extend(text_ops(14, 15, 20.0, "Fresh"));
+    ops.extend(text_ops(22, 23, 30.0, "Title"));
+    ops.extend(text_ops(24, 25, 10.0, "Small"));
+    ops.extend(text_ops(32, 33, 20.0, "Cached"));
+    ops.extend(text_ops(34, 35, 20.0, "Other"));
+    ops.extend([
+        insert(11, 12),
+        insert(11, 14),
+        insert(21, 22),
+        insert(21, 24),
+        insert(31, 32),
+        insert(31, 34),
+        insert(10, 11),
+        insert(10, 21),
+        insert(10, 30),
+        insert(10, 31),
+        insert(ROOT_ID, 10),
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 12).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 14).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 11).map(|f| f.size.height.0), Some(25.0));
+    assert_eq!(frame_of(&batch, 22).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 24).map(|f| f.origin.y.0), Some(19.0));
+
+    // Scroll to row 3 so culling un-defers `"Cached"` and `"Other"`.
+    c.set_scroll_offset(10, point(Points::ZERO, Points(600.0)), 0);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 32).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 34).map(|f| f.origin.y.0), Some(0.0));
+    assert_eq!(frame_of(&batch, 31).map(|f| f.size.height.0), Some(25.0));
+}
+
+#[test]
 fn a_row_aligned_by_baseline_propagates_a_nested_texts_first_baseline() {
     let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {

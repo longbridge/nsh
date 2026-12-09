@@ -138,6 +138,8 @@ mod selection_autoscroll;
 mod selection_keys;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod shader_content;
+#[cfg(target_os = "macos")]
+mod shake_input;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod sticky_lookup;
 #[cfg(target_os = "macos")]
@@ -301,6 +303,8 @@ fn main() {
                 fps_collapse::run();
             } else if std::env::var_os("NSH_SCALED_INPUT_CHECK_ONLY").is_some() {
                 scaled_input::run();
+            } else if std::env::var_os("NSH_SHAKE_INPUT_CHECK_ONLY").is_some() {
+                shake_input::run();
             } else if std::env::var_os("NSH_GLASS_OVERLAYS_CHECK_ONLY").is_some() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
@@ -443,6 +447,7 @@ fn main() {
                 text_view_selection::run();
                 fps_collapse::run();
                 scaled_input::run();
+                shake_input::run();
                 popover_input::run();
                 zoom::run();
                 deleted_scroll::run();
