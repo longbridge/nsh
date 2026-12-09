@@ -43164,7 +43164,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     add(&mut c, 12, Tag::View, 10, &[]);
     assert_eq!(escape_bound(&mut c), Some(false));
     js_events(&mut c);
-    assert!(!c.overlay_cancel(true));
+    assert!(!c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).is_empty());
 
     // An overlay of the dialog's takes them.
@@ -43188,7 +43188,7 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     apply(&mut c, vec![listen(18)]);
     assert_eq!(escape_bound(&mut c), Some(true));
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(18, EventKind::Cancel, EventPayload::None)),
@@ -43216,6 +43216,145 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
         events.contains(&(4, EventKind::Cancel, EventPayload::None)),
         "{events:?}"
     );
+}
+
+#[test]
+fn escape_cancels_the_top_overlay_of_the_window_it_is_pressed_in() {
+    use crate::{
+        KeyCapture,
+        desktop::{DesktopCommand, OpenWindow},
+        keymap::{KeyMatch, Keymap, Keystroke},
+        tailwind::state::FOCUSED,
+    };
+    // #5212: two windows of the app's own share one stack of shown
+    // overlays. Escape pressed in window A goes to A's top overlay even
+    // when B's was shown after it, and leaves B's open.
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let open_window = |c: &mut Core<FakeEngine>, id: NodeId, name: &str| {
+        add(c, id, Tag::Modal, ROOT_ID, &[]);
+        let mut open = OpenWindow::default();
+        open.options.id = name.into();
+        c.apply(Op::Command {
+            id,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        })
+        .unwrap();
+        add(c, id + 2, Tag::View, id, &[]);
+    };
+    let show_overlay = |c: &mut Core<FakeEngine>, id: NodeId, parent: NodeId| {
+        add(c, id, Tag::Overlay, parent, &[]);
+        add(c, id + 2, Tag::View, id, &[]);
+        apply(
+            c,
+            vec![Op::Listen {
+                id,
+                event: EventKind::Cancel,
+                enabled: true,
+            }],
+        );
+    };
+    // The newest table of the next commits (one may need the windows'
+    // roots mounted first).
+    let table = |c: &mut Core<FakeEngine>| -> Option<std::sync::Arc<Keymap>> {
+        let mut table = None;
+        for _ in 0..3 {
+            if let Some(batch) = c.commit() {
+                table = batch
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|i| match i {
+                        MountItem::Keymap(k) => Some(k.clone()),
+                        _ => None,
+                    })
+                    .or(table);
+            }
+        }
+        table
+    };
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    let fired = |table: &Keymap, window: NodeId| match table.find_in(window, escape, false, false) {
+        KeyMatch::Fire(id) => Some(id),
+        KeyMatch::None => None,
+        other => panic!("{other:?}"),
+    };
+    let press = |c: &mut Core<FakeEngine>, binding: u32| {
+        js_events(c);
+        assert!(c.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+        c.commit();
+        js_events(c)
+    };
+    let cancelled = |events: &[(NodeId, EventKind, EventPayload)]| -> Vec<NodeId> {
+        events
+            .iter()
+            .filter(|(_, kind, _)| *kind == EventKind::Cancel)
+            .map(|(id, ..)| *id)
+            .collect()
+    };
+
+    open_window(&mut c, 10, "a");
+    open_window(&mut c, 30, "b");
+    table(&mut c);
+    // A's overlay is shown first, then B's: B's is on top of the stack.
+    show_overlay(&mut c, 14, 12);
+    table(&mut c);
+    show_overlay(&mut c, 34, 32);
+    let both = table(&mut c).expect("Escape bound");
+    let in_a = fired(&both, 10).expect("A's Escape");
+    let in_b = fired(&both, 30).expect("B's Escape");
+    assert_ne!(in_a, in_b);
+    // The main window shows no overlay: Escape there is not taken, nor
+    // is back (its root's).
+    assert_eq!(fired(&both, ROOT_ID), None);
+    js_events(&mut c);
+    assert!(!c.overlay_cancel(ROOT_ID, true));
+    assert!(js_events(&mut c).is_empty());
+
+    assert_eq!(
+        cancelled(&press(&mut c, in_a)),
+        [14],
+        "A's overlay, not B's"
+    );
+    assert_eq!(cancelled(&press(&mut c, in_b)), [34]);
+
+    // A's content taking Escape leaves B's bound.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 16,
+            prop: Prop::KeyCapture(KeyCapture::keys([escape])),
+        }],
+    );
+    c.set_states(16, FOCUSED);
+    let focused = table(&mut c).expect("a new table");
+    assert_eq!(fired(&focused, 10), None, "A's editor's");
+    assert_eq!(fired(&focused, 30), Some(in_b));
+    c.set_states(16, 0);
+    table(&mut c);
+
+    // A's overlay closes: B's keeps its binding, A has none.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 12,
+            child: 14,
+        }],
+    );
+    let only_b = table(&mut c).expect("a new table");
+    assert_eq!(fired(&only_b, 10), None);
+    assert_eq!(fired(&only_b, 30), Some(in_b));
+    assert_eq!(cancelled(&press(&mut c, in_b)), [34]);
+    // A key matched in the old table still names A: B's overlay does not
+    // hear it.
+    assert!(cancelled(&press(&mut c, in_a)).is_empty());
 }
 
 #[test]
@@ -68267,7 +68406,7 @@ fn an_overlay_leaves_escape_to_focused_content_that_captures_it() {
     );
     assert_eq!(escape_bound(&mut c), Some(false));
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(4, EventKind::Cancel, EventPayload::None)),
@@ -68328,7 +68467,7 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     assert_eq!(escape_bound(&mut c), Some(true));
     assert!(root_hears_back(&c), "the popover hears back");
     js_events(&mut c);
-    assert!(c.overlay_cancel(false));
+    assert!(c.overlay_cancel(ROOT_ID, false));
     assert_eq!(cancelled(&mut c), [6], "Escape is the stack's");
     assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
     c.commit();
@@ -68340,8 +68479,8 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
         !root_hears_back(&c),
         "only the stack left: back is not listened to"
     );
-    assert!(!c.overlay_cancel(true));
-    assert!(c.overlay_cancel(false), "Escape still is");
+    assert!(!c.overlay_cancel(ROOT_ID, true));
+    assert!(c.overlay_cancel(ROOT_ID, false), "Escape still is");
     assert_eq!(cancelled(&mut c), [6]);
 
     apply(
@@ -68350,7 +68489,7 @@ fn an_escape_only_overlay_hears_escape_and_leaves_back_to_what_is_under_it() {
     );
     c.commit();
     assert!(root_hears_back(&c), "back again once it hears it");
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     assert_eq!(cancelled(&mut c), [6]);
 }
 
@@ -68437,11 +68576,11 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
     let closing = |id, closing| overlay_prop(id, crate::OverlayProp::Closing(closing));
     assert_eq!(escape_bound(&mut c), Some(true));
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
 
     apply(&mut c, vec![closing(6, true)]);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     let events = js_events(&mut c);
     assert!(
         events.contains(&(4, EventKind::Cancel, EventPayload::None))
@@ -68455,12 +68594,12 @@ fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
         Some(false),
         "both leaving: no binding"
     );
-    assert!(!c.overlay_cancel(true), "nor back");
+    assert!(!c.overlay_cancel(ROOT_ID, true), "nor back");
 
     apply(&mut c, vec![closing(6, false)]);
     assert_eq!(escape_bound(&mut c), Some(true), "taken back");
     js_events(&mut c);
-    assert!(c.overlay_cancel(true));
+    assert!(c.overlay_cancel(ROOT_ID, true));
     assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
 }
 
@@ -68598,7 +68737,7 @@ fn a_focus_outside_the_overlay_does_not_take_its_escape() {
     c.commit();
     c.set_states(2, FOCUSED);
     c.commit();
-    assert!(!c.focus_takes_escape());
+    assert_eq!(c.focus_takes_escape(), None);
 }
 
 mod by_name {
