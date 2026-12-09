@@ -25,11 +25,12 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    Color, Command, EventKind, EventPayload, Point, Points, ScrollBehavior, Size, StickyCell,
-    ViewKind,
+    Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
+    StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
     scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     geom::Mat4,
@@ -243,36 +244,44 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
-    let cells = {
+pub(crate) fn front_sticky(view: &NshView) {
+    enum StickyIds {
+        Small([NodeId; 8], usize),
+        Set(FxHashSet<NodeId>),
+    }
+    let sticky = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
-        view.with_children(|children| {
-            let is_sticky = |v: &NshView| s.sticky.iter().any(|c| c.cell == v.id());
-            // Reorder only when a sticky cell is not among the last children.
-            let at_end = children.iter().rev().take_while(|c| is_sticky(c)).count();
-            let cells: Vec<NshView> = children.iter().filter(|c| is_sticky(c)).cloned().collect();
-            if at_end == cells.len() {
-                Vec::new()
-            } else {
-                cells
+        if s.sticky.len() > 8 {
+            StickyIds::Set(s.sticky.iter().map(|c| c.cell).collect())
+        } else {
+            let mut ids = [0; 8];
+            for (dst, c) in ids.iter_mut().zip(&s.sticky) {
+                *dst = c.cell;
             }
-        })
+            StickyIds::Small(ids, s.sticky.len())
+        }
     };
-    for cell in cells {
-        cell.insert_before(view, None);
-    }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
+    view.move_children_to_end(|v| {
+        let id = v.id();
+        match &sticky {
+            StickyIds::Small(ids, len) => ids[..*len].contains(&id),
+            StickyIds::Set(set) => set.contains(&id),
+        }
+    });
 }
 
 // Mount items.
@@ -305,12 +314,14 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
     shared::scroll_by(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
         std::mem::replace(&mut s.sticky, cells)
     };
@@ -328,8 +339,8 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.
@@ -838,5 +849,224 @@ mod tests {
         assert_eq!(pick(&root, 10.0, 10.0), Some(scroll.clone()));
         scroll.state_mut().scroll.as_mut().unwrap().y = Points(480.0);
         assert_eq!(pick(&root, 10.0, 30.0), Some(cell.clone()));
+    }
+
+    fn sticky_cell(cell: nsh_core::NodeId, start: f32, end: f32) -> StickyCell {
+        let mut s = StickyCell::default();
+        s.cell = cell;
+        s.start = Points(start);
+        s.end = Points(end);
+        s
+    }
+
+    #[test]
+    fn sticky_cells_stay_on_top_after_batch_inserts() {
+        use nsh_core::{MountItem, NodeId, ROOT_ID};
+
+        let surface = Surface::new(Default::default());
+        let apply_batch = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+        };
+        let child_ids = |scroll: &NshView| -> Vec<NodeId> {
+            scroll.with_children(|children| children.iter().map(NshView::id).collect())
+        };
+
+        apply_batch(&[
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::Scroll,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 10,
+                before: None,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 11,
+                before: None,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 12,
+                before: None,
+            },
+            MountItem::StickyCells {
+                id: 2,
+                cells: vec![sticky_cell(10, 0.0, 200.0), sticky_cell(12, 0.0, 1000.0)],
+            },
+        ]);
+        let scroll = surface.mounter.borrow().views.get(2).unwrap();
+        assert_eq!(child_ids(&scroll), vec![11, 10, 12]);
+
+        apply_batch(&[
+            MountItem::Create {
+                id: 13,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 13,
+                before: Some(12),
+            },
+            MountItem::Create {
+                id: 14,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 14,
+                before: None,
+            },
+            MountItem::Create {
+                id: 15,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 15,
+                before: None,
+            },
+        ]);
+        assert_eq!(child_ids(&scroll), vec![11, 13, 14, 15, 10, 12]);
+
+        apply_batch(&[
+            MountItem::StickyCells {
+                id: 2,
+                cells: Vec::new(),
+            },
+            MountItem::Create {
+                id: 16,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: 2,
+                child: 16,
+                before: None,
+            },
+        ]);
+        assert_eq!(child_ids(&scroll), vec![11, 13, 14, 15, 10, 12, 16]);
+    }
+
+    #[test]
+    #[ignore = "benchmark: sticky scroll batch inserts"]
+    fn bench_sticky_insert_batch() {
+        use std::time::Instant;
+
+        use nsh_core::{MountItem, NodeId, ROOT_ID};
+
+        let apply_batch = |surface: &Rc<Surface>, items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(surface, item);
+            }
+            mounter.end_batch(surface);
+        };
+        let run_case = |rows: usize, stickies: usize, append_rows: usize| {
+            let surface = Surface::new(Default::default());
+            let mut init = vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ];
+            let mut cells = Vec::with_capacity(stickies);
+            for s in 0..stickies {
+                let id = 10 + s as NodeId;
+                init.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                init.push(MountItem::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                });
+                cells.push(sticky_cell(id, (s * 200) as f32, ((s + 1) * 200) as f32));
+            }
+            init.push(MountItem::StickyCells { id: 2, cells });
+            apply_batch(&surface, &init);
+
+            let base = 10 + stickies as NodeId;
+            let mut batch = Vec::with_capacity(rows * 2);
+            for i in 0..rows {
+                let id = base + i as NodeId;
+                batch.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                batch.push(MountItem::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                });
+            }
+            let t0 = Instant::now();
+            apply_batch(&surface, &batch);
+            let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let scroll = surface.mounter.borrow().views.get(2).unwrap();
+            scroll.with_children(|children| {
+                let tail: Vec<NodeId> = children[children.len() - stickies..]
+                    .iter()
+                    .map(NshView::id)
+                    .collect();
+                let expected: Vec<NodeId> = (10..10 + stickies as NodeId).collect();
+                assert_eq!(tail, expected);
+            });
+
+            let mut append = Vec::with_capacity(append_rows * 2);
+            let append_base = base + rows as NodeId;
+            for i in 0..append_rows {
+                let id = append_base + i as NodeId;
+                append.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                append.push(MountItem::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                });
+            }
+            let t1 = Instant::now();
+            apply_batch(&surface, &append);
+            let append_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            (mount_ms, append_ms)
+        };
+
+        let _ = run_case(20, 4, 10);
+        for (rows, stickies, append_rows) in [(1_000, 20, 200), (2_000, 20, 200)] {
+            let (mount_ms, append_ms) = run_case(rows, stickies, append_rows);
+            println!(
+                "gpui rows={rows} sticky={stickies} mount_ms={mount_ms:.3} append_{append_rows}_ms={append_ms:.3}"
+            );
+        }
     }
 }

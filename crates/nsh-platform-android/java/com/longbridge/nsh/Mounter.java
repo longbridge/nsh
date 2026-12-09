@@ -345,6 +345,8 @@ final class Mounter {
      * `onLoad`'s natural size, as on the other platforms.
      */
     private final java.util.ArrayList<ImageBox> unsizedImages = new java.util.ArrayList<>();
+    /** Scroll boxes whose children or sticky cells changed in this batch and need {@link ScrollBox#frontSticky} once at its end. */
+    private final java.util.ArrayList<ScrollBox> dirtySticky = new java.util.ArrayList<>();
     /**
      * The inputs whose value from JS the batch being applied dropped as stale:
      * a selection JS set with it in the batch is stale too (its offsets are for
@@ -716,7 +718,11 @@ final class Mounter {
                         start[i] = b.getFloat() * density;
                         end[i] = b.getFloat() * density;
                     }
-                    if (v instanceof ScrollBox) ((ScrollBox) v).setSticky(cells, start, end);
+                    if (v instanceof ScrollBox) {
+                        ScrollBox box = (ScrollBox) v;
+                        box.setSticky(cells, start, end);
+                        markStickyDirty(box);
+                    }
                     break;
                 }
                 case MODAL_CONFIG: {
@@ -818,6 +824,14 @@ final class Mounter {
                 default:
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
+        }
+        if (!dirtySticky.isEmpty()) {
+            for (int i = 0; i < dirtySticky.size(); i++) {
+                ScrollBox box = dirtySticky.get(i);
+                if (views.get(box.id) == box) box.frontSticky();
+                else box.stickyDirty = false;
+            }
+            dirtySticky.clear();
         }
         if (layoutAnimation != null) {
             appear(layoutAnimation[0]);
@@ -1095,7 +1109,14 @@ final class Mounter {
             Dynamic d = statics.get(childId);
             applyDynamic(child, d != null ? d : new Dynamic());
         }
-        if (parent instanceof ScrollBox && ((ScrollBox) parent).hasSticky()) ((ScrollBox) parent).frontSticky();
+        if (parent instanceof ScrollBox) markStickyDirty((ScrollBox) parent);
+    }
+
+    private void markStickyDirty(ScrollBox box) {
+        if (box.hasSticky() && !box.stickyDirty) {
+            box.stickyDirty = true;
+            dirtySticky.add(box);
+        }
     }
 
     private static void detach(View v) {
