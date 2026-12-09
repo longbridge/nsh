@@ -7177,7 +7177,7 @@ fn pin_layer(layer: &CALayer, pin: CATransform3D) {
 }
 
 fn transform_eq(a: &CATransform3D, b: &CATransform3D) -> bool {
-    let bits = |v: CGFloat| (v as f64).to_bits();
+    let bits = |v: CGFloat| v.to_bits();
     bits(a.m11) == bits(b.m11)
         && bits(a.m12) == bits(b.m12)
         && bits(a.m13) == bits(b.m13)
