@@ -6479,6 +6479,23 @@ test("while the app hears the back button it has an entry the browser's back rea
   assert.equal(player.historyDepth, 0);
 });
 
+test("an entry the player pushes carries none of the page's own keys of the entry under it", (t) => {
+  // An app that keeps entries of its own (`history.pushState` from its Rust
+  // or JS, with its keys) and steps back over them with `history.go`: the
+  // player's entry above one is not a second copy of it, which the app's
+  // step back would land on and read as its page again.
+  const { calls, listen, entries, at } = backListenerPlayer(t, () => {});
+  history.pushState({ app: "settings" }, "", "https://a.test/inbox?page=settings");
+  calls.splice(0);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  assert.equal(entries()[at()].state.app, undefined, "the player's entry has its keys only");
+  assert.equal(entries()[at() - 1].state.app, "settings", "the page's entry keeps its own");
+  // An entry rewritten in place keeps the page's keys.
+  history.go(-1);
+  assert.equal(entries()[at()].state.app, "settings");
+});
+
 test("a back the app does not take lets the browser go on, and the entry waits until it listens again", (t) => {
   // No listener takes the press: the core goes back as without them, and
   // nothing goes back.

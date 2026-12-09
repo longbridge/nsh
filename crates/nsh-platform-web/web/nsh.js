@@ -7961,8 +7961,11 @@ class Player {
     return index != null && this.historyBase != null && index < this.historyBase;
   }
 
-  historyState(depth, index = this.historyIndex) {
-    return { ...(history.state ?? {}), nsh: depth, nshSession: this.historySession, nshIndex: index };
+  /** The player's keys on an entry, over `kept`: the keys the page's own
+   * code wrote on it (a host page's or the app's `pushState`), which an
+   * entry rewritten in place keeps. */
+  historyState(depth, index = this.historyIndex, kept = history.state) {
+    return { ...(kept ?? {}), nsh: depth, nshSession: this.historySession, nshIndex: index };
   }
 
   /** A new run starts at the app's first entry. */
@@ -7984,10 +7987,13 @@ class Player {
   }
 
   /** A new entry after the current one, at `depth`, with address `url`
-   * (the current one's when not given): those after it go. */
+   * (the current one's when not given): those after it go. It has the
+   * player's keys only: the page's own keys on the current entry stay
+   * there, as a copy above it would be a second entry of what the page's
+   * code pushed, which its own traversals would land on. */
   pushEntry(depth, url) {
     const index = this.historyIndex + 1;
-    history.pushState(this.historyState(depth, index), "", url);
+    history.pushState(this.historyState(depth, index, null), "", url);
     this.historyDepths.length = index;
     this.historyDepths.push(depth);
     this.historyUrls.length = index;
