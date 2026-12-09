@@ -85,6 +85,23 @@ fn paragraphs_and_emphasis() {
 }
 
 #[test]
+fn single_tildes_are_literal_alongside_double_tilde_strikethrough() {
+    assert_eq!(
+        blocks("全部、~1.1M 字符，预期省 ~100~200 轮，约 -10~18s，~~删~~"),
+        vec![p(vec![
+            t("全部、~1.1M 字符，预期省 ~100~200 轮，约 -10~18s，"),
+            Inline::Strikethrough {
+                content: vec![t("删")]
+            },
+        ])]
+    );
+    assert_eq!(
+        blocks("About ~5 and ~10 items, 3~4 days."),
+        vec![p(vec![t("About ~5 and ~10 items, 3~4 days.")])]
+    );
+}
+
+#[test]
 fn emphasis_beside_cjk_text() {
     // Closing after full-width punctuation, before a digit or a letter.
     assert_eq!(
@@ -435,8 +452,85 @@ fn soft_and_hard_breaks() {
             t("four"),
         ])]
     );
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("one\ntwo\n*three\nfour*")
+            .blocks,
+        vec![p(vec![
+            t("one"),
+            Inline::Break,
+            t("two"),
+            Inline::Break,
+            em(vec![t("three"), Inline::Break, t("four")]),
+        ])]
+    );
+    // Unresolved references and non-tag HTML preserve line breaks too.
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                html: false,
+                ..options()
+            })
+            .markdown("[missing\nref] <raw\ntag>")
+            .blocks,
+        vec![p(vec![
+            t("[missing"),
+            Inline::Break,
+            t("ref] <raw"),
+            Inline::Break,
+            t("tag>"),
+        ])]
+    );
     // CRLF reads as LF.
     assert_eq!(blocks("a\r\nb\r\n\r\nc"), blocks("a\nb\n\nc"));
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("a\r\nb")
+            .blocks,
+        vec![p(vec![t("a"), Inline::Break, t("b")])]
+    );
+    // Multiline Setext headings (soft or hard break) keep their default content and anchor.
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("Getting\nstarted\n-------")
+            .blocks,
+        vec![Block::Heading {
+            level: 2,
+            content: vec![t("Getting started")],
+            anchor: Some("getting-started".into()),
+            align: ColumnAlign::None,
+        }]
+    );
+    for preserve in [false, true] {
+        assert_eq!(
+            Parser::new()
+                .options(MarkdownOptions {
+                    preserve_line_breaks: preserve,
+                    ..options()
+                })
+                .markdown("Getting  \nstarted\n-------")
+                .blocks,
+            vec![Block::Heading {
+                level: 2,
+                content: vec![t("Getting"), Inline::Break, t("started")],
+                anchor: Some("gettingstarted".into()),
+                align: ColumnAlign::None,
+            }]
+        );
+    }
 }
 
 #[test]
@@ -875,6 +969,29 @@ fn tex_delimiters() {
             }
         ])]
     );
+}
+
+/// A closing fence is followed by spaces or tabs only (CommonMark): after
+/// a no-break space or an ideographic space the line is content, so the
+/// TeX rewrite and the streaming repair leave the code after it as written.
+#[test]
+fn fence_closer_with_unicode_space_is_content() {
+    let streamed = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        ..options()
+    });
+    for space in ['\u{a0}', '\u{3000}'] {
+        let code = format!("a\n```{space}\n\\(x\\) **b");
+        let expected = vec![Block::CodeBlock(CodeBlock::new(None, &code))];
+        let source = format!("```\n{code}\n```\n");
+        assert_eq!(super::latex::rewrite(&source), source.as_str());
+        assert_eq!(blocks(&source), expected, "{space:?}");
+        assert_eq!(streamed.markdown(&source).blocks, expected, "{space:?}");
+        // Still open: the code runs to the end, repaired as written.
+        let open = format!("```\n{code}");
+        assert_eq!(super::streaming::repair_streaming(&open), open.as_str());
+        assert_eq!(streamed.markdown(&open).blocks, expected, "{space:?}");
+    }
 }
 
 #[test]

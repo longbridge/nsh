@@ -16,12 +16,12 @@ use nsh_core::{
 };
 
 use super::{
-    Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Image, ImageLength, Inline,
-    ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
+    Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    selection::{Reported, Source, TextSelectionOptions, selected},
+    selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
     link_hint::{HintAt, link_hint},
@@ -288,8 +288,11 @@ impl TextViewApi {
     pub fn selected_text(&self, options: Option<TextSelectionOptions>) -> String {
         let format = options.unwrap_or_default().format;
         let reported = self.reported.borrow();
-        if reported.text.is_empty() {
-            return String::new();
+        // A plain selection is the text the platform reported: it needs
+        // neither the source nor a copy of the document, whose cost grows
+        // with the document rather than the selection.
+        if reported.text.is_empty() || format == TextSelectionFormat::Plain {
+            return reported.text.clone();
         }
         let source = if let Some(md) = self.props.markdown.get_untracked() {
             Source::Markdown(md.to_string())
@@ -319,6 +322,9 @@ pub struct TextViewSelectionEvent {
     /// The same box in the root view the view is in, as of the event (an
     /// `Overlay`'s `anchor`).
     pub page_bounds: Option<Bounds<Points>>,
+    /// True while a pointer or selection-handle drag is still extending the
+    /// selection; flips to `false` once the drag ends.
+    pub dragging: bool,
 }
 
 /// An action of the code blocks of a [`TextView`] (`codeBlockActions`).
@@ -426,14 +432,21 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // The rows' items carry what a row needs of the blocks around it, so a
     // row hears of a change by its own item alone: an update of a long
     // document runs nothing per row but that item's comparison.
+    // A row's block is compared by pointer (`Row`'s `PartialEq`). A block
+    // read again equal to the one at its place (a whole read: an HTML or
+    // app document given again, a Markdown text read from its start) takes
+    // that one's allocation here, so its row is left as it is.
+    let kept = std::cell::RefCell::new(Vec::<SharedBlock>::new());
     let rows = computed(move || {
         document.with(|d| {
+            let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
             let count = d.blocks.len();
             // The last block before this one that shows (`shown_before`).
             let mut shown = None;
             let mut tasks = 0;
-            d.blocks
+            let rows = d
+                .blocks
                 .iter()
                 .enumerate()
                 .map(|(index, block)| {
@@ -443,18 +456,45 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     }
                     let tasks_before = tasks;
                     tasks += block.tasks();
+                    let block = match kept.get(index) {
+                        Some(old) if old == block => old.clone(),
+                        _ => block.clone(),
+                    };
                     Row {
                         index,
                         tasks_before,
-                        block: block.clone(),
+                        block,
                         before,
                         last: index + 1 == count,
                     }
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            kept.clear();
+            kept.extend(rows.iter().map(|r| r.block.clone()));
+            rows
         })
     });
-    let footnotes = computed(move || document.with(|d| d.footnotes.clone()));
+    // The tasks of the blocks, which the footnotes' tasks are counted after:
+    // a number, so a streamed token that adds no task changes nothing here.
+    let tasks = computed(move || {
+        rows.with(|rows| {
+            rows.last()
+                .map_or(0, |row| row.tasks_before + row.block.tasks())
+        })
+    });
+    // The footnotes, shared: a document read again with the same footnotes
+    // (every token of a stream) keeps the earlier ones, so their part is
+    // not made again.
+    let kept_notes = std::cell::RefCell::new(Footnotes::default());
+    let footnotes = computed(move || {
+        document.with(|d| {
+            let mut kept = kept_notes.borrow_mut();
+            if *kept.0 != *d.footnotes {
+                *kept = Footnotes(d.footnotes.as_slice().into());
+            }
+            kept.clone()
+        })
+    });
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
     let math_loaded = signal(false);
@@ -492,6 +532,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 start: e.start,
                 bounds: e.bounds,
                 page_bounds: e.page_bounds,
+                dragging: e.dragging,
             }));
         })
         .map(|mut el| {
@@ -511,7 +552,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             rows,
             // By position and kind: the block a stream is writing keeps its
             // row, and its row alone is made again.
-            |row: &Row| (row.index, row.block.kind().to_owned()),
+            |row: &Row| BlockKey::of(row.index, &row.block),
             move |row, _| {
                 let plugins = row_plugins.clone();
                 // The runs of a long list this row has shown (`deferred_list`):
@@ -523,6 +564,30 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let table_shape = row
                     .with_untracked(|r| matches!(&*r.block, Block::Table(_)))
                     .then(|| computed(move || row.with(|r| regular_table_shape(&r.block))));
+                // A code block of a streaming view whose tokens the built-in
+                // highlighter has at once: its frame is made once, and only
+                // the lines still being written are made again
+                // (`Cx::streaming_code`). Read out of the row's render, which
+                // hears of its shape alone.
+                let app_highlighter = use_context::<CodeHighlighter>().is_some();
+                let streamed_code = row
+                    .with_untracked(|r| matches!(&*r.block, Block::CodeBlock(_)))
+                    .then(|| {
+                        computed(move || {
+                            let built_in = !is_terminal()
+                                && !app_highlighter
+                                && props.options.with(|o| o.streaming)
+                                && props.render_code_block.with(Option::is_none);
+                            if built_in {
+                                row.with(StreamedCode::of)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                let code_shape = streamed_code.map(|code| {
+                    computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
+                });
                 view().__pass_position(true).child(dynamic(move || {
                     let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
                     if !is_terminal()
@@ -532,6 +597,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
                     {
                         return cx.streaming_grid(row, width, align);
+                    }
+                    if let Some(code) = streamed_code
+                        && let Some(shape) = code_shape.and_then(|shape| shape.get())
+                    {
+                        return cx.streaming_code(row, code, shape);
                     }
                     let row = row.get();
                     cx.task.set(row.tasks_before);
@@ -545,13 +615,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             },
         ))
         .child(dynamic(move || {
-            let notes = footnotes.get();
+            let notes = footnotes.get().0;
             if notes.is_empty() {
                 return None;
             }
             let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
-            cx.task
-                .set(document.with(|d| d.blocks.iter().map(|b| b.tasks()).sum()));
+            cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
@@ -669,6 +738,9 @@ struct Cx {
     /// How many lists the blocks being made are in (a copy keeps the depth
     /// it was made at, for content made later).
     list_depth: std::cell::Cell<u8>,
+    /// Inside a checked task item's content: its muted, struck-through
+    /// style is inherited, so the items nested in it reset it.
+    in_done: std::cell::Cell<bool>,
     /// Which task item of the document the next one made is (a copy keeps
     /// its place, for content made later).
     task: std::cell::Cell<u32>,
@@ -712,6 +784,7 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
+            in_done: std::cell::Cell::new(false),
             task: std::cell::Cell::new(0),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
@@ -1270,15 +1343,22 @@ impl Cx {
                         .line_through()
                         .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
                 });
-            let row = view().flex_row().map(|v| {
-                if terminal {
-                    v
-                } else if task {
-                    v.gap(px(8.0)).ps(px(1.5))
-                } else {
-                    v.ps(px(LIST_INDENT))
-                }
-            });
+            // A checked item's style is its own: an item nested in one,
+            // its marker included, takes the document's again.
+            let row = view()
+                .flex_row()
+                .when(self.in_done.get(), |v| {
+                    v.text_color(move || theme().foreground).no_underline()
+                })
+                .map(|v| {
+                    if terminal {
+                        v
+                    } else if task {
+                        v.gap(px(8.0)).ps(px(1.5))
+                    } else {
+                        v.ps(px(LIST_INDENT))
+                    }
+                });
             // Before the content when a box, inside it (placed over the
             // indent) when a bullet or a number.
             // In a terminal the marker is text before the content, always.
@@ -1291,7 +1371,9 @@ impl Cx {
             // the texts in tree order, and a marker comes before the
             // item's text and its nested lists, as it reads.
             let content = content.child(inside);
+            let in_done = self.in_done.replace(done);
             let content = self.blocks(content, &item.children, &key, tail && i + 1 == n);
+            self.in_done.set(in_done);
             self.part(row, Part::ListItem)
                 .child(before)
                 .child(self.part(content, Part::ListItemContent))
@@ -1336,41 +1418,16 @@ impl Cx {
         column = column.children(self.list_rows(shape, items, &key, false, 0..1));
         for from in (1..count - 1).step_by(RUN) {
             let end = (from + RUN).min(count - 1);
-            let mut copy = String::new();
-            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
+            let plain = items[from..end].iter().all(|item| {
                 let [Block::Paragraph { content, .. }] = &item.children[..] else {
                     return false;
                 };
-                if item.checked.is_some() || !copyable_inlines(content) {
-                    return false;
-                }
-                if i != 0 {
-                    copy.push('\n');
-                }
-                let line_start = copy.len();
-                let marker = if *ordered {
-                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
-                } else {
-                    std::borrow::Cow::Borrowed(bullet(0))
-                };
-                // Match `nsh_core::selection::marker_of`: copies prepend markers up to 4 chars.
-                if marker.chars().count() <= 4 {
-                    copy.push_str(&marker);
-                    copy.push(' ');
-                }
-                let text_start = copy.len();
-                super::document::inline_text(content, &mut copy);
-                if copy.len() == text_start {
-                    // Empty items have no selected characters, so `SelectionModel` omits their marker.
-                    copy.truncate(line_start);
-                }
-                true
+                item.checked.is_none() && copyable_inlines(content)
             });
             if !plain {
                 column = column.children(self.list_rows(shape, items, &key, false, from..end));
                 continue;
             }
-            let copy: SharedString = copy.into();
             let revealed = shown.run(from);
             let block = row.block.clone();
             let cx = context.clone();
@@ -1393,7 +1450,7 @@ impl Cx {
                 // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
-                let probe = virtual_list(1, move |_| {
+                let probe = list(1, move |_| {
                     if !asked.replace(true) {
                         shown.show(from);
                     }
@@ -1414,22 +1471,31 @@ impl Cx {
                 let Block::List { items, .. } = &*block else {
                     unreachable!()
                 };
-                let rows = items[from..end]
-                    .iter()
-                    .zip(copy.split('\n'))
-                    .enumerate()
-                    .map(|(i, (item, line))| {
-                        let [Block::Paragraph { content, .. }] = &item.children[..] else {
-                            unreachable!()
-                        };
-                        let mut plain = String::new();
-                        super::document::inline_text(content, &mut plain);
-                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
-                        text("")
-                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
-                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
-                            .when(cx.selectable, |t| t.select_text())
-                    });
+                let (ordered, start, _) = shape;
+                let rows = items[from..end].iter().enumerate().map(|(i, item)| {
+                    let [Block::Paragraph { content, .. }] = &item.children[..] else {
+                        unreachable!()
+                    };
+                    let mut plain = String::new();
+                    super::document::inline_text(content, &mut plain);
+                    let marker = if ordered {
+                        std::borrow::Cow::Owned(format!("{}.", start as usize + from + i))
+                    } else {
+                        std::borrow::Cow::Borrowed(bullet(0))
+                    };
+                    // Match `nsh_core::selection::marker_of` and `SelectionModel`:
+                    // copies prepend markers up to 4 chars, and an empty item has no
+                    // selected characters to take one.
+                    let marker = if !plain.is_empty() && marker.chars().count() <= 4 {
+                        format!("{marker} ")
+                    } else {
+                        String::new()
+                    };
+                    text("")
+                        .when(!marker.is_empty(), |t| t.child(text(marker)))
+                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                        .when(cx.selectable, |t| t.select_text())
+                });
                 vec![
                     view()
                         .flex_col()
@@ -1532,6 +1598,74 @@ impl Cx {
         if is_terminal() {
             return self.terminal_code_block(code, tail);
         }
+        // The block's own annotated content, else the app's highlighter, else
+        // the built-in one (which may color the code a moment after it
+        // shows), else plain.
+        let body = match annotated(code) {
+            Some(content) => self.span(content, key),
+            None => match &self.highlighter {
+                Some(h) => text("").children(h.spans(code)),
+                None => match super::highlight::built_in(code) {
+                    Some(spans) => text("").children(spans),
+                    None => text(code.code.clone()),
+                },
+            },
+        };
+        let block = code.clone();
+        self.code_frame(body, code.wrap, key, tail, move || block.clone())
+    }
+
+    /// A top-level code block of a streaming view whose tokens the built-in
+    /// highlighter has at once: its frame is made once, and its code is one
+    /// text of runs of spans each made again on its own
+    /// (`highlight::CodeParts`), so a token streamed in makes again only the
+    /// spans of the last few lines. Its actions are handed the block as it
+    /// is when pressed.
+    fn streaming_code(
+        &self,
+        row: ReadSignal<Row>,
+        code: Memo<Option<StreamedCode>>,
+        shape: CodeShape,
+    ) -> AnyElement {
+        let cache = std::cell::RefCell::new(super::highlight::CodeParts::default());
+        let parts = computed(move || {
+            let tokens = code.with(|c| c.as_ref().map(|c| c.tokens.clone()));
+            row.with(|r| {
+                let mut cache = cache.borrow_mut();
+                match (&*r.block, tokens) {
+                    (Block::CodeBlock(block), Some(tokens)) => cache.update(&block.code, &tokens),
+                    // On its way back to the general path, which makes the
+                    // block again: nothing to make here meanwhile.
+                    _ => cache.current(),
+                }
+            })
+        });
+        let body = text("").children((0..super::highlight::CodeParts::COUNT).map(|i| {
+            let part = computed(move || parts.with(|p| p.get(i).cloned()));
+            dynamic(move || part.with(|p| p.as_ref().map(|p| p.spans()).unwrap_or_default()))
+        }));
+        let key = row.with_untracked(|r| r.index.to_string());
+        let block = move || {
+            row.with_untracked(|r| match &*r.block {
+                Block::CodeBlock(block) => block.clone(),
+                _ => CodeBlock::default(),
+            })
+        };
+        self.code_frame(body, shape.wrap, &key, shape.last, block)
+    }
+
+    /// A code block's frame around its code `body`: the app's actions
+    /// floating over its top right corner, handed the block `code` gives
+    /// when pressed, the code's padding, and a horizontal scroll view unless
+    /// it wraps.
+    fn code_frame(
+        &self,
+        body: Text,
+        wrap: bool,
+        key: &str,
+        tail: bool,
+        code: impl Fn() -> CodeBlock + Clone + 'static,
+    ) -> AnyElement {
         // The app's actions float over the top right corner, so the code
         // keeps its first line (no row is kept for them). Where a pointer
         // hovers (desktops, desktop browsers) they show while it is over the
@@ -1556,22 +1690,11 @@ impl Cx {
                 self.code_block_actions
                     .iter()
                     .enumerate()
-                    .map(|(i, action)| self.code_action(action, code, &format!("{key}.{i}"))),
+                    .map(|(i, action)| {
+                        self.code_action(action, code.clone(), &format!("{key}.{i}"))
+                    }),
             )
         });
-        // The block's own annotated content, else the app's highlighter, else
-        // the built-in one (which may color the code a moment after it
-        // shows), else plain.
-        let body = match annotated(code) {
-            Some(content) => self.span(content, key),
-            None => match &self.highlighter {
-                Some(h) => text("").children(h.spans(code)),
-                None => match super::highlight::built_in(code) {
-                    Some(spans) => text("").children(spans),
-                    None => text(code.code.clone()),
-                },
-            },
-        };
         // The padding is the code's, inside the scroll view: the code
         // scrolls to the edges, and the scroll bar sits in the bottom
         // padding rather than over the last line.
@@ -1592,7 +1715,7 @@ impl Cx {
             .text_size(px(CODE_SIZE))
             .line_height(px(CODE_SIZE * CODE_LINE));
         let body = self.part(body, Part::CodeBlockCode);
-        let content = if code.wrap {
+        let content = if wrap {
             body.w_full().min_w_0().into_element()
         } else {
             self.part(
@@ -1780,7 +1903,12 @@ impl Cx {
 
     /// A code block's action: a ghost button (its background shows while
     /// hovered or pressed) around the action's icon.
-    fn code_action(&self, action: &TextViewCodeAction, code: &CodeBlock, key: &str) -> AnyElement {
+    fn code_action(
+        &self,
+        action: &TextViewCodeAction,
+        code: impl Fn() -> CodeBlock + 'static,
+        key: &str,
+    ) -> AnyElement {
         let scope = self.scope;
         let copy = action.id.as_ref() == "copy";
         let label = action.label.clone().unwrap_or_else(|| action.id.clone());
@@ -1798,10 +1926,7 @@ impl Cx {
                 .text_color(move || theme().muted_foreground)
                 .into_element()
         };
-        let event = TextViewCodeActionEvent {
-            id: action.id.clone(),
-            code: code.clone(),
-        };
+        let id = action.id.clone();
         let hovered = theme().foreground.opacity(0.08);
         let pressed = theme().foreground.opacity(0.14);
         view()
@@ -1816,8 +1941,14 @@ impl Cx {
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {
+                // The block as it is now: a streamed one grows after its
+                // actions are made.
+                let event = TextViewCodeActionEvent {
+                    id: id.clone(),
+                    code: code(),
+                };
                 if copy {
-                    drop(set_clipboard(event.code.code.clone()));
+                    drop(set_clipboard_text(event.code.code.clone()));
                     let _ = done.spring(
                         1.0,
                         Spring {
@@ -1830,7 +1961,7 @@ impl Cx {
                         let _ = done.timing(0.0, 180.0, Easing::EaseOut);
                     });
                 }
-                scope.emit(TextViewEvent::CodeBlockAction(event.clone()));
+                scope.emit(TextViewEvent::CodeBlockAction(event));
             })
             .child(icon)
             .into_element()
@@ -2631,7 +2762,7 @@ fn context_menu(
                             press_link(scope, links, url, Modifiers::default())
                         }
                         (TextViewMenuItem::COPY_LINK, Some(url)) => {
-                            drop(set_clipboard(url.to_string()))
+                            drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}
                     }
@@ -3023,7 +3154,7 @@ impl GridRowCache {
 }
 
 /// A block of the top level, as its row gets it.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Row {
     /// Where it is among the blocks.
     index: usize,
@@ -3034,6 +3165,74 @@ struct Row {
     before: Before,
     /// Whether it is the last block, which the caret follows.
     last: bool,
+}
+
+/// Rows compare their blocks by pointer: a block is never changed once
+/// shared, so another allocation is another block (`TextView`'s `rows`
+/// hands a block read again the allocation of the equal one it replaces).
+/// The streamed block, new with every token, is not compared in depth
+/// again.
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && self.tasks_before == other.tasks_before
+            && SharedBlock::ptr_eq(&self.block, &other.block)
+            && self.before == other.before
+            && self.last == other.last
+    }
+}
+
+/// The footnotes of a `TextView`'s document, compared by pointer: the
+/// view keeps the earlier allocation while they read the same.
+#[derive(Clone, Default)]
+struct Footnotes(Rc<[Footnote]>);
+
+impl PartialEq for Footnotes {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Key for an `Each` row in [`TextView`]: position and block kind, avoiding a
+/// heap allocation for every built-in block variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlockKey {
+    index: usize,
+    kind: BlockKindKey,
+}
+
+/// Discriminant of a [`Block`]'s kind for [`BlockKey`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BlockKindKey {
+    Paragraph,
+    Heading,
+    Blockquote,
+    List,
+    CodeBlock,
+    Math,
+    Table,
+    Rule,
+    Details,
+    Custom(Box<str>),
+}
+
+impl BlockKey {
+    /// Key for `block` at `index`.
+    fn of(index: usize, block: &Block) -> Self {
+        let kind = match block {
+            Block::Paragraph { .. } => BlockKindKey::Paragraph,
+            Block::Heading { .. } => BlockKindKey::Heading,
+            Block::Blockquote { .. } => BlockKindKey::Blockquote,
+            Block::List { .. } => BlockKindKey::List,
+            Block::CodeBlock(_) => BlockKindKey::CodeBlock,
+            Block::Math { .. } => BlockKindKey::Math,
+            Block::Table(_) => BlockKindKey::Table,
+            Block::Rule => BlockKindKey::Rule,
+            Block::Details { .. } => BlockKindKey::Details,
+            Block::Custom(node) => BlockKindKey::Custom(Box::from(node.name.as_str())),
+        };
+        Self { index, kind }
+    }
 }
 
 /// Inlines whose rendered copy is exactly their document text.
@@ -3292,6 +3491,54 @@ fn ink_on(bg: Hsla) -> Hsla {
     }
 }
 
+/// What a streamed code block's frame is made of (`Cx::streaming_code`):
+/// the frame is made again when it changes, the code's spans when the code
+/// does.
+#[derive(Clone, PartialEq)]
+struct CodeShape {
+    /// Its parts' tokens are of it: a block in another language is made
+    /// again.
+    language: Option<String>,
+    wrap: bool,
+    /// Whether it is the last block, which the caret follows.
+    last: bool,
+}
+
+/// A top-level code block whose tokens the built-in highlighter has at
+/// once, with them. Compared by the tokens' pointer: the cache hands out the
+/// same ones for the same code and new ones for code that changed.
+#[derive(Clone)]
+struct StreamedCode {
+    shape: CodeShape,
+    tokens: super::highlight::SharedTokens,
+}
+
+impl PartialEq for StreamedCode {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape && std::sync::Arc::ptr_eq(&self.tokens, &other.tokens)
+    }
+}
+
+impl StreamedCode {
+    fn of(row: &Row) -> Option<Self> {
+        let Block::CodeBlock(code) = &*row.block else {
+            return None;
+        };
+        // The app's annotated content shows in place of the tokens.
+        if !code.content.is_empty() {
+            return None;
+        }
+        Some(Self {
+            tokens: super::highlight::highlighted_now(code)?,
+            shape: CodeShape {
+                language: code.language.clone(),
+                wrap: code.wrap,
+                last: row.last,
+            },
+        })
+    }
+}
+
 /// A code block's annotated `content`, when it has one whose plain text is
 /// its `code` (what copying takes): other content would show one text and
 /// copy another, so it is ignored with a warning.
@@ -3470,5 +3717,88 @@ mod tests {
                 .on_link_press(|_event: &TextViewLinkPressEvent| {})
                 .into_element()
         };
+    }
+
+    #[test]
+    fn block_key_distinguishes_every_variant_and_custom_name() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let hash_of = |key: &BlockKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let blocks = [
+            Block::paragraph(vec![Inline::text("p")]),
+            Block::Heading {
+                level: 1,
+                content: vec![Inline::text("h1")],
+                anchor: None,
+                align: ColumnAlign::None,
+            },
+            Block::Blockquote {
+                children: Vec::new(),
+                alert: None,
+            },
+            Block::List {
+                ordered: false,
+                start: 1,
+                loose: false,
+                items: Vec::new(),
+            },
+            Block::CodeBlock(CodeBlock::new(Some("rust".into()), "fn main() {}")),
+            Block::Math { tex: "x^2".into() },
+            Block::Table(Table::default()),
+            Block::Rule,
+            Block::Details {
+                open: false,
+                summary: Vec::new(),
+                children: Vec::new(),
+            },
+            Block::Custom(CustomNode::new("callout")),
+            Block::Custom(CustomNode::new("chart")),
+        ];
+
+        // Every pair at the same index matches `Block::kind()` equality and
+        // hashes identically when equal.
+        for (i, a) in blocks.iter().enumerate() {
+            for (j, b) in blocks.iter().enumerate() {
+                let ka = BlockKey::of(3, a);
+                let kb = BlockKey::of(3, b);
+                assert_eq!(ka == kb, a.kind() == b.kind(), "pair ({i}, {j})");
+                if ka == kb {
+                    assert_eq!(hash_of(&ka), hash_of(&kb), "hash pair ({i}, {j})");
+                }
+            }
+            // Different indices always produce distinct keys.
+            assert_ne!(BlockKey::of(0, a), BlockKey::of(1, a));
+        }
+
+        // Same variant with different fields keeps the same key at the same index.
+        let h2 = Block::Heading {
+            level: 2,
+            content: vec![Inline::text("h2")],
+            anchor: Some("h2".into()),
+            align: ColumnAlign::Center,
+        };
+        assert_eq!(BlockKey::of(1, &blocks[1]), BlockKey::of(1, &h2));
+        assert_eq!(
+            hash_of(&BlockKey::of(1, &blocks[1])),
+            hash_of(&BlockKey::of(1, &h2))
+        );
+
+        // Same custom block name with different payloads keeps the same key.
+        let callout_b = Block::Custom(CustomNode::new("callout").with_text("updated"));
+        assert_eq!(BlockKey::of(2, &blocks[9]), BlockKey::of(2, &callout_b));
+        assert_eq!(
+            hash_of(&BlockKey::of(2, &blocks[9])),
+            hash_of(&BlockKey::of(2, &callout_b))
+        );
+
+        // A custom node whose name collides with a built-in kind stays
+        // distinct from the built-in block variant so row state is never shared.
+        let custom_table = Block::Custom(CustomNode::new("table"));
+        assert_ne!(BlockKey::of(0, &blocks[6]), BlockKey::of(0, &custom_table));
     }
 }

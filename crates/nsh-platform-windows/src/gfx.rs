@@ -95,6 +95,7 @@ thread_local! {
     static FAIL_NEXT_SWAP_CREATE: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_RESIZE: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_TARGET: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
+    static FAIL_EVERY_TARGET: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_PRESENT: Cell<Option<windows::core::HRESULT>> = const { Cell::new(None) };
     static FAIL_NEXT_REGISTER_WAIT: Cell<bool> = const { Cell::new(false) };
 }
@@ -107,6 +108,12 @@ pub(crate) fn fail_next_swap_create(hr: windows::core::HRESULT) {
 #[cfg(test)]
 pub(crate) fn fail_next_resize(hr: windows::core::HRESULT) {
     FAIL_NEXT_RESIZE.with(|f| f.set(Some(hr)));
+}
+
+/// Every `target()` fails with `hr` until called again with `None`.
+#[cfg(test)]
+pub(crate) fn fail_every_target(hr: Option<windows::core::HRESULT>) {
+    FAIL_EVERY_TARGET.with(|f| f.set(hr));
 }
 
 #[cfg(test)]
@@ -135,18 +142,21 @@ pub(crate) fn get() -> Result<std::rc::Rc<Gfx>> {
     Ok(g)
 }
 
-/// Releases transient Direct2D/Direct3D caches and trims driver-managed GPU
-/// memory when no window on this thread is visible and unminimized.
+/// Releases transient Direct2D/Direct3D caches and cached image GPU bitmaps,
+/// and trims driver-managed GPU memory when no window on this thread is visible
+/// and unminimized.
 pub(crate) fn trim() {
     if TRIMMED.with(|t| t.replace(true)) {
         return;
     }
+    crate::render::clear_motion_caches();
     crate::decor::clear_caches();
+    crate::image::clear_bitmaps();
     let gfx = GFX.with(|g| g.borrow().clone());
     let Some(gfx) = gfx else { return };
     // SAFETY: COM calls on the live single-threaded graphics devices; flushing
     // the immediate context drops deferred references to released swap chains
-    // before Direct2D/DXGI trim their internal pools.
+    // and bitmaps before Direct2D/DXGI trim their internal pools.
     unsafe {
         gfx.dc.SetTarget(None);
         if let Ok(ctx) = gfx.d3d.GetImmediateContext() {
@@ -158,12 +168,14 @@ pub(crate) fn trim() {
             dxgi3.Trim();
         }
     }
+    crate::app::release_process_memory();
 }
 
 fn clear_device_caches() {
     crate::canvas::clear_thread_cache();
     crate::decor::clear_thread_cache();
     crate::render::clear_geometry_cache();
+    crate::render::clear_motion_caches();
     crate::text::clear_thread_cache();
     crate::image::clear_thread_cache();
     crate::shader::clear_thread_cache();
@@ -678,7 +690,10 @@ impl SwapChain {
     /// The bitmap of the back buffer, for the device context to draw into.
     pub(crate) fn target(&mut self, gfx: &Gfx, scale: f32) -> Result<ID2D1Bitmap1> {
         #[cfg(test)]
-        if let Some(hr) = FAIL_NEXT_TARGET.with(|f| f.take()) {
+        if let Some(hr) = FAIL_NEXT_TARGET
+            .with(|f| f.take())
+            .or_else(|| FAIL_EVERY_TARGET.with(|f| f.get()))
+        {
             return Err(windows::core::Error::from_hresult(hr));
         }
         if let Some(t) = &self.target {

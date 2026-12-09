@@ -29,7 +29,7 @@ use std::{
 use rustc_hash::FxHashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(feature = "animation")]
+#[cfg(feature = "animation-gif")]
 pub mod animation;
 #[cfg(not(target_arch = "wasm32"))]
 mod cache;
@@ -37,6 +37,8 @@ mod cache;
 pub use cache::{CacheHeaders, DEFAULT_DISK_CACHE_SIZE, DiskCache, Fetched, Lookup, Validators};
 #[cfg(not(target_arch = "wasm32"))]
 mod decoded;
+#[doc(hidden)]
+pub mod header;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
 mod memory;
@@ -406,6 +408,11 @@ impl InlineImages {
 
 /// `logo@2x.png` -> 2: the pixel density a file name declares (1 without).
 pub fn density(uri: &str) -> f32 {
+    let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
+        uri.split_once(['?', '#']).map_or(uri, |(path, _)| path)
+    } else {
+        uri
+    };
     let name = uri.rsplit(['/', '\\']).next().unwrap_or(uri);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     stem.rsplit_once('@')

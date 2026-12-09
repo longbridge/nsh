@@ -54,6 +54,20 @@ impl Renders {
     }
 }
 
+impl Renders {
+    /// The component host JS inserted holder `id` into, if `id` is a
+    /// holder that was inserted.
+    pub(super) fn holder_host(&self, id: NodeId) -> Option<NodeId> {
+        if self.holders.is_empty() {
+            return None;
+        }
+        self.holders
+            .get(&id)
+            .map(|&(_, host)| host)
+            .filter(|&h| h != 0)
+    }
+}
+
 /// A (prop, key) of a component's host.
 struct RenderSlot {
     prop: &'static str,

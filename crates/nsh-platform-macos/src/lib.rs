@@ -34,6 +34,7 @@ mod chrome;
 mod decor;
 #[cfg(feature = "dev")]
 pub mod dev;
+mod edit_menu;
 mod file_drop;
 mod file_requests;
 mod fps;
@@ -51,6 +52,7 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod popup;
 mod presenting;
 mod screen_color;
 mod scroll;

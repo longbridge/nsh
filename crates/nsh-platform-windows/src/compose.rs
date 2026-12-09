@@ -110,10 +110,14 @@ impl Placement {
     }
 }
 
+/// Unique monotonic identifier for each [`Composition`] device instance.
+static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The DirectComposition tree of one surface's window. Made with its first
 /// web view or composed component, gone with the last (each [`Portal`],
 /// and each composed component's item, holds it).
 pub(crate) struct Composition {
+    id: u64,
     device: IDCompositionDesktopDevice,
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
@@ -168,6 +172,7 @@ impl Composition {
             target.SetRoot(&root)?;
             device.Commit()?;
             Ok(Rc::new(Composition {
+                id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 device,
                 hwnd,
                 target: RefCell::new(target),
@@ -280,16 +285,25 @@ impl Composition {
         Ok(())
     }
 
+    /// Monotonic identifier unique to this DirectComposition instance.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Stacks the web views' visuals (bottom to top) with the layers drawn
     /// this frame: `layers[i]` is how many web views are below layer `i`.
+    /// Entries that are `None` (an item not yet bound to this window) keep
+    /// their index for layer ordering without inserting a foreign visual.
     /// Commits the frame's changes (the visuals' placements too).
-    pub(crate) fn arrange(&self, portals: &[IDCompositionVisual2], layers: &[usize]) {
+    pub(crate) fn arrange(&self, portals: &[Option<IDCompositionVisual2>], layers: &[usize]) {
         let order: Vec<IDCompositionVisual2> = {
             let made = self.layers.borrow();
             let mut out = Vec::with_capacity(portals.len() + layers.len());
             let mut next = 0;
             for (i, portal) in portals.iter().enumerate() {
-                out.push(portal.clone());
+                if let Some(portal) = portal {
+                    out.push(portal.clone());
+                }
                 while next < layers.len() && layers[next] <= i + 1 {
                     if let Some(l) = made.get(next) {
                         out.push(l.visual.clone());
@@ -611,6 +625,17 @@ impl Portal {
     /// The visual the composition stacks.
     pub(crate) fn visual(&self) -> &IDCompositionVisual2 {
         &self.outer
+    }
+
+    /// Commits the composition after WebView2 took the target
+    /// (`SetRootVisualTarget`): the page shows only once the device
+    /// commits, and a window that draws no new frame (a static page,
+    /// nothing animating) would otherwise never commit it.
+    pub(crate) fn commit(&self) {
+        // SAFETY: a plain call on the live device, on its thread.
+        if let Err(err) = unsafe { self._composition.device.Commit() } {
+            log::warn!("compose: commit failed: {err}");
+        }
     }
 
     /// Puts the visuals at `p` (committed by [`Composition::arrange`]).

@@ -9,7 +9,7 @@
 //! only encodes the pass.
 //!
 //! A view keeps up to [`SLOTS`] surfaces of its frame's size, made as they
-//! are needed (a resize makes one or two, not three). A frame is rendered
+//! are needed (a resize makes one or two, not four). A frame is rendered
 //! into one the window server no longer uses ([`IOSurfaceRef::is_in_use`]),
 //! is ready once the GPU finished the work submitted with it, and shows
 //! from the next [`Surfaces::collect`]; the one it replaces goes back to
@@ -35,9 +35,12 @@ use objc2_metal::{
 /// The format of the surfaces' textures: the IOSurface's `'BGRA'`.
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-/// The surfaces of a view: the one shown, one being rendered, and one the
-/// window server may still hold.
-const SLOTS: usize = 3;
+/// The surfaces of a view: the one shown, one being rendered, and the two
+/// the window server may still hold. It keeps the two frames shown before
+/// the current one in use for a while (`IOSurfaceIsInUse`), so a view that
+/// renders every display frame with three found none free one tick in three
+/// and ran at 40 fps on a 60 Hz display.
+const SLOTS: usize = 4;
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;

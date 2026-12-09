@@ -193,7 +193,7 @@ function mount<P extends object>(app: Component<P>, props?: P): () => void;
 
 把 `app` 渲染到应用根（app root），返回一个用于移除它的函数。每个应用的入口文件都以 `mount(App)` 结尾。
 
-在桌面平台上，应用根本身没有界面：它持有应用状态、事件和窗口注册表，它的顶层子节点是 `<Window>` 场景。应用声明的每个窗口都要显式写出，包括第一个；如果应用根返回普通视图，或没有任何顶层 `<Window>`，会抛出说明这一点的错误。第一个窗口继承 nsh.json 的 [`window`](../modules/nsh-desktop.md#应用宿主与第一个窗口) 启动默认值。在非桌面平台（手机、网页、嵌入的 `NshAppView`），`<Window>` 把内容显示在唯一的界面里，所以同一个应用也能在这些平台运行。
+在桌面平台上，应用根本身没有界面：它持有应用状态、事件和窗口注册表，它的顶层子节点是 `<Window>` 场景。应用用 `<Window>` 声明自己的窗口。如果应用根返回普通视图，或没有任何顶层 `<Window>`，内容会渲染在隐式的第一个窗口（`id` 为 `"main"`）里，与已发布应用原来的主窗口一致；声明了 `<Window>` 场景的应用根只得到这些场景。第一个窗口继承 nsh.json 的 [`window`](../modules/nsh-desktop.md#应用宿主与第一个窗口) 启动默认值。在非桌面平台（手机、网页、嵌入的 `NshAppView`），`<Window>` 把内容显示在唯一的界面里，所以同一个应用也能在这些平台运行。
 
 ```tsx
 import { mount } from "nsh";
@@ -303,7 +303,7 @@ interface Theme {
 嵌入方应用的[主题覆盖](../docs/tailwind.md#主题-token)仍然优先于它。传 `null` 恢复应用构建时的主题。
 
 主题要整个读得懂：有值读不懂时（NSH 不认识的颜色，如 `#zz`、`lab()` 或 `rgb(255 0 0)garbage`；
-指不到颜色的 `var()`；或一种外观下是颜色、另一种外观下却不是颜色的值），
+指不到颜色或数值的 `var()`；无法解析的 `calc()`；或一种外观下是颜色、另一种外观下却不是颜色的值），
 `setTheme` 抛出 `TypeError`，逐一列出这些值，正在显示的主题保持不变。阴影这类不属于任何令牌类型的值会被略过，和 `nsh.json`
 的主题一样。新主题请从应用自己的主题出发，只改不同的部分，这样类名引用的令牌都还有值（`up` 在 `nsh.json` 的主题里时的 `bg-up`）。
 Rust：对 `nsh_base::Theme` 调用 `set_tokens(theme.into())`（[主题 token](../docs/tailwind.md#主题-token)）。
@@ -394,6 +394,12 @@ CSS 的环境变量让内容避开系统界面，可用于任何视图的内边�
 ### safeArea 与 safeAreaInsets
 
 `safeArea()` 是界面的安全区（Rust 中为 `safe_area()`）；`safeAreaInsets()` 是组件渲染位置的边距（Rust 中为 `cx.insets()`），即 `safe-area-inset-*` 变量的值。两者都是响应式的 `Edges`（`{ top, right, bottom, left }`，单位为点）。见 [safeArea 与 safeAreaInsets](../elements/safe-area.md#safearea-与-safeareainsets)。
+
+<a id="reservedregions"></a>
+
+### reservedRegions
+
+`reservedRegions()` 列出设备在安全区内保留的区域（Rust 中为 `reserved_regions()`），是响应式的 `readonly ReservedRegion[]`。每个区域有 `kind`：`"division"` 表示屏幕在此处分隔（折叠处），`"occlusion"` 表示有东西遮挡（摄像头）；`bounds` 以界面的点为单位，已包含可交互内容需要保持的边距。平台没有报告时列表为空。见[保留区域](../docs/device-and-environment.md#reserved-regions)。
 
 <a id="keyboard-and-keyboardframe"></a>
 
@@ -1594,14 +1600,14 @@ view()
 
 ## Clipboard
 
-剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard`、`clipboard_string` 等）；TSX 从 `nsh` 导入 `Clipboard`。
+剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard_text`、`clipboard_text` 等）；TSX 从 `nsh` 导入 `Clipboard`。
 
 ```tsx tabs
 import { Clipboard } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*; // set_clipboard、clipboard_string、clipboard_image……
+use nsh_core::prelude::*; // set_clipboard_text、clipboard_text、clipboard_image……
 use nsh_core::element::ClipboardImage;
 ```
 
@@ -1632,10 +1638,10 @@ interface ClipboardImage {
 
 | TS | Rust（`nsh_core::prelude`） |
 |---|---|
-| `await Clipboard.writeText(text)` | `set_clipboard(text).await -> ClipboardWrite` |
+| `await Clipboard.writeText(text)` | `set_clipboard_text(text).await -> ClipboardWrite` |
 | `await Clipboard.write({ text, html })` | `set_clipboard_item(item).await -> ClipboardWrite`（一个 `ClipboardItem`） |
-| `await Clipboard.readText()` | `clipboard_string().await -> String` |
-| `await Clipboard.hasText()` | `clipboard_has_string().await -> bool` |
+| `await Clipboard.readText()` | `clipboard_text().await -> String` |
+| `await Clipboard.hasText()` | `clipboard_has_text().await -> bool` |
 | `await Clipboard.writeImage(src)` | `set_clipboard_image(src)` |
 | `await Clipboard.readImage()` | `clipboard_image().await -> Option<ClipboardImage>` |
 | `await Clipboard.hasImage()` | `clipboard_has_image().await -> bool` |
@@ -1655,7 +1661,7 @@ iOS、桌面和 Web 上可以通过剪贴板传递图片。在 Android 上，剪
 writeText(text: string): Promise<ClipboardWrite>;
 ```
 
-把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard(text)`。
+把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard_text(text)`。
 
 结果表示这次写入的情况：系统剪贴板接收时为 `"written"`（Windows、macOS、Web），被拒绝时为 `"failed"`（剪贴板被其他应用占用、浏览器拒绝），平台无法确认时为 `"requested"`（iOS、Android、Linux、GPUI 宿主、终端）。NSH 不会读回剪贴板来确认。只在 `"written"` 时显示“已复制”，`"failed"` 时保留手动复制入口。Rust 中返回 `ClipboardWrite`；不关心结果时直接丢弃，写入照常进行。
 
@@ -1683,7 +1689,7 @@ fn copy_button(code: Signal<String>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
         .on_press(move || {
-            set_clipboard(code.get());
+            set_clipboard_text(code.get());
             copied.set(true);
         })
         .child(text(move || if copied.get() { "已复制" } else { "复制" }))
@@ -1729,7 +1735,7 @@ set_clipboard_item(item);
 readText(): Promise<string>;
 ```
 
-返回剪贴板上的文本，没有文本时返回 `""`。Rust：`clipboard_string()`。在 iOS 上，读取剪贴板可能会显示系统的粘贴提示（“某应用从……粘贴”）；在 Android 10 及以上，只有前台应用才能读取。请在用户要求粘贴时再读取，而不是每进入一个页面就读。
+返回剪贴板上的文本，没有文本时返回 `""`。Rust：`clipboard_text()`。在 iOS 上，读取剪贴板可能会显示系统的粘贴提示（“某应用从……粘贴”）；在 Android 10 及以上，只有前台应用才能读取。请在用户要求粘贴时再读取，而不是每进入一个页面就读。
 
 ```tsx tabs
 const pasted = await Clipboard.readText();
@@ -1738,7 +1744,7 @@ if (pasted) code.set(pasted.trim());
 
 ```rust tabs
 spawn(async move {
-    let pasted = clipboard_string().await;
+    let pasted = clipboard_text().await;
     if !pasted.is_empty() {
         code.set(pasted.trim().to_string());
     }
@@ -1751,7 +1757,7 @@ spawn(async move {
 hasText(): Promise<boolean>;
 ```
 
-返回剪贴板上是否有文本，但不读取它：iOS 上不会出现粘贴提示。Rust：`clipboard_has_string()`。可以用它决定是否显示“粘贴”按钮。在 Web 上，浏览器只能通过读取来判断，因此可能会请求用户授权。
+返回剪贴板上是否有文本，但不读取它：iOS 上不会出现粘贴提示。Rust：`clipboard_has_text()`。可以用它决定是否显示“粘贴”按钮。在 Web 上，浏览器只能通过读取来判断，因此可能会请求用户授权。
 
 ```tsx tabs
 const canPaste = signal(false);
@@ -1760,7 +1766,7 @@ Clipboard.hasText().then((has) => canPaste.set(has));
 
 ```rust tabs
 let can_paste = signal(false);
-spawn(async move { can_paste.set(clipboard_has_string().await) });
+spawn(async move { can_paste.set(clipboard_has_text().await) });
 ```
 
 ### Clipboard.readImage
@@ -1848,7 +1854,7 @@ on_key_with("mod+v", KeyOptions { when: When::Always, ..KeyOptions::default() },
         if clipboard_has_image().await {
             paste().await;
         } else {
-            insert_text(&clipboard_string().await);
+            insert_text(&clipboard_text().await);
         }
     });
 });
@@ -2471,7 +2477,7 @@ type AudioErrorCode =
 
 ### Sound.load
 
-从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI 或应用 `network` capability 授权的 `http(s)` URL 加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。音效在 `dispose()` 时释放，或在加载它的一方离开时（组件卸载）释放。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
+从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。音效在 `dispose()` 时释放，或在加载它的一方离开时（组件卸载）释放。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
 
 ### Sound.play
 

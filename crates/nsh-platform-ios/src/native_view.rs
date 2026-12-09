@@ -179,11 +179,13 @@ define_class!(
         /// The same stop is a UIKit focus item, so the system's own Tab
         /// traversal reaches it from the window's initial focus (where
         /// available) and the focus engine follows the responder where it
-        /// is visible: the engine passes over a transparent one, as Tab
-        /// does.
+        /// is visible: the engine passes over a transparent one, and one
+        /// inside a `disabled` view, as Tab does.
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
-            self.is_focus_stop() && crate::keyboard::visible(self)
+            self.is_focus_stop()
+                && crate::keyboard::visible(self)
+                && !crate::keyboard::in_disabled_subtree(self)
         }
 
         /// UIKit focus entered or left this item: the first responder

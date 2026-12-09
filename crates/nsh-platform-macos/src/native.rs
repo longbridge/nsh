@@ -751,8 +751,10 @@ pub(crate) fn resized(view: &NshView) {
         return;
     }
     let rect = bounds(s.frame.size.width.0, s.frame.size.height.0);
-    for native in &mut s.natives {
-        native.rect = rect;
+    if let Some(natives) = s.natives.as_deref_mut() {
+        for native in natives {
+            native.rect = rect;
+        }
     }
 }
 
@@ -932,7 +934,7 @@ pub(crate) fn web_focused(surface: &Surface) -> bool {
     let Some(responder) = crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| w.firstResponder())
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
     else {
         return false;
     };
@@ -1034,12 +1036,17 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
             continue;
         };
         if let Some(window) = shown.window() {
-            let focused = window.firstResponder().is_some_and(|r| {
-                r.downcast_ref::<NSView>()
-                    .is_some_and(|v| v.isDescendantOf(&shown))
-            });
+            let focused = crate::popup::focus_window(&window)
+                .firstResponder()
+                .is_some_and(|r| {
+                    r.downcast_ref::<NSView>()
+                        .is_some_and(|v| v.isDescendantOf(&shown))
+                });
             if focused {
-                window.makeFirstResponder(Some(crate::input::root_in(surface, &window).ns()));
+                crate::popup::make_first_responder(
+                    &window,
+                    Some(crate::input::root_in(surface, &window).ns()),
+                );
             }
         }
         // SAFETY: NSView's designated initializer.
@@ -1056,10 +1063,15 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
                 }
             }
             image.addSubview(&clip);
-            holder
-                .state_mut()
-                .natives
-                .retain(|n| !std::ptr::eq(&*n.view, &*shown));
+            {
+                let mut s = holder.state_mut();
+                if let Some(natives) = s.natives.as_deref_mut() {
+                    natives.retain(|n| !std::ptr::eq(&*n.view, &*shown));
+                    if natives.is_empty() {
+                        s.natives = None;
+                    }
+                }
+            }
             clip.addSubview(&shown);
             let (f, c) = (place.frame, place.clip);
             shown.setFrame(NSRect::new(
@@ -1922,7 +1934,6 @@ struct WebIvars {
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// A navigation whose page may not have painted yet is under way.
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     loading: Rc<Cell<bool>>,
 }
 
@@ -2411,6 +2422,8 @@ struct WebHost {
     /// after it takes one ([`Self::adopt`]).
     surface: u64,
     /// A navigation whose page may not have painted yet is under way.
+    /// Only `busy` reads it, which only `dev` builds.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     loading: Rc<Cell<bool>>,
 }
 

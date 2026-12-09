@@ -121,6 +121,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -562,6 +577,16 @@ impl AppView {
         crate::input::tracked_counts(&self.surface)
     }
 
+    /// A test hook, only with the `dev` feature: how many times the surface
+    /// looked a sticky cell up by walking its scroll view's subtree rather
+    /// than by node id. The native checks read it to see that the items a
+    /// batch applies to a scroll view find its cells by id
+    /// (`tests/native/sticky_lookup.rs`).
+    #[cfg(feature = "dev")]
+    pub fn sticky_cell_walks(&self) -> usize {
+        self.surface.cell_walks.get()
+    }
+
     /// A test hook, only with the `dev` feature: whether the surface's display
     /// link is currently running (not paused). Used by native checks to verify
     /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
@@ -706,13 +731,13 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
         window.orderFrontRegardless();
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         // The window that would be key: its state says it has the
         // keyboard, which the test agent's keys go to.
         crate::window::became_key(surface, window);
     } else {
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         NSApplication::sharedApplication(surface.mtm).activate();
     }
     crate::box_none::shown(window);
@@ -1340,11 +1365,13 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     }
     name_app(&options.title);
     crate::chrome::set_app_name(&options.title);
+    crate::text::register_services(&app);
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
     // nsh.json `window`: known before the window is made, so its first
     // frame has it.
+    let dev_host = source.is_dev_server();
     #[cfg(feature = "dev")]
     let dev_server = match &source {
         AppSource::DevServer(url) => Some(url.clone()),
@@ -1472,7 +1499,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -1529,7 +1556,7 @@ mod tests {
     use objc2_app_kit::NSApplicationActivationPolicy;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use super::{ActivationPolicy, AppOptions, activation_policy, secondary};
+    use super::{ActivationPolicy, AppOptions, AppSource, Bundle, activation_policy, secondary};
 
     /// The app's policy, unless it runs in the background, which never
     /// activates it.
@@ -1571,5 +1598,12 @@ mod tests {
         assert_eq!(secondary(&[primary, built_in]), Some(1));
         assert_eq!(secondary(&[primary, primary, built_in]), Some(2));
         assert_eq!(secondary(&[primary, primary]), None);
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

@@ -275,6 +275,8 @@ struct Spec {
     invalid: bool,
     /// The current value of a range.
     now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    controls: Vec<NodeId>,
     live: LiveRegion,
 }
 
@@ -570,6 +572,7 @@ fn spec_of(s: &ViewState) -> Spec {
         busy: a.state.busy,
         invalid: a.state.invalid,
         now: a.value.as_ref().and_then(|v| v.now),
+        controls: a.controls.clone(),
         live: a.live_region,
     }
 }
@@ -756,6 +759,8 @@ pub(crate) struct Exposed {
     pub(crate) invalid: bool,
     /// A range's value.
     pub(crate) now: Option<f32>,
+    /// Controlled elements (`accessibilityControls`).
+    pub(crate) controls: Vec<NodeId>,
 }
 
 fn exposed_of(s: &Spec) -> Exposed {
@@ -770,6 +775,7 @@ fn exposed_of(s: &Spec) -> Exposed {
         busy: s.busy,
         invalid: s.invalid,
         now: s.now,
+        controls: s.controls.clone(),
     }
 }
 
@@ -1143,7 +1149,7 @@ mod tests {
     ///   └ 22 text "Footer"
     fn tree() -> (NshView, Vec<NshView>) {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let plain = view(2, ViewKind::View, Accessibility::default());
         let title = text(4, "Title");
         let button = pressable(6, Accessibility::default());
@@ -1244,7 +1250,7 @@ mod tests {
     #[test]
     fn a_scroll_views_content_is_read_in_screen_order() {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let list = view(2, ViewKind::Scroll, Accessibility::default());
         list.insert_before(&root, None);
         for (id, y) in [(4, 160.0), (6, 200.0), (8, 80.0), (10, 120.0)] {

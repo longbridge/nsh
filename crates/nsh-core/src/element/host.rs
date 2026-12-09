@@ -12,7 +12,7 @@ use super::{
     builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -203,18 +203,6 @@ host_element! {
     /// else; its children are its content.
     Dialog
 }
-
-/// The old name of [`NavStack`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
-pub type Stack = NavStack;
-
-/// The old name of [`NavPage`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
-pub type Screen = NavPage;
-
-/// The old name of [`Dialog`].
-#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
-pub type Modal = Dialog;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -589,6 +577,25 @@ crate::static_reactive!(
 );
 
 impl ShaderView {
+    /// The device refused this fill's pipeline. Called once for the current
+    /// source, with a [message](ShaderErrorEvent::message) (not the driver's diagnostic). Effects and
+    /// transitions do not report this event.
+    pub fn on_error<M>(self, listener: impl IntoListener<ShaderErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::shader_error,
+        )
+    }
+
+    /// The first frame for the current source was drawn (a `shader()`
+    /// fill or a `shader_effect()`). Called once per source; uniform
+    /// changes do not repeat it, and a refused pipeline ([`Self::on_error`])
+    /// never reports it.
+    pub fn on_ready<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.listen(EventKind::Ready, listener.into_listener(), events::unit)
+    }
+
     /// The program that draws its box, compiled once with
     /// [`Shader::compile`](crate::shader::Shader::compile) (a bound one
     /// draws the new program when it changes).
@@ -619,19 +626,22 @@ impl ShaderView {
             }
         };
         self.0.bind_attr(value, move |attrs, value| {
-            let mut uniforms = attrs
-                .props
-                .iter()
-                .find_map(|p| match p {
-                    Prop::Uniforms(u) => Some(u.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let Some(uniforms) = attrs.props.iter_mut().find_map(|p| match p {
+                Prop::Uniforms(u) => Some(u),
+                _ => None,
+            }) else {
+                attrs
+                    .props
+                    .push(Prop::Uniforms(crate::shader::ShaderUniforms(vec![(
+                        name.clone(),
+                        value,
+                    )])));
+                return;
+            };
             match uniforms.0.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = value,
                 None => uniforms.0.push((name.clone(), value)),
             }
-            set_in(&mut attrs.props, Prop::Uniforms(uniforms));
         });
         self
     }
@@ -1222,6 +1232,15 @@ impl NavPage {
         })
     }
 
+    /// The page zooms in from, and back into, the shared element `key`
+    /// showing on the pages below it (`ios={{ zoomTransition }}`: UIKit's
+    /// `preferredTransition = .zoom`, iOS 18+, with its swipe back and
+    /// pinch following the finger). Elsewhere, on older iOS or with no
+    /// such view showing, the page moves with its animation.
+    pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
+    }
+
     /// Whether the back button shows (default true).
     pub fn header_back_visible(self, visible: impl IntoReactive<bool>) -> Self {
         self.bind_prop(visible, |v| Prop::Screen(ScreenProp::HeaderBackVisible(v)))
@@ -1446,9 +1465,36 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): [`Self::on_press_outside`] leaves it open
+    /// (a `Popover` with `closeOnPressOutside={false}`), so a secondary
+    /// click outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    pub fn stays_open_on_press_outside(self, stays: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
+    }
+
+    /// Internal (components): while `closing` (a popup on its way out),
+    /// [`Self::on_cancel`] hears no Escape or back and
+    /// [`Self::on_press_outside`] hears no presses outside: they go to
+    /// what is under it, as if it were gone.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))
+    }
+
+    /// Internal (components): [`Self::on_cancel`] hears Escape but not the
+    /// back button or VoiceOver's escape gesture (a toast stack, which the
+    /// app shows by itself): they go to what is under it, as if it were not
+    /// shown.
+    #[doc(hidden)]
+    pub fn escape_only(self, escape_only: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(escape_only, |e| Prop::Overlay(OverlayProp::EscapeOnly(e)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]).
+    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)
     }
@@ -3110,6 +3156,20 @@ mod tests {
         assert_eq!(released(&executor), 0, "the view keeps the animated node");
         drop(node);
         assert_eq!(released(&executor), 1, "and lets it go with the view");
+    }
+
+    #[test]
+    fn setting_another_uniform_keeps_a_list_in_place() {
+        let list = vec![UniformValue::Number(2.0); 4];
+        let at = list.as_ptr();
+        let node = shader().uniform("tint", list).uniform("speed", 1.0_f32).0;
+        let [Prop::Uniforms(values)] = node.attrs.props.as_slice() else {
+            panic!("the uniform prop")
+        };
+        let UniformValue::List(list) = &values.0[0].1 else {
+            panic!("the tint vector")
+        };
+        assert_eq!(list.as_ptr(), at);
     }
 
     #[test]

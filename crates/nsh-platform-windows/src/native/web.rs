@@ -528,9 +528,16 @@ pub(crate) struct WebItem {
     me: RefCell<Weak<WebItem>>,
     /// Its view.
     id: NodeId,
+    /// Weak reference to its view so an exiting WebView removed from
+    /// `surface.views` still resolves its tree placement during exit animations.
+    view: crate::view::WeakView,
     /// The window it is in (`ROOT_ID`: the main one) and its native window,
     /// once its view is in one: its page is composed and parented there.
     host: Cell<Option<(NodeId, HWND)>>,
+    /// Consecutive failed rebind attempts for a target HWND, bounded so a
+    /// transient failure schedules recovery without repeating composition
+    /// creation/invalidation indefinitely on a persistent error.
+    rebind_retry: Cell<(HWND, u8)>,
     /// The visuals the page is composed in (`None` once closed, or when the
     /// window has no composition).
     portal: RefCell<Option<Portal>>,
@@ -606,7 +613,9 @@ impl WebItem {
             surface: Rc::downgrade(surface),
             me: RefCell::default(),
             id: view.id(),
+            view: view.downgrade(),
             host: Cell::new(None),
+            rebind_retry: Cell::new((HWND::default(), 0)),
             portal: RefCell::new(None),
             env: RefCell::new(None),
             composition: RefCell::new(None),
@@ -658,6 +667,145 @@ impl WebItem {
         self.host.get().map(|(_, hwnd)| hwnd)
     }
 
+    /// The view hosting this web view, falling back to its weak view handle so
+    /// an exiting WebView removed from `surface.views` still resolves while its
+    /// exit animation remains attached.
+    pub(crate) fn view(&self, surface: &Surface) -> Option<NshView> {
+        self.view.upgrade().or_else(|| surface.view(self.id))
+    }
+
+    /// Rebinds a moved web view away from a closing window so closing the old
+    /// window before the destination window paints does not destroy the page.
+    pub(crate) fn rebind_for_closing(&self, surface: &Surface, target_owner: HWND) -> bool {
+        // Hide and release focus BEFORE `rebind` clears cached `bounds`, so
+        // `place()` sees the previous non-empty bounds and hides the page
+        // cleanly instead of returning early on `None == None`.
+        self.at.set(None);
+        if let Some(portal) = &*self.portal.borrow() {
+            portal.hidden();
+        }
+        self.place();
+        if self.closed.get() || self.closing.get() {
+            return false;
+        }
+        if !self.rebind(surface, target_owner) {
+            return false;
+        }
+        // Guarantee the rebound controller is hidden and unfocused in the new
+        // window even if `bounds` was already `None` and the destination window
+        // does not paint this view immediately. Bind outside `if let` so the
+        // `Ref` drops before the COM call in case it pumps `WM_DESTROY`.
+        let controller = self.controller.borrow().clone();
+        if let Some(controller) = controller {
+            // SAFETY: WebView2 call on the live controller on its UI thread.
+            let _ = unsafe { controller.SetIsVisible(false) };
+        }
+        if self.closed.get() {
+            return false;
+        }
+        if self.focused.get() {
+            self.focus_window();
+        }
+        if let Some(portal) = &*self.portal.borrow() {
+            portal.hidden();
+        }
+        self.invalidate();
+        true
+    }
+
+    fn record_rebind_failure(&self, view: &NshView, owner: HWND) {
+        let (prev, attempts) = self.rebind_retry.get();
+        let next = if prev == owner {
+            attempts.saturating_add(1)
+        } else {
+            1
+        };
+        self.rebind_retry.set((owner, next));
+        if next < 3 && !self.closed.get() {
+            view.changed();
+        }
+    }
+
+    /// Rebinds an already-bound web view to a new window's composition when
+    /// its view moved between windows, moving the WebView2 controller's parent
+    /// HWND and root visual target to the new window's portal.
+    fn rebind(&self, surface: &Surface, owner: HWND) -> bool {
+        if self.closed.get() || self.closing.get() {
+            return false;
+        }
+        let Some(view) = self.view(surface).filter(NshView::attached) else {
+            return false;
+        };
+        let (last_target, attempts) = self.rebind_retry.get();
+        if last_target == owner && attempts >= 3 {
+            return false;
+        }
+        let window = crate::app_window::window_of(surface, &view);
+        let made = if window == ROOT_ID {
+            surface.compose().map(|c| (surface.hwnd(), c))
+        } else {
+            crate::app_window::compose(surface, window)
+        };
+        let (hwnd, portal) = match made.and_then(|(hwnd, c)| Ok((hwnd, Portal::new(c)?))) {
+            Ok(pair) if pair.0 == owner => pair,
+            Ok(_) => return false,
+            Err(err) => {
+                log::warn!("web view: cannot rebind composition: {err}");
+                self.record_rebind_failure(&view, owner);
+                return false;
+            }
+        };
+        let prev_hwnd = self.host.get().map(|(_, h)| h);
+        let target = portal.target().clone();
+        let controller = self.controller.borrow().clone();
+        if let Some(controller) = &controller {
+            // SAFETY: WebView2 calls on the live controller on its UI thread.
+            if let Err(err) = unsafe { controller.SetParentWindow(hwnd) } {
+                log::warn!("web view: cannot reparent controller: {err}");
+                self.record_rebind_failure(&view, owner);
+                return false;
+            }
+            if self.closed.get() {
+                return false;
+            }
+        }
+        let composition = self.composition.borrow().clone();
+        if let Some(composition) = composition {
+            // SAFETY: attaches the live composition controller to the new
+            // window's DirectComposition visual target.
+            if let Err(err) = unsafe { composition.SetRootVisualTarget(&target) } {
+                log::warn!("web view: cannot rebind root visual target: {err}");
+                // Roll back the parent HWND so `self.host` and the controller's
+                // actual parent never disagree; if rollback fails (e.g. old
+                // window is already invalid), close the controller instead of
+                // leaving it orphaned on `hwnd`.
+                if let Some(controller) = &controller {
+                    let rolled_back = prev_hwnd.is_some_and(|old| {
+                        // SAFETY: restoring previous parent window on live controller.
+                        unsafe { controller.SetParentWindow(old) }.is_ok()
+                    });
+                    if !rolled_back {
+                        self.close();
+                    }
+                }
+                self.record_rebind_failure(&view, owner);
+                return false;
+            }
+            if self.closed.get() {
+                return false;
+            }
+        }
+        if self.closed.get() || self.closing.get() {
+            return false;
+        }
+        portal.commit();
+        *self.portal.borrow_mut() = Some(portal);
+        self.host.set(Some((window, hwnd)));
+        self.rebind_retry.set((HWND::default(), 0));
+        self.bounds.set(None);
+        true
+    }
+
     /// Binds it to the window its view is in: its page's visuals go into
     /// that window's composition. False while its view is in no window
     /// (or when the window cannot compose it: the placeholder shows).
@@ -665,7 +813,7 @@ impl WebItem {
         if self.host.get().is_some() {
             return true;
         }
-        let Some(view) = surface.view(self.id).filter(NshView::attached) else {
+        let Some(view) = self.view(surface).filter(NshView::attached) else {
             return false;
         };
         let window = crate::app_window::window_of(surface, &view);
@@ -786,10 +934,25 @@ impl WebItem {
                     return Ok(());
                 };
                 match (result, controller) {
-                    (Ok(()), Some(controller)) => item.ready(controller),
+                    (Ok(()), Some(controller)) => item.ready(controller, parent),
                     (result, _) => {
-                        log::warn!("web view: no controller: {result:?}");
-                        item.unavailable("cannot create a WebView2 controller");
+                        // If the view moved and rebound to a new host window
+                        // while creation on `parent` was in flight (e.g. the
+                        // old window was destroyed), retry creation on the new
+                        // host instead of permanently marking the item failed.
+                        let env = item.env.borrow().clone();
+                        if let Some((_, current_hwnd)) = item.host.get()
+                            && current_hwnd != parent
+                            && let Some(env) = env
+                        {
+                            log::debug!(
+                                "web view: controller creation on previous window failed ({result:?}); retrying on rebound window"
+                            );
+                            item.environment_ready(Some(env));
+                        } else {
+                            log::warn!("web view: no controller: {result:?}");
+                            item.unavailable("cannot create a WebView2 controller");
+                        }
                     }
                 }
                 Ok(())
@@ -816,37 +979,93 @@ impl WebItem {
         }
     }
 
-    /// The controller is made: sets it up, applies what waited for it.
-    fn ready(self: &Rc<Self>, composition: ICoreWebView2CompositionController) {
-        if self.closed.get() || self.closing.get() {
-            if let Ok(controller) = composition.cast::<ICoreWebView2Controller>() {
-                // SAFETY: closes the controller just made; it is not used.
-                let _ = unsafe { controller.Close() };
+    /// Synchronizes a freshly created controller with the web view's current
+    /// `host` HWND and `portal` visual target, retrying up to 3 times if
+    /// `SetParentWindow` or `SetRootVisualTarget` pumps a window move. Returns
+    /// `Ok((parent_hwnd, target))` only when live and still matching.
+    fn sync_ready_host(
+        &self,
+        composition: &ICoreWebView2CompositionController,
+        controller: &ICoreWebView2Controller,
+        mut current_parent: HWND,
+    ) -> Result<(HWND, IDCompositionVisual2), Option<&'static str>> {
+        for _ in 0..3 {
+            if self.closed.get() || self.closing.get() {
+                return Err(None);
             }
-            return;
+            let Some((_, desired_hwnd)) = self.host.get() else {
+                return Err(Some("no WebView2 host window"));
+            };
+            if desired_hwnd != current_parent {
+                // SAFETY: WebView2 call on the live controller on its UI thread.
+                if let Err(err) = unsafe { controller.SetParentWindow(desired_hwnd) } {
+                    log::warn!("web view: cannot reparent controller on ready: {err}");
+                    return Err(Some("cannot reparent a WebView2 controller"));
+                }
+                current_parent = desired_hwnd;
+                // Re-check `closed` and `host` before reading the portal target
+                // in case `SetParentWindow` pumped a move or teardown.
+                continue;
+            }
+            let Some(target) = self.portal.borrow().as_ref().map(|p| p.target().clone()) else {
+                return Err(Some("no WebView2 composition target"));
+            };
+            // SAFETY: attaches the live composition controller to the current
+            // host window's DirectComposition visual target.
+            if let Err(err) = unsafe { composition.SetRootVisualTarget(&target) } {
+                log::warn!("web view: cannot compose it: {err}");
+                return Err(Some("cannot compose a WebView2 controller"));
+            }
+            if self.closed.get() || self.closing.get() {
+                return Err(None);
+            }
+            if self.host.get().map(|(_, h)| h) == Some(current_parent)
+                && let Some(portal) = self
+                    .portal
+                    .borrow()
+                    .as_ref()
+                    .filter(|p| p.target() == &target)
+            {
+                portal.commit();
+                return Ok((current_parent, target));
+            }
         }
-        let target = self.portal.borrow().as_ref().map(|p| p.target().clone());
-        let (Some(target), Ok(controller)) =
-            (target, composition.cast::<ICoreWebView2Controller>())
-        else {
+        Err(Some("WebView2 host moved repeatedly during initialization"))
+    }
+
+    /// The controller is made: sets it up, applies what waited for it.
+    fn ready(
+        self: &Rc<Self>,
+        composition: ICoreWebView2CompositionController,
+        created_parent: HWND,
+    ) {
+        let Ok(controller) = composition.cast::<ICoreWebView2Controller>() else {
             return self.unavailable("no WebView2 controller");
         };
+        let (mut current_parent, mut attached_target) =
+            match self.sync_ready_host(&composition, &controller, created_parent) {
+                Ok(pair) => pair,
+                Err(why) => {
+                    // SAFETY: closes the controller just made; it is not used.
+                    let _ = unsafe { controller.Close() };
+                    if let Some(why) = why {
+                        self.unavailable(why);
+                    }
+                    return;
+                }
+            };
         // SAFETY: WebView2 calls on the live controller, on its thread.
         let webview = match unsafe { controller.CoreWebView2() } {
             Ok(webview) => webview,
             Err(err) => {
                 log::warn!("web view: {err}");
+                // SAFETY: closes the controller just made; it is not used.
+                let _ = unsafe { controller.Close() };
                 return self.unavailable("no WebView2 core");
             }
         };
-        // SAFETY: as above; the visual belongs to this thread's
-        // composition.
+        // SAFETY: WebView2 calls on the live controller and web view on their thread.
         unsafe {
-            if let Err(err) = composition.SetRootVisualTarget(&target) {
-                log::warn!("web view: cannot compose it: {err}");
-                let _ = controller.Close();
-                return self.unavailable("cannot compose a WebView2 controller");
-            }
             if let Ok(c) = controller.cast::<ICoreWebView2Controller3>() {
                 // The window's scale, not the monitor's: nsh decides.
                 let _ = c.SetShouldDetectMonitorScaleChanges(false);
@@ -868,12 +1087,45 @@ impl WebItem {
         }
         self.listen_downloads(&webview);
         self.listen(&webview);
-        if let (Some(props), Some(env)) = (self.props.borrow().as_ref(), self.env.borrow().as_ref())
-        {
+        let props_snapshot = self.props.borrow().clone();
+        let env_snapshot = self.env.borrow().clone();
+        if let (Some(props), Some(env)) = (props_snapshot.as_ref(), env_snapshot.as_ref()) {
             *self.schemes.borrow_mut() =
                 super::web_scheme::serve(&webview, env, &props.url_schemes);
         }
         self.listen_input(&composition, &controller);
+        // Re-verify `closed`, `host`, and `portal` before publishing: any of
+        // the COM calls above could have pumped teardown or a window move.
+        if self.closed.get() || self.closing.get() {
+            self.schemes.borrow_mut().take();
+            // SAFETY: closes the controller just made; it is not used.
+            let _ = unsafe { controller.Close() };
+            return;
+        }
+        let host_matches = self.host.get().map(|(_, h)| h) == Some(current_parent);
+        let target_matches = self
+            .portal
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.target() == &attached_target);
+        if !host_matches || !target_matches {
+            match self.sync_ready_host(&composition, &controller, current_parent) {
+                Ok((p, t)) => {
+                    current_parent = p;
+                    attached_target = t;
+                }
+                Err(why) => {
+                    self.schemes.borrow_mut().take();
+                    // SAFETY: closes the controller just made; it is not used.
+                    let _ = unsafe { controller.Close() };
+                    if let Some(why) = why {
+                        self.unavailable(why);
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = (current_parent, attached_target);
         *self.composition.borrow_mut() = Some(composition);
         *self.controller.borrow_mut() = Some(controller);
         self.evaluations.set_web(Some(webview.clone()));
@@ -882,12 +1134,18 @@ impl WebItem {
         self.apply_color_scheme();
         self.bounds.set(None);
         self.place();
+        if self.closed.get() || self.closing.get() {
+            return;
+        }
         let props = self.props.borrow().clone();
         if let Some(props) = props {
             self.apply(&props);
         }
         let queued = std::mem::take(&mut *self.queued.borrow_mut());
         for command in &queued {
+            if self.closed.get() || self.closing.get() {
+                break;
+            }
             self.command(command);
         }
     }
@@ -1965,27 +2223,18 @@ impl WebItem {
         }
     }
 
-    /// The view's background behind the page until it paints (when the
-    /// view has an opaque one).
+    /// The view's background behind the page: an opaque one fills it, any
+    /// other leaves the page transparent so the content below shows through
+    /// where the page paints nothing (as on macOS, #116).
     fn paint_background(&self) {
-        let color = self.background.get();
         let Some(controller) = self.controller.borrow().clone() else {
             return;
         };
-        let (r, g, b, a) = color.to_f64();
-        if a < 1.0 {
-            return;
-        }
-        let byte = |v: f64| (v * 255.0).round() as u8;
+        let color = default_background(self.background.get());
         // SAFETY: a WebView2 call on the live controller.
         unsafe {
             if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
-                let _ = c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                    A: 255,
-                    R: byte(r),
-                    G: byte(g),
-                    B: byte(b),
-                });
+                let _ = c.SetDefaultBackgroundColor(color);
             }
         }
     }
@@ -2072,6 +2321,7 @@ impl WebItem {
         if self.closed.get() || self.closing.replace(true) {
             return;
         }
+        self.rebind_retry.set((HWND::default(), 0));
         let pending = std::mem::take(&mut *self.downloads.borrow_mut());
         for held in pending.values() {
             if let Err(error) = held.cancel() {
@@ -2198,7 +2448,8 @@ impl WebItem {
         self.webview.borrow_mut().take();
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
-        if let Some(controller) = self.controller.borrow_mut().take() {
+        let controller = self.controller.borrow_mut().take();
+        if let Some(controller) = controller {
             // SAFETY: closes the live controller; it is not used afterwards
             // (a watch that needs its events holds it already).
             let _ = unsafe { controller.Close() };
@@ -2355,7 +2606,8 @@ impl WebItem {
                 // CSS pixels are points at the page's zoom, in the window's
                 // pixels.
                 let mut zoom = 1.0f64;
-                if let Some(controller) = self.controller.borrow().as_ref() {
+                let controller = self.controller.borrow().clone();
+                if let Some(controller) = controller {
                     // SAFETY: a WebView2 call on the live controller.
                     let _ = unsafe { controller.ZoomFactor(&mut zoom) };
                 }
@@ -2521,21 +2773,54 @@ impl Hosted for WebItem {
         self.portal.borrow().as_ref().map(|p| p.visual().clone())
     }
 
-    fn compose_at(&self, at: Option<&Placement>) {
-        if at.is_some()
-            && self.host.get().is_none()
-            && let Some(surface) = self.surface.upgrade()
-        {
-            // Drawn in a window: its page goes there, and the window draws
-            // again with it in its composition.
-            if let Some(item) = super::web_item(&surface, self.id) {
-                if self.props.borrow().is_some() {
-                    item.start(&surface);
-                } else {
-                    self.bind(&surface);
+    fn compose_at_in(&self, owner: HWND, at: Option<&Placement>) -> bool {
+        // Ignore a late `compose_at_in(old_owner, None)` after another window
+        // has already adopted this web view.
+        if at.is_none() && self.host.get().is_some_and(|(_, h)| h != owner) {
+            return false;
+        }
+        if at.is_some() {
+            let Some(surface) = self.surface.upgrade() else {
+                return false;
+            };
+            let Some(view) = self.view(&surface).filter(NshView::attached) else {
+                return false;
+            };
+            if crate::app_window::hwnd_showing(&surface, &view) != owner {
+                return false;
+            }
+            match self.host.get() {
+                None => {
+                    // Drawn in a window: its page goes there, and the window
+                    // draws again with it in its composition.
+                    if let Some(item) = super::web_item(&surface, self.id) {
+                        if self.props.borrow().is_some() {
+                            item.start(&surface);
+                        } else {
+                            self.bind(&surface);
+                        }
+                    } else {
+                        self.bind(&surface);
+                    }
+                    self.invalidate();
+                }
+                Some((_, current)) if current != owner => {
+                    if self.rebind(&surface, owner) {
+                        self.invalidate();
+                    } else {
+                        return false;
+                    }
+                }
+                Some(_) => {
+                    // Placement succeeded in the current host window: clear any
+                    // exhausted retry budget accumulated for another window so
+                    // a later move back to that window gets fresh attempts.
+                    self.rebind_retry.set((HWND::default(), 0));
                 }
             }
-            self.invalidate();
+            if self.host.get().is_none_or(|(_, h)| h != owner) {
+                return false;
+            }
         }
         self.at.set(at.copied());
         if let Some(portal) = &*self.portal.borrow() {
@@ -2553,6 +2838,20 @@ impl Hosted for WebItem {
                 None => self.shutdown(),
             }
         }
+        at.is_some() && self.host.get().is_some_and(|(_, h)| h == owner)
+    }
+
+    fn compose_at(&self, at: Option<&Placement>) {
+        let owner = self
+            .surface
+            .upgrade()
+            .and_then(|s| {
+                self.view(&s)
+                    .map(|v| crate::app_window::hwnd_showing(&s, &v))
+            })
+            .or_else(|| self.hwnd())
+            .unwrap_or_default();
+        let _ = self.compose_at_in(owner, at);
     }
 
     fn raw(&self) -> bool {
@@ -2658,7 +2957,8 @@ impl Hosted for WebItem {
 impl WebItem {
     /// Gives the page the keyboard focus (a click on it).
     fn take_focus(&self) {
-        if let Some(controller) = self.controller.borrow().clone() {
+        let controller = self.controller.borrow().clone();
+        if let Some(controller) = controller {
             // SAFETY: a WebView2 call on the live controller.
             let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
         }
@@ -3497,5 +3797,41 @@ mod tests {
             preferred_color_scheme(false),
             COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
         );
+    }
+}
+
+/// WebView2's default background for a view background: it takes only alpha
+/// 0 or 255, so anything not fully opaque is fully transparent.
+fn default_background(color: Color) -> COREWEBVIEW2_COLOR {
+    let (r, g, b, a) = color.to_f64();
+    if a < 1.0 {
+        return COREWEBVIEW2_COLOR {
+            A: 0,
+            R: 0,
+            G: 0,
+            B: 0,
+        };
+    }
+    let byte = |v: f64| (v * 255.0).round() as u8;
+    COREWEBVIEW2_COLOR {
+        A: 255,
+        R: byte(r),
+        G: byte(g),
+        B: byte(b),
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    #[test]
+    fn translucent_backgrounds_are_transparent() {
+        let c = default_background(Color::TRANSPARENT);
+        assert_eq!((c.A, c.R, c.G, c.B), (0, 0, 0, 0));
+        let c = default_background(Color::rgba(255, 0, 0, 128));
+        assert_eq!(c.A, 0);
+        let c = default_background(Color::rgba(255, 0, 0, 255));
+        assert_eq!((c.A, c.R, c.G, c.B), (255, 255, 0, 0));
     }
 }

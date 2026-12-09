@@ -836,14 +836,27 @@ pub(crate) fn active_descendant<I: HostInput>(
     ))
 }
 
-/// `accessibilityControls`: an element (a ref), or nothing.
+/// `accessibilityControls`: a ref, an ordered list of refs, or nothing.
 pub(crate) fn accessibility_controls<I: HostInput>(
     input: &I,
-    _: &mut HostCx,
+    cx: &mut HostCx,
 ) -> Option<AccessibilityProp> {
-    Some(AccessibilityProp::Controls(
-        input.node().map(ElementTarget::of_node),
-    ))
+    let mut targets = Vec::new();
+    if let Some(list) = input.as_list() {
+        let len = list.len();
+        targets.reserve(len.min(64));
+        for i in 0..len {
+            match list.item(i).and_then(|value| value.node()) {
+                Some(id) => targets.push(ElementTarget::of_node(id)),
+                None => cx.warn(format!("accessibilityControls[{i}]: expected a view ref")),
+            }
+        }
+    } else if let Some(id) = input.node() {
+        targets.push(ElementTarget::of_node(id));
+    } else if !input.is_nullish() {
+        cx.warn("accessibilityControls: expected a view ref or an array of view refs");
+    }
+    Some(AccessibilityProp::Controls(targets))
 }
 
 /// `accessibilityDescribedBy`: an element (a ref), or nothing.
@@ -897,6 +910,13 @@ pub(crate) fn hit_slop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop>
         Some(n) => EdgeInsets::all(Points(n as f32)),
         None => EdgeInsets::decode(input, cx).unwrap_or_default(),
     }))
+}
+
+/// `sharedTransition`: a layout animation's phase, or `null`.
+pub(crate) fn shared_transition<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    Some(Prop::SharedTransition(
+        (!input.is_nullish()).then(|| crate::js::animation::transition(input, 300.0, cx)),
+    ))
 }
 
 /// `classList`: the names whose value is truthy.

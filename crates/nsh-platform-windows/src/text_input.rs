@@ -113,13 +113,14 @@ use windows::{
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
-                CFM_SPACING, CFM_WEIGHT, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
-                EM_GETSCROLLPOS, EM_REDO, EM_SETEDITSTYLE, EM_SETEVENTMASK, EM_SETLANGOPTIONS,
-                EM_SETSCROLLPOS, EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING,
-                ENM_CHANGE, ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION,
-                IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER,
-                PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA,
+                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
+                CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
+                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
+                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
+                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
+                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
                 SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
                 TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
@@ -290,6 +291,12 @@ pub(crate) struct InputState {
     line_height: Cell<Option<(u64, f32)>>,
     /// The custom-font generation last applied to RichEdit's character format.
     font_generation: Cell<u64>,
+    /// The `LCID` last published to the current RichEdit editor (`None` when
+    /// none was set or the editor was just created/recreated).
+    applied_lcid: Cell<Option<u32>>,
+    /// Committed UTF-16 range waiting for `set_range_lcid` until no IME
+    /// composition is active (e.g. a commit coalesced with the next composition).
+    pending_inserted: Cell<Option<(u32, u32)>>,
     /// The placeholder, laid out, with its measured height (points).
     placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
     /// What RichEdit drew last (in the content box's points), reused across
@@ -409,6 +416,8 @@ impl InputState {
                 format: RefCell::new(None),
                 line_height: Cell::new(None),
                 font_generation: Cell::new(crate::text::font_generation()),
+                applied_lcid: Cell::new(None),
+                pending_inserted: Cell::new(None),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 record_retries: Cell::new(0),
@@ -628,6 +637,10 @@ impl InputState {
             s.font_weight,
             s.italic,
         );
+        let locale_name = config
+            .locale
+            .map(|locale| HSTRING::from(locale.as_str()))
+            .unwrap_or_default();
         // SAFETY: COM calls with valid strings and live objects.
         let format = unsafe {
             crate::gfx::dwrite()
@@ -642,7 +655,7 @@ impl InputState {
                     },
                     DWRITE_FONT_STRETCH_NORMAL,
                     s.font_size.0.max(1.0),
-                    &HSTRING::new(),
+                    &locale_name,
                 )
                 .ok()?
         };
@@ -713,15 +726,16 @@ impl InputState {
         if let Some((l, h)) = &*self.placeholder.borrow() {
             return Some((l.clone(), *h));
         }
-        let (text, align, multiline) = {
+        let (text, align, multiline, style) = {
             let c = self.config.borrow();
             if c.placeholder.is_empty() {
                 return None;
             }
             let text: Vec<u16> = c.placeholder.encode_utf16().collect();
-            (text, dwrite_align(&c), c.multiline)
+            (text, dwrite_align(&c), c.multiline, c.style)
         };
         let layout = self.make_layout(&text, align, multiline)?;
+        crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
         if !multiline {
             let width = self.size.get().0.max(1.0);
             // SAFETY: COM calls on the new layout.
@@ -985,6 +999,8 @@ impl InputState {
         }
         self.use_gdi.set(use_gdi);
         self.pending_gdi.set(None);
+        self.applied_lcid.set(None);
+        self.pending_inserted.set(None);
         self.composing.set(None);
         self.record_retries.set(0);
         self.drawn.borrow_mut().take();
@@ -1030,6 +1046,16 @@ impl InputState {
         let color = self.anim_color.get().unwrap_or(style.color);
         let bits = self.bits();
         let limit = self.limit_of(e);
+        let target_lcid = locale_to_lcid(config.locale);
+        let composing = self.is_composing();
+        // Keep the previously published LCID while an IME composition is
+        // active so neither TXTBIT_CHARFORMATCHANGE nor EM_SETCHARFORMAT
+        // publishes a new locale until the composition settles.
+        let effective_lcid = if composing {
+            self.applied_lcid.get()
+        } else {
+            target_lcid
+        };
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1047,11 +1073,14 @@ impl InputState {
                     | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
-                    | CFM_BOLD
                     | CFM_ITALIC
                     | CFM_COLOR
-                    | CFM_SPACING;
+                    | CFM_SPACING
+                    | CFM_LCID;
                 cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                // The weight alone: with CFM_BOLD in the mask too, RichEdit
+                // takes the bold effect over wWeight, and no CFE_BOLD meant
+                // every weight drew at 400 (#4715).
                 cf.wWeight = style.font_weight;
                 cf.Base.dwEffects = if style.italic {
                     CFE_ITALIC
@@ -1062,6 +1091,7 @@ impl InputState {
                 cf.sSpacing = (style.letter_spacing.0 * s * twips).round() as i16;
                 copy_face_name(&mut cf.Base.szFaceName, &resolved.gdi_name);
                 cf.Base.bCharSet = ANSI_CHARSET;
+                cf.lcid = effective_lcid.unwrap_or(0);
                 let pf = &mut p.para_format;
                 pf.Base.dwMask = PFM_ALIGNMENT | PFM_LINESPACING | PFM_RTLPARA;
                 pf.Base.wAlignment = match config.align {
@@ -1104,11 +1134,31 @@ impl InputState {
         if self.use_gdi.get() == resolved.gdi_custom {
             self.font_generation.set(generation);
         }
+        // RichEdit blends an acetate selection (its default) from
+        // COLOR_HIGHLIGHT, so an explicit `selectionColor` would never show
+        // as set: turn acetate off for it, and restore it when the color
+        // goes away or is transparent (fields that draw their own
+        // selection, such as OTP boxes, set a transparent color).
+        let acetate_off = config.selection_color.is_some_and(|c| alpha(c) > 0.0);
+        e.send(
+            EM_SETEDITSTYLEEX,
+            if acetate_off {
+                SES_EX_NOACETATESELECTION as usize
+            } else {
+                0
+            },
+            SES_EX_NOACETATESELECTION as isize,
+        );
         // Spelling (and the touch keyboard's suggestions) where the app
         // wants corrections: never in a password, shown or not.
         let spell =
             config.auto_correct && !config.secure && !config.visible_password() && config.editable;
         drop(config);
+        if !composing && self.applied_lcid.get() != target_lcid {
+            apply_lcid_to(e, target_lcid.unwrap_or(0));
+            self.applied_lcid.set(target_lcid);
+            self.pending_inserted.set(None);
+        }
         let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
         let flags = IMF_SPELLCHECKING | IMF_TKBPREDICTION;
         let want = if spell {
@@ -1579,6 +1629,47 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     m
 }
 
+/// Applies `CFM_LCID` to both RichEdit's default format and existing runs
+/// without triggering keyboard-layout auto-switching (`SCF_NOKBUPDATE`) or
+/// polluting the user's undo stack.
+fn apply_lcid_to(e: &Editor, lcid: u32) {
+    const SCF_NOKBUPDATE: usize = 0x0020;
+    let mut cf = CHARFORMAT2W::default();
+    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+    cf.Base.dwMask = CFM_LCID;
+    cf.lcid = lcid;
+    let ptr = &cf as *const CHARFORMAT2W as isize;
+    e.without_undo(|| {
+        e.send(EM_SETCHARFORMAT, SCF_DEFAULT as usize | SCF_NOKBUPDATE, ptr);
+        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, ptr);
+    });
+}
+
+/// Maps a BCP 47 locale tag to a concrete Win32 `LCID` for RichEdit's
+/// `CHARFORMAT2W::lcid`, resolving neutral tags (e.g. `"ja"` -> `"ja-JP"`)
+/// so RichEdit receives a specific LCID rather than `LOCALE_CUSTOM_UNSPECIFIED`.
+fn locale_to_lcid(locale: Option<nsh_core::platform::Locale>) -> Option<u32> {
+    use windows::{
+        Win32::Globalization::{LocaleNameToLCID, ResolveLocaleName},
+        core::PCWSTR,
+    };
+    const LOCALE_CUSTOM_UNSPECIFIED: u32 = 0x1000;
+    let locale = locale?;
+    let name = HSTRING::from(locale.as_str());
+    let mut resolved = [0u16; 85];
+    // SAFETY: `name` is NUL-terminated; `resolved` is a valid writable UTF-16 buffer.
+    let len = unsafe { ResolveLocaleName(&name, Some(&mut resolved)) };
+    let lcid = if len > 0 {
+        let wide = PCWSTR::from_raw(resolved.as_ptr());
+        // SAFETY: `ResolveLocaleName` wrote a NUL-terminated locale name into `resolved`.
+        unsafe { LocaleNameToLCID(wide, 0) }
+    } else {
+        // SAFETY: `name` is NUL-terminated.
+        unsafe { LocaleNameToLCID(&name, 0) }
+    };
+    (lcid != 0 && lcid != LOCALE_CUSTOM_UNSPECIFIED).then_some(lcid)
+}
+
 /// Copies `face` into RichEdit's 32-unit `szFaceName` buffer, keeping a
 /// trailing NUL and never splitting a UTF-16 surrogate pair.
 fn copy_face_name(dst: &mut [u16; 32], face: &str) {
@@ -1769,6 +1860,43 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     None
 }
 
+/// Updates RichEdit's client origin and IME placement when the surface's
+/// focused field lies inside `ancestor` (used on motion-cache hits where
+/// descendant `draw` calls are skipped).
+pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
+    let field = FOCUS.with(|f| f.borrow().get(&surface_key).and_then(|f| f.view.clone()));
+    let Some(field) = field else {
+        return;
+    };
+    if field.attached()
+        && crate::input::holds(ancestor, &field)
+        && let Some(input) = input_of(&field)
+    {
+        input.follow(&field);
+    }
+}
+
+/// True while `view` hosts a text input with an active IME composition.
+pub(crate) fn is_composing(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.is_composing())
+}
+
+/// Toggles the blinking caret phase on `view` and invalidates it (shared
+/// between the system blink timer and unit tests).
+fn toggle_caret_phase(view: &NshView) {
+    if let Some(input) = input_of(view) {
+        input.caret_on.set(!input.caret_on.get());
+        view.changed();
+    }
+}
+
+/// Triggers one caret blink toggle on `view` through the production blink
+/// invalidation path (unit tests only).
+#[cfg(test)]
+pub(crate) fn blink_caret_for_test(view: &NshView) {
+    toggle_caret_phase(view);
+}
+
 /// `view` was removed ([`crate::input::removed`]): a field in it loses the
 /// focus without a blur, its `FOCUSED` state cleared.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
@@ -1906,6 +2034,31 @@ fn update_ime(surface: &Surface) {
             let _ = ImmAssociateContextEx(hwnd, HIMC::default(), if on { IACE_DEFAULT } else { 0 });
         }
     }
+}
+
+/// `Command::CommitComposition`: the IME finishes what it composes, as when
+/// the field loses the focus, and the end applies a value JS wrote during
+/// the composition. With such a value it drops it instead (`CPS_CANCEL`) and
+/// the value replaces it: the commit would be a newer edit, which leaves the
+/// value stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if !input.is_composing() {
+        return;
+    }
+    let Some(surface) = surface_of(view) else {
+        return;
+    };
+    let action = if input.pending.borrow().is_some() {
+        CPS_CANCEL
+    } else {
+        CPS_COMPLETE
+    };
+    notify_composition(&surface, action);
+    process(&surface, view, &input);
+    view.changed();
 }
 
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
@@ -2096,6 +2249,13 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let started = notes
         .composition_start
         .map(|(start, end, len)| (start, len.saturating_sub(end)));
+    if let Some((start, end)) = notes.inserted {
+        let merged = match input.pending_inserted.get() {
+            Some((s, e)) => (s.min(start), e.max(end)),
+            None => (start, end),
+        };
+        input.pending_inserted.set(Some(merged));
+    }
     let mut changed = false;
     if notes.composition_end {
         // The commit's `onChangeText`, then the composition's end; any
@@ -2120,10 +2280,21 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         if let Some((text, count)) = pending {
             set_value(view, input, &text, count);
         }
+        let target_lcid = locale_to_lcid(input.config.borrow().locale);
         if input.pending_gdi.get().is_some()
             || input.font_generation.get() != crate::text::font_generation()
+            || input.applied_lcid.get() != target_lcid
         {
             input.apply_formats();
+        }
+        if let Some(lcid) = target_lcid
+            && let Some((start, end)) = input.pending_inserted.take()
+        {
+            // RichEdit stamps the active keyboard layout's LCID onto newly
+            // typed/committed runs; retarget only the exact native edit span.
+            input.with_editor(|e| e.set_range_lcid(start, end, lcid));
+        } else {
+            input.pending_inserted.set(None);
         }
     }
     input.record_retries.set(0);
@@ -2220,6 +2391,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         (
             old.style != config.style
                 || old.multiline != config.multiline
+                || old.locale != config.locale
                 || input.font_generation.get() != crate::text::font_generation(),
             old.editable != config.editable || old.secure != config.secure,
             old.secure != config.secure,
@@ -2333,6 +2505,12 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     uncut(input, || {
         input.with_editor(|e| e.set_text(text));
     });
+    if !text.is_empty()
+        && let Some(lcid) = input.applied_lcid.get()
+    {
+        let len = text.encode_utf16().count() as u32;
+        input.with_editor(|e| e.set_range_lcid(0, len, lcid));
+    }
     input.send(EM_SETSEL, usize::MAX >> 1, -1);
     input.programmatic.set(false);
     input.reported_text.replace(input.text());
@@ -2673,6 +2851,62 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     {
         report_caret(&surface, view, &input);
     }
+}
+
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
+
+    use crate::chrome::{Action, LocalItem};
+    crate::chrome::close_edit_menu(surface);
+    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+        .into_iter()
+        .filter(|a| actions.contains(a))
+        .map(|a| {
+            let role = match a {
+                A::Cut => MenuRole::Cut,
+                A::Copy => MenuRole::Copy,
+                A::Paste => MenuRole::Paste,
+                _ => MenuRole::SelectAll,
+            };
+            let target = view.clone();
+            let action: Action = Rc::new(move |s: &Rc<Surface>| {
+                if a == A::Paste {
+                    if let Some(input) = input_of(&target) {
+                        paste(s, &target, &input);
+                    }
+                    return;
+                }
+                s.event(
+                    target.state().id,
+                    EventKind::EditAction,
+                    EventPayload::Map(vec![("action", PayloadValue::Str(a.js_name().into()))]),
+                );
+            });
+            LocalItem::Item {
+                role: Some(role),
+                label: String::new(),
+                enabled: true,
+                action,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    // The menus are placed from the main window; an app window is a
+    // top-level window of its own.
+    let at = crate::keyboard::in_main_window(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
+    crate::chrome::popup_edit_menu(surface, items, at);
 }
 
 /// A right click on field `view`, or the Menu key or Shift+F10 in it: it
@@ -3096,11 +3330,7 @@ mod blink {
             return;
         }
         for view in views {
-            let input = input_of(&view);
-            if let Some(input) = input {
-                input.caret_on.set(!input.caret_on.get());
-                view.changed();
-            }
+            toggle_caret_phase(&view);
         }
     }
 }
@@ -3655,7 +3885,31 @@ mod tests {
         let input = input_of(&view).expect("input");
         let id = view.id();
 
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        let lcid_at = |input: &InputState, pos: usize| -> u32 {
+            let sel = input.with_editor(Editor::selection).unwrap_or((0, 0));
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            input.send(EM_SETSEL, sel.0 as usize, sel.1 as isize);
+            cf.lcid
+        };
+        let cfg = InputConfig {
+            locale: nsh_core::platform::Locale::parse("ja"),
+            ..Default::default()
+        };
+        config(&surface, &view, &cfg);
         value(&view, "ab", 0);
+        // Stamp surrounding runs with a different sentinel LCID so we can prove
+        // coalesced and ended-unseen commits retarget only the committed spans.
+        input.with_editor(|e| e.set_range_lcid(0, 2, 0x0804));
         surface.take_events();
         input.send(EM_SETSEL, 1, 1);
         input.with_editor(Editor::take_notes);
@@ -3673,9 +3927,11 @@ mod tests {
         );
 
         // One coalesced batch: commit "你", end the first composition, start
-        // the next one at the caret before "b", and type "h".
+        // the next one at the caret before "b", and type "h". Simulate the
+        // keyboard layout stamping a non-target LCID (0x0409) onto each commit.
         input.send(EM_SETSEL, 1, 2);
         replace_selection(&input, "你");
+        input.with_editor(|e| e.set_range_lcid(1, 2, 0x0409));
         input.with_editor(Editor::end_composition);
         input.with_editor(Editor::start_composition);
         replace_selection(&input, "h");
@@ -3704,9 +3960,12 @@ mod tests {
             ]
         );
 
-        // Commit the second composition.
+        // Commit the second composition. Both the coalesced first commit ("你")
+        // and the second commit ("好") must pick up the target LCID once the
+        // composition chain ends, leaving surrounding sentinels ("a", "b") untouched.
         input.send(EM_SETSEL, 2, 3);
         replace_selection(&input, "好");
+        input.with_editor(|e| e.set_range_lcid(2, 3, 0x0409));
         input.with_editor(Editor::end_composition);
         process(&surface, &view, &input);
         assert_eq!(
@@ -3727,12 +3986,22 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+        assert_eq!(lcid_at(&input, 1), 0x0411);
+        assert_eq!(lcid_at(&input, 2), 0x0411);
+        assert_eq!(lcid_at(&input, 3), 0x0804);
 
         // A composition that starts and ends before `process` runs commits as
-        // plain text without spurious composition events.
+        // plain text without spurious composition events and still receives the
+        // target LCID, even if a concurrent font-generation bump runs
+        // `apply_formats()` without changing the editor or applied LCID.
         input.with_editor(Editor::start_composition);
         replace_selection(&input, "!");
+        input.with_editor(|e| e.set_range_lcid(3, 4, 0x0409));
         input.with_editor(Editor::end_composition);
+        input
+            .font_generation
+            .set(input.font_generation.get().wrapping_sub(1));
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
@@ -3745,6 +4014,9 @@ mod tests {
                 },
             )]
         );
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+        assert_eq!(lcid_at(&input, 3), 0x0411);
+        assert_eq!(lcid_at(&input, 4), 0x0804);
     }
 
     #[test]
@@ -4314,6 +4586,33 @@ mod tests {
         );
         value(&view, text, 1);
         (view, input, cfg)
+    }
+
+    /// An explicit opaque `selectionColor` turns acetate selection off, so
+    /// RichEdit paints it as set instead of blending it toward the system
+    /// window color; without one (or a transparent one, as OTP fields set)
+    /// acetate keeps its default.
+    #[test]
+    fn an_explicit_selection_color_turns_acetate_selection_off() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETEDITSTYLEEX;
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) = make_input_with_family(&surface, 505, "Segoe UI", "ab");
+        let acetate_off = |input: &InputState| {
+            editor(input).send(EM_GETEDITSTYLEEX, 0, 0).0.0 as u32 & SES_EX_NOACETATESELECTION != 0
+        };
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x4772_b3ff));
+        config(&surface, &view, &cfg);
+        assert!(acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x0000_0000));
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = None;
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
     }
 
     #[test]
@@ -5158,10 +5457,10 @@ mod tests {
 
     #[test]
     fn projected_ancestor_paint_preserves_ime_coordinates_in_both_directions() {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
         };
 
         let Ok(gfx) = crate::gfx::get() else {
@@ -5465,5 +5764,124 @@ mod tests {
             "caret drifted relative to moved field after draw: before={before:?} after_draw={after_draw:?}"
         );
         blur(&view);
+    }
+
+    #[test]
+    fn richedit_body_and_typed_text_follow_input_locale() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_DEFAULT, SCF_SELECTION,
+        };
+        let lcid_at = |input: &InputState, pos: usize| -> u32 {
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            cf.lcid
+        };
+        let default_lcid = |input: &InputState| -> u32 {
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_DEFAULT as usize,
+                &mut cf as *mut _ as isize,
+            );
+            cf.lcid
+        };
+
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) = make_input_with_family(&surface, 3961, "Segoe UI", "直骨");
+
+        let zh_cn = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+        let zh_hk = nsh_core::platform::Locale::parse("zh-HK").unwrap();
+
+        cfg.locale = Some(zh_cn);
+        config(&surface, &view, &cfg);
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+
+        // Switching only locale must update existing RichEdit body text.
+        cfg.locale = Some(ja);
+        config(&surface, &view, &cfg);
+        assert_eq!(lcid_at(&input, 0), 0x0411);
+
+        // Test ambiguous identical-character middle insertion (`骨|骨` -> `骨骨|骨`)
+        // and same-character replacement (`骨[骨]` -> `骨骨`) where string diffing
+        // cannot identify the edited span: only the actual inserted run must get
+        // `0x0411`, neighboring sentinel runs (`0x0804`) stay untouched, and
+        // single-step undo remains intact.
+        value(&view, "骨骨", input.count.get());
+        input.with_editor(|e| e.set_range_lcid(0, 2, 0x0804));
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+        assert_eq!(lcid_at(&input, 1), 0x0804);
+
+        input.send(EM_SETSEL, 1, 1);
+        input.send(WM_CHAR, '骨' as usize, 1);
+        assert!(process(&surface, &view, &input));
+        assert_eq!(
+            lcid_at(&input, 1),
+            0x0411,
+            "middle inserted char must get target LCID"
+        );
+        assert_eq!(
+            lcid_at(&input, 0),
+            0x0804,
+            "prefix sentinel must not be rewritten"
+        );
+        assert_eq!(
+            lcid_at(&input, 2),
+            0x0804,
+            "suffix sentinel must not be rewritten"
+        );
+
+        // Single-step undo must still undo the typed character, not a spurious
+        // format-only undo entry.
+        input.send(EM_UNDO, 0, 0);
+        let text_after_undo =
+            String::from_utf16_lossy(&input.with_editor(|e| e.text_units()).unwrap_or_default());
+        assert_eq!(text_after_undo, "骨骨");
+        assert!(process(&surface, &view, &input));
+
+        // Replacing a selected character with the identical character produces
+        // the same full string, yet still inserts a fresh run that must get ja.
+        input.send(EM_SETSEL, 1, 2);
+        input.send(WM_CHAR, '骨' as usize, 1);
+        process(&surface, &view, &input);
+        assert_eq!(
+            lcid_at(&input, 1),
+            0x0411,
+            "same-char replacement must get target LCID"
+        );
+        assert_eq!(
+            lcid_at(&input, 0),
+            0x0804,
+            "prefix sentinel must stay untouched"
+        );
+
+        // Switching locale while an IME composition is active must not publish
+        // the new LCID to RichEdit's default format or body until composition ends.
+        input.send(EM_SETSEL, 2, 2);
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "zh");
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+        cfg.locale = Some(zh_hk);
+        config(&surface, &view, &cfg);
+        assert_eq!(default_lcid(&input), 0x0411);
+        assert_eq!(lcid_at(&input, 1), 0x0411);
+
+        input.send(EM_SETSEL, 2, 4);
+        replace_selection(&input, "海");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(default_lcid(&input), 0x0C04);
+        assert_eq!(lcid_at(&input, 0), 0x0C04);
+        assert_eq!(lcid_at(&input, 1), 0x0C04);
+        assert_eq!(lcid_at(&input, 2), 0x0C04);
     }
 }

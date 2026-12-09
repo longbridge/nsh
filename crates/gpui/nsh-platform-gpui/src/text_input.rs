@@ -12,7 +12,7 @@
 //! frame ticker, so a focused field costs no frames between blinks.
 //!
 //! The editing itself (text, selection, caret stops, words, undo) is
-//! [`model`], shared with the Windows backend; this file turns pointer,
+//! [`model`] (nsh-core's `text_edit`); this file turns pointer,
 //! key and input method calls into its operations and its changes into
 //! events.
 //!

@@ -237,6 +237,9 @@ pub(crate) struct RareAttrs {
     /// Its children take its position among its siblings
     /// (`Element::__pass_position`).
     pub(crate) pass_position: bool,
+    /// Its `onContextMenu` yields to one around it
+    /// (`Element::__context_menu_fallback`).
+    pub(crate) context_menu_fallback: bool,
     /// The states it shows as its control's part
     /// ([`Interactive::project_checked`]).
     pub(crate) projected_states: u16,
@@ -273,6 +276,7 @@ impl RareAttrs {
             && !self.selectable_view
             && !self.continues_text
             && !self.pass_position
+            && !self.context_menu_fallback
             && self.projected_states == 0
             && self.projected_data.is_empty()
             && self.projected_active.is_none()
@@ -447,6 +451,9 @@ impl Attrs {
             }
             if sr.pass_position != or.pass_position {
                 out.push(Prop::PassPosition(sr.pass_position));
+            }
+            if sr.context_menu_fallback != or.context_menu_fallback {
+                out.push(Prop::ContextMenuFallback(sr.context_menu_fallback));
             }
             if sr.projected_states != or.projected_states {
                 out.push(Prop::ProjectedStates(sr.projected_states));
@@ -708,7 +715,7 @@ pub(crate) enum ElKind {
     EachChild(PlaceFn),
     /// The glue's list of an [`Items`] prop.
     List(Box<ListEl>),
-    /// A list of the component's own rows ([`super::virtual_list`]).
+    /// A list of the component's own rows ([`super::list`]).
     VirtualList(Box<super::virtual_list::VirtualListEl>),
     /// A piece of a text's content among its spans (a raw text node, as
     /// JS's strings in a `<text>`).
@@ -718,6 +725,10 @@ pub(crate) enum ElKind {
     /// [`super::Each`]): a region of its parent's children, reconciled on
     /// its own.
     Region(super::flow::Region),
+    /// A view standing in for a row of an [`super::each`] not made yet
+    /// ([`crate::Op::Placeholder`]): the core calls the function once the
+    /// row would show, and the row replaces it.
+    RowPlaceholder(Rc<dyn Fn()>),
 }
 
 /// An element as the core expands it (opaque).
@@ -751,6 +762,7 @@ crate::static_reactive!(AccessibilityState: AccessibilityState);
 crate::static_reactive!(EdgeInsets: EdgeInsets);
 crate::static_reactive!(Style: Style);
 crate::static_reactive!(PointerEvents: PointerEvents);
+crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
@@ -1181,6 +1193,21 @@ pub trait Element: IntoElement + Sized {
         self.node().bind_attr(pass, |a, pass| {
             if pass || a.rare.is_some() {
                 a.rare_mut().pass_position = pass;
+            }
+        });
+        self
+    }
+
+    /// Makes the view's `onContextMenu` a fallback: a secondary click on
+    /// it goes to the nearest view around it listening to
+    /// `onContextMenu`, when one does, so an app's menu wraps a component
+    /// with a built-in one. Internal: only the base components (the rich
+    /// editor's edit menu) use it; not part of the public API.
+    #[doc(hidden)]
+    fn __context_menu_fallback(mut self, fallback: bool) -> Self {
+        self.node().bind_attr(fallback, |a, fallback| {
+            if fallback || a.rare.is_some() {
+                a.rare_mut().context_menu_fallback = fallback;
             }
         });
         self
@@ -1742,21 +1769,19 @@ pub trait Accessible: Element {
         self
     }
 
-    /// The element whose content it controls, for assistive technologies
-    /// (TS: `accessibilityControls`; ARIA's `aria-controls`): a combo
-    /// box field's listbox. `None` names none.
-    fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
+    /// The element or elements whose contents it controls, in reading order
+    /// (TS: `accessibilityControls`; ARIA's `aria-controls`): a combo box
+    /// field's listbox, or a disclosure button's direct rows. Accepts a
+    /// single [`ElementRef`], an `Option<ElementRef>`, or a list (`Vec`,
+    /// array, slice), statically or reactively; `None` or an empty list
+    /// names none.
+    fn accessibility_controls(mut self, targets: impl IntoReactive<super::ElementTargets>) -> Self {
         self.node()
-            .bind_attr(target, |a, target: Option<super::ElementRef>| {
+            .bind_attr(targets, |a, targets: super::ElementTargets| {
                 super::host::set_in(
                     &mut a.props,
-                    Prop::Accessibility(AccessibilityProp::Controls(
-                        target.and_then(|t| t.element_target()),
-                    )),
-                )
+                    Prop::Accessibility(AccessibilityProp::Controls(targets.0)),
+                );
             });
         self
     }
@@ -2051,6 +2076,13 @@ pub trait Interactive: Element {
     /// decision made from [`Self::capture_keys`]. Notifications bubble to
     /// enabled listening ancestors within the native window; named
     /// shortcuts keep their priority.
+    ///
+    /// A focused native input reports none, to itself or around it: it
+    /// keeps the keys that edit it, as its input method composes from them.
+    /// A component that types into a hidden input binds the keys it reacts
+    /// to while that input has the focus ([`on_key_with`](crate::element::on_key_with)
+    /// with `for_focus`), as `nsh-base`'s `Terminal` does, and an input's
+    /// own `on_key_press` reports the keys that edited it.
     fn on_key_down<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyDown,
@@ -2062,7 +2094,13 @@ pub trait Interactive: Element {
     /// decision for this transition. It bubbles as [`Self::on_key_down`]
     /// does. A real release the source reports reaches the focused view
     /// even when its press went elsewhere; a window that loses the focus
-    /// invents no releases.
+    /// invents no releases. So not every key down gets its up: when
+    /// [`lifecycle`](crate::element::lifecycle) leaves
+    /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
+    /// loses the focus, or the app opens a menu or an alert while a key is
+    /// held, treat the keys held as released (a hold's timer ends there
+    /// too). A focused native input reports none, as with
+    /// [`Self::on_key_down`].
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -2096,9 +2134,10 @@ pub trait Interactive: Element {
     /// ([`Self::selectable`]) changed: the selected text, as a copy gives
     /// it, empty once nothing is selected, where it starts in the view's
     /// whole text, the box around it in the view and in its root view, and
-    /// the list items its ends are in (TSX `onSelectionChange` of a
-    /// `<View selectable>`, `{ text, start, bounds, pageBounds, anchor,
-    /// focus }`). Only the outermost selectable view of an area
+    /// the list items its ends are in, and whether a drag is still active
+    /// (TSX `onSelectionChange` of a `<View selectable>`, `{ text, start,
+    /// bounds, pageBounds, anchor, focus, dragging }`). Only the outermost
+    /// selectable view of an area
     /// reports it; an [`Input`](super::Input)'s own selection is its
     /// `on_selection_change`.
     fn on_text_selection_change<M>(
@@ -2321,6 +2360,13 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Enables Android's drag sharing for a bottom sheet whose upper detent is at y = 0.
+    #[doc(hidden)]
+    fn sheet_scroll_handoff(mut self, enabled: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), enabled, Prop::SheetScrollHandoff);
+        self
+    }
+
     /// Two-finger pinches scale `scale` natively (multiplying the value it
     /// has when the pinch starts; TS: `pinch={{ scale }}`); bind it to its
     /// transform ([`Element::bind_scale`]). `on_pinch_start` /
@@ -2413,6 +2459,15 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Marks the view as a `ContextMenu`'s trigger ([`Prop::ContextMenuTrigger`]):
+    /// on the web it takes the context menu of a link inside it. `nsh-base`'s
+    /// `ContextMenu` sets it; apps use that.
+    #[doc(hidden)]
+    fn __context_menu_trigger(mut self, on: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), on, Prop::ContextMenuTrigger);
+        self
+    }
+
     /// Where the view goes as a link, carried to the platform as data
     /// ([`Prop::Href`]). `nsh-base`'s `Link` sets it from its `href`, and
     /// `TextView` on the span of each of its links; apps use those.
@@ -2433,6 +2488,25 @@ pub trait Interactive: Element {
     /// The press ripple (Android).
     fn ripple(mut self, ripple: crate::props::Ripple) -> Self {
         super::host::set(self.node(), Prop::Ripple(Some(ripple)));
+        self
+    }
+
+    /// The view's corners are its parent's, inside the parent's borders:
+    /// a box clipping inside a parent whose style the app sets (a
+    /// component's root) clips to the parent's rounded corners.
+    #[doc(hidden)]
+    fn parent_corners(mut self) -> Self {
+        super::host::set(self.node(), Prop::ParentCorners(true));
+        self
+    }
+
+    /// The view is a box of its own even when nothing styles its layout:
+    /// a component's root holding one view of its own that fills it, which
+    /// would otherwise be laid out in the root's place and fill the root's
+    /// parent.
+    #[doc(hidden)]
+    fn own_box(mut self) -> Self {
+        super::host::set(self.node(), Prop::OwnBox(true));
         self
     }
 
@@ -2870,6 +2944,38 @@ impl View {
         transition: impl IntoReactive<Option<crate::LayoutTransition>>,
     ) -> Self {
         super::host::bind_prop(&mut self.0, transition, Prop::FollowTransition);
+        self
+    }
+
+    /// It is the shared element `key` (TS: `sharedElement`): in the commit
+    /// that releases a view carrying the same key, it starts at the frame
+    /// that view showed at and moves to its own natively, with
+    /// [`Self::shared_transition`] (a list image opening as a large one, a
+    /// card moving to another column). Only views that show pair: a source
+    /// scrolled out or recycled by a list does not, and with reduced
+    /// motion it is placed at once. A view with no key costs nothing.
+    pub fn shared_element(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, key, Prop::SharedElement);
+        self
+    }
+
+    /// It is the shared container `key` (TS: `sharedBounds`): it pairs and
+    /// moves as [`Self::shared_element`] does, for two ends whose content
+    /// differs (a card opening as its detail): the new content fades in
+    /// over the old one, which fades out, and the corners go from the old
+    /// view's to its own, with [`Self::shared_transition`].
+    pub fn shared_bounds(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, key, Prop::SharedBounds);
+        self
+    }
+
+    /// How it moves as a shared element (TS: `sharedTransition`); `None`
+    /// (the default) eases in and out over 300ms.
+    pub fn shared_transition(
+        mut self,
+        transition: impl IntoReactive<Option<crate::LayoutTransition>>,
+    ) -> Self {
+        super::host::bind_prop(&mut self.0, transition, Prop::SharedTransition);
         self
     }
 }
@@ -3339,7 +3445,7 @@ impl<C: Component> ComponentElement<C> {
     /// and handled by this component; the layout and the styles are the
     /// placing component's ([`ParentElement::list`]), so `list`'s own are
     /// left out.
-    pub fn items(mut self, list: super::VirtualList) -> Self {
+    pub fn items(mut self, list: super::List) -> Self {
         match <C::Props as super::Props>::ITEMS {
             Some(name) => self.node.children.push(list.into_items(name)),
             None => {
@@ -3662,14 +3768,12 @@ pub trait ComponentBuilder: Element {
         self
     }
 
-    /// The element whose content its root controls, for assistive
-    /// technologies, as [`Accessible::accessibility_controls`]: a field's
-    /// listbox. `None` gives none: the root's own stays.
-    fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
-        give_host(self.node(), |n| n.accessibility_controls(target));
+    /// The element or elements whose contents its root controls, for
+    /// assistive technologies, as [`Accessible::accessibility_controls`]:
+    /// a field's listbox, or a disclosure button's direct rows. `None` or
+    /// an empty list gives none: the root's own stays.
+    fn accessibility_controls(mut self, targets: impl IntoReactive<super::ElementTargets>) -> Self {
+        give_host(self.node(), |n| n.accessibility_controls(targets));
         self
     }
 

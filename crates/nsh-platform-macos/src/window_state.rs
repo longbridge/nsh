@@ -381,6 +381,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             // Shown, hidden, minimized, covered, on another screen or the
             // key one: the display link follows a window that shows.
             surface.follow_windows();
+            crate::system::sync_lifecycle();
         }
     });
     let settling_block = RcBlock::new(move |_: NonNull<NSNotification>| {
@@ -581,6 +582,8 @@ pub(crate) fn report(surface: &Surface, target: Target) {
         Target::Main => changed(surface),
         Target::Own(id) => crate::window::state_changed(surface, id),
     }
+    // Its overlays' area (its screen's) and their panels follow it.
+    crate::popup::window_moved(surface);
 }
 
 /// The main window changed: the environment gets its state. Its title

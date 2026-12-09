@@ -1032,7 +1032,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         render_item: props.render_item,
         press,
     };
-    let rows = virtual_list(
+    let rows = nsh_core::element::list(
         move || shown.with(|s| s.rows.len()),
         move |at| row(model.clone(), at),
     )
