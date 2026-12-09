@@ -4,6 +4,52 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+macOS footprint, launch latency, idle CPU, and binary size (`nsh-platform-macos`, `nsh-platform-apple`,
+`nsh-engine`, `nsh-core`, `nsh-cli`, `Cargo.toml`, 2026-12-09, Apple M3, macOS 27.2, release, against `93db6ae51`):
+
+- **Launch & window show (`app.rs`, `window.rs`, `system.rs`, `network.rs`)**: Window Model v2's unshown host
+  `NSWindow` now starts borderless with `defer: true` (`ensure_main_chrome` upgrades it only if ever shown), skipping
+  AppKit's `NSThemeFrame` / Liquid Glass / WindowServer backing for an invisible window. Standalone apps without
+  `Info.plist` launch-link declarations (`declares_launch_links`) start the engine before `NSApplication::run()` so
+  engine boot, layout, CoreText and text prerendering overlap `finishLaunching`. `<Window>` opens on Batch 1 when
+  AppKit's actual content size already matches core layout (`Showing::Waiting(1)`), removing an extra round-trip.
+  Locale reads are cached across launch (`locale_cache`), `NSDateFormatter::dateFormatFromTemplate("j")` (~1 MB ICU
+  `DateTimePatternGenerator`) is replaced with `NSUserDefaults` 12/24h overrides over `LocaleSettings::parse`, and
+  `nw_path_monitor` setup defers to the next main-queue turn.
+- **Text raster atlas & pure-leaf view memory (`text.rs`, `text/raster.rs`, `view.rs`, `mount.rs`, `scroll.rs`,
+  `surface.rs`)**: Single-line flush-left texts reuse their measured layout when flex-stretched wider, and off-thread
+  rasterization packs tight ink bounds (`CoreTextLayout::tight` + `paint_margins`) via `kCAGravityBottomLeft` +
+  `contentsRect` instead of full flex-box widths. `raster::State` culls off-screen scroll/overflow descendants
+  (`OFFSCREEN_MARGIN = 64.0` pt, live scroll offsets via `Surface::raster_scrolls`) and selects atlas widths from
+  `[512, 1024, 2048]` with `ATLAS_STEP = 32`. `ViewKind::Text` backing layers and
+  `setTranslatesAutoresizingMaskIntoConstraints(false)` (`_NSViewLayoutAux`) are now lazy, and plain default-prop
+  non-`Cell` `View`s box as pure `CALayer` leaves when their parent holds only leaf children (`takes_leaves`).
+- **Binary size (`Cargo.toml`, `nsh-cli`, `nsh-engine`, `nsh-core`)**: Cold/one-off crates build with
+  `opt-level = "s"` (`"z"` for web) and `[profile.*.build-override] strip = "none"` (avoiding Xcode's stripped
+  proc-macro linker error); `nsh_core::runtime::registries()` is gated behind `js-core`; terminal grid layout is
+  behind `nsh-core`'s opt-in `terminal-layout` feature.
+
+Measured on Apple M3 (macOS 27.2, release builds) across a dense dashboard (30 and 3,000 items) and a virtualized
+list (10,000 and 1,000,000 rows), Rust (`nsh-macos-app` without JS) and packaged TSX (`nsh package --target macos`):
+
+| App / Workload | Metric | Before | After | Delta |
+|---|---|---:|---:|---:|
+| Rust app | Stripped binary | 14.0 MB | 12.31 MB | -12.1% |
+| Rust dashboard (30 / 3,000 items) | Footprint | 32.00 / 41.33 MB | 23.08 / 30.41 MB | -27.9% / -26.4% |
+| Rust virtual list (10k / 1M rows) | Footprint | 32.95 / 48.05 MB | 23.42 / 36.02 MB | -28.9% / -25.0% |
+| Rust virtual list (10k rows) | Text IOSurface / `_NSViewLayoutAux` | 5,920 KB / ~700 | 2,304 KB / 110 | -61.1% / -84% |
+| Rust virtual list (10k rows) | Idle CPU / wakeups | 3.37 ms/s / 2.0/s | 0.31 ms/s / 1.0–1.3/s | -91% / -40% |
+| TSX app | Stripped binary | 18.8 MB | 17.31 MB | -8.0% |
+| TSX dashboard (30 / 3,000 items) | Footprint | 32.47 / 42.44 MB | 27.52 / 37.66 MB | -15.2% / -11.3% |
+| TSX virtual list (10k / 1M rows) | Footprint | 33.13 / 49.03 MB | 27.33 / 42.94 MB | -17.5% / -12.4% |
+| TSX virtual list (10k / 1M rows) | Window show (`window_ms`) | 276.9 / 286.8 ms | 170.5 / 210.0 ms | -38.4% / -26.8% |
+| TSX virtual list (10k rows) | Text IOSurface | 5,920 KB | 1,920 KB | -67.6% |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 983 µs, first frame 4,254 µs). `python3 examples/bench/jank/jank.py --runs 3` stays within budget (startup
+432 ms median `[410, 432, 468]`; animation 120 Hz, 0.42 ms p95, 8.33 ms p50/p95 gap; scroll 120 Hz, 1.56 ms p95,
+8.33/8.34 ms p50/p95 gap).
+
 Batched Web DOM text measurement (`nsh-platform-web` `src/{ffi.rs,text.rs}`, `web/nsh.js`, 2026-12-09, Linux x86_64,
 AMD Ryzen 9 7950X, `--profile web`, against `9e5cf94dc`):
 

@@ -737,6 +737,14 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.usvg]
 opt-level = "s"
+[profile.release.package.harfrust]
+opt-level = "s"
+[profile.release.package.fontdb]
+opt-level = "s"
+[profile.release.package.skrifa]
+opt-level = "s"
+[profile.release.package.read-fonts]
+opt-level = "s"
 [profile.release.package.tiny-skia]
 opt-level = "s"
 [profile.release.package.tiny-skia-path]
@@ -751,17 +759,67 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.fdeflate]
 opt-level = "s"
+[profile.release.package.gif]
+opt-level = "s"
+[profile.release.package.simplecss]
+opt-level = "s"
+[profile.release.package.flate2]
+opt-level = "s"
+[profile.release.package.miniz_oxide]
+opt-level = "s"
+[profile.release.package.imagesize]
+opt-level = "s"
+[profile.release.package.wuff]
+opt-level = "s"
+[profile.release.package.brotli-decompressor]
+opt-level = "s"
 [profile.release.package.ed25519-dalek]
 opt-level = "s"
 [profile.release.package.curve25519-dalek]
 opt-level = "s"
+[profile.release.package.sha2]
+opt-level = "s"
 [profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.ring]
+opt-level = "s"
+[profile.release.package.ureq]
 opt-level = "s"
 [profile.release.package.html5ever]
 opt-level = "s"
 [profile.release.package.markup5ever]
 opt-level = "s"
+[profile.release.package.markup5ever_rcdom]
+opt-level = "s"
+[profile.release.package.markdown]
+opt-level = "s"
 [profile.release.package.naga]
+opt-level = "s"
+[profile.release.package.oxc_sourcemap]
+opt-level = "s"
+[profile.release.package.nsh-package]
+opt-level = "s"
+[profile.release.package.nsh-updater]
+opt-level = "s"
+[profile.release.package.url]
+opt-level = "s"
+[profile.release.package.idna]
+opt-level = "s"
+[profile.release.package.cap-std]
+opt-level = "s"
+[profile.release.package.cap-primitives]
+opt-level = "s"
+[profile.release.package.quickjs-jit-stdlib]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+[profile.release.package.chrono]
+opt-level = "s"
+[profile.release.package.regex-automata]
+opt-level = "s"
+[profile.release.package.regex-syntax]
+opt-level = "s"
+[profile.release.package.aho-corasick]
 opt-level = "s"
 
 # The web runtime (`nsh.wasm`): what pages download, so it is optimized for
@@ -771,6 +829,8 @@ inherits = "release"
 opt-level = "z"
 strip = true
 panic = "abort"
+[profile.web.build-override]
+strip = "none"
 # The release profile's size-optimized packages above: as small as the rest.
 [profile.web.package.syntect]
 opt-level = "z"
@@ -779,6 +839,14 @@ opt-level = "z"
 [profile.web.package.resvg]
 opt-level = "z"
 [profile.web.package.usvg]
+opt-level = "z"
+[profile.web.package.harfrust]
+opt-level = "z"
+[profile.web.package.fontdb]
+opt-level = "z"
+[profile.web.package.skrifa]
+opt-level = "z"
+[profile.web.package.read-fonts]
 opt-level = "z"
 [profile.web.package.tiny-skia]
 opt-level = "z"
@@ -794,15 +862,65 @@ opt-level = "z"
 opt-level = "z"
 [profile.web.package.fdeflate]
 opt-level = "z"
+[profile.web.package.gif]
+opt-level = "z"
+[profile.web.package.simplecss]
+opt-level = "z"
+[profile.web.package.flate2]
+opt-level = "z"
+[profile.web.package.miniz_oxide]
+opt-level = "z"
+[profile.web.package.imagesize]
+opt-level = "z"
+[profile.web.package.wuff]
+opt-level = "z"
+[profile.web.package.brotli-decompressor]
+opt-level = "z"
 [profile.web.package.ed25519-dalek]
 opt-level = "z"
 [profile.web.package.curve25519-dalek]
 opt-level = "z"
+[profile.web.package.sha2]
+opt-level = "z"
 [profile.web.package.rustls]
+opt-level = "z"
+[profile.web.package.ring]
+opt-level = "z"
+[profile.web.package.ureq]
 opt-level = "z"
 [profile.web.package.html5ever]
 opt-level = "z"
 [profile.web.package.markup5ever]
 opt-level = "z"
+[profile.web.package.markup5ever_rcdom]
+opt-level = "z"
+[profile.web.package.markdown]
+opt-level = "z"
 [profile.web.package.naga]
+opt-level = "z"
+[profile.web.package.oxc_sourcemap]
+opt-level = "z"
+[profile.web.package.nsh-package]
+opt-level = "z"
+[profile.web.package.nsh-updater]
+opt-level = "z"
+[profile.web.package.url]
+opt-level = "z"
+[profile.web.package.idna]
+opt-level = "z"
+[profile.web.package.cap-std]
+opt-level = "z"
+[profile.web.package.cap-primitives]
+opt-level = "z"
+[profile.web.package.quickjs-jit-stdlib]
+opt-level = "z"
+[profile.web.package.serde_json]
+opt-level = "z"
+[profile.web.package.chrono]
+opt-level = "z"
+[profile.web.package.regex-automata]
+opt-level = "z"
+[profile.web.package.regex-syntax]
+opt-level = "z"
+[profile.web.package.aho-corasick]
 opt-level = "z"
