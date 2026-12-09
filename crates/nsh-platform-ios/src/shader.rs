@@ -29,9 +29,10 @@
 //! rendered with `renderInContext:` (without its mask) and, for
 //! `sample_backdrop`, the window with the view left out, taken again on
 //! the tick after the core says they changed ([`Shaders::input_changed`])
-//! or the mounter changed a view in them ([`Shaders::ui_changed`]). A
-//! transition pictures the children as they were when it starts
-//! ([`Shaders::start_transition`]).
+//! or the mounter changed a view in them ([`Shaders::ui_changed`]);
+//! backdrops due in the same tick near each other share one render of the
+//! window ([`Shaders::share_backdrops`]). A transition pictures the
+//! children as they were when it starts ([`Shaders::start_transition`]).
 //!
 //! A page's or a dialog's `transitionShader` changes the screens at once
 //! under a [`NavOverlay`] over the window's part where the surface is:
@@ -49,6 +50,7 @@ use nsh_core::{
     shader::{ShaderInput, ShaderLayer, ShaderRole},
 };
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
+use nsh_platform_apple::layer_reach::{cluster, cut, finite, grow, keep_shareable};
 use objc2::{Message, rc::Retained, runtime::AnyObject, sel};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -94,6 +96,9 @@ pub(crate) struct Shaders {
     link: Retained<CADisplayLink>,
     /// The link is unpaused.
     running: bool,
+    /// Where backdrops shared by several readers are drawn
+    /// ([`Shaders::share_backdrops`]), kept for the next.
+    shared_canvas: Option<Canvas>,
 }
 
 /// What one shader view shows.
@@ -145,6 +150,128 @@ impl Shaders {
             held: Vec::new(),
             link,
             running: false,
+            shared_canvas: None,
+        }
+    }
+
+    /// Takes, once for several readers, the backdrops due this tick that one
+    /// `renderInContext:` of their window can give, as the macOS backend
+    /// does: readers in one window at one scale, near each other
+    /// ([`cluster`]), none of whose trees draws where another reads
+    /// ([`keep_shareable`]). Their layers go to opacity 0 together, the
+    /// window draws once over their union, and each reader's picture is cut
+    /// out of it, the pixels its own picture would have; its backdrop is no
+    /// longer due. A backdrop renders the whole window, so a tab bar of glass
+    /// buttons or a row of glass cards renders it once instead of once each.
+    fn share_backdrops(
+        views: &mut FxHashMap<NodeId, ShaderState>,
+        canvas: &mut Option<Canvas>,
+        renderer: &Renderer,
+    ) {
+        // Each reader: its id, its window, its scale, its area in the
+        // window's points and its picture's pixels.
+        let mut due = Vec::new();
+        for (&id, state) in views.iter() {
+            if !state.backdrop_stale
+                || !state.reads(ShaderInput::Backdrop)
+                || matches!(
+                    state.role,
+                    ShaderRole::Screen | ShaderRole::ScreenTransition
+                )
+                || !crate::sight::shown(&state.host)
+            {
+                continue;
+            }
+            let Some(window) = state.host.window() else {
+                continue;
+            };
+            let o = state.view.overflow().0 as CGFloat;
+            let at = state
+                .host
+                .convertRect_toView(state.host.bounds(), Some(&window));
+            let (w, h) = (at.size.width + 2.0 * o, at.size.height + 2.0 * o);
+            // A picture the renderer's limit scales down is taken on its own.
+            if w.max(h) * state.scale > nsh_engine::shader::MAX_SIDE as CGFloat {
+                continue;
+            }
+            let Some(pixels) = picture_size(w, h, state.scale) else {
+                continue;
+            };
+            let area = grow(at, o);
+            if !finite(area) {
+                continue;
+            }
+            let key = (Retained::as_ptr(&window) as usize, state.scale.to_bits());
+            due.push((key, id, window, area, pixels, state.host.layer()));
+        }
+        if due.len() < 2 {
+            return;
+        }
+        due.sort_by_key(|d| (d.0, d.1));
+        for group in due.chunk_by(|a, b| a.0 == b.0) {
+            if group.len() < 2 {
+                continue;
+            }
+            let scale = CGFloat::from_bits(group[0].0.1);
+            let window = group[0].2.layer();
+            let areas: Vec<_> = group.iter().map(|d| (d.3, d.4)).collect();
+            for set in cluster(&areas, scale) {
+                // Each leaves out its own layer only: UIKit's backdrop is
+                // the window with the reader at opacity 0.
+                let mut members: Vec<_> = set
+                    .iter()
+                    .map(|&i| (&group[i], [group[i].5.clone()]))
+                    .collect();
+                keep_shareable(&mut members, &window, |(d, own)| (d.3, &own[..]));
+                if members.len() < 2 {
+                    continue;
+                }
+                let areas: Vec<_> = members.iter().map(|(d, _)| (d.3, d.4)).collect();
+                let Some((union, at, (w, h))) = cut(&areas, scale) else {
+                    continue;
+                };
+                let Some(canvas) = Canvas::of(canvas, (w, h, scale)) else {
+                    return;
+                };
+                let (pixels, _, _, stride) = quiet(|| {
+                    let kept: Vec<_> = members
+                        .iter()
+                        .map(|(d, _)| {
+                            let opacity = d.5.opacity();
+                            d.5.setOpacity(0.0);
+                            opacity
+                        })
+                        .collect();
+                    let picture = canvas.render(&window, (union.origin.x, union.origin.y));
+                    for ((d, _), opacity) in members.iter().zip(kept) {
+                        d.5.setOpacity(opacity);
+                    }
+                    picture
+                });
+                if pixels.is_empty() {
+                    continue;
+                }
+                log::debug!(
+                    "shaders: {} backdrops from one {w} × {h} picture",
+                    members.len()
+                );
+                for ((d, _), &(x, y)) in members.iter().zip(&at) {
+                    let Some(state) = views.get_mut(&d.1) else {
+                        continue;
+                    };
+                    let (pw, ph) = d.4;
+                    let picture = (
+                        &pixels[y * stride as usize + x * 4..],
+                        pw as u32,
+                        ph as u32,
+                        stride,
+                    );
+                    state.backdrop_stale = false;
+                    state
+                        .view
+                        .set_input(renderer, ShaderInput::Backdrop, Some(picture));
+                }
+            }
         }
     }
 
@@ -564,6 +691,7 @@ impl Shaders {
         let now = Instant::now();
         let mut wants = false;
         let mut masks = Vec::new();
+        Self::share_backdrops(&mut self.views, &mut self.shared_canvas, renderer);
         for (&id, state) in &mut self.views {
             if !state.due() {
                 continue;

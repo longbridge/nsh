@@ -224,11 +224,31 @@ point `uv` of its box and returning a straight sRGB color with alpha, transparen
 |---|---|
 | `sample_content(uv)` | an effect's children, or the whole surface for a screen effect |
 | `sample_backdrop(uv)` | what is behind the view (any shader may read it) |
+| `sample_backdrop_blur(uv, radius)` | what is behind the view, blurred by about `radius` points |
+| `sample_backdrop_lod(uv, lod)` | what is behind the view at level `lod` of its mip chain (0 sharp, each level half as detailed) |
 | `sample_from(uv)` | a transition's side it leaves |
 | `sample_to(uv)` | a transition's side it comes to |
 
 `nsh.progress` is an effect's `progress` or how far a transition is (0 to 1), and `nsh.overflow` how far beyond the
 box the shader draws, in points.
+
+Frosted and refractive glass read the backdrop blurred. `sample_backdrop_blur` and `sample_backdrop_lod` read a mip
+chain the GPU makes from the backdrop once each time it changes, so a wide blur costs a few texture reads whatever its
+radius, and a shader can mix levels to blur its rim more than its middle. Several glass views near each other (a tab
+bar of buttons, a row of cards) share one picture of what is behind them on macOS, iOS and the web.
+
+```tsx
+const FROSTED = `
+fn shade(uv: vec2f) -> vec4f {
+  let edge = smoothstep(0.35, 0.5, length(uv - 0.5));
+  let behind = sample_backdrop_blur(uv + (uv - 0.5) * edge * 0.04, mix(10.0, 18.0, edge));
+  return vec4f(mix(behind.rgb, vec3f(1.0), 0.15 + 0.2 * edge), 1.0);
+}`;
+
+<Shader source={FROSTED} style={{ height: 56, borderRadius: 28, padding: 16 }}>
+  <Text>Frosted</Text>
+</Shader>
+```
 
 **`ShaderEffect`** draws its children through the shader: they keep their presses, focus and accessibility, and what
 shows is the shader's result. `progress` is a number or an animated value, which moves the effect natively.

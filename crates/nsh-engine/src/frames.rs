@@ -47,7 +47,6 @@ pub(crate) struct Submission {
 }
 
 enum Completion {
-    #[cfg(any(target_vendor = "apple", windows))]
     Transfer,
     Readback(wgpu::Buffer, Arc<AtomicU8>),
     #[cfg(target_vendor = "apple")]
@@ -55,7 +54,6 @@ enum Completion {
 }
 
 impl Submission {
-    #[cfg(any(target_vendor = "apple", windows))]
     pub(crate) fn transfer(encoder: wgpu::CommandEncoder) -> Self {
         Self {
             writes: Writes::default(),
@@ -69,7 +67,6 @@ impl Submission {
         write(queue, self.writes);
         queue.submit([self.encoder.finish()]);
         match self.completion {
-            #[cfg(any(target_vendor = "apple", windows))]
             Completion::Transfer => {}
             Completion::Readback(buffer, flag) => {
                 buffer

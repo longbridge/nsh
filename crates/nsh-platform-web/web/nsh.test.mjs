@@ -4852,6 +4852,69 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
   assert.deepEqual(drawn, ["clean"]);
 });
 
+test("one painting stops at several views and gives each what painting up to it gives", () => {
+  const { player } = fakePlayer();
+  const node = (name, left, children = []) => ({
+    name,
+    children,
+    classList: { contains: () => false },
+    contains(el) {
+      return children.some((c) => c === el || c.contains(el));
+    },
+    getBoundingClientRect: () => ({ left, top: 0, width: 10, height: 10 }),
+  });
+  const r1 = node("r1", 20);
+  const inside = node("inside", 40, [node("deep", 41)]);
+  const r2 = node("r2", 60);
+  const hidden = node("hidden", 70, [node("r3", 70)]);
+  const r3 = hidden.children[0];
+  const host = node("host", 0, [node("a", 10), r1, inside, r2, hidden, node("z", 90)]);
+  const log = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "roundRect" ? (x) => log.push(x) : () => {}) });
+  const savedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el === hidden ? "hidden" : "visible",
+    backgroundColor: "red",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const own = new Map();
+    for (const stop of [r1, r2, r3]) {
+      log.length = 0;
+      player.paintTree(cx, host, { left: 0, top: 0 }, 1, stop, null, 0);
+      own.set(stop, [...log]);
+    }
+    log.length = 0;
+    const shared = new Map();
+    const stops = new Map([r1, r2, r3].map((el) => [el, () => shared.set(el, [...log])]));
+    assert.equal(player.paintTree(cx, host, { left: 0, top: 0 }, 1, stops, null, 0), false);
+    assert.equal(stops.size, 0, "every view reached");
+    for (const el of [r1, r2, r3]) assert.deepEqual(shared.get(el), own.get(el), el.name);
+    assert.deepEqual([...new Set(own.get(r2))], [10, 20, 40, 41], "what draws before it, its own tree not");
+    assert.equal(log.at(-1), 90, "painting goes on past them");
+  } finally {
+    globalThis.getComputedStyle = savedStyle;
+  }
+});
+
+test("backdrops close together on whole pixels share one painting", () => {
+  const { player } = fakePlayer();
+  const d = (x, y, pw = 80, ph = 60) => ({ x, y, pw, ph });
+  const due = [d(0, 0), d(50, 0), d(0, 500), d(100.25, 0), d(0, 520)];
+  const sets = player.backdropSets(due, 2);
+  assert.deepEqual(
+    sets.map((s) => s.at.map(([m, at]) => [due.indexOf(m), at])),
+    [
+      [[0, [0, 0]], [1, [100, 0]]],
+      [[2, [0, 0]], [4, [0, 40]]],
+    ],
+  );
+  assert.deepEqual([sets[0].x, sets[0].y, sets[0].w, sets[0].h], [0, 0, 180, 60]);
+});
+
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
   const { player } = fakePlayer();
   const made = [];

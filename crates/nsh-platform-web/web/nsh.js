@@ -5349,6 +5349,96 @@ class Player {
     }
   }
 
+  /**
+   * Paints, once for several views, the backdrops due this frame
+   * (`stale & 2`): the surface is painted once over the union of their
+   * boxes and each picture is copied out of it when painting reaches its
+   * view (`paintTree` with a map of stops), the pixels painting up to that
+   * view gives there. Views close to each other share one painting
+   * (`backdropSets`); the others paint their own in `paintInputs`.
+   */
+  shareBackdrops() {
+    const ratio = devicePixelRatio || 1;
+    const due = [];
+    for (const el of this.shaderViews) {
+      const s = el._shader;
+      if (!s || !el.isConnected || !el._shaderVisible || s.nav || s.failed || !(s.stale & 2)) continue;
+      if (s.layer.role >= 3 || !this.shaderDraws(s.layer, el)) continue;
+      const box = this.shaderBox(el);
+      if (!box) continue;
+      const [w, h, m] = box;
+      const r = el.getBoundingClientRect();
+      const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
+      const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
+      due.push({ el, box, x: r.left - m, y: r.top - m, pw, ph });
+    }
+    if (due.length < 2) return;
+    for (const set of this.backdropSets(due, ratio)) {
+      const { x, y, w, h, at } = set;
+      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
+      const cx = c.getContext("2d");
+      if (c.width !== w || c.height !== h) {
+        c.width = w;
+        c.height = h;
+      } else {
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        cx.clearRect(0, 0, w, h);
+      }
+      cx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      const stops = new Map();
+      for (const [d, [ox, oy]] of at) {
+        const snap = () => {
+          const picture = this.pictureCanvas(d.el, 1, d.box);
+          picture.cx.setTransform(1, 0, 0, 1, 0, 0);
+          picture.cx.drawImage(c, ox, oy, d.pw, d.ph, 0, 0, d.pw, d.ph);
+        };
+        stops.set(d.el, snap);
+        d.el._shader.stale &= ~2;
+      }
+      // The surface up to each view, as it shows without a screen effect.
+      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      // Views painting never reached (in a subtree that does not show) have
+      // the whole surface, as painting up to them gives.
+      for (const snap of stops.values()) snap();
+    }
+  }
+
+  /**
+   * The sets of backdrops (`shareBackdrops`) one painting can serve: each
+   * starts on a whole pixel of their union, which covers at most twice
+   * their pixels (painting costs about as much as the pixels it covers, so
+   * views far apart paint their own). Greedy, in order; only sets of two or
+   * more, each with its union in points and pixels and where each picture
+   * starts in it.
+   */
+  backdropSets(due, ratio) {
+    const cut = (members) => {
+      const x = Math.min(...members.map((d) => d.x));
+      const y = Math.min(...members.map((d) => d.y));
+      const at = [];
+      let w = 0, h = 0;
+      for (const d of members) {
+        const ox = (d.x - x) * ratio, oy = (d.y - y) * ratio;
+        if (Math.abs(ox - Math.round(ox)) > 1e-3 || Math.abs(oy - Math.round(oy)) > 1e-3) return null;
+        at.push([d, [Math.round(ox), Math.round(oy)]]);
+        w = Math.max(w, Math.round(ox) + d.pw);
+        h = Math.max(h, Math.round(oy) + d.ph);
+      }
+      return { x, y, w, h, at };
+    };
+    const sets = [];
+    for (const d of due) {
+      const set = sets.find((members) => {
+        const c = cut([...members, d]);
+        const own = [...members, d].reduce((n, m) => n + m.pw * m.ph, 0);
+        return c && c.w * c.h <= 2 * own;
+      });
+      if (set) set.push(d);
+      else sets.push([d]);
+    }
+    return sets.filter((members) => members.length > 1).map(cut);
+  }
+
   /** Paints the pictures a view's shader reads that changed: its children (content, or a running transition's `to`) and what is behind it. */
   paintInputs(el) {
     const s = el._shader;
@@ -5378,11 +5468,18 @@ class Player {
    * backgrounds, rounded corners, uniform borders, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
    * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out.
+   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
+   * each is called where painting would stop at its element, which leaves
+   * the map, and painting goes on.
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+    const stops = stop instanceof Map ? stop : null;
     for (const child of node.children) {
-      if (child === stop) return true;
+      if (stops) {
+        stops.get(child)?.();
+        stops.delete(child);
+      } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
       const stamp = Math.max(touched, child._touched ?? 0);
@@ -5390,7 +5487,14 @@ class Player {
       if (!cs.shown) continue;
       const alpha = opacity * cs.opacity;
       if (alpha <= 0 || cs.hidden) {
-        if (stop && child.contains(stop)) return true;
+        if (stops) {
+          for (const [el, snap] of [...stops]) {
+            if (child.contains(el)) {
+              snap();
+              stops.delete(el);
+            }
+          }
+        } else if (stop && child.contains(stop)) return true;
         continue;
       }
       // Boxes come from the layout the first one reads (painting writes
@@ -5526,6 +5630,7 @@ class Player {
       else this.shaderLost();
     }
     let again = false;
+    let shared = false;
     const now = performance.now();
     for (const el of [...this.shaderViews]) {
       const s = el._shader;
@@ -5545,6 +5650,13 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      if (!shared) {
+        // Before the first view paints: what the others drew this frame
+        // shows in a shared backdrop a frame later, as it already does in
+        // the backdrop of a view painted before them.
+        shared = true;
+        this.shareBackdrops();
+      }
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
       if (s.failed || !this.shaderDraws(s.layer, el)) continue;
@@ -5829,7 +5941,11 @@ class Player {
       } finally {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       }
-      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
+      // A backdrop the program blurs (`sample_backdrop_lod`,
+      // `sample_backdrop_blur`) gets its mip chain, made on the GPU.
+      const mips = input === 1 && s.layer.mips;
+      if (mips) gl.generateMipmap(gl.TEXTURE_2D);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_2D, k, v);
       }
     }

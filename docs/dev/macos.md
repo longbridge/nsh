@@ -1087,6 +1087,10 @@ taken only when what they show changed:
 - a backdrop reader pictures what draws under it, only its box and `overflow` and only the layers that draw there,
   after a view under it changed where it reads (a scroll view under it pictures every frame it moves; an animation
   over it or elsewhere, none), and gives the shader only pixels that differ from the last;
+- backdrop readers due in the same frame near each other (a tab bar of glass buttons, a row of glass cards) share one
+  picture of their union when the layers only the others leave out draw nothing where each reads
+  (`shader::share_backdrops`, [shaders.md](shaders.md) "Shared backdrops"): one `renderInContext:` for the group, each
+  reader's part the pixels its own picture would have;
 - a screen effect reading the surface pictures the whole window after any change in it, so one over a spinner, a list
   that animates or a scroll pictures every frame that runs;
 - a page's or a dialog's overlay pictures both sides once, the live side on the next three frames and after a view

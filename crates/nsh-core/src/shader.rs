@@ -138,7 +138,36 @@ fn sample_to(uv: vec2f) -> vec4f {
     let p = nsh_picture(uv);
     return nsh_straight(textureSampleLevel(nsh_to, nsh_sampler, p, 0.0), p);
 }
+
+// Level `lod` of the backdrop's mip chain: 0 is the picture, each level
+// halves it. A program that calls this (or `sample_backdrop_blur`) has its
+// backdrop picture given a chain ([`Shader::reads_backdrop_mips`]); fractions
+// blend two levels. Four taps half a texel of the level apart smooth the
+// blocks a coarse level shows when stretched.
+fn sample_backdrop_lod(uv: vec2f, lod: f32) -> vec4f {
+    let p = nsh_picture(uv);
+    let level = max(lod, 0.0);
+    let texel = exp2(level) / max(vec2f(textureDimensions(nsh_backdrop, 0)), vec2f(1.0));
+    let d = 0.5 * texel * step(0.5, level);
+    let c = 0.25 * (textureSampleLevel(nsh_backdrop, nsh_sampler, p + vec2f(-d.x, -d.y), level)
+        + textureSampleLevel(nsh_backdrop, nsh_sampler, p + vec2f(d.x, -d.y), level)
+        + textureSampleLevel(nsh_backdrop, nsh_sampler, p + vec2f(-d.x, d.y), level)
+        + textureSampleLevel(nsh_backdrop, nsh_sampler, p + vec2f(d.x, d.y), level));
+    return nsh_straight(c, p);
+}
+
+// The backdrop blurred by about `radius` points: the mip level whose texels
+// are that wide in the picture's pixels.
+fn sample_backdrop_blur(uv: vec2f, radius: f32) -> vec4f {
+    let pixels = f32(textureDimensions(nsh_backdrop, 0).x)
+        / max(nsh.size.x + 2.0 * nsh.overflow, 1e-6);
+    return sample_backdrop_lod(uv, log2(max(radius * pixels, 1.0)));
+}
 "#;
+
+#[cfg(feature = "shader")]
+/// The built-ins that read the backdrop's mip chain.
+const BACKDROP_MIPS: [&str; 2] = ["sample_backdrop_lod", "sample_backdrop_blur"];
 
 #[cfg(feature = "shader")]
 const UNIFORMS: &str = "\n@group(0) @binding(1) var<uniform> uniforms: Uniforms;\n";
@@ -583,6 +612,7 @@ struct Program {
     uniform_size: u32,
     animated: bool,
     inputs: ShaderInputs,
+    backdrop_mips: bool,
     #[cfg(feature = "glsl")]
     glsl: std::sync::OnceLock<Result<GlslProgram, ShaderError>>,
 }
@@ -703,6 +733,7 @@ impl Shader {
         };
         let animated = reads_time(&module);
         let inputs = reads_inputs(&module, &info);
+        let backdrop_mips = reads_backdrop_mips(&module);
         Ok(Shader(Arc::new(Program {
             source: source.into(),
             hash: source_hash(source),
@@ -713,6 +744,7 @@ impl Shader {
             uniform_size,
             animated,
             inputs,
+            backdrop_mips,
             #[cfg(feature = "glsl")]
             glsl: std::sync::OnceLock::new(),
         })))
@@ -756,6 +788,15 @@ impl Shader {
     /// them for it.
     pub fn inputs(&self) -> ShaderInputs {
         self.0.inputs
+    }
+
+    /// Whether it reads the backdrop's mip chain (`sample_backdrop_lod`,
+    /// `sample_backdrop_blur`): the renderers give its backdrop picture
+    /// one, made on the GPU each time the picture changes. Without a chain
+    /// (a device that cannot render into the picture's format) those read
+    /// the picture itself.
+    pub fn reads_backdrop_mips(&self) -> bool {
+        self.0.backdrop_mips
     }
 
     /// The program as GLSL ES 3.00 for WebGL 2 (translated once, on first
@@ -1008,6 +1049,62 @@ fn reads_inputs(module: &Module, info: &ModuleInfo) -> ShaderInputs {
             ShaderInput::ALL.into_iter().find(|i| i.texture() == name)
         })
         .fold(ShaderInputs::default(), ShaderInputs::with)
+}
+
+#[cfg(feature = "shader")]
+/// Whether `nsh_fragment` calls, through `shade` and whatever it calls, a
+/// built-in that reads the backdrop's mip chain ([`BACKDROP_MIPS`]).
+fn reads_backdrop_mips(module: &Module) -> bool {
+    use naga::{Block, Function, Statement};
+    let targets: Vec<Handle<Function>> = module
+        .functions
+        .iter()
+        .filter(|(_, f)| {
+            f.name
+                .as_deref()
+                .is_some_and(|n| BACKDROP_MIPS.contains(&n))
+        })
+        .map(|(h, _)| h)
+        .collect();
+    let Some(entry) = module
+        .entry_points
+        .iter()
+        .find(|e| e.name == "nsh_fragment")
+    else {
+        return false;
+    };
+    fn calls(block: &Block, out: &mut Vec<Handle<Function>>) {
+        for statement in block.iter() {
+            match statement {
+                Statement::Call { function, .. } => out.push(*function),
+                Statement::Block(b) => calls(b, out),
+                Statement::If { accept, reject, .. } => {
+                    calls(accept, out);
+                    calls(reject, out);
+                }
+                Statement::Switch { cases, .. } => cases.iter().for_each(|c| calls(&c.body, out)),
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    calls(body, out);
+                    calls(continuing, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut due = Vec::new();
+    calls(&entry.function.body, &mut due);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(f) = due.pop() {
+        if targets.contains(&f) {
+            return true;
+        }
+        if seen.insert(f) {
+            calls(&module.functions[f].body, &mut due);
+        }
+    }
+    false
 }
 
 #[cfg(feature = "shader")]
@@ -1592,6 +1689,33 @@ fn shade(uv: vec2f) -> vec4f {
     }
 
     #[test]
+    fn backdrop_mips_are_read_only_through_what_shade_reaches() {
+        let mips = |source: &str| Shader::compile(source).unwrap().reads_backdrop_mips();
+        assert!(!mips(
+            "fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }"
+        ));
+        assert!(mips(
+            "fn shade(uv: vec2f) -> vec4f { return sample_backdrop_lod(uv, 2.0); }"
+        ));
+        // Through a helper, inside a branch.
+        let helper = Shader::compile(
+            "fn frost(uv: vec2f) -> vec4f { return sample_backdrop_blur(uv, 12.0); }\n\
+             fn shade(uv: vec2f) -> vec4f { if (uv.x > 0.5) { return frost(uv); } return vec4f(0.0); }",
+        )
+        .unwrap();
+        assert!(helper.reads_backdrop_mips());
+        assert_eq!(
+            helper.inputs().iter().collect::<Vec<_>>(),
+            [ShaderInput::Backdrop]
+        );
+        // A helper `shade` never calls asks for none.
+        assert!(!mips(
+            "fn unused(uv: vec2f) -> vec4f { return sample_backdrop_blur(uv, 4.0); }\n\
+             fn shade(uv: vec2f) -> vec4f { return sample_backdrop(uv); }"
+        ));
+    }
+
+    #[test]
     fn errors_point_into_the_source() {
         let error = Shader::compile("fn shade(uv: vec2f) -> vec4f {\n  return vec4f(uv, 0.0);\n}")
             .unwrap_err();
@@ -1691,5 +1815,21 @@ fn shade(uv: vec2f) -> vec4f {
         assert!(glsl.fragment.contains("uniform"), "{}", glsl.fragment);
         assert!(glsl.builtins_block.is_some());
         assert!(glsl.uniforms_block.is_some());
+    }
+
+    #[cfg(feature = "glsl")]
+    #[test]
+    fn a_blurred_backdrop_translates_to_glsl_es() {
+        let shader = Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f { return sample_backdrop_blur(uv, 8.0); }",
+        )
+        .unwrap();
+        let glsl = shader.glsl_es().expect("translates");
+        assert!(glsl.fragment.contains("textureLod"), "{}", glsl.fragment);
+        assert!(glsl.fragment.contains("textureSize"), "{}", glsl.fragment);
+        assert_eq!(
+            glsl.pictures.iter().map(|p| p.1).collect::<Vec<_>>(),
+            [ShaderInput::Backdrop]
+        );
     }
 }

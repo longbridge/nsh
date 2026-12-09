@@ -114,7 +114,8 @@ pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
 /// one at `progressSlot` moves `nsh.progress`), whether it reads the time
 /// and whether it is paused, its role (0 a fill, 1 an effect, 2 a
 /// transition, 3 a screen effect, 4 a screen transition), its overflow in
-/// points and its progress.
+/// points and its progress, and whether it reads the backdrop's mip chain
+/// (`mips`: `sample_backdrop_lod`, `sample_backdrop_blur`).
 fn encode(layer: Option<&ShaderLayer>) -> String {
     let Some(layer) = layer else {
         return "null".into();
@@ -155,6 +156,7 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
             .map(|(name, input)| json!([name, input.index()]))
             .collect::<Vec<_>>(),
         "animated": shader.animated(),
+        "mips": shader.reads_backdrop_mips(),
         "paused": layer.paused,
         "role": match layer.role {
             ShaderRole::Fill => 0,
