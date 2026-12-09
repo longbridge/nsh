@@ -1879,6 +1879,102 @@ fn attachments_of_hidden_spans_are_hidden_with_them() {
 }
 
 #[test]
+fn a_block_with_attachments_moved_into_a_detached_span_settles() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let size = |id, width| {
+        style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(10.0)),
+            ],
+        )
+    };
+    // A block holding a view (an attachment), and a text with an empty span.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 3,
+                text: "icon".into(),
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            size(5, 10.0),
+            insert(4, 5),
+            insert(2, 3),
+            insert(2, 4),
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "outer".into(),
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            insert(6, 7),
+            insert(6, 8),
+            insert(ROOT_ID, 2),
+            insert(ROOT_ID, 6),
+        ],
+    );
+    c.commit().unwrap();
+
+    // In one turn the span leaves its text, the block (now a span) moves
+    // into it and the attachment's content changes: the block keeps no
+    // attachments it no longer lays out, so the commit settles.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 6,
+                child: 8,
+            },
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            insert(8, 2),
+            Op::Remove {
+                parent: 4,
+                child: 5,
+            },
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            size(9, 20.0),
+            insert(4, 9),
+        ],
+    );
+    c.commit().unwrap();
+
+    // Back in the tree, the text around lays the view out again.
+    apply(&mut c, vec![insert(6, 8)]);
+    let batch = c.commit().unwrap();
+    assert!(frame_of(&batch, 4).is_some());
+}
+
+#[test]
 fn visible_ranges_leave_hidden_runs_out() {
     let plain = ResolvedTextStyle::default();
     let mut t = AttributedText::default();
