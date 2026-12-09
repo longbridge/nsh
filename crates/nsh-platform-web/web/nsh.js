@@ -3611,11 +3611,21 @@ class Player {
     if (!this.goneModals?.size) return;
     for (const modal of this.goneModals) {
       const host = modal._host;
-      if ((host !== el && !el.contains(host)) || !this.root.contains(host)) continue;
+      if ((host !== el && !el.contains(host)) || !this.root.contains(host) || this.leavingTree(host)) continue;
       this.goneModals.delete(modal);
       this.present(modal);
       this.showHosted(modal);
     }
+  }
+
+  /** `el` or a view around it left the tree but is still on the page: removed
+   * by this batch (until `finishRemovals`), animating out or a popped screen.
+   * An insert above it must not bring back the modals that went with it. */
+  leavingTree(el) {
+    for (let up = el; up && up !== this.root; up = up.parentNode) {
+      if (up._removing || up._dying || up._removedFrom || up._leaving || up._popping) return true;
+    }
+    return false;
   }
 
   /** Takes `el` out of `parent`: a screen once its stack is reconciled
