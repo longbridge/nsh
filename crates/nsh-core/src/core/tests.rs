@@ -14820,6 +14820,74 @@ fn projected_data_attributes_style_a_part_and_the_group_inside_it() {
     assert!(view_style_of(&batch, 3).unwrap().transform.ops().is_empty());
 }
 
+/// A `<Presence>` child's phase: its `data-starting-style` /
+/// `data-ending-style` beside the attributes a component projects, and,
+/// leaving out of flow, its room given up at once while it stays at its
+/// last frame; back in flow when it comes back.
+#[test]
+fn presence_phases_style_a_child_and_take_it_out_of_flow() {
+    use crate::PresencePhase as P;
+    let mut c = core();
+    let look = "h-10 data-starting-style:opacity-50 data-ending-style:opacity-0";
+    view_with_classes(&mut c, 2, look);
+    view_with_classes(&mut c, 3, "h-10");
+    c.commit();
+    let phase = |phase| Op::SetProp {
+        id: 2,
+        prop: Prop::Presence(phase),
+    };
+    apply(&mut c, vec![phase(P::Starting)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(view_style_of(&batch, 2).unwrap().opacity, 0.5);
+    // A component's attributes keep the phase's.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::ProjectedData(["open"].into()),
+        }],
+    );
+    assert!(c.commit().is_none_or(|b| view_style_of(&b, 2).is_none()));
+    apply(&mut c, vec![phase(P::Ending)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(view_style_of(&batch, 2).unwrap().opacity, 0.0);
+    assert!(frame_of(&batch, 3).is_none(), "in flow, it keeps its room");
+
+    apply(&mut c, vec![phase(P::EndingOutOfFlow)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3).unwrap().origin.y, Points(0.0));
+    let kept = frame_of(&batch, 2);
+    assert!(kept.is_none_or(|f| f.origin.y == Points(0.0) && f.size.height == Points(40.0)));
+
+    // Back: in flow again, at rest.
+    apply(&mut c, vec![phase(P::Present)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(view_style_of(&batch, 2).unwrap().opacity, 1.0);
+    assert_eq!(frame_of(&batch, 3).unwrap().origin.y, Points(40.0));
+}
+
+/// What `Command::TransitionTime` answers: a view's transitions and its
+/// finite keyframe animation with this commit's styles, delays included.
+#[test]
+fn transition_time_counts_transitions_and_finite_keyframes() {
+    use crate::transition::settle_time;
+    let settle_ms = |s: &crate::ViewStyle| settle_time(s).as_secs_f32() * 1000.0;
+    let style =
+        |t: Option<crate::Transition>, a: Option<crate::KeyframeAnimation>| crate::ViewStyle {
+            transition: t,
+            animation: a,
+            ..Default::default()
+        };
+    assert_eq!(settle_ms(&style(None, None)), 0.0);
+    let mut spin = crate::KeyframeAnimation::new(crate::Keyframes::Spin);
+    // Endless: never ends, counts none.
+    assert_eq!(settle_ms(&style(None, Some(spin))), 0.0);
+    spin.iterations = Some(2);
+    spin.duration = 150.0;
+    spin.delay = 50.0;
+    assert_eq!(settle_ms(&style(None, Some(spin))), 350.0);
+}
+
 #[test]
 fn projected_data_attributes_no_class_reads_send_nothing() {
     // A view whose classes read no attribute (and that is no group), and

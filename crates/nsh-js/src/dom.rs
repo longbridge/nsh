@@ -38,6 +38,9 @@ use crate::{
     reactive::{self, arg},
 };
 
+mod presence;
+pub(crate) use presence::presence;
+
 type JsValue = qjs::JSValue;
 type JsContext = qjs::JSContext;
 
@@ -108,6 +111,10 @@ pub(crate) struct Dom {
     /// open or not (reset by `mount`): one that starts closed is still the
     /// app's window, not a plain root.
     declared_windows: Cell<u32>,
+    /// What each `<Presence>` keeps, by key (`presence.rs`).
+    presences: RefCell<FxHashMap<u32, presence::PresenceState>>,
+    /// The key of the last `<Presence>` made.
+    next_presence: Cell<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -391,6 +398,8 @@ impl Dom {
             lazy_rows: Cell::new(false),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
+            presences: RefCell::new(FxHashMap::default()),
+            next_presence: Cell::new(0),
         }
     }
 
@@ -402,6 +411,7 @@ impl Dom {
             // SAFETY: values the renderer owned.
             unsafe { qjs::JS_FreeValue(raw, v) };
         }
+        presence::free_all(raw, &mut self.presences.borrow_mut());
     }
 
     /// The platform `ios={{…}}` / `android={{…}}` / `web={{…}}` props are

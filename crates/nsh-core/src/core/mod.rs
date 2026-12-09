@@ -929,6 +929,13 @@ struct Rare {
     /// (`Prop::ProjectedData`), sorted: its `data-*:` classes read them,
     /// and the `group-data-*:` classes inside it.
     data: Box<[&'static str]>,
+    /// Where it is as a child of `<Presence>` (`Prop::Presence`): its
+    /// phase's `data-*` attribute is among [`Self::data`].
+    presence: crate::PresencePhase,
+    /// While it leaves out of flow (`PresencePhase::EndingOutOfFlow`): the
+    /// frame its layout keeps it at, in its parent's padding box (left,
+    /// top, width, height), with [`Self::base_layout`] the style JS set.
+    out_of_flow: Option<Box<[f32; 4]>>,
     /// The inset padding and margin components set: added to the style's.
     insets: Option<Box<[EdgeInsets; 2]>>,
     /// Its padding's and margin's `env()` terms and the insets they came
@@ -1037,6 +1044,8 @@ impl Default for Rare {
             control: None,
             animated: Vec::new(),
             data: Box::default(),
+            presence: crate::PresencePhase::Present,
+            out_of_flow: None,
             paint: None,
             drawing: None,
             shader: None,
@@ -3944,6 +3953,13 @@ impl<M: TextEngine> Core<M> {
                 self.answer_scroll_position(id, call);
                 Ok(())
             }
+            Op::Command {
+                id,
+                command: Command::TransitionTime { call },
+            } if self.key(id).is_err() => {
+                self.answer_transition_time(id, call);
+                Ok(())
+            }
             // A window's attributes go into its record, sent once per
             // commit; opening one is checked and resolved here.
             Op::Command {
@@ -4847,6 +4863,10 @@ impl<M: TextEngine> Core<M> {
             }
             if let Command::MeasureScrollPosition { call } = command {
                 self.answer_scroll_position(id, call);
+                continue;
+            }
+            if let Command::TransitionTime { call } = command {
+                self.answer_transition_time(id, call);
                 continue;
             }
             let Ok(key) = self.key(id) else {
@@ -5952,6 +5972,30 @@ impl<M: TextEngine> Core<M> {
         if node.fixed_view {
             style.position = Position::Fixed;
         }
+        // Leaving out of flow (`<Presence outOfFlow>`): kept where it was
+        // laid out last, at its size, taking no room among its siblings.
+        if let Some(&[left, top, width, height]) = node.rare().out_of_flow.as_deref() {
+            use taffy::{Dimension, LengthPercentageAuto as Lpa};
+            style.position = Position::Absolute;
+            style.inset = taffy::Rect {
+                left: Lpa::length(left),
+                top: Lpa::length(top),
+                right: Lpa::auto(),
+                bottom: Lpa::auto(),
+            };
+            style.margin = taffy::Rect {
+                left: Lpa::length(0.0),
+                right: Lpa::length(0.0),
+                top: Lpa::length(0.0),
+                bottom: Lpa::length(0.0),
+            };
+            style.size = taffy::Size {
+                width: Dimension::length(width),
+                height: Dimension::length(height),
+            };
+            style.min_size = taffy::Size::auto();
+            style.max_size = taffy::Size::auto();
+        }
         if self.layout.set_style(layout, style) {
             self.needs_layout = true;
         }
@@ -6287,7 +6331,7 @@ impl<M: TextEngine> Core<M> {
                 None => *slot = Some(Box::new(layout.into_owned())),
             }
         }
-        if node.kind.derives_layout() || node.fixed_view {
+        if node.kind.derives_layout() || node.fixed_view || node.rare().out_of_flow.is_some() {
             keep_base(&mut node.rare_mut().base_layout, layout);
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
@@ -8214,6 +8258,10 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::ProjectedData(data) => {
                 self.set_projected_data(key, data);
+                return Ok(());
+            }
+            Prop::Presence(phase) => {
+                self.set_presence(key, phase);
                 return Ok(());
             }
             Prop::ProjectedActive(group) => {
@@ -16886,6 +16934,7 @@ fn shown_by(item: &MountItem) -> Shown {
                 | C::AccessibilityFocus
                 | C::Measure { .. }
                 | C::MeasureScrollPosition { .. }
+                | C::TransitionTime { .. }
                 | C::SetClipboard { .. }
                 | C::SetClipboardItem(_)
                 | C::ReadClipboard { .. }

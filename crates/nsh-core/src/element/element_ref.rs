@@ -800,7 +800,10 @@ impl ElementRef {
     }
 
     /// How long the element's transitions run (`transition*`: the
-    /// longest duration plus its delay), with the styles of the commit
+    /// longest duration plus its delay) and its keyframe animation with an
+    /// end (`animation*`: its delay and iterations; an endless one counts
+    /// none), whichever ends last ([`crate::transition::settle_time`]), with
+    /// the styles of the commit
     /// this call goes out with, so a class or style set before it counts;
     /// zero when it has none or no rendered element carries the ref. The
     /// platforms run transitions without reporting their end: a component

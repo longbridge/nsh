@@ -276,6 +276,20 @@ let remove = move || {
 
 Motions follow the user's [reduced motion](#reduced-motion) setting on their own: when the user asks for less motion, a motion lands where it ends at once, without moving.
 
+In TSX, [`Presence`](../modules/nsh.md#presence) does the waiting for you. Remove the child as usual: it stays in its place with `data-ending-style` until the transitions that look starts have run, then goes. `outOfFlow` lets the views around it close the gap at once.
+
+```tsx
+<Presence outOfFlow>
+  <Each of={items()}>
+    {(item) => (
+      <View class="h-12 transition-opacity duration-200 data-ending-style:opacity-0">
+        <Text>{item().title}</Text>
+      </View>
+    )}
+  </Each>
+</Presence>
+```
+
 ## Transitions
 
 Name what to animate and for how long (`.transition_all().duration(400.0)` in Rust, `transitionProperty` and `transitionDuration` in TSX), and later changes to those properties animate natively from what is on screen to the new value.

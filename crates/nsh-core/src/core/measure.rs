@@ -732,6 +732,14 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Answers the renderer's `Command::TransitionTime` call `call`: how
+    /// long node `id`'s transitions run with this commit's styles, in
+    /// milliseconds (0 for a node that is gone).
+    pub(super) fn answer_transition_time(&mut self, id: NodeId, call: u32) {
+        let ms = self.transition_time(id).as_secs_f64() * 1000.0;
+        self.settle(call, Ok(Box::new(JsonValue::from(ms))));
+    }
+
     /// Answers JS's `ref.measureScrollPosition()` call `call`.
     pub(super) fn answer_scroll_position(&mut self, id: NodeId, call: u32) {
         let value = self

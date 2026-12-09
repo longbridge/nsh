@@ -9,7 +9,7 @@ order: 2
 `nsh` is the core module: the reactive API (signals, computed values, effects, context), `mount`, `token`, `setTheme`, the host elements `View`, `Text`, `Scroll` and `Overlay`, [selectable views](#selectable-views), [the safe area and the keyboard](#safe-area-and-keyboard), [animation](#animation), [the device and its environment](#device), [`PanResponder`](#panresponder), the [clipboard](#clipboard), the [photo picker](#picker), [sound](#sound), [storage](#storage), the [host channel](#host), [keyboard shortcuts](#keymap), [native components and modules](#nativecomponent-and-nativemodule), [GPU views](#gpuview), [accessibility](#accessibility), and the TypeScript types of elements, styles and events. The reactive graph itself runs natively in Rust; reading a signal is a call into the runtime that costs a few nanoseconds, and only your own closures run in the JavaScript interpreter.
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Presence, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -262,6 +262,41 @@ function Feed() {
     >
       <Posts />
     </ErrorBoundary>
+  );
+}
+```
+
+## Presence
+
+```ts
+function Presence(props: {
+  when?: unknown;
+  outOfFlow?: boolean;
+  children?: JSX.Element;
+}): JSX.Element;
+```
+
+Keeps a child mounted, in its place, after the app removes it, while it animates out. A leaving child shows `data-ending-style`, so `data-ending-style:*` classes give it its exit look, and its `transition-*` classes animate it there. It goes once those transitions (or a keyframe animation with an end) have run. A child added after the first render shows `data-starting-style` for its first frame, and its transitions run from that look.
+
+- Without `when`, it keeps each child its children drop: a `{show() && <Banner />}`, or a row an `<Each>` removes, which leaves from where it was.
+- With `when`, it shows its children while `when` is truthy and while they leave after. When `when` turns truthy again before they have gone, the same children come back, with their state, and their transitions run back.
+- With `outOfFlow`, a leaving child gives up its room at once: the views after it move up (a [layout animation](../docs/animation.md#layoutanimation) can move them smoothly), while it stays at its last frame until its exit ends.
+- When the user asks for less motion, children come and go at once.
+
+```tsx
+import { Presence, signal, Text, View } from "nsh";
+
+function Notice() {
+  const shown = signal(true);
+  return (
+    <Presence when={shown()}>
+      <View
+        class="rounded-lg bg-muted p-3 transition duration-200 data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:scale-95"
+        onPress={() => shown.set(false)}
+      >
+        <Text>Saved. Tap to dismiss.</Text>
+      </View>
+    </Presence>
   );
 }
 ```

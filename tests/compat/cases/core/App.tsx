@@ -9,6 +9,7 @@ import CoreAnimated from "./core-animated";
 import CoreCanvas from "./core-canvas";
 import CoreElements from "./core-elements";
 import CoreErrorBoundary from "./core-error-boundary";
+import CorePresence from "./core-presence";
 import CoreFrameRate from "./core-frame-rate";
 import CoreList from "./core-list";
 import CoreListAnchor from "./core-list-anchor";
@@ -42,6 +43,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-canvas": CoreCanvas,
   "core-elements": CoreElements,
   "core-error-boundary": CoreErrorBoundary,
+  "core-presence": CorePresence,
   "core-frame-rate": CoreFrameRate,
   "core-list": CoreList,
   "core-list-anchor": CoreListAnchor,

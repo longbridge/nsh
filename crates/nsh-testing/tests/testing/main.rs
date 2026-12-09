@@ -495,6 +495,15 @@ fn a_view_removed_under_the_pointer_or_with_the_focus_hears_no_more() {
 }
 
 #[test]
+fn presence_keeps_removed_children_through_their_exit() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/presence");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 6);
+}
+
+#[test]
 fn a_mouse_drag_selects_in_a_selectable_view() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

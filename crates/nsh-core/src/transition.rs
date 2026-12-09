@@ -406,6 +406,26 @@ impl Live {
     }
 }
 
+/// How long what `style` animates on its own runs, delays
+/// included: its `transition` (a spring's settle time,
+/// [`Transition::run_ms`]) and a keyframe `animation` with an end, whichever
+/// ends last; zero with neither (an endless keyframe animation never ends, so
+/// it counts none). What a view leaving with its exit look waits for
+/// before it goes (`<Presence>`, `nsh-base`'s popups:
+/// [`crate::element::ElementRef::transition_time`]).
+pub fn settle_time(style: &ViewStyle) -> std::time::Duration {
+    let transition = style
+        .transition
+        .filter(|t| t.properties.0 != 0)
+        .map_or(0.0, |t| t.run_ms() + t.delay.max(0.0));
+    let keyframes = style.animation.as_ref().map_or(0.0, |a| {
+        a.iterations
+            .map_or(0.0, |n| a.delay.max(0.0) + n as f32 * a.duration.max(0.0))
+    });
+    let ms = transition.max(keyframes);
+    std::time::Duration::from_secs_f32(if ms.is_finite() { ms / 1000.0 } else { 0.0 })
+}
+
 /// What a style change starts, from [`restyle`] for [`Live::restyle`].
 #[non_exhaustive]
 pub struct Restyle {

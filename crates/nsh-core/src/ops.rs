@@ -3146,6 +3146,15 @@ pub enum Command {
         /// The call to answer.
         call: u32,
     },
+    /// How long the view's transitions and finite keyframe animation run
+    /// with this commit's styles, in milliseconds, delays included
+    /// (`<Presence>` waiting for a child's exit): answered by the core in
+    /// its events for promise `call` (a number; 0 for a view with none,
+    /// or gone); never mounted.
+    TransitionTime {
+        /// The call to answer.
+        call: u32,
+    },
     /// Put `text` on the system clipboard (on the root; `Clipboard.writeText`).
     SetClipboard(String),
     /// Put one item on the system clipboard, each of its formats in one
@@ -3653,6 +3662,43 @@ pub fn dialog_default_button(buttons: &[DialogButton]) -> Option<usize> {
         .rposition(|b| b.style == DialogButtonStyle::Default)
 }
 
+/// Where a child of `<Presence>` is in its life ([`Prop::Presence`]), as
+/// Base UI's `data-starting-style` / `data-ending-style`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresencePhase {
+    /// Shown, at rest.
+    #[default]
+    Present,
+    /// Just inserted: its first frame shows its `data-starting-style` look,
+    /// which its transitions then run from.
+    Starting,
+    /// Removed, kept in its place with its `data-ending-style` look while
+    /// its transitions run.
+    Ending,
+    /// Removed and out of its parent's flow at once: what was beside it
+    /// takes its room, while it stays at its last frame (absolutely
+    /// placed, its size kept) with its `data-ending-style` look while its
+    /// transitions run.
+    EndingOutOfFlow,
+}
+
+impl PresencePhase {
+    /// The `data-*` attribute (without `data-`) it shows, if any.
+    pub const fn data(self) -> Option<&'static str> {
+        match self {
+            PresencePhase::Present => None,
+            PresencePhase::Starting => Some("starting-style"),
+            PresencePhase::Ending | PresencePhase::EndingOutOfFlow => Some("ending-style"),
+        }
+    }
+
+    /// Whether the layout takes it out of its parent's flow.
+    pub const fn out_of_flow(self) -> bool {
+        matches!(self, PresencePhase::EndingOutOfFlow)
+    }
+}
+
 /// A non-style property of a host node.
 #[derive(Debug, Clone, PartialEq, HostProps)]
 pub enum Prop {
@@ -4068,6 +4114,12 @@ pub enum Prop {
     /// tell screen readers nothing. Set by components
     /// (`Interactive::project_data`), never by JS.
     ProjectedData(Box<[&'static str]>),
+    /// Where a child of `<Presence>` is in its life (`nsh-js`'s
+    /// `presence`): what its `data-starting-style:` and
+    /// `data-ending-style:` classes read (and `group-data-*` inside it
+    /// when it is a group), and, while it leaves out of flow, where the
+    /// layout keeps it. Set by the renderer, never by an app's props.
+    Presence(PresencePhase),
     /// `headerStyle` of a page: `backgroundColor`, `color` (the title's) and
     /// `tintColor` (the buttons') of its header.
     HeaderStyle(Option<std::rc::Rc<StylePatch>>),

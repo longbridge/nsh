@@ -533,6 +533,23 @@ tap id:risky
 expect Caught pressed
 expect Break
 covers [nsh] ErrorBoundary
+# core-presence
+tap id:case-core-presence
+expect Banner shown
+tap id:toggle
+# Removed, it stays in its ending look while its transition runs.
+expect Banner shown
+style id:banner opacity 0
+wait 400
+absent Banner shown
+tap id:toggle
+expect Banner shown
+tap id:drop
+expect Row Beta
+wait 400
+absent Row Beta
+expect Row Alpha
+covers [nsh] Presence
 # web-load
 tap id:case-web-load
 tap id:load
