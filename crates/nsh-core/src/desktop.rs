@@ -281,6 +281,7 @@ impl JsValue for WindowFrame {
 
 /// How high a window floats (its `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
 pub enum WindowLevel {
     /// The normal level.
     #[default]
@@ -294,6 +295,9 @@ pub enum WindowLevel {
     /// the current z-order (later activation can raise the window).
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
+    /// Above other apps' popup menus on macOS. Topmost on Windows.
+    #[prop(rename = "screenSaver")]
+    ScreenSaver,
 }
 
 /// Whether a window has the system's frame (its `frame`).

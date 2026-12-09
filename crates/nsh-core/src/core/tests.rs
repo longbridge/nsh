@@ -36621,6 +36621,93 @@ mod rust_windows {
         assert_eq!(aside.attributes.title.as_deref(), Some("Aside"));
     }
 
+    #[test]
+    fn the_screen_saver_launch_level_needs_a_grant_even_on_exempt_windows() {
+        use crate::{
+            access::{Access, Capabilities},
+            desktop::{MainWindowOptions, WindowLevel},
+        };
+
+        let granted = Capabilities::from_json(&serde_json::json!({
+            "windows": { "levels": ["screenSaver"] }
+        }))
+        .unwrap();
+        for (builtin, level, declared, expected) in [
+            (
+                false,
+                WindowLevel::AboveDock,
+                Capabilities::default(),
+                WindowLevel::AboveDock,
+            ),
+            (
+                false,
+                WindowLevel::ScreenSaver,
+                Capabilities::default(),
+                WindowLevel::Normal,
+            ),
+            (
+                false,
+                WindowLevel::ScreenSaver,
+                granted,
+                WindowLevel::ScreenSaver,
+            ),
+            (
+                true,
+                WindowLevel::ScreenSaver,
+                Capabilities::default(),
+                WindowLevel::Normal,
+            ),
+        ] {
+            let mut c = core();
+            c.set_access(Arc::new(Access {
+                declared,
+                granted: None,
+            }));
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            c.set_main_window(&MainWindowOptions {
+                attributes: WindowAttributes {
+                    level: Some(level),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let mut open = OpenWindow {
+                implicit: !builtin,
+                ..OpenWindow::default()
+            };
+            open.options.builtin = builtin;
+            open.options.id = "main".into();
+            c.apply(Op::Create {
+                id: 2,
+                tag: Tag::Modal,
+            })
+            .unwrap();
+            c.apply(Op::Insert {
+                parent: crate::ROOT_ID,
+                child: 2,
+                before: None,
+            })
+            .unwrap();
+            c.apply(Op::Command {
+                id: 2,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            })
+            .unwrap();
+            let commands = window_commands(&c.commit().unwrap());
+            let level = commands
+                .iter()
+                .find_map(|(_, command)| match command {
+                    DesktopCommand::OpenWindow(window) => Some(window.options.attributes.level),
+                    _ => None,
+                })
+                .expect("the first window opens");
+            assert_eq!(level, Some(expected));
+        }
+    }
+
     thread_local! {
         static FITTED: RefCell<Option<crate::element::desktop::WindowRef>> =
             const { RefCell::new(None) };
