@@ -383,6 +383,14 @@ pub(crate) struct Surface {
     /// The move count ([`crate::sight::moves`]) the last revisit started
     /// at: frames revisit only when it moved ([`Surface::tick`]).
     revisited: Cell<u64>,
+    /// An input's pad was hosted above its transforms at the last
+    /// [`crate::text_input::sync`]: it follows them every frame, as nothing
+    /// else tells it they moved ([`Surface::tick`]).
+    pub(crate) inputs_lifted: Cell<bool>,
+    /// Animated values were written since the last tick: a gesture (pan,
+    /// pinch) writes its bound values from the event, with no batch,
+    /// animation or frame callback, and can put a transform above an input.
+    values_written: Cell<bool>,
     /// Views resized since the last pass ([`Surface::draw_when_shown`]).
     resized: RefCell<Vec<NshView>>,
     /// The background set under the root ([`crate::system`]).
@@ -508,6 +516,8 @@ impl Surface {
             keeper: Cell::new(None),
             resize_late: Cell::new(false),
             revisited: Cell::new(0),
+            inputs_lifted: Cell::new(true),
+            values_written: Cell::new(false),
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
@@ -919,7 +929,9 @@ impl Surface {
         }
         // The frames may carry no animation, but a pad hosted above its
         // input's transforms follows what the batch moved or scaled.
-        crate::text_input::sync(self);
+        if applied || self.inputs_lifted.get() {
+            crate::text_input::sync(self);
+        }
         self.ensure_ticking();
     }
 
@@ -1049,6 +1061,7 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
+        self.values_written.set(true);
         let (finished, mut moved) = {
             let mut anim = self.anim.borrow_mut();
             anim.write(&self.mounter.borrow());
@@ -1533,6 +1546,7 @@ impl Surface {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
+        let called = !callbacks.is_empty();
         self.ticking.set(callbacks.len());
         // The callbacks kept say again which rate they need.
         self.capped_frames.set((0, 0.0));
@@ -1557,12 +1571,20 @@ impl Surface {
         // only a move can show a view put off. A transform counts only
         // when its subtree has deferred drawing or placement, so an
         // endless animation elsewhere does not force a pass every frame.
-        if applied || self.needs_revisit() {
+        let moved = self.needs_revisit();
+        if applied || moved {
             self.revisit();
         }
         // A pad hosted above its input's transforms takes the place those
-        // transforms show, so it follows them this frame.
-        crate::text_input::sync(self);
+        // transforms show, so it follows them this frame. Only what can
+        // move, show or hide an input, or put a transform above it, asks
+        // for a walk: a batch, an animation or frame callback (transitions,
+        // scroll momentum, navigation), values a gesture wrote, a move, or
+        // a pad lifted already. A still frame skips it (T-H0195).
+        let written = self.values_written.replace(false);
+        if applied || ticked || called || moved || written || self.inputs_lifted.get() {
+            crate::text_input::sync(self);
+        }
     }
 
     /// Applies the batches that waited for this frame, in order, until
