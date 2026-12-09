@@ -677,6 +677,8 @@ mod tests {
     }
 
     #[test]
+    // The invalid pattern is the point: the expected message comes from `regex` itself.
+    #[allow(clippy::invalid_regex)]
     fn regexes_and_their_errors() {
         let mut digits = search(r"\d+");
         digits.regex = true;
