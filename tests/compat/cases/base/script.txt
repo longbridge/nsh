@@ -740,8 +740,9 @@ expect From a document
 # Streaming: the `**` left open shows closed, the caret after the text.
 style span:stream-bold fontWeight 600
 expect CARET
-# An extension of each kind, shown by `renderCustom`.
-expect Mention maya
+# An extension of each kind, shown by `renderCustom`: an inline one's
+# `<Text>` flows with its paragraph, a block one stands on its own.
+expect Hi Mention maya!
 expect Chart 1 2 3
 expect Callout tip
 expect Note Heads up
@@ -4404,9 +4405,10 @@ expect theme result bad-calc refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
 tap id:set-derived
-expect theme result derived 12
+expect theme result derived 12 0
 expect theme radius-card 12
 style id:themed borderRadius 12
+expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built

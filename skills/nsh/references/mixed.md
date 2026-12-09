@@ -429,6 +429,10 @@ See `examples/rust-exports/native/tests/rust_exports/`. Dev-dependencies: `nsh-c
 
 To test TSX without the crate's side effects (a keychain, a device), give `open` stand-ins for the exports it imports: `open("./App.tsx", { modules: { "rust-exports/native": { "Ledger.format": "$9.99", "Ledger.fetchRate": async () => 0.25 } } })`. A value replaces the export (a function's stand-in returns it at once). A function answers each call with its arguments, and the app's call returns a promise of the answer. Headless runs only.
 
+Requests the crate makes with `nsh_core::fetch` use the engine's network, the one TS's `fetch` uses, so `open`'s `network` routes answer them while the real crate runs: `open("./App.tsx", { network: { "GET https://api.example.com/note": { body: "hi" } } })`. Stub the request, not the export, when the export's own parsing is worth testing.
+
+A stand-in cannot be an accessor: a value or a function's answer crosses as plain JSON, so an export returning `Promise<Accessor<T>>` (`Ledger.copies`) gives the app an object, and calling it throws `not a function`. Leave such exports to the real crate and change their state through the functions Rust offers for it (`Ledger.copy` updates `copies()`), as `examples/rust-exports/App.test.tsx` does.
+
 Test on a platform (`nsh test --target macos`) only what needs real input or a native component. Headless runs have no platform views, so a `#[native_components]` view is empty there.
 
 ## Signed packages

@@ -6479,6 +6479,23 @@ test("while the app hears the back button it has an entry the browser's back rea
   assert.equal(player.historyDepth, 0);
 });
 
+test("an entry the player pushes carries none of the page's own keys of the entry under it", (t) => {
+  // An app that keeps entries of its own (`history.pushState` from its Rust
+  // or JS, with its keys) and steps back over them with `history.go`: the
+  // player's entry above one is not a second copy of it, which the app's
+  // step back would land on and read as its page again.
+  const { calls, listen, entries, at } = backListenerPlayer(t, () => {});
+  history.pushState({ app: "settings" }, "", "https://a.test/inbox?page=settings");
+  calls.splice(0);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  assert.equal(entries()[at()].state.app, undefined, "the player's entry has its keys only");
+  assert.equal(entries()[at() - 1].state.app, "settings", "the page's entry keeps its own");
+  // An entry rewritten in place keeps the page's keys.
+  history.go(-1);
+  assert.equal(entries()[at()].state.app, "settings");
+});
+
 test("a back the app does not take lets the browser go on, and the entry waits until it listens again", (t) => {
   // No listener takes the press: the core goes back as without them, and
   // nothing goes back.
@@ -9723,6 +9740,38 @@ test("a range widget keeps aria-value* and no description; an input's field hold
   }
 });
 
+test("an insert above a container leaving in the same batch leaves its modals gone", () => {
+  // Views with just a parent: `contains` walks up as the DOM's does.
+  const node = (parentNode) => ({
+    parentNode,
+    contains(other) {
+      for (let n = other; n; n = n.parentNode) if (n === this) return true;
+      return false;
+    },
+  });
+  const root = node(null);
+  const page = node(root);
+  const container = node(page);
+  const host = node(container);
+  const modal = { _kind: "modal", _host: host };
+  const presented = [];
+  const player = Object.create(Player.prototype);
+  Object.assign(player, { root, goneModals: new Set([modal]), present: (m) => presented.push(m) });
+
+  // The container was removed by this batch and stays on the page until
+  // `finishRemovals`; a new page's view goes in above it.
+  container._removing = true;
+  player.showHosted(page);
+  assert.deepEqual(presented, []);
+  assert.ok(player.goneModals.has(modal));
+
+  // The container itself back in the tree: its modal comes back.
+  container._removing = false;
+  player.showHosted(container);
+  assert.deepEqual(presented, [modal]);
+  assert.ok(!player.goneModals.has(modal));
+});
+
 test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow length", async () => {
   const { player } = fakePlayer();
   const encoder = new TextEncoder();
@@ -9939,5 +9988,64 @@ test("released style classes leave the sheets bounded as views come and go", () 
     CLASSES.sweepAt = savedSweepAt;
     globalThis.document = savedDocument;
     globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
+test("single, batch, and metric probes share one contain:strict root and leave no sibling probe box", () => {
+  const savedDocument = globalThis.document;
+  function makeEl(tag) {
+    const el = {
+      tag,
+      children: [],
+      attrs: {},
+      style: { cssText: "" },
+      isConnected: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && n.isFrag) {
+            for (const c of n.children) this.append(c);
+          } else if (typeof n === "string") {
+            this.children.push({ nodeValue: n });
+          } else if (n) {
+            this.children.push(n);
+            n.isConnected = this.isConnected;
+          }
+        }
+      },
+      get firstChild() { return this.children[0] ?? null; },
+      get lastChild() { return this.children[this.children.length - 1] ?? null; },
+      get textContent() { return this.children.map((c) => c.nodeValue ?? "").join(""); },
+      set textContent(v) {
+        for (const c of this.children) if (c) c.isConnected = false;
+        this.children = v ? [{ nodeValue: String(v) }] : [];
+      },
+      getBoundingClientRect() { return { width: 10, height: 16, top: 0 }; },
+    };
+    return el;
+  }
+  const body = makeEl("body");
+  body.isConnected = true;
+  globalThis.document = {
+    body,
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => ({ isFrag: true, children: [], append(...n) { this.children.push(...n); } }),
+    createTextNode: (v) => ({ nodeValue: v }),
+  };
+
+  try {
+    const player = Object.create(Player.prototype);
+    const out = new Float32Array(2);
+    measureBatch(null, [["400 14px Arial", "normal", "normal"]], ["ab", "cd"], [0, 0], out);
+    player.probeRuns([["400 14px Arial", 0]]);
+    assert.equal(body.children.length, 1, "all DOM probes should live under one contain:strict root");
+    const root = body.children[0];
+    assert.equal(root.attrs["aria-hidden"], "true");
+    // Batch and probe child groups are emptied after measuring.
+    for (const child of root.children) {
+      if (child.tag === "div") assert.equal(child.children.length, 0);
+    }
+  } finally {
+    globalThis.document = savedDocument;
   }
 });
