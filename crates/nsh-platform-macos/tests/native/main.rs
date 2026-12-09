@@ -13,6 +13,8 @@
 //! NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 //! ```
 #[cfg(target_os = "macos")]
+mod app_appearance;
+#[cfg(target_os = "macos")]
 mod backdrop_text;
 #[cfg(target_os = "macos")]
 mod blur_focus;
@@ -200,6 +202,10 @@ fn main() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
                 text_view_selection::run();
+            } else if std::env::var_os("NSH_APP_APPEARANCE_CASE").is_some() {
+                app_appearance::run_case();
+            } else if std::env::var_os("NSH_APP_APPEARANCE_CHECK_ONLY").is_some() {
+                app_appearance::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
                 quit_requests::run_case();
             } else if std::env::var_os("NSH_QUIT_CHECK_ONLY").is_some() {
@@ -395,6 +401,7 @@ fn main() {
                 unbound_animation::run();
             } else {
                 quit_requests::run();
+                app_appearance::run();
                 #[cfg(feature = "js")]
                 implicit_quit::run();
                 window_press::run();

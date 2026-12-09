@@ -403,6 +403,9 @@ impl AppView {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         container.addSubview(root);
+        // Its launch appearance, which the app's first `MountItem::Appearance`
+        // (the same) does not apply again.
+        crate::system::apply_appearance(&surface);
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
         if options.notifications {
@@ -1476,9 +1479,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&options.title));
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    crate::system::open_window(&window, options.appearance);
     let view = AppView::new(mtm, options.clone());
     view.surface().standalone.set(true);
+    // The application takes the app's appearance from its launch on.
+    crate::system::apply_appearance(view.surface());
     if !shown {
         view.surface().main_window.deferred_chrome.set(true);
     }
