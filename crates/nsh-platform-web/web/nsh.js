@@ -1537,6 +1537,10 @@ class Player {
     // Of the views' own style rules (`op_css`).
     document[PLAYERS] = (document[PLAYERS] ?? 0) + 1;
     this.classPrefix = `nsh-p${document[PLAYERS]}-`;
+    // The classes this player's engine has defined and not released
+    // (`op_css` until `op_uncss`), with its prefix on its own rules: the
+    // engine forgets them all when it stops (`releaseClasses`).
+    this.heldClasses = new Set();
     this.timer = 0;
     // The engine trapped: it takes no more calls (`call`).
     this.trapped = false;
@@ -2694,6 +2698,7 @@ class Player {
     if (this.storageListener) window.removeEventListener("storage", this.storageListener);
     this.storageListener = null;
     this.wasm?.nsh_stop();
+    this.releaseClasses();
     } finally { this.stopping = false; }
   }
 
@@ -3615,27 +3620,37 @@ class Player {
     // Defined again after its release, before a sweep deleted it.
     CLASSES.unused.delete(key);
     if (!own) CLASSES.holds.set(key, (CLASSES.holds.get(key) ?? 0) + 1);
+    this.heldClasses.add(key);
   }
 
   /** Classes the engine no longer uses, after the batch's items: its
    * deleted views' own rules, and shared classes none of its views has.
    * Their rules go in a later sweep (`sweepClasses`). */
   op_uncss([, ...names]) {
-    for (const name of names) {
-      if (name.charCodeAt(0) === 105) {
-        const own = this.classPrefix + name;
-        if (CLASSES.rules.has(own)) CLASSES.unused.add(own);
-        continue;
-      }
-      // Another player's engine may still have it.
-      const holds = (CLASSES.holds.get(name) ?? 1) - 1;
-      if (holds > 0) {
-        CLASSES.holds.set(name, holds);
-        continue;
-      }
-      CLASSES.holds.delete(name);
-      if (CLASSES.rules.has(name) && !CLASSES.pinned.has(name)) CLASSES.unused.add(name);
+    for (const name of names) this.releaseClass(this.styleClass(name));
+  }
+
+  /** Releases `key` (a class name as the sheets have it) for this player. */
+  releaseClass(key) {
+    if (!this.heldClasses.delete(key)) return;
+    if (key.startsWith(this.classPrefix)) {
+      if (CLASSES.rules.has(key)) CLASSES.unused.add(key);
+      return;
     }
+    // Another player's engine may still have it.
+    const holds = (CLASSES.holds.get(key) ?? 1) - 1;
+    if (holds > 0) {
+      CLASSES.holds.set(key, holds);
+      return;
+    }
+    CLASSES.holds.delete(key);
+    if (CLASSES.rules.has(key) && !CLASSES.pinned.has(key)) CLASSES.unused.add(key);
+  }
+
+  /** Releases every class this player's engine holds: the engine forgets
+   * them as it stops (`nsh_stop`), and the next app defines what it uses. */
+  releaseClasses() {
+    for (const key of [...this.heldClasses]) this.releaseClass(key);
   }
 
   /** Visual style: its class replaces the previous one; the frame,

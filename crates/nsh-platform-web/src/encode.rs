@@ -130,8 +130,16 @@ const KEEP_UNUSED: usize = 256;
 #[derive(Default)]
 struct Classes {
     shared: SharedClasses,
-    /// What each view's styles use, by node id, until it is deleted.
+    /// What each view's styles use, by node id, until it is deleted. A map,
+    /// not a `Vec` by id: the engine never reuses an id, so a `Vec` would
+    /// grow with every view the page ever had.
     views: FxHashMap<u32, ViewClasses>,
+}
+
+/// Forgets every class: the app stopped, and `nsh.js` releases what this
+/// engine defined (`releaseClasses`), so the next app defines what it uses.
+pub(crate) fn forget_classes() {
+    CLASSES.with(|c| *c.borrow_mut() = Classes::default());
 }
 
 /// The shared classes defined in the page.
@@ -2767,5 +2775,24 @@ mod tests {
             assert!(!page.released.contains(name));
         }
         assert!(page.released.len() >= 60 * 10 - KEEP_UNUSED);
+    }
+
+    #[test]
+    fn the_next_app_defines_the_classes_it_uses() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        let mut page = Page::default();
+        let mut out = Out::new();
+        encode(&mut out, &colored(3, (1, 2, 3)));
+        page.apply(out);
+        let first = page.defined;
+        // The app stops without deleting its views (`nsh.js` releases
+        // what the engine defined); the next has a view with the same id
+        // and style.
+        forget_classes();
+        CLASSES.with(|c| assert!(c.borrow().views.is_empty()));
+        let mut out = Out::new();
+        encode(&mut out, &colored(3, (1, 2, 3)));
+        page.apply(out);
+        assert_eq!(page.defined, 2 * first, "the class is defined again");
     }
 }

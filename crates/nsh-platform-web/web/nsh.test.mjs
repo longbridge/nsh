@@ -73,6 +73,7 @@ function fakePlayer(options = {}) {
     assets: options.assets,
     data: options.data,
     inlineImages: new Map(),
+    heldClasses: new Set(),
     hostEvents: [],
     fileOperations: new Map(),
     requests: new Map(),
@@ -9874,6 +9875,21 @@ test("released style classes leave the sheets bounded as views come and go", () 
     player.apply([["uncss", pinned]]);
     assert.ok(!CLASSES.unused.has(pinned));
     assert.ok(CLASSES.rules.has(pinned));
+
+    // A stopped engine (another app replaces the running one) forgets what
+    // it defined without deleting its views: its classes go too, but not a
+    // shared one another player's engine still has.
+    player.apply([["css", "nsh-0decade0", "color:navy;"], ["css", "i77", "color:navy;"]]);
+    other.apply([["css", "nsh-0facade0", "color:navy;"]]);
+    player.apply([["css", "nsh-0facade0", "color:navy;"]]);
+    player.stop();
+    assert.ok(CLASSES.unused.has("nsh-0decade0"));
+    assert.ok(CLASSES.unused.has("nsh-p9-i77"));
+    assert.ok(!CLASSES.unused.has("nsh-0facade0"));
+    assert.equal(player.heldClasses.size, 0);
+    // A release the engine sends for what it no longer holds changes nothing.
+    player.apply([["uncss", "nsh-0facade0"]]);
+    assert.ok(!CLASSES.unused.has("nsh-0facade0"));
   } finally {
     for (const name of [...CLASSES.rules.keys()]) {
       if (CLASSES.rules.get(name)?.parentStyleSheet instanceof Sheet) {
