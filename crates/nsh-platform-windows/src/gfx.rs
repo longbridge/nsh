@@ -100,6 +100,67 @@ thread_local! {
     static FAIL_NEXT_REGISTER_WAIT: Cell<bool> = const { Cell::new(false) };
 }
 
+// TEMP DIAG
+#[cfg(test)]
+thread_local! {
+    static DIAG_START: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+// TEMP DIAG
+#[cfg(test)]
+struct DiagLogger;
+
+#[cfg(test)]
+impl log::Log for DiagLogger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        diag(
+            format_args!("log {}: {}", record.level(), record.args()),
+            false,
+        );
+    }
+
+    fn flush(&self) {}
+}
+
+// TEMP DIAG
+#[cfg(test)]
+static DIAG_LOGGER: DiagLogger = DiagLogger;
+
+// TEMP DIAG
+#[cfg(test)]
+pub(crate) fn diag_enable(on: bool) {
+    if on && log::set_logger(&DIAG_LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+    DIAG_START.with(|d| d.set(on.then(std::time::Instant::now)));
+}
+
+// TEMP DIAG
+#[cfg(test)]
+pub(crate) fn diag(what: std::fmt::Arguments<'_>, trace: bool) {
+    let Some(start) = DIAG_START.try_with(Cell::get).ok().flatten() else {
+        return;
+    };
+    let gen_now = GENERATION.try_with(Cell::get).unwrap_or(0);
+    eprintln!(
+        "[diag {:>5}ms gen {gen_now}] {what}",
+        start.elapsed().as_millis()
+    );
+    if trace {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        for line in bt
+            .lines()
+            .filter(|l| l.contains("nsh_platform_windows::") && !l.contains("::gfx::diag"))
+        {
+            eprintln!("        {}", line.trim());
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn fail_next_swap_create(hr: windows::core::HRESULT) {
     FAIL_NEXT_SWAP_CREATE.with(|f| f.set(Some(hr)));
@@ -185,6 +246,8 @@ fn clear_device_caches() {
 /// invalidates device resources made so far.
 pub(crate) fn lost() {
     log::warn!("the graphics device was lost; recreating it");
+    #[cfg(test)]
+    diag(format_args!("gfx::lost"), false);
     clear_device_caches();
     let _ = GFX.try_with(|g| g.borrow_mut().take());
     let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
@@ -727,6 +790,8 @@ impl SwapChain {
     /// Whether a frame can be presented without waiting for the vertical
     /// blank. When not, `WM_NSH_PAINT` comes as soon as it can.
     pub(crate) fn ready(&self) -> bool {
+        #[cfg(test)]
+        diag(format_args!("SwapChain::ready"), false);
         if self.latency.ready() {
             true
         } else {

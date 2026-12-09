@@ -1038,6 +1038,11 @@ impl Drop for PaintingGuard<'_> {
 
 /// Fires when [`crate::surface::RETRY_TIMER`] elapses on an app window.
 fn retry_timer_fired(surface: &Rc<Surface>, window: &AppWindow) {
+    #[cfg(test)]
+    crate::gfx::diag(
+        format_args!("app retry_timer_fired {:?}", window.hwnd.0),
+        false,
+    );
     crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
     if crate::window::is_paintable(window.hwnd) {
         paint(surface, window);
@@ -1052,6 +1057,17 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     if window.painting.get() {
         return;
     }
+    #[cfg(test)]
+    crate::gfx::diag(
+        format_args!(
+            "app paint {:?} count {} armed {} pixels {:?}",
+            window.hwnd.0,
+            window.retry_count.get(),
+            window.retry_armed.get(),
+            window.pixels.get()
+        ),
+        true,
+    );
     window.invalid.set(false);
     crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
     let result = {
@@ -1075,6 +1091,15 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             },
         )
     };
+    #[cfg(test)]
+    crate::gfx::diag(
+        format_args!(
+            "app paint {:?} -> {result:?} shown {:?}",
+            window.hwnd.0,
+            window.swap.borrow().as_ref().map(|s| s.shows_a_frame())
+        ),
+        false,
+    );
     if window.pending_release.replace(false) && !crate::window::is_paintable(window.hwnd) {
         release_surface(window);
         surface.visibility_changed();
@@ -3114,6 +3139,10 @@ mod tests {
 
     #[test]
     fn device_loss_on_resize_and_target_recovers_main_and_app_window() {
+        resize_body(0);
+    }
+
+    fn resize_body(copy: u32) {
         use windows::Win32::{
             Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
             UI::WindowsAndMessaging::{
@@ -3164,6 +3193,11 @@ mod tests {
 
         // 1. Device loss during `ResizeBuffers` on the main window resets `gfx`
         // and recovers both main and secondary windows.
+        eprintln!(
+            "[diag] copy {copy} main {:?} sec {:?}",
+            main_hwnd.0, sec_hwnd.0
+        );
+        crate::gfx::diag_enable(true);
         let gen_before = crate::gfx::generation();
         let main_ptr_before = surface.swap.borrow().as_ref().unwrap().raw_ptr();
         let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
@@ -3216,6 +3250,7 @@ mod tests {
         wait_ready();
         let gen_before = crate::gfx::generation();
         let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
+        crate::gfx::diag(format_args!("section 2 starts"), false);
         crate::gfx::fail_next_target(DXGI_ERROR_DEVICE_REMOVED);
         paint(surface, &sec);
         assert_ne!(crate::gfx::generation(), gen_before);
@@ -3230,6 +3265,22 @@ mod tests {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        crate::gfx::diag(
+            format_args!(
+                "section 2 end: new swap {:?} shown {:?} count {} armed {} invalid {} painting {}",
+                sec.swap
+                    .borrow()
+                    .as_ref()
+                    .map(|s| s.raw_ptr() != sec_ptr_before),
+                sec.swap.borrow().as_ref().map(|s| s.shows_a_frame()),
+                sec.retry_count.get(),
+                sec.retry_armed.get(),
+                sec.invalid.get(),
+                sec.painting.get()
+            ),
+            false,
+        );
+        crate::gfx::diag_enable(false);
         assert!(
             sec.swap
                 .borrow()
@@ -3240,6 +3291,36 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn diag_resize_copy_1() {
+        resize_body(1);
+    }
+
+    #[test]
+    fn diag_resize_copy_2() {
+        resize_body(2);
+    }
+
+    #[test]
+    fn diag_resize_copy_3() {
+        resize_body(3);
+    }
+
+    #[test]
+    fn diag_resize_copy_4() {
+        resize_body(4);
+    }
+
+    #[test]
+    fn diag_resize_copy_5() {
+        resize_body(5);
+    }
+
+    #[test]
+    fn diag_resize_copy_6() {
+        resize_body(6);
     }
 
     #[test]

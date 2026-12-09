@@ -1301,6 +1301,8 @@ impl Surface {
     /// caret blink timer, and trims thread-local Direct2D/DXGI resources once
     /// no window on this thread is paintable or mid-frame.
     pub(crate) fn visibility_changed(self: &Rc<Self>) {
+        #[cfg(test)]
+        crate::gfx::diag(format_args!("visibility_changed"), true);
         let hwnd = self.hwnd();
         let paintable = crate::window::is_paintable(hwnd);
         // Treat an actively borrowed/painting swap as resident so a hide
@@ -1389,6 +1391,16 @@ impl Surface {
                 self.0.set(false);
             }
         }
+        #[cfg(test)]
+        crate::gfx::diag(
+            format_args!(
+                "main paint {:?} count {} armed {}",
+                self.hwnd().0,
+                self.retry_count.get(),
+                self.retry_armed.get()
+            ),
+            true,
+        );
         self.invalid.set(false);
         disarm_retry(self.hwnd(), &self.retry_armed);
         let result = {
@@ -1401,6 +1413,8 @@ impl Surface {
             result
         };
         let hwnd = self.hwnd();
+        #[cfg(test)]
+        crate::gfx::diag(format_args!("main paint {:?} -> {result:?}", hwnd.0), false);
         if self.pending_release.replace(false) && !crate::window::is_paintable(hwnd) {
             self.release_surface();
             self.visibility_changed();
