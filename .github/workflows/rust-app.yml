@@ -196,12 +196,16 @@ jobs:
         run: cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech --locked -- -D warnings
       # The web runtime's unit tests (what it encodes for the page): the
       # crate is wasm32 only, so they run under Node's WASI. A panic aborts
-      # the run, so the first failure ends it.
+      # the run, so the first failure ends it, and only uncaptured output
+      # shows its message. zstd's C code builds against its own headers and
+      # clang's: Ubuntu's clang would otherwise take the host's libc headers
+      # for wasm32-wasip1 (there is no WASI sysroot).
       - name: Test the web runtime
         env:
           AR_wasm32_wasip1: llvm-ar
+          CFLAGS_wasm32_wasip1: -nostdlibinc
           CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/.github/ci/wasi-test.mjs
-        run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked
+        run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked -- --nocapture
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
       - name: Publish the Rust gallery for the web
