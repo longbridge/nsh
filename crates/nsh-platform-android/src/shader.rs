@@ -283,7 +283,17 @@ impl Shaders {
         if layer.is_none() {
             self.told.remove(&id);
         }
-        self.views.entry(id).or_default().set_layer(layer);
+        // A program that starts or stops blurring the backdrop needs it
+        // uploaded again (with or without its mip chain), though what is
+        // behind looks as it did.
+        let mips = |l: Option<&Arc<ShaderLayer>>| l.is_some_and(|l| l.shader.reads_backdrop_mips());
+        let view = self.views.entry(id).or_default();
+        if mips(view.layer()) != mips(layer.as_ref())
+            && let Some(told) = self.told.get_mut(&id)
+        {
+            told.1 = 0;
+        }
+        view.set_layer(layer);
     }
 
     /// View `id` is `width` × `height` pixels at `density` pixels per point
