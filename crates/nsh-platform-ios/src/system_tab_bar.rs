@@ -81,6 +81,13 @@ define_class!(
             self.put_bottom_hidden(hidden);
         }
 
+        /// Hides the bar once it has moved out of sight (see
+        /// `hide_when_out_of_sight`).
+        #[unsafe(method(nshHideWhenOutOfSight))]
+        fn nsh_hide_when_out_of_sight(&self) {
+            self.hide_when_out_of_sight();
+        }
+
         /// A bar makes its item views once it is in a window: the items set
         /// before that draw nothing.
         #[unsafe(method(didMoveToWindow))]
@@ -161,6 +168,14 @@ impl NshTabBar {
     fn apply_bottom_hidden(&self) {
         let hidden = self.bottom_bar_hidden();
         self.ivars().applied.set(hidden);
+        // The offset alone does not hide everything: a host the app
+        // collapsed leaves the bar no height to move by, and UIKit draws a
+        // tab's badge outside the bar's bounds, so the badge stays on screen
+        // (#5147). Show the bar before it slides back in; hide it once it is
+        // out of sight.
+        if !hidden {
+            self.setHidden(false);
+        }
         // Far enough to clear whatever inset the app left below the bar.
         let offset = if hidden {
             self.bounds().size.height + 200.0
@@ -179,6 +194,9 @@ impl NshTabBar {
             ty: offset,
         };
         self.setTransform(transform);
+        if hidden {
+            self.hide_when_out_of_sight();
+        }
         // Back in place: the frame may have been left stale while hidden.
         if !hidden
             && let Some(host) = self.superview()
@@ -186,6 +204,34 @@ impl NshTabBar {
         {
             self.setFrame(host.bounds());
         }
+    }
+
+    /// Hides a bar that is to stay out of sight, once it no longer moves:
+    /// hiding it in the middle of the navigation stack's slide (or a swipe
+    /// back the finger is still scrubbing) would cut the slide short.
+    fn hide_when_out_of_sight(&self) {
+        if !self.bottom_bar_hidden() {
+            return;
+        }
+        let moving = UIView::inheritedAnimationDuration(self.mtm()) > 0.0
+            || self
+                .layer()
+                .animationKeys()
+                .is_some_and(|keys| keys.count() > 0);
+        if !moving {
+            self.setHidden(true);
+            return;
+        }
+        // SAFETY: this zero-argument selector is defined on this class above.
+        // NSObject retains the receiver until the main run loop invokes it.
+        let _: () = unsafe {
+            msg_send![
+                self,
+                performSelector: sel!(nshHideWhenOutOfSight),
+                withObject: std::ptr::null::<NSObject>(),
+                afterDelay: 0.1f64
+            ]
+        };
     }
 
     fn new(
