@@ -1661,6 +1661,30 @@ fn sink_parameterized(
     attribute: &NSString,
     parameter: Option<&AnyObject>,
 ) -> Option<Retained<AnyObject>> {
+    // The value has no lines of its own (its blocks run together): one
+    // line, one style run, a character per index.
+    let len = text.len();
+    match &*attribute.to_string() {
+        "AXLineForIndex" => {
+            return Some(Retained::into_super(Retained::into_super(
+                Retained::into_super(NSNumber::new_isize(0)),
+            )));
+        }
+        // SAFETY (the values below): plain values.
+        "AXRangeForLine" | "AXStyleRangeForIndex" => {
+            return value_object(unsafe { NSValue::valueWithRange(NSRange::new(0, len)) });
+        }
+        "AXRangeForIndex" => {
+            let index = parameter?.downcast_ref::<NSNumber>()?.as_isize().max(0) as usize;
+            let range = NSRange::new(index.min(len), usize::from(index < len));
+            return value_object(unsafe { NSValue::valueWithRange(range) });
+        }
+        "AXRangeForPosition" => {
+            let at = text.selection.0 as usize;
+            return value_object(unsafe { NSValue::valueWithRange(NSRange::new(at, 0)) });
+        }
+        _ => {}
+    }
     let range = parameter?.downcast_ref::<NSValue>()?;
     // SAFETY: both attributes take a range.
     let range = unsafe { range.rangeValue() };
@@ -1673,6 +1697,11 @@ fn sink_parameterized(
             value_object(unsafe { NSValue::valueWithRect(rect) })
         }
         "AXStringForRange" => string_object(&text.string_for(range.location, range.length)),
+        "AXAttributedStringForRange" => {
+            let string = NSString::from_str(&text.string_for(range.location, range.length));
+            let attributed = NSAttributedString::from_nsstring(&string);
+            Some(Retained::into_super(Retained::into_super(attributed)))
+        }
         _ => None,
     }
 }
@@ -1698,6 +1727,17 @@ fn sink_attribute(
                 to.saturating_sub(from) as usize,
             ))
         }),
+        "AXSelectedTextRanges" => {
+            // SAFETY: a plain value.
+            let range = unsafe {
+                NSValue::valueWithRange(NSRange::new(
+                    from as usize,
+                    to.saturating_sub(from) as usize,
+                ))
+            };
+            let ranges = NSArray::from_retained_slice(&[range]);
+            Some(Retained::into_super(Retained::into_super(ranges)))
+        }
         "AXVisibleCharacterRange" => {
             value_object(unsafe { NSValue::valueWithRange(NSRange::new(0, text.len())) })
         }
@@ -2271,6 +2311,27 @@ define_text_view!(
                 None => unsafe {
                     msg_send![super(self), accessibilityAttributeValue: attribute, forParameter: parameter]
                 },
+            }
+        }
+
+        // The editor's selection is not the sink's: a client setting a
+        // range or the value of a sink would set the keyboard's context,
+        // in offsets of another text. Ignored until the editor takes them.
+        #[unsafe(method(setAccessibilitySelectedTextRange:))]
+        fn set_accessibility_selected_text_range(&self, range: NSRange) {
+            if self.sink_text().is_none() {
+                // SAFETY: NSTextView's own setter.
+                let _: () = unsafe { msg_send![super(self), setAccessibilitySelectedTextRange: range] };
+            }
+        }
+
+        #[unsafe(method(accessibilitySetValue:forAttribute:))]
+        fn accessibility_set_value(&self, value: Option<&AnyObject>, attribute: &NSString) {
+            if self.sink_text().is_none() {
+                // SAFETY: NSTextView's own setter.
+                let _: () = unsafe {
+                    msg_send![super(self), accessibilitySetValue: value, forAttribute: attribute]
+                };
             }
         }
 

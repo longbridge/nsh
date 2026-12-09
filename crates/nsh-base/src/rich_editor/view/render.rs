@@ -2659,6 +2659,27 @@ fn caret(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// Where the sink is in the content box, before the scroll and the
+/// viewport's bounds place it.
+fn sink_anchor(rv: &Rv) -> Point<Points> {
+    // A selected block atom has no caret: the sink is at its box, or the
+    // platform would scroll the page to the editor's top as it focuses the
+    // sink.
+    let caret = rv
+        .caret_rect()
+        .or_else(|| rv.node_selection_box())
+        .unwrap_or_default();
+    // At the bottom of the caret's line: input methods open their
+    // candidates under the field's line, which would cover the lower part
+    // of a taller line (a heading's). A terminal's line is one row: the
+    // sink on the caret's own cell, where the terminal draws its cursor.
+    let bottom = match crate::terminal::is_terminal() {
+        true => px(0.0),
+        false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
+    };
+    Point::new(caret.origin.x, caret.origin.y + bottom)
+}
+
 /// The native input that takes typed text and input methods, kept at the
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
@@ -2669,28 +2690,34 @@ fn sink(rv: Rv) -> impl IntoElement {
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            // A selected block atom has no caret: the sink is at its box, or
-            // the platform would scroll the page to the editor's top as
-            // it focuses the sink.
-            let caret = rv
-                .caret_rect()
-                .or_else(|| rv.node_selection_box())
-                .unwrap_or_default();
+            let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            // At the bottom of the caret's line: input methods open their
-            // candidates under the field's line, which would cover the
-            // lower part of a taller line (a heading's).
-            // A terminal's line is one row: the sink on the caret's own
-            // Cell, where the terminal draws its cursor.
-            let bottom = match crate::terminal::is_terminal() {
-                true => px(0.0),
-                false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
-            };
-            let y = caret.origin.y + bottom - rv.scroll_y.get();
+            let y = anchor.y - rv.scroll_y.get();
             Point::new(
-                caret.origin.x.min(size.width - px(1.0)).max(px(0.0)),
+                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
                 y.min(size.height - px(1.0)).max(px(0.0)),
             )
+        })
+    };
+    // Relative to the sink, which moves with the caret and the scroll: a
+    // scroll moves both alike, so it changes neither the rects nor the
+    // value (the platform places them by the sink's frame).
+    let text_selection_rects = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.sel_rev.get();
+            rv.layout_rev.get();
+            let origin = sink_anchor(&rv);
+            let rects: Vec<Bounds<Points>> = rv
+                .accessible_selection_rects()
+                .into_iter()
+                .map(|mut b| {
+                    b.origin.x -= origin.x;
+                    b.origin.y -= origin.y;
+                    b
+                })
+                .collect();
+            Arc::<[Bounds<Points>]>::from(rects)
         })
     };
     let props = rv.props;
@@ -2748,23 +2775,6 @@ fn sink(rv: Rv) -> impl IntoElement {
             let mut text = doc_text.borrow_mut();
             text.of(state.doc());
             Some((text.offset(sel.from()), text.offset(sel.to())))
-        })
-    };
-    let text_selection_rects = {
-        let rv = rv.clone();
-        computed(move || {
-            rv.sel_rev.get();
-            rv.layout_rev.get();
-            let scroll = rv.scroll_y.get();
-            let rects: Vec<Bounds<Points>> = rv
-                .accessible_selection_rects()
-                .into_iter()
-                .map(|mut b| {
-                    b.origin.y -= scroll;
-                    b
-                })
-                .collect();
-            Arc::<[Bounds<Points>]>::from(rects)
         })
     };
     input()

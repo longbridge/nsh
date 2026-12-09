@@ -25,7 +25,10 @@ use nsh_platform_macos::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSTextView, NSView, NSWindow,
         NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString, NSValue},
+    objc2_foundation::{
+        NSAttributedString, NSDate, NSNumber, NSPoint, NSRange, NSRect, NSRunLoop, NSSize,
+        NSString, NSValue,
+    },
 };
 
 const TEXT: &str = "Hello wörld";
@@ -64,7 +67,7 @@ fn Screen() -> impl IntoElement {
                     // "lo w", from the third character.
                     text_selection: Some((3, 7)),
                     text_selection_rects: Arc::from([Bounds::new(
-                        Point::new(px(24.0), px(30.0)),
+                        Point::new(px(-36.0), px(0.0)),
                         Size::new(px(40.0), px(16.0)),
                     )]),
                     ..Default::default()
@@ -222,7 +225,8 @@ pub(super) fn run() {
         "frame {:?}, text box {parent:?}",
         sink.frame
     );
-    // The selection's rect, in the text box: 24 in, 30 down (AppKit's
+    // The selection's rect, relative to the sink at (60, 30): 24 in and
+    // 30 down the text box (AppKit's
     // screen coordinates go up).
     assert!(
         close(sink.caret.origin.x, parent.origin.x + 24.0)
@@ -263,6 +267,28 @@ pub(super) fn run() {
     assert_eq!(value.as_deref(), Some(TEXT));
     assert_eq!(range.map(|r| (r.location, r.length)), Some((3, 4)));
     assert_eq!(bounds, Some(sink.caret));
+    // Ranged reads are in the editor's text too.
+    // SAFETY: NSAccessibility's attribute getters, on the main thread.
+    let (attributed, line_range) = unsafe {
+        let param = NSValue::valueWithRange(NSRange::new(6, 5));
+        let attributed: Option<Retained<NSAttributedString>> = msg_send![
+            &*view,
+            accessibilityAttributeValue: &*NSString::from_str("AXAttributedStringForRange"),
+            forParameter: &*param
+        ];
+        let line = NSNumber::new_isize(0);
+        let range: Option<Retained<NSValue>> = msg_send![
+            &*view,
+            accessibilityAttributeValue: &*NSString::from_str("AXRangeForLine"),
+            forParameter: &*line
+        ];
+        (attributed, range.map(|r| r.rangeValue()))
+    };
+    assert_eq!(
+        attributed.map(|a| a.string().to_string()).as_deref(),
+        Some("wörld")
+    );
+    assert_eq!(line_range.map(|r| (r.location, r.length)), Some((0, 11)));
     // Text the editor gives no rect for: none.
     assert_eq!(sink.other.size.width, 0.0, "{:?}", sink.other);
     eprintln!("sink_text ok");

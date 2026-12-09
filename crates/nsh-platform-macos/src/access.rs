@@ -834,8 +834,10 @@ pub(crate) struct SinkText {
     pub(crate) value: Arc<str>,
     /// The selection in it, UTF-16 offsets.
     pub(crate) selection: (u32, u32),
-    /// The selection's rects in the parent's coordinates.
+    /// The selection's rects, relative to the input.
     pub(crate) rects: Arc<[nsh_core::geometry::Bounds<Points>]>,
+    /// The input.
+    pub(crate) input: Retained<NSView>,
     /// The input's parent: the text box.
     pub(crate) parent: Retained<NSView>,
 }
@@ -875,7 +877,7 @@ impl SinkText {
             objc2_foundation::NSPoint::new(b.origin.x.0 as f64, b.origin.y.0 as f64),
             objc2_foundation::NSSize::new(b.size.width.0 as f64, b.size.height.0 as f64),
         );
-        frame_of(&self.parent, rect)
+        frame_of(&self.input, rect)
     }
 }
 
@@ -899,6 +901,7 @@ pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
                 value: v.text.clone()?,
                 selection: v.text_selection?,
                 rects: v.text_selection_rects.clone(),
+                input: view.ns().retain(),
                 parent: superview(view.ns())?,
             })
         }),

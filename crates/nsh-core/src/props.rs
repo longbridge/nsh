@@ -264,9 +264,10 @@ pub struct AccessibilityValue {
     /// The editors' channel to the platform inputs, not app API.
     #[doc(hidden)]
     pub text_selection: Option<(u32, u32)>,
-    /// Where [`AccessibilityValue::text_selection`] is drawn, in the
-    /// coordinates of the element's parent view (scroll applied): the
-    /// caret's rect for an empty selection, else one rect per line of it.
+    /// Where [`AccessibilityValue::text_selection`] is drawn, relative to
+    /// the element's own origin (the sink moves with the caret and the
+    /// scroll, so scrolling changes neither): the caret's rect for an
+    /// empty selection, else one rect per line of it.
     #[doc(hidden)]
     pub text_selection_rects: Arc<[crate::geometry::Bounds<crate::geometry::Points>]>,
 }
