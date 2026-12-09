@@ -1393,6 +1393,48 @@ test("an error that is not a trap leaves the engine taking calls", () => {
   assert.deepEqual(reached, ["later"]);
 });
 
+test("a test step is answered under the engine's guard, keeping its schedule", () => {
+  const { player } = fakePlayer();
+  // A call that returns nothing (a step's answer) keeps the pump the engine
+  // has pending.
+  const pump = setTimeout(() => {}, 1e9);
+  try {
+    player.timer = pump;
+    player.call(() => {});
+    assert.equal(player.timer, pump);
+    // A wait's clock step runs the engine, and the batch it applies asks the
+    // engine for more (a screen's size, a focus): that waits for the step's
+    // call to return, as any call made while the engine runs does.
+    const reached = [];
+    let inAnswer = false;
+    let answer = 0;
+    player.wasm.nsh_test_answer = () => {
+      inAnswer = true;
+      player.event(7, "onFocus");
+      inAnswer = false;
+      const bytes = new TextEncoder().encode('{"page":true}');
+      answer = player.wasm.nsh_alloc(bytes.length);
+      new Uint8Array(player.wasm.memory.buffer, answer, bytes.length).set(bytes);
+      return bytes.length;
+    };
+    player.wasm.nsh_test_answer_ptr = () => answer;
+    player.wasm.nsh_event = () => {
+      reached.push(inAnswer ? "inside the answer" : "after the answer");
+      return -1;
+    };
+    player.views = new Map();
+    const step = { query: { query: "bounds", id: 3 } };
+    assert.deepEqual(player.testStep(step), { outcome: "done", value: null });
+    assert.deepEqual(reached, ["after the answer"]);
+    // An engine that trapped takes no step: the step fails, it is not left
+    // unanswered.
+    player.trapped = true;
+    assert.match(player.testStep(step).message, /trapped/);
+  } finally {
+    clearTimeout(pump);
+  }
+});
+
 test("the overlay keeps the first panic, whichever entry the next one comes from", () => {
   const { player } = fakePlayer();
   const shown = [];

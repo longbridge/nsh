@@ -608,6 +608,23 @@ fn steps_on_a_manual_clock_return_once_the_app_is_idle() {
     assert_eq!(results.len(), 5);
 }
 
+/// The file `nsh test` runs on the web too (`.github/workflows/rust-app.yml`):
+/// there the wait's clock step runs the engine on the page.
+#[test]
+fn a_navigation_that_lands_while_a_wait_moves_the_clock_reaches_the_wait() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/clock-navigation");
+    // The app's stack is `nsh/base`'s.
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: nsh_testing::compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
 #[test]
 fn the_page_s_host_answers_the_apps_tests_open() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/host");
