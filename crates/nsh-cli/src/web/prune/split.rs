@@ -1254,6 +1254,53 @@ mod tests {
         );
     }
 
+    /// Browser `<WebView>`s render as `<iframe>`s and never report or stage
+    /// native web view downloads, so the published web runtime leaves out the
+    /// download coordinator, file staging layer, and shutdown cleanup.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn published_page_leaves_out_webview_downloads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable browser runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        assert!(
+            module
+                .exports
+                .iter()
+                .any(|e| e.name == "nsh_browser_initialize")
+        );
+        let roots = module
+            .exports
+            .iter()
+            .filter(|e| e.kind == super::ExternalKind::Func && !crate::web::is_gate(e.name))
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(roots, Vec::new()).unwrap();
+        let matchers = [
+            "7webview9downloads11coordinator",
+            "7webview9downloads5files",
+            "7webview9downloads8shutdown",
+            "7webview9downloads11parse_offer",
+            "7webview9downloads9parse_end",
+            "7webview9downloads21automatic_destination",
+        ];
+        for needle in matchers {
+            let leaked: Vec<&str> = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| live.funcs[func as usize] && name.contains(needle))
+                .map(|&(_, name)| name)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "published page still reaches `{needle}`: {leaked:?}"
+            );
+        }
+    }
+
     /// Splits the checkout's linkable runtime (built by `nsh package`) and
     /// prints the sizes: `cargo test -p nsh-cli split_the_runtime -- --ignored --nocapture`.
     #[test]
