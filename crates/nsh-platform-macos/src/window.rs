@@ -57,9 +57,10 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel,
     NSProgressIndicator, NSProgressIndicatorStyle, NSRequestUserAttentionType, NSResponder,
-    NSScreen, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSRunningApplication, NSScreen, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -1116,11 +1117,19 @@ fn non_activating(kind: WindowKind, activate: bool) -> bool {
 /// activation as `focus()` does: the popup did not bring the app front,
 /// and macOS may turn a mere request down.
 fn keyboard_in_inactive_panel(app: &NSApplication) -> bool {
-    !app.isActive()
+    !in_front(app)
         && app.keyWindow().is_some_and(|w| {
             w.styleMask()
                 .contains(NSWindowStyleMask::NonactivatingPanel)
         })
+}
+
+/// Whether the app is the one in front. `NSApp.isActive` alone does not
+/// say: while a non-activating panel of the app is key, AppKit reports the
+/// app active though another app stays frontmost (its menu bar, its full
+/// screen space).
+fn in_front(app: &NSApplication) -> bool {
+    app.isActive() && NSRunningApplication::currentApplication().isActive()
 }
 
 /// The AppKit level of `level`.
@@ -1458,7 +1467,7 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
             .styleMask()
             .contains(NSWindowStyleMask::NonactivatingPanel);
     let take = focus || (activates && keyboard_in_inactive_panel(&app));
-    activation(app.isActive(), in_background(surface.mtm), activates, take).apply(&app);
+    activation(in_front(&app), in_background(surface.mtm), activates, take).apply(&app);
     if key && can_become_key {
         if direct {
             window.deminiaturize(None);
