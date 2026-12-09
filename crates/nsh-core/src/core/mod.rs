@@ -13595,11 +13595,18 @@ impl<M: TextEngine> Core<M> {
                 self.measure_cache.record_prepared(layout);
                 continue;
             }
+            // Equal as `SharedPrepared` matches them: colors aside when the
+            // engine draws them from the text.
             let same = first.get(&cx.layout_hash).filter(|&&i| {
                 let (_, text, alignments, options) = &texts[i];
-                (Arc::ptr_eq(text, &cx.text) || **text == *cx.text)
-                    && *alignments == cx.alignments
+                *alignments == cx.alignments
                     && *options == cx.options
+                    && (Arc::ptr_eq(text, &cx.text)
+                        || if colors_from_text {
+                            text.same_but_colors(&cx.text)
+                        } else {
+                            **text == *cx.text
+                        })
             });
             let i = match same {
                 Some(&i) => i,

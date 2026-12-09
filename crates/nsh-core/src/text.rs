@@ -1539,7 +1539,8 @@ where
     E::Prepared: Send,
 {
     let prepare = |r: &PrepareRequest<'_>| engine.prepare_with(r.text, r.alignments, r.options);
-    let threads = threads.clamp(1, texts.len().div_ceil(PREPARE_CHUNK).max(1));
+    // Whole runs only: each thread's run is at least `PREPARE_CHUNK` long.
+    let threads = threads.clamp(1, (texts.len() / PREPARE_CHUNK).max(1));
     if threads == 1 {
         return texts.iter().map(prepare).collect();
     }
