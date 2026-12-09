@@ -261,6 +261,7 @@ export function createBrowserHost(player) {
         dom.setHot(hot);
         const env = createEnvironment(reactive, call, dom);
         dom.setPlatform(env.api.platform);
+        dom.setReduceMotion(env.api.reduceMotion);
         const gestures = createGestures(call, values, reactive, dom, active, requestPump);
         dom.setTouches(gestures);
         dom.rt.setup = env.setup;
@@ -317,7 +318,7 @@ export function createBrowserHost(player) {
         const nsh = modules.exports.get("nsh") ?? {};
         const canvas = createCanvas(call, reactive, dom, active, requestPump, (op, receiver, args) => modules.request(op, receiver, args));
         Object.assign(nsh, animation.api, canvas, { PanResponder: gestures.PanResponder });
-        Object.assign(nsh, reactive, env.api, { List: lists.render, mount: dom.mount, resource: createResource(call, reactive, active, requestPump), keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
+        Object.assign(nsh, reactive, env.api, { List: lists.render, Presence: dom.Presence, mount: dom.mount, resource: createResource(call, reactive, active, requestPump), keymap: createKeymap(call, reactive, dom, env.api.platform, requestPump, hot) });
         host = createHost(call, reactive, dom, env, active, nsh.host);
         nsh.host = host.host;
         configureAPIs(nsh, modules, dom, active, env, {

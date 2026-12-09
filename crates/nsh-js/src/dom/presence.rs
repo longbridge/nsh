@@ -111,6 +111,7 @@ pub(super) fn free_all(
         // roots of `when`'s children go with the graph).
         unsafe { qjs::JS_FreeValue(raw, state.version) };
         if let Some((_, value)) = state.content {
+            // SAFETY: a value the renderer owned, as above.
             unsafe { qjs::JS_FreeValue(raw, value) };
         }
     }
@@ -300,10 +301,13 @@ fn run(
     }
     let out_of_flow = truthy(cx, props, c"outOfFlow")?;
     // What it renders now (owned).
+    // `when` falsy: its children leave, and their root goes once none shows.
+    let mut hidden = false;
     let value = if has(cx, props, c"when") {
         if truthy(cx, props, c"when")? {
             content(cx, key, owner, props)?
         } else {
+            hidden = true;
             UNDEFINED
         }
     } else {
@@ -416,6 +420,11 @@ fn run(
         shown
     };
     free_values(cx, dropped);
+    // `when` falsy and nothing left to show (the last exit ended, which
+    // runs this memo again, or the children went at once): their root goes.
+    if hidden {
+        release_content(cx, key);
+    }
     for (id, phase) in phases {
         dom(cx).push(
             cx,
@@ -653,7 +662,6 @@ unsafe extern "C" fn settle(
         );
         // SAFETY: owned.
         unsafe { qjs::JS_FreeValue(cx, node) };
-        release_content(cx, key);
     }
     if let Some((signal, n)) = version {
         reactive::set_signal(cx, signal, num(n));
@@ -663,8 +671,9 @@ unsafe extern "C" fn settle(
     reactive::finish_value(cx, UNDEFINED)
 }
 
-/// `when`'s children rendered, all of them gone and `when` falsy: their
-/// root goes, and `when` turning truthy again renders them anew.
+/// `when`'s children rendered, all of them gone and `when` falsy (the
+/// caller's): their root goes, and `when` turning truthy again renders
+/// them anew.
 fn release_content(cx: *mut JsContext, key: u32) {
     let content = {
         let mut presences = dom(cx).presences.borrow_mut();

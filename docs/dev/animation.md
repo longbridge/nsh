@@ -201,7 +201,9 @@ ends, and a run of the memo without it removes it. Its children are read in a me
 running again when an exit ends makes nothing again. Without `when` a child is a node: one its children drop (an
 `If`'s branch, an `Each`'s row) leaves, and the same node coming back (a row `Each` keeps) is taken back. With
 `when` the children render once under a root of their own while they show or leave, so `when` turning truthy again
-on their way out takes the same nodes, with their state, back; the root goes once they all left with `when` falsy.
+on their way out takes the same nodes, with their state, back; the root goes once none shows with `when` falsy (the
+memo's run after the last exit, or at once when they went at once under reduced motion), never while `when` is
+truthy.
 
 Each child's phase reaches the core as `Prop::Presence(PresencePhase)`: `Starting` shows `data-starting-style`,
 `Ending` and `EndingOutOfFlow` show `data-ending-style`, beside the `data-*` attributes a component projects
@@ -217,6 +219,11 @@ frame it was last laid out at, in its parent's padding box (`Rare::out_of_flow`,
 siblings take its room in the same commit while it stays where it was. A phase back to `Present` restores its own
 layout. Under reduced motion, and for raw text, children come and go at once. Presence does not hold the focus or
 take presses away from a leaving child.
+
+The browser runtime, where app code runs on the browser's own engine, has its own copy in `web/browser/dom.js`
+(`presence`, exported as `nsh`'s `Presence` by `runtime.js`; `bootstrap.js` is generated from it): the same
+diff and generations, its phases sent through op 316 (`browser/dom.rs`, which sends nothing for raw text and says
+so) and its wait through `ref.measure`'s op 315 with `"transitionTime"`. Change both together.
 
 ## Pointer-driven motion follows the pointer
 

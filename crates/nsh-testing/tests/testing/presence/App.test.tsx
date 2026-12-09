@@ -65,3 +65,12 @@ test("with less motion, children go at once", async () => {
   await app.press("Toggle");
   expect(app.shows("banner pressed 0")).toBe(false);
 });
+
+test("with less motion, children shown again are made anew", async () => {
+  const app = await open("./App.tsx", { clock: {}, reducedMotion: true });
+  await app.press("banner pressed 0");
+  expect(app.shows("banner pressed 1")).toBe(true);
+  await app.press("Toggle");
+  await app.press("Toggle");
+  expect(app.shows("banner pressed 0")).toBe(true);
+});

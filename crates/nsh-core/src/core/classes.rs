@@ -316,9 +316,6 @@ impl GroupChange<'_> {
     }
 }
 
-/// The [`state`] bits an element is in by its accessibility state `s`:
-/// selected, checked (true), indeterminate (checked mixed), expanded,
-/// pressed (true: a toggle button that is on), busy and invalid.
 /// `data` (sorted `data-*` names) with the attribute of presence phase
 /// `phase` in place of another phase's: what a node shows of a component's
 /// projected attributes and its `<Presence>` phase together.
@@ -337,6 +334,9 @@ fn with_presence(data: &[&'static str], phase: crate::PresencePhase) -> Box<[&'s
     out.into_boxed_slice()
 }
 
+/// The [`state`] bits an element is in by its accessibility state `s`:
+/// selected, checked (true), indeterminate (checked mixed), expanded,
+/// pressed (true: a toggle button that is on), busy and invalid.
 pub(super) fn accessibility_states(s: &crate::AccessibilityState) -> u16 {
     use crate::Checked;
     let mut states = 0;

@@ -435,6 +435,8 @@ impl Dom {
                 // `ref.measureScrollPosition()` names what it measures.
                 let command = match args.index(1)?.index(0)?.as_string().as_deref() {
                     Some("scrollPosition") => nsh_core::Command::MeasureScrollPosition { call },
+                    // `<Presence>` waiting for a child's exit (`dom.js`).
+                    Some("transitionTime") => nsh_core::Command::TransitionTime { call },
                     _ => nsh_core::Command::Measure { call },
                 };
                 self.bindings
@@ -442,6 +444,30 @@ impl Dom {
                     .borrow_mut()
                     .push(Op::Command { id, command });
                 Ok(Value(0))
+            }
+            // A `<Presence>` child's phase (`dom.js`: 0 present, 1 starting,
+            // 2 ending, 3 ending out of flow); false, sending nothing, for
+            // raw text or a released node, which come and go at once.
+            316 => {
+                use nsh_core::PresencePhase as P;
+                let id = Self::id(&args.index(0)?)?;
+                let phase = match args.index(1)?.as_number().unwrap_or(0.0) as u32 {
+                    1 => P::Starting,
+                    2 => P::Ending,
+                    3 => P::EndingOutOfFlow,
+                    _ => P::Present,
+                };
+                let element = Self::slot(id)
+                    .and_then(|slot| self.nodes.borrow().get(slot).map(|n| n.text.is_none()))
+                    .unwrap_or(false);
+                if !element {
+                    return Ok(Value(2));
+                }
+                self.bindings.ops.borrow_mut().push(Op::SetProp {
+                    id,
+                    prop: nsh_core::Prop::Presence(phase),
+                });
+                Ok(Value(3))
             }
             313 => {
                 let ancestor = args.index(0)?.as_number().unwrap_or(0.0) as u32;
