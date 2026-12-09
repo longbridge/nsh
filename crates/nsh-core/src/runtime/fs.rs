@@ -622,7 +622,7 @@ type Grant = VirtualGrant;
 /// by its text (`.` and `..` resolved as written) and the roots' resolved
 /// forms. Operations on links (`lstat`, `readlink`, `exists`, `unlink`,
 /// `rename`, `rmdir`) then act on the last component itself.
-fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
+pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsError> {
     let access = &sys.access;
     let roots = if write {
         &access.declared.fs.write

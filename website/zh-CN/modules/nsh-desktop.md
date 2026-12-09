@@ -607,6 +607,34 @@ Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应�
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
 
+### 本地文件
+
+`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`pickSavePath(options)` 显示系统的保存对话框，返回用户选择的绝对路径，取消时为 `null`。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path` 和 `pick_save_path`。
+
+```tsx
+import { openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { writeFile } from "fs/promises";
+
+const path = await pickSavePath({
+  fileName: "Report.md",
+  filters: [{ name: "Markdown", extensions: ["md"] }],
+});
+if (path) {
+  await writeFile(path, markdown);
+  await revealPath(path);
+}
+```
+
+`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、粘贴、拖入的文件，否则以 `ERR_ACCESS_DENIED` 拒绝。`pickSavePath` 需要 `"picker": true`。保存对话框不会创建文件，用 `fs/promises` 写入仍需 `capabilities.fs.write` 覆盖该路径。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+
+| `pickSavePath` 选项 | 说明 |
+| --- | --- |
+| `fileName` | 建议的文件名（`"Untitled.md"`）。 |
+| `filters` | 文件可用的类型分组 `{ name, extensions }`，默认选第一个。 |
+| `title` | 对话框标题。 |
+| `buttonLabel` | 确认按钮的文字（`"Export"`）。 |
+| `directory` | 对话框打开时所在的绝对路径文件夹。 |
+
 ### 单实例
 
 桌面应用通常只运行一份：再次打开时把正在运行的应用带到前台。应用在 nsh.json 中写 `"singleInstance": true` 开启。
