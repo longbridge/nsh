@@ -59585,6 +59585,222 @@ fn words_context(text: &str, max_lines: u32) -> TextContext<String> {
     }))
 }
 
+/// Words of eight points a character that wrap at spaces, and a word
+/// wider than the line broken between its characters, as the platform
+/// engines break it (CoreText, `StaticLayout`, DirectWrite, Pango, the web
+/// engine's lines).
+struct BreaksWordsEngine;
+
+impl TextEngine for BreaksWordsEngine {
+    type Prepared = String;
+
+    fn prepare(&self, text: &AttributedText) -> String {
+        text.text.clone()
+    }
+
+    fn measure(&self, text: &String, max_width: Option<Points>) -> Size<Points> {
+        // The characters a line holds, one at least.
+        let fit = max_width.map_or(f32::INFINITY, |m| (m.0 / 8.0).floor().max(1.0));
+        let (mut line, mut widest, mut lines) = (0.0f32, 0.0f32, 1.0f32);
+        for word in text.split(' ') {
+            let mut chars = word.chars().count() as f32;
+            if line > 0.0 && line + 1.0 + chars <= fit {
+                line += 1.0 + chars;
+                continue;
+            }
+            if line > 0.0 {
+                widest = widest.max(line);
+                lines += 1.0;
+            }
+            while chars > fit {
+                widest = widest.max(fit);
+                lines += 1.0;
+                chars -= fit;
+            }
+            line = chars;
+        }
+        size_pt(widest.max(line) * 8.0, lines * 16.0)
+    }
+
+    fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+/// A text `style`d in a view that has no size of its own (only an
+/// absolutely positioned child), as #5252 shows it: the room the text is
+/// measured in is the zero width of that view less the text's inset.
+fn text_in_empty_view(words: &str, style: &[(&str, StyleValue<'_>)]) -> Size<Points> {
+    let mut c = Core::new(BreaksWordsEngine, size_pt(320.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: words.into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            style_op(
+                2,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("left", StyleValue::Number(0.0)),
+                ],
+            ),
+            style_op(3, style),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    frame_of(&batch, 3).expect("frame").size
+}
+
+/// A text whose box takes its width from its content is no narrower than
+/// its longest word, as CSS's fit-content: in less room than that, from
+/// none to a few points, its words stay whole (#5252).
+#[test]
+fn a_text_sized_by_its_content_keeps_its_longest_word() {
+    let inset = |left: f32| {
+        [
+            ("position", StyleValue::Str("absolute")),
+            ("top", StyleValue::Number(24.0)),
+            ("left", StyleValue::Number(left)),
+        ]
+    };
+    for left in [48.0, -1.0, -8.0, -20.0] {
+        // In 0, 1, 8 and 20 points of room.
+        assert_eq!(
+            text_in_empty_view("event", &inset(left)),
+            size_pt(40.0, 16.0),
+            "left {left}"
+        );
+        assert_eq!(
+            text_in_empty_view("hello world", &inset(left)),
+            size_pt(40.0, 32.0),
+            "left {left}"
+        );
+    }
+    // Room for a word: the lines break at it as before.
+    assert_eq!(
+        text_in_empty_view("hello world", &inset(-60.0)),
+        size_pt(40.0, 32.0)
+    );
+    // Room for all of it: one line.
+    assert_eq!(
+        text_in_empty_view("hello world", &inset(-200.0)),
+        size_pt(88.0, 16.0)
+    );
+}
+
+/// A box given a width narrower than a word keeps it, and the word breaks
+/// between characters in it; so does a maximum width narrower than the
+/// word, which the text's box takes.
+#[test]
+fn a_text_given_a_width_breaks_a_longer_word_in_it() {
+    let abs = |key: &'static str, width: f32| {
+        [
+            ("position", StyleValue::Str("absolute")),
+            ("left", StyleValue::Number(48.0)),
+            (key, StyleValue::Number(width)),
+        ]
+    };
+    // Two characters a line: "ev", "en", "t".
+    assert_eq!(
+        text_in_empty_view("event", &abs("width", 16.0)),
+        size_pt(16.0, 48.0)
+    );
+    assert_eq!(
+        text_in_empty_view("event", &abs("maxWidth", 16.0)),
+        size_pt(16.0, 48.0)
+    );
+    // A maximum width wider than the word does not widen it.
+    assert_eq!(
+        text_in_empty_view("event", &abs("maxWidth", 100.0)),
+        size_pt(40.0, 16.0)
+    );
+}
+
+/// `text` in one run of the default style.
+fn styled_words(text: &str) -> TextContext<String> {
+    let mut styled = AttributedText::default();
+    styled.push(text, ResolvedTextStyle::default());
+    TextContext::new(Arc::new(styled))
+}
+
+/// The longest word is only measured for a text that does not fit its
+/// room unbroken, and once per content.
+#[test]
+fn a_fitting_text_measures_no_word_of_its_own() {
+    let engine = WordsEngine::default();
+    let mut cache = MeasureCache::default();
+    let mut cx = styled_words("hello world");
+    assert_eq!(
+        fit_content_width(&engine, &mut cache, &mut cx, 200.0, None),
+        None
+    );
+    assert_eq!(engine.measures.get(), 1);
+    assert_eq!(cx.min_content, None);
+    // 88 points do not fit in 30: the words (40 each) are measured.
+    assert_eq!(
+        fit_content_width(&engine, &mut cache, &mut cx, 30.0, None),
+        Some(40.0)
+    );
+    assert_eq!(cx.min_content, Some(Points(40.0)));
+    let measures = engine.measures.get();
+    assert_eq!(
+        fit_content_width(&engine, &mut cache, &mut cx, 50.0, None),
+        Some(50.0)
+    );
+    assert_eq!(
+        fit_content_width(&engine, &mut cache, &mut cx, 10.0, Some(24.0)),
+        Some(24.0)
+    );
+    assert_eq!(engine.measures.get(), measures, "known from then on");
+}
+
+/// A paragraph's first line starts `textIndent` in: its first word needs
+/// that much more room to stay whole.
+#[test]
+fn the_longest_word_counts_a_paragraphs_indent() {
+    let engine = WordsEngine::default();
+    let mut cache = MeasureCache::default();
+    // "event" 40 + 16, "aa" 16, "bbbbbbb" 56 + 16 after the line break.
+    let mut cx = styled_words("event aa\nbbbbbbb");
+    cx.options = crate::TextOptions::default().indent(Points(16.0));
+    assert_eq!(
+        min_content_width(&engine, &mut cache, &mut cx),
+        Points(72.0)
+    );
+    let mut cx = styled_words("event aa bbbbbbb");
+    cx.options = crate::TextOptions::default().indent(Points(16.0));
+    assert_eq!(
+        min_content_width(&engine, &mut cache, &mut cx),
+        Points(56.0)
+    );
+}
+
 /// Narrowed or widened by any steps, a text measures what it measures on
 /// its own at each width, with or without typesetting.
 #[test]

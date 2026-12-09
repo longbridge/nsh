@@ -15763,6 +15763,9 @@ fn min_content_width<M: TextEngine>(
             .map(|word| estimate_line(&cx.text, word))
             .fold(Points::ZERO, Points::max);
     }
+    // `textIndent` moves a paragraph's first line in: its first word needs
+    // that much more room to stay whole.
+    let indent = cx.options.indent.unwrap_or(Points::ZERO);
     let text = &cx.text;
     let mut offsets = Vec::with_capacity(text.text.chars().count() + 1);
     let mut utf16 = 0u32;
@@ -15779,7 +15782,8 @@ fn min_content_width<M: TextEngine>(
     };
     let mut start = 0usize;
     let mut width = Points::ZERO;
-    for (end, _) in unicode_linebreak::linebreaks(&text.text) {
+    let mut starts_paragraph = true;
+    for (end, opportunity) in unicode_linebreak::linebreaks(&text.text) {
         let word = text.text[start..end].trim_end_matches([' ', '\t', '\n', '\r', '\u{000c}']);
         let from = offsets[offsets
             .binary_search_by_key(&start, |&(_, byte)| byte)
@@ -15813,8 +15817,14 @@ fn min_content_width<M: TextEngine>(
                 cache.insert(hash, None, measured);
                 measured
             });
-            width = width.max(measured.width);
+            let lead = if starts_paragraph {
+                indent
+            } else {
+                Points::ZERO
+            };
+            width = width.max(measured.width + lead);
         }
+        starts_paragraph = opportunity == unicode_linebreak::BreakOpportunity::Mandatory;
         start = end;
     }
     cx.min_content = Some(width);
@@ -15944,6 +15954,26 @@ fn measure_leaf_size<M: TextEngine>(
         }
         _ => None,
     };
+    // A wrapping text sized by its content is no narrower than its longest
+    // word ([`fit_content_width`]), but its box is no wider than its
+    // maximum width: Taffy clamps what is measured to it, and the text
+    // breaks within that width.
+    let text_max_width = match &cx {
+        Some(LeafContext::Text(cx)) if cx.field.is_none() && !cx.text.no_wrap => {
+            let parent = input.parent_size;
+            let max: Option<f32> = style.max_size.width.maybe_resolve(parent.width, |_, _| 0.0);
+            max.map(|max| {
+                let inset = (style.padding.resolve_or_zero(parent.width, |_, _| 0.0)
+                    + style.border.resolve_or_zero(parent.width, |_, _| 0.0))
+                .horizontal_axis_sum();
+                match style.box_sizing {
+                    taffy::BoxSizing::BorderBox => (max - inset).max(0.0),
+                    taffy::BoxSizing::ContentBox => max,
+                }
+            })
+        }
+        _ => None,
+    };
     // Taffy hands a size it asks for (`RunMode::ComputeSize`) the known
     // sizes of the border box, as a stretched item's width is, and the
     // available space of the content box. What is measured fits the
@@ -16017,7 +16047,11 @@ fn measure_leaf_size<M: TextEngine>(
             if let Some(LeafContext::Image(Some(natural))) = cx {
                 return image_size(*natural, known.width, known.height, &image_limits);
             }
-            measure_content(engine, cache, cx, known, available, input_max_height)
+            let max = taffy::Size {
+                width: text_max_width,
+                height: input_max_height,
+            };
+            measure_content(engine, cache, cx, known, available, max)
         },
     );
     // An image is drawn inside its box whatever its fit (CSS's replaced
@@ -16043,7 +16077,7 @@ fn measure_content<M: TextEngine>(
     cx: Option<&mut LeafContext<M::Prepared>>,
     known: taffy::Size<Option<f32>>,
     available: taffy::Size<AvailableSpace>,
-    input_max_height: Option<f32>,
+    max: taffy::Size<Option<f32>>,
 ) -> taffy::Size<f32> {
     match cx {
         Some(LeafContext::Text(cx)) => {
@@ -16056,18 +16090,18 @@ fn measure_content<M: TextEngine>(
                 size
             });
             let field_width = field.map(|size| size.width.0);
-            let max_width = if cx.text.no_wrap {
-                None
-            } else {
-                known.width.or(match (available.width, field_width) {
-                    (AvailableSpace::Definite(w), Some(field)) => Some(field.min(w)),
-                    (AvailableSpace::Definite(w), None) => Some(w),
-                    (_, Some(field)) => Some(field),
-                    (AvailableSpace::MinContent, None) => {
-                        Some(min_content_width(engine, cache, cx).0)
-                    }
-                    (AvailableSpace::MaxContent, None) => None,
-                })
+            let max_width = match (known.width, available.width, field_width) {
+                _ if cx.text.no_wrap => None,
+                (Some(known), _, _) => Some(known),
+                (None, AvailableSpace::Definite(w), Some(field)) => Some(field.min(w)),
+                (None, AvailableSpace::Definite(w), None) => {
+                    fit_content_width(engine, cache, cx, w, max.width)
+                }
+                (None, _, Some(field)) => Some(field),
+                (None, AvailableSpace::MinContent, None) => {
+                    Some(min_content_width(engine, cache, cx).0)
+                }
+                (None, AvailableSpace::MaxContent, None) => None,
             };
             let width = known.width.or(field_width.and(max_width));
             // A single-line input uses the field sample's width. When its font
@@ -16085,7 +16119,7 @@ fn measure_content<M: TextEngine>(
             };
             taffy::Size {
                 width: width.unwrap_or(measured.width.0),
-                height: known.height.unwrap_or(match input_max_height {
+                height: known.height.unwrap_or(match max.height {
                     Some(max) => measured.height.0.min(max),
                     None => measured.height.0,
                 }),
@@ -16100,6 +16134,56 @@ fn measure_content<M: TextEngine>(
         },
         _ => taffy::Size::ZERO,
     }
+}
+
+/// The width a wrapping text whose box takes its width from its content
+/// (an absolutely positioned label, an item aligned to the start of a
+/// column) breaks its lines in, given `available` points of room: CSS's
+/// fit-content, `min(max(min-content, available), max-content)`, as Taffy
+/// expects of a measure. Its words stay whole in less room than its
+/// longest one ([`min_content_width`]): the text is then as wide as that
+/// word, unless its box's maximum width (`limit`) is narrower still, a
+/// width it was given and breaks its words in, as a box given a width
+/// does. `None` when the whole text fits in `available` on the lines it
+/// has with no limit, which it is then measured with.
+///
+/// A box given its width (a size, a stretched or flexed item) keeps it,
+/// and the platform breaks a word wider than it between characters.
+fn fit_content_width<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    cx: &mut TextContext<M::Prepared>,
+    available: f32,
+    limit: Option<f32>,
+) -> Option<f32> {
+    // A terminal gives each text the Cells it has room for and keeps a
+    // row's texts at their longest words itself (`terminal_layout`): a
+    // text wider than its room would run off the grid.
+    if cache.on_grid() {
+        return Some(available);
+    }
+    let longest = match cx.min_content {
+        Some(longest) => longest,
+        None => {
+            // Most labels fit unbroken, measured once with no limit, and
+            // their longest word is not needed. Either way gives the same
+            // size: a text that fits has its words fit too. A text far
+            // longer than its room (a paragraph, streamed) would only be
+            // typeset once more whole: its words, measured on their own
+            // and kept by the measure cache, are looked up instead.
+            if estimate_line(&cx.text, &cx.text.text).0 <= 2.0 * available {
+                let unbroken = measure_text(engine, cache, cx, None);
+                if unbroken.width.0 <= available {
+                    return None;
+                }
+            }
+            min_content_width(engine, cache, cx)
+        }
+    };
+    // Rounded up as a measured width is: in exactly its natural width, a
+    // word measured in its line could come out a hair wider and break.
+    let longest = ceil_to_pixel(longest, cache.pixel_ratio()).0;
+    Some(available.max(limit.map_or(longest, |limit| longest.min(limit))))
 }
 
 fn measure_text<M: TextEngine>(
