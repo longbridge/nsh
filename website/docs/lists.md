@@ -138,7 +138,7 @@ list(move || posts.with(Vec::len), move |at| {
 .flex_1()
 ```
 
-**Branch on the kind of a row inside the row.** When rows come in kinds (a chat's messages, notes and cards), a cell reused for an item of another kind must change its view. Branch on a `computed` of the kind: the branch is made again only when the kind changes, and an item of the same kind updates in place, because the branch reads the item where it uses it.
+**Branch on the kind of a row inside the row.** When rows come in kinds (a chat's messages, notes and cards), a cell reused for an item of another kind must change its view. Branch on a `computed` of the kind in TSX, or with `when` in Rust: the branch is made again only when the kind changes, and an item of the same kind updates in place, because the branch reads the item where it uses it.
 
 ```tsx tabs
 // Wrong: the view is chosen once; after scrolling, a card can show as a message.
@@ -153,15 +153,15 @@ list(move || posts.with(Vec::len), move |at| {
 ```
 
 ```rust tabs
-// Made again when the kind changes, kept for items of the same kind.
+// `when` makes a branch again only when its condition flips: when the kind
+// changes, not for items of the same kind.
 list(move || lines.with(Vec::len), move |at| {
-    let kind = computed(move || lines.with(|l| l.get(at.index()).map(|l| l.kind)));
-    when(move || kind.get() == Some(Kind::Card), move || card_line(lines, at))
-        .otherwise(move || message_line(lines, at))
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
 })
 ```
 
-Reading `line().kind` in the branch without `computed` also shows the right view, but makes the branch again for every new item, even of the same kind, which costs while scrolling. The first screen looks right in every version; the wrong one shows only once cells are reused, after a scroll.
+In TSX, a ternary that reads `line().kind` without `computed` also shows the right view, but makes the branch again for every new item, even of the same kind, which costs while scrolling. Written any of these ways, the first screen looks right; the wrong view shows only once cells are reused, after a scroll.
 
 Rows can have different heights. Until a row has been measured, the list assumes the estimated item size (default 50 points); pass a value close to your typical row so the scroll indicator and jumps to far items are accurate from the start.
 

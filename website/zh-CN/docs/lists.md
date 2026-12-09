@@ -138,7 +138,7 @@ list(move || posts.with(Vec::len), move |at| {
 .flex_1()
 ```
 
-**在行内按行的类型分支。** 行有多种类型时（聊天里的消息、备注和卡片），被复用给另一种类型条目的单元格必须换掉它的视图。对类型的 `computed` 分支：只有类型变了才重新创建分支；同类型的新条目原地更新，因为分支在用到的地方读取条目。
+**在行内按行的类型分支。** 行有多种类型时（聊天里的消息、备注和卡片），被复用给另一种类型条目的单元格必须换掉它的视图。在 TSX 中对类型的 `computed` 分支，在 Rust 中用 `when`：只有类型变了才重新创建分支；同类型的新条目原地更新，因为分支在用到的地方读取条目。
 
 ```tsx tabs
 // 错误：视图只选一次；滚动后，卡片可能显示成消息。
@@ -153,15 +153,14 @@ list(move || posts.with(Vec::len), move |at| {
 ```
 
 ```rust tabs
-// 类型变了才重新创建，同类型的条目保留原视图。
+// `when` 只在条件翻转时重新创建分支：类型变了才重新创建，同类型的条目保留原视图。
 list(move || lines.with(Vec::len), move |at| {
-    let kind = computed(move || lines.with(|l| l.get(at.index()).map(|l| l.kind)));
-    when(move || kind.get() == Some(Kind::Card), move || card_line(lines, at))
-        .otherwise(move || message_line(lines, at))
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
 })
 ```
 
-不用 `computed`、在分支里直接读 `line().kind` 也能显示正确的视图，但每来一个新条目都会重新创建分支，即使类型相同，滚动时有额外开销。每种写法的首屏都是对的；错误只在单元格被复用后、也就是滚动之后才出现。
+在 TSX 中，不用 `computed`、在三元表达式里直接读 `line().kind` 也能显示正确的视图，但每来一个新条目都会重新创建分支，即使类型相同，滚动时有额外开销。无论哪种写法，首屏都是对的；错误只在单元格被复用后、也就是滚动之后才出现。
 
 各行可以高度不同。在测量之前，列表假定行高为预估尺寸（默认 50 点）；传入接近典型行高的值，滚动条和跳转到远处条目从一开始就会比较准确。
 

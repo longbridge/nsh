@@ -52,6 +52,7 @@ test('the upgrade guide keeps a note\'s Breaking Changes and upgrading sections,
     ['## Breaking Changes', '- `Screen` is `NavPage`.', '### Rust', '```md', '## Not a heading', '```', '', '## Upgrading from 0.9', 'Run `nsh upgrade`.'].join('\n'),
   );
   expect(upgradeSections('## Fixes\n- One.')).toBe('');
+  expect(upgradeSections('# NSH 2.0: migrating made easy\n## No breaking changes\n- None.')).toBe('');
 });
 
 test('the upgrade guide lists stable releases that break something, newest first', () => {

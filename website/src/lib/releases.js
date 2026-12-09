@@ -1,5 +1,5 @@
-// The release notes page's data: the newest GitHub releases, read when the
-// site is built. `scripts/versions.js` also digests them, so an edited note
+// The data of the release notes and upgrade guide pages: the GitHub
+// releases, read when the site is built. `scripts/versions.js` also digests them, so an edited note
 // rebuilds the root.
 import { createHash } from 'node:crypto';
 
@@ -15,23 +15,32 @@ export function latestReleases(items) {
 }
 
 /**
- * The newest releases from GitHub. A build that publishes the site sets
+ * Every release on GitHub, newest first by the API, fetched once per build
+ * for all the pages that show them. A build that publishes the site sets
  * `NSH_REQUIRE_RELEASES`: it fails here instead of publishing an empty page.
  */
+let allReleases;
+export function fetchAllReleases() {
+  allReleases ??= (async () => {
+    const headers = { Accept: 'application/vnd.github+json' };
+    if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    try {
+      const response = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=100`, { headers });
+      const items = await response.json();
+      if (!response.ok || !Array.isArray(items)) throw new Error(`GitHub API returned ${response.status}`);
+      return items;
+    } catch (error) {
+      if (process.env.NSH_REQUIRE_RELEASES) throw error;
+      console.warn(`[releases] ${error}`);
+      return [];
+    }
+  })();
+  return allReleases;
+}
+
+/** The newest releases from GitHub, as the release notes page lists them. */
 export async function fetchReleases() {
-  const headers = { Accept: 'application/vnd.github+json' };
-  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  try {
-    // A page wider than the limit, so drafts cannot push out published releases.
-    const response = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=${MAX_RELEASES + 10}`, { headers });
-    const items = await response.json();
-    if (!response.ok || !Array.isArray(items)) throw new Error(`GitHub API returned ${response.status}`);
-    return latestReleases(items);
-  } catch (error) {
-    if (process.env.NSH_REQUIRE_RELEASES) throw error;
-    console.warn(`[releases] ${error}`);
-    return [];
-  }
+  return latestReleases(await fetchAllReleases());
 }
 
 /** Changes whenever the page's content does. */
@@ -65,10 +74,11 @@ export function scopeHeadings(html, tag) {
 }
 
 // What breaks between versions, from the same notes: a note's "Breaking
-// Changes" and "Upgrading from …" / "Migrating from …" sections. A section
+// Changes" and "Upgrading from …" / "Migrating from …" sections, of every
+// stable release (not only the newest the notes page lists). A section
 // ends at the next heading of its level or above, or where the note's
 // collapsed lists (`<details>`) begin.
-const UPGRADE_HEADING = /breaking|upgrading|migrating/i;
+const UPGRADE_HEADING = /^(breaking changes|upgrading from|migrating from)\b/i;
 
 /** The upgrade sections of one note, joined; empty when it has none. */
 export function upgradeSections(markdown) {
@@ -100,13 +110,13 @@ export function upgradeReleases(items) {
 
 /** The releases as the page shows them: notes rendered like the docs' code. */
 export async function loadReleases({ upgrade = false } = {}) {
-  const fetched = await fetchReleases();
-  const items = upgrade ? upgradeReleases(fetched) : fetched;
+  const all = await fetchAllReleases();
+  const items = upgrade ? upgradeReleases(all) : latestReleases(all);
   if (items.length === 0) return [];
   const { createMarkdownProcessor } = await import('@astrojs/markdown-remark');
   const { shikiConfig } = await import('./markdown.js');
   const processor = await createMarkdownProcessor({ shikiConfig, defaultHighlightLang: 'sh' });
-  const latestStable = items.find((item) => !item.prerelease);
+  const latestStable = latestReleases(all).find((item) => !item.prerelease);
   return Promise.all(
     items.map(async (item) => ({
       tag: item.tag_name,
@@ -114,7 +124,7 @@ export async function loadReleases({ upgrade = false } = {}) {
       date: item.published_at.slice(0, 10),
       url: item.html_url,
       prerelease: item.prerelease,
-      latest: item === latestStable,
+      latest: item.tag_name === latestStable?.tag_name,
       html: scopeHeadings((await processor.render(linkReferences((item.body ?? '').replace(/\r\n/g, '\n')))).code, item.tag_name),
     })),
   );
