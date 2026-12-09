@@ -898,7 +898,8 @@ function moving(t) {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { p, el, full } = scroller();
-  Object.assign(p, { shaderViews: new Set(), call() {}, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+  // A test step calls into the engine as any call does (`call`).
+  Object.assign(p, { shaderViews: new Set(), call(f) { f(this.wasm); }, withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
   Object.assign(p.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
   p.root.getAnimations = () => [];
   const animating = () => p.testStep({ query: { query: 'animating' } }).value;
