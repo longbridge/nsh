@@ -635,6 +635,42 @@ NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
 
+### Local files
+
+`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
+manager (Finder, File Explorer, the desktop's file manager), and `pickSavePath(options)` shows the system's save dialog
+and resolves with the absolute path the user chose, or `null` when they cancelled. They are imported from `nsh/desktop`;
+Rust code awaits `open_path`, `reveal_path` and `pick_save_path` of `nsh_core::prelude`, which they call.
+
+```tsx
+import { openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { writeFile } from "fs/promises";
+
+const path = await pickSavePath({
+  fileName: "Report.md",
+  filters: [{ name: "Markdown", extensions: ["md"] }],
+});
+if (path) {
+  await writeFile(path, markdown);
+  await revealPath(path);
+}
+```
+
+`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a file the user picked, pasted
+or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
+not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
+no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
+the file manager does, so grant `fs.read` only to folders the app means to open from. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android
+and the web.
+
+| Option of `pickSavePath` | Description |
+| --- | --- |
+| `fileName` | The file name suggested (`"Untitled.md"`). |
+| `filters` | `{ name, extensions }` groups the file may have, the first chosen. |
+| `title` | The dialog's title. |
+| `buttonLabel` | The label of the button that confirms (`"Export"`). |
+| `directory` | The absolute folder the dialog starts in. |
+
 ### Single instance
 
 A desktop app usually runs once: opening it again asks the running app to show itself. An app opts in with
