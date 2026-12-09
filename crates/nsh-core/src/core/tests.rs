@@ -43310,7 +43310,11 @@ fn escape_cancels_the_top_overlay_of_the_window_it_is_pressed_in() {
     let both = table(&mut c).expect("Escape bound");
     let in_a = fired(&both, 10).expect("A's Escape");
     let in_b = fired(&both, 30).expect("B's Escape");
-    assert_ne!(in_a, in_b);
+    // Each window's id is derived from it; the main window's is the one
+    // Escape had before windows were told apart.
+    assert_eq!(in_a, overlay::escape_binding(10));
+    assert_eq!(in_b, overlay::escape_binding(30));
+    assert_eq!(overlay::escape_binding(ROOT_ID), overlay::ESCAPE_BINDING);
     // The main window shows no overlay: Escape there is not taken, nor
     // is back (its root's).
     assert_eq!(fired(&both, ROOT_ID), None);

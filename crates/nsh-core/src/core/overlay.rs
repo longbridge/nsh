@@ -138,15 +138,21 @@ pub(super) struct CoreTooltip {
 }
 
 /// The binding id of Escape while an overlay listens to `onCancel`, in the
-/// first window that shows one: above any JS gives and any view's
+/// main window ([`crate::ROOT_ID`]): above any JS gives and any view's
 /// ([`crate::element::keys::FIRST_ID`] counts up). The other windows'
-/// count down from it ([`escape_binding`]).
+/// count down from it by their root's id ([`escape_binding`]).
 pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
 
-/// The binding id of Escape in the window at `index` of
-/// [`Overlays::cancel`].
-pub(super) fn escape_binding(index: usize) -> u32 {
-    ESCAPE_BINDING - index as u32
+/// The binding id of Escape in window `window` (its root node), derived
+/// from the window itself: a key the platform matched in a table since
+/// replaced still names the window it was pressed in. Node ids count up
+/// from [`crate::ROOT_ID`] and stay far below 2^31, and JS's binding ids
+/// are below [`crate::element::keys::FIRST_ID`] (2^31) while the views'
+/// count up from it, so these, counting down from `u32::MAX`, stay apart
+/// from both (`Core::keymap` checks it in debug builds).
+pub(super) fn escape_binding(window: NodeId) -> u32 {
+    debug_assert!(window >= crate::ROOT_ID);
+    ESCAPE_BINDING - (window - crate::ROOT_ID)
 }
 
 /// An overlay's own state.
@@ -268,12 +274,9 @@ pub(super) struct Overlays {
     pub(super) hosts: Vec<(Key, NodeId)>,
     /// The windows (root nodes) showing an overlay that listens to
     /// `onCancel` with no dialog shown above its root view
-    /// ([`Core::under_dialog`]): Escape is bound in each, as the binding
-    /// [`escape_binding`] of its index. A window keeps its index while it
-    /// shows one, so a key the platform matched in a table since replaced
-    /// (another window's overlay came or went) still names the window it
-    /// was pressed in; `None` is a free index.
-    pub(super) cancel: Vec<Option<NodeId>>,
+    /// ([`Core::under_dialog`]), in id order: Escape is bound in each
+    /// ([`escape_binding`]).
+    pub(super) cancel: Vec<NodeId>,
     /// One of those in the main window ([`crate::ROOT_ID`]) hears the back
     /// button too (it is not `OverlayProp::EscapeOnly`): the root listens
     /// to it. Back goes to the main window only: the mobile surfaces have
@@ -1382,7 +1385,9 @@ impl<M: TextEngine> Core<M> {
             let old = std::mem::take(&mut self.overlay_state.hosts);
             self.rewatch(&old, &hosts, watch::HOST);
             self.overlay_state.hosts = hosts;
-            if self.place_escapes(&cancel) {
+            cancel.sort_unstable();
+            if cancel != self.overlay_state.cancel {
+                self.overlay_state.cancel = cancel;
                 // The root's table is made again.
                 self.components.executor.keys.borrow_mut().changed = true;
             }
@@ -2156,38 +2161,13 @@ impl<M: TextEngine> Core<M> {
         let _ = self.release(made.overlay);
     }
 
-    /// Gives each window in `windows` (those showing an overlay listening
-    /// to `onCancel`) an index of [`Overlays::cancel`], keeping the ones
-    /// they had; whether the indexes changed.
-    fn place_escapes(&mut self, windows: &[NodeId]) -> bool {
-        let cancel = &mut self.overlay_state.cancel;
-        let mut changed = false;
-        for slot in cancel.iter_mut() {
-            if slot.is_some_and(|w| !windows.contains(&w)) {
-                *slot = None;
-                changed = true;
-            }
-        }
-        for &window in windows {
-            if cancel.contains(&Some(window)) {
-                continue;
-            }
-            match cancel.iter_mut().find(|slot| slot.is_none()) {
-                Some(slot) => *slot = Some(window),
-                None => cancel.push(Some(window)),
-            }
-            changed = true;
-        }
-        while cancel.last() == Some(&None) {
-            cancel.pop();
-        }
-        changed
-    }
-
-    /// The window whose Escape binding `binding` is ([`escape_binding`]).
+    /// The window whose Escape binding `binding` is ([`escape_binding`]):
+    /// the main window or one of the app's own open now. A window closed
+    /// since the key was matched is none: the id is no binding any more.
     pub(super) fn escape_window(&self, binding: u32) -> Option<NodeId> {
-        let index = ESCAPE_BINDING.checked_sub(binding)? as usize;
-        self.overlay_state.cancel.get(index).copied().flatten()
+        let window = (ESCAPE_BINDING - binding).checked_add(crate::ROOT_ID)?;
+        (window == crate::ROOT_ID || self.window_ids.values().any(|(root, _)| *root == window))
+            .then_some(window)
     }
 
     /// Escape's bindings, one in each window showing an overlay that
@@ -2202,15 +2182,13 @@ impl<M: TextEngine> Core<M> {
         self.overlay_state
             .cancel
             .iter()
-            .enumerate()
-            .filter_map(|(index, &window)| {
-                let window = window?;
+            .filter_map(|&window| {
                 // The focused content takes Escape itself: no binding above
                 // it in its window.
                 if self.overlay_state.escape_to_focus == Some(window) {
                     return None;
                 }
-                let binding = KeyBinding::new(escape_binding(index), escape, When::Always, false);
+                let binding = KeyBinding::new(escape_binding(window), escape, When::Always, false);
                 // Without windows of the app's own there is one window,
                 // whatever the platform names it.
                 Some(if self.window_ids.is_empty() {
