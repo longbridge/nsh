@@ -574,6 +574,41 @@ The JS face (`js/extensions.rs`): `link`, `characterCount`, `suggestion` (plugin
 (`setSuggestionOpen` among them), and the session's
 `suggestion(key)`, `characters(mode)`, `words()` and `characterLimit`.
 
+## Find and replace (`extensions/search.rs`)
+
+A port of `prosemirror-search`, with its names: `SearchQuery` (`search`, `caseSensitive`, `literal`, `regexp`,
+`replace`, `wholeWord`), the `search(options) -> Plugin` plugin (key `search`) whose state is `SearchState { query,
+range, matches, deco }`, `set_search_state(tr, query, range)` (a `search` meta), `get_search_state(state)`,
+`get_match_highlights(state)`, and the commands `findNext`, `findNextNoWrap`, `findPrev`, `findPrevNoWrap`,
+`replaceNext`, `replaceNextNoWrap`, `replaceCurrent`, `replaceAll` (named commands of the built-in registry, with
+`setSearchState`). It is a plugin, not session API: the session knows nothing of search, as ProseMirror's core does
+not.
+
+- Matching: a textblock's text is searched a run at a time, a run being the adjacent text nodes (marks split text into
+  nodes, a match crosses them); an inline node without text ends a run, as `prosemirror-search` reads a leaf as
+  `\u{fffc}`, so a match stays in one block and is drawn as one inline decoration. A plain query is escaped into a
+  regular expression, so both kinds run on `regex` (linear time whatever the app's query, Unicode case folding,
+  `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
+  characters. A regexp replacement expands JS's `$&`, `$1`..`$99` and `$$`. Empty matches (`^`) are found for
+  replacement and get no decoration.
+- State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
+  the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
+  the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
+  "3 of 12" counts `get_match_highlights`.
+- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start;
+  `findPrev` the other way from the selection's start. `replaceNext` replaces the match the selection is exactly on
+  and selects the next one (with none selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
+  keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
+  transaction, so one undo takes it back.
+- Classes: `prosemirror-search` draws with the CSS classes `ProseMirror-search-match` and
+  `ProseMirror-active-search-match`. NSH has no stylesheet, so `SearchOptions::match_class` /
+  `active_match_class` are the decorations' classes themselves (`bg-amber-400/30`, `bg-amber-400/70` by default,
+  `Editor`'s amber).
+
+The JS face (`js/extensions.rs`, `js/mod.rs`): `search(options?)` (a plugin spec of kind `Search` with
+`initialQuery`, `initialRange`, `matchClass`, `activeMatchClass`), `setSearchState(query, range?)` and the eight
+commands as command helpers, and the session's `getSearchState()` / `getMatchHighlights()` (ranges).
+
 ## Tables (`tables/`)
 
 A port of prosemirror-tables with Tiptap's table extensions on top. Nothing in it knows node names: a type's role
