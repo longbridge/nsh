@@ -57,10 +57,10 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel,
     NSProgressIndicator, NSProgressIndicatorStyle, NSRequestUserAttentionType, NSResponder,
-    NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -589,8 +589,14 @@ pub(crate) fn sheet_window(surface: &Surface) -> Option<Retained<NSWindow>> {
 /// (`None`), the app activated first as `focus()` activates it: a panel of
 /// an inactive app opens behind the front app's windows.
 pub(crate) fn panel_window(surface: &Surface) -> Option<Retained<NSWindow>> {
-    let window = sheet_window(surface);
     let app = NSApplication::sharedApplication(surface.mtm);
+    if keyboard_in_inactive_panel(&app) && !in_background(surface.mtm) {
+        // Asked from a popup over another app: the sheet's window may be
+        // behind that app or on another space, so the app comes front
+        // first.
+        Activation::Take.apply(&app);
+    }
+    let window = sheet_window(surface);
     let sight = window.as_deref().map(|w| Sight::of(w, &app));
     match panel_placement(sight, app.isActive(), in_background(surface.mtm)) {
         PanelPlacement::Sheet => window,
@@ -1117,10 +1123,41 @@ fn style_mask(s: &StyleInputs) -> NSWindowStyleMask {
     if s.resizable {
         mask |= NSWindowStyleMask::Resizable;
     }
-    if is_panel(s.kind) && !s.activate {
+    if non_activating(s.kind, s.activate) {
         mask |= NSWindowStyleMask::NonactivatingPanel;
     }
     mask
+}
+
+/// Whether a window of `kind` is a non-activating panel: a panel that does
+/// not activate the app, and every popup. A popup is a launcher, a tray
+/// popover or a command palette: like Spotlight it takes the keyboard
+/// without bringing the app front, so it shows over another app's full
+/// screen space and that app stays the active one. A window that activates
+/// the app would show on the app's own space instead.
+fn non_activating(kind: WindowKind, activate: bool) -> bool {
+    kind == WindowKind::Popup || (is_panel(kind) && !activate)
+}
+
+/// Whether the keyboard is in a non-activating panel of an app that is not
+/// active (a launcher the user is typing in over another app): a window
+/// that needs the app in front (a new window, a sheet) then takes the
+/// activation as `focus()` does: the popup did not bring the app front,
+/// and macOS may turn a mere request down.
+fn keyboard_in_inactive_panel(app: &NSApplication) -> bool {
+    !in_front(app)
+        && app.keyWindow().is_some_and(|w| {
+            w.styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel)
+        })
+}
+
+/// Whether the app is the one in front. `NSApp.isActive` alone does not
+/// say: while a non-activating panel of the app is key, AppKit reports the
+/// app active though another app stays frontmost (its menu bar, its full
+/// screen space).
+fn in_front(app: &NSApplication) -> bool {
+    app.isActive() && NSRunningApplication::currentApplication().isActive()
 }
 
 /// The AppKit level of `level`.
@@ -1477,7 +1514,14 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
     if focus && minimized && !direct {
         window.deminiaturize(None);
     }
-    activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
+    // A non-activating panel takes the keyboard without the app coming
+    // front (AppKit lets it be key in an inactive app).
+    let activates = activate
+        && !window
+            .styleMask()
+            .contains(NSWindowStyleMask::NonactivatingPanel);
+    let take = focus || (activates && keyboard_in_inactive_panel(&app));
+    activation(in_front(&app), in_background(surface.mtm), activates, take).apply(&app);
     if key && can_become_key {
         if direct {
             window.deminiaturize(None);
@@ -2992,6 +3036,17 @@ mod tests {
             ..inputs(WindowKind::Popup)
         });
         assert_eq!(popup, NSWindowStyleMask::NonactivatingPanel);
+        // A popup never activates the app, whatever `activate` says: it
+        // takes the keyboard without bringing the app front.
+        let launcher = style_mask(&StyleInputs {
+            frame: WindowFrameStyle::None,
+            resizable: false,
+            ..inputs(WindowKind::Popup)
+        });
+        assert_eq!(launcher, NSWindowStyleMask::NonactivatingPanel);
+        // A panel that activates the app is an ordinary one.
+        let inspector = style_mask(&inputs(WindowKind::Panel));
+        assert!(!inspector.contains(NSWindowStyleMask::NonactivatingPanel));
         // Only panels are non-activating.
         let normal = style_mask(&StyleInputs {
             activate: false,

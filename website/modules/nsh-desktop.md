@@ -204,12 +204,12 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
 | | `focusable` | It takes the keyboard focus. |
-| | `activate` | It activates the app and takes the focus when it opens or shows. |
+| | `activate` | It activates the app and takes the focus when it opens or shows. On macOS a popup takes the focus without activating the app, as Spotlight does. |
 | Closing | `closeOnPress` | A press of its close button or the close key closes it at once (`true`, the default); `false`: the app hears `closePress` and closes it when it decides ([Closing](#closing)). |
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
 | Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar), `"desktopIcon"` (macOS desktop icon level on every space or the bottom of the z-order on Windows), or `"screenSaver"` (above popup menus on macOS). |
 | | `taskbar` | It has a taskbar button (Windows). |
-| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. On macOS, only a window that does not activate the app (`kind` `"panel"`, `"popup"` or `"overlay"` with `activate: false`, the default for panels and overlays) shows over another app's full screen space; a `"normal"` window or a popup that activates stays on the desktop's spaces. |
+| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. On macOS, only a window that does not activate the app (every `"popup"`, and `"panel"` or `"overlay"` with `activate: false`, their default) shows over another app's full screen space; a `"normal"` window or a `"dialog"` stays on the desktop's spaces. |
 | | `pointerEvents` | `"auto"`; `"none"`: clicks pass through it to what is below; or `"box-none"`: its root is like a view's `box-none`, so it takes clicks on its views and passes the rest through, as for a small panel in a larger transparent window ([below](#clicks-through-the-empty-areas)). `"none"` and `"box-none"` need the `windows` capability's `overlay`. |
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
 | | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
