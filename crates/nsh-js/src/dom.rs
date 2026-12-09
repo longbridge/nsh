@@ -1830,16 +1830,6 @@ fn set_prop(
         return set_event(cx, p, event, value);
     }
     if name == "style" {
-        // A caller that passes the value the view has as `prev` (the
-        // `ios={{…}}`-style platform props set each key with its old value)
-        // does not get the same style object decoded and sent again, as a
-        // spread or a bound prop already skips it. Objects only: `prop`
-        // passes `undefined` as `prev`, and `style={undefined}` must still
-        // clear the style.
-        // SAFETY: inline checks of borrowed values.
-        if unsafe { qjs::JS_IsObject(value) && qjs::JS_IsStrictEqual(cx, value, prev) } {
-            return Ok(());
-        }
         // SAFETY: a context reference for the decoder, which reads `value`.
         let js_cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(cx)) };
         let v = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, value)) };
@@ -2140,8 +2130,18 @@ fn platform_props(
     // Every `windows.` name is made in this one buffer.
     let mut windows_name = String::new();
     let mut set = |atom: qjs::JSAtom, value: JsValue, old: JsValue| {
+        // An unchanged value is set again only when [`followed`], which only
+        // a function can be, as a spread does: an unchanged `style` object
+        // is not decoded and sent again when another key changes.
+        // SAFETY: inline checks of borrowed values.
+        let same = unsafe { qjs::JS_IsStrictEqual(cx, old, value) };
+        if same && !unsafe { qjs::JS_IsFunction(cx, value) } {
+            return Ok(());
+        }
         with_atom_str(cx, atom, |key| {
-            if name == "windows" {
+            if same && !followed(cx, key, value) {
+                Ok(())
+            } else if name == "windows" {
                 windows_name.clear();
                 windows_name.push_str("windows.");
                 windows_name.push_str(key);
@@ -7362,8 +7362,8 @@ mod tests {
                 .count()
         };
 
-        // A platform prop sets each of its keys with the old value: the
-        // same style object is skipped, a new one is sent.
+        // A platform prop skips its unchanged keys, as a spread does: the
+        // same style object is not sent again, a new one is.
         let host = Host::new().unwrap();
         host.set_environment(&Environment {
             os: Os::Ios,
