@@ -9,6 +9,7 @@ export default function KeyboardEvents() {
   const down = signal(0);
   const held = signal("none");
   const cancelled = signal("none");
+  const composing = signal("none");
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
       <View onKeyDown={() => hear("outer-down")} onKeyUp={() => hear("outer-up")}>
@@ -19,6 +20,7 @@ export default function KeyboardEvents() {
           onKeyDown={(e) => {
             hear("target-down");
             down.set(e.timestamp);
+            composing.set(String(e.isComposing));
           }}
           onKeyUp={(e) => {
             hear("target-up");
@@ -35,6 +37,7 @@ export default function KeyboardEvents() {
       <Text>{`Key route: ${route().join(" ") || "none"}`}</Text>
       <Text>{`Key held: ${held()}`}</Text>
       <Text>{`Key cancelled: ${cancelled()}`}</Text>
+      <Text>{`Key composing: ${composing()}`}</Text>
     </View>
   );
 }

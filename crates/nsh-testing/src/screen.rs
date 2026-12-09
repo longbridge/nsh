@@ -262,6 +262,10 @@ pub struct Screen {
     native_header: Option<bool>,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
+    /// Without a system bar: the `header` item of each screen, from its
+    /// options. The platforms show that item alone, so its leading,
+    /// trailing and title items are not on screen ([`Screen::unplaced`]).
+    drawn_headers: HashMap<NodeId, Option<NodeId>>,
     /// The content size of each window of the app's own, by root: its views
     /// are found within it, as the window clips them.
     window_sizes: std::collections::HashMap<NodeId, Size<Points>>,
@@ -764,6 +768,9 @@ impl Screen {
                         left_items: config.left_items.len(),
                     },
                 );
+                if self.system_bar.is_none() && self.native_header != Some(true) {
+                    self.drawn_headers.insert(*id, config.header_view);
+                }
             }
             MountItem::ModalConfig { id, config } => {
                 let view = self.nodes.entry(*id).or_default();
@@ -1451,7 +1458,7 @@ impl Screen {
             if id != ROOT && view.kind.is_none() {
                 continue;
             }
-            let hidden = hidden || view.hidden;
+            let hidden = hidden || view.hidden || self.unplaced(id);
             let origin = if view.kind == Some(ViewKind::Modal) {
                 Point::default()
             } else {
@@ -1534,7 +1541,7 @@ impl Screen {
                 None if id == ROOT => &root,
                 None => continue,
             };
-            let hidden = hidden || view.hidden;
+            let hidden = hidden || view.hidden || self.unplaced(id);
             // A modal is presented over the window, wherever it is in the
             // tree; a window of the app's own is a window of its own, as
             // large as the main one (its root fills it).
@@ -2268,6 +2275,23 @@ impl Screen {
         self.nodes.get(&id)?.kind
     }
 
+    /// Whether `id` is a header item no platform shows: without a system
+    /// bar (the desktops, the web) a screen shows its `header` item alone,
+    /// and hides its `headerLeft`, `headerRight` and `headerTitle` (as
+    /// nsh-platform-linux's, -macos's and -windows's screens do), which iOS and Android
+    /// place in their bar.
+    fn unplaced(&self, id: NodeId) -> bool {
+        self.system_bar.is_none()
+            && self.native_header != Some(true)
+            && self.kind(id) == Some(ViewKind::HeaderItem)
+            && self
+                .nodes
+                .get(&id)
+                .and_then(|v| v.parent)
+                .and_then(|screen| self.drawn_headers.get(&screen))
+                .is_some_and(|header| *header != Some(id))
+    }
+
     /// The texts on screen, in tree order (a scroll view's content in
     /// screen order).
     pub fn texts(&self) -> Vec<&str> {
@@ -2813,6 +2837,7 @@ impl Screen {
             };
             if view.pointer_events == PointerEvents::None
                 || view.hidden
+                || self.unplaced(current)
                 || (current != id && view.pointer_events == PointerEvents::BoxOnly)
             {
                 return false;
@@ -2865,7 +2890,7 @@ impl Screen {
     fn hit_in(&self, id: NodeId, at: Point<Points>, attached: &HashSet<NodeId>) -> Option<NodeId> {
         let view = self.nodes.get(&id);
         let receives = view.map_or(PointerEvents::Auto, |v| v.pointer_events);
-        if receives == PointerEvents::None || view.is_some_and(|v| v.hidden) {
+        if receives == PointerEvents::None || view.is_some_and(|v| v.hidden) || self.unplaced(id) {
             return None;
         }
         let inside = id == ROOT
@@ -3104,6 +3129,7 @@ impl Screen {
             if !attached.contains(&id)
                 || view.canvas_node
                 || view.hidden
+                || self.unplaced(id)
                 || receives == PointerEvents::None
             {
                 continue;
@@ -3916,7 +3942,7 @@ impl nsh_core::selection::TextTree for AreaViews<'_> {
     type View = NodeId;
 
     fn hidden(&self, id: &NodeId) -> bool {
-        self.0.nodes.get(id).is_none_or(|v| v.hidden)
+        self.0.nodes.get(id).is_none_or(|v| v.hidden) || self.0.unplaced(*id)
     }
 
     fn text(&self, id: &NodeId) -> Option<(Arc<nsh_core::AttributedText>, Bounds<Points>)> {
@@ -4142,6 +4168,53 @@ mod tests {
             screen.covering(8, Point::new(Points(190.0), Points(40.0))),
             None
         );
+    }
+
+    /// Without a system bar a screen shows its `header` item alone: a
+    /// `headerRight` the core laid out at the screen's origin neither shows
+    /// nor covers the content under it, as on the desktops.
+    #[test]
+    fn a_screen_without_a_system_bar_shows_only_its_header_item() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Screen),
+            create(4, ViewKind::HeaderItem),
+            create(6, ViewKind::HeaderItem),
+            create(8, ViewKind::View),
+            frame(2, 0.0, 0.0, 300.0, 200.0),
+            frame(4, 0.0, 0.0, 300.0, 40.0),
+            frame(6, 0.0, 50.0, 34.0, 34.0),
+            frame(8, 0.0, 50.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(2, 8),
+        ]));
+        for id in [6, 8] {
+            screen
+                .nodes
+                .get_mut(&id)
+                .unwrap()
+                .events
+                .set(EventKind::Press, true);
+        }
+        let at = Point::new(Points(17.0), Points(67.0));
+        // Before the screen's options say which item is its `header`, the
+        // items are where the core put them.
+        assert_eq!(screen.covering(8, at), Some(6));
+        screen.apply(&batch(vec![MountItem::ScreenConfig {
+            id: 2,
+            config: Box::new(nsh_core::ScreenConfig {
+                header_view: Some(4),
+                right: Some(6),
+                ..Default::default()
+            }),
+        }]));
+        assert_eq!(screen.covering(8, at), None);
+        assert!(!screen.receives_pointer(6));
+        let shown = screen.shown();
+        assert!(shown.contains(&4) && shown.contains(&8), "{shown:?}");
+        assert!(!shown.contains(&6), "{shown:?}");
     }
 
     #[test]

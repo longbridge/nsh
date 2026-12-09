@@ -1552,6 +1552,7 @@ pub(crate) fn notify_raw(surface: &Surface, raw: &crate::keys::RawKey) -> bool {
     // the platform's default, so the mounted rules are read here.
     let captured = captures(surface, &view, raw.stroke());
     event.default_prevented = captured;
+    event.is_composing = crate::text_input::ime::marked_text_range(surface).is_some();
     // GPUI gives a key no time of its own: it is timed as it arrives, on
     // the clock of the pointer's touches.
     event.timestamp = surface.clock() * 1000.0;

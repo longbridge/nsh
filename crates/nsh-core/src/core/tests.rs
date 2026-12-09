@@ -9070,6 +9070,65 @@ fn accessibility_described_by_a_hidden_line_still_describes() {
 }
 
 #[test]
+fn a_page_outside_a_stack_warns_and_one_in_a_stack_does_not() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    assert!(c.denied.is_empty(), "{:?}", c.denied);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    assert!(
+        c.denied
+            .iter()
+            .any(|m| m.contains("`NavPage` (node 5) is rendered outside a `NavStack`")),
+        "{:?}",
+        c.denied
+    );
+}
+
+#[test]
 fn screens_fill_their_stack_below_the_header() {
     let mut c = core();
     c.set_safe_area(crate::EdgeInsets {
@@ -12204,6 +12263,164 @@ fn a_part_that_is_a_group_passes_its_groups_press_on() {
     c.assert_group_readers_counted();
 }
 
+/// A control (2), already pressed, and a view (5) out of it.
+fn pressed_control() -> Core<FakeEngine> {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group/held");
+    view_with_classes(&mut c, 5, "h-8");
+    c.commit().unwrap();
+    c.set_states(2, crate::tailwind::state::PRESSED);
+    c.commit();
+    c
+}
+
+/// Part 3 with `classes`, holding view 4 with `inner`, joins control 2;
+/// `projected`: it shows the control's press from the start.
+fn part_joins(c: &mut Core<FakeEngine>, classes: &str, inner: &str, projected: bool) {
+    let mut ops = vec![
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        class_op(3, classes),
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        class_op(4, inner),
+        Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        },
+    ];
+    if projected {
+        ops.push(Op::SetProp {
+            id: 3,
+            prop: Prop::ProjectedActive(Some("held")),
+        });
+    }
+    ops.push(Op::Insert {
+        parent: 2,
+        child: 3,
+        before: None,
+    });
+    apply(c, ops);
+}
+
+#[test]
+fn a_part_that_is_a_group_meeting_a_pressed_control_passes_its_release_on() {
+    // A part that is a group of its own joins a control already pressed,
+    // or starts showing its press then: the views inside it reading its
+    // `group-active:` show the press, then the release.
+    for projected in [true, false] {
+        let mut c = pressed_control();
+        part_joins(
+            &mut c,
+            "group/inner h-8",
+            "h-4 opacity-100 group-active/inner:opacity-50",
+            projected,
+        );
+        let batch = c.commit();
+        if !projected {
+            apply(
+                &mut c,
+                vec![Op::SetProp {
+                    id: 3,
+                    prop: Prop::ProjectedActive(Some("held")),
+                }],
+            );
+            let batch = c.commit();
+            assert_eq!(opacity_of(&batch, 4), Some(0.5), "told later");
+        } else {
+            assert_eq!(opacity_of(&batch, 4), Some(0.5), "joined");
+        }
+        c.set_states(2, 0);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, 4), Some(1.0), "projected: {projected}");
+        c.assert_group_readers_counted();
+    }
+}
+
+#[test]
+fn a_part_meeting_a_pressed_control_shows_its_press() {
+    use crate::tailwind::state::PRESSED;
+    // A part (`active:`) joins a control already pressed: it shows the
+    // press, then the release.
+    let part = "h-8 opacity-100 active:opacity-75";
+    let mut c = pressed_control();
+    part_joins(&mut c, part, "h-4", true);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(0.75));
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0));
+    // It leaves the pressed control, then comes back after its release.
+    let mut c = pressed_control();
+    part_joins(&mut c, part, "h-4", true);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5,
+            child: 3,
+            before: None,
+        }],
+    );
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0), "left");
+    c.set_states(2, 0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        }],
+    );
+    c.commit();
+    c.set_states(2, PRESSED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(0.75), "pressed again");
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0), "released again");
+    c.assert_group_readers_counted();
+}
+
+#[test]
+fn a_groups_first_hover_gives_it_no_rare_parts() {
+    use crate::tailwind::state::HOVERED;
+    // The rows of a list, each a `group`: the pointer passing over them
+    // hovers each for the first time, which must not allocate per row.
+    let mut c = core();
+    view_with_classes(&mut c, 2, "h-full");
+    let rows = 20;
+    let mut views = Vec::new();
+    for i in 0..rows {
+        views.push((100 + 2 * i, 2, "group h-4"));
+        views.push((
+            101 + 2 * i,
+            100 + 2 * i,
+            "h-2 opacity-100 group-hover:opacity-50",
+        ));
+    }
+    views_in(&mut c, &views);
+    c.commit().unwrap();
+    for i in 0..rows {
+        let row = 100 + 2 * i;
+        c.set_states(row, HOVERED);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, row + 1), Some(0.5));
+        c.set_states(row, 0);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, row + 1), Some(1.0));
+        let key = c.key(row).unwrap();
+        assert!(c.nodes[key as usize].rare.is_none(), "row {row}");
+    }
+}
+
 #[test]
 fn untracked_states_are_forgotten() {
     use crate::tailwind::state::{HOVERED, PRESSED};
@@ -14046,6 +14263,7 @@ fn pressed_current_and_level_decode_from_js() {
     use crate::AccessibilityRole as R;
     for (name, r) in [
         ("textbox", R::Textbox),
+        ("status", R::Status),
         ("group", R::Group),
         ("region", R::Region),
         ("navigation", R::Navigation),
@@ -39583,6 +39801,206 @@ mod renders {
             batch.items
         );
         assert_eq!(align(&mut c), crate::VerticalAlign::TextTop);
+    }
+
+    #[component]
+    fn InlineSpanMention(props: MentionProps) -> impl IntoElement {
+        text("Hi ").child(dynamic(move || -> Option<Rendered> {
+            props
+                .render_item
+                .get()
+                .map(|r| r.__render_inline("a", "Ann".to_owned()))
+        }))
+    }
+
+    #[test]
+    fn a_render_inline_text_holder_flattens_into_its_paragraph_and_a_view_stays_an_attachment() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<InlineSpanMention>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<InlineSpanMention>().into()),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::RustProp(
+                        "renderItem",
+                        Some(AnyValue::new(Some(Renderer::<String>::__js_of(
+                            "renderItem",
+                            2,
+                        )))),
+                    ),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        let asked_events = events
+            .into_iter()
+            .filter_map(|e| match e {
+                crate::element::JsEvent::Render {
+                    host,
+                    prop,
+                    key,
+                    inline,
+                    ..
+                } => Some((host, prop, key.to_string(), inline)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(asked_events, [(2, "renderItem", "a".to_owned(), true)]);
+
+        // Case 1: JS creates a Tag::Text holder (10) containing a Tag::Text span (12) -> zero attachments.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 10,
+                    tag: Tag::Text,
+                },
+                Op::SetProp {
+                    id: 10,
+                    prop: Prop::ComponentRender("renderItem\u{1f}a".into()),
+                },
+                Op::Create {
+                    id: 12,
+                    tag: Tag::Text,
+                },
+                Op::SetProp {
+                    id: 12,
+                    prop: Prop::TestId(Some("inline-span".into())),
+                },
+                Op::CreateText {
+                    id: 14,
+                    text: "Ann".into(),
+                },
+                Op::Insert {
+                    parent: 12,
+                    child: 14,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 12,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 10,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let place = parent_of(&c, 10).unwrap();
+        let paragraph = parent_of(&c, place).unwrap();
+        let p_key = c.key(paragraph).unwrap();
+        let layout = c.nodes[p_key as usize].layout.unwrap();
+        {
+            let cx = c.text_cx(layout);
+            assert_eq!(cx.text.text, "Hi Ann");
+            assert!(
+                cx.text.attachments.is_empty(),
+                "inline <Text> inside render_inline must not create an attachment: {:?}",
+                cx.text.attachments
+            );
+            assert_eq!(cx.text.test_ids.len(), 1);
+            assert_eq!(cx.text.test_ids[0].test_id.as_ref(), "inline-span");
+            assert_eq!((cx.text.test_ids[0].start, cx.text.test_ids[0].end), (3, 6));
+        }
+
+        // Case 2: Returning a <View> chip (20) inside the Tag::Text holder still renders as an attachment.
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: 10,
+                    child: 12,
+                },
+                Op::Release { id: 12 },
+                Op::Release { id: 14 },
+                Op::Create {
+                    id: 20,
+                    tag: Tag::View,
+                },
+                style_op(
+                    20,
+                    &[
+                        ("width", StyleValue::Number(30.0)),
+                        ("height", StyleValue::Number(20.0)),
+                        ("verticalAlign", StyleValue::Str("middle")),
+                    ],
+                ),
+                Op::Insert {
+                    parent: 10,
+                    child: 20,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.attachments.len(), 1);
+        assert_eq!(
+            cx.alignments.get(cx.text.attachments[0].index),
+            crate::VerticalAlign::Middle
+        );
+    }
+
+    #[test]
+    fn rust_renderer_render_inline_flattens_text_span_without_attachment() {
+        #[component]
+        fn Host() -> impl IntoElement {
+            let r = Renderer::new(|name: &String| text(name.clone()).test_id("rust-inline"));
+            view().child(text("Hi ").child(r.__render_inline("k", "World".to_owned())))
+        }
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Host>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Host>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let host_key = c.key(2).unwrap();
+        let para_key = c.nodes[host_key as usize].children[0];
+        assert_eq!(c.nodes[para_key as usize].kind, Kind::Text);
+        let layout = c.nodes[para_key as usize].layout.unwrap();
+        let cx = c.text_cx(layout);
+        assert_eq!(cx.text.text, "Hi World");
+        assert!(cx.text.attachments.is_empty());
+        assert_eq!(cx.text.test_ids.len(), 1);
+        assert_eq!(cx.text.test_ids[0].test_id.as_ref(), "rust-inline");
     }
 
     /// A popup's list: a scroll view as long as its rows (up to 300 pt),
@@ -74107,7 +74525,7 @@ fn space_y_with_positional_children_stays_linear_and_matches_full_restyle() {
     let count = children.len();
     for (i, &k) in children.iter().enumerate() {
         let expected_spaced = i + 1 < count;
-        assert_eq!(c.nodes[k as usize].spaced, expected_spaced, "child {i}");
+        assert_eq!(c.nodes[k as usize].spaced(), expected_spaced, "child {i}");
         let expected_bits = Core::<FakeEngine>::position_at(i, count);
         assert_eq!(
             c.nodes[k as usize].position_used, expected_bits,
@@ -74136,7 +74554,7 @@ fn space_y_with_positional_children_stays_linear_and_matches_full_restyle() {
         ],
     );
     c.commit();
-    assert!(!c.nodes[c.key(10).unwrap() as usize].spaced);
+    assert!(!c.nodes[c.key(10).unwrap() as usize].spaced());
 }
 
 /// Relations indexed by `Key` keep `sync_relations`, updates, description

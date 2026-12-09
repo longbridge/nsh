@@ -884,6 +884,9 @@ pub(crate) struct Mounter {
     rtl: bool,
     /// Sticky cells of lists, by list.
     sticky: rustc_hash::FxHashMap<NodeId, Vec<StickyCell>>,
+    /// Lists whose children or sticky cells changed in this batch and need
+    /// [`Mounter::front_sticky`] once the batch's items are applied.
+    dirty_sticky: rustc_hash::FxHashSet<NodeId>,
     /// The native components the app registered.
     components: crate::component::Components,
     /// The scroll views the embedding app watches, by `nativeID`
@@ -1011,6 +1014,7 @@ impl Mounter {
             closing_taken: Vec::new(),
             asset_base: asset_base.clone(),
             sticky: Default::default(),
+            dirty_sticky: Default::default(),
             touch_trackers: Vec::new(),
             touch_listeners: 0,
             blocked_gestures: Vec::new(),
@@ -1068,6 +1072,13 @@ impl Mounter {
         for item in batch.items {
             backdrop_changed = backdrop_changed || self.affects_backdrop(&item);
             animation_changed |= self.apply_item(item, &initial_inputs);
+        }
+        if !self.dirty_sticky.is_empty() {
+            let mut dirty = std::mem::take(&mut self.dirty_sticky);
+            for id in dirty.drain() {
+                self.front_sticky(id);
+            }
+            self.dirty_sticky = dirty;
         }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation);
@@ -1541,8 +1552,8 @@ impl Mounter {
                 let mirrored = self.slot(parent).is_some_and(|p| p.mirrored);
                 self.set_in_mirrored(child, mirrored);
                 if self.sticky.contains_key(&parent) {
-                    // New cells must not cover the pinned ones.
-                    self.front_sticky(parent);
+                    // New cells must not cover the pinned ones; raised once at the end of the batch.
+                    self.dirty_sticky.insert(parent);
                 }
             }
             MountItem::Remove { id } => {
@@ -1577,6 +1588,7 @@ impl Mounter {
                 self.remove_hosted(id);
                 self.tree_changed = true;
                 self.sticky.remove(&id);
+                self.dirty_sticky.remove(&id);
                 self.split_deleted(id);
                 // A removal animation it was running ends with it: its end
                 // must not find the id, which a new view may take.
@@ -1923,7 +1935,7 @@ impl Mounter {
                 }
                 if !cells.is_empty() {
                     self.sticky.insert(id, cells);
-                    self.front_sticky(id);
+                    self.dirty_sticky.insert(id);
                     self.pin_sticky(id);
                 }
             }
@@ -3980,11 +3992,10 @@ impl Mounter {
         self.images.set_disk_cache(cache);
     }
 
-    /// Lets go of the images kept only to show them faster
-    /// ([`ImageLoader::trim`]): the surface went to the background or the
-    /// system runs short of memory.
-    pub(crate) fn trim_images(&self, trim: crate::image::Trim) {
-        self.images.trim(trim);
+    /// The images kept only to show them faster, for the surface to trim
+    /// when it goes to the background or the system runs short of memory.
+    pub(crate) fn image_caches(&self) -> crate::image::ImageCaches {
+        self.images.caches()
     }
 
     pub(crate) fn load_event(&mut self, event: crate::image::LoadEvent) {
@@ -6699,15 +6710,7 @@ impl Mounter {
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
             let pin = sticky_transform(c, offset + extra, l.horizontal);
-            // Most cells rest at either end of their travel while the list
-            // scrolls: setting the same transform again would still mark
-            // the layer changed for the frame's commit. The layer is read
-            // rather than a value kept here: restyles and layout write its
-            // transform too (`apply_dynamic`), and the next pin restores it.
-            let layer = s.native.view().layer();
-            if !transform_eq(&layer.transform(), &pin) {
-                layer.setTransform(pin);
-            }
+            pin_layer(&s.native.view().layer(), pin);
         }
     }
 
@@ -7172,6 +7175,18 @@ fn sticky_transform(c: &StickyCell, offset: f32, horizontal: bool) -> CATransfor
     CATransform3D::new_translation(x, y, 0.0)
 }
 
+/// Gives a sticky cell's `layer` transform `pin` unless it already has it.
+/// Most cells rest at either end of their travel while the list scrolls:
+/// setting the same transform again would still mark the layer changed for
+/// the frame's commit. The layer is read rather than a value kept by the
+/// mounter: restyles and layout write its transform too (`apply_dynamic`),
+/// and the next pin restores it.
+fn pin_layer(layer: &CALayer, pin: CATransform3D) {
+    if !transform_eq(&layer.transform(), &pin) {
+        layer.setTransform(pin);
+    }
+}
+
 fn transform_eq(a: &CATransform3D, b: &CATransform3D) -> bool {
     let bits = |v: CGFloat| v.to_bits();
     bits(a.m11) == bits(b.m11)
@@ -7563,8 +7578,50 @@ pub(crate) fn reduce_motion() -> bool {
 #[cfg(test)]
 mod tests {
     use nsh_core::geometry::px;
+    use objc2::{AnyThread, DefinedClass};
 
     use super::*;
+
+    objc2::define_class!(
+        /// A layer that counts the transforms set on it.
+        #[unsafe(super(CALayer, objc2_foundation::NSObject))]
+        #[ivars = Cell<usize>]
+        #[name = "NshTestCountingLayer"]
+        struct CountingLayer;
+
+        impl CountingLayer {
+            #[unsafe(method(setTransform:))]
+            fn set_transform(&self, t: CATransform3D) {
+                self.ivars().set(self.ivars().get() + 1);
+                // SAFETY: CALayer's `setTransform:` with a transform.
+                let _: () = unsafe { objc2::msg_send![super(self), setTransform: t] };
+            }
+        }
+    );
+
+    impl CountingLayer {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Cell::new(0));
+            // SAFETY: CALayer's designated initializer.
+            unsafe { objc2::msg_send![super(this), init] }
+        }
+
+        fn sets(&self) -> usize {
+            self.ivars().get()
+        }
+    }
+
+    /// A layer reads back the exact transform a pin set: what lets
+    /// `pin_layer` skip a transform the layer already has.
+    #[test]
+    fn a_layer_reads_back_the_transform_it_was_given() {
+        let layer = CALayer::new();
+        for (x, y) in [(0.0, 33.3), (12.345_679, 0.0), (0.0, -0.1), (0.0, 1.0e7)] {
+            let t = CATransform3D::new_translation(x as f32 as CGFloat, y as f32 as CGFloat, 0.0);
+            layer.setTransform(t);
+            assert!(transform_eq(&layer.transform(), &t), "{x}, {y}");
+        }
+    }
 
     /// Three section headers, each pushed out by the next: as the list
     /// scrolls past them, the headers resting at either end of their
@@ -7582,28 +7639,26 @@ mod tests {
             header(100.0, 200.0),
             header(200.0, f32::INFINITY),
         ];
-        let mut layers = [CATransform3D::new_translation(0.0, 0.0, 0.0); 3];
-        let (mut pins, mut sets) = (0, 0);
+        let layers = [
+            CountingLayer::new(),
+            CountingLayer::new(),
+            CountingLayer::new(),
+        ];
         for step in 0..=30 {
             let offset = step as f32 * 10.0;
-            for (c, layer) in cells.iter().zip(&mut layers) {
-                let pin = sticky_transform(c, offset, false);
-                pins += 1;
-                if !transform_eq(layer, &pin) {
-                    *layer = pin;
-                    sets += 1;
-                }
+            for (c, layer) in cells.iter().zip(&layers) {
+                pin_layer(layer, sticky_transform(c, offset, false));
             }
             // Each header sticks within its section.
             for (c, layer) in cells.iter().zip(&layers) {
                 let travel = c.end.0 - c.start.0;
                 let t = (offset - c.start.0).clamp(0.0, travel);
-                assert_eq!(layer.m42, t as CGFloat);
+                assert_eq!(layer.transform().m42, t as CGFloat);
             }
         }
-        assert_eq!(pins, 93);
-        // One header moves at a time: 10 steps each for the first two,
-        // 10 for the last (from 210 on).
+        // 93 pins, but one header moves at a time: 10 steps each for the
+        // first two, 10 for the last (from 210 on).
+        let sets: usize = layers.iter().map(|l| l.sets()).sum();
         assert_eq!(sets, 30);
     }
 

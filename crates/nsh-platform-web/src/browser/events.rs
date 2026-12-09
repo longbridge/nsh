@@ -141,6 +141,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("defaultPrevented", boolean(event.default_prevented)),
             ("timestamp", number(event.timestamp)),
             ("cancelled", boolean(event.cancelled)),
+            ("isComposing", boolean(event.is_composing)),
         ])?,
         EventPayload::Wheel(w) => {
             let (dx, dy) = w.delta.xy();

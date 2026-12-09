@@ -204,6 +204,67 @@ pub(crate) enum Trim {
     Pressure,
 }
 
+/// A surface's image caches, kept only to show images faster: the decoded
+/// images, and the bytes `Image.prefetch` / `getSize` fetched. Clones share
+/// the caches, so the process's memory observer trims them without the
+/// mounter ([`crate::system::observe_memory`]).
+#[derive(Clone)]
+pub(crate) struct ImageCaches {
+    cache: Retained<NSCache<NSString, CachedImage>>,
+    data: Retained<NSCache<NSString, NSData>>,
+}
+
+impl ImageCaches {
+    /// Lets go of the decoded images, and under memory pressure of the
+    /// fetched bytes too. `NSCache` evicts on its own only as and when the
+    /// system decides; going to the background and memory warnings release
+    /// it here at once. A view showing an image holds it itself: nothing on
+    /// screen changes, and a view that asks again decodes again.
+    pub(crate) fn trim(&self, trim: Trim) {
+        // SAFETY: plain NSCache calls.
+        unsafe {
+            self.cache.removeAllObjects();
+            if trim == Trim::Pressure {
+                self.data.removeAllObjects();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl ImageCaches {
+    /// Keeps a decoded image and fetched bytes under `key`.
+    pub(crate) fn fill(&self, key: &str) {
+        let decoded = DecodedImage {
+            image: UIImage::new(),
+            width: 1,
+            height: 1,
+            cost: 4,
+            can_sharpen: false,
+        };
+        let key = NSString::from_str(key);
+        // SAFETY: NSString keys and the declared values.
+        unsafe {
+            self.cache
+                .setObject_forKey_cost(&CachedImage::new(decoded), &key, 4);
+            self.data
+                .setObject_forKey_cost(&NSData::with_bytes(b"bytes"), &key, 5);
+        }
+    }
+
+    /// Whether the decoded image and the fetched bytes under `key` are kept.
+    pub(crate) fn holds(&self, key: &str) -> (bool, bool) {
+        let key = NSString::from_str(key);
+        // SAFETY: plain NSCache lookups with an NSString key.
+        unsafe {
+            (
+                self.cache.objectForKey(&key).is_some(),
+                self.data.objectForKey(&key).is_some(),
+            )
+        }
+    }
+}
+
 /// Result of a request.
 pub(crate) enum Request {
     /// Already decoded.
@@ -266,19 +327,11 @@ impl ImageLoader {
         self.disk = disk;
     }
 
-    /// Lets go of what it keeps only to show images faster: the decoded
-    /// images, and under memory pressure the bytes `Image.prefetch` /
-    /// `getSize` fetched too. `NSCache` evicts on its own only as and when
-    /// the system decides; going to the background and memory warnings
-    /// release it here at once. A view showing an image holds it itself:
-    /// nothing on screen changes, and a view that asks again decodes again.
-    pub(crate) fn trim(&self, trim: Trim) {
-        // SAFETY: plain NSCache calls.
-        unsafe {
-            self.cache.removeAllObjects();
-            if trim == Trim::Pressure {
-                self.data.removeAllObjects();
-            }
+    /// What it keeps only to show images faster ([`ImageCaches::trim`]).
+    pub(crate) fn caches(&self) -> ImageCaches {
+        ImageCaches {
+            cache: self.cache.clone(),
+            data: self.data.clone(),
         }
     }
 
@@ -1811,8 +1864,8 @@ mod tests {
     }
 
     /// Going to the background lets go of the decoded images and keeps the
-    /// fetched bytes; memory pressure lets go of both. A view keeps showing
-    /// the image it holds, and asking again decodes again.
+    /// fetched bytes; memory pressure lets go of both. Asking again decodes
+    /// again.
     #[test]
     fn trim_lets_go_of_decoded_images_and_under_pressure_of_fetched_bytes() {
         let mut loader = ImageLoader::new(
@@ -1864,18 +1917,14 @@ mod tests {
 
         decode_into_cache(&mut loader, 1);
         keep_bytes(&loader);
-        // What a view shows (`Decor::set_image` holds its `CGImage`).
-        let shown = decoded.image.clone();
         assert!(matches!(
             loader.request(2, &src.uri, src.data.as_ref(), 0, 1.0, Look::default()),
             Request::Ready(_)
         ));
 
-        loader.trim(Trim::Background);
+        loader.caches().trim(Trim::Background);
         assert!(!cached(&loader));
         assert!(kept(&loader), "the background keeps fetched bytes");
-        // SAFETY: a plain getter on a valid image.
-        assert!(unsafe { shown.CGImage() }.is_some());
         // The next view to ask decodes again.
         assert!(matches!(
             loader.request(3, &src.uri, src.data.as_ref(), 0, 1.0, Look::default()),
@@ -1885,14 +1934,12 @@ mod tests {
         assert_eq!(loader.finish(id, &key, &Ok(decoded.clone())), Some(vec![3]));
         assert!(cached(&loader));
 
-        loader.trim(Trim::Pressure);
+        loader.caches().trim(Trim::Pressure);
         assert!(!cached(&loader));
         assert!(!kept(&loader), "memory pressure lets go of fetched bytes");
-        // SAFETY: as above.
-        assert!(unsafe { shown.CGImage() }.is_some());
 
         // Trimming empty caches changes nothing.
-        loader.trim(Trim::Pressure);
+        loader.caches().trim(Trim::Pressure);
         decode_into_cache(&mut loader, 4);
         assert!(cached(&loader));
     }

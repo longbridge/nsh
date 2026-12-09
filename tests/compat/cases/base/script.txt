@@ -5352,6 +5352,32 @@ covers [nsh/base] exitSuggestion
 covers [nsh/base] setSuggestionOpen
 covers [nsh/base] insertMention
 
+# base-rich-editor-search
+tap id:case-base-rich-editor-search
+tap text:RunSearch
+expect Query: true TWO false all 5-8,14-17
+expect FindNext: true 5-8 14-17 5-8
+expect FindPrev: 14-17 5-8
+expect NoWrap: 14-17 false false
+expect ReplaceNext: true true one 2 one|two 12-15
+expect ReplaceCurrent: true false one 2 one|2 []
+expect ReplaceNoWrap: true 0ne 2 one|2 7-8
+expect ReplaceAll: true 1 two 1|1 0 one two one|one
+expect Regexp: 1-3,4-6 ba dc efg
+expect Invalid: true 0 false false
+expect Literal: 1 true
+expect Without: true 0
+covers [nsh/base] search
+covers [nsh/base] setSearchState
+covers [nsh/base] findNext
+covers [nsh/base] findNextNoWrap
+covers [nsh/base] findPrev
+covers [nsh/base] findPrevNoWrap
+covers [nsh/base] replaceNext
+covers [nsh/base] replaceNextNoWrap
+covers [nsh/base] replaceCurrent
+covers [nsh/base] replaceAll
+
 # base-rich-editor-details
 tap id:case-base-rich-editor-details
 tap text:RunDetails
@@ -5880,8 +5906,8 @@ expect PresItem
 expect MenuGrabberMark
 expect Positioned: none
 frame id:menu-grabber-pill 0 0 36 5
-style label:Menu grabber backgroundColor #123456ff
-style label:Menu grabber opacity 0.75
+style label:"Menu grabber" backgroundColor #123456ff
+style label:"Menu grabber" opacity 0.75
 tap text:PresItem
 absent PresItem
 tap id:toggle-mode
@@ -5890,14 +5916,10 @@ tap text:PresTrigger
 expect PresItem
 expect Positioned: bottom
 absent MenuGrabberMark
-covers [props] Menu.presentation
-covers [props] Menu.grabber
 covers [props] Menu.grabberClass
 covers [props] Menu.grabberStyle
 covers [props] Menu.grabberContent
 covers [props] Menu.grabberAccessibilityLabel
-covers [props] ContextMenu.presentation
-covers [props] ContextMenu.grabber
 covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent

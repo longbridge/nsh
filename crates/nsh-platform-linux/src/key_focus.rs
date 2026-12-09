@@ -534,6 +534,7 @@ pub(crate) fn press(
             moved
         });
     key_event.default_prevented = captured || typed_into;
+    key_event.is_composing = crate::text_input::is_composing(&view);
     crate::keyboard::notify(surface, &view, EventKind::KeyDown, key_event);
     if captured || typed_into {
         // The view took the key: no menu shortcut, traversal, activation or
