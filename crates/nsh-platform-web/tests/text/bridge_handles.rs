@@ -42,7 +42,11 @@ fn a_released_id_is_given_to_the_next_instance() {
         .collect();
     assert_eq!(
         held,
-        [(1, "c".to_owned()), (2, "b".to_owned()), (3, "a".to_owned())]
+        [
+            (1, "c".to_owned()),
+            (2, "b".to_owned()),
+            (3, "a".to_owned())
+        ]
     );
 }
 

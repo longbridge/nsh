@@ -268,11 +268,7 @@ pub(crate) fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -
         rounding: number::Rounding::Fraction { min: 0, max: 3 },
         strip_if_integer: false,
     };
-    let number_parts = number::format(
-        &number,
-        &number_format,
-        &locale.numbers,
-    );
+    let number_parts = number::format(&number, &number_format, &locale.numbers);
     let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
     let mut parts = Vec::with_capacity(number_parts.len() + 2);
     if !before.is_empty() {

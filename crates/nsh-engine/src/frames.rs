@@ -203,11 +203,14 @@ pub(crate) fn window_config(
     width: u32,
     height: u32,
 ) -> Option<wgpu::SurfaceConfiguration> {
-    let format = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm]
-        .into_iter()
-        .find(|f| caps.formats.contains(f))
-        .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
-        .or_else(|| caps.formats.first().copied())?;
+    let format = [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+    ]
+    .into_iter()
+    .find(|f| caps.formats.contains(f))
+    .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+    .or_else(|| caps.formats.first().copied())?;
     let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox
     } else {
@@ -353,7 +356,8 @@ impl FrameTarget {
         let window = self.window.as_mut()?;
         window.config.as_ref()?;
         let texture = match window.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return None;
             }
@@ -843,7 +847,11 @@ mod window_tests {
             2400,
         )
         .expect("a config");
-        assert_eq!(config.format, F::Rgba8Unorm, "the values read-back frames have");
+        assert_eq!(
+            config.format,
+            F::Rgba8Unorm,
+            "the values read-back frames have"
+        );
         assert_eq!(config.present_mode, P::Mailbox);
         assert_eq!(config.alpha_mode, A::PreMultiplied);
         assert_eq!((config.width, config.height), (1080, 2400));

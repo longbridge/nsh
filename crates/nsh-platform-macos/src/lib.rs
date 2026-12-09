@@ -32,9 +32,9 @@ mod box_none;
 mod canvas;
 mod chrome;
 mod decor;
-mod edit_menu;
 #[cfg(feature = "dev")]
 pub mod dev;
+mod edit_menu;
 mod file_drop;
 mod file_requests;
 mod fps;
