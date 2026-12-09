@@ -156,4 +156,3 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   APK needs a permission an SDK must not declare for its hosts. OTA packages of the app's code update there.
 - No in-process reload into a downloaded package: it runs from the next start (`restartToPackage` on the desktop).
 - Downgrades are refused by the version check; a signed manifest of an older version is therefore harmless.
-- `nsh#914`: desktop TLS uses the webpki roots, so a custom host on a certificate chain they lack fails to connect.
