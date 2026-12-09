@@ -2423,22 +2423,55 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
-    let sticky: Vec<nsh_core::NodeId> = {
+pub(crate) fn front_sticky(view: &NshView) {
+    enum StickyIds {
+        Small([nsh_core::NodeId; 8], usize),
+        Set(rustc_hash::FxHashSet<nsh_core::NodeId>),
+    }
+    let sticky = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        s.sticky.iter().map(|c| c.cell).collect()
+        if s.sticky.is_empty() {
+            return;
+        }
+        if s.sticky.len() > 8 {
+            StickyIds::Set(s.sticky.iter().map(|c| c.cell).collect())
+        } else {
+            let mut ids = [0; 8];
+            for (dst, c) in ids.iter_mut().zip(s.sticky.iter()) {
+                *dst = c.cell;
+            }
+            StickyIds::Small(ids, s.sticky.len())
+        }
     };
-    if sticky.is_empty() {
-        return;
-    }
     let children = view.child_views();
-    let is_sticky = |v: &NshView| sticky.contains(&v.id());
-    let at_end = children.iter().rev().take_while(|v| is_sticky(v)).count();
-    let cells: Vec<&NshView> = children.iter().filter(|v| is_sticky(v)).collect();
-    if at_end == cells.len() {
+    let is_sticky = |v: &NshView| {
+        let id = v.id();
+        match &sticky {
+            StickyIds::Small(ids, len) => ids[..*len].contains(&id),
+            StickyIds::Set(set) => set.contains(&id),
+        }
+    };
+    let mut cells: Vec<&NshView> = Vec::new();
+    let mut needs_reorder = false;
+    for child in &children {
+        if is_sticky(child) {
+            cells.push(child);
+        } else if !cells.is_empty() {
+            needs_reorder = true;
+        }
+    }
+    if !needs_reorder {
         return;
     }
     let container: Retained<NSView> = view.container();
@@ -2447,12 +2480,6 @@ fn front_sticky(view: &NshView) {
         // in a scroll view's container).
         crate::surface::quiet(|| container.addSubview(cell.ns()));
     }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
 }
 
 // Mount items.
@@ -2640,12 +2667,14 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
     true
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
         std::mem::replace(&mut s.sticky, cells.into())
     };
@@ -2663,8 +2692,8 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.
