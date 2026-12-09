@@ -11979,6 +11979,231 @@ fn a_node_joining_a_group_in_a_state_reads_it() {
     assert_eq!(view_style_of(&batch, 3).unwrap().opacity, 1.0);
 }
 
+/// Views of `(id, parent, classes)` made and inserted in order.
+fn views_in(c: &mut Core<FakeEngine>, views: &[(NodeId, NodeId, &str)]) {
+    let mut ops = Vec::new();
+    for &(id, parent, classes) in views {
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(class_op(id, classes));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(c, ops);
+}
+
+/// The opacity `batch` restyles view `id` to, if it does.
+fn opacity_of(batch: &Option<MountBatch>, id: NodeId) -> Option<f32> {
+    batch
+        .as_ref()
+        .and_then(|b| view_style_of(b, id))
+        .map(|s| s.opacity)
+}
+
+#[test]
+fn a_groups_change_restyles_only_the_readers_of_what_changed() {
+    use crate::tailwind::state::{FOCUSED, HOVERED};
+    // A long list in a `group`: its hover restyles the few views that read
+    // `group-hover:` of it, and looks at no row that reads nothing.
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group");
+    let rows = 400;
+    let mut views = Vec::new();
+    for i in 0..rows {
+        views.push((1000 + 2 * i, 2, "h-4"));
+        views.push((1001 + 2 * i, 1000 + 2 * i, "h-2"));
+    }
+    views.extend([
+        (10, 2, "h-4 opacity-100 group-hover:opacity-50"),
+        (11, 2, "h-4 opacity-100 group-hover:opacity-50"),
+        // Reads the group's focus, not its hover.
+        (12, 2, "h-4 opacity-100 group-focus:opacity-25"),
+        // A named group: its readers read it alone.
+        (13, 2, "group/card h-8"),
+        (14, 13, "h-4 opacity-100 group-hover/card:opacity-30"),
+        (15, 13, "h-4 opacity-100 group-hover:opacity-50"),
+        // A nested `group` hides the outer one from the views inside it.
+        (16, 2, "group h-8"),
+        (17, 16, "h-4 opacity-100 group-hover:opacity-60"),
+    ]);
+    views_in(&mut c, &views);
+    c.commit().unwrap();
+    c.assert_group_readers_counted();
+    let work = |c: &mut Core<FakeEngine>| c.components.group_work.replace((0, 0));
+
+    work(&mut c);
+    c.set_states(2, HOVERED);
+    let batch = c.commit();
+    let (looked, restyled) = work(&mut c);
+    assert_eq!(opacity_of(&batch, 10), Some(0.5));
+    assert_eq!(opacity_of(&batch, 11), Some(0.5));
+    assert_eq!(opacity_of(&batch, 15), Some(0.5));
+    assert_eq!(opacity_of(&batch, 12), None);
+    assert_eq!(opacity_of(&batch, 14), None);
+    assert_eq!(opacity_of(&batch, 17), None);
+    // The three readers of its hover; before, all six group readers, and
+    // each of the 800 rows looked at.
+    assert_eq!(restyled, 3);
+    assert!(looked <= 8, "{looked} nodes looked at for a hover");
+
+    // The nested group's own hover reaches its reader.
+    c.set_states(16, HOVERED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 17), Some(0.6));
+    assert_eq!(work(&mut c).1, 1);
+    // The named group's.
+    c.set_states(13, HOVERED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 14), Some(0.3));
+    assert_eq!(opacity_of(&batch, 15), None);
+    assert_eq!(work(&mut c).1, 1);
+    // Focused while hovered: only the reader of its focus.
+    c.set_states(2, HOVERED | FOCUSED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 12), Some(0.25));
+    assert_eq!(opacity_of(&batch, 10), None);
+    assert_eq!(work(&mut c).1, 1);
+    // Left: back.
+    c.set_states(2, FOCUSED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 10), Some(1.0));
+    assert_eq!(opacity_of(&batch, 15), Some(1.0));
+    assert_eq!(opacity_of(&batch, 17), None);
+    c.assert_group_readers_counted();
+}
+
+#[test]
+fn group_readers_are_counted_as_the_tree_changes() {
+    use crate::tailwind::state::HOVERED;
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group");
+    views_in(
+        &mut c,
+        &[
+            (3, 2, "h-8"),
+            (4, 3, "h-4 opacity-100 group-hover:opacity-50"),
+            (5, 3, "h-4"),
+            (6, ROOT_ID, "h-8"),
+        ],
+    );
+    c.commit().unwrap();
+    c.assert_group_readers_counted();
+    // Moved out of the group, then back while it is hovered.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 6,
+            child: 3,
+            before: None,
+        }],
+    );
+    c.commit();
+    c.assert_group_readers_counted();
+    c.set_states(2, HOVERED);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        }],
+    );
+    let batch = c.commit();
+    c.assert_group_readers_counted();
+    assert_eq!(opacity_of(&batch, 4), Some(0.5));
+    // Its classes stop reading the group, then read it again.
+    apply(&mut c, vec![class_op(4, "h-4 opacity-100")]);
+    c.commit();
+    c.assert_group_readers_counted();
+    apply(
+        &mut c,
+        vec![class_op(4, "h-4 opacity-100 group-hover:opacity-50")],
+    );
+    let batch = c.commit();
+    c.assert_group_readers_counted();
+    assert_eq!(opacity_of(&batch, 4), Some(0.5));
+    // A part showing the group's press counts too.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 5,
+            prop: Prop::ProjectedActive(Some("")),
+        }],
+    );
+    c.commit();
+    c.assert_group_readers_counted();
+    // The view around it stops being a group (its hover, no longer
+    // tracked, is forgotten), then is one again and is hovered.
+    apply(&mut c, vec![class_op(2, "h-20")]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 4), Some(1.0));
+    apply(&mut c, vec![class_op(2, "group h-20")]);
+    c.commit();
+    c.set_states(2, HOVERED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 4), Some(0.5));
+    // Removed and released.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 3,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    c.commit();
+    c.assert_group_readers_counted();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 3,
+            },
+            Op::Release { id: 3 },
+        ],
+    );
+    c.commit();
+    c.assert_group_readers_counted();
+}
+
+#[test]
+fn a_part_that_is_a_group_passes_its_groups_press_on() {
+    use crate::tailwind::state::PRESSED;
+    // A control's part shows the control's press (`ProjectedActive`) and
+    // is a group of its own: the views inside it reading its
+    // `group-active:` follow the control's press.
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group/held");
+    views_in(
+        &mut c,
+        &[
+            (3, 2, "group/inner h-8"),
+            (4, 3, "h-4 opacity-100 group-active/inner:opacity-50"),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 3,
+            prop: Prop::ProjectedActive(Some("held")),
+        }],
+    );
+    c.commit().unwrap();
+    c.set_states(2, PRESSED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 4), Some(0.5));
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 4), Some(1.0));
+    c.assert_group_readers_counted();
+}
+
 #[test]
 fn untracked_states_are_forgotten() {
     use crate::tailwind::state::{HOVERED, PRESSED};

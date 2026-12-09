@@ -8,6 +8,9 @@
 //! children joined or left, so mounting a long list styles each row once.
 //! Ordinary restyling takes the position its node was last styled at while
 //! its parent's children did not move since (`known_position`).
+//! A group's state change restyles only the nodes inside it that read the
+//! group name and state bits that changed, and walks only the subtrees that
+//! hold such readers (`restyle_group_readers`).
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
 use crate::{
@@ -239,6 +242,77 @@ impl NodeParts {
     /// The group whose press it shows as a part.
     pub(super) fn active_group(&self) -> Option<&'static str> {
         self.active_group
+    }
+}
+
+/// Whether `node` reads a group's states: its classes have `group-*:`
+/// variants, or it shows a group's press as a part.
+pub(super) fn group_reader(node: &super::Node) -> bool {
+    node.classes
+        .as_ref()
+        .is_some_and(|c| c.deps() & deps::GROUP != 0)
+        || node
+            .parts
+            .as_ref()
+            .is_some_and(|p| p.active_group.is_some())
+}
+
+/// What changed of a group ([`Core::restyle_group_readers`]).
+struct GroupChange<'a> {
+    /// The group names whose readers it concerns; `None`: any group's (a
+    /// subtree that joined or left groups).
+    names: Option<&'a [Box<str>]>,
+    /// The [`state`] bits that changed.
+    states: u16,
+    /// The groups' `data-*` attributes changed.
+    data: bool,
+}
+
+impl GroupChange<'_> {
+    /// Whether the readers of group `name` are concerned, under groups
+    /// that hide the names set in `hidden` (bit `i`: `names[i]`; a name
+    /// past the 64th is never taken as hidden).
+    fn concerns(&self, name: &str, hidden: u64) -> bool {
+        self.names.is_none_or(|names| {
+            names
+                .iter()
+                .enumerate()
+                .any(|(i, n)| **n == *name && (i >= 64 || hidden & (1 << i) == 0))
+        })
+    }
+
+    /// Whether classes `c` read what changed of a group they read.
+    fn read_by(&self, c: &ClassList, hidden: u64) -> bool {
+        c.group_reads().iter().any(|r| {
+            (r.states & self.states != 0 || r.data && self.data) && self.concerns(&r.name, hidden)
+        })
+    }
+
+    /// `hidden`, with the names a group that is `groups` hides from the
+    /// nodes inside it.
+    fn hide(&self, groups: &[Box<str>], hidden: u64) -> u64 {
+        let Some(names) = self.names else {
+            return hidden;
+        };
+        names
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, n)| groups.contains(n))
+            .fold(hidden, |h, (i, _)| h | (1 << i))
+    }
+
+    /// Whether every name is hidden: nothing below reads this group.
+    fn all_hidden(&self, hidden: u64) -> bool {
+        match self.names {
+            Some(names) if names.len() <= 64 => {
+                let all = u64::MAX
+                    .checked_shr(u32::try_from(64 - names.len()).unwrap_or(64))
+                    .unwrap_or(0);
+                hidden & all == all
+            }
+            _ => false,
+        }
     }
 }
 
@@ -833,7 +907,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Restyles `key` if its classes read its states, and the nodes inside
-    /// it that read its group states.
+    /// it that read the group states that changed.
     pub(super) fn states_changed(&mut self, key: Key) {
         self.sync_reclaim_self(key);
         let Some(classes) = self.nodes[key as usize].classes.clone() else {
@@ -843,7 +917,20 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         if !classes.groups().is_empty() {
-            self.restyle_subtree(key, deps::GROUP);
+            let now = self.styled_states(key);
+            let node = &mut self.nodes[key as usize];
+            let changed = now ^ node.rare().group_seen;
+            node.set_rare(now, |r| &mut r.group_seen);
+            if changed != 0 {
+                self.restyle_group_readers(
+                    key,
+                    &GroupChange {
+                        names: Some(classes.groups()),
+                        states: changed,
+                        data: false,
+                    },
+                );
+            }
         }
     }
 
@@ -890,6 +977,7 @@ impl<M: TextEngine> Core<M> {
         if node.parts.as_ref().and_then(|p| p.active_group) == group {
             return;
         }
+        let was = group_reader(node);
         let base = node.classes.clone();
         let parts = node.parts.get_or_insert_with(|| {
             Box::new(NodeParts {
@@ -899,6 +987,7 @@ impl<M: TextEngine> Core<M> {
         });
         parts.active_group = group;
         parts.group_pressed = false;
+        self.group_reader_changed(key, was);
         self.states_changed(key);
     }
 
@@ -919,14 +1008,9 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         parts.group_pressed = pressed;
-        if !node
-            .classes
-            .as_ref()
-            .is_some_and(|c| c.deps() & deps::STATE != 0)
-        {
-            return;
-        }
-        self.restyle(key);
+        // Its styled states changed: its `active:` classes, and as a group
+        // the `group-active:` classes inside it.
+        self.states_changed(key);
     }
 
     /// The `data-*` attributes `key` shows as a part of a component
@@ -946,7 +1030,14 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         if !classes.groups().is_empty() {
-            self.restyle_subtree(key, deps::GROUP);
+            self.restyle_group_readers(
+                key,
+                &GroupChange {
+                    names: Some(classes.groups()),
+                    states: 0,
+                    data: true,
+                },
+            );
         }
     }
 
@@ -1335,10 +1426,8 @@ impl<M: TextEngine> Core<M> {
         if unchanged {
             return;
         }
-        let had_groups = node
-            .classes
-            .as_ref()
-            .is_some_and(|c| !c.groups().is_empty());
+        let was_reader = group_reader(node);
+        let old = node.classes.clone();
         let containers = |c: &Option<std::rc::Rc<ClassList>>| {
             c.as_ref()
                 .map(|c| c.containers().to_vec())
@@ -1346,15 +1435,37 @@ impl<M: TextEngine> Core<M> {
         };
         let had_containers = containers(&node.classes);
         node.classes = classes;
-        let has_groups = node
-            .classes
-            .as_ref()
-            .is_some_and(|c| !c.groups().is_empty());
+        let new = node.classes.clone();
         let containers_changed = had_containers != containers(&node.classes);
+        self.group_reader_changed(key, was_reader);
         self.update_tracking(key);
         self.restyle(key);
-        if had_groups || has_groups {
-            self.restyle_subtree(key, deps::GROUP);
+        // The groups it stopped or started being: the readers inside it of
+        // those names read another group now. A name it stays leaves them
+        // as they are (they read only its states and `data-*`).
+        fn groups(c: &Option<std::rc::Rc<ClassList>>) -> &[Box<str>] {
+            c.as_ref().map_or(&[], |c| c.groups())
+        }
+        let (old_groups, new_groups) = (groups(&old), groups(&new));
+        let moved: Vec<Box<str>> = old_groups
+            .iter()
+            .filter(|g| !new_groups.contains(g))
+            .chain(new_groups.iter().filter(|g| !old_groups.contains(g)))
+            .cloned()
+            .collect();
+        if !moved.is_empty() {
+            self.restyle_group_readers(
+                key,
+                &GroupChange {
+                    names: Some(&moved),
+                    states: u16::MAX,
+                    data: true,
+                },
+            );
+        }
+        if !new_groups.is_empty() {
+            let seen = self.styled_states(key);
+            self.nodes[key as usize].set_rare(seen, |r| &mut r.group_seen);
         }
         // It became or stopped being a container: what `@md:` reads moved.
         if containers_changed {
@@ -1568,11 +1679,6 @@ impl<M: TextEngine> Core<M> {
             self.flush_detached_node(k);
             let node = &self.nodes[k as usize];
             stack.extend_from_slice(&node.children);
-            let follows = changed & deps::GROUP != 0
-                && node
-                    .parts
-                    .as_ref()
-                    .is_some_and(|p| p.active_group.is_some());
             if node
                 .classes
                 .as_ref()
@@ -1580,9 +1686,139 @@ impl<M: TextEngine> Core<M> {
             {
                 self.restyle(k);
             }
+        }
+    }
+
+    /// Restyles the nodes inside group `key` that read what `change` says
+    /// changed of it: only subtrees that hold readers are walked
+    /// (`Node::group_inside`), and a group inside it of the same name hides
+    /// it from the readers below (they read the nearest one).
+    fn restyle_group_readers(&mut self, key: Key, change: &GroupChange<'_>) {
+        if self.nodes[key as usize].group_inside == 0 {
+            return;
+        }
+        let mut stack: Vec<(Key, u64)> = Vec::new();
+        self.push_group_readers(key, 0, &mut stack);
+        while let Some((k, hidden)) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let reads = node
+                .classes
+                .as_ref()
+                .is_some_and(|c| c.deps() & deps::GROUP != 0 && change.read_by(c, hidden));
+            // A part showing a group's press reads its `PRESSED`.
+            let follows = change.states & state::PRESSED != 0
+                && node
+                    .parts
+                    .as_ref()
+                    .and_then(|p| p.active_group)
+                    .is_some_and(|g| change.concerns(g, hidden));
+            let groups = node.classes.clone().filter(|c| !c.groups().is_empty());
+            if node.group_inside != 0 {
+                // Its own classes read the groups around it; those inside
+                // it read its own groups first.
+                let inner = groups
+                    .as_ref()
+                    .map_or(hidden, |c| change.hide(c.groups(), hidden));
+                if !change.all_hidden(inner) {
+                    self.push_group_readers(k, inner, &mut stack);
+                }
+            }
+            if change.names.is_none() && groups.is_some() {
+                // Every reader inside it is restyled below: they read its
+                // states as they are now.
+                let seen = self.styled_states(k);
+                self.nodes[k as usize].set_rare(seen, |r| &mut r.group_seen);
+            }
+            self.group_work(1, usize::from(reads));
+            if reads {
+                self.restyle(k);
+            }
             if follows {
                 self.group_press_changed(k);
             }
+        }
+    }
+
+    /// Pushes the children of `key` that read a group's states or hold
+    /// nodes that do, with the names `hidden` from them.
+    fn push_group_readers(&mut self, key: Key, hidden: u64, stack: &mut Vec<(Key, u64)>) {
+        self.flush_detached_node(key);
+        for &c in &self.nodes[key as usize].children {
+            let n = &self.nodes[c as usize];
+            // A reorder batch lists a row before it joins (`insert`).
+            if n.parent == key && (n.group_inside != 0 || group_reader(n)) {
+                stack.push((c, hidden));
+            }
+        }
+    }
+
+    /// `looked` more nodes looked at for a group's change, `restyled` of
+    /// them restyled ([`super::components::Components::group_work`]).
+    #[cfg(test)]
+    fn group_work(&self, looked: usize, restyled: usize) {
+        let work = &self.components.group_work;
+        let (l, r) = work.get();
+        work.set((l + looked, r + restyled));
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn group_work(&self, _looked: usize, _restyled: usize) {}
+
+    /// `key` read a group's states (`was`), or not: the counts of the
+    /// nodes around it follow ([`Core::count_group_readers`]).
+    fn group_reader_changed(&mut self, key: Key, was: bool) {
+        let is = group_reader(&self.nodes[key as usize]);
+        if is != was {
+            self.count_group_readers(key, if is { 1 } else { -1 });
+        }
+    }
+
+    /// `key` joined its parent (`linked`) or is about to leave it: the
+    /// group readers in it count in the nodes around it, or no longer.
+    pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) {
+        let node = &self.nodes[key as usize];
+        let n = i64::from(node.group_inside) + i64::from(group_reader(node));
+        if n != 0 {
+            self.count_group_readers(key, if linked { n } else { -n });
+        }
+    }
+
+    /// Adds `delta` to the group readers counted inside each node around
+    /// `key` (`Node::group_inside`).
+    fn count_group_readers(&mut self, key: Key, delta: i64) {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &mut self.nodes[k as usize];
+            let count = i64::from(node.group_inside) + delta;
+            debug_assert!(count >= 0, "group readers counted below zero");
+            node.group_inside = u32::try_from(count.max(0)).unwrap_or(u32::MAX);
+            k = node.parent;
+        }
+    }
+
+    /// Checks every node's count of the group readers inside it
+    /// (`Node::group_inside`) against a count of them.
+    #[cfg(test)]
+    pub(super) fn assert_group_readers_counted(&self) {
+        for (k, node) in self.nodes.iter() {
+            let mut n = 0u32;
+            // Each child with the node it is listed under: a stale entry
+            // (a deferred detach) belongs to another parent now.
+            let mut stack: Vec<(Key, Key)> = node.children.iter().map(|&c| (c, k as Key)).collect();
+            while let Some((c, under)) = stack.pop() {
+                let child = &self.nodes[c as usize];
+                if child.parent != under {
+                    continue;
+                }
+                n += u32::from(group_reader(child));
+                stack.extend(child.children.iter().map(|&g| (g, c)));
+            }
+            assert_eq!(
+                node.group_inside, n,
+                "group readers inside node {}",
+                node.id
+            );
         }
     }
 
@@ -1597,7 +1833,7 @@ impl<M: TextEngine> Core<M> {
             .classes
             .as_ref()
             .is_some_and(|c| c.deps() & deps::GROUP != 0);
-        if !reads && node.children.is_empty() {
+        if !reads && node.group_inside == 0 {
             return;
         }
         let mut k = parent;
@@ -1616,7 +1852,22 @@ impl<M: TextEngine> Core<M> {
         if reads {
             self.restyle(key);
         }
-        self.restyle_subtree(key, deps::GROUP);
+        if self.nodes[key as usize]
+            .classes
+            .as_ref()
+            .is_some_and(|c| !c.groups().is_empty())
+        {
+            let seen = self.styled_states(key);
+            self.nodes[key as usize].set_rare(seen, |r| &mut r.group_seen);
+        }
+        self.restyle_group_readers(
+            key,
+            &GroupChange {
+                names: None,
+                states: u16::MAX,
+                data: true,
+            },
+        );
     }
 
     /// `parent`'s children moved (one joined or left): their positions are

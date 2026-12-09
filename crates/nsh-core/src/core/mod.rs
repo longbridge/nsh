@@ -748,6 +748,11 @@ struct Node {
     /// (`ElementRef::hover_at`): its classes and the `group-hover:`
     /// classes inside it read it with its own states.
     passed_hover: bool,
+    /// How many nodes inside it (not itself) read a group's states: their
+    /// classes have `group-*:` variants or they show a group's press
+    /// (`classes.rs` `count_group_readers`). A group whose subtree has none
+    /// is not walked when its states change.
+    group_inside: u32,
     /// What only some nodes have: state styles, the styles of a page's
     /// header or a list's content ([`classes::NodeParts`]).
     parts: Option<Box<classes::NodeParts>>,
@@ -901,6 +906,10 @@ struct Rare {
     /// canvases inside it); `None` while it sets none.
     paint: Option<Rc<PaintStyle>>,
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
+    /// A group's: the states the `group-*:` classes inside it were last
+    /// told of (`classes.rs` `states_changed`): only the readers of the bits
+    /// that differ from these are restyled.
+    group_seen: u16,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
     /// A shader's program, uniforms and layer.
@@ -1016,6 +1025,7 @@ impl Default for Rare {
             component: None,
             control: None,
             animated: Vec::new(),
+            group_seen: 0,
             data: Box::default(),
             paint: None,
             drawing: None,
@@ -1298,6 +1308,7 @@ impl Node {
             },
             projected: 0,
             passed_hover: false,
+            group_inside: 0,
             parts: None,
             positional: Positional::NONE,
             spaced: false,
@@ -9088,12 +9099,14 @@ impl<M: TextEngine> Core<M> {
         }
         self.dirty_overlay_listeners();
         self.rust_rows.remove(&old_id);
+        self.group_readers_linked(old_key, false);
         self.nodes[old_key as usize].parent = NO_KEY;
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
+        self.group_readers_linked(new_key, true);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
@@ -9313,6 +9326,7 @@ impl<M: TextEngine> Core<M> {
             self.set_hidden_in_text(child, false);
         }
         self.nodes[child as usize].parent = parent;
+        self.group_readers_linked(child, true);
         if self.nodes[child as usize].kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
@@ -9624,6 +9638,7 @@ impl<M: TextEngine> Core<M> {
             self.adjust_reclaim_ancestors(parent, -u, -n);
         }
         let was_inline = self.nodes[key as usize].inline;
+        self.group_readers_linked(key, false);
         self.nodes[key as usize].parent = NO_KEY;
         if child_overlays > 0 {
             self.queue_subtree_overlays(key);
