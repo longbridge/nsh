@@ -3203,6 +3203,8 @@ mod tests {
 
         // 1. Device loss during `ResizeBuffers` on the main window resets `gfx`
         // and recovers both main and secondary windows.
+        eprintln!("[diag] main {:?} sec {:?}", main_hwnd.0, sec_hwnd.0);
+        crate::gfx::diag_enable(true);
         let gen_before = crate::gfx::generation();
         let main_ptr_before = surface.swap.borrow().as_ref().unwrap().raw_ptr();
         let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
@@ -3255,6 +3257,7 @@ mod tests {
         wait_ready();
         let gen_before = crate::gfx::generation();
         let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
+        crate::gfx::diag(format_args!("section 2 starts"), false);
         crate::gfx::fail_next_target(DXGI_ERROR_DEVICE_REMOVED);
         paint(surface, &sec);
         assert_ne!(crate::gfx::generation(), gen_before);
@@ -3269,6 +3272,22 @@ mod tests {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        crate::gfx::diag(
+            format_args!(
+                "section 2 end: swap {:?} shown {:?} count {} armed {} invalid {} painting {}",
+                sec.swap
+                    .borrow()
+                    .as_ref()
+                    .map(|s| s.raw_ptr() != sec_ptr_before),
+                sec.swap.borrow().as_ref().map(|s| s.shows_a_frame()),
+                sec.retry_count.get(),
+                sec.retry_armed.get(),
+                sec.invalid.get(),
+                sec.painting.get()
+            ),
+            false,
+        );
+        crate::gfx::diag_enable(false);
         assert!(
             sec.swap
                 .borrow()
@@ -3279,6 +3298,8 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+        // TEMP DIAG: always fail so the log is printed.
+        panic!("diag run: test body passed");
     }
 
     #[test]
