@@ -1417,8 +1417,9 @@ struct TextContext<P> {
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
-    /// Its size in the layout is that estimate: measured for real once it
-    /// is made.
+    /// Its size, minimum width, or baseline in the layout came from a
+    /// deferred estimate or omission (`cull.rs`): measured for real once
+    /// its view is made.
     estimated: bool,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
@@ -15754,6 +15755,7 @@ fn min_content_width<M: TextEngine>(
     }
     if cx.deferred {
         // Its longest word, estimated (not kept: measured once it is made).
+        cx.estimated = true;
         return cx
             .text
             .text
@@ -15893,6 +15895,7 @@ fn text_baseline<M: TextEngine>(
     width: f32,
 ) -> Option<Points> {
     if cx.deferred {
+        cx.estimated = true;
         return None;
     }
     if let Some((w, baseline)) = cx.baseline
