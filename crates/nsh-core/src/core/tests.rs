@@ -12263,6 +12263,164 @@ fn a_part_that_is_a_group_passes_its_groups_press_on() {
     c.assert_group_readers_counted();
 }
 
+/// A control (2), already pressed, and a view (5) out of it.
+fn pressed_control() -> Core<FakeEngine> {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "group/held");
+    view_with_classes(&mut c, 5, "h-8");
+    c.commit().unwrap();
+    c.set_states(2, crate::tailwind::state::PRESSED);
+    c.commit();
+    c
+}
+
+/// Part 3 with `classes`, holding view 4 with `inner`, joins control 2;
+/// `projected`: it shows the control's press from the start.
+fn part_joins(c: &mut Core<FakeEngine>, classes: &str, inner: &str, projected: bool) {
+    let mut ops = vec![
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        class_op(3, classes),
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        class_op(4, inner),
+        Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        },
+    ];
+    if projected {
+        ops.push(Op::SetProp {
+            id: 3,
+            prop: Prop::ProjectedActive(Some("held")),
+        });
+    }
+    ops.push(Op::Insert {
+        parent: 2,
+        child: 3,
+        before: None,
+    });
+    apply(c, ops);
+}
+
+#[test]
+fn a_part_that_is_a_group_meeting_a_pressed_control_passes_its_release_on() {
+    // A part that is a group of its own joins a control already pressed,
+    // or starts showing its press then: the views inside it reading its
+    // `group-active:` show the press, then the release.
+    for projected in [true, false] {
+        let mut c = pressed_control();
+        part_joins(
+            &mut c,
+            "group/inner h-8",
+            "h-4 opacity-100 group-active/inner:opacity-50",
+            projected,
+        );
+        let batch = c.commit();
+        if !projected {
+            apply(
+                &mut c,
+                vec![Op::SetProp {
+                    id: 3,
+                    prop: Prop::ProjectedActive(Some("held")),
+                }],
+            );
+            let batch = c.commit();
+            assert_eq!(opacity_of(&batch, 4), Some(0.5), "told later");
+        } else {
+            assert_eq!(opacity_of(&batch, 4), Some(0.5), "joined");
+        }
+        c.set_states(2, 0);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, 4), Some(1.0), "projected: {projected}");
+        c.assert_group_readers_counted();
+    }
+}
+
+#[test]
+fn a_part_meeting_a_pressed_control_shows_its_press() {
+    use crate::tailwind::state::PRESSED;
+    // A part (`active:`) joins a control already pressed: it shows the
+    // press, then the release.
+    let part = "h-8 opacity-100 active:opacity-75";
+    let mut c = pressed_control();
+    part_joins(&mut c, part, "h-4", true);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(0.75));
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0));
+    // It leaves the pressed control, then comes back after its release.
+    let mut c = pressed_control();
+    part_joins(&mut c, part, "h-4", true);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5,
+            child: 3,
+            before: None,
+        }],
+    );
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0), "left");
+    c.set_states(2, 0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        }],
+    );
+    c.commit();
+    c.set_states(2, PRESSED);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(0.75), "pressed again");
+    c.set_states(2, 0);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 3), Some(1.0), "released again");
+    c.assert_group_readers_counted();
+}
+
+#[test]
+fn a_groups_first_hover_gives_it_no_rare_parts() {
+    use crate::tailwind::state::HOVERED;
+    // The rows of a list, each a `group`: the pointer passing over them
+    // hovers each for the first time, which must not allocate per row.
+    let mut c = core();
+    view_with_classes(&mut c, 2, "h-full");
+    let rows = 20;
+    let mut views = Vec::new();
+    for i in 0..rows {
+        views.push((100 + 2 * i, 2, "group h-4"));
+        views.push((
+            101 + 2 * i,
+            100 + 2 * i,
+            "h-2 opacity-100 group-hover:opacity-50",
+        ));
+    }
+    views_in(&mut c, &views);
+    c.commit().unwrap();
+    for i in 0..rows {
+        let row = 100 + 2 * i;
+        c.set_states(row, HOVERED);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, row + 1), Some(0.5));
+        c.set_states(row, 0);
+        let batch = c.commit();
+        assert_eq!(opacity_of(&batch, row + 1), Some(1.0));
+        let key = c.key(row).unwrap();
+        assert!(c.nodes[key as usize].rare.is_none(), "row {row}");
+    }
+}
+
 #[test]
 fn untracked_states_are_forgotten() {
     use crate::tailwind::state::{HOVERED, PRESSED};
@@ -74167,7 +74325,7 @@ fn space_y_with_positional_children_stays_linear_and_matches_full_restyle() {
     let count = children.len();
     for (i, &k) in children.iter().enumerate() {
         let expected_spaced = i + 1 < count;
-        assert_eq!(c.nodes[k as usize].spaced, expected_spaced, "child {i}");
+        assert_eq!(c.nodes[k as usize].spaced(), expected_spaced, "child {i}");
         let expected_bits = Core::<FakeEngine>::position_at(i, count);
         assert_eq!(
             c.nodes[k as usize].position_used, expected_bits,
@@ -74196,7 +74354,7 @@ fn space_y_with_positional_children_stays_linear_and_matches_full_restyle() {
         ],
     );
     c.commit();
-    assert!(!c.nodes[c.key(10).unwrap() as usize].spaced);
+    assert!(!c.nodes[c.key(10).unwrap() as usize].spaced());
 }
 
 /// Relations indexed by `Key` keep `sync_relations`, updates, description

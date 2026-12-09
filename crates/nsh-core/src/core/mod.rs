@@ -681,7 +681,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…), kept in a byte: the core keeps one record per node.
+/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
+/// core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -698,9 +699,19 @@ impl Positional {
     /// Its `space-*` children moved and wait in `Core::position_parents`
     /// for their spacing margins to be synced (`classes.rs` `flush_positions`).
     const SPACING: Self = Self(8);
+    /// It is styled with the margin its parent's `space-*` gives it.
+    const SPACED: Self = Self(16);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
+    }
+
+    fn set(&mut self, flag: Self, on: bool) {
+        if on {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
     }
 
     fn remove(&mut self, flag: Self) {
@@ -753,14 +764,18 @@ struct Node {
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
     /// is not walked when its states change.
     group_inside: u32,
+    /// A group's: the states the `group-*:` classes inside it were last
+    /// told of (`classes.rs` `states_changed`): only the readers of the bits
+    /// that differ from these are restyled. Kept here, not with what only
+    /// some nodes have, as every group row of a list sets it on its first
+    /// hover: that must not allocate.
+    group_seen: u16,
     /// What only some nodes have: state styles, the styles of a page's
     /// header or a list's content ([`classes::NodeParts`]).
     parts: Option<Box<classes::NodeParts>>,
-    /// What its children's positions among them are to it
-    /// ([`Positional`]).
+    /// What its children's positions among them are to it, and whether
+    /// it is spaced among its siblings ([`Positional`]).
     positional: Positional,
-    /// Styled with the margin its parent's `space-*` gives it.
-    spaced: bool,
     /// What the views above it passed on to it, as it took it last
     /// ([`Core::inherit`]): its texts, inputs and drawings read it, and its
     /// classes its color (`currentColor`). Taken out of the tree, it keeps
@@ -906,10 +921,6 @@ struct Rare {
     /// canvases inside it); `None` while it sets none.
     paint: Option<Rc<PaintStyle>>,
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
-    /// A group's: the states the `group-*:` classes inside it were last
-    /// told of (`classes.rs` `states_changed`): only the readers of the bits
-    /// that differ from these are restyled.
-    group_seen: u16,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
     /// A shader's program, uniforms and layer.
@@ -1025,7 +1036,6 @@ impl Default for Rare {
             component: None,
             control: None,
             animated: Vec::new(),
-            group_seen: 0,
             data: Box::default(),
             paint: None,
             drawing: None,
@@ -1065,6 +1075,11 @@ thread_local! {
 }
 
 impl Node {
+    /// It is styled with the margin its parent's `space-*` gives it.
+    fn spaced(&self) -> bool {
+        self.positional.has(Positional::SPACED)
+    }
+
     /// Its rare parts, the defaults while it has set none.
     fn rare(&self) -> &Rare {
         match &self.rare {
@@ -1309,9 +1324,9 @@ impl Node {
             projected: 0,
             passed_hover: false,
             group_inside: 0,
+            group_seen: 0,
             parts: None,
             positional: Positional::NONE,
-            spaced: false,
             inherits: inherited.clone(),
             ch: 0.0,
             reads_ch: false,
@@ -5943,7 +5958,8 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id)?;
         let node = &mut self.nodes[key as usize];
         node.set_rare(patch, |r| &mut r.inline_style);
-        if node.classes.is_some() || node.spaced || node.rare().inline_style.reads_current_color() {
+        if node.classes.is_some() || node.spaced() || node.rare().inline_style.reads_current_color()
+        {
             self.restyle(key);
             return Ok(());
         }
@@ -6508,7 +6524,7 @@ impl<M: TextEngine> Core<M> {
             list.set_mirrored(mirrored);
         }
         // A spaced child's margin is on its end side.
-        let logical = node.has_logical || node.spaced;
+        let logical = node.has_logical || node.spaced();
         let kind = node.kind;
         if let Some(base) = node
             .rare
