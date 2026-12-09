@@ -252,7 +252,8 @@
   when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
   final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the
   text is sent once, with its attachments' sizes. A text sized by its content whose attachment is sized by its width
-  (a cyclic percentage) fits them once per commit (`attachments_fitted`). Then it becomes an object replacement
+  (a cyclic percentage) fits them once per commit (`attachments_fitted`) and keeps the width it then takes as theirs,
+  so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
   character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
   it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
   box, `align-*` classes; a node field like `zIndex`, a change rebuilds the block) places it in its line:

@@ -12695,10 +12695,17 @@ impl<M: TextEngine> Core<M> {
         let Some(l) = self.nodes[key as usize].layout else {
             return false;
         };
-        if self.attachments_fitted.contains(&key) {
+        let fitted = self.attachments_fitted.contains(&key);
+        let cx = self.text_cx(l);
+        if fitted {
+            // Fitted once in this commit, the text took another width from
+            // them: sized by its content, its attachments by its width (a
+            // cyclic percentage). That width is the one they settle in, or
+            // each later layout of the text would fit them again and widen
+            // it again.
+            cx.attachment_width = Some(width);
             return false;
         }
-        let cx = self.text_cx(l);
         if cx.attachment_width == Some(width) {
             return false;
         }

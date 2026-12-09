@@ -16502,13 +16502,36 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
     assert_eq!(current(&batch), None);
 }
 
+/// One line of characters 8pt wide, where each attachment takes its own
+/// width (as CoreText's run delegates do): a text's width follows its
+/// attachments'.
+struct AttachmentWidthEngine;
+
+impl TextEngine for AttachmentWidthEngine {
+    type Prepared = f32;
+
+    fn prepare(&self, text: &AttributedText) -> f32 {
+        let chars = text.text.chars().count() - text.attachments.len();
+        chars as f32 * 8.0 + text.attachments.iter().map(|a| a.width.0).sum::<f32>()
+    }
+
+    fn measure(&self, w: &f32, _: Option<Points>) -> Size<Points> {
+        size_pt(*w, 16.0)
+    }
+
+    fn layout(&self, _: &f32, _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
 /// A text sized by its content holding an attachment sized by the text's
 /// width (a cyclic percentage, as CSS calls it) settles: its attachments
-/// take its width once per commit, and a commit with nothing new sends
-/// nothing.
+/// take its width once per commit, it keeps the width it then takes, and
+/// later changes that leave that width alone do not fit them again (each
+/// fit would widen the text again).
 #[test]
 fn an_attachment_sized_by_a_text_sized_by_it_settles() {
-    let mut c = core();
+    let mut c = Core::new(AttachmentWidthEngine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -16538,7 +16561,7 @@ fn an_attachment_sized_by_a_text_sized_by_it_settles() {
             style_op(
                 5,
                 &[
-                    ("width", StyleValue::Str("50%")),
+                    ("width", StyleValue::Str("100%")),
                     ("height", StyleValue::Number(10.0)),
                 ],
             ),
@@ -16565,9 +16588,23 @@ fn an_attachment_sized_by_a_text_sized_by_it_settles() {
         ],
     );
     let batch = c.commit().unwrap();
-    // The text is 5 characters wide (40pt), its attachment half of that.
-    assert_eq!(frame_of(&batch, 5).map(|f| f.size.width.0), Some(20.0));
+    // Its 4 characters (32pt), then the attachment in that width.
+    assert_eq!(frame_of(&batch, 5).map(|f| f.size.width.0), Some(32.0));
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width.0), Some(64.0));
     assert!(c.commit().is_none(), "nothing changed");
+    // Text of the same width, laid out again: neither grows.
+    for text in ["abce", "abcd"] {
+        apply(
+            &mut c,
+            vec![Op::SetText {
+                id: 4,
+                text: text.into(),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 5), None, "the attachment keeps its size");
+        assert_eq!(frame_of(&batch, 3), None, "the text keeps its size");
+    }
 }
 
 /// An attachment is laid out in the width of its text's content box, as
