@@ -2848,6 +2848,21 @@ impl<M: TextEngine> Core<M> {
         self.components.runtime.set_updater(updater);
     }
 
+    /// Warns (once per page) of a `NavPage` put anywhere but in a
+    /// `NavStack`: only a stack shows its pages, so it would be blank.
+    fn warn_misplaced_page(&mut self, parent: NodeId, child: NodeId) {
+        let (Ok(p), Ok(c)) = (self.key(parent), self.key(child)) else {
+            return;
+        };
+        if self.nodes[c as usize].kind == Kind::Screen && self.nodes[p as usize].kind != Kind::Stack
+        {
+            self.deny(format!(
+                "a `NavPage` (node {child}) is rendered outside a `NavStack`: it is not shown; \
+                 render it from a `NavStack`'s route, or use a `View`"
+            ));
+        }
+    }
+
     /// Logs (once) that the app was refused `what`.
     fn deny(&mut self, what: String) {
         if self.denied.len() < 256 && self.denied.insert(what.clone()) {
@@ -3752,6 +3767,7 @@ impl<M: TextEngine> Core<M> {
                 before,
             } => {
                 self.insert(parent, child, before)?;
+                self.warn_misplaced_page(parent, child);
                 // Its corners follow its new parent's.
                 if let Ok(key) = self.key(child)
                     && self.nodes[key as usize].rare().parent_corners
