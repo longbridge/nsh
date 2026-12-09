@@ -16,7 +16,8 @@
 // (`onImagePress`), task boxes' presses (`onTaskPress`), a context menu
 // with an item of the app's (`contextMenu`, `onContextMenuSelect`),
 // and the static functions
-// (`TextView.parse`, `TextView.parseHtml`, `TextView.plainText`; emphasis
+// (`TextView.parse`, `TextView.parseHtml`, `TextView.plainText`,
+// `TextView.stream` whose updates are what `parse` makes; emphasis
 // beside CJK text read by the CJK-friendly rule, a tag that names no
 // element read as text, bare URLs ending at CJK text, escaped brackets
 // around reference numbers read as text, links and images left out;
@@ -90,6 +91,13 @@ function App() {
   const plain = TextView.parse("[a](https://a.com) ![i](i.png)", { links: false, images: false }).blocks[0];
   // Single line breaks kept as hard breaks instead of flowing as spaces.
   const preserved = TextView.parse("one\ntwo", { preserveLineBreaks: true }).blocks[0];
+  // A reply read as it grows (a fenced code block still open, then a
+  // table), and once edited where it began: every update is the document
+  // `parse` makes of the same text.
+  const reply = "# Plan\n\nRun:\n\n```sh\nmake test\nmake lint\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n";
+  const stream = TextView.stream({ streaming: true });
+  const streamed = [...Array.from({ length: reply.length }, (_, i) => reply.slice(0, i + 1)), "# Done" + reply.slice(6)]
+    .every((text) => JSON.stringify(stream.update(text)) === JSON.stringify(TextView.parse(text, { streaming: true })));
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <TextView
@@ -184,6 +192,7 @@ function App() {
       />
       <Text>{`Unknown tag: ${TextView.plainText(TextView.parse("<US tech> up"))}`}</Text>
       <Text>{`Line breaks: ${preserved.type === "paragraph" ? preserved.content.map((i) => (i.type === "text" ? i.text : i.type)).join(",") : preserved.type}`}</Text>
+      <Text>{`Streamed: ${streamed ? "same as parsed" : "differs"}`}</Text>
       <TextView
         document={{ blocks: [{ type: "codeBlock", id: "annotated", code: "Annotated code", wrap: true,
           content: [{ type: "strong", content: [{ type: "text", text: "Annotated code" }] }] }] }}

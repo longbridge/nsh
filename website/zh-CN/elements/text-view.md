@@ -672,6 +672,7 @@ fn message() -> impl IntoElement {
 |---|---|---|
 | `TextView.parse(markdown, options?, extensions?)` | `TextView::parse(markdown, options, extensions)` | `markdown` 属性会显示的 `TextViewDocument`。 |
 | `TextView.parseHtml(html, extensions?)` | `TextView::parse_html(html, extensions)` | `html` 属性会显示的 `TextViewDocument`。 |
+| `TextView.stream(options?, extensions?)` | `MarkdownStream::new(parser)` | 一个流：每次变化都用完整文本调用 `update(markdown)`，返回 `parse` 会返回的 `TextViewDocument`，只重新解析还可能变化的块。 |
 | `TextView.plainText(document)` | `TextView::plain_text(document)`、`Document::plain_text()` | 去掉标记的文档文本：文档块之间以空行分隔，列表项和表格行以换行分隔，单元格以制表符分隔。 |
 
 复制整条回复的按钮：
@@ -704,7 +705,7 @@ fn copy_reply(reply: Signal<SharedString>) -> impl IntoElement {
 
 Rust 视图从 `nsh-base` crate 使用同一个组件，上面的示例都有对应的 Rust 标签页。有三样是 Rust 专有的：应用自己的高亮器、按部件给出的类型化样式和 Markdown 插件，都通过 `provide_context` 交给一个视图下面的每个 `TextView`。文档类型位于 `nsh_base::text_view` 下，那里的 `Parser` 还能带插件读取文档（`Parser::new().plugin(..).markdown(source)`）。
 
-要在展示前修改流式回复的文档，为每条回复保留一个同模块的 `MarkdownStream::new(parser)`，每次变化都用完整回复调用 `stream.update(source)`。它和 `TextView` 处理 `markdown` 一样，只重新解析还可能变化的块，返回的 `Document` 可以修改后作为 `document` 传入。
+要在展示前修改流式回复的文档，为每条回复保留一个流（TS 用 `TextView.stream()`，Rust 用同模块的 `MarkdownStream::new(parser)`），每次变化都用完整回复调用 `stream.update(source)`。它和 `TextView` 处理 `markdown` 一样，只重新解析还可能变化的块，返回的 `Document` 可以修改后作为 `document` 传入。
 
 <a id="syntax-highlighting"></a>
 

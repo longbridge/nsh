@@ -17,7 +17,8 @@ use nsh_core::{
 
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
-    Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, MarkdownStream, Parser,
+    Table,
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
@@ -2891,6 +2892,23 @@ impl TextView {
             .markdown(&markdown)
     }
 
+    /// A stream of Markdown read as it grows (a reply typed out by an AI
+    /// model), with `options` and `extensions` as `parse` takes them: each
+    /// `update` returns the document `parse` returns for the same text, and
+    /// reads again only the blocks that can still change.
+    pub fn stream(
+        options: Option<MarkdownOptions>,
+        extensions: Option<Vec<MarkdownExtension>>,
+    ) -> TextViewStream {
+        TextViewStream {
+            stream: std::cell::RefCell::new(MarkdownStream::new(
+                Parser::new()
+                    .options(options.unwrap_or_default())
+                    .extensions(extensions.unwrap_or_default()),
+            )),
+        }
+    }
+
     /// HTML `html` read into a document, as the `html` prop reads it.
     pub fn parse_html(html: String, extensions: Option<Vec<MarkdownExtension>>) -> Document {
         Parser::new()
@@ -2903,6 +2921,25 @@ impl TextView {
     /// by line breaks, cells by tabs.
     pub fn plain_text(document: Document) -> String {
         document.plain_text()
+    }
+}
+
+/// Markdown read again as it changes (`TextView.stream` makes one): an app
+/// that builds its own document from a streamed reply (marks it, adds its
+/// own nodes) and passes it as `document` reads only what changed.
+#[class]
+pub struct TextViewStream {
+    stream: std::cell::RefCell<MarkdownStream>,
+}
+
+#[class]
+impl TextViewStream {
+    /// The document of `markdown`, the whole current text: equal to
+    /// `TextView.parse` of it with the stream's options and extensions. A
+    /// text that does not extend the last one is read again where it
+    /// differs.
+    pub fn update(&self, markdown: String) -> Document {
+        self.stream.borrow_mut().update(markdown)
     }
 }
 

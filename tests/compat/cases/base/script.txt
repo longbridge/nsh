@@ -774,6 +774,8 @@ expect Aligned: paragraph center, heading right, paragraph center, paragraph non
 expect Centered heading
 expect Right paragraph
 expect Line breaks: one,break,two
+# A stream's updates are the documents parse makes of the same texts.
+expect Streamed: same as parsed
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code

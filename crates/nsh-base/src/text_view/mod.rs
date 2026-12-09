@@ -38,6 +38,6 @@ pub use self::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
         TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewImageContext,
         TextViewImageLink, TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem,
-        TextViewProps, TextViewSelectionEvent, TextViewTaskPressEvent, text_view,
+        TextViewProps, TextViewSelectionEvent, TextViewStream, TextViewTaskPressEvent, text_view,
     },
 };

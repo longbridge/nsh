@@ -74,6 +74,7 @@ mod storage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod system;
 mod test_ui;
+mod text_view_stream;
 mod theme;
 mod url_scheme;
 mod websocket;

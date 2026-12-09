@@ -769,6 +769,7 @@ A code block's `id` is the app's: `onCodeBlockAction` hands the block back with 
 |---|---|---|
 | `TextView.parse(markdown, options?, extensions?)` | `TextView::parse(markdown, options, extensions)` | The `TextViewDocument` the `markdown` prop would show. |
 | `TextView.parseHtml(html, extensions?)` | `TextView::parse_html(html, extensions)` | The `TextViewDocument` the `html` prop would show. |
+| `TextView.stream(options?, extensions?)` | `MarkdownStream::new(parser)` | A stream whose `update(markdown)`, given the whole text on every change, returns the `TextViewDocument` `parse` would, reading again only the blocks that can still change. |
 | `TextView.plainText(document)` | `TextView::plain_text(document)`, `Document::plain_text()` | The document's text without markup: blocks separated by blank lines, list items and table rows by line breaks, cells by tabs. |
 
 A copy button for a whole reply:
@@ -802,8 +803,8 @@ are Rust's own: an app's highlighter, typed styles by part and Markdown plugins,
 a view with `provide_context`. The document types are under `nsh_base::text_view`, where `Parser` also reads
 documents with plugins (`Parser::new().plugin(..).markdown(source)`).
 
-To change a streaming reply's document before showing it, keep one `MarkdownStream::new(parser)` from the same
-module per reply and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
+To change a streaming reply's document before showing it, keep one stream per reply (`TextView.stream()` in TS,
+`MarkdownStream::new(parser)` from the same module in Rust) and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
 that can still change, as `TextView` does with `markdown`, and returns a `Document` you can edit and pass as `document`.
 
 ### Syntax highlighting

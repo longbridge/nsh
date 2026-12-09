@@ -83,8 +83,10 @@ colored with the theme's tokens; the app restyles each part over it.
   on a line of its own after the last block (a rule, a render function's content), so it follows the text as it
   streams.
 - **Static functions** (`#[module] impl TextView`, synchronous): `TextView.parse(markdown, options?, extensions?)`,
-  `TextView.parseHtml(html, extensions?)` and `TextView.plainText(document)` (`Document::plain_text`: what copying a
-  whole reply gives); in Rust the same associated functions. The document types stay under `nsh_base::text_view`
+  `TextView.parseHtml(html, extensions?)`, `TextView.plainText(document)` (`Document::plain_text`: what copying a
+  whole reply gives) and `TextView.stream(options?, extensions?)` (a `TextViewStream` class holding a
+  `MarkdownStream`; its `update(markdown)` is the TS side of `MarkdownStream::update`); in Rust the same associated
+  functions. The document types stay under `nsh_base::text_view`
   (short names such as `Block` and `Image` would clash at the crate root); their TS names are `TextView*`.
 - **Render functions** (`Option<Renderer<T>>` props, `docs/dev/components.md`) put the app's content in place of a part
   (`renderCodeBlock`, `renderMath`, `renderImage`, `renderCustom`) or beside it (`renderCodeBlockAction`, the icon of an
@@ -287,7 +289,9 @@ documents both ways, in steps of several sizes, and random documents).
 
 Rust apps that edit the `Document` before showing it read their text with a `text_view::MarkdownStream`, which
 keeps the same state: `MarkdownStream::new(parser)`, then `stream.update(source)` with the whole text on every change.
-It returns an owned `Document`, copying the blocks the stream still holds.
+It returns an owned `Document`, copying the blocks the stream still holds. TS apps get the same stream from
+`TextView.stream(options?, extensions?)`: `stream.update(markdown)` crosses the bridge with the whole text and returns
+the whole document, so the saving is the parse, not the copy.
 
 The boundary moves to the start of a line when all of these hold:
 

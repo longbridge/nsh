@@ -529,7 +529,10 @@ pub mod parts {
 
     /// `TextView`: Markdown and HTML documents.
     pub fn text_view(registry: &mut Registry) {
-        registry.register::<TextView>().module::<TextView>();
+        registry
+            .register::<TextView>()
+            .class::<crate::text_view::TextViewStream>()
+            .module::<TextView>();
         // The window of `promptForUpdate`, which shows the notes in a
         // `TextView`. Apps on the web do not update.
         #[cfg(not(target_arch = "wasm32"))]
