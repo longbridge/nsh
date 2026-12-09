@@ -5267,7 +5267,32 @@ opt-level = \"s\"
             ui::debug(format!("{what}: built already ({})", ui::path(&path)));
             return Ok(path);
         }
+        let place = |mut path: PathBuf| {
+            if let Some(triple) = triple {
+                path.push(triple);
+            }
+            path.push(match profile {
+                Some(profile) => profile,
+                None if release => "release",
+                None => "debug",
+            });
+            path.push(artifact);
+            path
+        };
+        // Windows does not let Cargo replace an executable that runs: the
+        // development host this session started, which `nsh run` builds
+        // anew while it runs. It is moved aside first ([`move_aside`]).
+        let aside: Vec<(PathBuf, PathBuf)> = if cfg!(windows) {
+            [self.target_dir()?, workspace.join("target")]
+                .into_iter()
+                .map(place)
+                .filter_map(|exe| move_aside(&exe).map(|old| (exe, old)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Err(error) = ui::cargo(&mut cmd, what) {
+            put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
             if let Some(message) = workspace_stale_nsh_core(workspace) {
@@ -5283,18 +5308,10 @@ opt-level = \"s\"
             }
             return Err(error);
         }
-        let place = |mut path: PathBuf| {
-            if let Some(triple) = triple {
-                path.push(triple);
-            }
-            path.push(match profile {
-                Some(profile) => profile,
-                None if release => "release",
-                None => "debug",
-            });
-            path.push(artifact);
-            path
-        };
+        for (_, old) in &aside {
+            // Gone unless it still runs; the next build tries again.
+            let _ = fs::remove_file(old);
+        }
         let path = place(self.target_dir()?);
         // A cargo that keeps its own target directory (a wrapper ignoring
         // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
@@ -6135,6 +6152,68 @@ fn install_stripped(
     Ok(())
 }
 
+/// Moves the executable at `exe` aside, so Cargo can write a new one in its
+/// place, and returns where it went (`None`: there was none, or it could not
+/// be moved, and Cargo reports why it cannot replace it). Windows does not let
+/// a running executable be replaced or deleted (Cargo's "failed to remove
+/// file … (os error 5)" while `nsh run` builds anew the development host it
+/// runs), but lets it be renamed: it goes to `<name>.old<n>.exe` beside it
+/// and runs on from there. Earlier copies are deleted first; those still
+/// running stay, and are deleted by a later build.
+fn move_aside(exe: &Path) -> Option<PathBuf> {
+    if !exe.is_file() {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let stem = exe.file_stem()?.to_str()?;
+    let ext = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or(String::new(), |e| format!(".{e}"));
+    let prefix = format!("{stem}.old");
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(n) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(&ext))
+            && n.parse::<u32>().is_ok()
+        {
+            // Fails while that copy still runs: it is kept until it ends.
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let old = (0u32..)
+        .map(|n| dir.join(format!("{prefix}{n}{ext}")))
+        .find(|old| !old.exists())?;
+    match fs::rename(exe, &old) {
+        Ok(()) => {
+            ui::debug(format!(
+                "moved {} aside to {}",
+                ui::path(exe),
+                ui::path(&old)
+            ));
+            Some(old)
+        }
+        Err(error) => {
+            ui::debug(format!("could not move {} aside: {error}", ui::path(exe)));
+            None
+        }
+    }
+}
+
+/// After a failed build, puts back the executables [`move_aside`] moved
+/// where Cargo wrote none, so the last good one stays where it was.
+fn put_back(aside: &[(PathBuf, PathBuf)]) {
+    for (exe, old) in aside {
+        if !exe.exists()
+            && let Err(error) = fs::rename(old, exe)
+        {
+            ui::debug(format!("could not put {} back: {error}", ui::path(exe)));
+        }
+    }
+}
+
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
     let out = Command::new(cargo())
@@ -6568,6 +6647,64 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// An executable is moved aside to the first free `.old<n>` name, older
+    /// copies go, and a failed build puts it back.
+    #[test]
+    fn executables_move_aside_and_back() {
+        use super::{move_aside, put_back};
+        let dir = std::env::temp_dir().join(format!("nsh-move-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("host.exe");
+        std::fs::write(&exe, "new").unwrap();
+        std::fs::write(dir.join("host.old0.exe"), "older").unwrap();
+        std::fs::write(dir.join("host.older.exe"), "not ours").unwrap();
+
+        let old = move_aside(&exe).unwrap();
+        assert_eq!(old, dir.join("host.old0.exe"));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "new");
+        assert!(!exe.exists());
+        assert!(dir.join("host.older.exe").exists());
+
+        put_back(&[(exe.clone(), old.clone())]);
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        assert!(!old.exists());
+        // Nothing to move.
+        assert_eq!(move_aside(&dir.join("missing.exe")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows lets a running executable be moved aside, which it does not
+    /// let be replaced: a new build can be written while the old one runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_executable_moves_aside() {
+        use super::move_aside;
+        let dir = std::env::temp_dir().join(format!("nsh-move-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = std::env::var_os("SystemRoot")
+            .map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
+        let exe = dir.join("pinger.exe");
+        std::fs::copy(system.join("System32").join("PING.EXE"), &exe).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "10", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(
+            std::fs::remove_file(&exe).is_err(),
+            "a running executable cannot be deleted"
+        );
+        let old = move_aside(&exe).expect("moved aside while running");
+        std::fs::write(&exe, "new build").unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "the old one runs on");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An app's runner builds for size the crates nsh's own release
     /// runners do: the list follows nsh's `Cargo.toml`.
     #[test]
