@@ -645,6 +645,13 @@ pub(crate) fn environment_applied(surface: &Surface) {
         slot.remove_css_class(remove);
         slot.add_css_class(add);
     }
+    // GTK's settings wait for `finish_watch_environment`, which applies them
+    // once it has installed the style sheets: setting the interface color
+    // scheme reloads the theme (~7 ms), which held the engine's start, as
+    // `run_app` sizes its hidden main window before it loads the app.
+    if !SYSTEM.with(|s| s.borrow().installed) {
+        return;
+    }
     let Some(settings) = gtk::Settings::default() else {
         return;
     };

@@ -365,7 +365,7 @@ impl Ed {
     /// Measures where the editor and its rows are (after a layout).
     pub(crate) fn measure_place(&self) {
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             let outer = ed.hooks.outer.measure();
             let rows = ed.hooks.rows.measure();
             let (Some(outer), Some(rows)) = (outer.await, rows.await) else {
@@ -473,7 +473,7 @@ impl Ed {
             hover.waiting = true;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 let moved = ed.hooks.hover.borrow().pointer.map(|p| p.moved);
                 let Some(moved) = moved else { break };

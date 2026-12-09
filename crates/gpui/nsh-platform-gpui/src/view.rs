@@ -445,6 +445,51 @@ impl NshView {
         f(&self.0.children.borrow())
     }
 
+    /// Moves every direct child matching `is_target` to the end of `self`'s
+    /// child list in one O(N) pass, preserving the relative order of both
+    /// matching and non-matching children. Does nothing when matching children
+    /// are already a contiguous suffix.
+    pub(crate) fn move_children_to_end(&self, mut is_target: impl FnMut(&NshView) -> bool) {
+        let moved = {
+            let mut children = self.0.children.borrow_mut();
+            let mut first_target = None;
+            let mut needs_reorder = false;
+            for (i, child) in children.iter().enumerate() {
+                if is_target(child) {
+                    if first_target.is_none() {
+                        first_target = Some(i);
+                    }
+                } else if first_target.is_some() {
+                    needs_reorder = true;
+                    break;
+                }
+            }
+            if !needs_reorder {
+                false
+            } else {
+                let start = first_target.unwrap();
+                let mut targets = Vec::new();
+                let mut write = start;
+                for read in start..children.len() {
+                    if is_target(&children[read]) {
+                        targets.push(children[read].clone());
+                    } else {
+                        if write != read {
+                            children.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                children.truncate(write);
+                children.extend(targets);
+                true
+            }
+        };
+        if moved {
+            self.changed();
+        }
+    }
+
     /// Calls `f` with its children in the order Tab and screen readers go
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's

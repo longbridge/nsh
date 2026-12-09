@@ -457,6 +457,29 @@ impl Reader<'_> {
             .map_err(|e| FormatError::Schema(e.to_string()))
     }
 
+    fn filled_node(
+        &self,
+        name: &str,
+        attrs: Attrs,
+        content: Vec<Node>,
+    ) -> Result<Node, FormatError> {
+        let ty = self
+            .schema
+            .node_type(name)
+            .ok_or_else(|| FormatError::Schema(format!("unknown node type {name}")))?;
+        let fragment = Fragment::from(content);
+        let node = if ty.valid_content(&fragment) {
+            ty.create(Some(attrs), fragment, Vec::new())
+                .map_err(|e| FormatError::Schema(e.to_string()))?
+        } else {
+            ty.create_and_fill(Some(attrs), fragment, Vec::new())
+                .ok_or_else(|| FormatError::Schema(format!("cannot fill {name}")))?
+        };
+        ty.check_attrs(node.attrs())
+            .map_err(|e| FormatError::Schema(e.to_string()))?;
+        Ok(node)
+    }
+
     fn mark(&self, name: &str, attrs: Attrs) -> Option<Mark> {
         self.schema.mark_type(name)?;
         self.schema.mark(name, Some(attrs)).ok()
@@ -568,18 +591,18 @@ impl Reader<'_> {
                         }
                         run = Some(checked.is_some());
                         let children = item.children().map(Vec::as_slice).unwrap_or(&[]);
-                        let mut inner = self.blocks(children)?;
-                        if inner.is_empty() {
-                            inner.push(self.paragraph(Vec::new())?);
-                        }
-                        items.push(match checked {
+                        let inner = self.blocks(children)?;
+                        // List and task items may start with a non-paragraph block or be
+                        // empty while schemas like the starter require `paragraph block*`.
+                        let (item_name, item_attrs) = match checked {
                             Some(done) => {
                                 let mut a = Attrs::new();
                                 a.insert(n.task_checked.clone(), Value::Bool(done));
-                                self.node(&n.task_item, a, inner)?
+                                (&n.task_item, a)
                             }
-                            None => self.node(&n.list_item, Attrs::new(), inner)?,
-                        });
+                            None => (&n.list_item, Attrs::new()),
+                        };
+                        items.push(self.filled_node(item_name, item_attrs, inner)?);
                     }
                     let list = if run == Some(true) {
                         &n.task_list
@@ -1319,6 +1342,256 @@ mod tests {
             Some(&Value::Bool(false))
         );
         assert!(out.ends_with("- [x] done\n- [ ] todo\n"), "{out:?}");
+    }
+
+    #[test]
+    fn parses_non_paragraph_first_list_and_task_items() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+
+        // Bullet item starting with a fenced code block.
+        let doc = f.parse(&schema, "- ```rs\n  let x = 1;\n  ```\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "bulletList");
+        assert_eq!(item.ty().name(), "listItem");
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(0).text_content(), "");
+        assert_eq!(item.child(1).ty().name(), "codeBlock");
+        assert_eq!(
+            item.child(1).attrs().get("language"),
+            Some(&Value::from("rs"))
+        );
+        assert_eq!(item.child(1).text_content(), "let x = 1;");
+
+        // Unindented fenced code directly after a bullet marker also parses.
+        let unindented = f.parse(&schema, "- ```rs\nlet x = 1;\n```\n").unwrap();
+        let unindented_item = unindented.child(0).child(0);
+        assert_eq!(unindented.child(0).ty().name(), "bulletList");
+        assert_eq!(unindented_item.child(0).ty().name(), "paragraph");
+        assert_eq!(unindented_item.child(1).ty().name(), "codeBlock");
+
+        // Bullet item starting with a blockquote.
+        let doc = f.parse(&schema, "- > quoted\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(0).text_content(), "");
+        assert_eq!(item.child(1).ty().name(), "blockquote");
+        assert_eq!(item.child(1).text_content(), "quoted");
+
+        // Bullet item starting with a nested list: inner paragraph-first item keeps 1 child.
+        let doc = f.parse(&schema, "- - nested\n").unwrap();
+        let outer_item = doc.child(0).child(0);
+        assert_eq!(outer_item.child_count(), 2);
+        assert_eq!(outer_item.child(0).ty().name(), "paragraph");
+        assert_eq!(outer_item.child(0).text_content(), "");
+        let nested_list = outer_item.child(1);
+        assert_eq!(nested_list.ty().name(), "bulletList");
+        let inner_item = nested_list.child(0);
+        assert_eq!(inner_item.child_count(), 1);
+        assert_eq!(inner_item.child(0).ty().name(), "paragraph");
+        assert_eq!(inner_item.child(0).text_content(), "nested");
+
+        // Bullet item starting with a heading.
+        let doc = f.parse(&schema, "- # heading\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(1).ty().name(), "heading");
+        assert_eq!(item.child(1).attrs().get("level"), Some(&Value::from(1)));
+        assert_eq!(item.child(1).text_content(), "heading");
+
+        // Bullet and ordered items starting with a thematic break.
+        let doc = f.parse(&schema, "- ***\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "bulletList");
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(1).ty().name(), "horizontalRule");
+
+        let doc = f.parse(&schema, "1. ---\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "orderedList");
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+        assert_eq!(item.child(1).ty().name(), "horizontalRule");
+
+        // Ordered items starting with a blockquote and heading.
+        let doc = f.parse(&schema, "3. > quoted\n4. # heading\n").unwrap();
+        let ordered = doc.child(0);
+        assert_eq!(ordered.ty().name(), "orderedList");
+        assert_eq!(ordered.attrs().get("start"), Some(&Value::from(3)));
+        assert_eq!(ordered.child_count(), 2);
+        assert_eq!(ordered.child(0).child(0).ty().name(), "paragraph");
+        assert_eq!(ordered.child(0).child(1).ty().name(), "blockquote");
+        assert_eq!(ordered.child(1).child(0).ty().name(), "paragraph");
+        assert_eq!(ordered.child(1).child(1).ty().name(), "heading");
+
+        // Empty list items (bare marker, ordered marker, definition-only item).
+        for md in ["-\n", "1.\n", "- [def]: /url\n"] {
+            let doc = f.parse(&schema, md).unwrap();
+            let item = doc.child(0).child(0);
+            assert_eq!(item.ty().name(), "listItem", "{md:?}");
+            assert_eq!(item.child_count(), 1, "{md:?}");
+            assert_eq!(item.child(0).ty().name(), "paragraph", "{md:?}");
+            assert_eq!(item.child(0).text_content(), "", "{md:?}");
+        }
+
+        // Normal paragraph-first lists and GFM task items do not gain extra paragraphs.
+        let doc = f.parse(&schema, "- first\n- second\n").unwrap();
+        assert_eq!(doc.child(0).child(0).child_count(), 1);
+        assert_eq!(doc.child(0).child(1).child_count(), 1);
+
+        let doc = f.parse(&schema, "- [x] > quoted\n").unwrap();
+        let task = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "taskList");
+        assert_eq!(task.ty().name(), "taskItem");
+        assert_eq!(task.attrs().get("checked"), Some(&Value::Bool(true)));
+        assert_eq!(task.child_count(), 1);
+        assert_eq!(task.child(0).ty().name(), "paragraph");
+        assert_eq!(task.child(0).text_content(), "> quoted");
+
+        let doc = f.parse(&schema, "- [ ] ```\ncode\n```\n").unwrap();
+        let task = doc.child(0).child(0);
+        assert_eq!(doc.child(0).ty().name(), "taskList");
+        assert_eq!(task.attrs().get("checked"), Some(&Value::Bool(false)));
+        assert_eq!(task.child(0).ty().name(), "paragraph");
+
+        // Non-paragraph-first and empty mdast task items preserve `checked` and fill a paragraph.
+        let task_mdast = mdast::Node::List(mdast::List {
+            ordered: false,
+            start: None,
+            spread: false,
+            position: None,
+            children: vec![
+                mdast::Node::ListItem(mdast::ListItem {
+                    spread: false,
+                    checked: Some(true),
+                    position: None,
+                    children: vec![mdast::Node::Blockquote(mdast::Blockquote {
+                        position: None,
+                        children: vec![mdast::Node::Paragraph(mdast::Paragraph {
+                            position: None,
+                            children: vec![mdast::Node::Text(mdast::Text {
+                                value: "quoted".into(),
+                                position: None,
+                            })],
+                        })],
+                    })],
+                }),
+                mdast::Node::ListItem(mdast::ListItem {
+                    spread: false,
+                    checked: Some(false),
+                    position: None,
+                    children: vec![mdast::Node::Code(mdast::Code {
+                        value: "let x = 1;".into(),
+                        lang: Some("rs".into()),
+                        meta: None,
+                        position: None,
+                    })],
+                }),
+                mdast::Node::ListItem(mdast::ListItem {
+                    spread: false,
+                    checked: Some(true),
+                    position: None,
+                    children: Vec::new(),
+                }),
+            ],
+        });
+        let reader = Reader {
+            schema: &schema,
+            names: &f.names,
+            definitions: HashMap::new(),
+            depth: Cell::new(0),
+        };
+        let blocks = reader.blocks(&[task_mdast]).unwrap();
+        let doc = schema
+            .node("doc", None, Fragment::from(blocks), Vec::new())
+            .unwrap();
+        doc.check().unwrap();
+        let tasks = doc.child(0);
+        assert_eq!(tasks.ty().name(), "taskList");
+        assert_eq!(tasks.child_count(), 3);
+
+        let checked_quote = tasks.child(0);
+        assert_eq!(checked_quote.ty().name(), "taskItem");
+        assert_eq!(
+            checked_quote.attrs().get("checked"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(checked_quote.child_count(), 2);
+        assert_eq!(checked_quote.child(0).ty().name(), "paragraph");
+        assert_eq!(checked_quote.child(0).text_content(), "");
+        assert_eq!(checked_quote.child(1).ty().name(), "blockquote");
+        assert_eq!(checked_quote.child(1).text_content(), "quoted");
+
+        let unchecked_code = tasks.child(1);
+        assert_eq!(
+            unchecked_code.attrs().get("checked"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(unchecked_code.child_count(), 2);
+        assert_eq!(unchecked_code.child(0).ty().name(), "paragraph");
+        assert_eq!(unchecked_code.child(1).ty().name(), "codeBlock");
+        assert_eq!(unchecked_code.child(1).text_content(), "let x = 1;");
+
+        let empty_task = tasks.child(2);
+        assert_eq!(empty_task.attrs().get("checked"), Some(&Value::Bool(true)));
+        assert_eq!(empty_task.child_count(), 1);
+        assert_eq!(empty_task.child(0).ty().name(), "paragraph");
+        assert_eq!(empty_task.child(0).text_content(), "");
+    }
+
+    #[test]
+    fn list_items_respect_custom_schema_content_expressions() {
+        let f = MarkdownFormat::default();
+
+        // A schema allowing `block+` directly in `listItem` does not prepend an empty paragraph.
+        let mut spec = starter::schema_spec();
+        spec.nodes
+            .iter_mut()
+            .find(|(name, _)| name == "listItem")
+            .unwrap()
+            .1
+            .content = Some("block+".into());
+        let block_list_schema = Schema::new(spec).unwrap();
+
+        let doc = f.parse(&block_list_schema, "- > quoted\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).ty().name(), "blockquote");
+        assert_eq!(item.child(0).text_content(), "quoted");
+
+        let doc = f
+            .parse(&block_list_schema, "- ```rs\n  let x = 1;\n  ```\n")
+            .unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).ty().name(), "codeBlock");
+        assert_eq!(item.child(0).text_content(), "let x = 1;");
+
+        let doc = f.parse(&block_list_schema, "-\n").unwrap();
+        let item = doc.child(0).child(0);
+        assert_eq!(item.child_count(), 1);
+        assert_eq!(item.child(0).ty().name(), "paragraph");
+
+        // A schema restricting `listItem` to `paragraph+` still rejects unfillable non-paragraphs.
+        let mut strict_spec = starter::schema_spec();
+        strict_spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "listItem")
+            .unwrap()
+            .1
+            .content = Some("paragraph+".into());
+        let strict_schema = Schema::new(strict_spec).unwrap();
+
+        assert!(matches!(
+            f.parse(&strict_schema, "- > quoted\n"),
+            Err(FormatError::Schema(_))
+        ));
+        assert!(f.parse(&strict_schema, "- plain\n").is_ok());
     }
 
     #[test]

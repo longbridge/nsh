@@ -884,6 +884,9 @@ pub(crate) struct Mounter {
     rtl: bool,
     /// Sticky cells of lists, by list.
     sticky: rustc_hash::FxHashMap<NodeId, Vec<StickyCell>>,
+    /// Lists whose children or sticky cells changed in this batch and need
+    /// [`Mounter::front_sticky`] once the batch's items are applied.
+    dirty_sticky: rustc_hash::FxHashSet<NodeId>,
     /// The native components the app registered.
     components: crate::component::Components,
     /// The scroll views the embedding app watches, by `nativeID`
@@ -1011,6 +1014,7 @@ impl Mounter {
             closing_taken: Vec::new(),
             asset_base: asset_base.clone(),
             sticky: Default::default(),
+            dirty_sticky: Default::default(),
             touch_trackers: Vec::new(),
             touch_listeners: 0,
             blocked_gestures: Vec::new(),
@@ -1068,6 +1072,13 @@ impl Mounter {
         for item in batch.items {
             backdrop_changed = backdrop_changed || self.affects_backdrop(&item);
             animation_changed |= self.apply_item(item, &initial_inputs);
+        }
+        if !self.dirty_sticky.is_empty() {
+            let mut dirty = std::mem::take(&mut self.dirty_sticky);
+            for id in dirty.drain() {
+                self.front_sticky(id);
+            }
+            self.dirty_sticky = dirty;
         }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation);
@@ -1541,8 +1552,8 @@ impl Mounter {
                 let mirrored = self.slot(parent).is_some_and(|p| p.mirrored);
                 self.set_in_mirrored(child, mirrored);
                 if self.sticky.contains_key(&parent) {
-                    // New cells must not cover the pinned ones.
-                    self.front_sticky(parent);
+                    // New cells must not cover the pinned ones; raised once at the end of the batch.
+                    self.dirty_sticky.insert(parent);
                 }
             }
             MountItem::Remove { id } => {
@@ -1577,6 +1588,7 @@ impl Mounter {
                 self.remove_hosted(id);
                 self.tree_changed = true;
                 self.sticky.remove(&id);
+                self.dirty_sticky.remove(&id);
                 self.split_deleted(id);
                 // A removal animation it was running ends with it: its end
                 // must not find the id, which a new view may take.
@@ -1923,7 +1935,7 @@ impl Mounter {
                 }
                 if !cells.is_empty() {
                     self.sticky.insert(id, cells);
-                    self.front_sticky(id);
+                    self.dirty_sticky.insert(id);
                     self.pin_sticky(id);
                 }
             }

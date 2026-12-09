@@ -1587,6 +1587,14 @@ fn backspace_on_empty(view: &UIView) {
     }
 }
 
+/// Whether an input method is composing in `view` (it adopts `UITextInput`
+/// and has non-empty marked text).
+pub(crate) fn is_composing(view: &UIView) -> bool {
+    // SAFETY: `respondsToSelector:` on a UIView on the main thread.
+    let adopts: bool = unsafe { msg_send![view, respondsToSelector: sel!(markedTextRange)] };
+    adopts && marked_text(view).is_some()
+}
+
 /// The text an input method is composing in an input view (its marked
 /// text), or `None` while no composition is in progress.
 pub(crate) fn marked_text(view: &UIView) -> Option<String> {

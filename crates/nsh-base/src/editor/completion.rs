@@ -1403,7 +1403,7 @@ impl Ed {
             inner.inline_waiting = true;
         }
         let ed = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 let due = ed.completion.inner.borrow().inline_due;
                 let Some(due) = due else { break };

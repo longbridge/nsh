@@ -3840,6 +3840,9 @@ members = [\"hack\", \"describe\", \"test\", \"ios-host\", \"ios-app\", \"macos-
 exclude = [\"gpui\", \"tui\"]
 
 # The web runtime, as nsh builds its own (nsh's `Cargo.toml`): for size.
+# Leave build scripts and proc-macro dylibs unstripped: stripping host
+# proc-macro dylibs on newer Xcode toolchains can misalign their LINKEDIT
+# string table and fail to load at compile time.
 [profile.web]
 inherits = \"release\"
 opt-level = \"z\"
@@ -3847,16 +3850,28 @@ lto = \"fat\"
 codegen-units = 1
 strip = true
 panic = \"abort\"
+# Its build scripts and proc-macros keep their symbols: a profile's `strip`
+# reaches them too unless `build-override` says otherwise, and on macOS the
+# `rust-objcopy` of older toolchains an app may pin (nightly-2026-04-16's)
+# leaves some proc-macro dylibs with a mis-aligned LINKEDIT string pool that
+# rustc cannot load (\"can't find crate\"). They are never shipped, so
+# stripping them saves nothing.
+[profile.web.build-override]
+strip = \"none\"
 
 # The release runners `nsh package` builds: fat LTO over one codegen unit
 # (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
 # profile of their own, so `nsh run --release` keeps building its host
-# without LTO and with its symbols.
+# without LTO and with its symbols. Host proc-macro dylibs and build scripts
+# stay unstripped so macOS's linker never produces broken LINKEDIT tables.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
 strip = true
+
+[profile.{RUNNER_PROFILE}.build-override]
+strip = \"none\"
 {runner_packages}
 # The program that describes the app's sets, when the command builds no
 # `dev` program for this machine to share its build with (`nsh package`,
@@ -6607,6 +6622,10 @@ const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "two-face",
     "resvg",
     "usvg",
+    "harfrust",
+    "fontdb",
+    "skrifa",
+    "read-fonts",
     "tiny-skia",
     "tiny-skia-path",
     "image",
@@ -6614,12 +6633,37 @@ const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "zune-core",
     "png",
     "fdeflate",
+    "gif",
+    "simplecss",
+    "flate2",
+    "miniz_oxide",
+    "imagesize",
+    "wuff",
+    "brotli-decompressor",
     "ed25519-dalek",
     "curve25519-dalek",
+    "sha2",
     "rustls",
+    "ring",
+    "ureq",
     "html5ever",
     "markup5ever",
+    "markup5ever_rcdom",
+    "markdown",
     "naga",
+    "oxc_sourcemap",
+    "nsh-package",
+    "nsh-updater",
+    "url",
+    "idna",
+    "cap-std",
+    "cap-primitives",
+    "quickjs-jit-stdlib",
+    "serde_json",
+    "chrono",
+    "regex-automata",
+    "regex-syntax",
+    "aho-corasick",
 ];
 
 /// The [`RUNNER_PROFILE`]'s package tables: [`SIZE_OPTIMIZED_CRATES`] at
@@ -9910,7 +9954,16 @@ strip = true
 panic = \"abort\"
 ";
         assert!(manifest.contains(web), "{manifest}");
-        assert_eq!(manifest.matches("[profile.web.").count(), 0, "{manifest}");
+        // Its build scripts and proc-macros keep their symbols.
+        assert!(
+            manifest.contains("[profile.web.build-override]\nstrip = \"none\"\n"),
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest.matches("[profile.web.package.").count(),
+            0,
+            "{manifest}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9921,8 +9974,8 @@ panic = \"abort\"
         app.write_workspace().unwrap();
         let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
         let runner = format!(
-            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n",
-            super::RUNNER_PROFILE
+            "[profile.{p}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n\n[profile.{p}.build-override]\nstrip = \"none\"\n",
+            p = super::RUNNER_PROFILE
         );
         assert!(manifest.contains(&runner), "{manifest}");
         // `nsh run --release`'s host keeps `release` as Cargo has it.

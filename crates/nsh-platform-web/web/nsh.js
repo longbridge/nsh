@@ -1272,8 +1272,42 @@ function measureWidth(cx, font, text, numeric = "normal", features = "normal") {
   return cx.measureText(text).width;
 }
 
-/** The span `measureDrawnText` measures in (one for the page's players). */
+/** Shared hidden `contain: strict` root for single-run measurement (`measureSpan`),
+ * batched measurement (`measureBatchGroup`), and font/line-metric probes
+ * (`measureProbeGroup`). Keeping all DOM probes inside one containment root
+ * prevents a dirty sibling box from breaking Blink's subtree-only layout fast path. */
+let measureBox = null;
 let measureSpan = null;
+let measureTextNode = null;
+let measureBatchGroup = null;
+let measureProbeGroup = null;
+/** Last style applied to `measureSpan` so repeated single measurements skip style writes. */
+let measureSpanFont = "";
+let measureSpanNumeric = "";
+let measureSpanFeatures = "";
+
+function ensureMeasureBox() {
+  if (typeof document === "undefined" || !document.body) return false;
+  if (!measureBox?.isConnected) {
+    measureBox = document.createElement("div");
+    measureBox.setAttribute("aria-hidden", "true");
+    measureBox.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
+      + "visibility:hidden;pointer-events:none;contain:strict";
+    measureSpan = document.createElement("span");
+    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
+    measureTextNode = document.createTextNode("");
+    measureSpan.append(measureTextNode);
+    measureBox.append(measureSpan);
+    document.body.append(measureBox);
+    measureBatchGroup = null;
+    measureProbeGroup = null;
+    measureSpanFont = "";
+    measureSpanNumeric = "";
+    measureSpanFeatures = "";
+  }
+  return true;
+}
 
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
@@ -1282,26 +1316,89 @@ let measureSpan = null;
  * without a document to measure in.
  */
 function measureDrawnText(font, numeric, text, features = "normal") {
-  if (typeof document === "undefined" || !document.body) return null;
-  if (!measureSpan?.isConnected) {
-    const box = document.createElement("div");
-    box.setAttribute("aria-hidden", "true");
-    box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-      + "visibility:hidden;pointer-events:none;contain:strict";
-    measureSpan = document.createElement("span");
-    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
-      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
-    box.append(measureSpan);
-    document.body.append(box);
+  if (!ensureMeasureBox()) return null;
+  if (measureSpanFont !== font || measureSpanNumeric !== numeric || measureSpanFeatures !== features) {
+    // `font` resets the variant and feature settings: set it first, as the
+    // run's CSS does. Plain text needs no extra feature declaration.
+    measureSpan.style.letterSpacing = "normal";
+    measureSpan.style.font = font;
+    measureSpan.style.fontVariantNumeric = numeric;
+    if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
+    measureSpanFont = font;
+    measureSpanNumeric = numeric;
+    measureSpanFeatures = features;
   }
-  // `font` resets the variant and feature settings: set it first, as the
-  // run's CSS does. Plain text needs no extra feature declaration.
-  measureSpan.style.letterSpacing = "normal";
-  measureSpan.style.font = font;
-  measureSpan.style.fontVariantNumeric = numeric;
-  if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
-  measureSpan.textContent = text;
+  measureTextNode.nodeValue = text;
   return measureSpan.getBoundingClientRect().width;
+}
+
+/**
+ * Measures every string in `texts` (styled by `styles[styleIndices[i]]`) in a
+ * single DOM layout pass and writes their widths into `out`. Returns false when
+ * there is no document body to measure in.
+ */
+function measureDrawnBatch(styles, texts, styleIndices, out) {
+  if (!ensureMeasureBox()) return false;
+  if (!measureBatchGroup?.isConnected) {
+    measureBatchGroup = document.createElement("div");
+    measureBatchGroup.style.cssText = "position:absolute;left:0;top:0;";
+    measureBox.append(measureBatchGroup);
+  }
+  const styleCount = styles.length;
+  const groups = new Array(styleCount);
+  const frags = new Array(styleCount);
+  for (let s = 0; s < styleCount; s++) {
+    const [font, numeric, features] = styles[s];
+    const group = document.createElement("div");
+    group.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
+    group.style.font = font;
+    group.style.fontVariantNumeric = numeric;
+    if (features !== "normal") group.style.fontFeatureSettings = features;
+    groups[s] = group;
+    frags[s] = document.createDocumentFragment();
+  }
+  const count = texts.length;
+  const spans = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const span = document.createElement("span");
+    span.textContent = texts[i];
+    spans[i] = span;
+    // Plain inline spans separated by `<br>` share one block layout per style
+    // group while starting every token at x=0 in `white-space: pre`.
+    frags[styleIndices[i]].append(span, document.createElement("br"));
+  }
+  const rootFrag = document.createDocumentFragment();
+  for (let s = 0; s < styleCount; s++) {
+    groups[s].append(frags[s]);
+    rootFrag.append(groups[s]);
+  }
+  measureBatchGroup.append(rootFrag);
+  // Every DOM write is complete: the first read lays out `measureBox` once
+  // (`contain: strict` isolates it from the page), and all later reads reuse it.
+  for (let i = 0; i < count; i++) {
+    out[i] = spans[i].getBoundingClientRect().width;
+  }
+  measureBatchGroup.textContent = "";
+  return true;
+}
+
+/**
+ * Measures `texts` across `styles` in one DOM layout pass where there is a
+ * document, or on `cx` otherwise. Returns true when `cx` was used.
+ */
+function measureBatch(cx, styles, texts, styleIndices, out) {
+  if (measureDrawnBatch(styles, texts, styleIndices, out)) return false;
+  let lastStyle = -1;
+  for (let i = 0; i < texts.length; i++) {
+    const s = styleIndices[i];
+    if (s !== lastStyle) {
+      cx.font = styles[s][0];
+      lastStyle = s;
+    }
+    out[i] = cx.measureText(texts[i]).width;
+  }
+  return true;
 }
 
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
@@ -1323,6 +1420,7 @@ function textClusterBoxes(font, numeric, spacing, text, ranges, features = "norm
   });
   measureSpan.style.direction = "ltr";
   measureSpan.style.unicodeBidi = "normal";
+  measureSpanFont = "";
   return boxes;
 }
 
@@ -1644,6 +1742,37 @@ class Player {
         },
         measure_numeric_text: (fp, fl, np, nl, ep, el, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl), this.str(ep, el)),
+        measure_text_batch: (sbp, sbl, smp, sc, tbp, tbl, imp, ic, op) => {
+          const buf = this.wasm.memory.buffer;
+          const sBytes = new Uint8Array(buf, sbp >>> 0, sbl >>> 0);
+          const sMeta = new Uint32Array(buf, smp >>> 0, sc * 6);
+          const styles = new Array(sc);
+          for (let s = 0; s < sc; s++) {
+            const b = s * 6;
+            styles[s] = [
+              decoder.decode(sBytes.subarray(sMeta[b], sMeta[b] + sMeta[b + 1])),
+              decoder.decode(sBytes.subarray(sMeta[b + 2], sMeta[b + 2] + sMeta[b + 3])),
+              decoder.decode(sBytes.subarray(sMeta[b + 4], sMeta[b + 4] + sMeta[b + 5])),
+            ];
+          }
+          const tBytes = new Uint8Array(buf, tbp >>> 0, tbl >>> 0);
+          const iMeta = new Uint32Array(buf, imp >>> 0, ic * 3);
+          const texts = new Array(ic);
+          const styleIndices = new Uint32Array(ic);
+          for (let i = 0; i < ic; i++) {
+            const b = i * 3;
+            styleIndices[i] = iMeta[b];
+            texts[i] = decoder.decode(tBytes.subarray(iMeta[b + 1], iMeta[b + 1] + iMeta[b + 2]));
+          }
+          const out = new Float32Array(buf, op >>> 0, ic);
+          if (measureBatch(this.measure, styles, texts, styleIndices, out)) {
+            this.measureUses += ic;
+            if (this.measureUses >= MEASURE_ROUNDS) {
+              this.measureUses = 0;
+              this.measure = measureContext();
+            }
+          }
+        },
         text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
@@ -2293,14 +2422,11 @@ class Player {
    * them out lays out nothing else of a page laid out already.
    */
   probeRuns(lines) {
-    if (typeof document === "undefined" || !document.body) return null;
-    let box = this.metricsProbe;
-    if (!box?.isConnected) {
-      box = this.metricsProbe = document.createElement("div");
-      box.setAttribute("aria-hidden", "true");
-      box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-        + "visibility:hidden;pointer-events:none;contain:strict";
-      document.body.append(box);
+    if (!ensureMeasureBox()) return null;
+    if (!measureProbeGroup?.isConnected) {
+      measureProbeGroup = document.createElement("div");
+      measureProbeGroup.style.cssText = "position:absolute;left:0;top:0;";
+      measureBox.append(measureProbeGroup);
     }
     const runs = lines.map(([font, height]) => {
       const run = document.createElement("span");
@@ -2312,7 +2438,7 @@ class Player {
       const mark = document.createElement("i");
       mark.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
       run.append("Hg", mark);
-      box.append(run);
+      measureProbeGroup.append(run);
       return run;
     });
     // Reads only: the first lays the probes out, the others read that layout.
@@ -2320,7 +2446,7 @@ class Player {
       const top = run.getBoundingClientRect();
       return [top.height, run.lastChild.getBoundingClientRect().top - top.top];
     });
-    for (const run of runs) run.remove();
+    measureProbeGroup.textContent = "";
     return measured;
   }
 
@@ -3485,11 +3611,21 @@ class Player {
     if (!this.goneModals?.size) return;
     for (const modal of this.goneModals) {
       const host = modal._host;
-      if ((host !== el && !el.contains(host)) || !this.root.contains(host)) continue;
+      if ((host !== el && !el.contains(host)) || !this.root.contains(host) || this.leavingTree(host)) continue;
       this.goneModals.delete(modal);
       this.present(modal);
       this.showHosted(modal);
     }
+  }
+
+  /** `el` or a view around it left the tree but is still on the page: removed
+   * by this batch (until `finishRemovals`), animating out or a popped screen.
+   * An insert above it must not bring back the modals that went with it. */
+  leavingTree(el) {
+    for (let up = el; up && up !== this.root; up = up.parentNode) {
+      if (up._removing || up._dying || up._removedFrom || up._leaving || up._popping) return true;
+    }
+    return false;
   }
 
   /** Takes `el` out of `parent`: a screen once its stack is reconciled

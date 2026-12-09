@@ -2475,7 +2475,7 @@ impl Cx {
                 }
                 if let Some(render) = &self.render_custom {
                     return render
-                        .render(format!("custom:{key}"), node.clone())
+                        .__render_inline(format!("custom:{key}"), node.clone())
                         .into_element();
                 }
                 let el = if node.content.is_empty() {
