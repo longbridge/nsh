@@ -152,6 +152,46 @@ Two silent bugs, reported by nothing:
 - `const title = row().title` at the top of the row function stays the first item's title.
 - `signal(false)` in a row belongs to the cell and travels to the next item. Keep per-item state in data keyed by id, as above.
 
+Rows of different kinds (a chat's bubbles, notes and cards): branch on the kind inside the row, on a `computed` of it, so the branch is built again only when a reused cell gets an item of another kind. Pass the accessor down and read the item where it is used, so an item of the same kind updates in place:
+
+```tsx
+import { computed, List, signal, Text, View } from "nsh";
+
+type Line = { id: string; kind: "text"; body: string } | { id: string; kind: "card"; title: string };
+const lines = signal<Line[]>([]);
+
+function TextLine(props: { line: () => Line & { kind: "text" } }) {
+  return <Text>{props.line().body}</Text>;
+}
+
+function CardLine(props: { line: () => Line & { kind: "card" } }) {
+  return <Text class="font-semibold">{props.line().title}</Text>;
+}
+
+export function Chat() {
+  return (
+    <List each={lines()} keyExtractor={(line) => line.id} class="flex-1">
+      {(line) => {
+        const kind = computed(() => line().kind);
+        return (
+          <View class="p-3">
+            {kind() === "text" ? (
+              <TextLine line={line as () => Line & { kind: "text" }} />
+            ) : (
+              <CardLine line={line as () => Line & { kind: "card" }} />
+            )}
+          </View>
+        );
+      }}
+    </List>
+  );
+}
+```
+
+- Choosing the view once, `const view = line().kind === "card" ? <CardLine .. /> : <TextLine .. />` at the top of the row or of a component, keeps the first item's kind. The first screen is right; the wrong view shows only after scrolling, when cells are reused.
+- Without `computed`, `{line().kind === "text" ? .. : ..}` reads the whole item and builds the branch again for every new item, even of the same kind. It shows the right view, at the cost of rebuilding rows while scrolling.
+- Two kinds can also be `<If when={kind() === "card"} else={<TextLine .. />}>`. For more kinds, chain the ternary on the same `computed`.
+
 ## computed or a closure
 
 | Use | When |
