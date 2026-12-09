@@ -64,8 +64,8 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Bounds, Color, EventKind, EventPayload, InputConfig, PayloadValue, Points, SubmitBehavior,
-    TextAlign, ViewKind,
+    Bounds, Color, EventKind, EventPayload, InputConfig, Matrix, PayloadValue, Points,
+    SubmitBehavior, TextAlign, ViewKind,
     geometry::{Point, Size, px},
     tailwind::state,
     text_edit::{char_len, clip_chars},
@@ -446,6 +446,10 @@ pub(crate) struct InputState {
     /// editing and start it again in the same field (#3028): that end is
     /// not a blur.
     restyling: Cell<bool>,
+    /// `place_pad` is moving the pad to another host. AppKit takes the
+    /// focus off a removed view and `place_pad` gives it back: that round
+    /// trip is not a blur and a focus for JS (T-H0195).
+    rehosting: Cell<bool>,
     /// The modifiers of the key a text view is handling (its commands do
     /// not say which were held).
     key_mods: Cell<NSEventModifierFlags>,
@@ -618,6 +622,19 @@ impl Ctx {
             let shown = composing.then(|| input.editor.borrow().text());
             let id = view.id();
             surface.control(|c| c.input_composing(id, shown));
+            // A composition kept its pad on its host ([`place_pad`]), lifted
+            // or home; the sync that moves it may have no frame to run in
+            // once the transform above it rests, so one runs on the next
+            // main-queue turn, past the input method's call (moving the pad
+            // ends the editor's session). One walk per commit.
+            if !composing {
+                let key = surface.key();
+                crate::input::later(0, move || {
+                    if let Some(surface) = Surface::with_key(key) {
+                        sync(&surface);
+                    }
+                });
+            }
         }
         self.send(EventKind::CompositionChange, || {
             EventPayload::Map(vec![
@@ -829,6 +846,10 @@ impl Ctx {
                 let color = input.text_color();
                 apply_field_text(field, &color, spacing, locale);
             }
+        }
+        // The pad changing hosts keeps the focus as far as JS can tell.
+        if input.rehosting.get() {
+            return;
         }
         if input.focused.replace(focused) == focused {
             return;
@@ -3332,6 +3353,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             editing: Cell::new(false),
             focusing: Cell::new(false),
             restyling: Cell::new(false),
+            rehosting: Cell::new(false),
             key_mods: Cell::new(NSEventModifierFlags::empty()),
             anim_color: Cell::new(None),
             cx,
@@ -4404,17 +4426,21 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
         }
     }
     let roots = std::iter::once(surface.root.clone()).chain(crate::window::roots(surface));
+    let mut lifted = false;
     for root in roots {
-        sync_view(&root);
+        sync_view(&root, &mut lifted);
         // Overlays shown in panels of their own are not among the root
         // view's subviews any more, but their inputs are still its.
         for overlay in crate::popup::overlays_of(&root) {
-            sync_view(&overlay);
+            sync_view(&overlay, &mut lifted);
         }
     }
+    surface.inputs_lifted.set(lifted);
 }
 
-fn sync_view(view: &NshView) {
+/// Places the inputs in `view`'s subtree; `lifted` is set when one of their
+/// pads is hosted above its transforms.
+fn sync_view(view: &NshView, lifted: &mut bool) {
     // Clone before placing: hosting the pad reaches AppKit, which may end
     // an edit (and change this view's state) before it returns.
     let input = view.state().input.clone();
@@ -4426,12 +4452,13 @@ fn sync_view(view: &NshView) {
         if !around.hidden {
             place_pad(view, &input, bounds, around.lifted);
         }
+        *lifted |= input.lift.borrow().is_some();
     }
     if view.state().input_count == 0 {
         return;
     }
     for child in view.child_views() {
-        sync_view(&child);
+        sync_view(&child, lifted);
     }
 }
 
@@ -4474,7 +4501,10 @@ fn surroundings(view: &NshView, bounds: Bounds<Points>, content: Bounds<Points>)
         if v.state().style().hidden {
             hidden = true;
         }
-        if v.state().transform().is_some() {
+        // A transform that is the identity now (an animated one at rest,
+        // such as a field's shake) moves nothing: AppKit's geometry is
+        // right and the pad stays home, without the per-frame lift.
+        if v.state().transform().is_some_and(|m| m != Matrix::IDENTITY) {
             host = v.parent_view();
             anchor = Some(v.clone());
         }
@@ -4944,18 +4974,6 @@ fn place_pad(
         .as_mut()
         .map(|l| std::mem::take(&mut l.clips))
         .unwrap_or_default();
-    clip_pad(input, clips);
-    // The pad's bounds are the input view's space, so its editor and
-    // placeholder stay at the core's content box whatever the transforms
-    // above show.
-    let size = input.pad.bounds().size;
-    if size.width != bounds.size.width.0 as CGFloat
-        || size.height != bounds.size.height.0 as CGFloat
-    {
-        input
-            .pad
-            .setBounds(ns_rect(0.0, 0.0, bounds.size.width.0, bounds.size.height.0));
-    }
     let (host, rect, alpha) = match &target {
         Some(l) => (l.host.clone(), l.rect, l.alpha),
         None => (view.clone(), bounds, 1.0),
@@ -4975,6 +4993,35 @@ fn place_pad(
             _ => false,
         }
     };
+    // Removing the pad ends the field editor's session, which commits an
+    // input method's marked text: a composition keeps its host until it
+    // ends, and a later sync moves the pad (a shake that starts while
+    // composing shows the field moving without its text for its run). The
+    // pad keeps its clips and bounds too: the new ones are the other
+    // host's space, and the sync that moves it applies them.
+    if !same {
+        let editor = input.editor.borrow();
+        if editor.focused() && editor.marked_text().is_some() {
+            return;
+        }
+    }
+    clip_pad(input, clips);
+    // The pad's bounds are the input view's space, so its editor and
+    // placeholder stay at the core's content box whatever the transforms
+    // above show. A new frame scales the bounds with it (a pad coming home
+    // from a scaled lift kept the lift's scale), so this runs after every
+    // placement too.
+    let fit_bounds = || {
+        let size = input.pad.bounds().size;
+        if size.width != bounds.size.width.0 as CGFloat
+            || size.height != bounds.size.height.0 as CGFloat
+        {
+            input
+                .pad
+                .setBounds(ns_rect(0.0, 0.0, bounds.size.width.0, bounds.size.height.0));
+        }
+    };
+    fit_bounds();
     if same {
         if let Some(lifted) = &target {
             let mut current = input.lift.borrow_mut();
@@ -5009,6 +5056,7 @@ fn place_pad(
                 input.pad.setAlphaValue(1.0);
             }
         }
+        fit_bounds();
         return;
     }
     // Another host: move it, and put the field editor back if the move
@@ -5017,6 +5065,7 @@ fn place_pad(
         let editor = input.editor.borrow();
         (editor.focused(), editor.selection())
     };
+    input.rehosting.set(true);
     if let Some(old) = input.lift.borrow_mut().take()
         && let Some(old) = old.host.load().and_then(|v| NshView::from_ns(&v))
     {
@@ -5026,6 +5075,7 @@ fn place_pad(
         Some(l) => host.set_raised(&input.pad, rect, l.anchor.ns()),
         None => host.set_native(&input.pad, rect),
     }
+    fit_bounds();
     input.pad.setAlphaValue(alpha as CGFloat);
     *input.lift.borrow_mut() = target.map(|l| Lift {
         host: objc2::rc::Weak::new(l.host.ns()),
@@ -5039,6 +5089,11 @@ fn place_pad(
         if let Some((start, end)) = selection {
             editor.select(start, end);
         }
+    }
+    input.rehosting.set(false);
+    // The focus did not come back after all: that is a blur.
+    if focused && !editor.focused() {
+        input.cx.focus_changed(false);
     }
 }
 
