@@ -6,7 +6,7 @@
 use super::{Core, Key, Kind, NO_KEY, list::ListState};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
-    geometry::{Bounds, Point, Points, point, rect},
+    geometry::{Bounds, Point, Points, Size, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
     props::EdgeInsets,
@@ -442,6 +442,14 @@ impl<M: TextEngine> Core<M> {
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     pub fn measure(&self, id: NodeId) -> Option<Measurement> {
+        self.measure_in_root(id).map(|(m, _)| m)
+    }
+
+    /// [`Self::measure`], with the size of the root view its page position
+    /// is in (a window's content, a modal, the surface), from the same
+    /// layout: what a view placed by where it is in its window compares
+    /// its place with.
+    pub(super) fn measure_in_root(&self, id: NodeId) -> Option<(Measurement, Size<Points>)> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
         if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
@@ -466,8 +474,14 @@ impl<M: TextEngine> Core<M> {
                 x += n.frame.origin.x.0;
                 y += n.frame.origin.y.0;
             }
-            // An overlay is placed in its root view.
+            // An overlay is placed in its root view: the one that hosts it
+            // (a window's content, else the surface).
             if n.is_overlay() {
+                k = self
+                    .overlay(k)
+                    .and_then(|o| o.host)
+                    .and_then(|host| self.key(host).ok())
+                    .unwrap_or(self.root);
                 break;
             }
             let parent = n.parent;
@@ -484,10 +498,25 @@ impl<M: TextEngine> Core<M> {
             }
             k = parent;
         }
-        Some(Measurement {
-            frame: node.frame,
-            page: point(Points(x), Points(y)),
-        })
+        // The surface's root is the viewport; a modal's (a window's
+        // content) is as large as its layout made it.
+        let root = if k == self.root {
+            self.viewport
+        } else {
+            self.nodes[k as usize]
+                .layout
+                .map_or(Size::default(), |layout| {
+                    let s = self.rounded_layout(layout).size;
+                    Size::new(Points(s.width), Points(s.height))
+                })
+        };
+        Some((
+            Measurement {
+                frame: node.frame,
+                page: point(Points(x), Points(y)),
+            },
+            root,
+        ))
     }
 
     /// Inline attachments get their positions from their text's final layout.
