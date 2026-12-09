@@ -85,21 +85,25 @@ export function edgeClass(o: EdgeOptions): string {
 }
 
 /**
- * A field's fill and edge: a flat fill of the track's color without an edge,
- * an edge under the pointer, the page's color while it has the keys; the
- * danger tone while invalid, no hover while read-only or disabled. The
- * terminal keeps the edge, its line.
+ * A field's fill and edge (after gpui-kit's `input_background` / `input_style`):
+ * the window background in light, a translucent tint of the input border in dark
+ * (`dark:bg-input/30`), and a muted fill while disabled (`bg-input/80`, dimmed to
+ * 50% by `disabledStyle`), framed by a 1-point `border-input` edge that strengthens
+ * under the pointer, takes the danger tone while invalid, and stays quiet
+ * (`border-line`, no hover) while read-only or disabled. The terminal keeps
+ * `bg-field` and its line.
  */
 function fieldEdge(o: FieldLookOptions | undefined): string {
   const invalid = !!read(o?.invalid);
-  const flat = !!read(o?.readonly) || !!read(o?.disabled);
+  const disabled = !!read(o?.disabled);
+  const flat = !!read(o?.readonly) || disabled;
   if (terminal) {
     if (invalid) return edgeClass({ rest: "border-destructive", invalid });
     return flat ? edgeClass({ rest: "border-line" }) : edgeClass({ rest: "border-input", hover: "border-faint" });
   }
-  const fill = "bg-track focus-within:bg-field";
+  const fill = disabled ? "bg-input/80" : "bg-background dark:bg-input/30 disabled:bg-input/80";
   if (invalid) return `${fill} ${edgeClass({ rest: "border-destructive", invalid })}`;
-  return `${fill} ${flat ? edgeClass({ rest: "border-transparent" }) : edgeClass({ rest: "border-transparent", hover: "border-input" })}`;
+  return `${fill} ${flat ? edgeClass({ rest: "border-line" }) : edgeClass({ rest: "border-input", hover: "border-faint" })}`;
 }
 
 function frame(o: FieldLookOptions | undefined): ViewStyle {
@@ -207,7 +211,7 @@ const press = terminal
 export const numberInputClasses = {
   frame: terminal
     ? "h-4 flex-row items-stretch bg-field pl-2 disabled:opacity-50"
-    : [pointer ? "h-8 rounded-[7px]" : "h-11 rounded-lg", "flex-row items-stretch overflow-hidden border bg-track focus-within:bg-field", edgeClass({ rest: "border-transparent", hover: "border-input", hoverVariant: "enabled:hover" })].join(" "),
+    : [pointer ? "h-8 rounded-[7px]" : "h-11 rounded-lg", "flex-row items-stretch overflow-hidden border bg-background dark:bg-input/30 disabled:bg-input/80", edgeClass({ rest: "border-input", hover: "border-faint", hoverVariant: "enabled:hover" })].join(" "),
   press,
   stepBefore: (w: string) => `${w} ${press} border-r border-line`,
   stepAfter: (w: string) => `${w} ${press} border-l border-line`,
@@ -278,7 +282,7 @@ export function numberInputSteps(kind: "split" | "pair", w: string, icon: number
  * calendar's popup, so in dark it is shadcn's input there (`bg-input/30`, a shade over the popup) rather than the
  * field color, which is the page's and would read as a hole.
  */
-export const timeFieldClass = [pointer ? "h-8 rounded-[7px] px-2" : "h-11 rounded-lg px-3", terminal ? "items-center border bg-field" : "items-center border bg-track focus-within:bg-field", edgeClass({ rest: terminal ? "border-input" : "border-transparent", hover: terminal ? "border-faint" : "border-input", hoverVariant: "enabled:hover" })].join(" ");
+export const timeFieldClass = [pointer ? "h-8 rounded-[7px] px-2" : "h-11 rounded-lg px-3", terminal ? "items-center border bg-field" : "items-center border bg-background dark:bg-input/30 disabled:bg-input/80", edgeClass({ rest: "border-input", hover: "border-faint", hoverVariant: "enabled:hover" })].join(" ");
 
 /** The cells of a code of six: 36 × 44 with a pointer, 44 × 52 on a touch screen. */
 export const otpCells = pointer ? "w-9 h-11 text-lg" : "w-11 h-13 text-xl";

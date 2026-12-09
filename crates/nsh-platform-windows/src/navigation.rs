@@ -398,12 +398,17 @@ impl ScreenNav {
     /// Places the background, and shows the `header` item (where the core
     /// put it) and only that one.
     fn layout(&mut self, surface: &Surface) {
-        let (w, h) = {
-            let f = self.view.state().frame;
-            (f.size.width.0, f.size.height.0)
+        let ((w, h), opaque) = {
+            let st = self.view.state();
+            (
+                (st.frame.size.width.0, st.frame.size.height.0),
+                st.background().0 & 0xff == 0xff,
+            )
         };
         // `contentBackground={false}`: none, so what is under the stack shows through.
-        let (w, h) = if self.config.content_background {
+        // An opaque background on the screen itself hides screens below it without
+        // covering the screen's own background or borders.
+        let (w, h) = if self.config.content_background && !opaque {
             (w, h)
         } else {
             (0.0, 0.0)

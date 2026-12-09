@@ -9070,6 +9070,65 @@ fn accessibility_described_by_a_hidden_line_still_describes() {
 }
 
 #[test]
+fn a_page_outside_a_stack_warns_and_one_in_a_stack_does_not() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    assert!(c.denied.is_empty(), "{:?}", c.denied);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    assert!(
+        c.denied
+            .iter()
+            .any(|m| m.contains("`NavPage` (node 5) is rendered outside a `NavStack`")),
+        "{:?}",
+        c.denied
+    );
+}
+
+#[test]
 fn screens_fill_their_stack_below_the_header() {
     let mut c = core();
     c.set_safe_area(crate::EdgeInsets {
@@ -36891,12 +36950,20 @@ mod rust_windows {
             _ => None,
         });
         assert_eq!(config.map(|c| c.window), Some(window));
+        // Laid out at the window's size (its `defaultSize`) before the
+        // platform reports the dialog's, not the main window's (#5124).
+        assert_eq!(frame_of(&batch, dialog), Some(rect(0.0, 0.0, 300.0, 100.0)));
         // The window's own root: in the main window.
         let config = batch.items.iter().find_map(|i| match i {
             MountItem::ModalConfig { id, config } if *id == window => Some(config.clone()),
             _ => None,
         });
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
+        // The platform reports the window's size: the dialog, whose own it
+        // has not reported yet, follows it.
+        c.set_root_size(window, size(px(640.0), px(480.0)), Default::default());
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, dialog), Some(rect(0.0, 0.0, 640.0, 480.0)));
     }
 
     /// A dialog with a disabled button, an enabled one and a field.
@@ -69775,6 +69842,74 @@ fn a_view_in_a_drawn_header_is_measured_from_the_window() {
     let m = c.measure(8).expect("laid out");
     assert_eq!(m.page.x.0, 1024.0 - 28.0);
     assert_eq!(m.page.y.0, 0.0);
+}
+
+#[test]
+fn drawn_header_sits_inside_screen_borders() {
+    let mut c = core();
+    c.set_header_heights(crate::NO_NATIVE_HEADER.0, crate::NO_NATIVE_HEADER.1);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            style_op(2, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            style_op(
+                3,
+                &[
+                    ("borderLeftWidth", StyleValue::Number(2.0)),
+                    ("borderRightWidth", StyleValue::Number(1.0)),
+                    ("borderTopWidth", StyleValue::Number(3.0)),
+                ],
+            ),
+            Op::Create {
+                id: 4,
+                tag: Tag::HeaderItem,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::HeaderSlot(crate::HeaderSlot::Header),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(44.0))]),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(8, &[("flex", StyleValue::Number(1.0))]),
+            insert(4, 6),
+            insert(3, 4),
+            insert(3, 8),
+            insert(2, 3),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    c.set_viewport(size_pt(320.0, 480.0));
+    c.commit().unwrap();
+    let header = c.measure(4).expect("header laid out");
+    let body = c.measure(8).expect("body laid out");
+    // The drawn header aligns with the screen's body inside its border box.
+    assert_eq!(header.page.x.0, 2.0);
+    assert_eq!(header.page.y.0, 3.0);
+    assert_eq!(header.frame.size.width.0, 320.0 - 2.0 - 1.0);
+    assert_eq!(header.frame.size.height.0, 44.0);
+    assert_eq!(body.page.x.0, header.page.x.0);
+    assert_eq!(body.frame.size.width.0, header.frame.size.width.0);
+    assert_eq!(body.page.y.0, header.page.y.0 + header.frame.size.height.0);
 }
 
 #[test]

@@ -3445,7 +3445,7 @@ mod tests {
     fn a_tray_menu_set_again_keeps_its_shape_unless_its_items_change() {
         let tick = |n: u32| -> Vec<MenuItem> {
             vec![
-                tray_action(n * 10 + 1, &format!("Tick {n}"), Some(n % 2 == 0)),
+                tray_action(n * 10 + 1, &format!("Tick {n}"), Some(n.is_multiple_of(2))),
                 MenuItem::Separator,
                 tray_action(n * 10 + 2, "Settings", None),
             ]
