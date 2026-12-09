@@ -628,7 +628,7 @@ Every row was run through `nsh build` and `nsh check` at `nsh 0.4.0`, and the ru
 | `<View>hello</View>`, `<View>{"hello"}</View>` | Fails | `nsh build` only |
 | `nsh.json` capabilities typo | Fails | `nsh build` only |
 | `function Row({ title })` | Stale | `nsh build`, a `warn` only |
-| Unknown class in a static `class` | The class does nothing | `nsh build`, a `warn` only |
+| Unknown class in a static `class` | The class does nothing | `nsh check`, `nsh build`, `nsh run`, a `warn` only |
 | Unknown class built at run time | The class does nothing | Run-time log, once |
 | Effect writing a signal it reads | App stops: `potential infinite loop` | `nsh test`, or at run time |
 | `eval`, `new Function`, writing to `Array.prototype` | Fine in `nsh run`; throws when hardened | `nsh test`, or in the package |
