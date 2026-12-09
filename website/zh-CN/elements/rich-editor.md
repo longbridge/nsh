@@ -488,7 +488,7 @@ editor.run(replaceNext()); // 替换选中的匹配，并选中下一个
 editor.run(replaceAll()); // 全部替换，一次撤销
 ```
 
-- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。正则表达式的替换文本用 `$1` 引用分组，用 `$&` 引用整个匹配。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
 - 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
 - `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
 - `editor.getSearchState()` 返回 `{ query, range }`（没有插件时为 `null`）；`editor.getMatchHighlights()` 按顺序返回各匹配的范围，「第 3 个，共 12 个」就是选区在其中的位置。在 `transaction` 事件里读取。

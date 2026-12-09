@@ -589,15 +589,18 @@ not.
   `\u{fffc}`, so a match stays in one block and is drawn as one inline decoration. A plain query is escaped into a
   regular expression, so both kinds run on `regex` (linear time whatever the app's query, Unicode case folding,
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
-  characters. A regexp replacement expands JS's `$&`, `$1`..`$99` and `$$`. Empty matches (`^`) are found for
+  characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
+  `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
   replacement and get no decoration.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
   "3 of 12" counts `get_match_highlights`.
-- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start;
-  `findPrev` the other way from the selection's start. `replaceNext` replaces the match the selection is exactly on
-  and selects the next one (with none selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
+- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
+  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
+  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+  and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
+  selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
   keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
   transaction, so one undo takes it back.
 - Classes: `prosemirror-search` draws with the CSS classes `ProseMirror-search-match` and

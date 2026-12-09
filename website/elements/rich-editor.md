@@ -694,8 +694,8 @@ editor.run(replaceAll()); // every match, one undo step
 
 - `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
   `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
-  `replace` are a line break, a tab and a backslash. A regular expression's replacement takes its groups as `$1`
-  and the whole match as `$&`. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
+  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
   a regular expression that is not valid, finds nothing.
 - A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
   image or a mention.
