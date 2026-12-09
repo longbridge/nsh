@@ -1798,19 +1798,18 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Adds `delta` to the group readers counted inside each node around
-    /// `key` (`Node::group_inside`). A count taken below zero is a
-    /// bookkeeping fault the debug assertion reports. It wraps rather than
-    /// clamps: a wrapped count stays exact modulo 2^32, so it is right
-    /// again once the missing `+` lands, and until then it only walks a
-    /// subtree for nothing; one clamped at zero would stay short for good
-    /// and leave readers in that subtree unrestyled.
+    /// `key` (`Node::group_inside`). A count taken out of range is a
+    /// bookkeeping fault the debug assertion reports. It wraps, like the
+    /// other subtree counts (`subtree_overlays`): a wrapped count is exact
+    /// once out-of-order updates settle, where one clamped at zero would
+    /// stay high for good and walk that subtree for nothing.
     fn count_group_readers(&mut self, key: Key, delta: i32) {
         let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             let node = &mut self.nodes[k as usize];
             debug_assert!(
                 node.group_inside.checked_add_signed(delta).is_some(),
-                "group readers counted below zero"
+                "group readers counted out of range"
             );
             node.group_inside = node.group_inside.wrapping_add_signed(delta);
             k = node.parent;
