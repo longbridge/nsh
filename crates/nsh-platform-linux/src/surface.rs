@@ -669,6 +669,46 @@ impl Surface {
         self.drain();
     }
 
+    /// A resize of the window whose frames `clock` runs reached the
+    /// engine: waits up to [`answer_budget`] for it to lay the app out at
+    /// the new size and applies that batch, so the frame being laid out
+    /// shows the new size with its own layout. Without it the frame showed
+    /// the new size with the old layout and the engine's answer took a
+    /// second frame, a refresh later, for every step of a live resize. An
+    /// engine that misses the budget is not waited for again until it
+    /// answers, as with input. A window that is not realized yet (one a
+    /// batch opens, resized while that batch is being applied) has no
+    /// clock and is not waited for, so batches never drain out of order.
+    pub(crate) fn answer_resize(&self, clock: Option<gdk::FrameClock>) {
+        if self.testing() || self.answer_late.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(clock) = clock else {
+            return;
+        };
+        let Some(surface) = SURFACES.with(|s| s.borrow().get(&self.key).and_then(Weak::upgrade))
+        else {
+            return;
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let late = self.answer_late.clone();
+        match &*self.control.borrow() {
+            Some(control) => control.flush(move |_| {
+                late.store(false, Ordering::Release);
+                let _ = tx.send(());
+            }),
+            None => return,
+        }
+        if rx.recv_timeout(answer_budget(&clock, true)).is_err() {
+            self.answer_late.store(true, Ordering::Release);
+            if rx.try_recv().is_err() {
+                return;
+            }
+            self.answer_late.store(false, Ordering::Release);
+        }
+        surface.drain();
+    }
+
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
         self.control(|c| c.dispatch_event(id, kind, payload));
@@ -724,6 +764,7 @@ impl Surface {
         }
         crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
+        self.answer_resize(self.root.frame_clock());
         crate::system::window_environment(self);
         crate::navigation::surface_resized(self, width, height);
         crate::system::surface_resized(self, width, height);

@@ -924,6 +924,9 @@ fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
         view.queue_allocate();
     }
     surface.control(|c| c.set_root_size(id, size, EdgeInsets::default()));
+    // This frame shows the root at the new size: with its layout, not the
+    // old one until the engine's answer makes the next frame.
+    surface.answer_resize(view.frame_clock());
     // The primary window's size is the app's `windowSize()`.
     crate::system::window_environment(surface);
     // The dialogs shown in it follow.
