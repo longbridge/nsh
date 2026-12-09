@@ -207,7 +207,11 @@ fn standalone() {
     let mut options = platform::AppOptions::default();
     options.title = "App appearance check".into();
     options.appearance = Appearance::Dark;
-    let source = platform::AppSource::Rust(platform::Root::of::<App>());
+    // As a packaged app with `"appearance": "dark"` has it: the runner opens
+    // in it (`AppOptions::appearance`, from the bundle's Info.plist) and
+    // the app sets it (`Root::appearance`, generated from `nsh.json`).
+    let source =
+        platform::AppSource::Rust(platform::Root::of::<App>().appearance(Appearance::Dark));
     assert_eq!(
         platform::run_app(source, options),
         std::process::ExitCode::SUCCESS
@@ -241,7 +245,12 @@ fn embedded() {
     let view = platform::AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
     window.orderFrontRegardless();
-    view.load(platform::Root::of::<Content>().into());
+    // The host's launch value and the app's own, as for the runner.
+    view.load(
+        platform::Root::of::<Content>()
+            .appearance(Appearance::Dark)
+            .into(),
+    );
     until("the first mount", || content_view(&app).is_some());
     let (launch_app, launch_view) = after(&app, 0);
     // A window opened with no change of scheme since launch.
