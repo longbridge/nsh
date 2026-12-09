@@ -113,7 +113,8 @@ async function runPageInChrome(url, timeoutMs = 10000) {
         new Promise((r) => setTimeout(r, 1000)),
       ]);
     }
-    await rm(profile, { recursive: true, force: true });
+    // Chrome helpers can still write to the profile right after exit.
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
