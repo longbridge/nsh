@@ -6,7 +6,9 @@
 //! are: no linearization, the alpha not premultiplied. Besides its own
 //! functions and constants it reads the view's built-ins through `nsh`
 //! (`nsh.size`, the box in points; `nsh.time`, seconds since the shader
-//! appeared; `nsh.scale`, pixels per point) and, when it declares
+//! appeared; `nsh.scale`, pixels per point; `nsh.pointer`, where the
+//! pointer is over the box, in `uv`'s terms, or `vec2f(-1.0)` while it is
+//! elsewhere) and, when it declares
 //! `struct Uniforms { … }`, its values through `uniforms`, which the app
 //! sets by name ([`ShaderLayer::new`]). The core wraps the function into a
 //! module of its own ([`Shader::compile`]): the two entry points the
@@ -23,7 +25,11 @@
 //! The platforms draw it at most once per display frame and only while the
 //! view is in sight, and only while something it reads changes: a shader
 //! reading `nsh.time` is [`Shader::animated`] and draws every frame unless
-//! paused, others draw when their size or uniforms change.
+//! paused, others draw when their size or uniforms change, and one reading
+//! `nsh.pointer` ([`Shader::reads_pointer`]) also when the pointer moves
+//! over it, enters or leaves it: the platform writes the position on the
+//! main thread as the pointer moves, so the shader follows it in the same
+//! frame without JS.
 //!
 //! The native backends render the module with wgpu (`nsh_engine::shader`), the web
 //! backend with WebGL 2 from the GLSL ES this module translates it into
@@ -68,7 +74,7 @@ use naga::{
 use crate::{
     Color,
     animation::{AnimationValue, NodeId},
-    geometry::{Percentage, Points, Size},
+    geometry::{Percentage, Point, Points, Size},
 };
 
 /// The longest source a shader may have, in bytes.
@@ -88,13 +94,15 @@ const SHADE: &str = "shade";
 const BUILTINS: &str = r#"
 // 32 bytes, as `builtins` writes them: wgpu's GL backend refuses a uniform
 // struct whose size is no multiple of 16 where the device lacks
-// `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`, so `overflow` pads it.
+// `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`; `pointer` (8-byte aligned, at 24)
+// ends it there.
 struct Nsh {
     size: vec2f,
     time: f32,
     scale: f32,
     progress: f32,
-    @size(12) overflow: f32,
+    overflow: f32,
+    pointer: vec2f,
 }
 
 @group(0) @binding(0) var<uniform> nsh: Nsh;
@@ -173,10 +181,22 @@ fn nsh_fragment(in: NshVarying) -> @location(0) vec4f {
 /// The index of `time` in `struct Nsh`.
 const TIME_MEMBER: u32 = 1;
 
+#[cfg(feature = "shader")]
+/// The index of `pointer` in `struct Nsh`.
+const POINTER_MEMBER: u32 = 5;
+
+/// `nsh.pointer` while the pointer is not over the view: both coordinates
+/// are -1, outside every box (`uv` is 0..1 inside it).
+pub const NO_POINTER: Point<Percentage> = Point {
+    x: Percentage(-1.0),
+    y: Percentage(-1.0),
+};
+
 /// The words of the built-ins (`struct Nsh`): the box's size in points,
 /// the seconds since the shader appeared, the pixels per point, the
 /// progress (0 to 1) and the overflow in points, as the renderers upload
-/// them to `@binding(0)` (32 bytes).
+/// them to `@binding(0)` (32 bytes). `nsh.pointer` is [`NO_POINTER`];
+/// [`builtins_with_pointer`] writes where the pointer is.
 pub fn builtins(
     size: Size<Points>,
     time: f32,
@@ -184,6 +204,21 @@ pub fn builtins(
     progress: Percentage,
     overflow: Points,
 ) -> [u32; 8] {
+    builtins_with_pointer(size, time, scale, progress, overflow, None)
+}
+
+/// The words of the built-ins, as [`builtins`], with `nsh.pointer`: where
+/// the pointer is over the box, in `uv`'s terms (0..1 from its top left
+/// corner; beyond it over the overflow), or [`NO_POINTER`] for `None`.
+pub fn builtins_with_pointer(
+    size: Size<Points>,
+    time: f32,
+    scale: f32,
+    progress: Percentage,
+    overflow: Points,
+    pointer: Option<Point<Percentage>>,
+) -> [u32; 8] {
+    let pointer = pointer.unwrap_or(NO_POINTER);
     [
         size.width.0.to_bits(),
         size.height.0.to_bits(),
@@ -191,9 +226,30 @@ pub fn builtins(
         scale.to_bits(),
         progress.0.to_bits(),
         overflow.0.to_bits(),
-        0,
-        0,
+        pointer.x.0.to_bits(),
+        pointer.y.0.to_bits(),
     ]
+}
+
+/// Where a pointer at `at` (points, in the view's own coordinates) is over
+/// a view of `size` that draws `overflow` points beyond each side, as
+/// `nsh.pointer` reads it: `uv`'s terms, `None` outside what it draws
+/// (or for an empty box).
+pub fn pointer_in_box(
+    at: Point<Points>,
+    size: Size<Points>,
+    overflow: Points,
+) -> Option<Point<Percentage>> {
+    let (w, h) = (size.width.0, size.height.0);
+    if !(w > 0.0 && h > 0.0) || !(at.x.0.is_finite() && at.y.0.is_finite()) {
+        return None;
+    }
+    let m = overflow.0.max(0.0);
+    let inside = (-m..=w + m).contains(&at.x.0) && (-m..=h + m).contains(&at.y.0);
+    inside.then(|| Point {
+        x: Percentage(at.x.0 / w),
+        y: Percentage(at.y.0 / h),
+    })
 }
 
 /// The pictures a shader can read.
@@ -582,6 +638,7 @@ struct Program {
     uniforms: Vec<UniformField>,
     uniform_size: u32,
     animated: bool,
+    reads_pointer: bool,
     inputs: ShaderInputs,
     #[cfg(feature = "glsl")]
     glsl: std::sync::OnceLock<Result<GlslProgram, ShaderError>>,
@@ -593,6 +650,7 @@ impl fmt::Debug for Shader {
             .field("hash", &format_args!("{:016x}", self.0.hash))
             .field("uniforms", &self.0.uniforms)
             .field("animated", &self.0.animated)
+            .field("reads_pointer", &self.0.reads_pointer)
             .finish()
     }
 }
@@ -701,7 +759,8 @@ impl Shader {
         } else {
             (Vec::new(), 0)
         };
-        let animated = reads_time(&module);
+        let animated = reads_member(&module, TIME_MEMBER);
+        let reads_pointer = reads_member(&module, POINTER_MEMBER);
         let inputs = reads_inputs(&module, &info);
         Ok(Shader(Arc::new(Program {
             source: source.into(),
@@ -712,6 +771,7 @@ impl Shader {
             uniforms,
             uniform_size,
             animated,
+            reads_pointer,
             inputs,
             #[cfg(feature = "glsl")]
             glsl: std::sync::OnceLock::new(),
@@ -750,6 +810,13 @@ impl Shader {
     /// in sight and not paused.
     pub fn animated(&self) -> bool {
         self.0.animated
+    }
+
+    /// Whether it reads `nsh.pointer`: the platform then follows the
+    /// pointer over the view and draws it again as it moves, enters or
+    /// leaves.
+    pub fn reads_pointer(&self) -> bool {
+        self.0.reads_pointer
     }
 
     /// The pictures it reads (`sample_content`, …): the platform takes
@@ -1011,8 +1078,9 @@ fn reads_inputs(module: &Module, info: &ModuleInfo) -> ShaderInputs {
 }
 
 #[cfg(feature = "shader")]
-/// Whether any function reads `nsh.time`.
-fn reads_time(module: &Module) -> bool {
+/// Whether any function reads member `member` of `nsh` (`nsh.time`,
+/// `nsh.pointer`).
+fn reads_member(module: &Module, member: u32) -> bool {
     let Some(nsh) = module
         .global_variables
         .iter()
@@ -1024,7 +1092,7 @@ fn reads_time(module: &Module) -> bool {
     let reads = |f: &naga::Function| {
         f.expressions.iter().any(|(_, e)| {
             matches!(*e, Expression::AccessIndex { base, index }
-                if index == TIME_MEMBER && matches!(f.expressions[base], Expression::GlobalVariable(g) if g == nsh))
+                if index == member && matches!(f.expressions[base], Expression::GlobalVariable(g) if g == nsh))
         })
     };
     module.functions.iter().any(|(_, f)| reads(f))
@@ -1541,6 +1609,63 @@ fn shade(uv: vec2f) -> vec4f {
         assert_eq!(span as usize, size_of_val(&words));
         // GLES without `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED` takes no other.
         assert_eq!(span % 16, 0);
+    }
+
+    #[test]
+    fn the_pointer_is_its_own_built_in() {
+        let still = Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }")
+            .unwrap();
+        assert!(!still.reads_pointer());
+        // Through a helper, as `nsh.time` is found.
+        let lit = Shader::compile(
+            "fn light(uv: vec2f) -> f32 { return 1.0 - distance(uv, nsh.pointer); }\n\
+             fn shade(uv: vec2f) -> vec4f { return vec4f(vec3f(light(uv)), 1.0); }",
+        )
+        .unwrap();
+        assert!(lit.reads_pointer());
+        assert!(!lit.animated(), "the pointer is no clock");
+        // Words 6 and 7, outside every box when there is none.
+        let at =
+            |p| builtins_with_pointer(Size::default(), 0.0, 1.0, Percentage(0.0), Points::ZERO, p);
+        let none = at(None);
+        assert_eq!([none[6], none[7]].map(f32::from_bits), [-1.0, -1.0]);
+        assert_eq!(
+            none,
+            builtins(Size::default(), 0.0, 1.0, Percentage(0.0), Points::ZERO)
+        );
+        let some = at(Some(Point {
+            x: Percentage(0.25),
+            y: Percentage(0.75),
+        }));
+        assert_eq!([some[6], some[7]].map(f32::from_bits), [0.25, 0.75]);
+    }
+
+    #[test]
+    fn the_pointer_is_in_uv_terms() {
+        use crate::geometry::{point, px, size};
+        let box_ = size(px(200.0), px(100.0));
+        assert_eq!(
+            pointer_in_box(point(px(50.0), px(75.0)), box_, Points::ZERO),
+            Some(Point {
+                x: Percentage(0.25),
+                y: Percentage(0.75)
+            })
+        );
+        assert_eq!(
+            pointer_in_box(point(px(-1.0), px(10.0)), box_, Points::ZERO),
+            None
+        );
+        // Over the overflow it draws, beyond 0..1.
+        let over = pointer_in_box(point(px(-10.0), px(10.0)), box_, px(20.0)).unwrap();
+        assert_eq!(over.x, Percentage(-0.05));
+        assert_eq!(
+            pointer_in_box(
+                point(px(1.0), px(1.0)),
+                size(px(0.0), px(10.0)),
+                Points::ZERO
+            ),
+            None
+        );
     }
 
     #[test]

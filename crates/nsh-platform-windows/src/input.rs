@@ -1451,6 +1451,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 hover(surface, x, y, event.modifiers, button);
                 mouse_moved(surface, x, y, event.modifiers, button);
             }
+            shader_pointer(surface, Some((x, y)));
             motion(surface, key, x, y, time);
         }
         PointerKind::Up => {
@@ -1966,6 +1967,16 @@ fn chain(view: &NshView) -> Vec<NshView> {
         out.push(v);
     }
     out
+}
+
+/// `nsh.pointer` of the shaders that read it, with the pointer at `at`
+/// (root coordinates; `None`: it left the window). Written on the move
+/// itself, so the frame it renders is the move's, without JS.
+pub(crate) fn shader_pointer(surface: &Surface, at: Option<(f32, f32)>) {
+    for view in crate::shader::pointed(surface) {
+        let at = at.map(|(x, y)| local(&view, x, y));
+        crate::shader::set_pointer(&view, at);
+    }
 }
 
 /// A point in root coordinates in `view`'s.

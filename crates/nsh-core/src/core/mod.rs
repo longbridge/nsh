@@ -6215,14 +6215,17 @@ impl<M: TextEngine> Core<M> {
         // nothing visual: the comparisons below are skipped.
         let view_same = view.same(&node.view_style);
         let new_view = view.get();
-        // `objectPosition` is the image's (`MountItem::Image`), not the view's.
-        let position_changed =
-            !view_same && node.view_style.object_position != new_view.object_position;
+        // `objectPosition` and `imageRendering` are the image's
+        // (`MountItem::Image`), not the view's.
+        let position_changed = !view_same
+            && (node.view_style.object_position != new_view.object_position
+                || node.view_style.image_rendering != new_view.image_rendering);
         let view_changed = !view_same
             && (!position_changed
                 || node.view_style
                     != ViewStyle {
                         object_position: node.view_style.object_position,
+                        image_rendering: node.view_style.image_rendering,
                         ..new_view.clone()
                     });
         // A span's background and visibility are part of its block's text.
@@ -7649,6 +7652,7 @@ impl<M: TextEngine> Core<M> {
                         }
                         ImageProp::BlurRadius(r) => image.options.blur_radius = r.max(Points::ZERO),
                         ImageProp::FadeDuration(ms) => image.options.fade_ms = ms,
+                        ImageProp::Slice(slice) => image.options.slice = slice,
                         ImageProp::SvgCurrentColor(on) => image.svg_current_color = on,
                     }
                     flags |= dirty::IMAGE;
@@ -11476,6 +11480,8 @@ impl<M: TextEngine> Core<M> {
                         blur_radius: image.options.blur_radius,
                         fade_ms: image.options.fade_ms,
                         position: node.view_style.object_position,
+                        rendering: node.view_style.image_rendering,
+                        slice: image.options.slice,
                         current_color: image.svg_current_color.then(|| self.resolved_paint(key).1),
                     },
                 });

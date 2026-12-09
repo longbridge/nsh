@@ -2861,6 +2861,65 @@ fn object_position_reaches_the_image_item_only() {
 }
 
 #[test]
+fn image_rendering_and_slice_reach_the_image_item_only() {
+    let mut c = core();
+    let mut ops = image_ops(2, asset("asset:/a.png", &[]), None);
+    ops.push(style_op(
+        2,
+        &[("imageRendering", StyleValue::Str("pixelated"))],
+    ));
+    apply(&mut c, ops);
+    let options = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Image { id: 2, options, .. } => Some(options.clone()),
+            _ => None,
+        })
+    };
+    let first = options(&c.commit().unwrap()).expect("an image item");
+    assert!(first.rendering.is_pixelated());
+    assert_eq!(first.slice, None);
+    // A change of rendering sends the image again, and no view style.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("imageRendering", StyleValue::Str("auto"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        options(&batch).map(|o| o.rendering),
+        Some(crate::ImageRendering::Auto)
+    );
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "{:?}",
+        batch.items
+    );
+    // `slice` is the image's prop.
+    let insets = crate::geometry::Edges::from([px(1.0), px(2.0), px(3.0), px(4.0)]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Image(ImageProp::Slice(Some(insets))),
+        }],
+    );
+    assert_eq!(
+        options(&c.commit().unwrap()).and_then(|o| o.slice),
+        Some(insets)
+    );
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::Image(ImageProp::Slice(None)),
+        }],
+    );
+    assert_eq!(options(&c.commit().unwrap()).map(|o| o.slice), Some(None));
+}
+
+#[test]
 fn object_fit_is_a_style_classes_and_styles_share() {
     let mut c = core();
     let mut ops = image_ops(2, asset("asset:/a.png", &[]), None);

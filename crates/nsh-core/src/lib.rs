@@ -146,8 +146,8 @@ pub use crate::{
     keyboard::{KeyCapture, KeyEvent},
     mount::{
         AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, SlicePart,
+        StickyCell, VideoProps, ViewKind, WebProps, nine_slices, slice_center,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,
@@ -175,10 +175,10 @@ pub use crate::{
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
         FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
-        LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl,
-        StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration,
-        TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty, VerticalAlign,
-        ViewStyle, css_font_families, font_families, for_each_font_family,
+        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
+        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign,
+        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
+        VerticalAlign, ViewStyle, css_font_families, font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

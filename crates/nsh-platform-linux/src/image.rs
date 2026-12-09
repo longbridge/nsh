@@ -1281,6 +1281,77 @@ fn draw_texture(
     }
 }
 
+/// Draws `texture` at `rect` as the view's options say: its pixels as
+/// sharp squares when enlarged (`imageRendering: "pixelated"`), and as
+/// nine slices of an image of `natural` points filling `rect` (`slice`):
+/// each part is the whole texture, scaled and placed so the part's source
+/// rectangle lands on its destination, under a clip to that destination
+/// (GSK has no node that draws a texture's sub-rectangle).
+fn draw_picture(
+    snapshot: &gtk::Snapshot,
+    texture: &gdk::Texture,
+    rect: &graphene::Rect,
+    scale: f32,
+    options: &ImageOptions,
+    natural: (f32, f32),
+) {
+    let pixelated = options.rendering.is_pixelated();
+    let whole = |snapshot: &gtk::Snapshot, rect: &graphene::Rect| {
+        if pixelated && texture.width() as f32 <= rect.width() * scale {
+            snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Nearest, rect);
+        } else {
+            draw_texture(snapshot, texture, rect, scale);
+        }
+    };
+    let Some(insets) = options.slice.filter(|_| natural.0 > 0.0 && natural.1 > 0.0) else {
+        whole(snapshot, rect);
+        return;
+    };
+    let pt = nsh_core::Points;
+    let parts = nsh_core::nine_slices(
+        insets,
+        nsh_core::geometry::size(pt(natural.0), pt(natural.1)),
+        nsh_core::geometry::size(pt(rect.width()), pt(rect.height())),
+    );
+    for part in parts {
+        let (s, d) = (part.source, part.dest);
+        if s.size.width.0 <= 0.0
+            || s.size.height.0 <= 0.0
+            || d.size.width.0 <= 0.0
+            || d.size.height.0 <= 0.0
+        {
+            continue;
+        }
+        let (sx, sy) = (
+            d.size.width.0 / s.size.width.0,
+            d.size.height.0 / s.size.height.0,
+        );
+        let dest = graphene::Rect::new(
+            rect.x() + d.origin.x.0,
+            rect.y() + d.origin.y.0,
+            d.size.width.0,
+            d.size.height.0,
+        );
+        snapshot.push_clip(&dest);
+        let filter = if pixelated {
+            gsk::ScalingFilter::Nearest
+        } else {
+            gsk::ScalingFilter::Linear
+        };
+        snapshot.append_scaled_texture(
+            texture,
+            filter,
+            &graphene::Rect::new(
+                dest.x() - s.origin.x.0 * sx,
+                dest.y() - s.origin.y.0 * sy,
+                natural.0 * sx,
+                natural.1 * sy,
+            ),
+        );
+        snapshot.pop();
+    }
+}
+
 /// Draws one picture (`texture`, the frame showing) with the view's mode,
 /// tint and blur.
 fn draw_one(
@@ -1292,12 +1363,16 @@ fn draw_one(
     scale: f32,
 ) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let (x, y, fw, fh) = fit(
-        image.mode,
-        image.options.position,
-        natural(own, source),
-        (w, h),
-    );
+    let natural = natural(own, source);
+    // Nine slices fill the box (`slice`).
+    let (x, y, fw, fh) = if image.options.slice.is_some() && natural.0 > 0.0 && natural.1 > 0.0 {
+        (0.0, 0.0, w, h)
+    } else {
+        fit(image.mode, image.options.position, natural, (w, h))
+    };
+    let picture = |snapshot: &gtk::Snapshot, rect: &graphene::Rect| {
+        draw_picture(snapshot, texture, rect, scale, &image.options, natural);
+    };
     // On the device pixel grid (the view's origin is on it): an edge
     // between two pixels is resampled across both.
     let snap = |v: f32| crate::view::snap(v, scale);
@@ -1320,12 +1395,12 @@ fn draw_one(
         Some(tint) => {
             // The mask is recorded first, then the source.
             snapshot.push_mask(gsk::MaskMode::Alpha);
-            draw_texture(snapshot, texture, &rect, scale);
+            picture(snapshot, &rect);
             snapshot.pop();
             snapshot.append_color(&crate::decor::rgba(tint), &rect);
             snapshot.pop();
         }
-        None => draw_texture(snapshot, texture, &rect, scale),
+        None => picture(snapshot, &rect),
     }
     if blur > 0.0 {
         snapshot.pop();

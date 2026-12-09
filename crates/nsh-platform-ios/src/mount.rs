@@ -3772,7 +3772,12 @@ impl Mounter {
         // other modes decode it at the view's.
         let natural = |m: ResizeMode| m == ResizeMode::Center;
         let same_decode = natural(s.decor.resize_mode()) == natural(resize_mode);
-        s.decor.set_fit(resize_mode, options.position);
+        s.decor.set_fit(
+            resize_mode,
+            options.position,
+            options.rendering,
+            options.slice,
+        );
         let same_source = same_decode
             && s.image.as_ref().map(|src| &src.uri) == source.as_ref().map(|src| &src.uri);
         let same_look = s.image_options.placeholder == options.placeholder

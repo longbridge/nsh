@@ -41,7 +41,16 @@ fn shade(uv: vec2f) -> vec4f {
   fragment entry point clamps it to 0..1 and premultiplies.
 - Built-ins, read through `nsh` (`struct Nsh` at `@group(0) @binding(0)`): `nsh.size` (the box in points),
   `nsh.time` (seconds since the shader appeared, stopped while `paused`), `nsh.scale` (pixels per point of the frame
-  being rendered). `nsh_core::shader::builtins` gives the four words the renderers upload.
+  being rendered), `nsh.pointer` (where the pointer is over the box in `uv`'s terms, `NO_POINTER` = -1, -1 elsewhere).
+  `nsh_core::shader::builtins_with_pointer` gives the eight words the renderers upload (`builtins` writes
+  `NO_POINTER`); `pointer` sits at offset 24, so the block stays 32 bytes.
+- `nsh.pointer`: `Shader::reads_pointer` (naga reflection of `nsh`'s member 5, as `animated` is of `time`) marks
+  the shaders that follow the pointer. A platform keeps the list of those views (usually empty, so a mouse move costs
+  nothing more) and, on the mouse's own move, enter and leave, writes `pointer_in_box` of the view's local point into
+  `ShaderView::set_pointer`, which marks the view due only when the value changed; the view then renders on the
+  frame of the move, without JS. macOS (`input::shader_pointer`), Windows and Linux do so from their mouse handlers;
+  the web (`nsh.js` `followPointer`) from one window `pointermove` listener, the position read from the view's box
+  (fingers and pens too while down). iOS, Android and GPUI read `NO_POINTER` for now.
 - `struct Uniforms { … }`, when the source declares one (outside comments: `declares_uniforms`), is bound at
   `@binding(1)` as `uniforms`. Its members are set by name from the `uniforms` prop.
 

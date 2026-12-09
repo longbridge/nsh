@@ -524,6 +524,7 @@ All keys of `ViewStyle`, plus:
 |---|---|---|---|
 | `tintColor` | `ColorValue` | `.tint_color(c)` of an image | Recolors a template image (every opaque pixel takes this color), for monochrome icons. |
 | `objectFit` | `"fill" \| "contain" \| "cover" \| "none" \| "scale-down"` | `.object_fit(ResizeMode::Contain)` | CSS's `object-fit`: how an image or a video fits its box. `"cover"` fills it and crops, `"contain"` fits inside it, `"fill"` stretches, `"none"` keeps the natural size, `"scale-down"` is `"none"` or `"contain"`, whichever is smaller. Images cover their box by default, videos are contained in it. |
+| `imageRendering` | `"auto" \| "pixelated"` | `.image_rendering(ImageRendering::Pixelated)` of an image | CSS's `image-rendering`: `"pixelated"` scales an image's pixels as sharp squares (nearest neighbor), for pixel art and sprite sheets; `"auto"` (the default) smooths them. Other values are rejected. |
 | `objectPosition` | `string` | `.object_position(p)`, `.object_top()`, ... of an image | Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position`: keywords, percentages and lengths (`"top"`, `"left bottom"`, `"25% 75%"`, `"right 10px bottom 20%"`). A covering image is cropped around it. Default the center. |
 
 `objectFit` applies to `<Video>` too; see [image](../elements/image.md) and [video](../elements/video.md).

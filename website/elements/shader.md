@@ -86,9 +86,20 @@ supplies the entry points and reads the shader's inputs from two places.
 | `nsh.size` | `vec2f` | The view's size in points. |
 | `nsh.time` | `f32` | Seconds since the shader appeared. A shader that reads it animates: it draws every frame while it is on screen. |
 | `nsh.scale` | `f32` | Pixels per point of the frame being drawn. |
+| `nsh.pointer` | `vec2f` | Where the pointer is over the view, in `uv`'s terms (0..1 from the top left corner; beyond it over `maxSampleOffset`), or `vec2f(-1.0)` while it is elsewhere. A shader that reads it draws again as the pointer moves over it, enters or leaves it, in the same frame and without JS: highlights, spotlights and bevels that follow the mouse. macOS, Windows, Linux and the web follow the mouse (the web also a finger or a pen while it is down); iOS, Android and GPUI read `vec2f(-1.0)`. |
 
 `uv * nsh.size` is the point in points; `nsh.size.x / nsh.size.y` is the aspect ratio, which keeps circles round in
-a box that is not square.
+a box that is not square. A light that follows the pointer:
+
+```wgsl
+fn shade(uv: vec2f) -> vec4f {
+  let base = vec3f(0.12, 0.13, 0.16);
+  if (nsh.pointer.x < 0.0) { return vec4f(base, 1.0); }
+  let d = distance(uv * nsh.size, nsh.pointer * nsh.size);
+  let light = exp(-d * d / 2400.0);
+  return vec4f(base + vec3f(0.35) * light, 1.0);
+}
+```
 
 ### Uniforms
 

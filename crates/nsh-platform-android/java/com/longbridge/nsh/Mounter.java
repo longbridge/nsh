@@ -557,6 +557,12 @@ final class Mounter {
                     int yFlags = b.getInt();
                     float y = b.getFloat();
                     int transientFlags = b.getInt();
+                    boolean pixelated = b.getInt() != 0;
+                    float[] slice = null;
+                    if (b.getInt() != 0) {
+                        slice = new float[6];
+                        for (int i = 0; i < 6; i++) slice[i] = b.getFloat();
+                    }
                     image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
@@ -565,6 +571,7 @@ final class Mounter {
                         image.positionX = (xFlags & 2) != 0 ? x : x * density;
                         image.positionY = (yFlags & 2) != 0 ? y : y * density;
                         image.positionFlags = (xFlags & 3) | ((yFlags & 3) << 2);
+                        image.setRendering(pixelated, slice);
                     }
                     break;
                 }

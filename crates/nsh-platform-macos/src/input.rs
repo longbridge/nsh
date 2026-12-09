@@ -1291,6 +1291,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
             mouse_moved(surface, x, y, mouse);
+            shader_pointer(surface, &root, Some((x, y)));
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
@@ -1325,6 +1326,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
             mouse_moved(surface, x, y, mouse);
+            shader_pointer(surface, &root, Some((x, y)));
             reveal_indicators(surface, x, y);
             // Set always as the mouse comes in (it may bring another app's
             // cursor); while it moves, only when it changes: setting it
@@ -1334,6 +1336,7 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
         }
         NSEventType::MouseExited => {
             leave_pointer_root(surface, root.id(), Mouse::of(event), true);
+            shader_pointer(surface, &root, None);
         }
         NSEventType::OtherMouseDown if event.buttonNumber() == BACK_BUTTON => {
             crate::navigation::go_back(surface);
@@ -3714,6 +3717,27 @@ fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
     watch_flags(surface);
     for v in &listeners {
         mouse_event(surface, v, EventKind::MouseMove, x, y, mouse);
+    }
+}
+
+/// `nsh.pointer` of the shaders in `root`'s window that read it, with the
+/// mouse at `at` (root coordinates; `None`: it left the window). Written
+/// on the move itself, so the frame it renders is the move's, without JS.
+fn shader_pointer(surface: &Surface, root: &NshView, at: Option<(f32, f32)>) {
+    let views = crate::shader::pointed(surface);
+    if views.is_empty() {
+        return;
+    }
+    let mut ticked = false;
+    for view in &views {
+        if chain(view).last() != Some(root) {
+            continue;
+        }
+        let at = at.map(|(x, y)| local(surface, view, x, y));
+        ticked |= crate::shader::set_pointer(view, at);
+    }
+    if ticked {
+        crate::shader::wake(surface);
     }
 }
 

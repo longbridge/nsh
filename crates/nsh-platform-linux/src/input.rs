@@ -363,6 +363,17 @@ pub(crate) fn pointer_left(surface: &Surface) {
     let (x, y) = surface.input.last.get().unwrap_or_default();
     set_hovered(surface, Vec::new(), x, y);
     hover_link(surface, None, x, y);
+    shader_pointer(surface, None);
+}
+
+/// `nsh.pointer` of the shaders that read it, with the pointer at `at`
+/// (root coordinates; `None`: it left the window). Written on the move
+/// itself, so the frame it renders is the move's, without JS.
+fn shader_pointer(surface: &Surface, at: Option<(f32, f32)>) {
+    for view in crate::shader::pointed(surface) {
+        let at = at.map(|(x, y)| local(surface, &view, x, y));
+        crate::shader::set_pointer(&view, at);
+    }
 }
 
 /// Whether events of type `ty` come from a real pointing device (mouse,
@@ -873,6 +884,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             // `onMouseEnter` / `onMouseLeave` first, the links' too, as in
             // browsers; `onMouseMove` then goes to the views hovered.
             hover(surface, x, y, hit);
+            shader_pointer(surface, Some((x, y)));
             motion(surface, Key::Mouse, x, y, time);
             if event.device_tool().is_none()
                 && !event.device().is_some_and(|device| {
@@ -1567,6 +1579,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
                 .last_state
                 .set(Some(gdk::ModifierType::empty()));
             hover(surface, x, y, None);
+            shader_pointer(surface, Some((x, y)));
             motion(surface, Key::Mouse, x, y, time);
             mouse_moved(surface, x, y, gdk::ModifierType::empty());
         }
@@ -1584,6 +1597,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
         Simulated::Hover(x, y) => {
             surface.input.last_state.set(Some(held));
             hover(surface, x, y, None);
+            shader_pointer(surface, Some((x, y)));
             mouse_moved(surface, x, y, held);
         }
         // A right click: the press opens the menu, the release follows,

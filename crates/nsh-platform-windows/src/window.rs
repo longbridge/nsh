@@ -1712,6 +1712,7 @@ fn handle(
         }
         WM_MOUSELEAVE => {
             crate::chrome::track(surface, hwnd, Mouse::ClientLeave);
+            crate::input::shader_pointer(surface, None);
             // Left for one of its overlays' popups ([`crate::popup`]):
             // the leave may come after the popup's first move, so the popup
             // tells the views where the pointer is again.

@@ -67,6 +67,10 @@ crates/
   nsh-gpu/             GPU views' app API: the `GpuRenderer` trait apps write with wgpu (re-exported), `GpuFrame`, registration
                        by name on a UI set's `Registry` (docs/dev/gpu-views.md); the runtime is nsh-engine's `gpu.rs`
   nsh-package/         Signed packages (`.nshpkg`): Ed25519 keys, release-key certificates, revocation lists, the trust store
+  nsh-skin/            Skins: data-only look sets (`skin.json` + images, WGSL, sounds; no code) loaded and validated in Rust into
+                       parts an app's styled components apply (styles, native state styles, decorative layers, cues); from a
+                       directory, memory or a verified `.nshpkg` (feature `package`); depends on nsh-core only, and keeps
+                       nsh-core / nsh-base unstyled (docs/dev/skins.md)
   nsh-updater/          App self-update: manifests and their signatures, verified downloads, replacing the installed app on the desktop (docs/dev/updater.md); `nsh-core`'s `runtime/updater.rs` is its JS face, `nsh/updater`
   nsh-extra/           NSH's official modules, an nshm apps install with `nsh add nsh-extra --features <name>`: one Cargo feature
                        per module (`camera`: `Camera`, photos from the system's camera on iOS and Android; `location`: `Location`, the

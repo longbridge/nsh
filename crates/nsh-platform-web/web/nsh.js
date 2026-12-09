@@ -4752,6 +4752,44 @@ class Player {
     this.updateRootClasses();
   }
 
+  /**
+   * Draws an image view's `slice` (nine slices) with CSS's `border-image`
+   * on a box over its `<img>`, which stays for its load events: the
+   * corners keep their size in points, the edges and the middle stretch.
+   * The slice's insets are the image's points; `border-image-slice` takes
+   * its pixels, so they are scaled by its pixels per point once it loaded
+   * (1 where the source gave no natural size).
+   */
+  sliceImage(el) {
+    const s = el._slice;
+    const img = el._img;
+    if (!s || !el._src) {
+      el._sliceBox?.remove();
+      el._sliceBox = null;
+      if (img) img.style.visibility = "";
+      return;
+    }
+    const box = (el._sliceBox ??= document.createElement("div"));
+    if (!box.isConnected) el.insertBefore(box, img.nextSibling);
+    box.className = "nsh-fill";
+    img.style.visibility = "hidden";
+    const [t, r, b, l, nw] = s;
+    const draw = () => {
+      if (el._sliceBox !== box) return;
+      const k = nw > 0 && img.naturalWidth > 0 ? img.naturalWidth / nw : 1;
+      const st = box.style;
+      st.borderStyle = "solid";
+      st.borderWidth = "0";
+      st.borderImageSource = `url("${el._src.replace(/"/g, '\\"')}")`;
+      st.borderImageSlice = `${t * k} ${r * k} ${b * k} ${l * k} fill`;
+      st.borderImageWidth = `${t}px ${r}px ${b}px ${l}px`;
+      st.borderImageRepeat = "stretch";
+      st.imageRendering = el._pixelated ? "pixelated" : "";
+    };
+    if (img.complete && img.naturalWidth > 0) draw();
+    else img.addEventListener("load", draw, { once: true });
+  }
+
   /** Dark appearance as shown: the app's, else the system's. */
   get shownDark() {
     return this.appearance ? this.appearance === 2 : this.dark;
@@ -4762,21 +4800,25 @@ class Player {
   /**
    * `src`, `objectFit`, `placeholder` (shown until the image loads,
    * then faded out over `fadeDuration`), `blurRadius` (a CSS blur) and
-   * `objectPosition` (CSS's, empty for the center).
+   * `objectPosition` (CSS's, empty for the center), `imageRendering:
+   * "pixelated"` (`pixelated`) and `slice` (`"top right bottom left
+   * naturalWidth naturalHeight"` in points, empty for none: `sliceImage`).
    * Any URL the browser loads works: `asset:/` and http(s); `data:` URIs and
    * `blob:` URLs arrive as bytes (`image_bytes`) and show from browser URLs
    * (`inlineUrl`).
    */
-  op_img([, id, uri, mode, placeholder, blur, fade, position, color]) {
+  op_img([, id, uri, mode, placeholder, blur, fade, position, color, pixelated, slice]) {
     const el = this.view(id);
     if (!el?._img) return;
     const img = el._img;
     el._fit = mode;
     el._position = position || "";
+    el._pixelated = !!pixelated;
     // The image's and the placeholder's classes (`nsh-hidden` is their state).
     el._imgClass = `nsh-fill nsh-fit-${mode}${blur > 0 ? ` ${cssClass(`filter:blur(${blur}px);`)}` : ""}${
       position ? ` ${cssClass(`object-position:${position};`)}` : ""
-    }`;
+    }${pixelated ? ` ${cssClass("image-rendering:pixelated;")}` : ""}`;
+    el._slice = slice ? slice.split(" ").map(Number) : null;
     img.className = el._imgClass + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
     el._fade = fade;
     const ph = placeholder ? this.asset(placeholder) : "";
@@ -4807,7 +4849,7 @@ class Player {
         colored.then(() => {
           if (el._srcKey !== key || !el._img) return;
           el._srcKey = null;
-          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color]);
+          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color, pixelated, slice]);
         });
         if (el._src) return;
         src = "";
@@ -4818,10 +4860,12 @@ class Player {
       el._srcKey = null;
     }
     if (el._src === src) {
+      this.sliceImage(el);
       this.applyTint(el);
       return;
     }
     el._src = src;
+    this.sliceImage(el);
     el._failed = false;
     if (el._ph) {
       clearTimeout(el._phTimer);
@@ -4979,7 +5023,11 @@ class Player {
       fresh: kept0?.fresh ?? [false, false, false, false],
       textures: kept0?.textures ?? [null, null, null, null],
       stale: 0,
+      // `nsh.pointer`: [u, v] over the box, null elsewhere (`shaderPointer`).
+      pointer: kept0?.pointer ?? null,
     };
+    if (layer.pointer) this.followPointer(el);
+    else this.pointerShaders?.delete(el);
     // Bits of the pictures it reads: 1 content, 2 backdrop, 4 from, 8 to.
     el._shader.reads = layer.pictures.reduce((bits, [, input]) => bits | (1 << input), 0);
     const role = layer.role;
@@ -5013,6 +5061,56 @@ class Player {
     this.shaderDirty(el);
   }
 
+  /**
+   * Follows the pointer for a shader view that reads `nsh.pointer`: one
+   * listener on the window for every such view (added with the first),
+   * which writes the position where the move lands, so the next animation
+   * frame draws it without a round trip through the app.
+   */
+  followPointer(el) {
+    if (!this.pointerShaders) {
+      this.pointerShaders = new Set();
+      const at = (e) => {
+        if (!this.pointerShaders.size) return;
+        for (const view of this.pointerShaders) this.shaderPointer(view, e);
+      };
+      const away = (e) => {
+        for (const view of this.pointerShaders) this.shaderPointer(view, null);
+      };
+      window.addEventListener("pointermove", at, { passive: true });
+      window.addEventListener("pointerdown", at, { passive: true });
+      // A finger or a pen leaves as it lifts; the mouse as it leaves the page.
+      window.addEventListener("pointerup", (e) => (e.pointerType === "mouse" ? at(e) : away()), { passive: true });
+      window.addEventListener("pointercancel", away, { passive: true });
+      document.documentElement.addEventListener("pointerleave", away, { passive: true });
+      window.addEventListener("blur", away);
+    }
+    this.pointerShaders.add(el);
+  }
+
+  /** Writes `nsh.pointer` of a shader view for the pointer event `e` (null: it left), in `uv`'s terms over its box and overflow (core's `shader::pointer_in_box`). */
+  shaderPointer(el, e) {
+    const s = el._shader;
+    if (!s) return;
+    let pointer = null;
+    if (e && el.isConnected) {
+      // A screen's box is the root's.
+      const r = this.shaderHost(el).getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        const u = (e.clientX - r.left) / r.width;
+        const v = (e.clientY - r.top) / r.height;
+        const box = this.shaderBox(el);
+        const mu = box ? box[2] / Math.max(box[0], 1e-6) : 0;
+        const mv = box ? box[2] / Math.max(box[1], 1e-6) : 0;
+        if (u >= -mu && u <= 1 + mu && v >= -mv && v <= 1 + mv) pointer = [u, v];
+      }
+    }
+    const old = s.pointer;
+    if (old === pointer || (old && pointer && old[0] === pointer[0] && old[1] === pointer[1])) return;
+    s.pointer = pointer;
+    this.shaderDirty(el);
+  }
+
   /** The element a shader view's pictures and output are of: the view, or the root for a screen's. */
   shaderHost(el) {
     return el._shader && el._shader.layer.role >= 3 ? this.root : el;
@@ -5040,6 +5138,7 @@ class Player {
     this.freeTextures(s);
     el._shader = null;
     this.shaderViews.delete(el);
+    this.pointerShaders?.delete(el);
     this.backdrops?.delete(el);
     this.watchBackdrops();
   }
@@ -5886,10 +5985,11 @@ class Player {
     gl.bindVertexArray(program.vao);
     if (program.builtins) {
       gl.bindBuffer(gl.UNIFORM_BUFFER, program.builtins);
-      // `struct Nsh` (core's `shader::builtins`, 32 bytes): size, time,
-      // scale, progress and overflow.
+      // `struct Nsh` (core's `shader::builtins_with_pointer`, 32 bytes):
+      // size, time, scale, progress, overflow and pointer (-1, -1 elsewhere).
       const builtins = (s.builtins ??= new Float32Array(8));
-      builtins.set([w, h, Math.max(0, time), pw / Math.max(w + 2 * m, 1e-6), progress, m, 0, 0]);
+      const pointer = s.pointer ?? [-1, -1];
+      builtins.set([w, h, Math.max(0, time), pw / Math.max(w + 2 * m, 1e-6), progress, m, pointer[0], pointer[1]]);
       gl.bufferData(gl.UNIFORM_BUFFER, builtins, gl.DYNAMIC_DRAW);
       gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, program.builtins);
     }

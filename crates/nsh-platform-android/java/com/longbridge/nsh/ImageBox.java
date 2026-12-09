@@ -60,6 +60,27 @@ final class ImageBox extends View implements Node {
      */
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
+    /** {@code imageRendering: "pixelated"}: enlarged pixels stay sharp squares (no bitmap filtering). */
+    private boolean pixelated;
+    /**
+     * {@code slice}: the insets (top, right, bottom, left) and the natural width and height (0: not known) in
+     * points; null for a whole image.
+     */
+    private float[] slice;
+    private Paint slicePaint;
+    private final Rect sliceSource = new Rect();
+    private final android.graphics.RectF sliceDest = new android.graphics.RectF();
+
+    /** Sets how the image's pixels are scaled and whether it draws as nine slices. */
+    void setRendering(boolean pixelated, float[] slice) {
+        if (this.pixelated == pixelated && java.util.Arrays.equals(this.slice, slice)) return;
+        this.pixelated = pixelated;
+        this.slice = slice;
+        paint.setFilterBitmap(!pixelated);
+        if (previousPaint != null) previousPaint.setFilterBitmap(!pixelated);
+        if (slicePaint != null) slicePaint.setFilterBitmap(!pixelated);
+        invalidate();
+    }
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
@@ -241,6 +262,49 @@ final class ImageBox extends View implements Node {
     }
 
     /**
+     * Draws {@code bitmap} as nine slices filling the view ({@code slice}), as the core's {@code nine_slices}
+     * places them: the corners keep their size in points, the edges stretch along their side and the middle both
+     * ways; corners larger than the view shrink by one factor. The insets are in the image's points: the bitmap's
+     * pixels per point come from its natural size, or the screen's density where the source gives none.
+     */
+    private void drawSliced(Canvas canvas, Bitmap bitmap, Paint paint, int alpha) {
+        float density = getResources().getDisplayMetrics().density;
+        float w = getWidth(), h = getHeight();
+        float bw = bitmap.getWidth(), bh = bitmap.getHeight();
+        float nw = slice[4] > 0 ? slice[4] : bw / density, nh = slice[5] > 0 ? slice[5] : bh / density;
+        float kx = bw / nw, ky = bh / nh;
+        float t = slice[0], r = slice[1], b = slice[2], l = slice[3];
+        // Insets within the image: two that overlap meet where they would.
+        if (l + r > nw && l + r > 0) { float s = nw / (l + r); l *= s; r *= s; }
+        if (t + b > nh && t + b > 0) { float s = nh / (t + b); t *= s; b *= s; }
+        // Corners within the view, all by one factor (in pixels).
+        float k = density;
+        if ((l + r) * k > w) k = w / (l + r);
+        if ((t + b) * k > h) k = Math.min(k, h / (t + b));
+        float[] sx = {0, l * kx, bw - r * kx, bw};
+        float[] sy = {0, t * ky, bh - b * ky, bh};
+        float[] dx = {0, l * k, w - r * k, w};
+        float[] dy = {0, t * k, h - b * k, h};
+        if (slicePaint == null) {
+            slicePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            slicePaint.setFilterBitmap(!pixelated);
+        }
+        slicePaint.setColorFilter(paint.getColorFilter());
+        slicePaint.setAlpha(alpha);
+        canvas.save();
+        if (decor.rounded()) canvas.clipPath(decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, path()));
+        for (int j = 0; j < 3; j++) {
+            for (int i = 0; i < 3; i++) {
+                if (sx[i + 1] <= sx[i] || sy[j + 1] <= sy[j] || dx[i + 1] <= dx[i] || dy[j + 1] <= dy[j]) continue;
+                sliceSource.set(Math.round(sx[i]), Math.round(sy[j]), Math.round(sx[i + 1]), Math.round(sy[j + 1]));
+                sliceDest.set(dx[i], dy[j], dx[i + 1], dy[j + 1]);
+                canvas.drawBitmap(bitmap, sliceSource, sliceDest, slicePaint);
+            }
+        }
+        canvas.restore();
+    }
+
+    /**
      * Where content starts along one axis, {@code free} pixels being the view's size less the content's (negative
      * when it overflows): {@code value} from the start or end edge ({@code flags} bit 1), in pixels or ({@code
      * flags} bit 2) as a fraction of the free space, as CSS's {@code object-position} places it.
@@ -255,6 +319,10 @@ final class ImageBox extends View implements Node {
      * pixel size within the decoded raster (0: a pixel per pixel).
      */
     private void draw(Canvas canvas, Object image, float naturalWidth, float naturalHeight, Paint paint, int alpha) {
+        if (slice != null && image instanceof Bitmap) {
+            drawSliced(canvas, (Bitmap) image, paint, alpha);
+            return;
+        }
         float w = getWidth(), h = getHeight();
         float bw, bh;
         if (image instanceof Bitmap) {

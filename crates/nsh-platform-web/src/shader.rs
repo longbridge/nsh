@@ -112,7 +112,8 @@ pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
 /// content, 1 backdrop, 2 from, 3 to), its uniform words, its animated
 /// slots (`[word, kind]`, kind 0 `f32`, 1 `i32`, 2 `u32`, 3 RGB, 4 RGBA; the
 /// one at `progressSlot` moves `nsh.progress`), whether it reads the time
-/// and whether it is paused, its role (0 a fill, 1 an effect, 2 a
+/// (`animated`) and the pointer (`pointer`: `nsh.pointer`, which `nsh.js`
+/// writes as the pointer moves over the page) and whether it is paused, its role (0 a fill, 1 an effect, 2 a
 /// transition, 3 a screen effect, 4 a screen transition), its overflow in
 /// points and its progress.
 fn encode(layer: Option<&ShaderLayer>) -> String {
@@ -155,6 +156,7 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
             .map(|(name, input)| json!([name, input.index()]))
             .collect::<Vec<_>>(),
         "animated": shader.animated(),
+        "pointer": shader.reads_pointer(),
         "paused": layer.paused,
         "role": match layer.role {
             ShaderRole::Fill => 0,

@@ -522,6 +522,7 @@ text("Title").text_shadow([TextShadow {
 |---|---|---|---|
 | `tintColor` | `ColorValue` | 图片的 `.tint_color(c)` | 为模板图片重新着色（所有不透明像素都变成这个颜色），用于单色图标。 |
 | `objectFit` | `"fill" \| "contain" \| "cover" \| "none" \| "scale-down"` | `.object_fit(ResizeMode::Contain)` | CSS 的 `object-fit`：图片或视频如何适配其盒子。`"cover"` 填满并裁剪，`"contain"` 完整放入其中，`"fill"` 拉伸，`"none"` 保持原始尺寸，`"scale-down"` 取 `"none"` 和 `"contain"` 中较小的一个。图片默认覆盖盒子，视频默认完整放入其中。 |
+| `imageRendering` | `"auto" \| "pixelated"` | 图片的 `.image_rendering(ImageRendering::Pixelated)` | CSS 的 `image-rendering`：`"pixelated"` 把图片像素缩放为清晰的方块（最近邻），用于像素画和精灵图；`"auto"`（默认）进行平滑。其他值会被拒绝。 |
 | `objectPosition` | `string` | 图片的 `.object_position(p)`、`.object_top()` 等 | `objectFit` 确定尺寸后图片在盒子中的位置，同 CSS 的 `object-position`：关键字、百分比与长度（`"top"`、`"left bottom"`、`"25% 75%"`、`"right 10px bottom 20%"`）。覆盖盒子的图片围绕它裁剪。默认居中。 |
 
 `objectFit` 同样适用于 `<Video>`；见 [image](../elements/image.md) 和 [video](../elements/video.md)。

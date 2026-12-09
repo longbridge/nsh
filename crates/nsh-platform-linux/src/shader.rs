@@ -145,6 +145,9 @@ thread_local! {
     static HIDDEN: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
     /// Shader views that read what is behind them, each once ([`set`]).
     static BACKDROPS: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
+    /// Shader views that read `nsh.pointer`, each once ([`set`]): the
+    /// pointer's moves go to them ([`set_pointer`]).
+    static POINTED: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
     /// While a picture of what is behind a view is drawn: the view (none:
     /// all of it is drawn), and whether the drawing reached it.
     static TRACE: RefCell<Option<(Option<NshView>, bool)>> = const { RefCell::new(None) };
@@ -249,6 +252,14 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
             b.retain(|w| w.upgrade().is_some_and(|v| v != target));
             if reads {
                 b.push(target.downgrade());
+            }
+        });
+        let pointer = shader.view.reads_pointer();
+        POINTED.with(|p| {
+            let mut p = p.borrow_mut();
+            p.retain(|w| w.upgrade().is_some_and(|v| v != target));
+            if pointer {
+                p.push(target.downgrade());
             }
         });
     }
@@ -392,6 +403,48 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
     }
     view.redraw();
     tick(&view);
+}
+
+/// The shader views of `surface` that read `nsh.pointer` (usually none).
+pub(crate) fn pointed(surface: &Surface) -> Vec<NshView> {
+    POINTED.with(|p| {
+        let mut p = p.borrow_mut();
+        p.retain(|w| w.upgrade().is_some());
+        p.iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .filter(|v| {
+                v.state()
+                    .shader
+                    .as_ref()
+                    .is_some_and(|s| s.surface == surface.key())
+            })
+            .collect()
+    })
+}
+
+/// The pointer is at `at` in `view`'s coordinates (`None`: not over its
+/// window): `nsh.pointer` follows it, and a view whose frame changes with
+/// it renders on the next tick of the frame clock, the move's.
+pub(crate) fn set_pointer(view: &NshView, at: Option<(f32, f32)>) {
+    {
+        let mut state = view.state_mut();
+        let frame_size = state.frame.size;
+        let Some(shader) = state.shader.as_mut() else {
+            return;
+        };
+        let overflow = shader.view.overflow();
+        let pointer = at.and_then(|(x, y)| {
+            nsh_core::shader::pointer_in_box(
+                nsh_core::geometry::point(Points(x), Points(y)),
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                overflow,
+            )
+        });
+        if !shader.view.set_pointer(pointer) {
+            return;
+        }
+    }
+    tick(view);
 }
 
 /// Starts the view's tick callback if it has a frame to render.

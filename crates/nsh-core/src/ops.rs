@@ -2117,6 +2117,15 @@ pub enum ImageProp {
     /// Native).
     #[prop(js = "fadeDuration", min = 0, on = IMAGE)]
     FadeDuration(Option<f32>),
+    /// `slice`: draws the image as nine slices, these insets in the
+    /// image's points from its top, right, bottom and left edges (one
+    /// number for all; one to four in an array as CSS's `margin`; or the
+    /// edges): the corners keep their size, the edges stretch along their
+    /// side and the middle both ways to fill the box, as CSS's
+    /// `border-image` does. Resizable frames, buttons and panels from one
+    /// small picture. `null`: the whole image, fitted by `objectFit`.
+    #[prop(js = "slice", with = crate::js::host_values::image_slice, reset = ImageProp::Slice(None), ts = "number | number[] | Partial<Edges> | null", on = IMAGE)]
+    Slice(Option<EdgeInsets>),
     /// Set by `svg()` where the platform draws the SVG itself (the web): its
     /// `currentColor` is the element's text color
     /// ([`crate::mount::ImageOptions::current_color`]).

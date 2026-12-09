@@ -88,8 +88,9 @@ use windows::{
                 D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE,
                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4,
-                ID2D1Bitmap1, ID2D1CommandList, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_PROPERTY_TYPE_ENUM,
+                D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4, ID2D1Bitmap1,
+                ID2D1CommandList, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::{
@@ -1753,12 +1754,14 @@ fn draw_one(
     source: Option<&ImageSource>,
 ) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let (x, y, fw, fh) = fit(
-        image.mode,
-        image.options.position,
-        natural(own, source),
-        (w, h),
-    );
+    let (nw, nh) = natural(own, source);
+    // Nine slices fill the box (`slice`).
+    let sliced = image.options.slice.filter(|_| nw > 0.0 && nh > 0.0);
+    let (x, y, fw, fh) = if sliced.is_some() {
+        (0.0, 0.0, w, h)
+    } else {
+        fit(image.mode, image.options.position, (nw, nh), (w, h))
+    };
     if fw <= 0.0 || fh <= 0.0 {
         return;
     }
@@ -1767,12 +1770,63 @@ fn draw_one(
     };
     let (bw, bh) = frame.size();
     let (bw, bh) = (bw as f32, bh as f32);
+    let pixelated = image.options.rendering.is_pixelated();
     // Shrinking more than a 2× screen would: filtered like mipmaps.
     let interpolation: D2D1_INTERPOLATION_MODE = if bw > fw * cx.scale * 2.0 {
         D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+    } else if pixelated && bw < fw * cx.scale {
+        // Enlarged pixel art: sharp squares (`imageRendering`).
+        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
     } else {
         D2D1_INTERPOLATION_MODE_LINEAR
     };
+    if let Some(insets) = sliced {
+        // The image's pixels per point, which its slices are in.
+        let (kx, ky) = (bw / nw, bh / nh);
+        let interpolation = if pixelated {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
+        let parts = nsh_core::nine_slices(
+            insets,
+            nsh_core::geometry::size(nsh_core::Points(nw), nsh_core::Points(nh)),
+            nsh_core::geometry::size(nsh_core::Points(w), nsh_core::Points(h)),
+        );
+        for part in parts {
+            let (s, d) = (part.source, part.dest);
+            if s.size.width.0 <= 0.0
+                || s.size.height.0 <= 0.0
+                || d.size.width.0 <= 0.0
+                || d.size.height.0 <= 0.0
+            {
+                continue;
+            }
+            // SAFETY: a COM call on the live context with a bitmap of its
+            // device.
+            unsafe {
+                cx.dc.DrawBitmap(
+                    &bitmap,
+                    Some(&rect_f(
+                        d.origin.x.0,
+                        d.origin.y.0,
+                        d.size.width.0,
+                        d.size.height.0,
+                    )),
+                    1.0,
+                    interpolation,
+                    Some(&rect_f(
+                        s.origin.x.0 * kx,
+                        s.origin.y.0 * ky,
+                        s.size.width.0 * kx,
+                        s.size.height.0 * ky,
+                    )),
+                    None,
+                )
+            };
+        }
+        return;
+    }
     let blur = image.options.blur_radius.0.max(0.0);
     let tint = state.style.tint_color;
     if blur <= 0.0 && tint.is_none() {

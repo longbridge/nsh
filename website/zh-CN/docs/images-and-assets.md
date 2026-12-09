@@ -230,6 +230,26 @@ image(photo).object_fit(ResizeMode::Cover).object_top().w(px(220.0)).h(px(160.0)
 
 Tailwind 类与 Tailwind 相同：`object-top`、`object-bottom`、`object-left`、`object-right`、`object-center`、`object-top-left`、`object-top-right`、`object-bottom-left`、`object-bottom-right`，以及任意值（`object-[25%_75%]`）。
 
+### 像素画与九宫格图片
+
+`imageRendering` 样式即 CSS 的 `image-rendering`：`"pixelated"` 让放大的图片像素保持清晰的方块而不做平滑，16 像素的精灵图画到 64 点时仍然锐利。`"auto"`（默认）进行平滑。其他 CSS 值会被拒绝。
+
+`slice` 属性以九宫格绘制图片，即 CSS 的 `border-image`：内缩值（图片的点，一个数用于四边，或像 CSS 的 `margin` 那样给一到四个）把图片切成四角、四边和中间。四角保持原尺寸，四边沿自身方向拉伸，中间双向拉伸，于是一张小图就能为任意尺寸的按钮、面板或聊天气泡做边框。四角大于盒子时一起缩小；`objectFit` 和 `objectPosition` 不起作用。
+
+```tsx tabs
+<Image src={frame} slice={[6, 8]} style={{ width: 240, height: 56, imageRendering: "pixelated" }} />
+```
+
+```rust tabs
+image(frame)
+    .slice(Edges::from([px(6.0), px(8.0), px(6.0), px(8.0)]))
+    .image_rendering(ImageRendering::Pixelated)
+    .w(px(240.0))
+    .h(px(56.0))
+```
+
+在 Windows、Linux、Android 和 Web 上，九宫格图片不应用 `tintColor` 与 `blurRadius`；GPUI 按整张图片绘制。
+
 ## 图片样式
 
 图片也是视图：它们支持圆角（也可按角设置）、边框、阴影、不透明度和变换。圆角会裁剪图片。

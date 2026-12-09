@@ -244,6 +244,26 @@ image(photo).object_fit(ResizeMode::Cover).object_top().w(px(220.0)).h(px(160.0)
 
 The Tailwind classes are Tailwind's: `object-top`, `object-bottom`, `object-left`, `object-right`, `object-center`, `object-top-left`, `object-top-right`, `object-bottom-left`, `object-bottom-right` and arbitrary values (`object-[25%_75%]`).
 
+### Pixel art and nine-slice images
+
+The `imageRendering` style is CSS's `image-rendering`: `"pixelated"` scales an enlarged image's pixels as sharp squares instead of smoothing them, so a 16-pixel sprite drawn at 64 points stays crisp. `"auto"` (the default) smooths. Other CSS values are rejected.
+
+The `slice` prop draws an image as nine slices, CSS's `border-image`: the insets (in the image's points, one number for all edges or one to four as CSS's `margin`) cut it into corners, edges and a middle. The corners keep their size, the edges stretch along their side and the middle both ways, so one small picture frames a button, a panel or a chat bubble of any size. Corners larger than the box shrink together; `objectFit` and `objectPosition` do not apply.
+
+```tsx tabs
+<Image src={frame} slice={[6, 8]} style={{ width: 240, height: 56, imageRendering: "pixelated" }} />
+```
+
+```rust tabs
+image(frame)
+    .slice(Edges::from([px(6.0), px(8.0), px(6.0), px(8.0)]))
+    .image_rendering(ImageRendering::Pixelated)
+    .w(px(240.0))
+    .h(px(56.0))
+```
+
+A sliced image is drawn without `tintColor` and `blurRadius` on Windows, Linux, Android and the web; GPUI draws it whole.
+
 ## Styling images
 
 Images are views: they take corner radii (also per corner), borders, shadows, opacity and transforms. Corners clip the image.

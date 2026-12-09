@@ -302,6 +302,8 @@ ops::WheelDelta::xy ->                                           # a delta in it
 shader::NavShaderSpec.duration                                   # time (milliseconds, as JS gives it)
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
+shader::builtins_with_pointer(scale)                             # pixels per point, a ratio
+shader::builtins_with_pointer(time)                              # time
 shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
 shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio

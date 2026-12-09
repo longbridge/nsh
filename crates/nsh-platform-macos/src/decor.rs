@@ -30,8 +30,8 @@
 //! only sets the colors when nothing else changed.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, Edges, ObjectPosition, Points, ResizeMode, ViewKind,
-    ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, Edges, ImageRendering, ObjectPosition, Points,
+    ResizeMode, ViewKind, ViewStyle,
     geometry::{px, size},
 };
 use nsh_platform_apple::border_parts::{self, parts_path};
@@ -41,8 +41,8 @@ use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, ns_string};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATransition, kCAAnimationDiscrete,
-    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityResize,
-    kCALineCapButt, kCALineCapRound, kCATransitionFade,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear,
+    kCAFilterNearest, kCAGravityResize, kCALineCapButt, kCALineCapRound, kCATransitionFade,
 };
 
 use crate::{
@@ -140,6 +140,11 @@ struct ImageDecor {
     mode: ResizeMode,
     /// Where the fitted image sits.
     position: ObjectPosition,
+    /// `imageRendering`: how the picture is magnified.
+    rendering: ImageRendering,
+    /// `slice`: nine slices (insets in the image's points), which fill the
+    /// box in place of the fit.
+    slice: Option<Edges<Points>>,
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
@@ -279,13 +284,27 @@ impl Decor {
             .map_or(ResizeMode::default(), |i| i.mode)
     }
 
-    /// How an image view fits its image (`objectFit`) and where it places
-    /// it (`objectPosition`).
-    pub(crate) fn set_fit(&mut self, mode: ResizeMode, position: ObjectPosition) {
+    /// How an image view fits its image (`objectFit`), where it places
+    /// it (`objectPosition`), how it scales its pixels (`imageRendering`)
+    /// and whether it draws it as nine slices (`slice`).
+    pub(crate) fn set_fit(
+        &mut self,
+        mode: ResizeMode,
+        position: ObjectPosition,
+        rendering: ImageRendering,
+        slice: Option<Edges<Points>>,
+    ) {
         let img = self.image.get_or_insert_with(Box::default);
-        if img.mode != mode || img.position != position || img.image.is_none() {
+        if img.mode != mode
+            || img.position != position
+            || img.rendering != rendering
+            || img.slice != slice
+            || img.image.is_none()
+        {
             img.mode = mode;
             img.position = position;
+            img.rendering = rendering;
+            img.slice = slice;
             self.image_layer();
             quiet(|| self.fit_contents());
         }
@@ -306,18 +325,46 @@ impl Decor {
         let bounds = layer.bounds().size;
         let natural = img.contents.as_ref().map(|(d, n)| (d, *n));
         let (w, h) = natural.map_or((0.0, 0.0), |(_, n)| n);
-        let fitted = img.mode.fit(
-            size(px(w), px(h)),
-            size(px(bounds.width as f32), px(bounds.height as f32)),
-            img.position,
-        );
-        let frame = CGRect::new(
-            CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
-            CGSize::new(
-                fitted.size.width.0 as CGFloat,
-                fitted.size.height.0 as CGFloat,
-            ),
-        );
+        // Nine slices fill the box: Core Animation keeps the corners at the
+        // contents' size (`contentsScale` below) and stretches the rest.
+        let center = img.slice.filter(|_| w > 0.0 && h > 0.0).map(|s| {
+            let r = nsh_core::slice_center(s, size(px(w), px(h)));
+            CGRect::new(
+                CGPoint::new(r.origin.x.0 as CGFloat, r.origin.y.0 as CGFloat),
+                CGSize::new(r.size.width.0 as CGFloat, r.size.height.0 as CGFloat),
+            )
+        });
+        let frame = if center.is_some() {
+            CGRect::new(CGPoint::new(0.0, 0.0), bounds)
+        } else {
+            let fitted = img.mode.fit(
+                size(px(w), px(h)),
+                size(px(bounds.width as f32), px(bounds.height as f32)),
+                img.position,
+            );
+            CGRect::new(
+                CGPoint::new(fitted.origin.x.0 as CGFloat, fitted.origin.y.0 as CGFloat),
+                CGSize::new(
+                    fitted.size.width.0 as CGFloat,
+                    fitted.size.height.0 as CGFloat,
+                ),
+            )
+        };
+        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0));
+        // SAFETY: immutable Core Animation constants.
+        let filter = unsafe {
+            if img.rendering.is_pixelated() {
+                kCAFilterNearest
+            } else {
+                kCAFilterLinear
+            }
+        };
+        picture.setContentsCenter(center.unwrap_or(whole));
+        picture.setMagnificationFilter(filter);
+        if let Some(mask) = img.tint.as_ref().and_then(|(_, t)| t.mask()) {
+            mask.setContentsCenter(center.unwrap_or(whole));
+            mask.setMagnificationFilter(filter);
+        }
         picture.setFrame(frame);
         // Pixels per point of the decoded image at its natural size.
         let scale = natural.map_or(1.0, |(d, (w, _))| {

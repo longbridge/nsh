@@ -4134,6 +4134,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-skin"
+version = "0.9.0"
+dependencies = [
+ "base64 0.22.1",
+ "nsh-core",
+ "nsh-package",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nsh-testing"
 version = "0.9.0"
 dependencies = [

@@ -918,6 +918,15 @@ impl Hash for StyleRefinement {
 }
 
 impl StyleRefinement {
+    /// This refinement with property `key` set to `value` (parsed before:
+    /// [`crate::StyleKey::parse_value`]), after what it sets: the typed
+    /// form of a declaration that came as data, such as a skin's state style
+    /// given to `.hover(|s| ..)` (`Style::with` for a `Style`).
+    pub fn with(mut self, key: StyleKey, value: PropertyValue) -> Self {
+        self.value(key, value);
+        self
+    }
+
     /// The color of an input's placeholder (`placeholderColor`, Tailwind's
     /// `placeholder:text-*`), for the style of a component's part that edits
     /// text ([`super::InputPartStyle`], such as `number_input`'s
@@ -3632,6 +3641,17 @@ pub trait Styled: Sized {
         self.style().bind_value(fit, |s, fit: crate::ResizeMode| {
             s.value(StyleKey::ObjectFit, PropertyValue::ObjectFit(Some(fit)));
         });
+        self
+    }
+
+    /// How an image's pixels are scaled (CSS's `image-rendering`):
+    /// [`crate::ImageRendering::Pixelated`] keeps them sharp squares when
+    /// enlarged (pixel art, sprite sheets).
+    fn image_rendering(mut self, rendering: crate::ImageRendering) -> Self {
+        self.style().value(
+            StyleKey::ImageRendering,
+            PropertyValue::Bool(rendering.is_pixelated()),
+        );
         self
     }
 
