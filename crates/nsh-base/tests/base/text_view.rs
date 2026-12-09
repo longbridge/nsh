@@ -3118,3 +3118,60 @@ mod narrow_updates {
         );
     }
 }
+
+#[test]
+fn inline_custom_render_flattens_text_spans_and_keeps_view_attachments() {
+    use nsh_base::text_view::{Block, CustomNode, Document, Inline};
+
+    #[component]
+    fn CustomInlineHost() -> impl IntoElement {
+        let doc = Document::new(vec![Block::paragraph(vec![
+            Inline::text("Start "),
+            Inline::Strong {
+                content: vec![Inline::Custom(
+                    CustomNode::new("seg").with_content(vec![Inline::text("bold-seg")]),
+                )],
+            },
+            Inline::text(" and "),
+            Inline::Custom(CustomNode::new("chip").with_text("badge")),
+        ])]);
+        text_view()
+            .document(doc)
+            .render_custom(|node: &CustomNode| {
+                if node.name == "chip" {
+                    view()
+                        .test_id("custom-chip")
+                        .w(px(40.0))
+                        .h(px(16.0))
+                        .child(text(node.text.clone()))
+                        .into_element()
+                } else {
+                    let label = match node.content.first() {
+                        Some(Inline::Text { text }) => text.clone(),
+                        _ => node.text.clone(),
+                    };
+                    text(label)
+                        .test_id("custom-inline-span")
+                        .bg(Color::rgba(0x11, 0x22, 0x33, 0xff))
+                        .into_element()
+                }
+            })
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        CustomInlineHost,
+    >()))
+    .unwrap();
+    app.wait_for("badge").unwrap();
+    let span = app.screen().span_style("id:custom-inline-span").unwrap();
+    assert_eq!(span.font_weight, 600);
+    assert!(span.background.is_some());
+    assert!(
+        app.screen()
+            .view_style("id:custom-inline-span")
+            .unwrap()
+            .is_none()
+    );
+    assert!(app.screen().matches("id:custom-chip").unwrap());
+    assert!(app.screen().view_style("id:custom-chip").unwrap().is_some());
+}

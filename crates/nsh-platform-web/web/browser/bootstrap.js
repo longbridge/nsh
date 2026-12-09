@@ -4024,18 +4024,19 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, spread, func) {
+			render(id, prop, key, value, spread, inline, func) {
 				const current = state(id);
 				if (!current) return;
+				const isInline = Boolean(inline);
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
-				if (held?.value) return held.value.set(value);
+				if (held?.value && held.inline === isInline) return held.value.set(value);
 				reactive.runWithOwner(current.owner, () => reactive.protect(() => {
 					this.unrender(id, prop, key);
 					const render = typeof func === "function" ? func : current.props[prop];
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element("view");
+						const holder = dom.rt.element(isInline ? "text" : "view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
 							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
@@ -4049,7 +4050,8 @@
 						entries.set(key, {
 							holder,
 							dispose,
-							value: signal
+							value: signal,
+							inline: isInline
 						});
 					});
 				}));

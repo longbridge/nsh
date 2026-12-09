@@ -74,8 +74,8 @@ struct RenderSlot {
     key: SharedString,
     /// The placeholders placing it, oldest first: the last one shows it.
     places: Vec<NodeId>,
-    /// The value JS was asked to render last.
-    sent: Option<Rc<dyn RenderValue>>,
+    /// The value and inline mode JS was asked to render last.
+    sent: Option<(Rc<dyn RenderValue>, bool)>,
     /// JS's holder of what it rendered.
     holder: Option<NodeId>,
 }
@@ -276,13 +276,19 @@ impl<M: TextEngine> Core<M> {
             let slot = renders.slots.get_mut(&key).expect("a slot");
             let placed = &renders.places[&place];
             let value = placed.value.clone();
-            if !slot.sent.as_ref().is_some_and(|v| v.same(&*value)) {
-                slot.sent = Some(value.clone());
+            let inline = placed.inline;
+            if !slot
+                .sent
+                .as_ref()
+                .is_some_and(|(v, was_inline)| *was_inline == inline && v.same(&*value))
+            {
+                slot.sent = Some((value.clone(), inline));
                 self.events.push(JsEvent::Render {
                     host: key.0,
                     prop: slot.prop,
                     key: slot.key.clone(),
                     value,
+                    inline,
                     func: placed.func.clone(),
                 });
             }
