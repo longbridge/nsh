@@ -116,6 +116,10 @@ pub(super) struct SharedElements {
     pub(super) zoom_changed: Vec<Key>,
     /// The pages with a shared-element `screenTransition` (hero pages).
     pub(super) heroes: Vec<Key>,
+    /// The pages inserted in this commit: only a page pushed in it grows
+    /// its hero out of the page below, not one already on top whose hero
+    /// view comes later (an image shown once it loads).
+    pub(super) pushed: Vec<Key>,
 }
 
 /// A shared element moving: what it lifts until its timer fires.
@@ -264,9 +268,10 @@ impl<M: TextEngine> Core<M> {
         // Hero pages pair across pages: a pushed one's hero with the
         // source still showing below it, a popped one's with the source it
         // goes back into.
+        let pushed = std::mem::take(&mut self.shared.pushed);
         if !self.shared.heroes.is_empty() || self.shared.leaving.iter().any(|l| l.reverse.is_some())
         {
-            self.pair_heroes();
+            self.pair_heroes(&pushed);
         }
         if self.shared.entering.is_empty() {
             self.shared.leaving.clear();
@@ -357,7 +362,7 @@ impl<M: TextEngine> Core<M> {
     /// popped page's hero pairs with that view again, which then comes
     /// back from the hero's frame to its own. Before the pairing of the
     /// commit's own views, which then moves them.
-    fn pair_heroes(&mut self) {
+    fn pair_heroes(&mut self, pushed: &[Key]) {
         // Popped: the source comes back from where the hero showed.
         let mut sources = Vec::new();
         for l in &self.shared.leaving {
@@ -380,7 +385,10 @@ impl<M: TextEngine> Core<M> {
             if self.shared.leaving.iter().any(|l| l.name == name) {
                 continue;
             }
-            let Some(page) = self.hero_page(key, &name, None) else {
+            let Some(page) = self
+                .hero_page(key, &name, None)
+                .filter(|page| pushed.contains(page))
+            else {
                 continue;
             };
             // Only on top: a page below re-keying its view flies nothing.

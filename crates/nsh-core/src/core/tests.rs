@@ -71367,6 +71367,57 @@ fn a_page_without_a_hero_transition_pairs_nothing_across_pages() {
 }
 
 #[test]
+fn a_hero_shown_later_on_a_page_already_on_top_does_not_fly() {
+    use StyleValue::Number;
+    let mut c = core();
+    hero_scene(&mut c);
+    // The hero page is pushed before its hero view shows (an image that
+    // loads): nothing pairs then, and nothing later.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::Screen(ScreenProp::Transition(Some(
+                    crate::ScreenTransition::shared("photo"),
+                ))),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("width", Number(200.0)), ("height", Number(200.0))]),
+            Op::SetProp {
+                id: 6,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frames_of(&batch, 6), vec![rect(0.0, 44.0, 200.0, 200.0)]);
+}
+
+#[test]
 fn a_hero_transition_decodes_from_js_and_reaches_the_page_options() {
     use crate::{ScreenTransition, ScreenTransitionKind, SlideFrom};
     let mut c = core();
