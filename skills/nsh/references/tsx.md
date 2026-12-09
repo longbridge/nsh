@@ -77,6 +77,13 @@ A literal string directly in `<View>` is a build error. A literal in any other c
 number or call in a `View` (`<View>{count()}</View>`) build and **show nothing**; the component case logs a warning when
 it runs. Always wrap in `<Text>`.
 
+Some other slips type check, show nothing, and log a warning at run time:
+
+| Written | Warning | Fix |
+| --- | --- | --- |
+| `<ContextMenu><Row /></ContextMenu>` | `` `ContextMenu` has no `trigger` `` | `<ContextMenu trigger={<Row />}>` with the `MenuItem`s as children |
+| `<NavPage>` rendered anywhere but from a `NavStack` route | `` a `NavPage` ... is rendered outside a `NavStack` `` | Return it from the `NavStack`'s route, or use a `View` |
+
 ## If, Each, List
 
 `If` and `Each` are globals: no import.
