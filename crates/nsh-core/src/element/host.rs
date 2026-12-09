@@ -2278,6 +2278,9 @@ pub struct Painter {
     /// The nodes of the animated values the drawing reads, held with it
     /// (one per slot).
     nodes: Vec<super::LiveNode>,
+    /// Of the slots of the drawing it started from ([`From<Drawing>`]),
+    /// which ones' nodes it holds: it holds each once it reads it.
+    inherited: Vec<bool>,
 }
 
 impl Painter {
@@ -2342,8 +2345,14 @@ impl Painter {
     fn slot(&mut self, node: super::LiveNode) -> Option<u16> {
         let slots = self.drawing.slots.len();
         let slot = self.slots.slot(&mut self.drawing.slots, node.id())?;
-        // A value read again is held already: its slot's node is this one.
-        if self.drawing.slots.len() > slots {
+        // A value read again is held already (its slot's node is this
+        // one), except the first time for a slot of the drawing it started
+        // from.
+        let held = match self.inherited.get_mut(slot as usize) {
+            Some(held) => std::mem::replace(held, true),
+            None => (slot as usize) < slots,
+        };
+        if !held {
             self.nodes.push(node);
         }
         Some(slot)
@@ -2940,6 +2949,7 @@ fn nums(rect: Bounds<Points>) -> [Num; 4] {
 impl From<Drawing> for Painter {
     fn from(drawing: Drawing) -> Self {
         Self {
+            inherited: vec![false; drawing.slots.len()],
             drawing,
             slots: Default::default(),
             nodes: Vec::new(),
@@ -3081,6 +3091,80 @@ mod tests {
         assert_eq!(read[..100], first);
         assert_eq!(read[100..200], reversed);
         assert_eq!(read[200..], first);
+    }
+
+    /// A painter made from a drawing holds the nodes of that drawing's
+    /// slots it reads (once each), as it holds the ones it adds.
+    #[test]
+    fn a_painter_from_a_drawing_holds_the_values_of_its_slots_it_reads() {
+        use Num::Slot;
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        let (_owner, values) = create_root(|| {
+            (0..3)
+                .map(|i| AnimatedValue::new(&executor, i as f32))
+                .collect::<Vec<_>>()
+        });
+        let (x, y, z) = (&values[0], &values[1], &values[2]);
+        let mut first = Painter::new();
+        first.num(x);
+        first.num(y);
+        let mut painter = Painter::from(first.finish());
+        assert!(painter.nodes.is_empty());
+
+        assert_eq!(
+            [
+                painter.num(y),
+                painter.num(z),
+                painter.num(y),
+                painter.num(z)
+            ],
+            [Slot(1), Slot(2), Slot(1), Slot(2)]
+        );
+        let held = |p: &Painter| p.nodes.iter().map(|n| n.id()).collect::<Vec<_>>();
+        assert_eq!(held(&painter), [y.node().id(), z.node().id()]);
+        assert_eq!(painter.paint(x), Paint::Slot(0));
+        assert_eq!(painter.num(x), Slot(0));
+        assert_eq!(
+            held(&painter),
+            [y.node().id(), z.node().id(), x.node().id()]
+        );
+    }
+
+    /// `n` animated values, each read by a painter (a plot's marks, each
+    /// with values of its own), then read again: what finding their slots
+    /// costs as the drawing grows.
+    #[test]
+    #[ignore]
+    fn bench_painter_animated_slots() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        for n in [1_000, 10_000, 40_000] {
+            let (_owner, values) = create_root(|| {
+                (0..n)
+                    .map(|i| AnimatedValue::new(&executor, i as f32))
+                    .collect::<Vec<_>>()
+            });
+            let runs = if n > 10_000 { 3 } else { 10 };
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..runs {
+                let t = std::time::Instant::now();
+                let mut painter = Painter::new();
+                for _pass in 0..2 {
+                    for v in &values {
+                        std::hint::black_box(painter.num(v));
+                    }
+                }
+                let drawing = painter.finish();
+                assert_eq!(drawing.slots.len(), n);
+                std::hint::black_box(drawing);
+                best = best.min(t.elapsed());
+            }
+            eprintln!("painter: {n} animated values, read twice: best {best:?}");
+        }
     }
 
     fn uniforms(attrs: &super::super::builder::Attrs) -> ShaderUniforms {
