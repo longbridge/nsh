@@ -3279,7 +3279,14 @@ fn is_own_nshm_copy(c: &AppCrate) -> bool {
 /// local crates that use nsh at their retargeted manifests.
 fn retargeted_dependency(dep: &serde_json::Value, nsh: &Nsh, local: Option<&Path>) -> String {
     let name = dep["name"].as_str().unwrap_or_default();
-    let mut extra = format!(", package = {name:?}");
+    // Only a renamed dependency needs `package`: with it, Cargo names the
+    // crate after the key instead of its library, so `nsh-platform-android`
+    // (`[lib] name = "nsh"`) would stop being `nsh` (#5281).
+    let mut extra = if dep["rename"].is_string() {
+        format!(", package = {name:?}")
+    } else {
+        String::new()
+    };
     if dep["uses_default_features"].as_bool() == Some(false) {
         extra.push_str(", default-features = false");
     }
@@ -6696,6 +6703,24 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retargeted_dependency_keeps_library_name() {
+        let dep = serde_json::json!({
+            "name": "nsh-platform-android", "req": "^0.8", "rename": null,
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "uses_default_features": false, "optional": false, "features": [],
+        });
+        let line = super::retargeted_dependency(&dep, &super::Nsh::Registry, None);
+        assert!(!line.contains("package"), "{line}");
+        assert!(line.contains("default-features = false"), "{line}");
+        let renamed = serde_json::json!({
+            "name": "serde", "req": "^1", "rename": "serde1",
+            "uses_default_features": true, "optional": false, "features": [],
+        });
+        let line = super::retargeted_dependency(&renamed, &super::Nsh::Registry, None);
+        assert!(line.contains("package = \"serde\""), "{line}");
+    }
+
     /// An executable is moved aside to the first free `.old<n>` name, older
     /// copies go, and a failed build puts it back.
     #[test]
@@ -9409,7 +9434,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(&format!("\"nsh-base\" = {{ version = \"={this}\", package = \"nsh-base\", default-features = false")),
+            text.contains(&format!(
+                "\"nsh-base\" = {{ version = \"={this}\", default-features = false"
+            )),
             "{text}"
         );
         assert!(text.contains("features = [\"rc\"]"), "{text}");
