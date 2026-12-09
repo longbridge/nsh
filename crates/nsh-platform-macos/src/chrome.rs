@@ -28,6 +28,9 @@
 //!   System Settings (`AppleActionOnDoubleClick`: zoom, minimize or
 //!   nothing). A single click without dragging reaches the app on release,
 //!   so overlays can close. This works with the system's title bar too.
+//!   The window server ignores that drag for a non-activating panel while
+//!   its app is inactive, so such a panel follows the pointer itself, its
+//!   top kept below the menu bar as the window server keeps a window's.
 //! - **Menus** are `NSMenu`s: the application menu is the app's main menu
 //!   (its first submenu is the app menu, which AppKit titles with the app's
 //!   name), context menus pop up in the root view. Items with a role use
@@ -54,7 +57,6 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -75,16 +77,15 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventTrackingRunLoopMode, NSEventType, NSImage, NSMenu, NSMenuItem, NSRunningApplication,
-    NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowButton,
-    NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+    NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
+    NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow,
+    NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSDate, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString, NSUserDefaults, ns_string,
+    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSUserDefaults, ns_string,
 };
 
 use crate::surface::Surface;
@@ -1262,145 +1263,97 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        drag_window(surface.mtm, &window, event);
+        drag_window(surface, &window, event);
     }
     true
 }
 
-/// Polling interval while tracking a non-activating panel drag so an inactive
-/// app follows cursor motion smoothly and notices button release even if the
-/// mouse-up lands outside the app.
-const PANEL_DRAG_POLL_SECS: f64 = 0.016;
-
-/// Minimum origin delta (in points) before moving a panel during manual drag
-/// tracking, avoiding redundant frame updates while the pointer is still.
-const PANEL_DRAG_MOVE_EPSILON: f64 = 0.25;
-
-/// Defensive idle timeout when a drag starts without the primary hardware
-/// button reported down (e.g. three-finger drag or synthesized events) and no
-/// `LeftMouseUp` arrives.
-const PANEL_DRAG_SYNTHETIC_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Moves `window` with the pointer, starting from `event`.
+/// Moves `window` with the pointer from `event`, a press on a drag region or its
+/// first drag past the slop.
 ///
-/// Regular windows delegate to `performWindowDragWithEvent:` for native
-/// snapping and Spaces integration. For non-activating panels
-/// (`NSWindowStyleMask::NonactivatingPanel`), AppKit/SkyLight silently ignores
-/// `performWindowDragWithEvent:` when the app is inactive or when started from
-/// a `LeftMouseDragged` event after click slop; track the pointer directly in
-/// `NSEventTrackingRunLoopMode` so floating panels drag on the first gesture
-/// from the background without activating the app.
-pub(crate) fn drag_window(mtm: MainThreadMarker, window: &NSWindow, event: &NSEvent) {
-    if uses_manual_panel_drag(window.styleMask()) {
-        if window.isMovable() {
-            track_panel_drag(mtm, window, event);
-        }
+/// AppKit's `performWindowDragWithEvent:` moves the window as its title bar
+/// does (snapping, Spaces, kept below the menu bar), except a non-activating
+/// panel's while the app is inactive: the window server ignores it there,
+/// and the panel would not move at all (#4476). That one case follows the
+/// pointer itself ([`PanelDrag`]) from the drags AppKit keeps delivering to the
+/// pressed window, with no tracking loop of its own, so timers, redraws and
+/// the release still reach the app.
+pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
+    let active = NSApplication::sharedApplication(surface.mtm).isActive();
+    if !follows_pointer_itself(window.styleMask(), active) {
+        window.performWindowDragWithEvent(event);
         return;
     }
-    window.performWindowDragWithEvent(event);
-}
-
-fn uses_manual_panel_drag(style: NSWindowStyleMask) -> bool {
-    style.contains(NSWindowStyleMask::NonactivatingPanel)
-}
-
-fn next_drag_origin(
-    start_origin: NSPoint,
-    start_mouse: NSPoint,
-    current_mouse: NSPoint,
-) -> NSPoint {
-    NSPoint::new(
-        start_origin.x + (current_mouse.x - start_mouse.x),
-        start_origin.y + (current_mouse.y - start_mouse.y),
-    )
-}
-
-fn drag_moved_enough(a: NSPoint, b: NSPoint) -> bool {
-    (a.x - b.x).abs() >= PANEL_DRAG_MOVE_EPSILON || (a.y - b.y).abs() >= PANEL_DRAG_MOVE_EPSILON
-}
-
-fn initial_drag_mouse_location(
-    mtm: MainThreadMarker,
-    window: &NSWindow,
-    start_origin: NSPoint,
-    event: &NSEvent,
-) -> NSPoint {
-    let is_left_drag = matches!(
-        event.r#type(),
-        NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
-    );
-    if is_left_drag && event.window(mtm).as_deref() == Some(window) {
-        let loc = event.locationInWindow();
-        return NSPoint::new(start_origin.x + loc.x, start_origin.y + loc.y);
+    if !window.isMovable() {
+        return;
     }
-    NSEvent::mouseLocation()
+    let drag = PanelDrag {
+        window: window.retain(),
+        origin: window.frame().origin,
+        mouse: NSEvent::mouseLocation(),
+    };
+    *surface.input.panel_drag.borrow_mut() = Some(drag);
 }
 
-fn track_panel_drag(mtm: MainThreadMarker, window: &NSWindow, event: &NSEvent) {
-    let start_origin = window.frame().origin;
-    let start_mouse = initial_drag_mouse_location(mtm, window, start_origin, event);
-    let mut last_origin = start_origin;
-    let button_held_at_start = (NSEvent::pressedMouseButtons() & 1) != 0;
+/// Whether a window with `style` is moved by [`PanelDrag`] rather than by the
+/// window server, when the app is `active` or not.
+fn follows_pointer_itself(style: NSWindowStyleMask, active: bool) -> bool {
+    !active && style.contains(NSWindowStyleMask::NonactivatingPanel)
+}
 
-    if button_held_at_start {
-        let current = NSEvent::mouseLocation();
-        let initial_target = next_drag_origin(start_origin, start_mouse, current);
-        if drag_moved_enough(initial_target, last_origin) {
-            window.setFrameOrigin(initial_target);
-            last_origin = initial_target;
+/// A non-activating panel being dragged while its app is inactive
+/// ([`drag_window`]).
+pub(crate) struct PanelDrag {
+    window: Retained<NSWindow>,
+    /// The window's origin and the pointer (screen coordinates) when it
+    /// started.
+    origin: NSPoint,
+    mouse: NSPoint,
+}
+
+impl PanelDrag {
+    /// The pointer moved: the window follows it, its top kept below the menu
+    /// bar of the screen the pointer is on (the window server keeps a
+    /// dragged window there too). The pointer stays on a screen, so the part
+    /// of the window it holds does as well. False when the button is no
+    /// longer down and the drag is over.
+    pub(crate) fn moved(&self, mtm: MainThreadMarker) -> bool {
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            return false;
         }
+        let mouse = NSEvent::mouseLocation();
+        let frame = self.window.frame();
+        let target = NSPoint::new(
+            self.origin.x + (mouse.x - self.mouse.x),
+            self.origin.y + (mouse.y - self.mouse.y),
+        );
+        let area = NSScreen::screens(mtm)
+            .iter()
+            .find(|screen| contains(screen.frame(), mouse))
+            .or_else(|| self.window.screen())
+            .map(|screen| screen.visibleFrame());
+        let target = area.map_or(target, |area| below_menu_bar(target, frame.size, area));
+        if target.x != frame.origin.x || target.y != frame.origin.y {
+            self.window.setFrameOrigin(target);
+        }
+        true
     }
+}
 
-    let app = NSApplication::sharedApplication(mtm);
-    let mask = NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
-    // SAFETY: `NSEventTrackingRunLoopMode` is an immutable AppKit constant.
-    let mode = unsafe { NSEventTrackingRunLoopMode };
-    let mut last_activity = Instant::now();
+/// Whether `rect` holds `point`, its edges included: the pointer's location
+/// reaches a screen's top edge.
+fn contains(rect: NSRect, point: NSPoint) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.height
+}
 
-    loop {
-        if button_held_at_start && (NSEvent::pressedMouseButtons() & 1) == 0 {
-            break;
-        }
-        let expiration = NSDate::dateWithTimeIntervalSinceNow(PANEL_DRAG_POLL_SECS);
-        let next =
-            app.nextEventMatchingMask_untilDate_inMode_dequeue(mask, Some(&expiration), mode, true);
-
-        let cursor = if button_held_at_start {
-            Some(NSEvent::mouseLocation())
-        } else {
-            next.as_deref().and_then(|ev| {
-                (ev.r#type() == NSEventType::LeftMouseDragged).then(|| {
-                    if ev.window(mtm).as_deref() == Some(window) {
-                        let origin = window.frame().origin;
-                        let loc = ev.locationInWindow();
-                        NSPoint::new(origin.x + loc.x, origin.y + loc.y)
-                    } else {
-                        NSEvent::mouseLocation()
-                    }
-                })
-            })
-        };
-
-        if let Some(cur) = cursor {
-            let target = next_drag_origin(start_origin, start_mouse, cur);
-            if drag_moved_enough(target, last_origin) {
-                window.setFrameOrigin(target);
-                last_origin = target;
-                last_activity = Instant::now();
-            }
-        }
-
-        if let Some(ev) = next {
-            last_activity = Instant::now();
-            if ev.r#type() == NSEventType::LeftMouseUp {
-                break;
-            }
-        } else if !button_held_at_start
-            && last_activity.elapsed() >= PANEL_DRAG_SYNTHETIC_IDLE_TIMEOUT
-        {
-            break;
-        }
-    }
+/// `origin`, lowered so a window of `size` there has its top inside `area`,
+/// a screen's visible frame (below its menu bar).
+fn below_menu_bar(origin: NSPoint, size: NSSize, area: NSRect) -> NSPoint {
+    let top = area.origin.y + area.size.height - size.height;
+    NSPoint::new(origin.x, origin.y.min(top))
 }
 
 // --- Menus ------------------------------------------------------------------------------
@@ -2338,39 +2291,54 @@ mod tests {
     }
 
     #[test]
-    fn only_nonactivating_panels_use_manual_drag_tracking() {
-        assert!(uses_manual_panel_drag(
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel
+    fn only_an_inactive_apps_nonactivating_panel_follows_the_pointer_itself() {
+        let panel = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(panel, false));
+        assert!(!follows_pointer_itself(panel, true));
+        let utility = NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(utility, false));
+        let titled = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
+        assert!(!follows_pointer_itself(titled, false));
+        assert!(!follows_pointer_itself(
+            NSWindowStyleMask::Borderless,
+            false
         ));
-        assert!(uses_manual_panel_drag(
-            NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel
-        ));
-        assert!(!uses_manual_panel_drag(
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable
-        ));
-        assert!(!uses_manual_panel_drag(NSWindowStyleMask::UtilityWindow));
-        assert!(!uses_manual_panel_drag(NSWindowStyleMask::Borderless));
     }
 
     #[test]
-    fn panel_drag_origin_tracks_positive_negative_and_multi_display_deltas() {
-        let start_origin = NSPoint::new(1200.0, 240.0);
-        let start_mouse = NSPoint::new(1250.0, 280.0);
+    fn a_dragged_panel_stays_below_the_menu_bar() {
+        // A 1440x900 screen with a 24pt menu bar and the Dock at the bottom.
+        let area = NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1440.0, 806.0));
+        let size = NSSize::new(300.0, 200.0);
+        let at = |x, y| below_menu_bar(NSPoint::new(x, y), size, area);
+        assert_eq!(at(100.0, 100.0), NSPoint::new(100.0, 100.0));
+        // Up into the menu bar: its top stops below it.
+        assert_eq!(at(100.0, 800.0), NSPoint::new(100.0, 676.0));
+        // Sideways and down it follows the pointer, which stays on a screen
+        // (another may be there).
+        assert_eq!(at(-150.0, 10.0), NSPoint::new(-150.0, 10.0));
+        assert_eq!(at(1300.0, 676.0), NSPoint::new(1300.0, 676.0));
+        // A second screen above the first.
+        let above = NSRect::new(NSPoint::new(0.0, 900.0), NSSize::new(1920.0, 1056.0));
+        assert_eq!(
+            below_menu_bar(NSPoint::new(0.0, 1900.0), size, above),
+            NSPoint::new(0.0, 1756.0)
+        );
+        // Taller than the area: its top still stays in.
+        let tall = NSSize::new(300.0, 1000.0);
+        assert_eq!(
+            below_menu_bar(NSPoint::new(0.0, 0.0), tall, area),
+            NSPoint::new(0.0, -124.0)
+        );
+    }
 
-        let moved_right_up =
-            next_drag_origin(start_origin, start_mouse, NSPoint::new(1310.5, 305.25));
-        assert!((moved_right_up.x - 1260.5).abs() < 1e-6);
-        assert!((moved_right_up.y - 265.25).abs() < 1e-6);
-
-        let moved_left_down =
-            next_drag_origin(start_origin, start_mouse, NSPoint::new(-250.0, -120.0));
-        assert!((moved_left_down.x - -300.0).abs() < 1e-6);
-        assert!((moved_left_down.y - -160.0).abs() < 1e-6);
-
-        assert!(!drag_moved_enough(
-            start_origin,
-            NSPoint::new(1200.1, 240.1)
-        ));
-        assert!(drag_moved_enough(start_origin, NSPoint::new(1200.5, 240.0)));
+    #[test]
+    fn a_screen_holds_points_on_its_edges() {
+        let rect = NSRect::new(NSPoint::new(-100.0, 0.0), NSSize::new(100.0, 50.0));
+        assert!(contains(rect, NSPoint::new(-100.0, 0.0)));
+        assert!(contains(rect, NSPoint::new(-0.5, 49.5)));
+        assert!(contains(rect, NSPoint::new(0.0, 50.0)));
+        assert!(!contains(rect, NSPoint::new(0.5, 10.0)));
+        assert!(!contains(rect, NSPoint::new(-50.0, 50.5)));
     }
 }
