@@ -4580,6 +4580,7 @@ expect Count: 0 0 true false
 # present after the motion's 100 ms.
 tap text:PushA
 expect Log: pushed a replaced none
+prop parent:text:TitleA role alert
 style parent:text:TitleA opacity 0.5
 expect Log: presented a
 style parent:text:TitleA backgroundColor #123456ff
@@ -4595,6 +4596,7 @@ absent TitleB
 # becomes the newest.
 tap text:PushC
 expect TitleC
+prop parent:text:TitleC role status
 tap text:ReplaceA
 expect Log: pushed a replaced TitleA
 expect TitleA2
@@ -4638,6 +4640,7 @@ covers [props] Toast.endingClass
 covers [props] Toast.swipingClass
 covers [props] Toast.swipeDirection
 covers [props] Toast.swipeThreshold
+covers [props] role
 covers [events] Toast.onDismissRequest
 covers [props] ToastStack.motion
 covers [props] ToastStack.placement
