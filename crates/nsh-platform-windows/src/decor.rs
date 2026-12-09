@@ -643,8 +643,70 @@ fn bake_scale(r: Bounds<Points>, scale: f32) -> f32 {
         .min(MAX_BAKE / r.size.height.0.max(1.0))
 }
 
+/// The side, at most `side`, of a box an outer shadow is baked for: past
+/// `reach` points from both of its edges (corner radii, blur, offset and
+/// spread) a shadow of a rounded box is the same along that axis, so a box
+/// a little wider than `2 * reach` holds every distinct column (row) and
+/// the bitmap is stretched in between when drawn ([`draw_sliced`]). The
+/// difference to `side` is whole pixels at `scale`, so both boxes snap the
+/// same way.
+fn compact_side(side: f32, reach: f32, scale: f32) -> f32 {
+    let want = 2.0 * reach + 4.0;
+    if side <= want + 8.0 {
+        return side;
+    }
+    side - ((side - want) * scale).floor() / scale
+}
+
+/// Draws `b`, baked for a box `cw` x `ch` points, as the shadow of a box
+/// `w` x `h`: its corners as they are, its middle column and row
+/// stretched over the difference.
+fn draw_sliced(cx: &DrawCx<'_>, b: &Baked, cw: f32, ch: f32, w: f32, h: f32, scale: f32) {
+    // Source and destination spans along one axis, in points from the
+    // bitmap's origin; the split points are whole pixels.
+    fn spans(len: f32, compact: f32, full: f32, scale: f32) -> Vec<(f32, f32, f32, f32)> {
+        let grow = full - compact;
+        if grow <= 0.0 {
+            return vec![(0.0, len, 0.0, len)];
+        }
+        let mid = ((len / 2.0) * scale).floor() / scale;
+        let one = 1.0 / scale;
+        vec![
+            (0.0, mid, 0.0, mid),
+            (mid, mid + one, mid, mid + one + grow),
+            (mid + one, len, mid + one + grow, len + grow),
+        ]
+    }
+    let xs = spans(b.width, cw, w, scale);
+    let ys = spans(b.height, ch, h, scale);
+    for &(sy0, sy1, dy0, dy1) in &ys {
+        for &(sx0, sx1, dx0, dx1) in &xs {
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc.DrawBitmap(
+                    &b.bitmap,
+                    Some(&rect_f(b.x + dx0, b.y + dy0, dx1 - dx0, dy1 - dy0)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&rect_f(sx0, sy0, sx1 - sx0, sy1 - sy0)),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 /// Draws an outer shadow of the `w` x `h` box with `radii`.
 fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowSpec) {
+    let (fw, fh) = (w, h);
+    let corner = radii
+        .into_iter()
+        .map(|r| r.max(grown(r, spec.spread)))
+        .fold(0.0_f32, f32::max);
+    let extra = (3.0 * spec.blur / 2.0).ceil() + spec.spread.abs() + 2.0 + corner;
+    let full_scale = cx.scale;
+    let w = compact_side(fw, extra + spec.dx.abs(), full_scale);
+    let h = compact_side(fh, extra + spec.dy.abs(), full_scale);
     let s = spec.spread;
     let shape = rect(spec.dx - s, spec.dy - s, w + 2.0 * s, h + 2.0 * s);
     if shape.size.width.0 <= 0.0 || shape.size.height.0 <= 0.0 {
@@ -686,7 +748,11 @@ fn outer_shadow(cx: &DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowS
         )
     });
     if let Some(b) = baked {
-        draw_baked(cx, &b);
+        if (w, h) == (fw, fh) {
+            draw_baked(cx, &b);
+        } else {
+            draw_sliced(cx, &b, w, h, fw, fh, scale);
+        }
     }
 }
 
