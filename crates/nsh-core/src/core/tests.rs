@@ -5322,6 +5322,87 @@ fn a_list_under_display_none_keeps_its_window_and_cells() {
     assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
 }
 
+/// The same in a page of a navigation stack, as tabs that keep their
+/// stacks mounted hide them: the page is a layout root of its own, laid
+/// out at the hidden stack's size of none, and the list in it took that
+/// for its viewport and width.
+#[test]
+fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
+    let mut c = core();
+    let tab = |display: &'static str| {
+        style_op(
+            3,
+            &[
+                ("flex", StyleValue::Number(1.0)),
+                ("display", StyleValue::Str(display)),
+            ],
+        )
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            tab("flex"),
+            Op::Create {
+                id: 4,
+                tag: Tag::Stack,
+            },
+            style_op(4, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 5,
+                tag: Tag::Screen,
+            },
+            insert(4, 5),
+            insert(3, 4),
+            insert(ROOT_ID, 3),
+        ],
+    );
+    // The list fills the page: hidden, it has no height either.
+    thousand_rows(&mut c);
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("flex", StyleValue::Number(1.0))]),
+            insert(5, 2),
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let bound = render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+
+    apply(&mut c, vec![tab("none")]);
+    let hidden = c.commit().unwrap();
+    for &cell in &cells {
+        assert_eq!(hidden_in(&hidden, cell), (None, None), "cell {cell}");
+    }
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
+
+    apply(&mut c, vec![tab("flex")]);
+    let shown = c.commit().unwrap();
+    let mut rows: Vec<f32> = cells
+        .iter()
+        .map(|&cell| {
+            assert_eq!(hidden_in(&shown, cell), (None, None), "cell {cell}");
+            frame_of(&shown, cell).expect("placed").origin.y.0
+        })
+        .collect();
+    rows.sort_by(f32::total_cmp);
+    assert_eq!(
+        rows,
+        (0..bound).map(|row| 50.0 * row as f32).collect::<Vec<_>>()
+    );
+    assert_eq!(render_binds(&mut c, &mut next_id, &mut cells, 50.0), 0);
+}
+
 #[test]
 fn display_none_hides_and_restores_view_style() {
     let mut c = core();
