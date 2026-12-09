@@ -180,10 +180,12 @@ impl Runtime {
             200 => {
                 let registries = self.registries.borrow().clone();
                 if registries.is_empty() {
-                    let mut fallback = nsh_core::runtime::registries().to_vec();
-                    if let Some(fs) = crate::fs_registry() {
-                        fallback.push(fs);
-                    }
+                    let fallback: Vec<_> = nsh_core::runtime::registries()
+                        .iter()
+                        .cloned()
+                        .chain(crate::fs_registry())
+                        .chain(crate::audio_registry())
+                        .collect();
                     self.modules.describe(&fallback)
                 } else {
                     self.modules.describe(&registries)
@@ -457,20 +459,24 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
     let previous = REACTIVE.with(|slot| slot.borrow_mut().replace(Rc::new(Runtime::default())));
     drop(previous);
     #[cfg(feature = "browser-tests")]
-    REACTIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .unwrap()
-            .registries
-            .borrow_mut()
-            .extend(
-                nsh_core::runtime::registries()
-                    .iter()
-                    .cloned()
-                    .chain(crate::fs_registry())
-                    .chain([fixtures::registry()]),
-            );
-    });
+    {
+        crate::nsh_feature_audio();
+        REACTIVE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .unwrap()
+                .registries
+                .borrow_mut()
+                .extend(
+                    nsh_core::runtime::registries()
+                        .iter()
+                        .cloned()
+                        .chain(crate::fs_registry())
+                        .chain(crate::audio_registry())
+                        .chain([fixtures::registry()]),
+                );
+        });
+    }
 }
 
 /// Attaches the host virtual filesystem to the running browser host when

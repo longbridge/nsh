@@ -283,7 +283,11 @@ component (the website's, the development host's) serves every app.
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
 the first time a font needs it; every other runtime, native or wasm32, links it. `fs/promises` and the browser OPFS
 filesystem service sit behind `nsh_std_fs` (`fs-gate`), linked when the entry imports `fs/promises` or split into a
-side module when only a lazy chunk imports named or default exports from it.
+side module when only a lazy chunk imports named or default exports from it. `Sound` and `AudioPlayer`
+(`nsh_feature_audio`, `audio-gate`) are planned per entry and chunk like `nsh_feature_shader`: linked into the main
+module when the entry imports either from `nsh`, when any chunk takes `nsh` whole or uses a computed `import(name)`,
+or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
+name; and left out otherwise.
 
 Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime

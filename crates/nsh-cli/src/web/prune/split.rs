@@ -1649,4 +1649,103 @@ mod tests {
         assert!(linked.main.len() > lazy.main.len() + 30_000);
         assert!(side.bytes.len() > 30_000);
     }
+
+    /// The main module of a blank app's runtime leaves `runtime::audio`,
+    /// `element::audio`, and the web audio command/event codecs behind
+    /// `nsh_feature_audio`.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_audio_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let audio = "nsh_feature_audio";
+        assert!(
+            module.exports.iter().any(|e| e.name == audio),
+            "the runtime has no {audio}"
+        );
+        let main_exports: Vec<&str> = module
+            .exports
+            .iter()
+            .filter(|e| !crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            .map(|e| e.name)
+            .collect();
+        let blank_roots: Vec<u32> = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func
+                    && (!crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            })
+            .map(|e| e.index)
+            .collect();
+        let mut linked_roots = blank_roots.clone();
+        let audio_func = module
+            .exports
+            .iter()
+            .find(|e| e.kind == super::ExternalKind::Func && e.name == audio)
+            .expect("the audio gate export")
+            .index;
+        linked_roots.push(audio_func);
+
+        let blank_live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        let linked_live = module.mark_from(linked_roots, Vec::new()).unwrap();
+
+        // Defining functions in `nsh_core::runtime::audio`,
+        // `nsh_core::element::audio` (excluding generic ICF wrappers and
+        // `Executor::sounds` drop glue), `nsh_platform_web::encode::encode_audio`,
+        // and `nsh_platform_web::event::audio_payload`.
+        let matchers = [
+            "7runtime5audio6thrown",
+            "7runtime5audio7granted",
+            "7element5audio12audio_player",
+            "7element5audio15audio_available",
+            "12encode_audio",
+            "13audio_payload",
+        ];
+        for needle in matchers {
+            assert!(
+                module
+                    .func_names
+                    .iter()
+                    .any(|&(func, name)| linked_live.funcs[func as usize] && name.contains(needle)),
+                "expected matcher `{needle}` to be reachable when {audio} is linked"
+            );
+            let leaked: Vec<&str> = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| blank_live.funcs[func as usize] && name.contains(needle))
+                .map(|&(_, name)| name)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "blank app still reaches `{needle}` functions: {leaked:?}"
+            );
+        }
+
+        let without = super::split(&wasm, &main_exports, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main_exports, &[audio], false).unwrap();
+        let mut with_audio = main_exports.clone();
+        with_audio.push(audio);
+        let linked = super::split(&wasm, &with_audio, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(audio))
+            .expect("the audio gate's side module");
+        println!(
+            "main without audio {}, with it as a side module {}, with it linked {}; \
+             the side module {}",
+            without.main.len(),
+            lazy.main.len(),
+            linked.main.len(),
+            side.bytes.len(),
+        );
+        assert!(linked.main.len() > without.main.len() + 35_000);
+        assert!(linked.main.len() > lazy.main.len() + 35_000);
+        assert!(side.bytes.len() > 35_000);
+    }
 }
