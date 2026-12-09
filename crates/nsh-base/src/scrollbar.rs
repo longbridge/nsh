@@ -367,14 +367,30 @@ impl Ctl {
         self.metrics.set(Some(ScrollEvent { offset: to, ..now }));
     }
 
+    /// Converts `motion.idle` (milliseconds) into a `Duration`; returns
+    /// `None` when `idle` is `+Infinity` or overflows `Duration` so the bar
+    /// stays shown instead of panicking.
+    fn idle_delay(idle: f64) -> Option<Duration> {
+        if idle.is_nan() || idle <= 0.0 {
+            return Some(Duration::ZERO);
+        }
+        Duration::try_from_secs_f64(idle / 1000.0).ok()
+    }
+
     /// Something kept the bar shown: it hides `motion.idle` after the last.
     fn touch(self) {
         if !self.active.get_untracked() {
             self.active.set(true);
         }
-        let idle = self.motion.get_untracked().idle.max(0.0);
-        let delay = Duration::from_secs_f64(idle / 1000.0);
-        if self.deadline.replace(Some(now() + delay)).is_none() {
+        let Some(delay) = Self::idle_delay(self.motion.get_untracked().idle) else {
+            self.deadline.replace(None);
+            return;
+        };
+        let Some(deadline) = now().checked_add(delay) else {
+            self.deadline.replace(None);
+            return;
+        };
+        if self.deadline.replace(Some(deadline)).is_none() {
             self.hide_after(delay);
         }
     }

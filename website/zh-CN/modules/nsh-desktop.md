@@ -207,7 +207,7 @@ let Some(doc) = open_window(
 | | `activate` | 它打开或显示时激活应用并获得焦点。在 macOS 上，弹出窗口像 Spotlight 一样只获得焦点，不激活应用。 |
 | 关闭 | `closeOnPress` | 按下关闭按钮或关闭快捷键时立即关闭（`true`，默认）；`false`：应用收到 `closePress`，由应用决定何时关闭（[关闭](#关闭)）。 |
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
-| 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）或 `"desktopIcon"`（macOS 的桌面图标层级，出现在所有空间；Windows 上移到 z 序底部）。 |
+| 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）、`"desktopIcon"`（macOS 上位于所有空间的桌面图标层级，Windows 上移到 z 序底部）或 `"screenSaver"`（在 macOS 弹出菜单之上）。 |
 | | `taskbar` | 它在任务栏上有按钮（Windows）。 |
 | | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。在 macOS 上，只有不激活应用的窗口（所有 `"popup"`，以及 `activate: false` 的 `"panel"` 或 `"overlay"`，二者默认如此）才会显示在其他应用的全屏空间里；`"normal"` 窗口和 `"dialog"` 只留在桌面的空间。 |
 | | `pointerEvents` | `"auto"`；`"none"`：点击穿透它到达下面的内容；或 `"box-none"`：它的根视图如同视图的 `box-none`，点在它的视图上的点击由它接收，其余的穿透下去，适合放在较大透明窗口里的小面板（[见下文](#点击穿过空白区域)）。`"none"` 和 `"box-none"` 需要 `windows` 权限的 `overlay`。 |
@@ -215,6 +215,10 @@ let Some(doc) = open_window(
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |
 | | `shadow` | 窗口周围的系统阴影。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
+
+做截图选区时，可以设置 `level: "screenSaver"`，并在 [`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows) 中列出 `"screenSaver"`。
+macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果与 `"aboveDock"` 相同。
+`"overlay"` 默认使用 `"aboveDock"`，点击会穿透。要让浮层接收点击，请设置 `pointerEvents: "auto"`。
 
 平台的窗口没有的属性会被保留，在那里不起作用：Linux 上由窗口管理器放置窗口和安排层叠，因此位置、层级和 `taskbar` 由它决定。
 

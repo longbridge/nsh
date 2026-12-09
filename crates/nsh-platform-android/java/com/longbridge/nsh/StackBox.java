@@ -587,27 +587,31 @@ final class StackBox extends FrameLayout implements Node {
         }
 
         /**
-         * The theme's colors in the appearance shown: the app's own
-         * (`setColorScheme`) in the system's default theme of that
-         * appearance, as `SystemUi`'s dialogs take, else the activity's theme.
+         * The theme's colors in the appearance shown: the system's default theme
+         * for that appearance (as {@code SystemUi}'s dialogs take), or the host
+         * activity's theme when embedded in a host whose theme already matches.
          */
         private Context themed() {
-            if (mounter.appearance == 0) return getContext();
-            return new android.view.ContextThemeWrapper(getContext(), mounter.night()
-                    ? android.R.style.Theme_DeviceDefault
-                    : android.R.style.Theme_DeviceDefault_Light);
+            boolean night = mounter.night();
+            int hostBackground = mounter.appearance == 0 && !mounter.ownsSystemBars
+                    ? themeColor(getContext(), android.R.attr.colorBackground, 0xffffffff)
+                    : 0;
+            int overlay = ScreenTheme.overlay(mounter.appearance, mounter.ownsSystemBars, night, hostBackground);
+            return overlay == 0 ? getContext() : new android.view.ContextThemeWrapper(getContext(), overlay);
         }
 
         /** Colors the screen and its header: what the page set, else the theme's. */
         private void colors() {
             Context theme = themed();
-            setBackgroundColor(themeColor(theme, android.R.attr.colorBackground, 0xffffffff));
-            int primary = themeColor(theme, android.R.attr.textColorPrimary, 0xff1f2328);
+            boolean night = mounter.night();
+            int bg = themeColor(theme, android.R.attr.colorBackground, night ? 0xff121212 : 0xffffffff);
+            setBackgroundColor(bg);
+            int primary = themeColor(theme, android.R.attr.textColorPrimary, night ? 0xffffffff : 0xff1f2328);
             toolbar.setTitleTextColor(titleColor != 0 ? titleColor : primary);
             leadTitle.setTextColor(titleColor != 0 ? titleColor : primary);
             centerTitle.setTextColor(titleColor != 0 ? titleColor : primary);
             if (transparent) toolbar.setBackgroundColor(0);
-            else toolbar.setBackgroundColor(background != 0 ? background : themeColor(theme, android.R.attr.colorBackground, 0xffffffff));
+            else toolbar.setBackgroundColor(background != 0 ? background : bg);
             arrow.setColor(tint != 0 ? tint : primary);
         }
 

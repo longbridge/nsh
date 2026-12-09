@@ -1272,12 +1272,42 @@ function measureWidth(cx, font, text, numeric = "normal", features = "normal") {
   return cx.measureText(text).width;
 }
 
-/** The span `measureDrawnText` measures in (one for the page's players). */
+/** Shared hidden `contain: strict` root for single-run measurement (`measureSpan`),
+ * batched measurement (`measureBatchGroup`), and font/line-metric probes
+ * (`measureProbeGroup`). Keeping all DOM probes inside one containment root
+ * prevents a dirty sibling box from breaking Blink's subtree-only layout fast path. */
+let measureBox = null;
 let measureSpan = null;
+let measureTextNode = null;
+let measureBatchGroup = null;
+let measureProbeGroup = null;
 /** Last style applied to `measureSpan` so repeated single measurements skip style writes. */
 let measureSpanFont = "";
 let measureSpanNumeric = "";
 let measureSpanFeatures = "";
+
+function ensureMeasureBox() {
+  if (typeof document === "undefined" || !document.body) return false;
+  if (!measureBox?.isConnected) {
+    measureBox = document.createElement("div");
+    measureBox.setAttribute("aria-hidden", "true");
+    measureBox.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
+      + "visibility:hidden;pointer-events:none;contain:strict";
+    measureSpan = document.createElement("span");
+    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
+    measureTextNode = document.createTextNode("");
+    measureSpan.append(measureTextNode);
+    measureBox.append(measureSpan);
+    document.body.append(measureBox);
+    measureBatchGroup = null;
+    measureProbeGroup = null;
+    measureSpanFont = "";
+    measureSpanNumeric = "";
+    measureSpanFeatures = "";
+  }
+  return true;
+}
 
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
@@ -1286,21 +1316,7 @@ let measureSpanFeatures = "";
  * without a document to measure in.
  */
 function measureDrawnText(font, numeric, text, features = "normal") {
-  if (typeof document === "undefined" || !document.body) return null;
-  if (!measureSpan?.isConnected) {
-    const box = document.createElement("div");
-    box.setAttribute("aria-hidden", "true");
-    box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-      + "visibility:hidden;pointer-events:none;contain:strict";
-    measureSpan = document.createElement("span");
-    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
-      + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
-    box.append(measureSpan);
-    document.body.append(box);
-    measureSpanFont = "";
-    measureSpanNumeric = "";
-    measureSpanFeatures = "";
-  }
+  if (!ensureMeasureBox()) return null;
   if (measureSpanFont !== font || measureSpanNumeric !== numeric || measureSpanFeatures !== features) {
     // `font` resets the variant and feature settings: set it first, as the
     // run's CSS does. Plain text needs no extra feature declaration.
@@ -1312,12 +1328,9 @@ function measureDrawnText(font, numeric, text, features = "normal") {
     measureSpanNumeric = numeric;
     measureSpanFeatures = features;
   }
-  measureSpan.textContent = text;
+  measureTextNode.nodeValue = text;
   return measureSpan.getBoundingClientRect().width;
 }
-
-/** Contained host for batched DOM text measurements. */
-let measureBatchBox = null;
 
 /**
  * Measures every string in `texts` (styled by `styles[styleIndices[i]]`) in a
@@ -1325,13 +1338,11 @@ let measureBatchBox = null;
  * there is no document body to measure in.
  */
 function measureDrawnBatch(styles, texts, styleIndices, out) {
-  if (typeof document === "undefined" || !document.body) return false;
-  if (!measureBatchBox?.isConnected) {
-    measureBatchBox = document.createElement("div");
-    measureBatchBox.setAttribute("aria-hidden", "true");
-    measureBatchBox.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-      + "visibility:hidden;pointer-events:none;contain:strict";
-    document.body.append(measureBatchBox);
+  if (!ensureMeasureBox()) return false;
+  if (!measureBatchGroup?.isConnected) {
+    measureBatchGroup = document.createElement("div");
+    measureBatchGroup.style.cssText = "position:absolute;left:0;top:0;";
+    measureBox.append(measureBatchGroup);
   }
   const styleCount = styles.length;
   const groups = new Array(styleCount);
@@ -1362,13 +1373,13 @@ function measureDrawnBatch(styles, texts, styleIndices, out) {
     groups[s].append(frags[s]);
     rootFrag.append(groups[s]);
   }
-  measureBatchBox.append(rootFrag);
-  // Every DOM write is complete: the first read lays out `measureBatchBox` once
+  measureBatchGroup.append(rootFrag);
+  // Every DOM write is complete: the first read lays out `measureBox` once
   // (`contain: strict` isolates it from the page), and all later reads reuse it.
   for (let i = 0; i < count; i++) {
     out[i] = spans[i].getBoundingClientRect().width;
   }
-  measureBatchBox.textContent = "";
+  measureBatchGroup.textContent = "";
   return true;
 }
 
@@ -2411,14 +2422,11 @@ class Player {
    * them out lays out nothing else of a page laid out already.
    */
   probeRuns(lines) {
-    if (typeof document === "undefined" || !document.body) return null;
-    let box = this.metricsProbe;
-    if (!box?.isConnected) {
-      box = this.metricsProbe = document.createElement("div");
-      box.setAttribute("aria-hidden", "true");
-      box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
-        + "visibility:hidden;pointer-events:none;contain:strict";
-      document.body.append(box);
+    if (!ensureMeasureBox()) return null;
+    if (!measureProbeGroup?.isConnected) {
+      measureProbeGroup = document.createElement("div");
+      measureProbeGroup.style.cssText = "position:absolute;left:0;top:0;";
+      measureBox.append(measureProbeGroup);
     }
     const runs = lines.map(([font, height]) => {
       const run = document.createElement("span");
@@ -2430,7 +2438,7 @@ class Player {
       const mark = document.createElement("i");
       mark.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
       run.append("Hg", mark);
-      box.append(run);
+      measureProbeGroup.append(run);
       return run;
     });
     // Reads only: the first lays the probes out, the others read that layout.
@@ -2438,7 +2446,7 @@ class Player {
       const top = run.getBoundingClientRect();
       return [top.height, run.lastChild.getBoundingClientRect().top - top.top];
     });
-    for (const run of runs) run.remove();
+    measureProbeGroup.textContent = "";
     return measured;
   }
 
@@ -3603,11 +3611,21 @@ class Player {
     if (!this.goneModals?.size) return;
     for (const modal of this.goneModals) {
       const host = modal._host;
-      if ((host !== el && !el.contains(host)) || !this.root.contains(host)) continue;
+      if ((host !== el && !el.contains(host)) || !this.root.contains(host) || this.leavingTree(host)) continue;
       this.goneModals.delete(modal);
       this.present(modal);
       this.showHosted(modal);
     }
+  }
+
+  /** `el` or a view around it left the tree but is still on the page: removed
+   * by this batch (until `finishRemovals`), animating out or a popped screen.
+   * An insert above it must not bring back the modals that went with it. */
+  leavingTree(el) {
+    for (let up = el; up && up !== this.root; up = up.parentNode) {
+      if (up._removing || up._dying || up._removedFrom || up._leaving || up._popping) return true;
+    }
+    return false;
   }
 
   /** Takes `el` out of `parent`: a screen once its stack is reconciled
@@ -7961,8 +7979,11 @@ class Player {
     return index != null && this.historyBase != null && index < this.historyBase;
   }
 
-  historyState(depth, index = this.historyIndex) {
-    return { ...(history.state ?? {}), nsh: depth, nshSession: this.historySession, nshIndex: index };
+  /** The player's keys on an entry, over `kept`: the keys the page's own
+   * code wrote on it (a host page's or the app's `pushState`), which an
+   * entry rewritten in place keeps. */
+  historyState(depth, index = this.historyIndex, kept = history.state) {
+    return { ...(kept ?? {}), nsh: depth, nshSession: this.historySession, nshIndex: index };
   }
 
   /** A new run starts at the app's first entry. */
@@ -7984,10 +8005,13 @@ class Player {
   }
 
   /** A new entry after the current one, at `depth`, with address `url`
-   * (the current one's when not given): those after it go. */
+   * (the current one's when not given): those after it go. It has the
+   * player's keys only: the page's own keys on the current entry stay
+   * there, as a copy above it would be a second entry of what the page's
+   * code pushed, which its own traversals would land on. */
   pushEntry(depth, url) {
     const index = this.historyIndex + 1;
-    history.pushState(this.historyState(depth, index), "", url);
+    history.pushState(this.historyState(depth, index, null), "", url);
     this.historyDepths.length = index;
     this.historyDepths.push(depth);
     this.historyUrls.length = index;

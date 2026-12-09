@@ -1026,7 +1026,9 @@ browsers' touches into what phones report:
   dialogs too. Without popovers they stay in the container, with a warning. In an iframe the window is the iframe's (the
   iframe is not lifted as for dialogs); a container the page scales with a CSS transform is not accounted for.
 - **History**: when the app is the page (`window.top === window`, or `createPlayer`'s `history` option) every page
-  above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`), so the browser's
+  above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`: the player's keys
+  only, so an entry the page's own code pushed with keys of its own is never copied onto one above it, which its own
+  `history.go` would land on as a second of its pages; an entry rewritten in place keeps them), so the browser's
   back button and the mouse's go back in the app; while the root hears the back button (`onBackPress`: a back listener
   of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
   dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it

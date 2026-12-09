@@ -3972,7 +3972,7 @@ impl<M: TextEngine> Core<M> {
         launch: bool,
     ) {
         use crate::desktop::{
-            DesktopCommand, WindowPlacement, WindowRequest,
+            DesktopCommand, WindowLevel, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -4080,13 +4080,20 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                 }
-                // A released app's implicit first window is the main window
-                // it always had, not one of its own: no grant to check.
-                if !open.implicit
-                    && !options.builtin
-                    && let Err(message) =
-                        self.access
-                            .check_window(options.kind, &options.attributes, open_now)
+                // The implicit first window and NSH's own windows can open
+                // without a grant, but an inherited ScreenSaver level needs one.
+                if open.implicit || options.builtin {
+                    if let Some(level @ WindowLevel::ScreenSaver) = options.attributes.level
+                        && !self.access.allows_window_level(level)
+                    {
+                        options.attributes.level = None;
+                        self.deny(
+                            "nsh/desktop: `screenSaver` requires a grant in capabilities.windows.levels".into(),
+                        );
+                    }
+                } else if let Err(message) =
+                    self.access
+                        .check_window(options.kind, &options.attributes, open_now)
                 {
                     self.deny(format!("nsh/desktop: {message}: the window does not open"));
                     return;
@@ -10949,6 +10956,13 @@ impl<M: TextEngine> Core<M> {
                     node.created = false;
                     self.mount.push(MountItem::Delete { id: node.id });
                 }
+                // Its attachments now belong to the block around it, which
+                // takes them as new; kept here they would mark a block that
+                // is never built again.
+                if let Some(rare) = node.rare.as_deref_mut() {
+                    rare.attached.clear();
+                }
+                self.attachment_blocks.retain(|&k| k != key);
             } else {
                 // A fixed text keeps its style: the layout node takes it with
                 // the position it is fixed at ([`Self::sync_layout_style`]).
