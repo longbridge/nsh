@@ -2279,15 +2279,26 @@ impl Screen {
     /// bar (the desktops, the web) a screen shows its `header` item alone,
     /// and hides its `headerLeft`, `headerRight` and `headerTitle` (as
     /// nsh-platform-linux's, -macos's and -windows's screens do), which iOS and Android
-    /// place in their bar.
+    /// place in their bar. With a native bar it is the other way round: the
+    /// `header` item is never placed, nor are the bar's items while the
+    /// header is hidden (as [`Screen::reading_children`] leaves them out), so
+    /// they take no press either.
     fn unplaced(&self, id: NodeId) -> bool {
+        if self.kind(id) != Some(ViewKind::HeaderItem) {
+            return false;
+        }
+        let screen = self.nodes.get(&id).and_then(|v| v.parent);
+        if self.native_header == Some(true) {
+            return screen
+                .and_then(|screen| self.headers.get(&screen))
+                .is_some_and(|header| {
+                    Some(id) == header.header_view
+                        || (!header.header_visible
+                            && [header.left, header.right, header.title].contains(&Some(id)))
+                });
+        }
         self.system_bar.is_none()
-            && self.native_header != Some(true)
-            && self.kind(id) == Some(ViewKind::HeaderItem)
-            && self
-                .nodes
-                .get(&id)
-                .and_then(|v| v.parent)
+            && screen
                 .and_then(|screen| self.drawn_headers.get(&screen))
                 .is_some_and(|header| *header != Some(id))
     }
