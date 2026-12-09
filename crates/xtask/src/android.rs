@@ -373,7 +373,7 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
             "-p",
             "nsh-extra",
             "--features",
-            "nsh-extra/camera,nsh-extra/share,nsh-extra/speech",
+            "nsh-extra/camera,nsh-extra/image_manipulator,nsh-extra/share,nsh-extra/speech",
             "--target",
             "aarch64-linux-android",
             "--all-targets",

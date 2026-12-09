@@ -522,7 +522,8 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   installed before each app launches, in place of the device they reach; a test calls one by name with
   `Headless::call_fake` (`app.fake(name, method, args?)`, a JSON answer). `nsh/test` knows no module's fake: their
   names, methods and answers are the module's (`nsh-extra`'s `"nsh-extra/speech"` is documented with `Speech`,
-  `"nsh-extra/share"` with `Share`).
+  `"nsh-extra/share"` with `Share`, and `"nsh-extra/local_auth"`, `"nsh-extra/media_viewer"`, `"nsh-extra/passkeys"`,
+  `"nsh-extra/purchases"` and `"nsh-extra/secure_store"` with their modules).
   A fake may stand in process-wide, so `Headless` takes a turn for its fakes: apps with other fakes never overlap in
   one process, while apps started with the same fakes (clones of one registry, as one test file's apps) run
   together; fake names are unique across an app's sets (`Registry::merged`);
