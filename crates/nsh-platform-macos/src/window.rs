@@ -1668,7 +1668,6 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         unsafe { msg_send![super(d), init] }
     };
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    crate::system::open_window(&window, surface.appearance.get());
     // The root sits in a container, the backdrop under it.
     let container = NSView::initWithFrame(
         NSView::alloc(mtm),
