@@ -77041,3 +77041,58 @@ fn canvas_current_color_paints_with_the_text_color() {
         CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff)))
     );
 }
+
+/// A drawing reads up to 65 536 animated values, one slot each: the ones
+/// past that are 0 (or transparent) rather than another value's slot, and
+/// the values it reads keep their slots after it.
+#[test]
+fn canvas_animated_values_past_the_slots_do_not_alias() {
+    use crate::{
+        animation::NodeId,
+        canvas::{CanvasOp, Num, Paint, PathOp},
+        js::canvas::{CV_FILL_STYLE, CV_LINE_TO, CV_MOVE_TO, CV_STROKE_STYLE},
+        style::Color,
+    };
+
+    const SLOTS: usize = 65_536;
+    let av = |n: usize| serde_json::json!({ "__av": n });
+    let mut list = Vec::new();
+    // Values 1 to SLOTS + 2, each its own.
+    for n in 1..=SLOTS + 2 {
+        list.extend([serde_json::json!(CV_MOVE_TO), av(n), serde_json::json!(0)]);
+    }
+    // The first and the last with a slot, read again; one without.
+    list.extend([serde_json::json!(CV_LINE_TO), av(1), av(SLOTS)]);
+    list.extend([serde_json::json!(CV_LINE_TO), av(SLOTS + 1), av(40_000)]);
+    list.extend([serde_json::json!(CV_FILL_STYLE), av(40_000)]);
+    list.extend([serde_json::json!(CV_STROKE_STYLE), av(SLOTS + 2)]);
+    let list = L(list);
+    let drawing = crate::js::canvas::decode(&list, 0, list.0.len()).unwrap();
+
+    let ids: Vec<NodeId> = (1..=SLOTS as NodeId).collect();
+    assert_eq!(drawing.slots, ids);
+    let zero = Num::Const(0.0);
+    for (i, op) in drawing.ops[..SLOTS].iter().enumerate() {
+        assert_eq!(
+            *op,
+            CanvasOp::Path(PathOp::MoveTo(Num::Slot(i as u16), zero))
+        );
+    }
+    let at = |i: usize| &drawing.ops[SLOTS + i];
+    assert_eq!(*at(0), CanvasOp::Path(PathOp::MoveTo(zero, zero)));
+    assert_eq!(*at(1), CanvasOp::Path(PathOp::MoveTo(zero, zero)));
+    assert_eq!(
+        *at(2),
+        CanvasOp::Path(PathOp::LineTo(Num::Slot(0), Num::Slot(u16::MAX)))
+    );
+    assert_eq!(
+        *at(3),
+        CanvasOp::Path(PathOp::LineTo(zero, Num::Slot(39_999)))
+    );
+    assert_eq!(*at(4), CanvasOp::FillStyle(Paint::Slot(39_999)));
+    assert_eq!(
+        *at(5),
+        CanvasOp::StrokeStyle(Paint::Color(Color::TRANSPARENT))
+    );
+    assert_eq!(drawing.ops.len(), SLOTS + 6);
+}

@@ -2273,7 +2273,10 @@ impl<A: super::Animated> From<&A> for CanvasPaint {
 #[derive(Debug, Clone, Default)]
 pub struct Painter {
     drawing: Drawing,
-    /// The nodes of the animated values the drawing reads, held with it.
+    /// Finds the slots of the animated values it reads.
+    slots: crate::canvas::SlotIndex,
+    /// The nodes of the animated values the drawing reads, held with it
+    /// (one per slot).
     nodes: Vec<super::LiveNode>,
 }
 
@@ -2313,28 +2316,37 @@ impl Painter {
 
     /// `value` as a number of this drawing, for an operation built by hand
     /// ([`Self::op`]): an animated value becomes a slot the canvas reads while
-    /// it draws, kept alive with the drawing.
+    /// it draws, kept alive with the drawing. A drawing reads up to 65 536
+    /// animated values; the ones past that are 0, as a value whose owner is
+    /// gone.
     pub fn num(&mut self, value: impl Into<CanvasArg>) -> Num {
         match value.into().0 {
             CanvasArgKind::Const(n) => Num::Const(n),
-            CanvasArgKind::Node(node) => Num::Slot(self.slot(node)),
+            CanvasArgKind::Node(node) => self.slot(node).map_or(Num::Const(0.0), Num::Slot),
         }
     }
 
     /// `paint` as a paint of this drawing, for an operation built by hand
-    /// ([`Self::op`]).
+    /// ([`Self::op`]). An animated value past the 65 536 a drawing reads is
+    /// transparent, as one whose owner is gone.
     pub fn paint(&mut self, paint: impl Into<CanvasPaint>) -> Paint {
         match paint.into().0 {
             CanvasPaintKind::Color(color) => Paint::Color(color),
             CanvasPaintKind::Gradient(gradient) => Paint::Gradient(gradient),
-            CanvasPaintKind::Node(node) => Paint::Slot(self.slot(node)),
+            CanvasPaintKind::Node(node) => self
+                .slot(node)
+                .map_or(Paint::Color(Color::TRANSPARENT), Paint::Slot),
         }
     }
 
-    fn slot(&mut self, node: super::LiveNode) -> u16 {
-        let slot = self.drawing.slot(node.id());
-        self.nodes.push(node);
-        slot
+    fn slot(&mut self, node: super::LiveNode) -> Option<u16> {
+        let slots = self.drawing.slots.len();
+        let slot = self.slots.slot(&mut self.drawing.slots, node.id())?;
+        // A value read again is held already: its slot's node is this one.
+        if self.drawing.slots.len() > slots {
+            self.nodes.push(node);
+        }
+        Some(slot)
     }
 
     /// Adds `node`: a part of the drawing that assistive technologies and
@@ -2929,6 +2941,7 @@ impl From<Drawing> for Painter {
     fn from(drawing: Drawing) -> Self {
         Self {
             drawing,
+            slots: Default::default(),
             nodes: Vec::new(),
         }
     }
@@ -3033,6 +3046,41 @@ mod tests {
                 ])),
             ]
         );
+    }
+
+    /// Past the slots a scan finds (a plot's marks, each with values of its
+    /// own), a value read again keeps its slot and is held once.
+    #[test]
+    fn repeated_animated_values_reuse_their_slot_and_are_held_once() {
+        use Num::Slot;
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = std::rc::Rc::new(super::super::task::Executor::default());
+        let (_owner, values) = create_root(|| {
+            (0..100)
+                .map(|i| AnimatedValue::new(&executor, i as f32))
+                .collect::<Vec<_>>()
+        });
+        let mut painter = Painter::new();
+        let mut read = Vec::new();
+        for pass in 0..3 {
+            for (i, v) in values.iter().enumerate() {
+                // In a different order each pass.
+                let v = if pass == 1 { &values[99 - i] } else { v };
+                read.push(painter.num(v));
+            }
+        }
+        assert_eq!(painter.paint(&values[70]), Paint::Slot(70));
+        assert_eq!(painter.nodes.len(), 100, "one held node per slot");
+        let drawing = painter.finish();
+        let ids: Vec<_> = values.iter().map(|v| v.node().id()).collect();
+        assert_eq!(drawing.slots, ids);
+        let first: Vec<_> = (0..100).map(Slot).collect();
+        let reversed: Vec<_> = (0..100).rev().map(Slot).collect();
+        assert_eq!(read[..100], first);
+        assert_eq!(read[100..200], reversed);
+        assert_eq!(read[200..], first);
     }
 
     fn uniforms(attrs: &super::super::builder::Attrs) -> ShaderUniforms {
