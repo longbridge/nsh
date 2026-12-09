@@ -113,6 +113,7 @@ pub struct FormProps {
 
 /// The events of a [`Form`].
 #[derive(Debug, Clone, PartialEq, Event)]
+#[non_exhaustive]
 pub enum FormEvent {
     /// It was submitted with no field in error: the values of its fields
     /// that have a `name` and are not disabled, by name.
