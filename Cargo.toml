@@ -50,7 +50,7 @@ nsh-updater = { version = "0.9.0", path = "crates/nsh-updater" }
 nsh-base = { version = "0.9.0", path = "crates/nsh-base", default-features = false }
 # The official nshm the prebuilt development host serves (`nsh-macos-host`'s
 # `nshm` feature, `nsh-cli` `runtime_nshm.rs`): `nsh-icon` is released on its own
-# (huacnlee/nsh-icon); its `nsh-core` is this one (`[patch.crates-io]`).
+# (native-shell/nsh-icon); its `nsh-core` is this one (`[patch.crates-io]`).
 nsh-extra = { version = "0.9.0", path = "crates/nsh-extra" }
 nsh-icon = "0.2.4"
 nsh-macros = { version = "0.9.0", path = "crates/nsh-macros" }
