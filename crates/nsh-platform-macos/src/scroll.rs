@@ -1642,6 +1642,7 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
     // does not wait for it).
     let mut fading = false;
     surface.add_frame_callback(move |surface, now| {
+        surface.leaves_inputs();
         let left = tick(surface, &view, now * 1000.0);
         if (left == Tick::Fading) != fading {
             fading = !fading;

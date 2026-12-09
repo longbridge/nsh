@@ -391,6 +391,9 @@ pub(crate) struct Surface {
     /// pinch) writes its bound values from the event, with no batch,
     /// animation or frame callback, and can put a transform above an input.
     values_written: Cell<bool>,
+    /// Frame callbacks this tick that move no input relative to its
+    /// window's geometry ([`Surface::leaves_inputs`]).
+    calls_leaving_inputs: Cell<usize>,
     /// Views resized since the last pass ([`Surface::draw_when_shown`]).
     resized: RefCell<Vec<NshView>>,
     /// The background set under the root ([`crate::system`]).
@@ -518,6 +521,7 @@ impl Surface {
             revisited: Cell::new(0),
             inputs_lifted: Cell::new(true),
             values_written: Cell::new(false),
+            calls_leaving_inputs: Cell::new(0),
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
@@ -1097,6 +1101,17 @@ impl Surface {
         self.ensure_ticking();
     }
 
+    /// The frame callback running now moves no input's pad: a scroll step,
+    /// whose views with inputs move their bounds live (AppKit moves the
+    /// pads with them, `crate::scroll`), while a pad hosted above
+    /// transforms is followed anyway ([`Self::inputs_lifted`]). Such a
+    /// frame skips [`crate::text_input::sync`]'s walk of the tree, which
+    /// would otherwise run on every frame of a scroll (T-H0195).
+    pub(crate) fn leaves_inputs(&self) {
+        self.calls_leaving_inputs
+            .set(self.calls_leaving_inputs.get() + 1);
+    }
+
     /// [`Self::add_frame_callback`] for work that moves nothing on screen
     /// (a native view made a step per frame), which [`Self::moving`] does
     /// not count.
@@ -1546,7 +1561,8 @@ impl Surface {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
-        let called = !callbacks.is_empty();
+        let calls = callbacks.len();
+        self.calls_leaving_inputs.set(0);
         self.ticking.set(callbacks.len());
         // The callbacks kept say again which rate they need.
         self.capped_frames.set((0, 0.0));
@@ -1559,6 +1575,7 @@ impl Surface {
             })
             .collect();
         self.ticking.set(0);
+        let called = calls > self.calls_leaving_inputs.get();
         {
             let mut added = self.frame_callbacks.borrow_mut();
             kept.append(&mut added);
@@ -1579,8 +1596,9 @@ impl Surface {
         // transforms show, so it follows them this frame. Only what can
         // move, show or hide an input, or put a transform above it, asks
         // for a walk: a batch, an animation or frame callback (transitions,
-        // scroll momentum, navigation), values a gesture wrote, a move, or
-        // a pad lifted already. A still frame skips it (T-H0195).
+        // navigation), values a gesture wrote, a move, or a pad lifted
+        // already. A still frame skips it, and so does a frame that only
+        // scrolled ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
         if applied || ticked || called || moved || written || self.inputs_lifted.get() {
             crate::text_input::sync(self);
