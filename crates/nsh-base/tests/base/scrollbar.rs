@@ -697,3 +697,22 @@ fn a_rust_multiline_input_draws_its_bar_with_a_theme_of_its_own() {
     app.wait_for("label:Own bar").unwrap();
     assert_eq!(indicators.lock().unwrap().last(), Some(&false));
 }
+
+#[test]
+fn unrepresentable_idle_delays_keep_the_bar_visible_without_panicking() {
+    for idle in [f64::INFINITY, f64::MAX, 1e308] {
+        let mut motion = ScrollbarMotion::default();
+        motion.idle = idle;
+        let (mut app, seen) = start_env(
+            ScrollbarMode::Scrolling,
+            motion,
+            1000.0,
+            Os::MacOs,
+            Idiom::Desktop,
+        );
+        app.scroll("id:content", px(120.0)).unwrap();
+        app.wait_for("text:Offset 120").unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert!(seen.shown(), "bar should stay visible for idle={idle}");
+    }
+}
