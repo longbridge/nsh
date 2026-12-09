@@ -146,6 +146,21 @@ export function createDom(invoke, values, reactive, live, wake) {
     else insert(parent, child);
   };
   const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+  // A static subtree the compiler packed, `[tag, props, ...children]` (a
+  // child a nested array or raw text), made node by node as `element`,
+  // `prop`, `text` and `append` make it: QuickJS' renderer sends each
+  // instance as one op instead (`template` in nsh-js' `dom.rs`).
+  const template = desc => ({ desc });
+  const make = desc => {
+    if (typeof desc === "string") return call(301, [desc]);
+    const node = call(300, [desc[0]]);
+    const props = desc[1];
+    if (props) for (const name of Object.keys(props)) prop(node, name, props[name]);
+    const children = desc.slice(2).map(make);
+    for (const child of children) append(node, child);
+    return node;
+  };
+  const clone = t => make(t.desc);
   const component = (Component, props) => reactive.untracked(() => Component(props));
   const cond = (when, then, otherwise) => {
     const condition = reactive.computed(() => Boolean(when()));
@@ -220,7 +235,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     rt: { element: tag => call(300, [tag]), text: value => call(301, [String(value)]),
       prop, bindProp, insert, append, component, cond, each, merge, spread,
       metaUrl: path => new URL(path, base ?? document.baseURI).href,
-      ref,
+      ref, template, clone,
     },
     mount(App, props) {
       // A hot update running the module again keeps what it mounted.

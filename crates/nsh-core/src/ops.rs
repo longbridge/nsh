@@ -4438,6 +4438,152 @@ pub enum NativeProp {
     AudioSession(crate::AudioSession),
 }
 
+/// A static subtree decoded once and created whole by each
+/// [`Op::CreateTemplate`]: host elements with their props (styles
+/// included), and raw text, in document order (preorder), the root first.
+#[derive(Debug, Default)]
+pub struct Template {
+    nodes: Vec<TemplateNode>,
+}
+
+/// One node of a [`Template`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct TemplateNode {
+    /// The index of its parent in the template (`None`: the root).
+    pub parent: Option<u32>,
+    /// What it is.
+    pub content: TemplateContent,
+}
+
+/// What a [`TemplateNode`] is.
+#[derive(Debug)]
+pub enum TemplateContent {
+    /// A host element.
+    Element {
+        /// Its tag.
+        tag: Tag,
+        /// Its props, in the order they are set.
+        props: Vec<TemplateProp>,
+    },
+    /// A raw text node.
+    Text(String),
+}
+
+/// A prop of a [`TemplateContent::Element`], as the op setting it carries
+/// it.
+#[derive(Debug)]
+pub enum TemplateProp {
+    /// Its `style`: the style and the declarations it was built from
+    /// ([`Op::SetStyle`]).
+    Style(Box<Style>, StylePatch),
+    /// Another prop ([`Op::SetProp`]).
+    Prop(Prop),
+}
+
+impl Template {
+    /// An empty template.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends an element under node `parent` (`None` for the root, which
+    /// must come first); returns its index.
+    ///
+    /// # Panics
+    /// When `parent` is not a node already in the template, or a second
+    /// root is added.
+    pub fn push_element(&mut self, parent: Option<u32>, tag: Tag, props: Vec<TemplateProp>) -> u32 {
+        self.push(parent, TemplateContent::Element { tag, props })
+    }
+
+    /// Appends a raw text node under node `parent`; returns its index
+    /// (panics as [`Template::push_element`] does).
+    pub fn push_text(&mut self, parent: u32, text: String) -> u32 {
+        self.push(Some(parent), TemplateContent::Text(text))
+    }
+
+    fn push(&mut self, parent: Option<u32>, content: TemplateContent) -> u32 {
+        let index = self.nodes.len() as u32;
+        match parent {
+            Some(p) => assert!(p < index, "a template node's parent comes before it"),
+            None => assert!(index == 0, "a template has one root, its first node"),
+        }
+        self.nodes.push(TemplateNode { parent, content });
+        index
+    }
+
+    /// The nodes, the root first.
+    pub fn nodes(&self) -> &[TemplateNode] {
+        &self.nodes
+    }
+
+    /// How many nodes an instance creates.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the template has no node.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Calls `f` with each op an instance whose root is `id` stands for,
+    /// in the order they apply: each node's creation and props, then
+    /// the inserts that link the subtree (all detached until its root is
+    /// inserted). `false` (and no call) when the ids would pass
+    /// `u32::MAX`.
+    pub fn for_each_op(&self, id: NodeId, mut f: impl FnMut(Op)) -> bool {
+        let fits = u32::try_from(self.nodes.len().saturating_sub(1))
+            .ok()
+            .and_then(|i| i.checked_mul(2))
+            .and_then(|d| id.checked_add(d))
+            .is_some();
+        if !fits {
+            return false;
+        }
+        let id_of = |i: usize| id + 2 * i as u32;
+        for (i, node) in self.nodes.iter().enumerate() {
+            let node_id = id_of(i);
+            match &node.content {
+                TemplateContent::Element { tag, props } => {
+                    f(Op::Create {
+                        id: node_id,
+                        tag: *tag,
+                    });
+                    for prop in props {
+                        f(match prop {
+                            TemplateProp::Style(style, patch) => Op::SetStyle {
+                                id: node_id,
+                                style: style.clone(),
+                                patch: patch.clone(),
+                            },
+                            TemplateProp::Prop(prop) => Op::SetProp {
+                                id: node_id,
+                                prop: prop.clone(),
+                            },
+                        });
+                    }
+                }
+                TemplateContent::Text(text) => f(Op::CreateText {
+                    id: node_id,
+                    text: text.clone(),
+                }),
+            }
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                f(Op::Insert {
+                    parent: id_of(parent as usize),
+                    child: id_of(i),
+                    before: None,
+                });
+            }
+        }
+        true
+    }
+}
+
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
@@ -4475,6 +4621,19 @@ pub enum Op {
         id: NodeId,
         /// Element tag.
         tag: Tag,
+    },
+    /// Creates a detached static subtree from `template` (the JSX
+    /// compiler's `nsh:rt` `template`): node `i` of the template gets id
+    /// `id + 2 * i` (JS's ids are even), node 0 being its root. Applies as
+    /// the `Create`, `CreateText`, `SetStyle`, `SetProp` and `Insert` ops
+    /// it stands for would, in one op whose styles and props were decoded
+    /// once for every instance.
+    CreateTemplate {
+        /// The root's id; the others follow it.
+        id: NodeId,
+        /// The nodes, shared by every instance (ops stay on the engine
+        /// thread, as their styles do).
+        template: std::rc::Rc<Template>,
     },
     /// Creates a detached raw text node.
     CreateText {

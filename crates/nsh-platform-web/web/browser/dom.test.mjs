@@ -49,3 +49,25 @@ test("WebView evaluate returns rejected promises on the browser backend", async 
   await assert.rejects(web.evaluate.call(null, "1"), TypeError);
   await assert.rejects(web.evaluate("1", 5), TypeError);
 });
+
+test("a template's instance is made as its elements, props, texts and appends are", () => {
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  const calls = [];
+  let next = 2;
+  const dom = createDom((op, args) => {
+    calls.push([op, args.map(a => values.nodeIds.get(a) ?? a)]);
+    if (op === 300 || op === 301) return values.makeNode(next++);
+  }, values, { getOwner: () => null }, () => true, () => {});
+  const t = dom.rt.template(["view", { testID: "card" }, ["text", null, "Hi"], ["view", null]]);
+  dom.rt.clone(t);
+  assert.deepEqual(calls, [
+    [300, ["view"]],
+    [303, [2, "testID", "card"]],
+    [300, ["text"]],
+    [301, ["Hi"]],
+    [302, [3, 4, null]],
+    [300, ["view"]],
+    [302, [2, 3, null]],
+    [302, [2, 5, null]],
+  ]);
+});

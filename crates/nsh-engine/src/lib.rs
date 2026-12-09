@@ -5647,13 +5647,14 @@ fn sets_whole(item: &nsh_core::MountItem, run: u32) -> Option<(u8, nsh_core::Nod
 const RETAINED_OPS: usize = 16 * 1024;
 
 /// Whether `op` may leave JS node objects that only the cycle collector
-/// frees: a node made (perhaps never inserted) or detached. `Insert` moves
-/// a node that stays reachable, a `Placeholder` follows its own `Create`,
-/// and the rest change what live nodes show.
+/// frees: a node made (perhaps never inserted; a template's instance makes
+/// several) or detached. `Insert` moves a node that stays reachable, a
+/// `Placeholder` follows its own `Create`, and the rest change what live
+/// nodes show.
 fn changes_nodes(op: &Op) -> bool {
     matches!(
         op,
-        Op::Create { .. } | Op::CreateText { .. } | Op::Remove { .. }
+        Op::Create { .. } | Op::CreateText { .. } | Op::CreateTemplate { .. } | Op::Remove { .. }
     )
 }
 
