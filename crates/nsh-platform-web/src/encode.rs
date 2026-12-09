@@ -1772,7 +1772,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 _ => {}
             }
         }
-        Command::Audio(command) => encode_audio(out, id, command),
+        Command::Audio(command) => crate::encode_audio_command(out, id, command),
         Command::OpenUrl { id: request, url } => out
             .item("cmd")
             .num(id)
@@ -1962,7 +1962,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
 /// An audio command as `audio*` / `player*` items for `nsh.js` (durations in
 /// seconds). `Load`'s bytes cross as base64: only `data:` sources have
 /// them, and every other source is fetched by the page (`LoadUrl`).
-fn encode_audio(out: &mut Out, id: u32, command: &nsh_core::audio::AudioCommand) {
+pub(crate) fn encode_audio(out: &mut Out, id: u32, command: &nsh_core::audio::AudioCommand) {
     use nsh_core::audio::AudioCommand as A;
     let cmd = |out: &mut Out, name: &str| {
         out.item("cmd").num(id).str(name);

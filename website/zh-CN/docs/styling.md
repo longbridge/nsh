@@ -131,7 +131,7 @@ TSX 元素同时有 `style` 和 `class` 时，`style` 优先：先应用类名�
 | `hsl()` / `hsla()` | `"hsl(210 100% 50%)"` |
 | `oklch()` / `oklab()` | `"oklch(62.3% 0.214 259.8)"` |
 | 颜色名 | `"white"`、`"black"`、`"transparent"`、`"rebeccapurple"` 等 |
-| `currentColor` | `"currentColor"`：文字颜色，也可以用在渐变、阴影、`drop-shadow()` 和 `color-mix()` 里（`"color-mix(in srgb, currentColor 50%, transparent)"`）；class 写作 `bg-current`、`border-current/50`、`bg-[color-mix(in_srgb,currentColor_50%,transparent)]` |
+| `currentColor` | `"currentColor"`：文字颜色，也可以用作 Canvas 的 `fillStyle`/`strokeStyle`（Canvas 视图的文字颜色），以及用在渐变、阴影、`drop-shadow()` 和 `color-mix()` 里（`"color-mix(in srgb, currentColor 50%, transparent)"`）；class 写作 `bg-current`、`border-current/50`、`tint-current`（图片着色）、`bg-[color-mix(in_srgb,currentColor_50%,transparent)]` |
 
 在 TSX 中要支持深色模式，可以读取 `nsh` 中的 [`colorScheme()`](../modules/nsh.md#device)（一个跟随系统外观的访问器），或使用 Tailwind 的 `dark:` 变体：
 

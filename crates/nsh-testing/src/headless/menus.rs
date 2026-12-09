@@ -249,7 +249,7 @@ impl Headless {
         };
         // As UIKit routes a drag: the view under the point, or the closest
         // one around it, that takes it.
-        let under = self.screen.hit_pointer(at, self.screen.window_of(target));
+        let under = self.screen.hit_pointer_at(at, target);
         let Some(id) = self
             .screen
             .chain(under)

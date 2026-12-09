@@ -1438,4 +1438,314 @@ mod tests {
             side.bytes.len()
         );
     }
+
+    /// The main module of a blank app's runtime without `nsh_feature_imagesize`
+    /// leaves `imagesize` out; linking it or splitting it as a side module
+    /// brings `imagesize` back.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_imagesize_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let exports = super::super::exports(&wasm).unwrap();
+        let gate = "nsh_feature_imagesize";
+        assert!(
+            exports.iter().any(|e| e == gate),
+            "the runtime has no {gate}"
+        );
+        let blank_roots = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func
+                    && (!crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            })
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        let leaked: Vec<&str> = module
+            .func_names
+            .iter()
+            .filter_map(|&(func, name)| {
+                (live.funcs[func as usize]
+                    && (name.contains("9imagesize9blob_size")
+                        || name.contains("9imagesize10image_type")
+                        || name.contains("9imagesize7formats")))
+                    .then_some(name)
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "a blank page (even with nsh_part_core) still reaches imagesize: {leaked:?}"
+        );
+
+        let main: Vec<&str> = exports
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !crate::web::is_gate(n))
+            .collect();
+        let brotli = |bytes: &[u8]| {
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 11,
+                lgwin: 24,
+                size_hint: bytes.len(),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            brotli::BrotliCompress(&mut &bytes[..], &mut out, &params).unwrap();
+            out.len()
+        };
+        let without = super::split(&wasm, &main, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main, &[gate], false).unwrap();
+        let mut with_gate = main.clone();
+        with_gate.push(gate);
+        let linked = super::split(&wasm, &with_gate, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(gate))
+            .expect("the imagesize side module");
+        println!(
+            "main without imagesize {} (brotli {}), with it as a side module {} (brotli {}), \
+             with it linked {} (brotli {}); the side module {} (brotli {})",
+            without.main.len(),
+            brotli(&without.main),
+            lazy.main.len(),
+            brotli(&lazy.main),
+            linked.main.len(),
+            brotli(&linked.main),
+            side.bytes.len(),
+            brotli(&side.bytes),
+        );
+        assert!(linked.main.len() > without.main.len() + 20_000);
+        assert!(linked.main.len() > lazy.main.len() + 20_000);
+        assert!(side.bytes.len() > 20_000);
+    }
+
+    /// The `fs/promises` runtime module and browser OPFS filesystem service
+    /// (`nsh_std_fs`) stay out of a blank app's main module and split cleanly
+    /// into a side module when only a lazy chunk imports `fs/promises`.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_fs_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let fs_gate = "nsh_std_fs";
+        assert!(
+            module.exports.iter().any(|e| e.name == fs_gate),
+            "the runtime has no {fs_gate}"
+        );
+        let mut main: Vec<&str> = module
+            .exports
+            .iter()
+            .filter(|e| !crate::web::is_gate(e.name))
+            .map(|e| e.name)
+            .collect();
+        main.push("nsh_part_core");
+        let roots = module
+            .exports
+            .iter()
+            .filter(|e| e.kind == super::ExternalKind::Func && main.contains(&e.name))
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(roots, Vec::new()).unwrap();
+        let mut linked_roots: Vec<u32> = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func && (main.contains(&e.name) || e.name == fs_gate)
+            })
+            .map(|e| e.index)
+            .collect();
+        linked_roots.sort_unstable();
+        let linked_live = module.mark_from(linked_roots, Vec::new()).unwrap();
+        // Match defining functions in `nsh_core::runtime::fs` and
+        // `nsh_platform_web::filesystem` (skipping generic `ModuleSpec::of`
+        // `alloc`/`core` iterator helpers that LLVM ICF merges across modules),
+        // and verify each matcher actually hits in the linked graph so a stale
+        // pattern cannot pass silently.
+        let matchers: &[(&str, fn(&str) -> bool)] = &[
+            ("runtime::fs::Fs", |n| {
+                n.contains("7runtime2fs") && n.contains("2Fs") && !n.contains("10ModuleSpec2of")
+            }),
+            ("runtime::fs::VirtualGrant", |n| {
+                n.contains("7runtime2fs") && n.contains("12VirtualGrant")
+            }),
+            ("BrowserFileSystem", |n| {
+                n.starts_with("_RNvX")
+                    && n.contains("16nsh_platform_web10filesystem")
+                    && n.contains("17BrowserFileSystem")
+            }),
+            ("filesystem::open", |n| {
+                n.contains("16nsh_platform_web10filesystem4open")
+            }),
+            ("filesystem::reply", |n| {
+                n.contains("16nsh_platform_web10filesystem5reply")
+            }),
+        ];
+        for &(label, matches) in matchers {
+            let linked_hits = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| linked_live.funcs[func as usize] && matches(name))
+                .count();
+            assert!(
+                linked_hits > 0,
+                "expected pattern `{label}` to match at least one live function when {fs_gate} is linked"
+            );
+            let leaked: Vec<&str> = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| live.funcs[func as usize] && matches(name))
+                .map(|&(_, name)| name)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "blank runtime still reaches `{label}` functions: {leaked:?}"
+            );
+        }
+        let brotli = |bytes: &[u8]| {
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 11,
+                lgwin: 24,
+                size_hint: bytes.len(),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            brotli::BrotliCompress(&mut &bytes[..], &mut out, &params).unwrap();
+            out.len()
+        };
+        let without = super::split(&wasm, &main, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main, &[fs_gate], false).unwrap();
+        let mut with_fs = main.clone();
+        with_fs.push(fs_gate);
+        let linked = super::split(&wasm, &with_fs, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(fs_gate))
+            .expect("the fs gate's side module");
+        println!(
+            "main without fs {} (brotli {}), with it as a side module {} (brotli {}), \
+             with it linked {} (brotli {}); the side module {} (brotli {})",
+            without.main.len(),
+            brotli(&without.main),
+            lazy.main.len(),
+            brotli(&lazy.main),
+            linked.main.len(),
+            brotli(&linked.main),
+            side.bytes.len(),
+            brotli(&side.bytes),
+        );
+        assert!(linked.main.len() > without.main.len() + 30_000);
+        assert!(linked.main.len() > lazy.main.len() + 30_000);
+        assert!(side.bytes.len() > 30_000);
+    }
+
+    /// The main module of a blank app's runtime leaves `runtime::audio`,
+    /// `element::audio`, and the web audio command/event codecs behind
+    /// `nsh_feature_audio`.
+    #[test]
+    #[ignore = "needs target/wasm32-unknown-unknown/web/nsh-browser.wasm"]
+    fn split_audio_off_the_runtime() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm32-unknown-unknown/web/nsh-browser.wasm"
+        );
+        let wasm = std::fs::read(path).expect("the linkable runtime");
+        let module = super::Module::parse(&wasm).unwrap();
+        let audio = "nsh_feature_audio";
+        assert!(
+            module.exports.iter().any(|e| e.name == audio),
+            "the runtime has no {audio}"
+        );
+        let main_exports: Vec<&str> = module
+            .exports
+            .iter()
+            .filter(|e| !crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            .map(|e| e.name)
+            .collect();
+        let blank_roots: Vec<u32> = module
+            .exports
+            .iter()
+            .filter(|e| {
+                e.kind == super::ExternalKind::Func
+                    && (!crate::web::is_gate(e.name) || e.name == "nsh_part_core")
+            })
+            .map(|e| e.index)
+            .collect();
+        let mut linked_roots = blank_roots.clone();
+        let audio_func = module
+            .exports
+            .iter()
+            .find(|e| e.kind == super::ExternalKind::Func && e.name == audio)
+            .expect("the audio gate export")
+            .index;
+        linked_roots.push(audio_func);
+
+        let blank_live = module.mark_from(blank_roots, Vec::new()).unwrap();
+        let linked_live = module.mark_from(linked_roots, Vec::new()).unwrap();
+
+        // Defining functions in `nsh_core::runtime::audio`,
+        // `nsh_core::element::audio` (excluding generic ICF wrappers and
+        // `Executor::sounds` drop glue), `nsh_platform_web::encode::encode_audio`,
+        // and `nsh_platform_web::event::audio_payload`.
+        let matchers = [
+            "7runtime5audio6thrown",
+            "7runtime5audio7granted",
+            "7element5audio12audio_player",
+            "7element5audio15audio_available",
+            "12encode_audio",
+            "13audio_payload",
+        ];
+        for needle in matchers {
+            assert!(
+                module
+                    .func_names
+                    .iter()
+                    .any(|&(func, name)| linked_live.funcs[func as usize] && name.contains(needle)),
+                "expected matcher `{needle}` to be reachable when {audio} is linked"
+            );
+            let leaked: Vec<&str> = module
+                .func_names
+                .iter()
+                .filter(|&&(func, name)| blank_live.funcs[func as usize] && name.contains(needle))
+                .map(|&(_, name)| name)
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "blank app still reaches `{needle}` functions: {leaked:?}"
+            );
+        }
+
+        let without = super::split(&wasm, &main_exports, &[], false).unwrap();
+        let lazy = super::split(&wasm, &main_exports, &[audio], false).unwrap();
+        let mut with_audio = main_exports.clone();
+        with_audio.push(audio);
+        let linked = super::split(&wasm, &with_audio, &[], false).unwrap();
+        let side = lazy
+            .sides
+            .iter()
+            .find(|s| s.gate.as_deref() == Some(audio))
+            .expect("the audio gate's side module");
+        println!(
+            "main without audio {}, with it as a side module {}, with it linked {}; \
+             the side module {}",
+            without.main.len(),
+            lazy.main.len(),
+            linked.main.len(),
+            side.bytes.len(),
+        );
+        assert!(linked.main.len() > without.main.len() + 35_000);
+        assert!(linked.main.len() > lazy.main.len() + 35_000);
+        assert!(side.bytes.len() > 35_000);
+    }
 }

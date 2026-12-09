@@ -281,7 +281,17 @@ constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runt
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
-the first time a font needs it; every other runtime, native or wasm32, links it.
+the first time a font needs it; every other runtime, native or wasm32, links it. `fs/promises` and the browser OPFS
+filesystem service sit behind `nsh_std_fs` (`fs-gate`), linked when the entry imports `fs/promises` or split into a
+side module when only a lazy chunk imports named or default exports from it. `Sound` and `AudioPlayer`
+(`nsh_feature_audio`, `audio-gate`) are planned per entry and chunk like `nsh_feature_shader`: linked into the main
+module when the entry imports either from `nsh`, when any chunk takes `nsh` whole or uses a computed `import(name)`,
+or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
+name; and left out otherwise.
+
+Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
+pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
+links `imagesize`.
 
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
@@ -511,7 +521,9 @@ the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
-  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. The threaded
+  sent through its `EngineControl`, runs timers and tasks, commits, and returns its next deadline. It goes round
+  four times at most, and each round handles only what was queued when it began, then turns: input that keeps
+  coming cannot hold off timers and commits, and what the rounds leave calls the `set_wake` wake. The threaded
   `Engine` and `LocalEngine` share `Driver` (setup, `deadline`, `handle`, `turn`, idle collection); `Engine` and the
   shared tokio runtime are `cfg(not(target_arch = "wasm32"))`.
 - **No clock.** `std::time::Instant::now` panics on `wasm32-unknown-unknown`. Shared code uses

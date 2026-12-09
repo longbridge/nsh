@@ -65,7 +65,7 @@ use crate::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, CanvasTextBaseline,
         Composite, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint, Path, PathOp,
-        parse_svg_path,
+        ViewPaint, parse_svg_path,
     },
     element::TsTypes,
     geometry::{Bounds, Percentage, Points, Radians, ScaledPixels, point, size},
@@ -82,6 +82,32 @@ pub fn decode<L: HostList<Item: HostInput>>(
     let mut r = OpReader::new(list, start, end);
     while r.more() {
         let code = r.code()?;
+        // `currentColor` is the canvas view's text color (as a browser's
+        // canvas takes its element's `color`), filled in as the view's
+        // style resolves and again when it changes.
+        if (code == CV_FILL_STYLE || code == CV_STROKE_STYLE)
+            && r
+                .peek()
+                .and_then(|v| v.as_string())
+                .is_some_and(|s| crate::css::is_current_color(&s))
+        {
+            r.arg()?;
+            let at = drawing.ops.len() as u32;
+            let (op, view) = if code == CV_FILL_STYLE {
+                (
+                    CanvasOp::FillStyle(Paint::Color(Color::BLACK)),
+                    ViewPaint::FillCurrentColor,
+                )
+            } else {
+                (
+                    CanvasOp::StrokeStyle(Paint::Color(Color::BLACK)),
+                    ViewPaint::StrokeCurrentColor,
+                )
+            };
+            drawing.ops.push(op);
+            drawing.view_paints.push((at, view));
+            continue;
+        }
         match CanvasOp::decode(code, &mut r, &mut drawing)? {
             Some(Some(op)) => drawing.ops.push(op),
             Some(None) => {}

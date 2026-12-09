@@ -50,7 +50,7 @@ use std::{
 use nsh_core::{
     animation::AnimationValue,
     geometry::{Percentage, Points, Size},
-    shader::{PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, builtins},
+    shader::{PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, SlotKind, builtins},
 };
 use rustc_hash::FxHashMap;
 
@@ -167,18 +167,21 @@ enum Submit {
 /// once, wgpu takes the Vulkan adapter where the driver has one, and its
 /// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
 /// every backend at once, as before, for a machine whose only Direct3D 12
-/// adapter is the software one ([`takes`]). Android asks for Vulkan alone
-/// first and then for OpenGL ES, so that a Vulkan adapter [`takes`] turns
-/// down still leaves OpenGL ES its turn.
+/// adapter is the software one ([`takes`]). Android offers OpenGL ES alone
+/// second, for a phone whose Vulkan driver the renderer passes over
+/// ([`broken_vulkan`]).
 pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(all(target_os = "linux", not(target_os = "android"))) {
         vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
-    } else if cfg!(target_os = "android") {
-        vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
     } else if cfg!(windows) {
         vec![
             wgpu::Backends::DX12,
             wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+        ]
+    } else if cfg!(target_os = "android") {
+        vec![
+            wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            wgpu::Backends::GL,
         ]
     } else {
         vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
@@ -189,14 +192,12 @@ pub(crate) fn backend_order() -> Vec<wgpu::Backends> {
 /// [`backend_order`]. On Windows a software one (WARP, Direct3D 12's only
 /// adapter on Haswell's integrated GPUs and in many virtual machines) only
 /// from the last entry, which offers every backend, so that a hardware
-/// adapter of another one sorts ahead of it. On Android never a Vulkan
-/// adapter whose driver crashes the app ([`vulkan_driver_crashes`]).
+/// adapter of another one sorts ahead of it. On Android never one whose
+/// Vulkan driver crashes ([`broken_vulkan`]): OpenGL ES is next.
 pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
-    if cfg!(target_os = "android")
-        && vulkan_driver_crashes(adapter.backend, adapter.vendor, &adapter.name)
-    {
+    if cfg!(target_os = "android") && broken_vulkan(adapter) {
         log::info!(
-            "shaders: not using {} on Vulkan, whose driver crashes on submit; trying OpenGL ES",
+            "shaders: passing over the Vulkan driver of {}; trying OpenGL ES",
             adapter.name
         );
         return false;
@@ -204,18 +205,22 @@ pub(crate) fn takes(adapter: &wgpu::AdapterInfo, last_entry: bool) -> bool {
     last_entry || !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
 }
 
-/// Whether a Vulkan adapter's driver is known to crash the process. The
-/// Android Vulkan drivers of Imagination's PowerVR Rogue GPUs (GE8320 and
-/// GE8322 in MediaTek Helio P35 and Unisoc SC9863A phones, among others)
-/// open a device and then dereference a null pointer inside
-/// `vkQueueSubmit`: the device opens, so there is no error to fall back
-/// from, and the crash takes the app down. Other engines turn Vulkan off on
-/// these parts too. Matched by the family name, not Imagination's vendor id
-/// alone: the newer PowerVR D-Series (Pixel 10) runs Vulkan well.
-fn vulkan_driver_crashes(backend: wgpu::Backend, vendor: u32, name: &str) -> bool {
-    /// Imagination Technologies' PCI vendor id.
-    const IMAGINATION: u32 = 0x1010;
-    backend == wgpu::Backend::Vulkan && vendor == IMAGINATION && name.contains("PowerVR Rogue")
+/// Imagination's PCI vendor id.
+const IMAGINATION: u32 = 0x1010;
+
+/// Whether `adapter` is Vulkan on one of the low-end PowerVR Rogue GE8xxx
+/// GPUs (GE8300, GE8320, GE8322: Unisoc SC9863A, MediaTek Helio P22/P35
+/// and their kin), whose driver opens a device fine and then dereferences
+/// a null pointer inside `vkQueueSubmit`, taking the app's main thread
+/// with it (#5057; Unity, Flutter and Godot route around the same parts).
+/// A crash in the driver leaves nothing to fall back from, so the adapter
+/// is passed over before its device opens. Matched by name, not vendor:
+/// later Imagination GPUs (the PowerVR D-Series of the Pixel 10) share the
+/// vendor id and run Vulkan well.
+fn broken_vulkan(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.backend == wgpu::Backend::Vulkan
+        && adapter.vendor == IMAGINATION
+        && adapter.name.contains("PowerVR Rogue GE8")
 }
 
 impl Renderer {
@@ -860,6 +865,9 @@ pub struct ShaderView {
     layer: Option<Arc<ShaderLayer>>,
     /// The uniforms with the animated slots written in.
     words: Vec<u32>,
+    /// The uniforms' bytes the last frame was written with
+    /// ([`frame_uniform_bytes`]).
+    uniform_bytes: Option<Arc<[u8]>>,
     /// `None` until the platform first supplies its geometry.
     layout: Option<(Size<Points>, f32)>,
     clock: Clock,
@@ -901,11 +909,7 @@ impl ShaderView {
                 // Constant words from the new layer, animated ones kept.
                 let mut words = l.uniforms.to_vec();
                 for slot in &l.slots {
-                    let n = match slot.kind {
-                        nsh_core::shader::SlotKind::Rgb => 3,
-                        nsh_core::shader::SlotKind::Rgba => 4,
-                        _ => 1,
-                    };
+                    let n = slot_len(slot.kind);
                     let at = slot.word as usize;
                     if let (Some(dst), Some(src)) =
                         (words.get_mut(at..at + n), self.words.get(at..at + n))
@@ -918,6 +922,7 @@ impl ShaderView {
             Some(l) => self.words = l.uniforms.to_vec(),
             None => {
                 self.words.clear();
+                self.uniform_bytes = None;
                 self.frames.clear_frame();
                 self.compiling = false;
             }
@@ -1138,11 +1143,10 @@ impl ShaderView {
     /// Writes animated slot `slot`'s value ([`ShaderLayer::write_slot`]).
     pub fn set_slot(&mut self, slot: u16, value: AnimationValue) {
         let Some(layer) = &self.layer else { return };
-        if layer
-            .slots
-            .get(slot as usize)
-            .is_some_and(|s| s.word == PROGRESS_WORD)
-        {
+        let Some(s) = layer.slots.get(slot as usize) else {
+            return;
+        };
+        if s.word == PROGRESS_WORD {
             let progress = value.number();
             if self.progress != Some(progress) {
                 self.progress = Some(progress);
@@ -1150,9 +1154,17 @@ impl ShaderView {
             }
             return;
         }
-        let before = self.words.clone();
+        // Only the words the slot writes can change (at most 4, an `Rgba`):
+        // those are compared, rather than all the uniforms copied, on every
+        // frame its value moves.
+        let len = self.words.len();
+        let at = (s.word as usize).min(len);
+        let end = (s.word as usize).saturating_add(slot_len(s.kind)).min(len);
+        let mut saved = [0; 4];
+        let saved = &mut saved[..end - at];
+        saved.copy_from_slice(&self.words[at..end]);
         layer.write_slot(&mut self.words, slot, value);
-        if before != self.words {
+        if self.words[at..end] != *saved {
             self.dirty = true;
         }
     }
@@ -1419,19 +1431,22 @@ impl ShaderView {
         let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
         let time = self.clock.time(now);
         // Written with the frame, wherever it is submitted.
-        let mut writes: Writes = vec![(
-            bindings.builtins.clone(),
-            words_bytes(&builtins(
-                box_size,
-                time,
-                scale,
-                Percentage(progress),
-                overflow,
+        let writes = Writes {
+            builtins: Some((
+                bindings.builtins.clone(),
+                builtin_bytes(builtins(
+                    box_size,
+                    time,
+                    scale,
+                    Percentage(progress),
+                    overflow,
+                )),
             )),
-        )];
-        if let Some(buffer) = &bindings.uniforms {
-            writes.push((buffer.clone(), words_bytes(&self.words)));
-        }
+            uniforms: bindings.uniforms.as_ref().map(|buffer| {
+                let bytes = frame_uniform_bytes(&mut self.uniform_bytes, &self.words);
+                (buffer.clone(), bytes)
+            }),
+        };
         let view = self.frames.view(destination);
         let mut encoder = renderer
             .device
@@ -1629,6 +1644,55 @@ fn words_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_ne_bytes()).collect()
 }
 
+/// Writes `words` into `bytes`, four bytes each.
+fn write_words(bytes: &mut [u8], words: &[u32]) {
+    for (to, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *to = word.to_ne_bytes();
+    }
+}
+
+/// The built-ins' bytes, inline: they are new with every frame.
+fn builtin_bytes(words: [u32; 8]) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    write_words(&mut bytes, &words);
+    bytes
+}
+
+/// The bytes of a frame's uniforms `words`, kept in `last` for the next
+/// frame: the last frame's bytes written again in place once no frame on
+/// its way holds them (Apple's submitting thread lets go of a frame's once
+/// it wrote them), shared while they stay the same, else new ones. A frame
+/// on its way keeps the values it was encoded with.
+fn frame_uniform_bytes(last: &mut Option<Arc<[u8]>>, words: &[u32]) -> Arc<[u8]> {
+    if let Some(bytes) = last
+        && bytes.len() == std::mem::size_of_val(words)
+    {
+        if let Some(unique) = Arc::get_mut(bytes) {
+            write_words(unique, words);
+            return bytes.clone();
+        }
+        if bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(words)
+            .all(|(b, w)| *b == w.to_ne_bytes())
+        {
+            return bytes.clone();
+        }
+    }
+    last.insert(Arc::from(words_bytes(words))).clone()
+}
+
+/// How many words a slot of `kind` writes ([`ShaderLayer::write_slot`]).
+fn slot_len(kind: SlotKind) -> usize {
+    match kind {
+        SlotKind::F32 | SlotKind::I32 | SlotKind::U32 => 1,
+        SlotKind::Rgb => 3,
+        SlotKind::Rgba => 4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::{
@@ -1686,6 +1750,124 @@ mod tests {
         Arc::make_mut(&mut effect).source_revision = 4;
         view.set_layer(Some(effect));
         assert_eq!(lookup(&mut view, Pipeline::Refused), None);
+    }
+
+    #[test]
+    fn a_frame_keeps_its_uniform_bytes_while_it_is_on_its_way() {
+        let mut last = None;
+        let first = frame_uniform_bytes(&mut last, &[1, 2]);
+        assert_eq!(*first, *words_bytes(&[1, 2]));
+        // A frame on its way keeps its bytes: new ones for new words...
+        let second = frame_uniform_bytes(&mut last, &[3, 4]);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, *words_bytes(&[1, 2]));
+        assert_eq!(*second, *words_bytes(&[3, 4]));
+        // ...and the same ones while the words stay the same.
+        let same = frame_uniform_bytes(&mut last, &[3, 4]);
+        assert!(Arc::ptr_eq(&second, &same));
+        // Once no frame holds them, they are written again in place.
+        drop((first, second, same));
+        let kept = last.as_ref().map(Arc::as_ptr);
+        let third = frame_uniform_bytes(&mut last, &[5, 6]);
+        assert_eq!(Some(Arc::as_ptr(&third)), kept);
+        assert_eq!(*third, *words_bytes(&[5, 6]));
+        // Another size: new bytes.
+        drop(third);
+        let fourth = frame_uniform_bytes(&mut last, &[7, 8, 9]);
+        assert_eq!(*fourth, *words_bytes(&[7, 8, 9]));
+    }
+
+    #[test]
+    fn an_animated_slot_dirties_the_view_only_when_its_words_change() {
+        let mut view = ShaderView::default();
+        view.set_layer(Some(layer(
+            "struct Uniforms { x: f32, color: vec4f }\n\
+             fn shade(uv: vec2f) -> vec4f { return uniforms.color * uniforms.x; }",
+            &[
+                ("x", UniformValue::Animated(3)),
+                ("color", UniformValue::Animated(4)),
+            ],
+        )));
+        let slots = view.layer().unwrap().slots.clone();
+        let slot = |kind: SlotKind| slots.iter().position(|s| s.kind == kind).unwrap() as u16;
+        let (x, color) = (slot(SlotKind::F32), slot(SlotKind::Rgba));
+        view.dirty = false;
+        view.set_slot(color, AnimationValue::Color(0x00ff00ff));
+        assert!(view.dirty, "a new color");
+        view.dirty = false;
+        view.set_slot(color, AnimationValue::Color(0x00ff00ff));
+        assert!(!view.dirty, "the same color");
+        view.set_slot(color, AnimationValue::Color(0x00ff0080));
+        assert!(view.dirty, "its alpha, the slot's last word");
+        view.dirty = false;
+        view.set_slot(x, AnimationValue::Number(0.5));
+        assert!(view.dirty, "a new number");
+        view.dirty = false;
+        view.set_slot(x, AnimationValue::Number(0.5));
+        assert!(!view.dirty, "the same number");
+        view.set_slot(9, AnimationValue::Number(1.0));
+        assert!(!view.dirty, "a slot it does not have");
+    }
+
+    /// An animated frame's main-thread work on its uniforms: a slot moved
+    /// and the frame's writes, before (the uniforms copied to compare, a
+    /// list of two writes with bytes of their own) and after (the slot's
+    /// words compared, the built-ins inline, the uniform bytes reused):
+    /// `cargo test --release -p nsh-engine --features shader --lib
+    /// bench_animated_frame_writes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_animated_frame_writes() {
+        use std::hint::black_box;
+        const FRAMES: u32 = 1_000_000;
+        let mut view = ShaderView::default();
+        view.set_layer(Some(layer(
+            "struct Uniforms { x: f32, color: vec4f }\n\
+             fn shade(uv: vec2f) -> vec4f { return uniforms.color * uniforms.x; }",
+            &[
+                ("x", UniformValue::Number(0.5)),
+                ("color", UniformValue::Animated(4)),
+            ],
+        )));
+        let layer = view.layer().unwrap().clone();
+        let color = layer
+            .slots
+            .iter()
+            .position(|s| s.kind == SlotKind::Rgba)
+            .unwrap() as u16;
+        let nsh = |i: u32| {
+            builtins(
+                size(px(64.0), px(14.0)),
+                i as f32 / 120.0,
+                2.0,
+                Percentage(0.0),
+                Points::ZERO,
+            )
+        };
+        let start = Instant::now();
+        for i in 0..FRAMES {
+            let before = view.words.clone();
+            layer.write_slot(&mut view.words, color, AnimationValue::Color(i));
+            let changed = before != view.words;
+            let mut writes = vec![((), words_bytes(&nsh(i)))];
+            writes.push(((), words_bytes(&view.words)));
+            black_box((changed, writes));
+        }
+        let before = start.elapsed();
+        let start = Instant::now();
+        for i in 0..FRAMES {
+            view.set_slot(color, AnimationValue::Color(i));
+            let builtins = builtin_bytes(nsh(i));
+            let uniforms = frame_uniform_bytes(&mut view.uniform_bytes, &view.words);
+            black_box((builtins, uniforms));
+        }
+        let after = start.elapsed();
+        let each = |d: Duration| d.as_secs_f64() * 1e9 / f64::from(FRAMES);
+        eprintln!(
+            "animated frame writes, {FRAMES} frames: before {:.1} ns, after {:.1} ns a frame",
+            each(before),
+            each(after)
+        );
     }
 
     /// Renders until a frame comes back (the GPU answers within a second).
@@ -2514,25 +2696,9 @@ mod tests {
         assert!(view.wants_frame(), "its time still runs");
     }
 
-    fn adapter(device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
-        wgpu::AdapterInfo {
-            name: String::new(),
-            vendor: 0,
-            device: 0,
-            device_type,
-            device_pci_bus_id: String::new(),
-            driver: String::new(),
-            driver_info: String::new(),
-            backend: wgpu::Backend::Vulkan,
-            subgroup_min_size: 0,
-            subgroup_max_size: 0,
-            transient_saves_memory: false,
-        }
-    }
-
     #[test]
     fn a_software_adapter_is_tried_only_from_the_last_backends() {
-        let cpu = adapter(wgpu::DeviceType::Cpu);
+        let cpu = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", wgpu::DeviceType::Cpu);
         assert_eq!(takes(&cpu, false), !cfg!(windows));
         assert!(takes(&cpu, true));
         for hardware in [
@@ -2541,7 +2707,8 @@ mod tests {
             wgpu::DeviceType::VirtualGpu,
             wgpu::DeviceType::Other,
         ] {
-            assert!(takes(&adapter(hardware), false), "{hardware:?}");
+            let info = adapter_info(wgpu::Backend::Vulkan, 0x10de, "", hardware);
+            assert!(takes(&info, false), "{hardware:?}");
         }
         if cfg!(windows) {
             assert_eq!(
@@ -2552,27 +2719,61 @@ mod tests {
         }
     }
 
-    #[test]
-    fn powervr_rogue_vulkan_drivers_are_passed_over_for_opengl_es() {
-        use wgpu::Backend::{Gl, Vulkan};
-        // The adapters of the phones whose driver crashes in `vkQueueSubmit`.
-        for name in ["PowerVR Rogue GE8320", "PowerVR Rogue GE8322"] {
-            assert!(vulkan_driver_crashes(Vulkan, 0x1010, name), "{name}");
-            // Their OpenGL ES driver is the fallback.
-            assert!(!vulkan_driver_crashes(Gl, 0x1010, name), "{name}");
+    fn adapter_info(
+        backend: wgpu::Backend,
+        vendor: u32,
+        name: &str,
+        device_type: wgpu::DeviceType,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend,
+            subgroup_min_size: wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
+            subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
+            transient_saves_memory: false,
         }
-        // Imagination's newer D-Series (Pixel 10) keeps Vulkan.
-        assert!(!vulkan_driver_crashes(
-            Vulkan,
-            0x1010,
-            "PowerVR D-Series DXT-48-1536 MC1"
-        ));
-        assert!(!vulkan_driver_crashes(Vulkan, 0x5143, "Adreno (TM) 740"));
+    }
+
+    #[test]
+    fn only_the_vulkan_driver_of_powervr_rogue_ge8_parts_is_passed_over() {
+        let integrated = wgpu::DeviceType::IntegratedGpu;
+        let info = |backend, vendor, name| adapter_info(backend, vendor, name, integrated);
+        use wgpu::Backend::{Gl, Vulkan};
+        for name in [
+            "PowerVR Rogue GE8320",
+            "PowerVR Rogue GE8322",
+            "PowerVR Rogue GE8300",
+        ] {
+            assert!(broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
+            assert!(
+                !broken_vulkan(&info(Gl, IMAGINATION, name)),
+                "{name} on GLES"
+            );
+        }
+        for name in [
+            // The Pixel 10's: same vendor, a working driver.
+            "PowerVR D-Series DXT-48-1536",
+            "PowerVR B-Series BXM-8-256",
+            "PowerVR Rogue GM9446",
+        ] {
+            assert!(!broken_vulkan(&info(Vulkan, IMAGINATION, name)), "{name}");
+        }
+        assert!(!broken_vulkan(&info(Vulkan, 0x13b5, "Mali-G57")));
+        assert_eq!(
+            takes(&info(Vulkan, IMAGINATION, "PowerVR Rogue GE8320"), true),
+            !cfg!(target_os = "android")
+        );
         if cfg!(target_os = "android") {
             assert_eq!(
-                backend_order(),
-                [wgpu::Backends::PRIMARY, wgpu::Backends::GL],
-                "OpenGL ES gets a turn of its own after Vulkan"
+                backend_order().last(),
+                Some(&wgpu::Backends::GL),
+                "OpenGL ES alone comes after a passed-over Vulkan adapter"
             );
         }
     }

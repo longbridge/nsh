@@ -199,14 +199,37 @@ fn base_set_of(parts: &[String]) -> String {
     if BASE_PARTS.iter().all(|(name, _)| has(name)) {
         return "nsh_base::registry()".to_owned();
     }
+    let picked: Vec<(&str, Option<&str>)> = BASE_PARTS
+        .iter()
+        .filter(|(name, _)| has(name))
+        .copied()
+        .collect();
+    // A `#[cfg]` on an expression is not Rust: `#[cfg(..)] x as T` in an
+    // array is E0658 on stable, and `cfg` is not supported in that position
+    // on nightly either. A part that needs a runner feature is pushed in a
+    // statement, where `cfg` is allowed; the others stay in the array.
+    if picked.iter().any(|(_, feature)| feature.is_some()) {
+        let mut set = String::from(
+            "{ #[allow(unused_mut)] let mut parts = \
+             vec![nsh_base::parts::core as nsh_base::parts::Part]; ",
+        );
+        for (name, feature) in picked {
+            if let Some(feature) = feature {
+                set.push_str(&format!("#[cfg(feature = {feature:?})] "));
+            }
+            set.push_str(&format!(
+                "parts.push(nsh_base::parts::{name} as nsh_base::parts::Part); "
+            ));
+        }
+        set.push_str("nsh_base::registry_of(parts) }");
+        return set;
+    }
     let mut set =
         String::from("nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part");
-    for (name, feature) in BASE_PARTS.iter().filter(|(name, _)| has(name)) {
-        set.push_str(", ");
-        if let Some(feature) = feature {
-            set.push_str(&format!("#[cfg(feature = {feature:?})] "));
-        }
-        set.push_str(&format!("nsh_base::parts::{name} as nsh_base::parts::Part"));
+    for (name, _) in picked {
+        set.push_str(&format!(
+            ", nsh_base::parts::{name} as nsh_base::parts::Part"
+        ));
     }
     set.push_str("])");
     set
@@ -251,6 +274,7 @@ fn runner_features(platform: &str) -> &'static [&'static str] {
         "svg",
         "net",
         "sound",
+        "webp",
     ];
     const WINDOWS: &[&str] = &[
         "js",
@@ -281,8 +305,8 @@ fn runner_features(platform: &str) -> &'static [&'static str] {
 
 /// The cargo arguments of a release runner of `platform`: its features
 /// when [`set_runner_features`] chose some, each the runner's crate has
-/// (`net` is not macOS's, `sound` only Linux's, `media` and `webp` only
-/// Windows').
+/// (`net` is not macOS's, `sound` only Linux's, `media` only Windows',
+/// `webp` only Linux's and Windows').
 fn runner_feature_args(platform: &str) -> Vec<String> {
     let Some(chosen) = RUNNER_FEATURES
         .lock()
@@ -475,7 +499,7 @@ pub(crate) fn set_rust_kept_features(features: Vec<String>) {
 /// package only those `code` says its Rust code may need
 /// ([`rust_code_features`]; Linux's `sound` when it may load one,
 /// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]), and
-/// Windows' `webp`, since an image's format comes from data and the crates
+/// Linux's and Windows' `webp`, since an image's format comes from data and the crates
 /// of an app written before the feature do not name it. An app whose crates name the platform crate with
 /// only a few features (the `nsh init` template, [`rust_template_platform`])
 /// thus packages only what it uses.
@@ -1397,7 +1421,7 @@ pub(crate) const RUST_APP_PLATFORM: &str = ", default-features = false, features
 /// The features [`rust_app_platform`] names for `platform`.
 fn rust_app_platform_features(platform: &str) -> Vec<&'static str> {
     let own: &[&str] = match platform {
-        "nsh-platform-linux" => &["net", "sound"],
+        "nsh-platform-linux" => &["net", "sound", "webp"],
         "nsh-platform-windows" => &["net", "webp"],
         _ => &[],
     };
@@ -1430,13 +1454,14 @@ pub(crate) fn rust_template_platform(platform: &str) -> String {
 /// [`RUST_APP_PLATFORM`] for the platform crate `platform` (Linux, macOS,
 /// Windows, iOS, Android), with the features only it has: `net` (HTTP on
 /// ureq) on Linux and Windows, whose `fetch` and remote images are not the
-/// system's, Linux's `sound` (GStreamer) and Windows' `webp` (image-webp).
+/// system's, as is not their `webp` (image-webp), and Linux's `sound`
+/// (GStreamer).
 /// Cargo resolves a workspace's
 /// dependencies for every target, so a feature named on a crate that lacks
 /// it fails every build of the generated workspace, a web one included.
 pub(crate) fn rust_app_platform(platform: &str) -> String {
     let own = match platform {
-        "nsh-platform-linux" => ", \"net\", \"sound\"]",
+        "nsh-platform-linux" => ", \"net\", \"sound\", \"webp\"]",
         "nsh-platform-windows" => ", \"net\", \"webp\"]",
         _ => return RUST_APP_PLATFORM.to_owned(),
     };
@@ -3839,15 +3864,19 @@ strip = true
 # incremental cache. It is a fraction of `dev`'s size and rebuilds after
 # an edit as fast. It inherits `release`, for which nothing here names a
 # package: a profile inheriting `dev` would take `dev`'s package tables
-# (optimized dependencies, the app's crates with full debug info). `lto`
-# and `codegen-units` are pinned; other `release` settings in the app's
-# Cargo config (`panic`, `strip`, package tables) still apply, and the
+# (optimized dependencies, the app's crates with full debug info). `lto`,
+# `codegen-units` and `strip` are pinned (`strip = \"none\"` avoids Cargo's
+# automatic `strip = \"debuginfo\"` for `debug = false` and any `strip = true`
+# in the app's `release` profile, which wastes link time on this throwaway
+# binary and invokes `rust-objcopy` on macOS); other `release` settings in
+# the app's Cargo config (`panic`, package tables) still apply, and the
 # program depends on none of them. Its assertions stay as in `dev`, so it
 # describes the same.
 [profile.{DESCRIBE_PROFILE}]
 inherits = \"release\"
 opt-level = 0
 debug = false
+strip = \"none\"
 debug-assertions = true
 overflow-checks = true
 lto = false
@@ -5600,14 +5629,17 @@ struct Build<'a> {
 }
 
 /// Link arguments belong to the final cdylib, so apps' Android runtimes
-/// need the same 16 KB alignment as `nsh-platform-android`'s `build.rs`.
-const ANDROID_BUILD_RS: &str = r#"//! Android's shared runtime supports both 4 KB and 16 KB page sizes.
+/// need the same ones as `nsh-platform-android`'s `build.rs`: 16 KB
+/// alignment and packed relocations.
+const ANDROID_BUILD_RS: &str = r#"//! Android's shared runtime supports both 4 KB and 16 KB page sizes, and
+//! packs its dynamic relocations.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,common-page-size=16384");
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--pack-dyn-relocs=android");
     }
 }
 "#;
@@ -6510,6 +6542,31 @@ mod tests {
         AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write,
     };
 
+    /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
+    /// generated Android build script passes the same cdylib link arguments
+    /// as `nsh-platform-android`'s, packed relocations among them.
+    #[test]
+    fn android_runtimes_link_as_nsh_s_own() {
+        let link_args = |script: &str| -> Vec<String> {
+            script
+                .lines()
+                .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
+                .map(|line| line.trim().to_owned())
+                .collect()
+        };
+        let generated = link_args(super::ANDROID_BUILD_RS);
+        assert_eq!(
+            generated,
+            link_args(include_str!("../../nsh-platform-android/build.rs"))
+        );
+        assert!(
+            generated
+                .iter()
+                .any(|arg| arg.contains("-Wl,--pack-dyn-relocs=android\")")),
+            "{generated:?}"
+        );
+    }
+
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
     #[test]
@@ -6519,14 +6576,34 @@ mod tests {
             super::base_set_of(&[]),
             "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"
         );
+        // No part needs a runner feature: one array, nothing to guard.
+        assert_eq!(
+            super::base_set_of(&parts(&["menu", "unknown"])),
+            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part, \
+             nsh_base::parts::menu as nsh_base::parts::Part])"
+        );
+        // One does: it is pushed in a statement, which is where a `#[cfg]`
+        // belongs (`#[cfg(..)] x as T` in the array is E0658).
         let set = super::base_set_of(&parts(&["menu", "rich_editor", "unknown"]));
         assert_eq!(
             set,
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part, \
-             nsh_base::parts::menu as nsh_base::parts::Part, \
-             #[cfg(feature = \"rich-editor\")] nsh_base::parts::rich_editor as nsh_base::parts::Part])"
+            "{ #[allow(unused_mut)] let mut parts = \
+             vec![nsh_base::parts::core as nsh_base::parts::Part]; \
+             parts.push(nsh_base::parts::menu as nsh_base::parts::Part); \
+             #[cfg(feature = \"rich-editor\")] \
+             parts.push(nsh_base::parts::rich_editor as nsh_base::parts::Part); \
+             nsh_base::registry_of(parts) }"
         );
         assert!(!set.contains("text_view"), "{set}");
+        // An app that links only a gated part guards every push.
+        assert_eq!(
+            super::base_set_of(&parts(&["rich_editor"])),
+            "{ #[allow(unused_mut)] let mut parts = \
+             vec![nsh_base::parts::core as nsh_base::parts::Part]; \
+             #[cfg(feature = \"rich-editor\")] \
+             parts.push(nsh_base::parts::rich_editor as nsh_base::parts::Part); \
+             nsh_base::registry_of(parts) }"
+        );
         let all: Vec<String> = super::BASE_PARTS
             .iter()
             .map(|(n, _)| (*n).to_owned())
@@ -6703,7 +6780,11 @@ mod tests {
         );
         assert!(dev[1].contains("nsh-platform-macos/editor"), "{dev:?}");
         let linux = super::rust_runner_features(Platform::Linux, false, unused);
-        assert!(linux[1].ends_with("nsh-platform-linux/net,nsh-platform-linux/sound"));
+        assert!(
+            linux[1].ends_with(
+                "nsh-platform-linux/net,nsh-platform-linux/sound,nsh-platform-linux/webp"
+            )
+        );
         let windows = super::rust_runner_features(Platform::Windows, false, unused);
         assert!(windows[1].ends_with("nsh-platform-windows/net,nsh-platform-windows/webp"));
         // A package: only what the code uses, of what the crate has.
@@ -6720,9 +6801,16 @@ mod tests {
         );
         assert_eq!(
             super::rust_runner_features(Platform::Linux, true, || (vec![], true)),
-            ["--features", "nsh-platform-linux/sound"]
+            [
+                "--features",
+                "nsh-platform-linux/sound,nsh-platform-linux/webp"
+            ]
         );
-        // Windows' WebP decoder whatever the code spells: data names it.
+        // The WebP decoder whatever the code spells: data names it.
+        assert_eq!(
+            super::rust_runner_features(Platform::Linux, true, || (vec![], false)),
+            ["--features", "nsh-platform-linux/webp"]
+        );
         assert_eq!(
             super::rust_runner_features(Platform::Windows, true, || (vec![], false)),
             ["--features", "nsh-platform-windows/webp"]
@@ -9540,6 +9628,7 @@ mod tests {
                 "inherits = \"release\"",
                 "opt-level = 0",
                 "debug = false",
+                "strip = \"none\"",
                 "debug-assertions = true",
                 "overflow-checks = true",
                 "lto = false",
