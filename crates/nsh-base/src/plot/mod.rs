@@ -437,7 +437,7 @@ impl Appear {
 struct PlotContext {
     rows: Prop<Rows>,
     /// What the plot's `x` reads of its rows (none without an `x`).
-    x_values: Signal<Option<std::sync::Arc<[f64]>>>,
+    x_values: Memo<Option<std::sync::Arc<[f64]>>>,
     y: Prop<Option<RowAccessor>>,
     /// Where values go along the x axis.
     x_map: Memo<AxisMap>,
@@ -1010,11 +1010,12 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     });
 
     // The linear axes' moves to new domains, over `motion.update`.
-    let (x_tween, y_tween, y2_tween) = (Tween::new(), Tween::new(), Tween::new());
     let update = move || untracked(|| motion.get().and_then(|m| m.update));
-    effect(move || x_tween.follow(x_map.get(), update()));
-    effect(move || y_tween.follow(y_map.get(), update()));
-    effect(move || y2_tween.follow(y2_map.get(), update()));
+    let (x_tween, y_tween, y2_tween) = (
+        Tween::new(x_map, update),
+        Tween::new(y_map, update),
+        Tween::new(y2_map, update),
+    );
 
     // The hover: the row under the pointer, where its parts are and how
     // far they have faded in.

@@ -421,13 +421,18 @@ mod update {
             .collect()
     }
 
-    /// The drawings each mark records on a data update, still and over
-    /// `motion.update`.
+    /// A data update records each mark's drawing once, in the pass that
+    /// reads the new rows: never the new rows' places with the old rows'
+    /// values, nor again once the domain's move starts. A move records
+    /// once more when it ends, at rest.
     #[test]
     fn a_data_update_records_each_mark_once() {
         let still = drawings_per_update(nsh_testing::windowed_root::<Still>(), &STILL);
         let moving = drawings_per_update(nsh_testing::windowed_root::<Moving>(), &MOVING);
         println!("drawings per canvas per update: {still:?}; moving: {moving:?}");
+        // The grid, the area and the line.
+        assert_eq!(still, vec![vec![1; 3]; 3]);
+        assert_eq!(moving, vec![vec![2; 3]; 3]);
     }
 
     thread_local! {
