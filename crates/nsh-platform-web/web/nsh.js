@@ -10842,11 +10842,13 @@ class Player {
     // A link (`Link` with an `href`) is the app's to press: a plain click
     // stays in the app (its `onPress`), a click with a modifier or the
     // middle button opens its `href` as the browser would, and the link
-    // takes no press then (`pointerDown`).
+    // takes no press then (`pointerDown`). A click with no pointer presses
+    // what it lands on (`clickPress`).
     root.addEventListener("click", (e) => {
       const link = e.target instanceof Element ? e.target.closest(LINK_SELECTOR) : null;
       if (link && e.button === 0 && !heldModifier(e)) e.preventDefault();
       this.fieldClicked(e);
+      this.clickPress(e);
     });
     window.addEventListener("pointermove", (e) => this.pointerMove(e), { passive: false });
     window.addEventListener("pointerup", (e) => this.pointerUp(e, false));
@@ -12641,9 +12643,31 @@ class Player {
     }
   }
 
+  /** Presses the view a click with no pointer lands on: `element.click()`
+   * or a `click` a script makes (`detail` 0), as Return presses the
+   * focused view (`keyDown`), with no position. A pointer's click counts
+   * its clicks (`detail` 1 or more) and was pressed as the pointer went up
+   * (`pointerUp`). Return and Space on a focused control make no click:
+   * `keyDown` prevents the browser's own activation. What a pointer cannot
+   * press, a click does not either: an inert view, a disabled one
+   * (`pickPress`), a link with a modifier key (the browser opens it). A
+   * field's presses stay its own (`pointerDown`). */
+  clickPress(e) {
+    if (e.detail !== 0) return;
+    if (e.target?.closest?.("[inert], .nsh-inert")) return;
+    if (heldModifier(e) && e.target?.closest?.(LINK_SELECTOR)) return;
+    const target = this.viewOf(e.target);
+    if (!target || target._field) return;
+    const link = this.linkPress(e.target, target);
+    const p = link ? { press: link } : this.pickPress(this.ancestors(target));
+    if (!p.press) return;
+    this.pressIn(p);
+    this.pressOut(p, true);
+  }
+
   /** The payload of pointer `p`'s press events, `{ position, pagePosition,
    * modifiers, clicks }` as handlers get it; none for a press from the
-   * keyboard (`keyPress`), which has no pointer. */
+   * keyboard (`keyPress`) or a click (`clickPress`), which has no pointer. */
   pressPayload(p) {
     if (p.x === undefined) return null;
     const [left, top] = this.corner(p.press, p.layer);
