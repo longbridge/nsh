@@ -3847,6 +3847,14 @@ lto = \"fat\"
 codegen-units = 1
 strip = true
 panic = \"abort\"
+# Its build scripts and proc-macros keep their symbols: a profile's `strip`
+# reaches them too unless `build-override` says otherwise, and on macOS the
+# `rust-objcopy` of older toolchains an app may pin (nightly-2026-04-16's)
+# leaves some proc-macro dylibs with a mis-aligned LINKEDIT string pool that
+# rustc cannot load (\"can't find crate\"). They are never shipped, so
+# stripping them saves nothing.
+[profile.web.build-override]
+strip = false
 
 # The release runners `nsh package` builds: fat LTO over one codegen unit
 # (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
@@ -3857,6 +3865,9 @@ inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
 strip = true
+# Its build scripts and proc-macros keep their symbols, as `web`'s do.
+[profile.{RUNNER_PROFILE}.build-override]
+strip = false
 {runner_packages}
 # The program that describes the app's sets, when the command builds no
 # `dev` program for this machine to share its build with (`nsh package`,
@@ -9773,7 +9784,16 @@ strip = true
 panic = \"abort\"
 ";
         assert!(manifest.contains(web), "{manifest}");
-        assert_eq!(manifest.matches("[profile.web.").count(), 0, "{manifest}");
+        assert_eq!(
+            manifest.matches("[profile.web.package").count(),
+            0,
+            "{manifest}"
+        );
+        // Its build scripts and proc-macros keep their symbols.
+        assert!(
+            manifest.contains("[profile.web.build-override]\nstrip = false\n"),
+            "{manifest}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9788,6 +9808,14 @@ panic = \"abort\"
             super::RUNNER_PROFILE
         );
         assert!(manifest.contains(&runner), "{manifest}");
+        // Not its build scripts and proc-macros: an older toolchain's
+        // `rust-objcopy` leaves some proc-macro dylibs rustc cannot load on
+        // macOS, and they are never shipped.
+        let build_override = format!(
+            "[profile.{}.build-override]\nstrip = false\n",
+            super::RUNNER_PROFILE
+        );
+        assert!(manifest.contains(&build_override), "{manifest}");
         // `nsh run --release`'s host keeps `release` as Cargo has it.
         assert!(!manifest.contains("[profile.release]"), "{manifest}");
         let _ = std::fs::remove_dir_all(&dir);
