@@ -476,7 +476,9 @@ enum Command {
     /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
     /// those named), as `cargo update` does. A requirement on nsh's own
     /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
-    /// to this nsh's version, as that is the only one to take.
+    /// to this nsh's version, as that is the only one to take; so are the
+    /// app's own crates' requirements on nsh's crates (`nsh-core = "0.8"`
+    /// becomes `"0.9"` with nsh 0.9) when no nshm are named.
     Update {
         /// The nshm to update, by package name (default: all).
         names: Vec<String>,
