@@ -36733,12 +36733,20 @@ mod rust_windows {
             _ => None,
         });
         assert_eq!(config.map(|c| c.window), Some(window));
+        // Laid out at the window's size (its `defaultSize`) before the
+        // platform reports the dialog's, not the main window's (#5124).
+        assert_eq!(frame_of(&batch, dialog), Some(rect(0.0, 0.0, 300.0, 100.0)));
         // The window's own root: in the main window.
         let config = batch.items.iter().find_map(|i| match i {
             MountItem::ModalConfig { id, config } if *id == window => Some(config.clone()),
             _ => None,
         });
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
+        // The platform reports the window's size: the dialog, whose own it
+        // has not reported yet, follows it.
+        c.set_root_size(window, size(px(640.0), px(480.0)), Default::default());
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, dialog), Some(rect(0.0, 0.0, 640.0, 480.0)));
     }
 
     /// A dialog with a disabled button, an enabled one and a field.
