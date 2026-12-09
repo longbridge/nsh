@@ -57,9 +57,10 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSColor, NSEvent, NSEventType, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel,
     NSProgressIndicator, NSProgressIndicatorStyle, NSRequestUserAttentionType, NSResponder,
-    NSScreen, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -1125,11 +1126,12 @@ fn style_mask(s: &StyleInputs) -> NSWindowStyleMask {
 /// The AppKit level of `level`.
 fn ns_level(level: WindowLevel) -> isize {
     match level {
-        WindowLevel::Normal => NSNormalWindowLevel,
         WindowLevel::Floating => NSFloatingWindowLevel,
         // Above the Dock and the menu bar.
         WindowLevel::AboveDock => NSStatusWindowLevel,
         WindowLevel::DesktopIcon => kCGDesktopIconWindowLevel as isize,
+        WindowLevel::ScreenSaver => NSScreenSaverWindowLevel,
+        _ => NSNormalWindowLevel,
     }
 }
 
@@ -3015,11 +3017,17 @@ mod tests {
     }
 
     #[test]
-    fn levels_rise_from_normal_to_above_the_dock() {
-        assert!(ns_level(WindowLevel::Floating) > ns_level(WindowLevel::Normal));
+    fn window_levels_order_desktop_icons_normal_windows_and_overlays() {
+        use objc2_app_kit::NSPopUpMenuWindowLevel;
+
+        assert!(ns_level(WindowLevel::DesktopIcon) < ns_level(WindowLevel::Normal));
+        assert!(ns_level(WindowLevel::Normal) < ns_level(WindowLevel::Floating));
+        assert!(ns_level(WindowLevel::Floating) < ns_level(WindowLevel::AboveDock));
         // The Dock is level 20, the menu bar 24.
         assert!(ns_level(WindowLevel::AboveDock) > 24);
-        assert!(ns_level(WindowLevel::DesktopIcon) < ns_level(WindowLevel::Normal));
+        assert!(ns_level(WindowLevel::AboveDock) < NSPopUpMenuWindowLevel);
+        assert!(NSPopUpMenuWindowLevel < ns_level(WindowLevel::ScreenSaver));
+        assert_eq!(ns_level(WindowLevel::ScreenSaver), NSScreenSaverWindowLevel);
     }
 
     #[test]

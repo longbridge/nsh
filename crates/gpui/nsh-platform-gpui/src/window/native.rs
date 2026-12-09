@@ -36,9 +36,9 @@ mod mac {
     use objc2::{MainThreadMarker, rc::Retained};
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-        NSApplication, NSApplicationActivationPolicy, NSRequestUserAttentionType, NSScreen, NSView,
-        NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode,
-        NSWindowStyleMask, NSWindowTitleVisibility,
+        NSApplication, NSApplicationActivationPolicy, NSRequestUserAttentionType, NSScreen,
+        NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
+        NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
     };
     use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, ns_string};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -70,13 +70,12 @@ mod mac {
     /// The level of each of `WindowLevel`'s.
     pub(crate) fn level(level: WindowLevel) -> NSWindowLevel {
         match level {
-            WindowLevel::Normal => 0,
             WindowLevel::Floating => 3,
             // Above the Dock (20) and the menu bar (24): the status level.
             WindowLevel::AboveDock => 25,
             // `CGWindowLevelForKey(kCGDesktopIconWindowLevelKey)`.
             WindowLevel::DesktopIcon => -2_147_483_603,
-            #[allow(unreachable_patterns)]
+            WindowLevel::ScreenSaver => NSScreenSaverWindowLevel,
             _ => 0,
         }
     }
@@ -531,7 +530,9 @@ mod win {
         let Some(hwnd) = hwnd(window) else { return };
         on(&a.level, |level| {
             let order = match level {
-                WindowLevel::Floating | WindowLevel::AboveDock => HWND_TOPMOST,
+                WindowLevel::Floating | WindowLevel::AboveDock | WindowLevel::ScreenSaver => {
+                    HWND_TOPMOST
+                }
                 WindowLevel::DesktopIcon => HWND_BOTTOM,
                 _ => HWND_NOTOPMOST,
             };
