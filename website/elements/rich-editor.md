@@ -672,6 +672,45 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
 The popup is the app's: it reads the suggestion's state, places itself at `coordsAtPos(range.from)` and draws the
 items its own way.
 
+## Find and replace
+
+The `search` plugin is ProseMirror's [`prosemirror-search`](https://github.com/ProseMirror/prosemirror-search), with
+its names: set a query, every match is highlighted, and commands step through the matches and replace them.
+
+```tsx
+import { createRichEditor, findNext, findPrev, replaceAll, replaceNext, search, setSearchState, starterKit } from "nsh/base";
+
+const editor = createRichEditor({ plugins: [starterKit(), search()] });
+
+// The find bar's fields changed:
+editor.run(setSearchState({ search: "colour", replace: "color", caseSensitive: false, wholeWord: true }));
+const count = editor.getMatchHighlights().length;
+
+editor.run(findNext()); // select the next match (Enter), wrapping
+editor.run(findPrev()); // the one before (Shift-Enter)
+editor.run(replaceNext()); // replace the selected match, select the next
+editor.run(replaceAll()); // every match, one undo step
+```
+
+- `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
+  `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
+  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
+  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  a regular expression that is not valid, finds nothing.
+- A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
+  image or a mention.
+- `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
+  `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
+  (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
+  `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
+  matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
+- Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
+  (`bg-amber-400/70`): `search({ matchClass, activeMatchClass })`. `search({ initialQuery, initialRange })` starts
+  with a query.
+
+The find bar is the app's: its fields, keys (Mod-f, Enter, Escape) and where it shows.
+
 ## A block editor
 
 A Notion-style editor is made of the pieces above, with the UI around the document the app's own. The gallery's Block editor demo (`examples/gallery/demos/BlockEditorDemo.tsx`) is one: a `/` menu of blocks, a handle on each block and a toolbar over a selection.
