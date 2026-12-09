@@ -3,6 +3,7 @@
 // `"theme"` (which sets `up` and `radius-card` here) and over shadcn's
 // `neutral`, as nsh.json's is. `token()` reads it at once and classes naming
 // its tokens follow, in each appearance, a page's `headerClass` among them;
+// a derived theme's `calc()`, `var()` and `clamp()` resolve;
 // a theme with a value NSH cannot read throws a `TypeError` and the theme
 // in force stays; `null` gives nsh.json's back. Its script checks each.
 import { Text, View, cleanup, setColorScheme, setTheme, signal, token } from "nsh";
@@ -17,6 +18,7 @@ const derived = {
       "radius-base": "0.5rem",
       radius: "calc(var(--radius-base) + 4px)",
       "radius-card": "var(--radius)",
+      "radius-floor": "clamp(0px, var(--radius) - 16px, 4px)",
     },
     light: { up: "#2563eb" },
     dark: { up: "#93c5fd" },
@@ -99,7 +101,7 @@ function BaseSetTheme() {
         testID="set-derived"
         onPress={() => {
           setTheme(derived);
-          result.set(`derived ${token("radius-card")}`);
+          result.set(`derived ${token("radius-card")} ${token("radius-floor")}`);
         }}
       >
         <Text>Set a derived theme</Text>
