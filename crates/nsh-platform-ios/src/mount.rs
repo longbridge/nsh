@@ -7582,6 +7582,7 @@ mod tests {
             #[unsafe(method(setTransform:))]
             fn set_transform(&self, t: CATransform3D) {
                 self.ivars().set(self.ivars().get() + 1);
+                // SAFETY: CALayer's `setTransform:` with a transform.
                 let _: () = unsafe { objc2::msg_send![super(self), setTransform: t] };
             }
         }
@@ -7590,6 +7591,7 @@ mod tests {
     impl CountingLayer {
         fn new() -> Retained<Self> {
             let this = Self::alloc().set_ivars(Cell::new(0));
+            // SAFETY: NSObject's designated initializer.
             unsafe { objc2::msg_send![super(this), init] }
         }
 
