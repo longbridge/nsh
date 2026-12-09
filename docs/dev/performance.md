@@ -4,6 +4,33 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Batched Web DOM text measurement (`nsh-platform-web` `src/{ffi.rs,text.rs}`, `web/nsh.js`, 2026-12-09, Linux x86_64,
+AMD Ryzen 9 7950X, `--profile web`, against `9e5cf94dc`):
+
+- Every uncached English word or CJK character previously crossed WASM→JS FFI and triggered a synchronous
+  `getBoundingClientRect()` browser reflow. `atomize` and `break_split` now collect unique uncached `(style, token)`
+  pairs into a single `measure_text_batch` FFI call, rendered by `measureDrawnBatch` inside one contained
+  `white-space: pre` container (`<div>` per style group, inline `<span>` + `<br>` per token) so all tokens measure
+  in one browser layout flush. `WidthCache` is now a two-level `FxHashMap<StyleKey, FxHashMap<Box<str>, f32>>`
+  (zero-allocation `&str` lookups on cache hits).
+
+Real Chromium (`--profile web` WASM + `web/nsh.js`, 1,500 background DOM nodes, three alternating rounds, min–max ms;
+every case produces byte-identical `.nsh-run` DOM layouts, net artifact size −262 B):
+
+| Web text workload | Before (flushes) | After (flushes) | Speedup (median) |
+|---|---:|---:|---:|
+| `cjk_500` (500 uncached CJK chars, cold glyphs) | 39.00–42.10 ms (500) | 30.10–32.80 ms (1) | 1.34× |
+| `cjk_1000` (1,000 uncached CJK chars) | 68.40–76.10 ms (1,000) | 48.70–49.10 ms (1) | 1.44× |
+| `english_500w` (500 uncached English words) | 8.40–8.90 ms (500) | 4.60–6.00 ms (1) | 1.79× |
+| `mixed_rich_12spans` (12 spans, 497 tokens) | 31.60–33.50 ms (492) | 23.80–30.30 ms (4) | 1.36× |
+| `cjk_500_new_size` (500 CJK chars at 17 px) | 16.80–18.10 ms (501) | 13.00–13.30 ms (2) | 1.36× |
+| `wide_url_240c` (240-char split URL) | 1.90–2.00 ms (39) | 1.70–1.80 ms (2) | 1.06× |
+| `cached_cjk_500` (warm cache hit) | 1.00–1.10 ms (0) | 0.90–1.10 ms (0) | 1.10× |
+
+In isolated Chromium DOM measurement on a 1,500–2,000-node page (excluding cold FreeType glyph rasterization and
+WASM layout), 500 uncached English words drop from 20.3–26.5 ms to 3.1–3.9 ms (6.5–6.8×) and 500 warm CJK characters
+drop from 20.8 ms to 3.7 ms (5.6×), with 0.000 px max width delta across 100 edge cases.
+
 Batched scroll `front_sticky` across all six native platforms (`nsh-platform-{android,ios,macos,linux,windows,gpui}`,
 2026-12-09, Linux x86_64, AMD Ryzen 9 7950X, release, against `9e5cf94dc`):
 

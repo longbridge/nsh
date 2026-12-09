@@ -21,22 +21,82 @@ mod canvas {
 
 /// What `src/text.rs` asks the browser (`src/ffi.rs`), answered by rule.
 mod ffi {
-    pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static SINGLE_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static BATCH_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static BATCH_ITEMS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset_measure_counts() {
+        SINGLE_CALLS.set(0);
+        BATCH_CALLS.set(0);
+        BATCH_ITEMS.set(0);
+    }
+
+    pub(crate) fn measure_counts() -> (usize, usize, usize) {
+        (SINGLE_CALLS.get(), BATCH_CALLS.get(), BATCH_ITEMS.get())
+    }
+
+    fn width_for(font: &str, features: &str, text: &str) -> f32 {
         // Fonts differ in width, so a style's change shows.
         text.chars().count() as f32 * (8.0 + (font.len() % 3) as f32)
-    }
-    pub(crate) fn measure_numeric_text(
-        font: &str,
-        _numeric: &str,
-        _features: &str,
-        text: &str,
-    ) -> f32 {
-        measure_text(font, text)
-            + if _features == "normal" {
+            + if features == "normal" {
                 0.0
             } else {
                 text.chars().count() as f32 * 3.0
             }
+    }
+
+    pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
+        SINGLE_CALLS.set(SINGLE_CALLS.get() + 1);
+        width_for(font, "normal", text)
+    }
+    pub(crate) fn measure_numeric_text(
+        font: &str,
+        _numeric: &str,
+        features: &str,
+        text: &str,
+    ) -> f32 {
+        SINGLE_CALLS.set(SINGLE_CALLS.get() + 1);
+        width_for(font, features, text)
+    }
+    pub(crate) fn measure_text_batch(
+        styles_buf: &[u8],
+        styles_meta: &[u32],
+        texts_buf: &[u8],
+        items_meta: &[u32],
+        out: &mut [f32],
+    ) {
+        BATCH_CALLS.set(BATCH_CALLS.get() + 1);
+        BATCH_ITEMS.set(BATCH_ITEMS.get() + out.len());
+        let style_count = styles_meta.len() / 6;
+        let mut styles: Vec<(&str, &str)> = Vec::with_capacity(style_count);
+        for s in 0..style_count {
+            let b = s * 6;
+            let font = std::str::from_utf8(
+                &styles_buf
+                    [styles_meta[b] as usize..(styles_meta[b] + styles_meta[b + 1]) as usize],
+            )
+            .unwrap();
+            let features = std::str::from_utf8(
+                &styles_buf[styles_meta[b + 4] as usize
+                    ..(styles_meta[b + 4] + styles_meta[b + 5]) as usize],
+            )
+            .unwrap();
+            styles.push((font, features));
+        }
+        for (i, dst) in out.iter_mut().enumerate() {
+            let b = i * 3;
+            let (font, features) = styles[items_meta[b] as usize];
+            let text = std::str::from_utf8(
+                &texts_buf
+                    [items_meta[b + 1] as usize..(items_meta[b + 1] + items_meta[b + 2]) as usize],
+            )
+            .unwrap();
+            *dst = width_for(font, features, text);
+        }
     }
     pub(crate) fn font_metrics(font: &str) -> (f32, f32) {
         // A face the browser has no metrics for yet answers zeros.
@@ -80,6 +140,7 @@ mod ffi {
     }
 }
 
+mod batch;
 mod bidi;
 mod canvas_font;
 mod clamp;

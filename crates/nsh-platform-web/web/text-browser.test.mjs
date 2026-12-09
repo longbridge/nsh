@@ -655,3 +655,57 @@ test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chro
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('measureDrawnBatch matches measureDrawnText across CJK, emoji, variants and features', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-batch-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureDrawnText, measureDrawnBatch, textClusterBoxes };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
+      import { measureDrawnText, measureDrawnBatch, textClusterBoxes } from '${module}';
+      try {
+        // Inherited feature settings on body must not leak into plain styles in batch mode.
+        document.body.style.fontFeatureSettings = '"kern" 0';
+        const sys = '400 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        const styles = [
+          [sys, 'normal', 'normal'],
+          ['700 20px Arial', 'tabular-nums', 'normal'],
+          ['400 48px Arial', 'normal', '"kern" 0'],
+          ['400 48px Arial', 'normal', '"kern" 1'],
+          ['small-caps 400 20px Arial', 'normal', 'normal'],
+        ];
+        const samples = [
+          [0, '中'], [0, '文'], [0, 'Hello'], [0, '   '], [0, '👨‍👩‍👧‍👦'], [0, 'cafe\\u0301'],
+          [1, '111.11'], [1, '530.92'], [1, '$1,234.56'],
+          [2, 'AVAVAVAVH'], [3, 'AVAVAVAVH'],
+          [4, 'mmmmmmmm'],
+        ];
+        const texts = samples.map(([, t]) => t);
+        const styleIndices = Uint32Array.from(samples.map(([s]) => s));
+        const out = new Float32Array(samples.length);
+        if (!measureDrawnBatch(styles, texts, styleIndices, out)) throw Error('expected DOM batch');
+        for (let i = 0; i < samples.length; i++) {
+          const [s, text] = samples[i];
+          const [font, numeric, features] = styles[s];
+          const expected = measureDrawnText(font, numeric, text, features);
+          if (Math.abs(out[i] - expected) > 0.01) {
+            throw Error('item ' + i + ' (' + text + '): batch=' + out[i] + ' single=' + expected);
+          }
+        }
+        // Interleaving textClusterBoxes (which sets letterSpacing) and repeated measureDrawnText
+        // with the same font must never retain stale letterSpacing.
+        const kernFont = '400 48px Arial';
+        const plain = measureDrawnText(kernFont, 'normal', 'AVAVAVAVH');
+        textClusterBoxes(kernFont, 'normal', 10, 'AVAVAVAVH', [[0, 9]]);
+        const after = measureDrawnText(kernFont, 'normal', 'AVAVAVAVH');
+        if (Math.abs(after - plain) > 0.01) throw Error('stale letterSpacing: ' + after + ' != ' + plain);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

@@ -17,6 +17,18 @@ unsafe extern "C" {
         text: *const u8,
         text_len: usize,
     ) -> f64;
+    #[link_name = "measure_text_batch"]
+    fn js_measure_text_batch(
+        styles_buf: *const u8,
+        styles_buf_len: usize,
+        styles_meta: *const u32,
+        style_count: usize,
+        texts_buf: *const u8,
+        texts_buf_len: usize,
+        items_meta: *const u32,
+        item_count: usize,
+        out: *mut f32,
+    );
     #[link_name = "text_cluster_boxes"]
     fn js_text_cluster_boxes(
         font: *const u8,
@@ -172,6 +184,42 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, te
             text.as_ptr(),
             text.len(),
         ) as f32
+    }
+}
+
+/// Widths of many `(style, text)` entries in one DOM layout pass
+/// (`measureBatch` in `nsh.js`), avoiding one forced reflow per token.
+///
+/// `styles_meta` holds 6 `u32`s per style (`[font_off, font_len, numeric_off,
+/// numeric_len, features_off, features_len]` into `styles_buf`), and
+/// `items_meta` holds 3 `u32`s per item (`[style_idx, text_off, text_len]`
+/// into `texts_buf`).
+pub(crate) fn measure_text_batch(
+    styles_buf: &[u8],
+    styles_meta: &[u32],
+    texts_buf: &[u8],
+    items_meta: &[u32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(styles_meta.len() % 6, 0);
+    debug_assert_eq!(items_meta.len(), out.len() * 3);
+    if out.is_empty() {
+        return;
+    }
+    // SAFETY: all slices stay valid for the synchronous call; JS only reads
+    // the inputs and writes `out.len()` floats into `out`.
+    unsafe {
+        js_measure_text_batch(
+            styles_buf.as_ptr(),
+            styles_buf.len(),
+            styles_meta.as_ptr(),
+            styles_meta.len() / 6,
+            texts_buf.as_ptr(),
+            texts_buf.len(),
+            items_meta.as_ptr(),
+            out.len(),
+            out.as_mut_ptr(),
+        );
     }
 }
 
