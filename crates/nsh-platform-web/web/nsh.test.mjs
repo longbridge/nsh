@@ -9941,3 +9941,62 @@ test("released style classes leave the sheets bounded as views come and go", () 
     globalThis.CSSStyleSheet = savedSheet;
   }
 });
+
+test("single, batch, and metric probes share one contain:strict root and leave no sibling probe box", () => {
+  const savedDocument = globalThis.document;
+  function makeEl(tag) {
+    const el = {
+      tag,
+      children: [],
+      attrs: {},
+      style: { cssText: "" },
+      isConnected: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && n.isFrag) {
+            for (const c of n.children) this.append(c);
+          } else if (typeof n === "string") {
+            this.children.push({ nodeValue: n });
+          } else if (n) {
+            this.children.push(n);
+            n.isConnected = this.isConnected;
+          }
+        }
+      },
+      get firstChild() { return this.children[0] ?? null; },
+      get lastChild() { return this.children[this.children.length - 1] ?? null; },
+      get textContent() { return this.children.map((c) => c.nodeValue ?? "").join(""); },
+      set textContent(v) {
+        for (const c of this.children) if (c) c.isConnected = false;
+        this.children = v ? [{ nodeValue: String(v) }] : [];
+      },
+      getBoundingClientRect() { return { width: 10, height: 16, top: 0 }; },
+    };
+    return el;
+  }
+  const body = makeEl("body");
+  body.isConnected = true;
+  globalThis.document = {
+    body,
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => ({ isFrag: true, children: [], append(...n) { this.children.push(...n); } }),
+    createTextNode: (v) => ({ nodeValue: v }),
+  };
+
+  try {
+    const player = Object.create(Player.prototype);
+    const out = new Float32Array(2);
+    measureBatch(null, [["400 14px Arial", "normal", "normal"]], ["ab", "cd"], [0, 0], out);
+    player.probeRuns([["400 14px Arial", 0]]);
+    assert.equal(body.children.length, 1, "all DOM probes should live under one contain:strict root");
+    const root = body.children[0];
+    assert.equal(root.attrs["aria-hidden"], "true");
+    // Batch and probe child groups are emptied after measuring.
+    for (const child of root.children) {
+      if (child.tag === "div") assert.equal(child.children.length, 0);
+    }
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
