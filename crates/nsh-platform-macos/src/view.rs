@@ -1226,9 +1226,24 @@ define_class!(
             }
         }
 
+        /// The Edit menu's Undo (Cmd+Z): what the focused view binds to the
+        /// key (an editor's history, an app's own canvas), else the
+        /// responders above (the window's undo manager, a text field's).
+        #[unsafe(method(undo:))]
+        fn undo(&self, sender: Option<&AnyObject>) {
+            self.history_command(MenuRole::Undo, sel!(undo:), sender);
+        }
+
+        /// The Edit menu's Redo (Shift+Cmd+Z): as Undo.
+        #[unsafe(method(redo:))]
+        fn redo(&self, sender: Option<&AnyObject>) {
+            self.history_command(MenuRole::Redo, sel!(redo:), sender);
+        }
+
         /// Copy is enabled when it copies something: a binding of its key
         /// where the focus is, or selected text; Cut and Paste when their
-        /// key has a binding there.
+        /// key has a binding there; Undo and Redo also when the responders
+        /// above enable them.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &objc2_app_kit::NSMenuItem) -> objc2::runtime::Bool {
             let action = item.action();
@@ -1238,6 +1253,15 @@ define_class!(
                 MenuRole::Cut
             } else if action == Some(sel!(paste:)) {
                 MenuRole::Paste
+            } else if let Some(action) = action
+                && let Some(role) = history_role(action)
+            {
+                // A binding where the focus is, else what the responders
+                // above say (a text field's undo manager).
+                let bound = self
+                    .content_surface()
+                    .is_some_and(|surface| self.menu_binding(&surface, role, false));
+                return objc2::runtime::Bool::new(bound || self.next_validates(item, action));
             } else {
                 return objc2::runtime::Bool::YES;
             };
@@ -1775,7 +1799,7 @@ define_class!(
             NshView(self.retain()).rescale();
             // Leaves (#2066) are in no window for AppKit to tell.
             for leaf in NshView(self.retain()).leaf_children() {
-                leaf.rescale();
+                leaf.rescale_leaves();
             }
             if self.ivars().has_window() {
                 self.install_tracking();
@@ -1825,7 +1849,7 @@ define_class!(
         fn view_did_change_backing_properties(&self) {
             NshView(self.retain()).rescale();
             for leaf in NshView(self.retain()).leaf_children() {
-                leaf.rescale();
+                leaf.rescale_leaves();
             }
             if let Some(surface) = self.surface() {
                 crate::system::window_changed(&surface);
@@ -1897,6 +1921,45 @@ impl ViewObj {
         }
         crate::input::enter(&surface, Some(root));
         Some(surface)
+    }
+
+    /// Undo or Redo chosen from the menu: the binding of its key where the
+    /// focus is, else the next responder that answers `action` (the
+    /// window's undo manager, which a focused text field's edits use).
+    fn history_command(&self, role: MenuRole, action: Sel, sender: Option<&AnyObject>) {
+        if let Some(surface) = self.input_surface()
+            && self.menu_binding(&surface, role, true)
+        {
+            return;
+        }
+        // SAFETY: AppKit's responder chain, read and sent a standard
+        // action on the main thread.
+        unsafe {
+            if let Some(next) = self.nextResponder() {
+                next.tryToPerform_with(action, sender);
+            }
+        }
+    }
+
+    /// Whether the first responder above this view that answers `action`
+    /// enables `item`, as AppKit would have asked without this view.
+    fn next_validates(&self, item: &objc2_app_kit::NSMenuItem, action: Sel) -> bool {
+        // SAFETY: AppKit's responder chain, read on the main thread.
+        let mut next = unsafe { self.nextResponder() };
+        while let Some(responder) = next {
+            if responder.respondsToSelector(action) {
+                if !responder.respondsToSelector(sel!(validateMenuItem:)) {
+                    return true;
+                }
+                // SAFETY: an NSMenuItemValidation method returning BOOL.
+                let enabled: objc2::runtime::Bool =
+                    unsafe { msg_send![&*responder, validateMenuItem: item] };
+                return enabled.as_bool();
+            }
+            // SAFETY: as above.
+            next = unsafe { responder.nextResponder() };
+        }
+        false
     }
 
     /// An Edit menu command chosen in the menu rather than by its key
@@ -2658,15 +2721,20 @@ impl NshView {
         Self::new_with(mtm, id, kind, false)
     }
 
-    /// A new, detached view of node `id` for the mounter. A plain view is
-    /// made with no backing layer: most in a dense page are boxes whose
-    /// layer is their parent's (cell leaves), and making the backing layer
-    /// is more than half of what a view costs to create (#2066). It gets
-    /// one when it goes into the view hierarchy, or when anything but a
-    /// frame, a bare style, events, props or accessibility comes for it
-    /// ([`NshView::ensure_backed`]).
+    /// A new, detached view of node `id` for the mounter. Plain views and
+    /// texts are made with no backing layer: most in a dense page are leaves
+    /// whose layer is a sublayer of their parent's (cell boxes or text content
+    /// layers), and making the backing layer is more than half of what a view
+    /// costs to create (#2066). It gets one when it goes into the view
+    /// hierarchy, or when anything but a frame, a bare style, events, props or
+    /// accessibility comes for it ([`NshView::ensure_backed`]).
     pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
-        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+        Self::new_with(
+            mtm,
+            id,
+            kind,
+            matches!(kind, ViewKind::View | ViewKind::Text),
+        )
     }
 
     /// Gives it its backing layer if it was made without one, with what
@@ -2679,21 +2747,29 @@ impl NshView {
         setup(self.ns());
         if self.is_leaf_layer() {
             // Its box shows it in its parent's layer.
-        } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
-            // Its leaves went in its box while it had no layer: they go in
-            // its layer, where a view's leaves are (a container it gets
-            // later takes them from there).
+        } else {
             let host = self.with_body(NSView::layer);
-            crate::surface::quiet(|| {
-                // SAFETY: a main-thread read of the box's sublayers. Copied
-                // first: moving one out of the box mutates the array.
-                if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
-                    for leaf in leaves.to_vec() {
-                        host.addSublayer(&leaf);
+            if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
+                // Its leaves went in its box while it had no layer: they go in
+                // its layer, where a view's leaves are (a container it gets
+                // later takes them from there).
+                crate::surface::quiet(|| {
+                    // SAFETY: a main-thread read of the box's sublayers. Copied
+                    // first: moving one out of the box mutates the array.
+                    if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
+                        for leaf in leaves.to_vec() {
+                            host.addSublayer(&leaf);
+                        }
                     }
-                }
-                b.removeFromSuperlayer();
-            });
+                    b.removeFromSuperlayer();
+                });
+            }
+            if let Some(host) = &host
+                && let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+                && layer.superlayer().is_none()
+            {
+                crate::surface::quiet(|| host.addSublayer(layer));
+            }
         }
         self.restyle();
         self.set_layer_geometry();
@@ -3631,6 +3707,16 @@ impl NshView {
 
     /// Its window, screen or content size changed: the content layers
     /// draw at the new density.
+    /// Rescales this leaf and any nested leaves inside it (e.g. a plain view
+    /// box holding inner boxes and text leaves) when their host window or its
+    /// backing scale changes.
+    fn rescale_leaves(&self) {
+        self.rescale();
+        for leaf in self.leaf_children() {
+            leaf.rescale_leaves();
+        }
+    }
+
     fn rescale(&self) {
         if crate::canvas::tiles::update(self, true) {
             return;
@@ -4091,8 +4177,15 @@ impl NshView {
             // A leaf has no children: one getting a child becomes a view.
             grand.materialize_leaves();
         }
-        let cell = self.kind() == ViewKind::View;
-        if self.leaf_eligible() && (parent.takes_leaves() || (cell && parent.takes_cell_leaves())) {
+        let is_view = self.kind() == ViewKind::View;
+        if (parent.takes_leaves()
+            && match self.kind() {
+                ViewKind::Text => self.leaf_eligible(),
+                ViewKind::View => self.box_ok(false),
+                _ => false,
+            })
+            || (is_view && self.cell_leaf_eligible() && parent.takes_cell_leaves())
+        {
             return self.insert_leaf(parent, before);
         }
         // Children are all leaves or all views: the others become views.
@@ -4140,6 +4233,14 @@ impl NshView {
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
         self.ensure_backed();
+        // The mounter places child views by frame alone. Once a window lays
+        // out with Auto Layout (e.g. a glass or backdrop view), AppKit gives
+        // subviews with autoresizing translation enabled constraints and
+        // anchors that nothing here reads; disable it right before entering
+        // the `NSView` hierarchy while keeping leaf views free of
+        // `_NSViewLayoutAux`. App windows re-enable it in `window::open_window`.
+        self.ns()
+            .setTranslatesAutoresizingMaskIntoConstraints(false);
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -4241,15 +4342,17 @@ impl NshView {
         crate::sight::moved();
         self.place();
         self.sharpen();
-        if parent.ns().window().is_some() {
-            self.rescale();
+        if parent.in_window() {
+            self.rescale_leaves();
         }
     }
 
-    /// Makes this cell leaf a child view of its row, in its place among its
-    /// siblings (#2066); for a view in a cell leaf, that cell.
+    /// Makes this box leaf a child view of its parent, in its place among its
+    /// siblings (#2066); for a view nested inside a box leaf, materializes the
+    /// enclosing box first. When the parent holds non-Cell box leaves, all of
+    /// its leaves materialize together so z-order with the new view stays exact.
     fn materialize_cell(&self) {
-        // The cell itself, when this is a view in one: a view in its box
+        // The box itself, when this is a view in one: a view in its box
         // cannot be a child view of a view in no hierarchy.
         if let Some(p) = self
             .parent_view()
@@ -4262,6 +4365,10 @@ impl NshView {
         let Some(parent) = self.parent_view() else {
             return;
         };
+        if !parent.only_cell_leaves() {
+            parent.materialize_leaves();
+            return;
+        }
         let at = parent.ivars().leaf_kids.borrow().as_deref().and_then(|lc| {
             lc.kids_order
                 .iter()
@@ -4286,13 +4393,37 @@ impl NshView {
             && self.only_cell_leaves()
     }
 
-    /// Whether its leaves (if any) are all cells (#2066).
+    /// Whether its leaves (if any) are all `Cell`-role boxes (#2066), which
+    /// do not overlap sibling views in a table row.
     fn only_cell_leaves(&self) -> bool {
         self.ivars().leaf_kids.borrow().as_deref().is_none_or(|lc| {
-            lc.leaves
-                .iter()
-                .all(|l| l.ivars().cell_box.borrow().is_some() || l.ivars().leaf_of.get() == 0)
+            lc.leaves.iter().all(|l| {
+                l.ivars().leaf_of.get() == 0
+                    || (l.ivars().cell_box.borrow().is_some() && NshView(l.clone()).is_table_cell())
+            })
         })
+    }
+
+    /// Whether this view has the `Cell` accessibility role (now or pending in
+    /// the current batch via [`CELL_IDS`]).
+    fn is_table_cell(&self) -> bool {
+        let role = self.state().props().accessibility.role;
+        role == nsh_core::AccessibilityRole::Cell
+            || (role == nsh_core::AccessibilityRole::default()
+                && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())))
+    }
+
+    /// Whether this view (or its nearest non-leaf ancestor) is attached to a
+    /// window.
+    fn in_window(&self) -> bool {
+        let mut at = self.clone();
+        while at.is_leaf_layer() {
+            let Some(parent) = at.parent_view() else {
+                return false;
+            };
+            at = parent;
+        }
+        at.ns().window().is_some()
     }
 
     /// Whether it is a leaf with a box ([`Ivars::cell_box`]).
@@ -4478,10 +4609,11 @@ impl NshView {
             return;
         }
         let in_cell = parent.is_cell_leaf();
-        if !in_cell && !parent.takes_cell_leaves() {
+        let plain_parent = in_cell || parent.takes_leaves();
+        if !plain_parent && !parent.takes_cell_leaves() {
             return;
         }
-        if !self.box_style_ok(!in_cell) {
+        if !self.box_style_ok(!plain_parent) {
             return;
         }
         let subviews = self.container().subviews();
@@ -4513,21 +4645,22 @@ impl NshView {
             return false;
         }
         let s = self.state();
-        if need_cell {
-            let role = s.props().accessibility.role;
-            let cell = role == nsh_core::AccessibilityRole::Cell
-                || (role == nsh_core::AccessibilityRole::default()
-                    && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())));
-            if !cell {
-                return false;
-            }
+        if need_cell && !self.is_table_cell() {
+            return false;
         }
-        // Accessibility and `testID` only: its own view answers for it.
-        let props_ok = s.props.is_none() || *s.props() == *ViewState::default_props() || {
-            let mut props = s.props().clone();
-            props.accessibility = Default::default();
-            props.test_id = None;
-            props == *ViewState::default_props()
+        // Table cells (`role(Cell)`) only carry accessibility and `testID`;
+        // non-Cell plain decorative/layout views require default props so
+        // semantic roles, `accessibilityControls`, and `testID` targets stay
+        // in the `NSView` hierarchy.
+        let props_ok = if self.is_table_cell() {
+            s.props.is_none() || *s.props() == *ViewState::default_props() || {
+                let mut props = s.props().clone();
+                props.accessibility = Default::default();
+                props.test_id = None;
+                props == *ViewState::default_props()
+            }
+        } else {
+            s.props.is_none() || *s.props() == *ViewState::default_props()
         };
         props_ok
             && crate::decor::boxable(&s)
@@ -4569,7 +4702,11 @@ impl NshView {
     /// own ([`crate::popup`]) the window the panel belongs to, which keeps
     /// the keyboard.
     pub(crate) fn key_window(&self) -> Option<Retained<objc2_app_kit::NSWindow>> {
-        self.ns().window().map(crate::popup::key_window)
+        let mut at = self.clone();
+        while at.is_leaf_layer() {
+            at = at.parent_view()?;
+        }
+        at.ns().window().map(crate::popup::key_window)
     }
 
     /// Whether it is `ancestor` or in its subtree: `isDescendantOf:`, which
@@ -4713,6 +4850,7 @@ impl NshView {
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
             self.adjust_waiting(leaf.ivars().waiting.get(), false);
+            leaf.ensure_backed();
             leaf.unleaf_content_layer();
             leaf.insert_view(self, None);
         }
@@ -4721,11 +4859,28 @@ impl NshView {
     /// Makes it (and its sibling leaves) views again once something needs
     /// it to be one: a listener, props or tracked states.
     pub(crate) fn settle_leaf(&self) {
-        if self.is_leaf_layer()
-            && !self.leaf_eligible()
-            && let Some(parent) = self.parent_view()
-        {
-            // A cell, or a view in one, becomes a view alone (#2066).
+        if !self.is_leaf_layer() {
+            return;
+        }
+        let Some(parent) = self.parent_view() else {
+            return;
+        };
+        let ok = match self.kind() {
+            ViewKind::Text => self.leaf_eligible(),
+            ViewKind::View => {
+                let mixed = !parent.is_cell_leaf()
+                    && parent
+                        .container()
+                        .subviews()
+                        .iter()
+                        .any(|v| NshView::from_ns(&v).is_some());
+                self.box_ok(mixed)
+            }
+            _ => false,
+        };
+        if !ok {
+            // A cell, or a view in one, becomes a view alone (or with sibling
+            // non-Cell leaves when the parent is not cell-only, #2066).
             if self.kind() == ViewKind::View {
                 return self.materialize_cell();
             }
@@ -5182,6 +5337,17 @@ pub(crate) fn backing_scale_of(view: &NSView) -> CGFloat {
     }
 }
 
+/// The Edit menu's history command an action is (`undo:`, `redo:`).
+fn history_role(action: Sel) -> Option<MenuRole> {
+    if action == sel!(undo:) {
+        Some(MenuRole::Undo)
+    } else if action == sel!(redo:) {
+        Some(MenuRole::Redo)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5310,5 +5476,34 @@ mod tests {
         state.style_box_mut().hidden = true;
         assert!(state.style.is_some());
         assert!(state.style().hidden);
+    }
+
+    #[test]
+    fn materializing_unbacked_text_leaf_reattaches_its_content_layer() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let parent = NshView::new(mtm, 1, ViewKind::View);
+        let text = NshView::mounted(mtm, 2, ViewKind::Text);
+        assert!(!text.ivars().backed.get(), "mounted text starts unbacked");
+        text.insert_before(&parent, None);
+        assert!(text.is_leaf_layer());
+        let content_layer = text
+            .ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.clone())
+            .expect("leaf text has a content layer");
+        assert!(content_layer.superlayer().is_some());
+
+        parent.materialize_leaves();
+        assert!(!text.is_leaf_layer());
+        assert!(text.ivars().backed.get());
+        assert_eq!(
+            content_layer.superlayer().as_deref(),
+            text.ns().layer().as_deref(),
+            "content layer must reattach to the text view's backing layer"
+        );
     }
 }

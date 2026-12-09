@@ -678,9 +678,11 @@ pub enum MenuRole {
     ShowAll,
     /// Quits the app.
     Quit,
-    /// Undo in the focused text field.
+    /// Undo in the focused text field, or what the focused view binds to
+    /// the key (`mod+z`; an editor's or an app canvas's own history).
     Undo,
-    /// Redo in the focused text field.
+    /// Redo in the focused text field, or what the focused view binds to
+    /// the key (`mod+shift+z` on macOS).
     Redo,
     /// Cut the focused text field's selection.
     Cut,

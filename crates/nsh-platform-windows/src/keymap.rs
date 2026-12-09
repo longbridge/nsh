@@ -146,7 +146,7 @@ fn typed(
 }
 
 /// `VK_PROCESSKEY`: a key the input method took.
-const VK_PROCESSKEY: u16 = 0xE5;
+pub(crate) const VK_PROCESSKEY: u16 = 0xE5;
 
 /// The text of a `WM_CHAR`'s UTF-16 unit: none for a control character
 /// (Ctrl+A's 0x01, Return) or half of a surrogate pair (a character
