@@ -2471,6 +2471,18 @@ bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp6
 brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
 examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
 
+## Plot data updates
+
+A data update records each mark's canvas once, in the pass that reads the new rows; with `motion.update` once more
+when the domain's move ends. `a_data_update_records_each_mark_once` (`crates/nsh-base/tests/base/plot.rs`) holds
+that for a grid, an area and a line over rows that grow by one and move the y domain on each update. Before, each
+canvas recorded twice per update, four times with `motion.update`.
+
+`cargo test --release -p nsh-base --test base bench_plot_update -- --ignored --nocapture` times the update turn
+(the press that swaps the rows, the commits and the layout events after it) of the same plot over 10,000 rows with
+a y axis, 100 updates, Mac mini (Apple Silicon): median 1.105 → 0.713 ms, 6 → 3 drawings per update; with
+`motion.update` 1.081 → 0.617 ms, 6.03 → 3 drawings. Mount items per update: 60.6 → 60.6, 76.9 → 76.1.
+
 ## Cross-platform baseline sampler (`bench.py`)
 
 `examples/gallery/tools/bench.py` measures fresh processes from outside, in one versioned format (`nsh-bench/1`,
