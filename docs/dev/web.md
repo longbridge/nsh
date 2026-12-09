@@ -183,10 +183,11 @@ The standard module `zlib` links zstd's C library, so the build needs a clang th
 
 The crate's unit tests (what the runtime encodes for the page) build for `wasm32-wasip1` and run under Node's WASI,
 which `.github/ci/wasi-test.mjs` sets up as cargo's runner (with `CC_wasm32_wasip1` and `AR_wasm32_wasip1` as above
-on macOS):
+on macOS; on Linux, `CFLAGS_wasm32_wasip1=-nostdlibinc` keeps the host's libc headers out). `--nocapture` shows a
+failed assertion's message, which a panic's abort would otherwise lose:
 
 ```sh
-CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib
+CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
 ```
 
 ## The CLI's web target

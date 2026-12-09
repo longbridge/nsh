@@ -2206,6 +2206,29 @@ mod tests {
         assert!(css.contains("transition-property:filter;"), "{css}");
     }
 
+    #[test]
+    fn filters_are_spaced_apart() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "filter",
+                nsh_core::StyleValue::Str("grayscale(0.5) blur(2px)"),
+            )
+            .unwrap();
+        style
+            .set(
+                "backdropFilter",
+                nsh_core::StyleValue::Str("blur(8px) saturate(1.5)"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("filter:grayscale(0.5) blur(2px);"), "{css}");
+        assert!(
+            css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
+            "{css}"
+        );
+    }
+
     fn commands(id: u32, command: DesktopCommand) -> String {
         let mut out = Out::new();
         encode_command(&mut out, id, &Command::Desktop(Box::new(command)));
