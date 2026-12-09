@@ -28,9 +28,9 @@
 //!   System Settings (`AppleActionOnDoubleClick`: zoom, minimize or
 //!   nothing). A single click without dragging reaches the app on release,
 //!   so overlays can close. This works with the system's title bar too.
-//!   The window server ignores that drag for a non-activating panel while
-//!   its app is inactive, so such a panel follows the pointer itself, its
-//!   top kept below the menu bar as the window server keeps a window's.
+//!   The window server ignores that drag for a non-activating panel, so
+//!   such a panel follows the pointer itself, its top kept below the menu
+//!   bar as the window server keeps a window's.
 //! - **Menus** are `NSMenu`s: the application menu is the app's main menu
 //!   (its first submenu is the app menu, which AppKit titles with the app's
 //!   name), context menus pop up in the root view. Items with a role use
@@ -1272,15 +1272,16 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// first drag past the slop.
 ///
 /// AppKit's `performWindowDragWithEvent:` moves the window as its title bar
-/// does (snapping, Spaces, kept below the menu bar), except a non-activating
-/// panel's while the app is inactive: the window server ignores it there,
-/// and the panel would not move at all (#4476). That one case follows the
-/// pointer itself ([`PanelDrag`]) from the drags AppKit keeps delivering to the
-/// pressed window, with no tracking loop of its own, so timers, redraws and
-/// the release still reach the app.
+/// does (snapping, Spaces, kept below the menu bar), except for a
+/// non-activating panel: the window server ignores drags started from a
+/// `LeftMouseDragged` event on a `NonactivatingPanel` whether the app is
+/// active or not, and the panel would not move at all (#4476). Movable
+/// non-activating panels therefore follow the pointer themselves
+/// ([`PanelDrag`]) from the drags AppKit keeps delivering to the pressed
+/// window, with no tracking loop of its own, so timers, redraws and the
+/// release still reach the app.
 pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
-    let active = NSApplication::sharedApplication(surface.mtm).isActive();
-    if !follows_pointer_itself(window.styleMask(), active) {
+    if !follows_pointer_itself(window.styleMask()) {
         window.performWindowDragWithEvent(event);
         return;
     }
@@ -1296,13 +1297,12 @@ pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent)
 }
 
 /// Whether a window with `style` is moved by [`PanelDrag`] rather than by the
-/// window server, when the app is `active` or not.
-fn follows_pointer_itself(style: NSWindowStyleMask, active: bool) -> bool {
-    !active && style.contains(NSWindowStyleMask::NonactivatingPanel)
+/// window server.
+fn follows_pointer_itself(style: NSWindowStyleMask) -> bool {
+    style.contains(NSWindowStyleMask::NonactivatingPanel)
 }
 
-/// A non-activating panel being dragged while its app is inactive
-/// ([`drag_window`]).
+/// A non-activating panel being dragged ([`drag_window`]).
 pub(crate) struct PanelDrag {
     window: Retained<NSWindow>,
     /// The window's origin and the pointer (screen coordinates) when it
@@ -2291,18 +2291,19 @@ mod tests {
     }
 
     #[test]
-    fn only_an_inactive_apps_nonactivating_panel_follows_the_pointer_itself() {
+    fn only_nonactivating_panels_follow_the_pointer_itself() {
         let panel = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-        assert!(follows_pointer_itself(panel, false));
-        assert!(!follows_pointer_itself(panel, true));
-        let utility = NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel;
-        assert!(follows_pointer_itself(utility, false));
-        let titled = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
-        assert!(!follows_pointer_itself(titled, false));
-        assert!(!follows_pointer_itself(
-            NSWindowStyleMask::Borderless,
-            false
+        assert!(follows_pointer_itself(panel));
+        let utility_panel =
+            NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel;
+        assert!(follows_pointer_itself(utility_panel));
+        assert!(follows_pointer_itself(
+            NSWindowStyleMask::NonactivatingPanel
         ));
+        let titled = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
+        assert!(!follows_pointer_itself(titled));
+        assert!(!follows_pointer_itself(NSWindowStyleMask::Borderless));
+        assert!(!follows_pointer_itself(NSWindowStyleMask::UtilityWindow));
     }
 
     #[test]

@@ -132,8 +132,8 @@ pub(crate) struct WindowPress {
 pub(crate) struct Input {
     /// A press on a draggable background, waiting to be a click or a drag.
     window_press: RefCell<Option<WindowPress>>,
-    /// A non-activating panel following the pointer while its app is
-    /// inactive ([`crate::chrome::drag_window`]), until the release.
+    /// A non-activating panel following the pointer
+    /// ([`crate::chrome::drag_window`]), until the release.
     pub(crate) panel_drag: RefCell<Option<crate::chrome::PanelDrag>>,
     /// The root view of the window the event being handled happened in: a
     /// window of the app's own (`Window.open`, [`crate::window`]), or
