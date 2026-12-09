@@ -5,6 +5,8 @@
 //! where the field shows; back at rest it goes home. Every move between
 //! hosts keeps the edit, its selection and typing, and sends no blur or
 //! focus; a scroll while the field is focused moves it with the content.
+//! An input method's composition keeps the pad on its host, with that
+//! host's clips, until it ends.
 
 use std::{
     cell::RefCell,
@@ -16,7 +18,7 @@ use nsh_base::input;
 use nsh_core::{geometry::px, prelude::*};
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+    objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
         NSEventType, NSTextField, NSView, NSWindow, NSWindowStyleMask,
@@ -70,6 +72,10 @@ fn Page() -> impl IntoElement {
                         .w(px(220.0))
                         .h(px(40.0))
                         .bind_translate_x(&shake)
+                        // A rounded clip between the input and the lifted
+                        // pad's host: a lifted pad carries it as its mask.
+                        .overflow_hidden()
+                        .rounded(px(6.0))
                         .test_id("shaking")
                         .child(
                             input()
@@ -364,6 +370,80 @@ pub(super) fn run() {
     if field.stringValue().to_string() != "Hello there!" {
         fail(format!(
             "typing after the scroll gave {:?}",
+            field.stringValue().to_string()
+        ));
+    }
+
+    // An input method's composition keeps the pad where it is, and with it
+    // the clips of the host it is on: a mask made for the other host's
+    // space would cut the marked text off or let it overflow the clip.
+    let masked = || pad().layer().and_then(|l| l.mask()).is_some();
+    let compose = |text: &str| {
+        let responder = window.firstResponder().expect("a first responder");
+        let marked = NSString::from_str(text);
+        // SAFETY: NSTextInputClient's method, on the field editor, on the
+        // main thread, as an input method calls it.
+        let _: () = unsafe {
+            msg_send![
+                &*responder,
+                setMarkedText: &*marked,
+                selectedRange: NSRange::new(marked.length(), 0),
+                replacementRange: NSRange::new(isize::MAX as usize, 0)
+            ]
+        };
+    };
+    let commit = || {
+        let responder = window.firstResponder().expect("a first responder");
+        // SAFETY: NSTextInputClient's method, as a return during a
+        // composition sends it.
+        let _: () = unsafe { msg_send![&*responder, unmarkText] };
+    };
+    if masked() {
+        fail("at home the pad carries a mask of its own".into());
+    }
+    // A shake that starts while composing: the pad stays home, unmasked.
+    compose("拼");
+    STEP.store(1, Ordering::SeqCst);
+    pump(150);
+    if !home() {
+        fail("a shake during a composition moved the pad".into());
+    }
+    if masked() {
+        fail("a shake during a composition gave the home pad the lifted clips".into());
+    }
+    STEP.store(2, Ordering::SeqCst);
+    pump(100);
+    commit();
+    pump(50);
+    // A shake that ends while composing: the pad stays lifted, masked.
+    STEP.store(1, Ordering::SeqCst);
+    until("the lift after the composition", || !home());
+    pump(50);
+    if !masked() {
+        fail("the lifted pad does not carry the shaking view's clip".into());
+    }
+    compose("音");
+    STEP.store(2, Ordering::SeqCst);
+    pump(150);
+    if home() {
+        fail("the end of a shake during a composition moved the pad".into());
+    }
+    if !masked() {
+        fail("the end of a shake during a composition took the lifted pad's clip off".into());
+    }
+    // Once it is committed, the pad goes home and drops the mask.
+    commit();
+    until("the way home after the composition", home);
+    pump(50);
+    if masked() {
+        fail("home after the composition, the pad kept the lifted clips".into());
+    }
+    if field.currentEditor().is_none() {
+        fail("the compositions ended the edit".into());
+    }
+    if field.stringValue().to_string() != "Hello there!拼音" {
+        fail(format!(
+            "the compositions gave {:?}",
             field.stringValue().to_string()
         ));
     }
