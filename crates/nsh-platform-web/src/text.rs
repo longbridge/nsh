@@ -24,7 +24,7 @@ use nsh_core::{
     AttributedText, Bounds, EllipsizeMode, Point, Points, ResolvedTextStyle, Size, TextAlign,
     TextEngine, TextLayout, TextLine, TextPosition, text_edit::next_cluster,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) use self::css::{css_font, font_variant_numeric};
 use self::{
@@ -42,18 +42,69 @@ mod wrap;
 /// The placeholder character of an inline attachment.
 const OBJECT: char = '\u{fffc}';
 
-/// What a measured width is keyed by: font, numeric variant, explicit features, text.
-type WidthKey = (
-    Arc<str>,
-    Option<Arc<str>>,
-    nsh_core::FontFeatureSettings,
-    String,
-);
+/// What a style's width cache is keyed by: font, numeric variant, explicit features.
+type StyleKey = (Arc<str>, Option<Arc<str>>, nsh_core::FontFeatureSettings);
+
+/// Maximum cached token widths across all styles before the table resets.
+const MAX_CACHED_WIDTHS: usize = 20_000;
+
+/// Two-level width cache: grouped by style so token lookups hash and borrow
+/// `&str` directly without cloning fonts or allocating strings on cache hits.
+#[derive(Default)]
+struct WidthCache {
+    by_style: FxHashMap<StyleKey, FxHashMap<Box<str>, f32>>,
+    entries: usize,
+}
+
+impl WidthCache {
+    fn clear(&mut self) {
+        self.by_style.clear();
+        self.entries = 0;
+    }
+
+    fn insert(&mut self, key: StyleKey, text: Box<str>, width: f32) {
+        let map = self.by_style.entry(key).or_default();
+        if map.insert(text, width).is_none() {
+            self.entries += 1;
+        }
+    }
+}
+
+fn measure_one(
+    font: &str,
+    numeric: Option<&str>,
+    features: nsh_core::FontFeatureSettings,
+    text: &str,
+) -> f32 {
+    if numeric.is_some() || features != Default::default() {
+        ffi::measure_numeric_text(font, numeric.unwrap_or("normal"), features.css(), text)
+    } else {
+        ffi::measure_text(font, text)
+    }
+}
+
+#[inline]
+fn with_letter_spacing(run: &RunStyle, text: &str, advance: f32) -> f32 {
+    if text.is_empty() || run.style.letter_spacing.0 == 0.0 {
+        advance
+    } else {
+        advance + run.style.letter_spacing.0 * cluster_count(text) as f32
+    }
+}
+
+#[inline]
+fn style_key(run: &RunStyle) -> StyleKey {
+    (
+        run.font.clone(),
+        run.numeric.clone(),
+        run.style.font_feature_settings,
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct WebTextEngine {
-    /// Width of `(font, numeric variant, explicit features, text)`.
-    widths: RefCell<FxHashMap<WidthKey, f32>>,
+    /// Width of `(font, numeric variant, explicit features)` -> `text`.
+    widths: RefCell<WidthCache>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
     /// The x height of a font (attachments in the middle of a line).
@@ -116,26 +167,23 @@ impl WebTextEngine {
         features: nsh_core::FontFeatureSettings,
         text: &str,
     ) -> f32 {
-        let key = (font.clone(), numeric.cloned(), features, text.to_owned());
-        if let Some(&w) = self.widths.borrow().get(&key) {
+        let style_key = (font.clone(), numeric.cloned(), features);
+        if let Some(&w) = self
+            .widths
+            .borrow()
+            .by_style
+            .get(&style_key)
+            .and_then(|m| m.get(text))
+        {
             return w;
         }
-        let w = if numeric.is_some() || features != Default::default() {
-            ffi::measure_numeric_text(
-                font,
-                numeric.map_or("normal", |n| n.as_ref()),
-                features.css(),
-                text,
-            )
-        } else {
-            ffi::measure_text(font, text)
-        };
+        let w = measure_one(font, numeric.map(Arc::as_ref), features, text);
         let mut widths = self.widths.borrow_mut();
         // Bounded: a long-running app measures many distinct strings.
-        if widths.len() > 20_000 {
+        if widths.entries > MAX_CACHED_WIDTHS {
             widths.clear();
         }
-        widths.insert(key, w);
+        widths.insert(style_key, Box::from(text), w);
         w
     }
 
@@ -146,10 +194,197 @@ impl WebTextEngine {
             run.style.font_feature_settings,
             text,
         );
-        if text.is_empty() || run.style.letter_spacing.0 == 0.0 {
-            advance
+        with_letter_spacing(run, text, advance)
+    }
+
+    /// Measures all `AtomKind::Text` / `AtomKind::Space` entries in `atoms`
+    /// (or only `indices` when `Some`), batching every uncached token
+    /// (including characters and adjacent pairs of figures) into a single
+    /// browser layout pass.
+    fn measure_atoms_subset(
+        &self,
+        styles: &[RunStyle],
+        atoms: &mut [Atom],
+        indices: Option<&[usize]>,
+    ) {
+        let count = indices.map_or(atoms.len(), <[usize]>::len);
+        if count == 0 {
+            return;
+        }
+        // Evict before scanning so every entry resolved or inserted during this
+        // call stays in the cache through the fill pass below.
+        {
+            let mut cache = self.widths.borrow_mut();
+            if cache.entries > MAX_CACHED_WIDTHS {
+                cache.clear();
+            }
+        }
+
+        // Deduplicate span styles by `(font, numeric, features)` so multiple
+        // spans with identical font metrics share cache lookups and batch tokens.
+        let mut unique_keys: Vec<StyleKey> = Vec::new();
+        let mut style_to_canon: Vec<Option<usize>> = vec![None; styles.len()];
+        let mut pending: Vec<(usize, Box<str>)> = Vec::new();
+        let mut pending_seen: FxHashSet<(usize, Box<str>)> = FxHashSet::default();
+        let mut unresolved: Vec<usize> = Vec::new();
+
+        {
+            let cache = self.widths.borrow();
+            let mut cached_maps: Vec<Option<&FxHashMap<Box<str>, f32>>> = Vec::new();
+
+            let mut visit = |idx: usize, atom: &mut Atom| {
+                if !matches!(atom.kind, AtomKind::Text | AtomKind::Space) || atom.text.is_empty() {
+                    return;
+                }
+                let style_i = atom.style as usize;
+                let Some(run) = styles.get(style_i) else {
+                    return;
+                };
+                let canon_i = *style_to_canon[style_i].get_or_insert_with(|| {
+                    let key = style_key(run);
+                    if let Some(pos) = unique_keys.iter().position(|k| k == &key) {
+                        pos
+                    } else {
+                        let pos = unique_keys.len();
+                        cached_maps.push(cache.by_style.get(&key));
+                        unique_keys.push(key);
+                        pos
+                    }
+                });
+                let style_map = cached_maps[canon_i];
+                let text: &str = &atom.text;
+                let is_figure = run.style.font_feature_settings == Default::default()
+                    && text.chars().nth(1).is_some()
+                    && measured_by_char(text);
+                if is_figure {
+                    let mut all_cached = true;
+                    let mut prev_start: Option<usize> = None;
+                    for (i, c) in text.char_indices() {
+                        let end = i + c.len_utf8();
+                        let ch = &text[i..end];
+                        if style_map.and_then(|m| m.get(ch)).is_none() {
+                            all_cached = false;
+                            let owned: Box<str> = Box::from(ch);
+                            if pending_seen.insert((canon_i, owned.clone())) {
+                                pending.push((canon_i, owned));
+                            }
+                        }
+                        if let Some(start) = prev_start {
+                            let pair = &text[start..end];
+                            if style_map.and_then(|m| m.get(pair)).is_none() {
+                                all_cached = false;
+                                let owned: Box<str> = Box::from(pair);
+                                if pending_seen.insert((canon_i, owned.clone())) {
+                                    pending.push((canon_i, owned));
+                                }
+                            }
+                        }
+                        prev_start = Some(i);
+                    }
+                    if all_cached {
+                        let map = style_map.expect("all figure parts cached");
+                        let advance = figure_width(text, |part| map[part]);
+                        atom.width = with_letter_spacing(run, text, advance);
+                    } else {
+                        unresolved.push(idx);
+                    }
+                } else if let Some(&advance) = style_map.and_then(|m| m.get(text)) {
+                    atom.width = with_letter_spacing(run, text, advance);
+                } else {
+                    let owned: Box<str> = Box::from(text);
+                    if pending_seen.insert((canon_i, owned.clone())) {
+                        pending.push((canon_i, owned));
+                    }
+                    unresolved.push(idx);
+                }
+            };
+
+            match indices {
+                Some(indices) => {
+                    for &idx in indices {
+                        visit(idx, &mut atoms[idx]);
+                    }
+                }
+                None => {
+                    for (idx, atom) in atoms.iter_mut().enumerate() {
+                        visit(idx, atom);
+                    }
+                }
+            }
+        }
+
+        if pending.is_empty() {
+            return;
+        }
+        drop(pending_seen);
+
+        if pending.len() == 1 {
+            let (canon_i, text) = pending.pop().unwrap();
+            let (font, numeric, features) = &unique_keys[canon_i];
+            let w = measure_one(font, numeric.as_deref(), *features, &text);
+            self.widths
+                .borrow_mut()
+                .insert(unique_keys[canon_i].clone(), text, w);
         } else {
-            advance + run.style.letter_spacing.0 * cluster_count(text) as f32
+            let mut batch_style_map: Vec<Option<u32>> = vec![None; unique_keys.len()];
+            let mut styles_buf: Vec<u8> = Vec::new();
+            let mut styles_meta: Vec<u32> = Vec::new();
+            let mut texts_buf: Vec<u8> = Vec::new();
+            let mut items_meta: Vec<u32> = Vec::with_capacity(pending.len() * 3);
+
+            for &(canon_i, ref text) in &pending {
+                let batch_style = *batch_style_map[canon_i].get_or_insert_with(|| {
+                    let idx = (styles_meta.len() / 6) as u32;
+                    let (font, numeric, features) = &unique_keys[canon_i];
+                    let push_str = |buf: &mut Vec<u8>, s: &str| -> (u32, u32) {
+                        let off = buf.len() as u32;
+                        buf.extend_from_slice(s.as_bytes());
+                        (off, s.len() as u32)
+                    };
+                    let (fo, fl) = push_str(&mut styles_buf, font);
+                    let (no, nl) =
+                        push_str(&mut styles_buf, numeric.as_deref().unwrap_or("normal"));
+                    let (eo, el) = push_str(&mut styles_buf, features.css());
+                    styles_meta.extend_from_slice(&[fo, fl, no, nl, eo, el]);
+                    idx
+                });
+                let off = texts_buf.len() as u32;
+                texts_buf.extend_from_slice(text.as_bytes());
+                items_meta.extend_from_slice(&[batch_style, off, text.len() as u32]);
+            }
+
+            let mut results = vec![0.0f32; pending.len()];
+            ffi::measure_text_batch(
+                &styles_buf,
+                &styles_meta,
+                &texts_buf,
+                &items_meta,
+                &mut results,
+            );
+
+            let mut cache = self.widths.borrow_mut();
+            for ((canon_i, text), width) in pending.into_iter().zip(results) {
+                cache.insert(unique_keys[canon_i].clone(), text, width);
+            }
+        }
+
+        let cache = self.widths.borrow();
+        for idx in unresolved {
+            let atom = &mut atoms[idx];
+            let style_i = atom.style as usize;
+            let run = &styles[style_i];
+            let canon_i = style_to_canon[style_i].expect("unresolved atom visited");
+            let map = &cache.by_style[&unique_keys[canon_i]];
+            let text: &str = &atom.text;
+            let advance = if run.style.font_feature_settings == Default::default()
+                && text.chars().nth(1).is_some()
+                && measured_by_char(text)
+            {
+                figure_width(text, |part| map[part])
+            } else {
+                map[text]
+            };
+            atom.width = with_letter_spacing(run, text, advance);
         }
     }
 
@@ -797,10 +1032,12 @@ impl WebTextEngine {
         attachments: &FxHashMap<u32, AttachmentBox>,
         range: Range<u32>,
     ) {
+        let first_new = out.len();
+        let empty: Rc<str> = Rc::from("");
         for (index, span) in spans.iter().enumerate() {
-            let Some(run) = styles.get(index) else {
+            if styles.get(index).is_none() {
                 break;
-            };
+            }
             let index = index as u16;
             let start = (span.start.max(range.start)) as usize;
             let end = (span.end.min(range.end) as usize).min(units.len());
@@ -811,10 +1048,10 @@ impl WebTextEngine {
             let mut at = start as u32;
             let mut word_byte: Option<usize> = None;
             let mut word_start = at;
-            let empty: Rc<str> = Rc::from("");
             let push = |atoms: &mut Vec<Atom>, text: &str, kind, start, end| {
                 let (width, text) = match kind {
-                    AtomKind::Text | AtomKind::Space => (self.run_width(run, text), Rc::from(text)),
+                    // Measured in one batch once every atom in `range` is cut.
+                    AtomKind::Text | AtomKind::Space => (0.0, Rc::from(text)),
                     // Its placeholder's room on the line.
                     AtomKind::Attachment(w, ..) => (w, Rc::clone(&empty)),
                     AtomKind::Newline => (0.0, Rc::clone(&empty)),
@@ -904,6 +1141,7 @@ impl WebTextEngine {
                 push(out, &s[wb..], AtomKind::Text, word_start, at);
             }
         }
+        self.measure_atoms_subset(styles, &mut out[first_new..], None);
     }
 
     /// `units` as an edit of a long text prepared recently ([`Recent`]):
@@ -1136,12 +1374,12 @@ impl WebTextEngine {
     ) -> Broken {
         // Words wider than a line are split into characters first.
         let mut atoms: Vec<Atom> = Vec::with_capacity(p.atoms.len());
+        let mut split_indices: Vec<usize> = Vec::new();
         let mut wide = wide.iter().peekable();
         for (i, atom) in p.atoms.iter().enumerate() {
             while wide.next_if(|w| w.end <= i).is_some() {}
             match wide.peek() {
                 Some(w) if w.contains(&i) => {
-                    let run = &p.styles[atom.style as usize];
                     let mut at = atom.start;
                     let mut from = 0;
                     // By cluster: a caret never stands inside one.
@@ -1151,8 +1389,9 @@ impl WebTextEngine {
                             break;
                         };
                         let len = u32::try_from(cluster.encode_utf16().count()).unwrap_or(0);
+                        split_indices.push(atoms.len());
                         atoms.push(Atom {
-                            width: self.run_width(run, cluster),
+                            width: 0.0,
                             text: cluster.into(),
                             style: atom.style,
                             kind: AtomKind::Text,
@@ -1167,6 +1406,7 @@ impl WebTextEngine {
                 _ => atoms.push(atom.clone()),
             }
         }
+        self.measure_atoms_subset(&p.styles, &mut atoms, Some(&split_indices));
         let filled = wrap::fill_from(&atoms, max, p.indent, 0, |_| false);
         let lines = Self::line_boxes(p, &atoms, &filled);
         Broken {

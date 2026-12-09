@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, measureBatch, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, measureBatch, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -9783,4 +9783,25 @@ test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow l
   assert.equal(smallErr.len, encoder.encode(expectedErr).length + 1);
   assert.equal(smallErr.text, null);
   assert.equal(mem.subarray(1024, 1024 + 10).every((b) => b === 0xaa), true);
+});
+
+test("measureBatch falls back to canvas without a document and updates font only on style changes", () => {
+  const fontSets = [];
+  let current = "";
+  const cx = {
+    get font() { return current; },
+    set font(v) { current = v; fontSets.push(v); },
+    measureText(text) { return { width: text.length * (current.startsWith("700") ? 10 : 8) }; },
+  };
+  const styles = [
+    ["400 16px sans-serif", "normal", "normal"],
+    ["700 16px sans-serif", "tabular-nums", "normal"],
+  ];
+  const texts = ["ab", "cde", "123", "45"];
+  const styleIndices = Uint32Array.from([0, 0, 1, 1]);
+  const out = new Float32Array(texts.length);
+  const usedCanvas = measureBatch(cx, styles, texts, styleIndices, out);
+  assert.equal(usedCanvas, true);
+  assert.deepEqual([...out], [16, 24, 30, 20]);
+  assert.deepEqual(fontSets, ["400 16px sans-serif", "700 16px sans-serif"]);
 });
