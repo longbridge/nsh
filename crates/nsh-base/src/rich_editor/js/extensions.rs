@@ -306,12 +306,12 @@ pub(crate) struct RichSearchOptions {
 }
 
 pub(crate) fn search_plugin(options: &RichSearchOptions) -> Plugin {
-    let mut out = SearchOptions::default();
-    out.initial_query = options.initial_query.as_ref().map(RichSearchQuery::query);
-    out.initial_range = options.initial_range.as_ref().map(|r| (r.from, r.to));
-    out.match_class = options.match_class.clone();
-    out.active_match_class = options.active_match_class.clone();
-    search::search(out)
+    search::search(SearchOptions {
+        initial_query: options.initial_query.as_ref().map(RichSearchQuery::query),
+        initial_range: options.initial_range.as_ref().map(|r| (r.from, r.to)),
+        match_class: options.match_class.clone(),
+        active_match_class: options.active_match_class.clone(),
+    })
 }
 
 /// The search plugin's state, as the editor's `getSearchState()` gives it.

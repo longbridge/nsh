@@ -180,7 +180,9 @@ impl SearchQuery {
             return Vec::new();
         };
         let mut found = Vec::new();
-        for_each_run(doc, from, to, &mut |run| run.find(&regex, self, &mut found));
+        for_each_run(doc, from, to, &mut |run| {
+            run.find(&regex, self, from, &mut found)
+        });
         found.retain(|m| m.from >= from && m.to <= to);
         found
     }
@@ -196,17 +198,14 @@ impl SearchQuery {
         self.find_all(doc, to, from).into_iter().next_back()
     }
 
-    /// What replaces `result`: `replace`, with a regular expression's
-    /// groups (`$1`, `$&`, `$$`) expanded.
+    /// What replaces `result`: `replace`, with `$&` (the match), `$1`..`$9`
+    /// (a regular expression's groups) and `$$` expanded.
     pub fn replacement(&self, result: &SearchResult) -> String {
         let replace = if self.literal {
             self.replace.clone()
         } else {
             unquote(&self.replace)
         };
-        if !self.regexp {
-            return replace;
-        }
         expand(&replace, &result.groups)
     }
 }
@@ -249,7 +248,8 @@ fn unquote(text: &str) -> String {
     out
 }
 
-/// `replace` with JS's `$&`, `$1`..`$99` and `$$` expanded from `groups`.
+/// `replace` with `$&`, `$1`..`$9` and `$$` expanded from `groups`
+/// (`prosemirror-search`'s `parseReplacement`: one digit).
 fn expand(replace: &str, groups: &[Option<String>]) -> String {
     let mut out = String::with_capacity(replace.len());
     let bytes = replace.as_bytes();
@@ -267,21 +267,11 @@ fn expand(replace: &str, groups: &[Option<String>]) -> String {
                     i += 2;
                     continue;
                 }
-                b'0'..=b'9' => {
-                    // Two digits when they name a group, else one (JS's
-                    // rule).
-                    let one = (bytes[i + 1] - b'0') as usize;
-                    let two = bytes
-                        .get(i + 2)
-                        .filter(|b| b.is_ascii_digit())
-                        .map(|b| one * 10 + (b - b'0') as usize);
-                    let (n, len) = match two {
-                        Some(n) if n >= 1 && n < groups.len() => (n, 3),
-                        _ => (one, 2),
-                    };
-                    if n >= 1 && n < groups.len() {
+                b'1'..=b'9' => {
+                    let n = (bytes[i + 1] - b'0') as usize;
+                    if n < groups.len() {
                         out.push_str(groups[n].as_deref().unwrap_or(""));
-                        i += len;
+                        i += 2;
                         continue;
                     }
                 }
@@ -325,8 +315,24 @@ impl Run {
         }
     }
 
-    fn find(&self, regex: &Regex, query: &SearchQuery, found: &mut Vec<SearchResult>) {
-        let mut at = 0;
+    /// The byte offset in the text of the first char at or after document
+    /// position `pos`.
+    fn byte_at(&self, pos: usize) -> usize {
+        let mut units = 0;
+        for (i, c) in self.text.char_indices() {
+            if self.position(units) >= pos {
+                return i;
+            }
+            units += c.len_utf16();
+        }
+        self.text.len()
+    }
+
+    /// Its matches starting at or after document position `from`: the scan
+    /// starts there, so a match starting before `from` does not hide one
+    /// overlapping it.
+    fn find(&self, regex: &Regex, query: &SearchQuery, from: usize, found: &mut Vec<SearchResult>) {
+        let mut at = self.byte_at(from);
         // Where the last match ended: an empty match right there is the
         // empty rest of that match, not one of its own.
         let mut last_end = None;
@@ -574,9 +580,16 @@ pub fn get_search_state(state: &EditorState) -> Option<Arc<SearchState>> {
 }
 
 /// The matches the plugin highlights in `state` (`prosemirror-search`
-/// gives their `DecorationSet`), in document order.
+/// gives their `DecorationSet`), in document order; empty matches are not
+/// drawn and not here.
 pub fn get_match_highlights(state: &EditorState) -> Vec<SearchResult> {
-    get_search_state(state).map_or_else(Vec::new, |s| s.matches.clone())
+    get_search_state(state).map_or_else(Vec::new, |s| {
+        s.matches
+            .iter()
+            .filter(|m| m.from < m.to)
+            .cloned()
+            .collect()
+    })
 }
 
 /// Sets the query (and the range it searches) on `tr`.
@@ -624,16 +637,16 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
         let doc = state.doc();
         let found = if forward {
             let start = selection.to().max(from);
-            search
-                .query
-                .find_next(doc, start, to)
-                .or_else(|| wrap.then(|| search.query.find_next(doc, from, start.min(to)))?)
+            search.query.find_next(doc, start, to).or_else(|| {
+                let end = selection.from().clamp(from, to);
+                wrap.then(|| search.query.find_next(doc, from, end))?
+            })
         } else {
             let end = selection.from().min(to);
-            search
-                .query
-                .find_prev(doc, end, from)
-                .or_else(|| wrap.then(|| search.query.find_prev(doc, to, end.max(from)))?)
+            search.query.find_prev(doc, end, from).or_else(|| {
+                let start = selection.to().clamp(from, to);
+                wrap.then(|| search.query.find_prev(doc, to, start))?
+            })
         };
         let Some(found) = found else { return false };
         select(state, &found, dispatch);
@@ -669,25 +682,27 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
             return true;
         };
         let replacement = search.query.replacement(&found);
+        // The next match, found in the document before the replacement (as
+        // `prosemirror-search`) and mapped through it.
+        let after = next
+            .then(|| {
+                let doc = state.doc();
+                search
+                    .query
+                    .find_next(doc, found.to, to)
+                    .or_else(|| wrap.then(|| search.query.find_next(doc, from, found.from))?)
+            })
+            .flatten();
         let mut tr = state.tr();
         tr.insert_text(&replacement, Some(found.from), Some(found.to));
         let end = found.from + utf16_len(&replacement);
-        if next {
-            let to = tr.mapping.map(to, 1);
-            let from = tr.mapping.map(from, -1);
-            let doc = tr.doc().clone();
-            let after = search.query.find_next(&doc, end, to).or_else(|| {
-                wrap.then(|| search.query.find_next(&doc, from, found.from))
-                    .flatten()
-            });
-            match after {
-                Some(m) => tr.set_selection(TextSelection::create(&doc, m.from, Some(m.to))),
-                None => tr.set_selection(TextSelection::create(&doc, end, None)),
-            };
-        } else {
-            let doc = tr.doc().clone();
-            tr.set_selection(TextSelection::create(&doc, found.from, Some(end)));
-        }
+        let (anchor, head) = match after {
+            Some(m) => (tr.mapping.map(m.from, 1), tr.mapping.map(m.to, -1)),
+            // No next match, or `replaceCurrent`: the replacement selected.
+            None => (found.from, end),
+        };
+        let selection = TextSelection::create(tr.doc(), anchor, Some(head));
+        tr.set_selection(selection);
         tr.scroll_into_view();
         dispatch(tr);
         true
@@ -1023,7 +1038,29 @@ mod tests {
         select(&mut s, 5);
         assert!(run(&mut s, &*find_next_no_wrap()));
         assert!(run(&mut s, &*replace_next_no_wrap()));
-        assert_eq!((text(&s), selected(&s)), ("cat dog".into(), (8, 8)));
+        assert_eq!((text(&s), selected(&s)), ("cat dog".into(), (5, 8)));
+    }
+
+    #[test]
+    fn a_lone_selected_match_is_not_found_again() {
+        let mut s = state(&["one two one"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("two"), None);
+        select(&mut s, 1);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (5, 8));
+        assert!(!run(&mut s, &*find_next()));
+        assert!(!run(&mut s, &*find_prev()));
+    }
+
+    #[test]
+    fn the_scan_starts_at_the_cursor() {
+        let mut s = state(&["aaaa"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("aa").replace("<$&>"), None);
+        select(&mut s, 2);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (2, 4));
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!((text(&s), selected(&s)), ("a<aa>a".into(), (2, 6)));
     }
 
     #[test]
