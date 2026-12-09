@@ -1491,10 +1491,12 @@ struct Inherited {
 fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
     let t = style.transition?;
     use crate::effects::{Transition, TransitionProps};
-    t.properties.has(TransitionProps::COLORS).then_some(Transition {
-        properties: TransitionProps(TransitionProps::COLORS),
-        ..t
-    })
+    t.properties
+        .has(TransitionProps::COLORS)
+        .then_some(Transition {
+            properties: TransitionProps(TransitionProps::COLORS),
+            ..t
+        })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's
@@ -12974,6 +12976,29 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// The borders of the screen owning a drawn `header` slot (`HeaderSlot::Header`
+    /// without a native header), so the header sits inside the screen's border box
+    /// just like the screen's body and does not cover its borders.
+    fn drawn_header_border(&self, key: Key) -> crate::Edges<Points> {
+        if self.native_header() {
+            return crate::Edges::default();
+        }
+        let node = &self.nodes[key as usize];
+        if node.kind != Kind::HeaderItem
+            || !node
+                .root
+                .as_ref()
+                .is_some_and(|r| r.slot == HeaderSlot::Header)
+        {
+            return crate::Edges::default();
+        }
+        let parent = node.parent;
+        if parent == NO_KEY {
+            return crate::Edges::default();
+        }
+        self.nodes[parent as usize].view_style.borders.widths
+    }
+
     /// Without a native header: the height of screen `key`'s `header` slot,
     /// laid out first (as wide as the screen), 0 without one.
     fn drawn_header(&mut self, key: Key) -> f32 {
@@ -13041,7 +13066,7 @@ impl<M: TextEngine> Core<M> {
                 (size, header, definite(size))
             }
             // A screen's `header` without a native header: as wide as the
-            // screen, as tall as its content.
+            // screen inside its borders, as tall as its content.
             Kind::HeaderItem if !native_header && root.slot == HeaderSlot::Header => {
                 let Some(mut screen) = self.screen_size(parent) else {
                     return;
@@ -13051,6 +13076,10 @@ impl<M: TextEngine> Core<M> {
                 // kept the hidden stack's former size) and emits its frames.
                 if self.drawn_header_hidden(key) {
                     screen = Size::default();
+                } else {
+                    let border = self.drawn_header_border(key);
+                    screen.width =
+                        Points((screen.width.0 - border.left.0 - border.right.0).max(0.0));
                 }
                 (
                     size_pt(screen.width.0, 0.0),
@@ -13115,7 +13144,13 @@ impl<M: TextEngine> Core<M> {
                 },
             ),
         };
-        let changed = root.laid_out != Some((size, header));
+        let header_border = self.drawn_header_border(key);
+        let origin_changed = kind == Kind::HeaderItem
+            && !native_header
+            && root.slot == HeaderSlot::Header
+            && !self.drawn_header_hidden(key)
+            && node.frame.origin != Point::new(header_border.left, header_border.top);
+        let changed = root.laid_out != Some((size, header)) || origin_changed;
         if !changed && !self.layout.dirty(layout) {
             return;
         }
@@ -13189,6 +13224,9 @@ impl<M: TextEngine> Core<M> {
         self.layout_root(layout, available);
         if kind == Kind::Modal {
             self.fit_window(key, layout);
+        }
+        if origin_changed {
+            self.nodes[key as usize].emitted = None;
         }
         self.emit_frames(key);
         let screen = match kind {
@@ -13941,6 +13979,12 @@ impl<M: TextEngine> Core<M> {
             let offset = Origin::default().to(origin, ratio);
             frame.origin.x.0 += offset.x;
             frame.origin.y.0 += offset.y;
+        } else {
+            let border = self.drawn_header_border(key);
+            if border.left != Points::ZERO || border.top != Points::ZERO {
+                frame.origin.x.0 += border.left.0;
+                frame.origin.y.0 += border.top.0;
+            }
         }
         if self.nodes[key as usize].rare().follow.is_some() {
             // Its frame along the main axis is the element's it follows,
