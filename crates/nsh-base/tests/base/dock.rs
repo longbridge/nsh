@@ -86,11 +86,13 @@ fn layout_text(layout: &DockAreaLayout) -> String {
 /// The layout of `two_groups` with the first group at 300, written as an app
 /// writes one in TSX: no node has an id (a `DockLayout` assigns them).
 fn written_without_ids() -> DockAreaLayout {
-    let tabs = |panels: &[&str]| DockNode::Tabs {
-        id: None,
-        panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
-        active_index: 0,
-    };
+    fn tabs(panels: &[&'static str]) -> DockNode {
+        DockNode::Tabs {
+            id: None,
+            panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+            active_index: 0,
+        }
+    }
     DockAreaLayout::new(DockNode::Split {
         id: None,
         axis: Axis::Horizontal,
