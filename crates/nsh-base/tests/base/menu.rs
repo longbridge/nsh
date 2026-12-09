@@ -2367,3 +2367,57 @@ fn the_web_marks_an_enabled_context_menus_trigger_only() {
         assert_eq!(marks, marked, "{os:?}");
     }
 }
+
+/// The warnings logged while the tests run (no other test here logs).
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        LOGGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+fn warned_of_no_trigger() -> usize {
+    LOGGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|m| m.contains("`ContextMenu` has no `trigger`"))
+        .count()
+}
+
+#[component]
+fn MenuWithoutTrigger() -> impl IntoElement {
+    // The row passed as children: a slip that type checks.
+    view().child(context_menu().child(view().test_id("row").child(text("Row"))))
+}
+
+#[test]
+fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
+    static LOGGER: Capture = Capture;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+    let before = warned_of_no_trigger();
+    let _app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
+    assert_eq!(
+        warned_of_no_trigger(),
+        before,
+        "a menu with a trigger warns"
+    );
+    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
+    assert!(
+        warned_of_no_trigger() > before,
+        "a menu without a trigger is silent"
+    );
+}
