@@ -18025,6 +18025,7 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
             icon: icon(uri),
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let items = || -> Arc<[MenuItem]> {

@@ -1871,6 +1871,13 @@ pub(crate) fn menu(
                 if let Some(checked) = action.checked {
                     ns.setState(if checked { 1 } else { 0 });
                 }
+                // `NSMenuItem.subtitle` is macOS 14.4's; earlier systems
+                // show the label alone.
+                if let Some(subtitle) = &action.subtitle
+                    && ns.respondsToSelector(sel!(setSubtitle:))
+                {
+                    ns.setSubtitle(Some(&NSString::from_str(subtitle)));
+                }
                 set_icon(
                     surface,
                     &ns,
@@ -2182,6 +2189,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         assert_eq!(title(&action, &labels), "コピー");
         assert_eq!(title(&action, &english), "Copy");
