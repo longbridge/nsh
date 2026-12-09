@@ -251,6 +251,9 @@ pub struct Bundle {
     pub code: BundleCode,
     /// Source map (JSON) used to show app source locations in stack traces.
     pub source_map: Option<Arc<str>>,
+    /// Path to a sibling `bundle.js.map` recorded by [`Bundle::read_trusted`]
+    /// and read lazily only if stack trace symbolication needs it.
+    pub(crate) source_map_path: Option<std::path::PathBuf>,
     /// What the code may do.
     pub policy: Policy,
     /// What relative request URLs resolve against (the page's URL on the
@@ -430,6 +433,7 @@ impl Bundle {
         Self {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
+            source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -451,6 +455,7 @@ impl Bundle {
         Self {
             code: BundleCode::Source(code),
             source_map: None,
+            source_map_path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -532,6 +537,7 @@ impl Bundle {
     /// Attaches a source map.
     pub fn with_source_map(mut self, map: impl Into<Arc<str>>) -> Self {
         self.source_map = Some(map.into());
+        self.source_map_path = None;
         self
     }
 
@@ -557,9 +563,10 @@ impl Bundle {
     }
 
     /// Reads a JS source bundle written by `nsh build` (`bundle.js`), plus
-    /// `bundle.js.map`, the app's `capabilities.json`, its id and the
-    /// schemes it claims (`app.json` `"id"` and `"schemes"`) next to it
-    /// if present. Bytecode (`bundle.nshc`) is refused: files can be replaced, and
+    /// `capabilities.json`, its id and the schemes it claims (`app.json` `"id"`
+    /// and `"schemes"`) next to it if present. A sibling `bundle.js.map` is
+    /// recorded by path and read on demand only when stack-trace symbolication
+    /// runs. Bytecode (`bundle.nshc`) is refused: files can be replaced, and
     /// only [`Bundle::read_trusted`] (the app's own resources) or a verified
     /// package may load bytecode.
     pub fn read(path: &std::path::Path) -> io::Result<Bundle> {
@@ -580,16 +587,25 @@ impl Bundle {
     /// inside the app's own signed bundle).
     pub unsafe fn read_trusted(path: &std::path::Path) -> io::Result<Bundle> {
         let bytes = std::fs::read(path)?;
-        let bundle = if path.extension().is_some_and(|e| e == "nshc") {
+        let mut bundle = if path.extension().is_some_and(|e| e == "nshc") {
             // SAFETY: guaranteed by the caller.
             unsafe { Bundle::bytecode(bytes) }
         } else {
             Bundle::source(String::from_utf8(bytes).map_err(io::Error::other)?)
         };
-        let mut bundle = match std::fs::read_to_string(path.with_file_name("bundle.js.map")) {
-            Ok(map) if !map.is_empty() => bundle.with_source_map(map),
-            _ => bundle,
-        };
+        // Defer reading `bundle.js.map` (often several megabytes) until an
+        // exception actually needs stack-trace symbolication.
+        let map_path = path.with_file_name("bundle.js.map");
+        if std::fs::metadata(&map_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let map_path = if map_path.is_absolute() {
+                map_path
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&map_path))
+                    .unwrap_or(map_path)
+            };
+            bundle.source_map_path = Some(map_path);
+        }
         if let Ok(json) = std::fs::read_to_string(path.with_file_name("capabilities.json")) {
             bundle.policy.declared = Some(parse_capabilities(&json).map_err(io::Error::other)?);
         }
@@ -734,6 +750,18 @@ pub fn verify_package(
     let package = trust
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
+    unpack_verified_package(package, assets_root)
+}
+
+/// Writes the assets of `package`, already verified, under `assets_root`
+/// (`<root>/<app id>/<package hash>/`, once per package): the second half
+/// of [`verify_package`], for callers that check the verified header first
+/// (`updates::open`) and so verify once.
+#[cfg(feature = "js-core")]
+pub(crate) fn unpack_verified_package(
+    package: nsh_package::VerifiedPackage,
+    assets_root: &std::path::Path,
+) -> Result<LoadedPackage, String> {
     let bundle = Bundle::from_package(&package)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
     let done = dir.join(".complete");
@@ -1059,8 +1087,8 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                 };
                 match event {
                     Ok(FetchEvent::Head(head)) => {
-                        if matches!(head.status, 301 | 302 | 303 | 307 | 308)
-                            && let Some(location) = updater_header(&head.headers, "location")
+                        if access::is_redirect(head.status)
+                            && let Some(location) = access::header(&head.headers, "location")
                         {
                             if hops == MAX_REDIRECTS {
                                 break Err("too many redirects".to_owned());
@@ -1080,10 +1108,10 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                             redirect_to = Some(next);
                             break Ok(());
                         }
-                        let content_length = updater_header(&head.headers, "content-length")
+                        let content_length = access::header(&head.headers, "content-length")
                             .and_then(|value| value.trim().parse::<u64>().ok());
                         if from > 0 && head.status == 206 {
-                            let valid = updater_header(&head.headers, "content-range")
+                            let valid = access::header(&head.headers, "content-range")
                                 .and_then(parse_content_range)
                                 .filter(|range| {
                                     range.start == from
@@ -1152,13 +1180,8 @@ const UPDATER_STALL_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(60)
 };
 
-/// First value of header `target` (ASCII case-insensitive).
-fn updater_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(target))
-        .map(|(_, value)| value.as_str())
-}
+#[cfg(test)]
+use access::header as updater_header;
 
 /// A parsed RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1445,8 +1468,22 @@ fn trusted_directory(path: Option<std::path::PathBuf>) -> Option<std::path::Path
 
 /// Native hosts choose these anchors before any application JavaScript runs
 /// (the VM's `fs/promises` and the core's media files read under them).
-fn bundle_system_paths(bundle: &Bundle) -> nsh_core::access::TrustedPaths {
-    system_paths(bundle.system_paths.clone(), !bundle.policy.harden)
+fn bundle_system_paths(config: &EngineConfig, bundle: &Bundle) -> nsh_core::access::TrustedPaths {
+    let mut paths = system_paths(bundle.system_paths.clone(), !bundle.policy.harden);
+    paths.cache_dir = app_cache_dir(config);
+    paths
+}
+
+/// The app's cache directory, as [`nsh_core::cache_dir`] reports it, for
+/// `${cacheDir}`; `None` on the web and with disk caching off.
+fn app_cache_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return config.cache.app_dir(config.app.app_id());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = config;
+        None
+    }
 }
 
 /// `paths` with the anchors checked and the home directory filled in; in
@@ -1549,7 +1586,7 @@ fn app_context(config: &EngineConfig) -> EngineContext {
     {
         let mut dirs = nsh_core::element::AppDirs::default();
         dirs.data_dir = data_dir(config);
-        dirs.cache_dir = config.cache.app_dir(config.app.app_id());
+        dirs.cache_dir = app_cache_dir(config);
         config.context.clone().with(dirs)
     }
     #[cfg(target_arch = "wasm32")]
@@ -1646,6 +1683,7 @@ enum Message {
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
     ShaderPipelineRefused(NodeId, u64),
+    ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
@@ -1678,16 +1716,20 @@ enum Message {
     FontsChanged,
     Remount,
     /// An event of a request (by the hop it is for: events of a hop the
-    /// engine left are dropped).
-    Fetch(Requester, u64, FetchEvent),
-    /// Hop `.1` of the request `.2` for a bundled file read it on a
-    /// blocking thread ([`Net::asset`]): its bytes, or why there are none.
+    /// engine left are dropped). Boxed so `FetchEvent::Head(HttpHead)` does
+    /// not inflate every message in the channel.
+    Fetch(Requester, u64, Box<FetchEvent>),
+    /// Hop `hop` of `request` for a bundled file read it on a blocking thread
+    /// ([`Net::asset`]): its bytes, or why there are none. Boxed so
+    /// `HttpRequest` does not inflate every message in the channel.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    AssetRead(Requester, u64, HttpRequest, Result<Vec<u8>, String>),
-    Hot(HotUpdate),
+    AssetRead(Box<AssetRead>),
+    /// Boxed: development-only and larger than common UI messages.
+    Hot(Box<HotUpdate>),
     /// A chunk [`MountSink::load_chunk`] was asked for, or why it could
-    /// not be loaded (its id and the message).
-    Chunk(Result<Chunk, (String, String)>),
+    /// not be loaded (its id and the message). Boxed because chunks load
+    /// rarely and carry `BundleCode` + `source_map`.
+    Chunk(Box<Result<Chunk, (String, String)>>),
     Perf(Option<Arc<perf::PerfMonitor>>),
     /// The embedding app's design tokens.
     Tokens(Option<Box<Tokens>>),
@@ -1716,6 +1758,9 @@ enum Message {
     /// Moves a manual clock forward by this much, then calls back; unless
     /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
     Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
+    /// A test holds the manual clock from now on, or lets it move again,
+    /// then calls back ([`EngineControl::hold_clock`]).
+    HoldClock(bool, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
     /// engine is idle, when the next timer is due and whether it is
     /// reading a bundled file ([`EngineControl::flush_until_due`]).
@@ -1746,6 +1791,14 @@ pub struct HotUpdate {
 /// leftovers continue next frame.
 const MAX_LIST_ROUNDS: usize = 8;
 
+/// Turns in a row that may go on at once after a commit ran out of
+/// [`MAX_LIST_ROUNDS`] with work left ([`State::leftover_turns`]). A chain of
+/// answers that asks again settles within them; work that never settles (a
+/// layout listener whose change moves its own view back and forth) goes on
+/// once a display frame after that, instead of turn after turn at the same
+/// time.
+const MAX_LEFTOVER_TURNS: u32 = 16;
+
 /// The overscan a turn binds: cells until their ops reach this many (about
 /// as many mount items, which the main thread applies in one go) or their
 /// JS takes [`PACED_BIND_TIME`], at least one. A fast scroll asks for a
@@ -1755,6 +1808,13 @@ const MAX_LIST_ROUNDS: usize = 8;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+/// Overscan bind budget on the initial mount before the platform begins
+/// delivering display frames: settles a typical list's initial overscan on
+/// Frame 1 instead of requesting 5-7 extra post-first-present frames, while
+/// staying bounded for heavy rows.
+const STARTUP_PACED_BIND_OPS: usize = 2000;
+/// See [`STARTUP_PACED_BIND_OPS`].
+const STARTUP_PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(12);
 
 /// A move of a manual clock sent to the engine
 /// ([`EngineControl::advance_clock_withdrawable`]), which its sender can
@@ -1935,6 +1995,13 @@ impl EngineControl {
             .send(Message::ShaderPipelineRefused(id, source_revision));
     }
 
+    /// Reports that a fill's or an effect's first frame for its mounted
+    /// [source revision](nsh_core::shader::ShaderLayer::source_revision)
+    /// was drawn ([`shader::ShaderView::take_first_frame`]): `onReady`.
+    pub fn shader_first_frame(&self, id: NodeId, source_revision: u64) {
+        let _ = self.tx.send(Message::ShaderFirstFrame(id, source_revision));
+    }
+
     /// Reports the displays (desktops: on start, in
     /// [`Engine::start_with`]'s setup, so the app reads them as it first
     /// renders, then whenever they change).
@@ -2028,19 +2095,19 @@ impl EngineControl {
     /// Applies a development update in place. When it cannot be applied,
     /// [`MountSink::hot_update_failed`] asks the platform to reload.
     pub fn hot_update(&self, update: HotUpdate) {
-        let _ = self.tx.send(Message::Hot(update));
+        let _ = self.tx.send(Message::Hot(Box::new(update)));
     }
 
     /// Hands over the chunk [`MountSink::load_chunk`] asked for: the
     /// dynamic imports waiting for it continue.
     pub fn chunk_loaded(&self, chunk: Chunk) {
-        let _ = self.tx.send(Message::Chunk(Ok(chunk)));
+        let _ = self.tx.send(Message::Chunk(Box::new(Ok(chunk))));
     }
 
     /// Chunk `id` could not be loaded: the dynamic imports waiting for it
     /// fail with `message` (a later import asks for it again).
     pub fn chunk_failed(&self, id: String, message: String) {
-        let _ = self.tx.send(Message::Chunk(Err((id, message))));
+        let _ = self.tx.send(Message::Chunk(Box::new(Err((id, message)))));
     }
 
     /// A display frame began, after [`MountSink::request_frame`]: runs the
@@ -2075,6 +2142,18 @@ impl EngineControl {
             .tx
             .send(Message::Advance(by, advance.clone(), Box::new(done)));
         advance
+    }
+
+    /// A test holds the engine's manual clock from now on (`clock.pause()`
+    /// on a real platform), or lets it move again. Held, the display's
+    /// frames stop moving the clock ([`Clock::with_frames`]) and a frame the
+    /// app asks for waits for the test's next move of it
+    /// ([`EngineControl::advance_clock`]), which runs the frames on its way,
+    /// as a headless run's paused clock does. Then `done` runs, on the
+    /// engine's thread, once it took the hold. Nothing on the system's clock.
+    #[doc(hidden)]
+    pub fn hold_clock(&self, held: bool, done: impl FnOnce() + Send + 'static) {
+        let _ = self.tx.send(Message::HoldClock(held, Box::new(done)));
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -2227,8 +2306,9 @@ impl Engine {
         F: FnOnce() -> M + Send + 'static,
         S: MountSink,
     {
-        let image_cache = config.cache.open_images(config.app.app_id());
-        let media_files = Arc::new(media_files(&config, &app_access(&config.app)));
+        let resources = LaunchResources::open(&config);
+        let image_cache = resources.image_cache.clone();
+        let media_files = resources.media_files.clone();
         let (tx, rx) = crossbeam_channel::unbounded();
         let modality = Arc::default();
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
@@ -2256,6 +2336,7 @@ impl Engine {
                     engine_stop,
                     engine_quit_listeners,
                     engine_downloads,
+                    resources,
                 )
             })?;
         Ok(Engine {
@@ -2361,6 +2442,7 @@ const QUIT_GRACE: Duration = Duration::from_millis(20);
 const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments, reason = "engine thread launch state")]
 fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     mut config: EngineConfig,
     make_text_engine: F,
@@ -2369,6 +2451,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     stop: Arc<std::sync::atomic::AtomicBool>,
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     downloads: nsh_core::webview::downloads::DownloadCleanup,
+    resources: LaunchResources,
 ) {
     let (tx, rx) = messages;
     raise_thread_priority();
@@ -2377,7 +2460,15 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     let _clock = config.clock.enter();
     let _context = config.context.enter();
     let Some(mut driver) = with_autorelease_pool(|| {
-        Driver::start(config, make_text_engine(), Rc::new(sink), tx, &rx, stop)
+        Driver::start(
+            config,
+            make_text_engine(),
+            Rc::new(sink),
+            tx,
+            &rx,
+            stop,
+            resources,
+        )
     }) else {
         return;
     };
@@ -2505,11 +2596,12 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             downloads: downloads.clone(),
         };
         setup(&control);
+        let resources = LaunchResources::open(&config);
         config.context = app_context(&config);
         let _clock = config.clock.enter();
         let _context = config.context.enter();
         let mut driver = with_autorelease_pool(|| {
-            Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop)
+            Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop, resources)
         })?;
         driver.state.core.set_download_cleanup(downloads);
         Some(LocalEngine {
@@ -2627,10 +2719,15 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // Bounded: messages sent while handling (a task waking another)
         // are handled in the same call, a loop that never settles is not.
+        // A round handles what was queued when it began, then turns: what
+        // comes meanwhile (input that keeps coming, a listener that sends
+        // more) waits for the next round, so it cannot hold off the
+        // timers and the commit.
         for _ in 0..4 {
             with_autorelease_pool(|| {
                 let started = self.driver.state.perf.is_some().then(Instant::now);
-                while let Ok(message) = self.rx.try_recv() {
+                let queued = self.rx.len();
+                for message in self.rx.try_iter().take(queued) {
                     self.driver.handle(message, &self.rx);
                 }
                 self.driver.turn();
@@ -2723,6 +2820,10 @@ struct Driver<M: TextEngine + 'static> {
     /// When the last display frame ran, on a clock that moves with the
     /// display's frames: the next one comes a frame after it.
     last_frame: Option<Instant>,
+    /// A test holds the clock ([`EngineControl::hold_clock`]), and whether
+    /// the display's frames moved it before: held, they do not, and one the
+    /// app asks for waits for the test's next move of it.
+    clock_held: Option<bool>,
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
     _host: host_channel::HostAttachment,
@@ -2738,6 +2839,39 @@ struct Driver<M: TextEngine + 'static> {
     quitting: bool,
 }
 
+/// Resources opened once at engine launch and shared between [`Engine`] (the
+/// platform thread) and [`Driver`] (the engine thread) so startup does not
+/// canonicalize paths or open caches twice.
+struct LaunchResources {
+    access: Arc<Access>,
+    media_files: Arc<nsh_core::access::MediaFiles>,
+    #[cfg(not(target_arch = "wasm32"))]
+    image_cache: Option<nsh_core::image::DiskCache>,
+    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    bundle_paths: Option<nsh_core::access::TrustedPaths>,
+}
+
+impl LaunchResources {
+    fn open(config: &EngineConfig) -> Self {
+        let access = Arc::new(app_access(&config.app));
+        let bundle_paths = match &config.app {
+            App::Js(bundle) => Some(bundle_system_paths(config, bundle)),
+            App::Rust(_) => None,
+        };
+        let media_files = Arc::new(media_files_with(config, &access, bundle_paths.as_ref()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_cache = config.cache.open_images(config.app.app_id());
+        Self {
+            access,
+            media_files,
+            #[cfg(not(target_arch = "wasm32"))]
+            image_cache,
+            #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+            bundle_paths,
+        }
+    }
+}
+
 impl<M: TextEngine + 'static> Driver<M> {
     /// Sets up the core, starts the app and submits its first frame.
     fn start(
@@ -2747,6 +2881,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         tx: Sender<Message>,
         rx: &Receiver<Message>,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        resources: LaunchResources,
     ) -> Option<Self> {
         config.pinned.apply(&mut config.environment);
         drawn_shaders(&mut config.environment, false);
@@ -2760,7 +2895,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
-        let access = Arc::new(app_access(&config.app));
+        let access = resources.access;
         let mut core = Core::new(text_engine.clone(), config.viewport);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
@@ -2802,7 +2937,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         // The roots local media files are read under, as `fs/promises`
         // reads files (where it has a file system: the desktops).
-        let media_files = Arc::new(media_files(&config, &access));
+        let media_files = resources.media_files;
         core.set_media_files(media_files.clone());
         #[cfg(not(target_arch = "wasm32"))]
         core.set_image_context(nsh_core::image::loader::Context {
@@ -2813,7 +2948,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             access: access.clone(),
             media_files,
             // The same cache as the platform's ([`Engine::image_cache`]).
-            disk: config.cache.open_images(config.app.app_id()),
+            disk: resources.image_cache,
             // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
             transport: None,
         });
@@ -2848,11 +2983,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             core.set_main_window(window);
         }
         // WebAssembly has no threads for a runtime: tasks' timers are
-        // `nsh_core::time`'s there, fired by the driver.
+        // `nsh_core::time`'s there, fired by the driver. Defer creating the
+        // shared tokio pool until the first async component task or blocking
+        // call actually runs.
         #[cfg(not(target_arch = "wasm32"))]
-        let runtime = config.runtime.clone().unwrap_or_else(shared_runtime);
-        #[cfg(not(target_arch = "wasm32"))]
-        core.set_task_runtime(runtime.clone());
+        match config.runtime.clone() {
+            Some(runtime) => core.set_task_runtime(runtime),
+            None => core.set_task_runtime_lazy(shared_runtime),
+        }
         // Where the fonts below report a failure that comes after the WOFF
         // decoder they waited for.
         let late_fonts = LateFontErrors::default();
@@ -2959,6 +3097,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             published_content_height: None,
             js_tokens,
             frame_requested: false,
+            leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
@@ -3004,7 +3143,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 hops: 0,
                 assets: config.assets.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
-                runtime,
+                runtime: config.runtime.clone(),
             },
         };
 
@@ -3025,6 +3164,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock: config.clock.clone(),
             context: config.context.clone(),
             last_frame: None,
+            clock_held: None,
             _host: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             trial: trial.clone(),
@@ -3052,7 +3192,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                         asset_base: config.assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
-                        paths: bundle_system_paths(bundle),
+                        paths: resources
+                            .bundle_paths
+                            .unwrap_or_else(|| bundle_system_paths(&config, bundle)),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
                         }),
@@ -3102,7 +3244,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) = message {
+            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
                 moves.push(message);
             } else if !handle(script, state, message) {
                 return None;
@@ -3134,17 +3276,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // A resize that came while the app started is in the first frame:
         // reported as a turn reports it, or a platform waiting for the
         // layout at that size waits until something else wakes the engine.
-        if let Some(size) = state.resized.take() {
-            sink.resized(size);
-        }
-        for (id, size) in state.roots_resized.drain(..) {
-            sink.root_resized(id, size);
-        }
-        state.report_handled(&**sink);
-        state.net.pump(script, &mut state.core);
-        state.load_chunks(script, &**sink);
-        state.request_frame(script, &**sink);
-        driver.check_stopped();
+        driver.after_submit();
         for message in moves {
             if !driver.handle(message, rx) {
                 return None;
@@ -3211,8 +3343,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.state.window_state.settles,
             // A commit that ran out of rounds with work left (an answer
             // whose continuation asked again, #4762) goes on in a turn now:
-            // nothing else may come to run it.
-            (self.state.rounds_left_over() || self.script.as_ref().is_some_and(Script::has_posted))
+            // nothing else may come to run it. Past a few such turns in a
+            // row it waits for a frame (`request_frame`), or the clock
+            // would never move on.
+            (self.state.work_left_over(self.script.as_ref())
+                && self.state.leftover_turns <= MAX_LEFTOVER_TURNS)
                 .then(|| self.clock.now()),
         ]
         .into_iter()
@@ -3227,7 +3362,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::ShaderPipelineRefused(id, revision) => {
+            Message::ShaderPipelineRefused(id, revision)
+            | Message::ShaderFirstFrame(id, revision) => {
+                let ready = matches!(message, Message::ShaderFirstFrame(..));
                 // A preceding handler may have replaced the source in this same
                 // turn. Apply its JS ops and Rust bindings before checking the result.
                 let script = self.script.as_ref();
@@ -3237,10 +3374,19 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !self.quitting {
                     self.state.submit_mount(&*self.sink, batch);
                 }
-                if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
+                let event = if ready {
                     self.state
-                        .events
-                        .push(JsEvent::Event(id, EventKind::Error, payload));
+                        .core
+                        .shader_first_frame(id, revision)
+                        .map(|payload| (EventKind::Ready, payload))
+                } else {
+                    self.state
+                        .core
+                        .shader_pipeline_refused(id, revision)
+                        .map(|payload| (EventKind::Error, payload))
+                };
+                if let Some((kind, payload)) = event {
+                    self.state.events.push(JsEvent::Event(id, kind, payload));
                     self.state.deliver_events(script);
                 }
                 true
@@ -3251,9 +3397,30 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !advance.take() {
                     return true;
                 }
-                let running = self.advance(by, rx, self.clock.moves_with_frames());
+                let running = self.advance(by, rx, self.frames_on_the_way());
                 done();
                 running
+            }
+            Message::HoldClock(held, done) => {
+                // (Nothing holds the system's clock.)
+                if held && self.clock.is_manual() {
+                    // What it goes back to: the first of a run of holds notes it.
+                    self.clock_held
+                        .get_or_insert(self.clock.moves_with_frames());
+                    self.clock.move_with_frames(false);
+                } else if let Some(frames) = self.clock_held.take() {
+                    self.clock.move_with_frames(frames);
+                    // A frame the app asked for while the clock was held
+                    // waited for the test's move ([`Driver::handle`]): the
+                    // platform gave the frame it was asked for meanwhile, and
+                    // asks no more until asked again, so it is, for the frame
+                    // still waiting.
+                    if self.state.frame_requested {
+                        self.sink.request_frame();
+                    }
+                }
+                done();
+                true
             }
             Message::Flush(done) => {
                 let running = self.flush(rx);
@@ -3275,8 +3442,19 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let by = self.next_frame() - self.clock.now();
                 self.advance(by, rx, true)
             }
+            // A test holds the clock: a frame the app asks for waits for the
+            // test's next move of it, which runs it there, as on a headless
+            // run's paused clock.
+            Message::Frame if self.clock_held.is_some() => true,
             message => handle(self.script.as_ref(), &mut self.state, message),
         }
+    }
+
+    /// Whether a move of the clock runs the display's frames on the way
+    /// ([`Driver::advance`]): on a clock that moves with them, or one a test
+    /// holds, whose frames wait for the test's moves.
+    fn frames_on_the_way(&self) -> bool {
+        self.clock.moves_with_frames() || self.clock_held.is_some()
     }
 
     /// Moves a manual clock forward by `by` ([`EngineControl::advance_clock`]):
@@ -3343,14 +3521,19 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// again while that queues more, [`MAX_FLUSH_ROUNDS`] times at most.
     /// False on shutdown.
     fn flush(&mut self, rx: &Receiver<Message>) -> bool {
-        let frames = self.clock.moves_with_frames();
         for _ in 0..MAX_FLUSH_ROUNDS {
             while let Ok(message) = rx.try_recv() {
                 if !self.handle(message, rx) {
                     return false;
                 }
             }
-            // A manual clock stays where it is: what is due now runs.
+            // A manual clock stays where it is: what is due now runs. Whether
+            // its frames move it is read here, once a round, after the
+            // messages above: a hold one of them took holds from now on. A
+            // held clock does not move with the frames — `hold_clock` turned
+            // that off — so none runs meanwhile, and none waits in here: the
+            // frames the app asks for wait for the test's moves.
+            let frames = self.clock.moves_with_frames();
             if !self.advance(std::time::Duration::ZERO, rx, frames) {
                 return false;
             }
@@ -3468,6 +3651,22 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
+        self.after_submit();
+        self.sync_quit_listeners();
+    }
+
+    /// What follows a frame's submission, at the start as after each turn:
+    /// reports the sizes and handled events the commit left to the
+    /// platform, moves requests and chunk loads on, asks for the next
+    /// display frame and notices a stop.
+    fn after_submit(&mut self) {
+        let Driver {
+            state,
+            script,
+            sink,
+            ..
+        } = self;
+        let script = script.as_ref();
         if let Some(size) = state.resized.take() {
             sink.resized(size);
         }
@@ -3479,7 +3678,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
         self.check_stopped();
-        self.sync_quit_listeners();
     }
 
     /// Tells the [`Engine`] whether the app has quit listeners now.
@@ -3692,6 +3890,9 @@ struct State<M: TextEngine> {
     app_locale: Option<nsh_core::platform::Locale>,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
+    /// Commits in a row that ended with work left over
+    /// ([`State::work_left_over`]); 0 once one ends with none.
+    leftover_turns: u32,
     /// This turn handled a display frame: it makes a slice of the paced
     /// remainder (views and overscan binds waiting), other turns leave it.
     frame_turn: bool,
@@ -3769,6 +3970,16 @@ enum Requester {
     Task(u32),
 }
 
+/// Payload of [`Message::AssetRead`], boxed so `HttpRequest` does not inflate
+/// every message sent over the engine's channel.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct AssetRead {
+    who: Requester,
+    hop: u64,
+    request: HttpRequest,
+    read: Result<Vec<u8>, String>,
+}
+
 /// Requests between the app (JS and Rust components' tasks) and the
 /// platform's network stack.
 struct Net {
@@ -3792,10 +4003,10 @@ struct Net {
     /// Where requests of `asset:/` URLs are answered from
     /// ([`EngineConfig::assets`]).
     assets: Option<Arc<dyn Assets>>,
-    /// The runtime whose blocking pool reads them (the components'
-    /// tasks').
+    /// The runtime whose blocking pool reads bundled assets, initialized
+    /// lazily via [`shared_runtime`] when the embedder gave none.
     #[cfg(not(target_arch = "wasm32"))]
-    runtime: tokio::runtime::Handle,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 /// The host's wake-up for what the network reports from outside a pump
@@ -3904,7 +4115,8 @@ impl Net {
         self.tasks = tasks;
         let Some(script) = script else { return };
         script.take_network(&mut self.queue);
-        for (id, op) in std::mem::take(&mut self.queue.ops) {
+        let mut ops = std::mem::take(&mut self.queue.ops);
+        for (id, op) in ops.drain(..) {
             let who = Requester::Js(id);
             match op {
                 FetchOp::Start(request) => {
@@ -3930,6 +4142,8 @@ impl Net {
                 FetchOp::Cancel => self.cancel(who),
             }
         }
+        // Its capacity serves the next pump's ops.
+        self.queue.ops = ops;
     }
 
     /// Aborts `who`'s request.
@@ -3972,13 +4186,13 @@ impl Net {
         let hop = self.hops;
         let Some(network) = &self.network else {
             let failed = FetchEvent::Failed("this host has no network stack".to_owned());
-            let _ = self.tx.send(Message::Fetch(id, hop, failed));
+            let _ = self.tx.send(Message::Fetch(id, hop, Box::new(failed)));
             return;
         };
         let tx = self.tx.clone();
         let notify = self.notify.clone();
         let events: FetchEvents = Box::new(move |event| {
-            let _ = tx.send(Message::Fetch(id, hop, event));
+            let _ = tx.send(Message::Fetch(id, hop, Box::new(event)));
             notify.wake();
         });
         let task = network.fetch(request, events);
@@ -4029,9 +4243,11 @@ impl Net {
             None
         };
         if let Some(refused) = refused {
-            let _ = self
-                .tx
-                .send(Message::Fetch(who, hop, FetchEvent::Failed(refused)));
+            let _ = self.tx.send(Message::Fetch(
+                who,
+                hop,
+                Box::new(FetchEvent::Failed(refused)),
+            ));
             return;
         }
         let Some(assets) = &self.assets else {
@@ -4044,10 +4260,16 @@ impl Net {
             let assets = assets.clone();
             let tx = self.tx.clone();
             let notify = self.notify.clone();
+            let runtime = self.runtime.get_or_insert_with(shared_runtime);
             // The read reports itself; nothing awaits its handle.
-            drop(self.runtime.spawn_blocking(move || {
+            drop(runtime.spawn_blocking(move || {
                 let bytes = assets.read(&file);
-                let _ = tx.send(Message::AssetRead(who, hop, request, bytes));
+                let _ = tx.send(Message::AssetRead(Box::new(AssetRead {
+                    who,
+                    hop,
+                    request,
+                    read: bytes,
+                })));
                 notify.wake();
             }));
         }
@@ -4111,7 +4333,7 @@ impl Net {
             }
         };
         for event in events {
-            let _ = self.tx.send(Message::Fetch(who, hop, event));
+            let _ = self.tx.send(Message::Fetch(who, hop, Box::new(event)));
         }
     }
 
@@ -4307,7 +4529,10 @@ impl<M: TextEngine> State<M> {
             return;
         }
         self.mouse_moved = Some(nsh_core::time::now());
-        for (id, payload) in std::mem::take(&mut self.mouse_moves) {
+        // Drained in place, its capacity kept for the next frame's moves:
+        // only input (`handle`) queues one, never their listeners.
+        let mut moves = std::mem::take(&mut self.mouse_moves);
+        for (id, payload) in moves.drain(..) {
             if self
                 .core
                 .component_event(id, EventKind::MouseMove, &payload)
@@ -4318,6 +4543,7 @@ impl<M: TextEngine> State<M> {
                 script.dispatch_event(id, EventKind::MouseMove, &payload);
             }
         }
+        self.mouse_moves = moves;
     }
 
     /// When a throttled `onScroll` is due.
@@ -4372,7 +4598,10 @@ impl<M: TextEngine> State<M> {
         for id in ids {
             if !sink.load_chunk(&id) {
                 let message = "this host does not load chunks (the app was built split)".to_owned();
-                let _ = self.net.tx.send(Message::Chunk(Err((id, message))));
+                let _ = self
+                    .net
+                    .tx
+                    .send(Message::Chunk(Box::new(Err((id, message)))));
             }
         }
     }
@@ -4386,21 +4615,25 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// Asks the platform for a frame when JS or a component's task waits
-    /// for one.
     /// Whether the last commit stopped at [`MAX_LIST_ROUNDS`] with events
     /// (calls' answers among them) or posts still to run, which the next
     /// round would have run. Posts are the script's; lists' binds left
     /// over wait for a frame.
-    fn rounds_left_over(&self) -> bool {
-        !self.events.is_empty() || self.core.has_due_answers()
+    fn work_left_over(&self, script: Option<&Script>) -> bool {
+        !self.events.is_empty()
+            || self.core.has_due_answers()
+            || script.is_some_and(Script::has_posted)
     }
 
+    /// Asks the platform for a frame when JS or a component's task waits
+    /// for one, or work a commit left over waits for one
+    /// ([`MAX_LEFTOVER_TURNS`]).
     fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
         if !self.frame_requested
             && (script.is_some_and(Script::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
+                || self.work_left_over(script)
                 || (script.is_some()
                     && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
         {
@@ -4512,25 +4745,33 @@ impl<M: TextEngine> State<M> {
     }
 
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
-        let start = Instant::now();
+        // Timed for the performance monitor and the trace only. The paced
+        // binds below keep their own clock: it bounds them.
+        let start = (self.perf.is_some() || self.trace).then(Instant::now);
         let mut merged: Option<MountBatch> = None;
         let mut commits = 0;
         let mut op_count = 0;
         let mut js = std::time::Duration::ZERO;
-        // The overscan bound this turn ([`PACED_BIND_OPS`]).
-        let mut paced = PacedBinds::default();
+        let startup = !self.frames_seen;
+        // The overscan bound this turn ([`PACED_BIND_OPS`], raised on the
+        // initial mount before display frames begin).
+        let mut paced = PacedBinds::for_turn(startup);
         // The views made this turn share one budget (`nsh_core`'s `pace.rs`),
         // and what waits from earlier turns comes once a display frame: the
         // turns between two frames (timers, the main thread's messages)
         // commit only what they change.
-        let frame = std::mem::take(&mut self.frame_turn) || !self.frames_seen;
-        self.core.begin_mount_turn();
+        let frame = std::mem::take(&mut self.frame_turn) || startup;
+        if startup {
+            self.core.begin_startup_mount_turn();
+        } else {
+            self.core.begin_mount_turn();
+        }
         if !frame {
             self.core.hold_paced_mounts();
         }
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
-            let js_start = Instant::now();
+            let js_start = start.is_some().then(Instant::now);
             // Without JS, lists bind nowhere (Rust components' lists bind in
             // the core).
             let binds = self.binds.drain(..);
@@ -4574,7 +4815,9 @@ impl<M: TextEngine> State<M> {
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
-            js += js_start.elapsed();
+            if let Some(js_start) = js_start {
+                js += js_start.elapsed();
+            }
             op_count += self.ops.len();
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
@@ -4640,7 +4883,10 @@ impl<M: TextEngine> State<M> {
                 }
                 None => false,
             };
-            let more_paced = script.is_some() && paced.left() && self.core.has_paced_list_binds();
+            // Only a display frame binds overscan (the loop above), so a
+            // turn between frames does not go round for it.
+            let more_paced =
+                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             // What waited for the app's answer to the events just taken runs
             // in the next round, once JS has handled them, and shows in this
             // batch.
@@ -4658,18 +4904,29 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.leftover_turns = if self.work_left_over(script) {
+            self.leftover_turns.saturating_add(1)
+        } else {
+            0
+        };
         if commits > 1
             && let Some(batch) = &mut merged
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
-        if self.perf.is_some() && (op_count > 0 || merged.is_some()) {
+        if let Some(start) = start
+            && self.perf.is_some()
+            && (op_count > 0 || merged.is_some())
+        {
             let c = &mut self.perf_commit;
             c.layout += start.elapsed().saturating_sub(js);
             c.ops += op_count as u32;
             c.items += merged.as_ref().map_or(0, |b| b.items.len() as u32);
         }
-        if self.trace && (op_count > 0 || merged.is_some()) {
+        if let Some(start) = start
+            && self.trace
+            && (op_count > 0 || merged.is_some())
+        {
             log::info!(
                 target: "nsh::perf",
                 "commit: {op_count} ops, {}µs (list js {}µs), {} mount items, {} nodes",
@@ -4913,6 +5170,20 @@ fn press_outside<M: TextEngine>(
     }
 }
 
+/// Marks a live resize burst when resize messages arrive within
+/// [`RESIZE_BURST_GAP`], skipping offscreen wrapping-text measurement until
+/// the burst ends. A manual clock wakes nothing to end one, and tests want
+/// their layout whole.
+fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
+    if nsh_core::time::manual() {
+        return;
+    }
+    if state.resize_burst_ends.is_some_and(|ends| now < ends) {
+        state.core.set_resizing(true);
+    }
+    state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
+}
+
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
     match message {
@@ -4985,6 +5256,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                     return true;
                 }
             }
+            // A built-in menu yields to the app's around it, to a JS
+            // listener as to a Rust one.
+            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.
@@ -5069,15 +5343,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::Resize(size) => {
-            // The next within a burst's gap: a window being dragged. A manual
-            // clock wakes nothing to end one, and a test wants its layout whole.
-            if !nsh_core::time::manual() {
-                let now = nsh_core::time::now();
-                if state.resize_burst_ends.is_some_and(|ends| now < ends) {
-                    state.core.set_resizing(true);
-                }
-                state.resize_burst_ends = Some(now + RESIZE_BURST_GAP);
-            }
+            note_resize_burst(state, nsh_core::time::now());
             state.core.set_viewport(size);
             state.resized = Some(size);
         }
@@ -5090,7 +5356,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         // Only the startup drain bypasses the driver's refusal handling:
         // before the first mount there is no fill that could be refused.
-        Message::ShaderPipelineRefused(..) => {}
+        Message::ShaderPipelineRefused(..) | Message::ShaderFirstFrame(..) => {}
         Message::ShadersUnavailable => {
             state.shaders_unavailable = true;
             if state.environment.shaders {
@@ -5108,6 +5374,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::RootSize(id, size, insets) => {
+            note_resize_burst(state, nsh_core::time::now());
             state.core.set_root_size(id, size, insets);
             match state.roots_resized.iter_mut().find(|(i, _)| *i == id) {
                 Some((_, latest)) => *latest = size,
@@ -5154,7 +5421,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::FontsChanged => state.core.fonts_changed(),
         Message::Remount => state.core.remount(),
-        Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, event)) {
+        Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, *event)) {
             (_, None) => {}
             (Requester::Js(id), Some(event)) => {
                 if let Some(script) = script {
@@ -5175,13 +5442,15 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.fetch_refused(id, refused.message, refused.url)
             }
         },
-        Message::AssetRead(who, hop, request, read) => {
-            state.net.asset_read(who, hop, request, read)
+        Message::AssetRead(read) => {
+            state
+                .net
+                .asset_read(read.who, read.hop, read.request, read.read)
         }
-        Message::Hot(update) => state.hot.push(update),
+        Message::Hot(update) => state.hot.push(*update),
         Message::Chunk(chunk) => {
             if let Some(script) = script {
-                script.chunk(chunk);
+                script.chunk(*chunk);
             }
         }
         Message::Perf(monitor) => {
@@ -5239,48 +5508,77 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
-        Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),
+        Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+            unreachable!("the driver moves the clock")
+        }
         Message::Shutdown => return false,
     }
     true
 }
 
 /// What a turn spent binding overscan cells.
-#[derive(Default)]
 struct PacedBinds {
     cells: usize,
     ops: usize,
     time: std::time::Duration,
+    max_ops: usize,
+    max_time: std::time::Duration,
 }
 
 impl PacedBinds {
+    fn for_turn(startup: bool) -> Self {
+        Self {
+            cells: 0,
+            ops: 0,
+            time: std::time::Duration::ZERO,
+            max_ops: if startup {
+                STARTUP_PACED_BIND_OPS
+            } else {
+                PACED_BIND_OPS
+            },
+            max_time: if startup {
+                STARTUP_PACED_BIND_TIME
+            } else {
+                PACED_BIND_TIME
+            },
+        }
+    }
+
     /// Whether the turn may bind another: at least one, then within the
     /// budget.
     fn left(&self) -> bool {
-        self.cells == 0 || (self.ops < PACED_BIND_OPS && self.time < PACED_BIND_TIME)
+        self.cells == 0 || (self.ops < self.max_ops && self.time < self.max_time)
     }
 }
 
-/// Appends a commit's items to the frame's. A scroll view's content size
-/// that the frame already sets is updated to the later size (unless the
-/// view scrolls in between): a row relaid over two commits must not send
-/// the platform a transient size, which clamps the offset before the
-/// content grows back (a list jumping when a row expands).
+/// Appends a commit's items to the frame's. Every content size the frame
+/// sets for a scroll view takes the view's latest one, back to the view's
+/// last scroll (a scroll keeps the size it scrolled against): a row relaid
+/// over several commits must not send the platform a transient size, which
+/// clamps the offset before the content grows back (a list jumping when a
+/// row expands). Items keep their order; only sizes change.
 fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::MountItem>) {
     use nsh_core::MountItem;
     let start = frame.len();
     frame.extend(items);
-    for k in start..frame.len() {
-        let MountItem::ScrollContent { id, size } = frame[k] else {
-            continue;
-        };
-        let earlier = frame[..k].iter().rposition(|m| {
-            matches!(m, MountItem::ScrollContent { id: e, .. } | MountItem::ScrollBy { id: e, .. } if *e == id)
-        });
-        if let Some(j) = earlier
-            && let MountItem::ScrollContent { size: s, .. } = &mut frame[j]
-        {
-            *s = size;
+    // Every earlier extension left each view's sizes between its scrolls
+    // equal, so only a new size can change any.
+    if !frame[start..]
+        .iter()
+        .any(|m| matches!(m, MountItem::ScrollContent { .. }))
+    {
+        return;
+    }
+    // One pass from the end: each view's latest size since the scroll
+    // reached last, if any.
+    let mut latest = FxHashMap::default();
+    for item in frame.iter_mut().rev() {
+        match item {
+            MountItem::ScrollContent { id, size } => *size = *latest.entry(*id).or_insert(*size),
+            MountItem::ScrollBy { id, .. } => {
+                latest.remove(id);
+            }
+            _ => {}
         }
     }
 }
@@ -5374,18 +5672,36 @@ fn app_access(app: &App) -> Access {
 
 /// The roots local media files are read under, as `fs/promises` reads
 /// files (where the platform has a file system for apps: the native OSes).
-fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::MediaFiles {
+fn media_files_with(
+    config: &EngineConfig,
+    access: &Access,
+    bundle_paths: Option<&nsh_core::access::TrustedPaths>,
+) -> nsh_core::access::MediaFiles {
     match &config.app {
-        App::Js(bundle) => nsh_core::access::MediaFiles::new(
-            access,
-            data_dir(config).as_deref(),
-            &bundle_system_paths(bundle),
-            nsh_core::access::native_files(config.environment.os),
-        ),
+        App::Js(bundle) => {
+            let owned;
+            let paths = match bundle_paths {
+                Some(paths) => paths,
+                None => {
+                    owned = bundle_system_paths(config, bundle);
+                    &owned
+                }
+            };
+            nsh_core::access::MediaFiles::new(
+                access,
+                data_dir(config).as_deref(),
+                paths,
+                nsh_core::access::native_files(config.environment.os),
+            )
+        }
         App::Rust(root) if root.capabilities_ref().is_some() => nsh_core::access::MediaFiles::new(
             access,
             data_dir(config).as_deref(),
-            &system_paths(nsh_core::access::TrustedPaths::default(), false),
+            &{
+                let mut paths = system_paths(nsh_core::access::TrustedPaths::default(), false);
+                paths.cache_dir = app_cache_dir(config);
+                paths
+            },
             nsh_core::access::native_files(config.environment.os),
         ),
         App::Rust(_) => nsh_core::access::MediaFiles::default(),
@@ -5396,8 +5712,9 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 mod tests {
     #[test]
     fn platform_class_variants_match_only_their_own_os() {
-        use super::{Environment, Os};
         use nsh_core::tailwind::Platform;
+
+        use super::{Environment, Os};
         // iOS covers Mac Catalyst (it runs as `Os::Ios`).
         for (os, expected) in [
             (Os::Ios, Platform::Ios),
@@ -5637,6 +5954,70 @@ mod tests {
         ];
         super::extend_frame(&mut frame, vec![content(Points(544.0))]);
         assert_eq!(heights(&frame), [313.0, 544.0]);
+    }
+
+    #[test]
+    fn a_frame_sends_each_scroll_views_latest_content_size_between_scrolls() {
+        let content = |id, height| MountItem::ScrollContent {
+            id,
+            size: Size::new(Points(390.0), Points(height)),
+        };
+        let scroll = |id| MountItem::ScrollBy {
+            id,
+            dx: Points(0.0),
+            dy: Points(10.0),
+        };
+        // Each item as (scroll?, view, height), in order.
+        let items = |frame: &[MountItem]| -> Vec<(bool, nsh_core::NodeId, f32)> {
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::ScrollContent { id, size } => Some((false, *id, size.height.0)),
+                    MountItem::ScrollBy { id, .. } => Some((true, *id, 0.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // A row of view 2 shrinks and grows back over three commits, with
+        // view 3 relaid in between: no transient size of either is sent.
+        let mut frame = vec![content(2, 900.0), content(3, 100.0)];
+        super::extend_frame(&mut frame, vec![content(2, 300.0), content(3, 200.0)]);
+        super::extend_frame(&mut frame, vec![content(2, 900.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+                (false, 3, 200.0),
+                (false, 2, 900.0),
+            ]
+        );
+        // View 2 scrolls: its sizes before keep what it scrolled against,
+        // while view 3's sizes still all take its latest.
+        super::extend_frame(
+            &mut frame,
+            vec![scroll(2), content(2, 500.0), content(3, 250.0)],
+        );
+        super::extend_frame(&mut frame, vec![content(2, 700.0)]);
+        assert_eq!(
+            items(&frame),
+            [
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (false, 3, 250.0),
+                (false, 2, 900.0),
+                (true, 2, 0.0),
+                (false, 2, 700.0),
+                (false, 3, 250.0),
+                (false, 2, 700.0),
+            ]
+        );
+        // A commit without content sizes changes none.
+        super::extend_frame(&mut frame, vec![scroll(3)]);
+        assert_eq!(items(&frame).len(), 10);
+        assert_eq!(items(&frame)[1], (false, 3, 250.0));
     }
 
     #[test]
@@ -6488,5 +6869,517 @@ mod autorelease_pool_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "js", not(target_arch = "wasm32")))]
+mod paced_bind_frame_tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use nsh_core::{ApproxTextEngine, MountItem};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Seen {
+        batches: Mutex<Vec<MountBatch>>,
+        frame: AtomicBool,
+    }
+
+    /// Keeps the batches and whether a display frame was asked for; the
+    /// test sends the frame, as a display would at its next refresh.
+    struct FrameSink(Arc<Seen>);
+
+    impl MountSink for FrameSink {
+        fn submit(&self, batch: MountBatch) {
+            self.0.batches.lock().unwrap().push(batch);
+        }
+
+        fn request_frame(&self) {
+            self.0.frame.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Applies the batches sent so far: what each text view shows, and
+    /// the pressable view.
+    fn receive(seen: &Seen, texts: &mut FxHashMap<NodeId, String>, pressable: &mut Option<NodeId>) {
+        for batch in seen.batches.lock().unwrap().drain(..) {
+            for item in &batch.items {
+                match item {
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(*id, text.text.clone());
+                    }
+                    MountItem::Delete { id } => {
+                        texts.remove(id);
+                    }
+                    MountItem::Events { id, events } if events.contains(EventKind::Press) => {
+                        *pressable = Some(*id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The display frame the engine asked for, if it did.
+    fn frame(engine: &mut LocalEngine<ApproxTextEngine>, seen: &Seen) -> bool {
+        if !seen.frame.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        engine.control().frame();
+        engine.pump();
+        true
+    }
+
+    /// Rows pushed while the app is idle, in a turn between two display
+    /// frames (an event's), leave the list's overscan waiting:
+    /// `State::commit` binds it, and goes round for it, only on a display
+    /// frame. That turn asks for the frame (`State::request_frame`), and the
+    /// frames that follow bind it all, so overscan rows never wait for
+    /// unrelated input.
+    #[test]
+    fn rows_pushed_between_frames_ask_for_the_frames_that_bind_their_overscan() {
+        let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal<number[]>([]);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={() => rows.set(Array.from({ length: 100 }, (_, i) => i))} style={{ height: 0 }} />
+      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-engine-paced-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, app).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(320.0), Points(500.0));
+
+        let seen = Arc::new(Seen::default());
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        // The platform sends display frames from here on: later turns
+        // without one are turns between frames.
+        engine.control().frame();
+        engine.pump();
+        for _ in 0..500 {
+            if !frame(&mut engine, &seen) {
+                break;
+            }
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        assert!(engine.driver.state.frames_seen);
+        assert!(!seen.frame.load(Ordering::SeqCst), "the empty list settled");
+        assert!(!engine.driver.state.core.has_paced_list_binds());
+
+        // A turn between frames pushes the rows.
+        engine.control().dispatch_event(
+            pressable.expect("the pressable view"),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        engine.pump();
+        receive(&seen, &mut texts, &mut pressable);
+        assert!(
+            engine.driver.state.core.has_paced_list_binds(),
+            "the overscan waits for a display frame: {texts:?}"
+        );
+        assert!(
+            seen.frame.load(Ordering::SeqCst) && engine.driver.state.frame_requested,
+            "a turn between frames that leaves overscan waiting asks for a display frame"
+        );
+
+        // The display frames it asked for bind what waits, each asking for
+        // the next while some still waits.
+        let mut frames = 0;
+        while frame(&mut engine, &seen) {
+            frames += 1;
+            assert!(
+                frames < 100,
+                "the overscan still waits after {frames} frames"
+            );
+        }
+        receive(&seen, &mut texts, &mut pressable);
+        assert!(frames > 0);
+        assert!(!engine.driver.state.core.has_paced_list_binds());
+        let missing: Vec<u32> = (0..20)
+            .filter(|i| !texts.values().any(|t| *t == format!("row {i}")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "rows never bound: {missing:?} ({texts:?})"
+        );
+    }
+
+    /// Initial mount of a JS `<List>` settles its viewport and overscan on
+    /// Frame 1 (before any display frame has been delivered) without trailing
+    /// 5-7 extra post-first-present frames.
+    #[test]
+    fn initial_mount_js_list_settles_overscan_without_extra_frames() {
+        let app = r#"
+import { List, mount, Text, View } from "nsh";
+const rows = Array.from({ length: 1000 }, (_, i) => i);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <List each={rows} estimatedItemSize={40} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: 40, flexDirection: "row" }}>
+            <Text>{`row ${row()}`}</Text>
+            <Text>{`detail ${row()}`}</Text>
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-engine-startup-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, app).unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: vec![nsh_base::registry().into()],
+            ..Default::default()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
+        // SAFETY: compiled just now by this runtime.
+        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+
+        assert!(
+            !seen.frame.load(Ordering::SeqCst),
+            "initial list mount should settle without requesting extra display frames"
+        );
+        assert!(!engine.driver.state.core.has_paced_list_binds());
+        assert!(!engine.driver.state.core.has_paced_mounts());
+        for i in 0..30 {
+            assert!(
+                texts.values().any(|t| *t == format!("row {i}")),
+                "row {i} should be bound on Frame 1"
+            );
+        }
+    }
+
+    /// Initial mount of a Rust virtual `list(...).key_at(...)` with nested
+    /// row views settles its overscan on Frame 1 without requesting extra
+    /// post-first-present frames.
+    #[test]
+    fn initial_mount_rust_list_settles_overscan_without_extra_frames() {
+        use nsh_core::prelude::*;
+
+        struct RustBenchList;
+
+        impl Component for RustBenchList {
+            type Props = ();
+            type Event = NoEvent;
+
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let rows = signal((0..10_000u32).collect::<Vec<_>>());
+                list(
+                    move || rows.with(Vec::len),
+                    move |at| {
+                        view().h(px(40.0)).flex_row().child(
+                            view()
+                                .flex_1()
+                                .child(text(move || {
+                                    rows.with(|r| format!("row {}", r[at.index()]))
+                                }))
+                                .child(text(move || {
+                                    rows.with(|r| format!("sub {}", r[at.index()]))
+                                })),
+                        )
+                    },
+                )
+                .key_at(move |i| rows.with(|r| r[i]))
+                .estimated_item_size(px(40.0))
+                .flex_1()
+            }
+        }
+
+        let mut config = EngineConfig::new(App::Rust(
+            nsh_core::element::Root::new::<RustBenchList>(|| ()),
+        ));
+        config.viewport = Size::new(Points(400.0), Points(600.0));
+        config.content_culling = true;
+
+        let seen = Arc::new(Seen::default());
+        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
+            .expect("the app starts");
+        let mut texts = FxHashMap::default();
+        let mut pressable = None;
+        receive(&seen, &mut texts, &mut pressable);
+
+        assert!(
+            !seen.frame.load(Ordering::SeqCst),
+            "initial Rust list mount should settle without requesting extra display frames"
+        );
+        assert!(!engine.driver.state.core.has_paced_mounts());
+        for i in 0..30 {
+            assert!(
+                texts.values().any(|t| *t == format!("row {i}")),
+                "row {i} should be bound on Frame 1"
+            );
+        }
+    }
+
+    #[test]
+    fn message_size_stays_compact() {
+        let size = std::mem::size_of::<super::Message>();
+        let floor = std::mem::size_of::<nsh_core::EventPayload>() + 16;
+        assert!(
+            size <= floor,
+            "Message grew to {size} bytes (expected <= {floor}); keep oversized rare payloads boxed"
+        );
+    }
+
+    #[cfg(feature = "js-core")]
+    #[test]
+    fn read_trusted_defers_source_map_until_js_error() {
+        use std::sync::{Arc, Mutex};
+
+        use nsh_core::ApproxTextEngine;
+
+        use super::{AppError, Bundle, EngineConfig, LocalEngine, MountBatch, MountSink};
+
+        struct ErrorSink(Arc<Mutex<Vec<String>>>);
+        impl MountSink for ErrorSink {
+            fn submit(&self, _: MountBatch) {}
+            fn report(&self, error: &AppError) {
+                self.0.lock().unwrap().push(format!(
+                    "{}\n{}",
+                    error.message,
+                    error.stack.as_deref().unwrap_or("")
+                ));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-lazy-sourcemap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle_path = dir.join("bundle.js");
+        let map_path = dir.join("bundle.js.map");
+        std::fs::write(&bundle_path, "throw new Error('boom');\n").unwrap();
+        std::fs::write(
+            &map_path,
+            r#"{"version":3,"sources":["./src/App.tsx"],"names":[],"mappings":"AAAA"}"#,
+        )
+        .unwrap();
+
+        let bundle = Bundle::read(&bundle_path).unwrap();
+        assert!(
+            bundle.source_map.is_none(),
+            "Bundle::read should not eagerly load bundle.js.map into memory"
+        );
+        assert!(bundle.source_map_path.is_some());
+
+        // Explicit `with_source_map` overrides any deferred path.
+        let overridden = bundle.clone().with_source_map("{}");
+        assert!(overridden.source_map.is_some());
+        assert!(overridden.source_map_path.is_none());
+
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let _engine = LocalEngine::start(
+            EngineConfig::new(bundle),
+            ApproxTextEngine,
+            ErrorSink(errors.clone()),
+        );
+        let reported = errors.lock().unwrap().join("\n");
+        assert!(
+            reported.contains("src/App.tsx:1:"),
+            "expected lazily loaded source map to symbolicate stack trace, got: {reported}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn core_without_async_tasks_does_not_initialize_lazy_runtime() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{ApproxTextEngine, Core};
+
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let calls = init_calls.clone();
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(320.0), Points(240.0)));
+        core.set_task_runtime_lazy(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            super::shared_runtime()
+        });
+        let _ = core.commit();
+        core.run_component_tasks();
+        assert_eq!(
+            init_calls.load(Ordering::SeqCst),
+            0,
+            "tokio runtime must not be created when no async task runs"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn root_size_activates_and_clears_resize_burst_mode() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        use nsh_core::{
+            ApproxTextEngine, AttributedText, MountBatch, ROOT_ID, TextEngine, TextLayout,
+            prelude::*,
+        };
+
+        use super::{App, EngineConfig, LocalEngine, MountSink, RESIZE_BURST_GAP};
+
+        struct CountingText {
+            inner: ApproxTextEngine,
+            offscreen_measures: Arc<AtomicUsize>,
+        }
+
+        impl TextEngine for CountingText {
+            type Prepared = (String, <ApproxTextEngine as TextEngine>::Prepared);
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                (text.text.clone(), self.inner.prepare(text))
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                if prepared.0.starts_with("offscreen ") {
+                    self.offscreen_measures.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.measure(&prepared.1, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.inner.layout(&prepared.1, size)
+            }
+        }
+
+        struct NoopSink;
+        impl MountSink for NoopSink {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        #[component]
+        fn TallPage() -> impl IntoElement {
+            view().w_full().child(view().h(px(2000.0))).child(text(
+                "offscreen wrapping paragraph that should stay held during live resize bursts",
+            ))
+        }
+
+        let offscreen_measures = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<TallPage>()));
+        config.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut engine = LocalEngine::start(
+            config,
+            CountingText {
+                inner: ApproxTextEngine,
+                offscreen_measures: offscreen_measures.clone(),
+            },
+            NoopSink,
+        )
+        .expect("engine starts");
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_none());
+        assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "initial layout measures the offscreen paragraph"
+        );
+        offscreen_measures.store(0, Ordering::SeqCst);
+
+        // First RootSize arms the burst window; a second within RESIZE_BURST_GAP
+        // enables `Core::set_resizing(true)`.
+        engine.control().set_root_size(
+            ROOT_ID,
+            Size::new(Points(360.0), Points(200.0)),
+            EdgeInsets::default(),
+        );
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+
+        engine.control().set_root_size(
+            ROOT_ID,
+            Size::new(Points(320.0), Points(200.0)),
+            EdgeInsets::default(),
+        );
+        engine.pump();
+        assert!(engine.driver.state.resize_burst_ends.is_some());
+
+        // Width changes while resizing stay held for offscreen wrapping text.
+        engine
+            .driver
+            .state
+            .core
+            .set_viewport(Size::new(Points(120.0), Points(200.0)));
+        let _ = engine.driver.state.core.commit();
+        assert_eq!(
+            offscreen_measures.load(Ordering::SeqCst),
+            0,
+            "offscreen wrapping text must not re-measure while RootSize burst is active"
+        );
+
+        // Once RESIZE_BURST_GAP passes, turn() clears resize mode and catches up.
+        std::thread::sleep(RESIZE_BURST_GAP + Duration::from_millis(25));
+        engine.pump();
+        assert!(
+            engine.driver.state.resize_burst_ends.is_none(),
+            "resize burst ends after RESIZE_BURST_GAP"
+        );
+        assert!(
+            offscreen_measures.load(Ordering::SeqCst) > 0,
+            "offscreen wrapping text catches up once the burst clears"
+        );
     }
 }

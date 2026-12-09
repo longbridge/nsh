@@ -2216,14 +2216,19 @@ impl Clock {
     /// now and leave the clock where it is; a frame the app asks for waits
     /// for the next move, and native animations keep their values. Waits
     /// (`wait`, `waitFor`, `waitUntil`) wait in real time only and reject
-    /// at their timeout. Headless only for now.
+    /// at their timeout. Headless, and on Windows with `--target windows`,
+    /// where the platform's animations are timed by the held clock: they
+    /// stand until `runFor` moves it, so a screenshot after it shows that
+    /// moment. The other real platforms reject it with
+    /// `ERR_NSH_TEST_UNSUPPORTED` for now.
     pub fn pause(&self) -> Result<(), String> {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         app.as_mut().ok_or(CLOSED)?.pause_clock()
     }
 
     /// Resumes the clock after `pause()`: steps and waits move it
-    /// again while the app animates.
+    /// again while the app animates. The animations a platform held to
+    /// the clock (Windows) go on from where they stood.
     pub fn resume(&self) -> Result<(), String> {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         app.as_mut().ok_or(CLOSED)?.resume_clock()
@@ -2411,9 +2416,11 @@ impl App {
         step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }
 
-    /// Drops local files (`file:` URLs, as a file manager drags them) on
-    /// the middle of what `selector` names: it, or the nearest view around
-    /// it listening, hears `onFileDrop`. Desktops, headless, on Linux and
+    /// Drops local files (`file:` URLs, as a file manager drags them) or
+    /// web links (`http:`, `https:`, as a browser drags them) on the middle
+    /// of what `selector` names: it, or the nearest view around it
+    /// listening, hears `onFileDrop`, the links in its `links`; any other
+    /// URL rejects. Desktops, headless, on Linux and
     /// on macOS for now.
     pub async fn drop_files(
         this: Instance<Self>,
@@ -2512,7 +2519,8 @@ impl App {
     }
 
     /// Lets the app run for `ms` milliseconds (timers and animations): on a
-    /// manual clock, moves it by `ms` (`clock.runFor`).
+    /// manual clock, moves it by `ms` (`clock.runFor`); on a paused one
+    /// (`clock.pause()`) it waits in real time only.
     pub async fn wait(this: Instance<Self>, ms: f64) -> Result<(), JsError> {
         let time = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
         step(&this, move |app| app.wait(time)).await
@@ -3016,6 +3024,17 @@ impl App {
     ) -> Result<(), JsError> {
         settings.pins("setLocaleSettings").map_err(JsError::Range)?;
         step(&this, move |app| app.set_locale_settings(settings)).await
+    }
+
+    /// Makes `regions` the ones the device reserves (`[]`: none), as the
+    /// system reports when a display folds or unfolds: each a `kind` and
+    /// its `bounds` in points, as `open`'s `reservedRegions`; the ones
+    /// before are replaced, and `reservedRegions()` follows. Headless only.
+    pub async fn set_reserved_regions(
+        this: Instance<Self>,
+        regions: Vec<nsh_core::platform::ReservedRegion>,
+    ) -> Result<(), JsError> {
+        step(&this, move |app| app.set_reserved_regions(regions)).await
     }
 
     /// The text on the clipboard now, `null` when it holds none.

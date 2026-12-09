@@ -188,6 +188,25 @@ menu's trigger opens that menu in its place, and the arrow keys move between the
 </Toolbar>
 ```
 
+### The application menu: MenuBar
+
+`MenuBar` draws the application menu (`Menu.setApplicationMenu`) as such a bar, for a title bar the app draws itself on
+Windows and Linux. It shows the same items, with the standard menus the platform's own bar adds (an Edit menu, Exit or
+Quit), and follows the menu when the app sets it again; a chosen item runs the app's `onSelect` or its role, as in the
+platform's bar. On macOS, whose menu bar is the system's, and off the desktops it draws nothing, so one app keeps one
+menu everywhere. It has no look of its own: style its parts with the `…Class` props.
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="px-2 h-7 rounded-md aria-expanded:bg-muted"
+  popupClass="min-w-48 p-1 rounded-lg border border-border bg-popover"
+  itemClass="px-2 h-7 rounded-md hover:bg-muted focus:bg-muted disabled:opacity-50"
+  shortcutClass="text-muted-foreground"
+/>
+```
+
 ## Context menus
 
 ```tsx
@@ -598,6 +617,7 @@ iOS only.
 |---|---|---|---|---|
 | `open` | `.open(..)` | `boolean` | none | Open, controlled by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
+| `presentation` | `.presentation(..)` | `"auto" \| "popover" \| "sheet"` | `"auto"` | How the menu presents itself: `"auto"` follows the device and size class, `"popover"` always anchors at the trigger, and `"sheet"` always opens as a bottom sheet over a backdrop. |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | As a popup: the side of the trigger it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | As a popup: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | As a popup: the gap between the trigger and the popup. |
@@ -606,12 +626,16 @@ iOS only.
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look in their first frame, over their own. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a popup: the popups' look once closed, kept while their transitions run. |
 | `backdropClass`, `backdropStyle` | `.backdrop_class(..)`, `.backdrop_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the backdrop behind it. |
+| `grabber` | `.grabber(..)` | `boolean` | `false` | As a sheet: shows a pinned grabber above the scrolling items. Ignored in popup presentation. |
+| `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | As a sheet: decoration inside the grabber, separate from its touch and accessibility frame. |
+| `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | As a sheet: what screen readers call the grabber. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it when pressed. While the menu is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, made each time it opens. |
 
 ### ContextMenu
 
-`open`, `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |
@@ -659,6 +683,17 @@ iOS only.
 | style methods | | none | The list's look; give it a height (`.h(..)`). |
 
 `MenuSeparator` is a view you style (`class`, `style`), shown with the items of its level.
+
+### MenuBar
+
+| Prop | Rust | Type | Default | Description |
+|---|---|---|---|---|
+| `titleClass` | `.title_class(..)` | `string` | none | Each menu's title in the bar; `aria-expanded:` classes apply while its menu is open. |
+| `popupClass` | `.popup_class(..)` | `string` | none | The menus' popups, their submenus' too. |
+| `itemClass` | `.item_class(..)` | `string` | none | Each row, an item or a submenu's trigger, with its `hover:`, `focus:`, `checked:` and `disabled:` classes. |
+| `shortcutClass` | `.shortcut_class(..)` | `string` | none | A row's trailing text: its shortcut, or a submenu's `›`. |
+| `checkClass` | `.check_class(..)` | `string` | none | The check mark before a checked item's label. |
+| `separatorClass` | `.separator_class(..)` | `string` | none | The lines between groups of items. |
 
 ## Events
 

@@ -3425,8 +3425,14 @@ prop label:Alpha accessibilityValue min=0 max=100 now=99 text=99
 # `disabled`: the parts take nothing.
 tap id:disable
 prop label:Hue accessibilityState disabled=true
-tap label:Blue
+prop label:Blue accessibilityState disabled=true
+prop id:preview accessibilityState disabled=true
+event label:Alpha onAccessibilityAction actionName=decrement
 expect Color #304040fc
+tap id:disable
+prop label:Blue accessibilityState {}
+prop id:preview accessibilityState {}
+listens label:Blue onPress
 # A picker of its own color (`defaultValue`), a drag of its
 # brightness to half, reported in OKLCH.
 touch start label:Brightness 5 5
@@ -4337,6 +4343,11 @@ state id:token-press none
 style id:token-ring boxShadow 0 0 0 3 #138a5aff
 style id:token-ring-offset boxShadow 0 0 0 2 #ffffffff, 0 0 0 4 #138a5aff
 style id:token-inset-ring boxShadow inset 0 0 0 3 #138a5aff
+style id:token-calc-mul borderRadius 7
+style id:token-calc-add borderRadius 16
+style id:token-calc-sub borderRadius 10
+style id:literal-calc borderRadius 8
+expect Calc text
 covers [nsh] token
 
 # base-set-theme
@@ -4347,6 +4358,7 @@ expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
 style id:themed borderRadius 10
+style id:themed-calc borderRadius 5
 prop id:page headerStyle backgroundColor=#138a5aff
 # `token()` reads it at once and classes follow. nsh.json's theme is not
 # under it (`radius-card` is gone), the default is (`primary`).
@@ -4395,12 +4407,14 @@ tap id:set-derived
 expect theme result derived 12
 expect theme radius-card 12
 style id:themed borderRadius 12
+style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
 style id:themed borderRadius 10
+style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
 # base-resizable
@@ -4413,7 +4427,7 @@ tap id:case-base-resizable
 expect Grip 0 horizontal idle
 expect Reported: none
 frame id:sidebar 0 0 150 100
-frame id:main 150 0 250 100
+frame id:main 151 0 249 100
 frame id:aside 0 0 0 0
 prop label:Resize role adjustable
 frame label:Resize 146 0 9 100
@@ -4427,11 +4441,11 @@ expect Grip 0 horizontal pressed
 touch move 34 50
 expect Grip 0 horizontal dragging
 frame id:sidebar 0 0 180 100
-frame id:main 180 0 220 100
+frame id:main 181 0 219 100
 expect Reported: none
 touch end
 expect Grip 0 horizontal idle
-expect Reported: 180, 220
+expect Reported: 180, 219
 expect Sidebar: 180
 frame label:Resize 176 0 9 100
 # Past its `maxSize` the sidebar stops at 200, below its `minSize` at
@@ -4439,26 +4453,26 @@ frame label:Resize 176 0 9 100
 touch start label:Resize 4 50
 touch move 64 50
 touch end
-expect Reported: 200, 200
+expect Reported: 200, 199
 expect Sidebar: 200
-frame id:main 200 0 200 100
+frame id:main 201 0 199 100
 touch start label:Resize 4 50
 touch move -146 50
 touch end
-expect Reported: 120, 280
+expect Reported: 120, 279
 expect Sidebar: 120
 frame id:sidebar 0 0 120 100
 # The aside shown (`visible`) takes its 100 from the main panel, which
 # has no size of its own. A second handle comes.
 tap id:aside-toggle
 frame id:aside 300 0 100 100
-frame id:main 120 0 180 100
+frame id:main 121 0 178 100
 expect Grip 1 horizontal idle
 # The group 100 wider: the panels with a size keep it, the main panel
 # takes the rest.
 tap id:widen
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 280 100
+frame id:main 121 0 278 100
 frame id:aside 400 0 100 100
 # Too narrow for them all (300): the sidebar (120) and the main panel
 # (100) are at their minimums, and the aside, `fixed`, does not shrink
@@ -4466,35 +4480,35 @@ frame id:aside 400 0 100 100
 # yields.
 tap id:narrow
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 100 100
-frame id:aside 220 0 100 100
+frame id:main 121 0 100 100
+frame id:aside 222 0 100 100
 # Hidden again, it gives its space back to the main panel.
 tap id:aside-toggle
 frame id:sidebar 0 0 120 100
-frame id:main 120 0 180 100
+frame id:main 121 0 179 100
 absent Grip 1 horizontal idle
 # None of that was a drag: nothing was reported.
-expect Reported: 120, 280
+expect Reported: 120, 279
 # `disabled`: a drag does nothing.
 tap id:lock
 touch start label:Resize 4 50
 touch move 54 50
 touch end
 frame id:sidebar 0 0 120 100
-expect Reported: 120, 280
+expect Reported: 120, 279
 # A screen reader's increment does nothing while it is disabled either;
 # once enabled, it moves the handle by 10, reported as a drag's end.
 event label:Resize onAccessibilityAction actionName=increment
 frame id:sidebar 0 0 120 100
 tap id:lock
 event label:Resize onAccessibilityAction actionName=increment
-expect Reported: 130, 170
+expect Reported: 130, 169
 expect Sidebar: 130
 frame id:sidebar 0 0 130 100
-frame id:main 130 0 170 100
+frame id:main 131 0 169 100
 # A vertical group stacks its panels, sharing the height.
 frame id:top 0 0 100 100
-frame id:bottom 0 100 100 100
+frame id:bottom 0 101 100 99
 covers [nsh/base] ResizablePanelGroup
 covers [nsh/base] ResizablePanel
 covers [props] ResizablePanelGroup.axis
@@ -5166,6 +5180,7 @@ tap id:case-base-rich-editor-session
 tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
+expect References: [Guide](/guide)
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5693,6 +5708,21 @@ expect Width: true
 covers [events] onContentSizeChange
 covers [nsh/base] createRichEditor
 
+# base-rich-editor-scroll
+tap id:case-base-rich-editor-scroll
+expect Viewport 280 × 120
+expect Scrollable true
+expect Offset 0
+scroll scroll:text:"Block 0" 0 96
+expect Offset 96
+tap text:Read offset
+expect Read offset 0,96, target unmounted true
+tap text:Resize editor
+expect Viewport 280 × 156
+tap text:Grow document
+expect Document grew true
+covers [events] onScroll
+
 # base-dock-tab-scroll
 # The tabs do not fit the bar: they are in a scroll view as wide as the
 # bar, and the tab the ref displays stays the displayed one.
@@ -5842,3 +5872,33 @@ covers [props] TimeField.segmentClass
 covers [props] TimeField.segmentStyle
 covers [props] TimeField.separatorClass
 covers [props] TimeField.separatorStyle
+# base-menu-presentation
+tap id:case-base-menu-presentation
+expect Mode: sheet
+tap text:PresTrigger
+expect PresItem
+expect MenuGrabberMark
+expect Positioned: none
+frame id:menu-grabber-pill 0 0 36 5
+style label:Menu grabber backgroundColor #123456ff
+style label:Menu grabber opacity 0.75
+tap text:PresItem
+absent PresItem
+tap id:toggle-mode
+expect Mode: popover
+tap text:PresTrigger
+expect PresItem
+expect Positioned: bottom
+absent MenuGrabberMark
+covers [props] Menu.presentation
+covers [props] Menu.grabber
+covers [props] Menu.grabberClass
+covers [props] Menu.grabberStyle
+covers [props] Menu.grabberContent
+covers [props] Menu.grabberAccessibilityLabel
+covers [props] ContextMenu.presentation
+covers [props] ContextMenu.grabber
+covers [props] ContextMenu.grabberClass
+covers [props] ContextMenu.grabberStyle
+covers [props] ContextMenu.grabberContent
+covers [props] ContextMenu.grabberAccessibilityLabel

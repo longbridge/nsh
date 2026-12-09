@@ -391,8 +391,8 @@ are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_s
 | `await app.clock.runFor(ms)` | Moves the clock by `ms` milliseconds, one display frame at a time. Timers, `requestAnimationFrame`, native animations and delayed responses run as they come due, in order, each at its time. A route function's answer to a request made on the way is waited for, so it runs at the time it was asked. Resolves once the app is quiet. |
 | `await app.clock.fastForward(ms)` | Moves the clock by `ms` milliseconds at once, as a device waking from sleep does: the timers due meanwhile run once each. |
 | `app.clock.setSystemTime(time)` | Sets the wall time (`Date.now()`, `new Date()`) to a `Date` or milliseconds, moving no timer. |
-| `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless only for now. |
-| `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. |
+| `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless, and on Windows with `--target windows`: the platform's animations are timed by the held clock there, so a screenshot after a `runFor` shows that moment. The other real platforms reject it with `ERR_NSH_TEST_UNSUPPORTED`. |
+| `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. The animations a platform held to the clock (Windows) go on from where they stood. |
 
 In a test, `performance.now()` reads the same clock as the app while an app the test opened runs on one (the newest
 such app): the milliseconds it moved since the app started, unrounded, the value the app's own `performance.now()`
@@ -463,7 +463,7 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.keyboard.down(keys)` / `up(keys)` | Holds modifier keys (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`, `"meta"`, joined by `+`) down until `up`: the presses, drags and hovers meanwhile carry them, as a Mod-click or a Shift-drag does. Headless and on Linux for now. |
 | `await app.dragAndHold(selector, by, options?)` / `app.drop()` | Drags as `drag` does and keeps the finger down until `drop()`, which lifts it where it is, at rest as a finger held still (a back swipe held short of halfway goes back): the steps between look at the screen mid-drag (a drag preview, a drop line), and the time they let pass (a `wait`) passes for the finger, so its touch's `timestamp` on lifting counts it. Headless, on Linux and on iOS. |
 | `await app.touch(pointers)` | Several fingers at once, as W3C WebDriver Actions drive touch pointers. Each `TouchPointer` is `{ id, actions }`; a tick runs the n-th action of every finger, then a display frame (or the tick's longest `pause`) passes. An action is `{ type: "down", target, position? }` (on the view `target` names, at `position` from its top left corner, its middle by default), `{ type: "move", position }` (to `position` in the view the finger went down on), `{ type: "up" }`, `{ type: "cancel" }` or `{ type: "pause", duration? }`. The views listening to touches hear them (`onTouch*`, `onResponder*`, `PanResponder`) with `pointerType` `"touch"` and each finger's `id` as its `identifier`; fingers stay down across steps until they lift or are cancelled, and the time between steps (a `wait`) passes for them in their touches' `timestamp`. Native presses, pans and scroll views do not take these touches. Headless only for now. |
-| `await app.dropFiles(selector, uris)` | Drops local files (`file:` URLs, as a file manager drags them) on the middle of the view: it, or the nearest view around it listening, hears `onFileDrop`. Desktops, headless, on Linux and on macOS for now. |
+| `await app.dropFiles(selector, uris)` | Drops local files (`file:` URLs, as a file manager drags them) or web links (`http:` or `https:` URLs, as a browser drags them) on the middle of the view. The view, or the nearest listening ancestor, receives `onFileDrop` with `file:` URLs in `uris` and web links in `links`. Any other URL rejects the step. Desktops, headless, on Linux and on macOS for now. |
 | `await app.drag(selector, { x, y }, options?)` | A finger lands on the middle of the view, rests for 100 ms, moves by `x`, `y` points, 10 per frame, and lifts, as the platform's input takes it: a pan follows it (`pan={{ x, y }}`, `onPanStart`, `onPanEnd` with the release velocity), the views listening to touches hear it (`onTouchStart`, `PanResponder`), a scroll view scrolls with it and, pulled far enough past its top, refreshes (`onRefresh`), and a press under it is cancelled once it moves away. It lifts while it moves, as a quick swipe does. On iOS a drag that starts at the screen's edge comes in over it, as a swipe from the edge does: it starts screen edge pans (`panActivation={{ edge }}`) and the system back swipe. On the desktops and the web it is the mouse, headless too: the touches say `pointerType: "mouse"` and no scroll view scrolls with it, as on those platforms. Started in a selectable view (`View selectable`, a `selectable` `TextView`), it selects across the view's texts, which hears `onSelectionChange` (the selected text as Copy gives it, where it starts and its box); started elsewhere, it clears the selection. |
 | `await app.wait(ms)` | Lets the app run for `ms` milliseconds: timers, animations, requests. On a manual clock, moves it by `ms` (`app.clock.runFor`). |
 | `await app.waitFor(selector, options?)` | Resolves once a view matches, or with `{ state: "gone" }` once none does; rejects after `timeout` ms (5000). On a manual clock, moves it a display frame at a time while it waits, by `timeout` at most. |
@@ -501,6 +501,7 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.setColorScheme(scheme)` | Switches the system's appearance to `"light"` or `"dark"`, as the user does. |
 | `await app.setLifecycle(state)` | Moves the app to `"background"`, `"inactive"` or `"active"`, as the system does when the user leaves it, switches to another app or window and comes back (`lifecycle()`). Headless runs only. |
 | `await app.wake()` | Wakes the system from sleep, as when the user opens a laptop's lid: `wakeCount()` counts one more and `lifecycle()` stays as it was. Headless runs only. |
+| `await app.setReservedRegions(regions)` | Replaces the regions the device reserves (`reservedRegions()`) with `regions`, each a `kind` and its `bounds` as `open`'s `reservedRegions` (`[]`: none), as the system reports when a display folds or unfolds. Headless runs only. |
 | `await app.setNetworkState(state)` | Changes how the device reaches the network as `state` names (`{ kind: "none" }` offline, `{ kind: "cellular", expensive: true }`, `{ cellularData: "restricted" }`; also `constrained`), as the system reports when the route or the user's settings change; what it does not name stays (`network()`). A headless app starts with the kind `"unknown"`, which counts as online. Requests still get their routes (`open`'s `network`). Headless runs only. |
 | `await app.setLocaleSettings(settings)` | Changes the locale settings `settings` names (`{ hourCycle: "h23", timeZone: "Asia/Tokyo" }`; also `languages`, `firstDayOfWeek`, `measurementSystem` and `temperatureUnit`, as `open`'s `localeSettings` takes them), as when the user changes the system's or travels; the others stay (`localeSettings()`). Headless runs only. |
 | `await app.screenshot(path?)` | A picture of the app as a `Uint8Array`: PNG of its window on graphical targets, UTF-8 Cell JSON on `tui`, also saved at `path` on this machine when given (relative to the current directory). Only a real platform draws the app: see [On a real platform](#on-a-real-platform). |
@@ -701,7 +702,9 @@ become the active app). The app runs as the target's platform (`platform.os`). A
 it does headless: `app.clock.runFor`, `fastForward` and `setSystemTime` move the app's time at once (timers,
 `requestAnimationFrame` a frame apart, `Date`), `app.wait(ms)`, `waitFor` and `waitUntil` move it too, and each frame
 the platform shows moves it a frame (1/60 s), so the app's time passes while it animates. The platform's own animations, and a route's
-`delay` and its `parts`' delays, take real time. The app's requests come to the test as they do headless: `network` routes answer them,
+`delay` and its `parts`' delays, take real time. `app.clock.pause()` works on Windows: its animations are timed by the held clock, so they stand
+until `runFor` moves it and go on from where they stood after `resume()`; the other real platforms reject it with
+`ERR_NSH_TEST_UNSUPPORTED`. The app's requests come to the test as they do headless: `network` routes answer them,
 a request no route matches fails, and `"live"` lets them through to the host's network; `app.requests()` lists them
 all. Sockets and WebSockets connect on the host's network with `"live"`, and are refused as headless otherwise. `storage` is in the app's storage when it starts, and `app.storage()` reads it from the app. `locale`,
 the locale settings `localeSettings` names, `reducedMotion` and `safeArea`, when `open` gives them (a default value included), hold whatever the platform reports,
@@ -848,7 +851,7 @@ Here is the counter example with one press (`echo 'await app.press("+1")' | nsh 
 
 ```text
 ✓ bundled App.tsx (3255 B in 6.2 ms)
-perf commit: 56 ops, 271µs (list js 5µs), 49 mount items, 21 nodes
+perf commit: 56 ops, 271µs (list js 5µs), 50 mount items, 15 nodes
 perf first frame: eval 187µs, total 820µs
 ── open(App.tsx): 49 items
    LayoutDirection { rtl: false }
@@ -863,7 +866,7 @@ perf first frame: eval 187µs, total 820µs
    Text { id: 14, text: "0", content: 36x77 @ 0,0 }
 perf event Press on view 26
 perf event js: 413µs
-perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 24 nodes
+perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 18 nodes
 ── press(+1): 7 items
    Create { id: 42, kind: Text }
    Insert { parent: 32, child: 42, before: None }

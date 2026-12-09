@@ -577,6 +577,16 @@ impl AppView {
         crate::input::tracked_counts(&self.surface)
     }
 
+    /// A test hook, only with the `dev` feature: how many times the surface
+    /// looked a sticky cell up by walking its scroll view's subtree rather
+    /// than by node id. The native checks read it to see that the items a
+    /// batch applies to a scroll view find its cells by id
+    /// (`tests/native/sticky_lookup.rs`).
+    #[cfg(feature = "dev")]
+    pub fn sticky_cell_walks(&self) -> usize {
+        self.surface.cell_walks.get()
+    }
+
     /// A test hook, only with the `dev` feature: whether the surface's display
     /// link is currently running (not paused). Used by native checks to verify
     /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).

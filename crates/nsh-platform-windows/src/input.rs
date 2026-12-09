@@ -314,6 +314,13 @@ pub(crate) struct Input {
     hover_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views listening to mouse motion; other apps skip the extra hit test.
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
+    /// Views marked `windowDrag` (on), `windowControl` or `windowResize`
+    /// ([`window_part`]). Without any, asking what part of the frame the
+    /// pointer is over (`WM_NCHITTEST`, on every mouse move) picks nothing.
+    /// A deleted view's id stays until a view made with that id is told of
+    /// its props, or the app stops: a stale one only costs the hit test it
+    /// would have saved.
+    window_parts: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
     /// The link of a text the mouse is over, with its text view
@@ -596,6 +603,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.wheel_listener.borrow_mut().clear();
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
+    input.window_parts.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
     input.link_hovered.borrow_mut().take();
     input.hover_item.borrow_mut().take();
@@ -1016,9 +1024,19 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
 }
 
 /// The view's props changed.
-pub(crate) fn props_changed(_surface: &Rc<Surface>, _view: &NshView) {
+pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
     // `pointerEvents`, `hitSlop` and `delayLongPress` are
     // read from the state when a pointer goes down.
+    let marks = {
+        let p = &view.state().props;
+        p.window_drag == Some(true) || p.window_control.is_some() || p.window_resize.is_some()
+    };
+    let mut parts = surface.input.window_parts.borrow_mut();
+    if marks {
+        parts.insert(view.id());
+    } else {
+        parts.remove(&view.id());
+    }
 }
 
 /// The view's style changed.
@@ -1192,6 +1210,11 @@ pub(crate) fn drag_view(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
 }
 
 fn window_part_at(surface: &Surface, x: f32, y: f32) -> Option<(NshView, WindowPart)> {
+    // No view marks a part of the frame: nothing to find, and no hit test
+    // (`WM_NCHITTEST` asks on every mouse move).
+    if surface.input.window_parts.borrow().is_empty() {
+        return None;
+    }
     let hit = pick(&surface.input_root(), x, y, true)?;
     if hit.item.is_some() {
         return None;
@@ -3953,9 +3976,11 @@ mod tests {
             rect(0.0, 0.0, 200.0, 40.0),
         );
         bar.state_mut().props.window_drag = Some(true);
+        props_changed(&surface, &bar);
         let child = view(&bar, 4, ViewKind::View, rect(10.0, 5.0, 50.0, 30.0));
         let excluded = view(&bar, 6, ViewKind::View, rect(70.0, 5.0, 50.0, 30.0));
         excluded.state_mut().props.window_drag = Some(false);
+        props_changed(&surface, &excluded);
         let button = view(&bar, 8, ViewKind::View, rect(130.0, 5.0, 50.0, 30.0));
         button.state_mut().events.set(EventKind::Press, true);
 
@@ -3966,6 +3991,60 @@ mod tests {
         assert_eq!(drag_view(&surface, 80.0, 15.0), None);
         assert_eq!(window_part(&surface, 140.0, 15.0), None);
         assert_eq!(drag_view(&surface, 140.0, 15.0), None);
+    }
+
+    /// The hit test for the window's parts runs only while a view marks one
+    /// (`props_changed`, as the mounter tells it each view's props).
+    #[test]
+    fn window_parts_are_looked_for_only_while_a_view_marks_one() {
+        use nsh_core::desktop::{ResizeEdge, WindowControl};
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        let bar = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 40.0),
+        );
+        assert!(surface.input.window_parts.borrow().is_empty());
+        assert_eq!(window_part(&surface, 5.0, 5.0), None);
+
+        // Marked, but not told: the views are not looked at.
+        bar.state_mut().props.window_drag = Some(true);
+        assert_eq!(window_part(&surface, 5.0, 5.0), None);
+        props_changed(&surface, &bar);
+        assert_eq!(window_part(&surface, 5.0, 5.0), Some(WindowPart::Drag));
+
+        bar.state_mut().props.window_drag = None;
+        bar.state_mut().props.window_control = Some(WindowControl::Close);
+        props_changed(&surface, &bar);
+        assert_eq!(
+            window_part(&surface, 5.0, 5.0),
+            Some(WindowPart::Control(WindowControl::Close))
+        );
+
+        bar.state_mut().props.window_control = None;
+        bar.state_mut().props.window_resize = Some(ResizeEdge::Top);
+        props_changed(&surface, &bar);
+        assert_eq!(
+            window_part(&surface, 5.0, 5.0),
+            Some(WindowPart::Resize(ResizeEdge::Top))
+        );
+
+        // `windowDrag: false` only stops a search: nothing to look for.
+        bar.state_mut().props.window_resize = None;
+        bar.state_mut().props.window_drag = Some(false);
+        props_changed(&surface, &bar);
+        assert!(surface.input.window_parts.borrow().is_empty());
+        assert_eq!(window_part(&surface, 5.0, 5.0), None);
+
+        // A view marked, then the app stopped: its views are gone.
+        bar.state_mut().props.window_drag = Some(true);
+        props_changed(&surface, &bar);
+        assert!(!surface.input.window_parts.borrow().is_empty());
+        reset(&surface);
+        assert!(surface.input.window_parts.borrow().is_empty());
     }
 
     #[test]

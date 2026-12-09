@@ -548,7 +548,7 @@ is merged into it as into a component: its functions and constants are the funct
 `describe.only(..)`: `Registry::function_members`; TS declares a namespace of the function's name, and the module is
 no export of its own). A function returning `Result` rejects
 the promise with the error (throws, when it runs in the call); a `NodeRef` parameter is a `ViewRef` in TS (the node's
-id, and its object again as a result).
+id, and its object again as a result); an `AnimatedRef` parameter is an `AnimatedValue` in TS (settable only, driven directly on the core via `set`/`stop`, and returning `AnimatedValue` from a `ModuleCx` or `async` call wraps a Rust animation node for JS).
 
 ## Classes
 
@@ -862,7 +862,7 @@ the rest (hint, role, state, described-by, live region, level, hidden) a compone
 (`Button`'s `accessibility_hint`). The attributes go on the root's node over the root's
 own, as the insets do: along a chain of components whose views' roots are components the outer wins,
 and accessibility actions add up. JS's on the top host are the outermost: the core keeps them on the instance rather
-than sending them to the node, so the root's own do not cover them, and one cleared (or a `None` given in Rust) lets
+than sending them to the node, so the root's own do not cover them, and one cleared (or a `None` or empty target list given in Rust) lets
 the root's own back. The role and state stay the root's: they say what the component is. Where the root takes a
 slot's props, every change goes through the same merge as its first render (`core/slots.rs`). A tooltip given so is
 an element of the giving view, made out of the tree, which the root's node shows as it shows JS's `tooltip`. The host's node listens to the
@@ -1225,7 +1225,7 @@ popups the same, through `popup::dropdown`), `Tooltip`'s `startingClass` / `star
 `endingClass` / `endingStyle` (its own `class` / `style` are the bubble's). `popup.rs`' `PopupPresence` follows the
 open state: opened, the popup is made with its starting look, which it keeps until the next display frame (or 50 ms
 where none comes, as `Toast`'s), so `transition-*` classes run from it; closed, it stays mounted with its ending look
-and `pointer-events-none`, while the touch screens' backdrop goes and presses outside are no attempts any more; Escape
+and `pointer-events-none`, while the touch screens' backdrop goes and presses outside, secondary clicks, Escape
 and back go to what is under it (the overlay below, the page, the app's keys: `PopupPresence::part` marks its overlay
 `closing`), for as long as its transitions then run: the platforms run transitions without reporting their end, so it asks the
 core (`ElementRef::transition_time`, an `Action::TransitionTime` the commit answers from the node's resolved
@@ -1416,7 +1416,8 @@ hint overlay itself, in the
 element (`Core::adopt_hint_tooltips` once its view made it one; Rust: `IntoTooltip for TooltipElement`), so the
 element is what the pointer rests on and what it is placed against. The core follows the pointer and the focus the
 keyboard moves to it (`focus-visible:`'s rule: a press that focuses it asks nothing) and asks (`on_hint_show` /
-`on_hint_hide`, with a `HintReason`: `onOpenChange`'s `reason` `"hover"` or `"focus"`); the
+`on_hint_hide`, with a `HintReason`: `onOpenChange`'s `reason` `"hover"` or `"focus"`; shown at once within the
+grace period, `Instant`, it skips its starting look: `PopupPresence::with_at_once`); the
 tooltip's open state (`OpenState`, controlled or not, `disabled` ignoring the requests) decides, as `hint_open`. The
 tooltip itself is the bubble (the app's `class` / `style`), its children what it says; it never takes the pointer
 (`pointer_events(None)`). An element's `tooltip` prop (`Interactive::tooltip`, `Prop::Tooltip`) takes any other

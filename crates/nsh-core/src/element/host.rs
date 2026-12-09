@@ -588,6 +588,14 @@ impl ShaderView {
         )
     }
 
+    /// The first frame for the current source was drawn (a `shader()`
+    /// fill or a `shader_effect()`). Called once per source; uniform
+    /// changes do not repeat it, and a refused pipeline ([`Self::on_error`])
+    /// never reports it.
+    pub fn on_ready<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.listen(EventKind::Ready, listener.into_listener(), events::unit)
+    }
+
     /// The program that draws its box, compiled once with
     /// [`Shader::compile`](crate::shader::Shader::compile) (a bound one
     /// draws the new program when it changes).
@@ -1466,8 +1474,9 @@ impl Overlay {
     }
 
     /// Internal (components): while `closing` (a popup on its way out),
-    /// [`Self::on_cancel`] hears no Escape or back: they go to what is
-    /// under it, as if it were gone.
+    /// [`Self::on_cancel`] hears no Escape or back and
+    /// [`Self::on_press_outside`] hears no presses outside: they go to
+    /// what is under it, as if it were gone.
     #[doc(hidden)]
     pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
         self.bind_prop(closing, |c| Prop::Overlay(OverlayProp::Closing(c)))

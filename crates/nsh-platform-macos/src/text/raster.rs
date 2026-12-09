@@ -1323,6 +1323,14 @@ fn collect_after(delay: Duration) {
     }
 }
 
+/// Marks idle pooled text-raster surfaces volatile immediately (for
+/// backgrounding and OS memory pressure) so the kernel can reclaim their
+/// backing pages without waiting for [`QUIET`], leaving in-use surfaces
+/// untouched.
+pub(crate) fn trim_idle() {
+    POOL.collect(now(), true);
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -2379,6 +2387,26 @@ mod tests {
         with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
     }
 
+    #[test]
+    fn trim_idle_marks_free_surfaces_volatile_without_touching_in_use_ones() {
+        let pool = Pool::new();
+        let in_use = pool.take(40, 27).unwrap();
+        let idle = pool.take(40, 28).unwrap();
+        let idle_ptr: *const IOSurfaceRef = &*idle;
+        let in_use_ptr: *const IOSurfaceRef = &*in_use;
+        drop(idle);
+        // Immediate collection (`all = true`, as `trim_idle` calls) marks the
+        // free surface volatile without waiting for `QUIET` and leaves the
+        // held surface non-volatile.
+        pool.collect(0, true);
+        assert!(volatile(&pool, idle_ptr));
+        assert!(!volatile(&pool, in_use_ptr));
+        assert_eq!(
+            purgeability(&in_use),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+    }
+
     /// The detached AppKit hierarchies of these tests, one at a time: no
     /// window or application ever joins them, and no two tests touch AppKit's
     /// class/object state at once.
@@ -2735,6 +2763,69 @@ mod tests {
         assert!(
             alpha_from(&shown, 90),
             "the first frame shows the latest text at the right"
+        );
+    }
+
+    /// A leaf text emptied at a zero frame (a `display: none` panel) and
+    /// given its frame back draws on its own surface: what Core Animation
+    /// shows of that picture is all of it, not the place its text had in
+    /// the atlas it was first shown from.
+    #[test]
+    fn an_emptied_leaf_text_draws_its_whole_picture_again() {
+        let _guard = detached_views_lock();
+        const LABEL: u32 = 721;
+        const SIBLING: u32 = 722;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        items.extend(create_and_insert(LABEL, 0.0, 0.0, 180.0, 32.0));
+        items.extend(create_and_insert(SIBLING, 0.0, 44.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, LABEL, "old left", 4.0));
+        items.push(positioned_text_item(&engine, SIBLING, "old beside", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let label = mounted_view(&surface, LABEL);
+        let label_layer = label.shown_layer().expect("a text layer");
+        assert!(label.is_leaf_layer(), "the label is a leaf");
+        assert_ne!(
+            label_layer.contentsRect(),
+            crate::text::UNIT_RECT,
+            "the label shows its place in a shared atlas"
+        );
+
+        // Emptied, as a panel hidden with `display: none` empties its
+        // leaves: a zero frame, and redrawn on its own surface when the
+        // frame comes back, with no new text (and no raster) to show.
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![frame_item(LABEL, 0.0, 0.0, 0.0, 0.0)],
+            },
+            &mut state,
+        );
+        assert_eq!(
+            label_layer.contentsRect(),
+            crate::text::UNIT_RECT,
+            "an emptied leaf keeps no atlas place"
+        );
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![frame_item(LABEL, 0.0, 0.0, 180.0, 32.0)],
+            },
+            &mut state,
+        );
+        label_layer.displayIfNeeded();
+        assert_eq!(
+            label_layer.contentsRect(),
+            crate::text::UNIT_RECT,
+            "drawn on its own surface, the layer shows all of its picture"
+        );
+        let shown = layer_pixels(&label_layer);
+        assert!(
+            alpha_before(&shown, 70),
+            "the text is drawn again at the left"
         );
     }
 }

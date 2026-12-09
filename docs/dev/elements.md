@@ -494,7 +494,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
   changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
-  themselves. `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
+  themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
+  `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
+  The Web encoder retains the scalar form for one id and uses an array for multiple ids. AppKit returns linked UI
+  elements, UIA returns ControllerFor providers and GTK sets the `CONTROLS` relation in `access::end_batch` once the
+  batch's widgets and input editors exist. UIKit and Android have no mapping in NSH.
+  `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
   field's error line), looked up the same way into `Accessibility::described_by`; while that element is there, its
   text (its labels and texts, the hidden ones left out) is also `Accessibility::description`, in the place of the
   element's own `accessibilityDescription`, so every platform reads it where it reads a description; the web also
@@ -551,7 +556,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`SharedString`: the DOM's spelling for named keys, else the character the layout reports, its case kept), the
   physical `code` in the DOM's spelling (`"KeyA"`, `"ArrowLeft"`, `"NumpadEnter"`, `"ShiftLeft"`; `""` when the
   source has no genuine physical identity — GPUI's logical events, synthetic input — and never inferred from
-  `key`), modifiers, repeat and `default_prevented`. `default_prevented` is DOM-shaped observable state: the
+  `key`), modifiers, repeat, `default_prevented` and `cancelled` (set on `KeyUp` when the platform cancelled the
+  release, such as Android's `FLAG_CANCELED` or `onBackCancelled`). `default_prevented` is DOM-shaped observable state: the
   mounted capture rule's decision for that one transition, computed before the platform runs a default. It is not
   a veto a listener can cast: the UI thread never waits for JS or Rust callbacks, which are told afterwards, so
   GTK's propagation loop, AppKit's default handling and beep, Win32's `TranslateMessage` and `DefWindowProc`, and
@@ -582,7 +588,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   unknown code is never derived from the key code; `repeat` is `getRepeatCount() > 0`; and `default_prevented` is
   the rule `KeyCaptures.java` matched before Android's defaults. A system key (Back, Home, volume, media, camera,
   call) is never captured, not even by `all`, and is still notified; a `KeyUp` is notified at the focus that has it
-  now, even when the app's shortcuts owned the press.
+  now, even when the app's shortcuts owned the press or Android cancelled the release (`FLAG_CANCELED` / `onBackCancelled`,
+  which reports `cancelled: true` with `default_prevented: false`).
   The generated props are common host props, as `focusable` is: a `Scroll`, `List` or `Overlay` can listen or
   capture for a focused descendant with the same typed Rust and TSX interface as `View`.
 - **System UI**: the status bar follows UIKit, where the topmost view controller's `preferredStatusBarStyle` decides
@@ -796,8 +803,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   and the view its place in its parent (`Core::covering`, `OverlayState::covered`), so the overlay stays put while
   its rows scroll; without the view (not rendered, nothing selected) the overlay is placed on its side as usual.
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
-  anchor and the overlays inside it: while an overlay listens, the shown overlays, its anchor and root view listen to
-  touches, and the core reads each touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
+  anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
+  popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root
+  view listen to touches, the root view gets `onPressOutside` for secondary-click dismiss, and the core reads each
+  touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
   overlay listening only, not one on its way out (`OverlayProp::Closing`, which `nsh-base`'s popups set through
   `PopupPresence::part`), for the back button and the escape gesture, not one that hears only Escape
@@ -833,7 +842,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `TooltipDefaults` grace period, Radix's `skipDelayDuration`): `onMouseLeave` of an anchor whose hint the pointer
   showed, in the view, starts the grace period (`Overlays::grace_from`, on the engine's clock), and `onMouseEnter`
   within the grace period (`HINT_GRACE_PERIOD`, 300 ms, fixed), or while another hint the pointer showed is
-  still in the view (an anchor inside another), shows it at once instead of starting the task (`Core::hint_skips_delay`).
+  still in the view (an anchor inside another), shows it at once instead of starting the task (`Core::hint_skips_delay`), asking with `HintReason::Instant` so its
+  owner skips its entrance too (`Tooltip` mounts in its look, without its starting look: Radix's `instant-open`).
   A touch down on an anchor or Escape ends the period (acting on the anchor, as `gpui-component`'s press hides its
   tooltip with none); hints the focus or the owner showed start none. A hint whose delay never ends (`HINT_ENDLESS`,
   `Tooltip`'s `delay` of `Infinity`) takes no part and still waits. In every idiom the focus the keyboard moved shows it too (WAI-ARIA's tooltip

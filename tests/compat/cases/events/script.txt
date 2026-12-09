@@ -3,11 +3,14 @@
 # carry when they happened.
 tap id:case-events-keyboard
 expect Key route: none
-event id:keyboard-target onKeyDown key=Enter code=Enter defaultPrevented=false repeat=false timestamp=1000
+event id:keyboard-target onKeyDown key=Enter code=Enter defaultPrevented=false repeat=false cancelled=false timestamp=1000
 expect Key route: target-down outer-down
-event id:keyboard-target onKeyUp key=Enter code=Enter defaultPrevented=false repeat=false timestamp=1250
+event id:keyboard-target onKeyUp key=Enter code=Enter defaultPrevented=false repeat=false cancelled=false timestamp=1250
 expect Key route: target-down outer-down target-up outer-up
 expect Key held: 250 ms
+expect Key cancelled: false
+event id:keyboard-target onKeyUp key=Enter code=Enter defaultPrevented=false repeat=false cancelled=true timestamp=1500
+expect Key cancelled: true
 covers [events] onKeyDown
 covers [events] onKeyUp
 # events-context-menu

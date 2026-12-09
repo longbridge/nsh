@@ -31,7 +31,7 @@
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
   Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26 and macOS 26), `writingDirection` (a text's base direction, from
+  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
@@ -59,7 +59,12 @@
   `StylePatch::apply_defaults` applies before the classes) and the typed `.flex()`, while views that set no display
   keep React Native's column; `block` /
   `flow-root` use Taffy's block layout, and so do `inline` / `inline-block`: a browser blockifies inline boxes in flex
-  and grid containers, which every NSH parent but a block is (there is no inline formatting context). Variants: `dark:`, `sm:`…`2xl:` / `max-*:` / `min-[..]:`, `portrait:` /
+  and grid containers, which every NSH parent but a block is (there is no inline formatting context). Variants: `dark:`, `sm:`…`2xl:` / `max-*:` / `min-[..]:`, container queries `@sm:`…`@7xl:` / `@max-*:` / `@[..]:` (`/name` for
+  `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
+  laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
+  resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
+  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /
   `focus:` / `focus-within:` (text inputs always report their focus, so the views around one read it) / `disabled:` / `enabled:` / `selected:` (`accessibilityState.selected`, a `Button`'s
@@ -94,7 +99,9 @@
   the same way (`Interactive::project_group_active(group)`, `Prop::ProjectedActive`): the control is a group of an
   NSH name (`Switch`'s `nsh-switch`), so the platform reports its press, and the part's `active:` classes and active
   style apply while that group is pressed, besides the part's own press (`classes::styled_states`); a press change of
-  the group restyles those parts in its `restyle_subtree` walk (`group_press_changed`). They change as for any other
+  the group restyles those parts with its other readers (`restyle_group_readers`, `group_press_changed`). A group's
+  change restyles only the nodes inside it that read the group name and state bits that changed, and walks only the
+  subtrees that hold such readers. The parts change as for any other
   state: a transform animates with `transition-*`, a width at once, so a thumb that stretches smoothly scales
   (`origin-left active:scale-x-125` with `transition-transform`). `focus-within:` (and
   `focusWithinStyle`, `.focus_within(..)`) is the core's: the platforms report `FOCUSED` for whatever view the
@@ -127,7 +134,10 @@
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
   value is replaced the same way (`rounded-[var(--radius)]` is `rounded-[12px]`); other functions there stay as
-  written. When the design
+  written, and arbitrary lengths accept a restricted `calc()` (either `length + length` / `length - length` in `px` /
+  `rem` / `pt`, or a length scaled by unitless `*` / `/` factors, with or without `_` spaces around operators:
+  `rounded-[calc(var(--radius)*0.8)]`, `text-[length:calc(var(--text-ui)*14/13)]`; `calc(env(...))` on spacing
+  utilities keeps its own path). When the design
   tokens the app draws with change (`Core::set_tokens`, `set_host_tokens`; a host's keep the app's names they lack,
   `Tokens::over`), `Core::class_tokens_changed` drops the cached strings that name tokens and resolves
   their nodes (and the app's classes on Rust components) again; when the names change, every class.
@@ -136,7 +146,7 @@
   inherited `currentColor`): its layout, view, text, paint and node-prop records are `Rc`s installed by pointer
   through the same `Core::install_style` as a node's own style. A node whose style reads more than that (an inline
   style, `group-*`, `data-*`, `ch`, a `space-*` parent, `env()`, insets, an input) resolves alone. A theme or platform
-  change clears the cache; a token change drops the entries naming tokens. `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
+  change clears the cache; a token change drops the entries naming tokens. `nsh check`, `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
   unknown class '...'`, target `nsh::build`); the core logs each unknown class once at run time. Settings
   that are props in React Native are style keys here, as in CSS (`numberOfLines`, `textOverflow`, `userSelect`,
   `pointerEvents`, `objectFit`; `line-clamp-*`, `truncate`, `text-ellipsis`, `select-*`, `pointer-events-*`,
@@ -147,7 +157,8 @@
   `snap-*`, `scroll-*`, `overscroll-*`, `touch-*`, `isolate`) or without CSS in Tailwind (a negative
   where Tailwind has none: `-gap-4`, `-p-2`; fractions and `full` on padding, margin and gaps; non-integer `z-*`; bare
   `inset-shadow` without a theme value). Rendering hints are accepted and do nothing (`ignored` in
-  `tailwind/mod.rs`: `antialiased`, `will-change-*`'s values, ...). `space-x/y-*` (and `-reverse`) are margins on each
+  `tailwind/mod.rs`: `isolation-auto`, `will-change-*`'s values, ...); `antialiased` / `subpixel-antialiased` set
+  `fontSmoothing`, as their CSS does. `space-x/y-*` (and `-reverse`) are margins on each
   element child but the last, as Tailwind's `:where(& > :not(:last-child))`: the parent's `ClassProps::space`, which
   the core applies to a child's style before its classes and inline style (`classes.rs` `space_of`), so the child's
   own margins win. An important space utility is applied after normal child styles and before the child's important classes; an insert or removal restyles only the children whose last-ness changed (`spacing_changed`).
@@ -318,7 +329,12 @@
   (`-grid-cols-*`, `-col-span-*`, `-auto-cols-*`) are unknown, and an invalid arbitrary `col-[…]` / `row-[…]` /
   `auto-cols-[…]` / `auto-rows-[…]` sets nothing, as a browser drops the declaration); text
   `textDecorationStyle` (`double` / `dotted` / `dashed` / `wavy`), `textDecorationThickness`, `textUnderlineOffset`, `em`
-  letter spacing and unitless line heights (multiples). Translations by a fraction of the size (`translate-x-1/2`) are resolved by
+  letter spacing and unitless line heights (multiples), and `fontSmoothing` (CSS's `-webkit-font-smoothing`).
+  Text defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance. Explicit
+  `auto` (or the `subpixel-antialiased` class) resets an inherited value. The web encoder writes explicit smoothing
+  values as CSS for each run, and macOS turns off `CGContextSetShouldSmoothFonts` for `antialiased` runs. The browser
+  setting takes effect on macOS. Other native backends use their platform's
+  text rendering. Translations by a fraction of the size (`translate-x-1/2`) are resolved by
   the core against the frame and sent again when the size changes.
   iOS: shadows are one `CALayer` per shadow with a `shadowPath` (outer shadows masked to outside the box, inset ones to the padding
   box), gradients `CAGradientLayer`, transitions explicit `CABasicAnimation`s from the presented values, keyframes

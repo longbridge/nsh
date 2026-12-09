@@ -172,7 +172,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   imported and the UI sets' crates ship (`DevServer::serve_files`, by name, any type), and from the app's directory only
   media files (images, fonts, audio, video by extension) outside hidden directories, `.nsh`, `node_modules` and
   `target`, also after following links (`asset_in_root`); sources, `nsh.json`, `.env`, JSON and other files return
-  404. `/ws` takes native hosts (no `Origin`) and the dev server's own web page: a browser's `Origin` must be
+  404. Files go out as they are read from disk (`crates/nsh-dev/src/range.rs`, 64 KiB at a time), whole or by one
+  byte range (`Range: bytes=…`, 206), as media players (AVFoundation's) read them; `SiteServer` answers with the same
+  reader, and sends a precompressed copy (`.br`, `.gz`) only for a whole file.
+  `/ws` takes native hosts (no `Origin`) and the dev server's own web page: a browser's `Origin` must be
   `http(s)://` plus the request's `Host`, an IP address or `localhost` (`allowed_origin`), so another page open in a
   browser, even on loopback or under a name rebound to this machine, gets 403. Every other path (`/bundle.js`,
   `/assets/…`, the web host's page and files) takes only a `Host` that is an IP address or `localhost`
@@ -249,9 +252,13 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   it). The script is an ES module importing `nsh:hot` and the namespaces of the native modules the app imports statically, for the
   factories' `require`. Native `import()` expressions load on demand, so a platform branch can select its host's APIs;
   the full import catalog still checks that the host serves every required UI set. An edit importing a native module the running script did not makes the host reload. After a
-  rebuild the CLI compares the chunks with the last good build and publishes a patch (`ServerMessage::Patch`, protocol
-  v2) before the full bundle; hosts running the patch's base apply it in place (`EngineControl::hot_update`,
-  ~0.2–0.5ms) and otherwise load the bundle. The runtime runs the changed modules again, plus the importers of modules
+  rebuild the CLI compares the chunks with the last build whose update went out and publishes a patch
+  (`ServerMessage::Patch`, protocol v2) before it compiles the full bundle's bytecode (`DevServer::publish_hot`): hosts
+  running the patch's base apply it in place (`EngineControl::hot_update`, ~0.2–0.5ms) while it compiles, and the others
+  load the bundle that follows. A build whose script is the same as the last one's (a save that changes nothing, a
+  fix undoing a broken edit) keeps that bytecode; its patch (`true`) still clears the hosts' build error. When the
+  bytecode does not compile, the patch went out already: the build's error is shown and the next build's patch
+  applies to it. The runtime runs the changed modules again, plus the importers of modules
   that do not accept their own updates, up to the entry. The bundler's hot transform (`crates/nsh-bundler/src/hot.rs`,
   before the JSX is compiled) wraps top-level components (capitalized functions whose body has JSX) in stable proxies
   keyed by module and name, with a signature of their code plus the module's other code: a proxy is a memo over a
@@ -816,9 +823,11 @@ finite transition rather than its first frames. Screenshots come back as base64 
 on graphical targets, versioned UTF-8 Cell JSON on `tui`. The test's side saves them, as the host may run on another machine. `app.window(id)`'s steps (`TestStep::WindowState`, `PressWindowClose`, `WindowScreenshot`) name a window of the app by its id; the agent finds its root node in the model (`Scene::window_root`) and asks the platform (`Native::window_state`, `press_window_close`, `window_screenshot`), and `Native::target_window` names the window each step on a view acts in. Their defaults name the first app window (or no window), so a platform starts with the app's declared windows and adds `Window.open`'s. `open`'s manual clock reaches the host in the
 test's setup (`TestEnvironment::clock`, its start in Unix milliseconds): `Model::set_up_engine` starts the engine on
 `Clock::manual(start).with_frames()`, and the host hands the started engine back (`Model::engine_started`). The
-test's `clock` steps are `TestStep::Clock` (`ClockChange::RunFor`, `FastForward`, `SetSystemTime`; the web's
-`SceneQuery::Clock`, after which the page pumps its engine), which `Model::move_clock` takes as the headless driver
-does, through `EngineControl::advance_clock`; `wait` moves the clock by its time too (`driver.rs`'s `Remote`), and
+test's `clock` steps are `TestStep::Clock` (`ClockChange::RunFor`, `FastForward`, `SetSystemTime`, `Pause`, `Resume`;
+the web's `SceneQuery::Clock`, after which the page pumps its engine), which `Model::move_clock` takes as the headless
+driver does, through `EngineControl::advance_clock` (`Pause` and `Resume` through `EngineControl::hold_clock`: held, the
+display's frames no longer move the clock, and a frame the app asks for waits for the test's next move of it); `wait`
+moves the clock by its time too (`driver.rs`'s `Remote`), not while held, and
 the agent's waits move it as the headless driver's do: `TestStep::WaitFor` a frame (16 ms) at a time between its
 looks (`Agent::next_frame`: `Scene::move_clock`, then `FRAME_LOOK`, 2 ms, for a batch), by its timeout at most,
 failing once as much real time passed too, and `waitUntil` takes `TestStep::NextFrame` between calls of its
@@ -828,7 +837,9 @@ clock that moves with frames (`Clock::moves_with_frames`) is the display's pace 
 platform shows moves it to a frame after the last (`nsh_core::time::FRAME`, 1/60 s) before it runs, and while the
 engine moves it (`Driver::advance` with `frames`) the frames the app waits for run on the way, a frame apart, as a
 headless display's do; the platform's own animations run in real time, as do stubbed responses' delays (the test's
-side holds them, outside the app's clock). `open`'s locale, reduced motion and safe area, when it gives them (a
+side holds them, outside the app's clock). While a test holds the clock (`Scene::clock_held`) the agent's waits move it no more, and settling does not wait for the animations, which stand: on Windows the
+surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
+the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
 set otherwise), reach the
 host in the test's setup (`TestEnvironment`, `DevServer::set_test_environment`) and its engine pins them
@@ -1238,11 +1249,32 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 
 Builds that link nothing of the app's own (`rust_app.rs`):
 
+- An app with no `"rust"` whose Rust nshm are all ones the prebuilt macOS development host serves (`runtime_nshm.rs`:
+  nsh's own `nsh-extra`, and `nsh-icon` from crates.io at the major version the host links) builds nothing for
+  `nsh run` / `nsh dev --target macos`: the distribution's host is built with its `nshm` feature (`nsh-extra` with
+  every module, `nsh-icon`'s `<Icon>`), and `nsh` asks it for their sets (`nsh-macos-host --describe-nshm`), keeping
+  only the `nsh-extra` modules of the features the app turns on. `nsh package --target macos` on Apple silicon takes
+  the same path when the prebuilt release runner has them as parts: `nsh-macos-app`'s `nshm` feature reaches each
+  `nsh-extra` module through a gate (`nsh_part_extra_<module>`) and `nsh-icon` through `nsh_part_icon`, the link kit
+  relinks the runner with only the modules the app turns on (and `<Icon>` when it has `nsh-icon` or an icon set), and
+  the kit's `nshm.json` (`nsh-extra`'s `[package.metadata.nsh]`, written by `cargo xtask dist`) gives the
+  `Info.plist` keys and entitlements of those features, merged as Cargo's metadata would be. A host or runner of
+  another nsh version, a fork of either nshm, any other Rust nshm, the other targets and `--arch x86_64|universal` take
+  the builds below. A CLI run from a checkout builds its own host (with `nshm`) unless `NSH_RUNTIME` points at a
+  prebuilt one.
 - An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
   line tables, not incremental), and `nsh run --release` uses that development host too: one build of an nshm. A build no app used for 30 days is removed when a new one starts; the app's
-  own old `.nsh/rust` is removed.
+  own old `.nsh/rust` is removed. All of them build in one target directory (`~/.nsh/target`, `RustApp::target_dir`),
+  so a new fingerprint reuses the third-party units it shares with an earlier one; what a new nsh rebuilds is
+  `nsh-core`'s dependents and the nshm. Each build keeps `inputs.json` (`SharedInputs`), and a new one says which
+  input changed since the closest earlier build of the same nshm (nsh, an nshm's version or features, the Apple
+  minimums). `nsh add`, `nsh update` and `nsh upgrade` (a released or nightly nsh, not on CI, not with
+  `NSH_PREBUILD=0`) start `nsh prebuild` in the background for the app in the current directory (log:
+  `~/.nsh/builds/prebuild.log`): the describing program and this machine's development host, holding
+  `.prebuild.lock` in the build; `nsh run` waits on that lock instead of building beside it. Design and the longer-term
+  options (prebuilt SDK, native-module ABI): nsh-docs `dev/nshm-builds.md`.
 - Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
   app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
 - When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
@@ -1340,7 +1372,7 @@ The Intel job (`macos-15-intel`, Xcode 16.4: Xcode 26 does not run on Intel Macs
 and Catalyst runtimes for x86_64 (`x86_64-apple-ios`, `x86_64-apple-ios-macabi`) and checks they have the iOS 18
 SDK or newer; it has no device runner and no embedding SDK.
 
-`.github/workflows/release.yml` runs `cargo xtask dist` on macOS (Apple silicon, with the iOS and Mac Catalyst
+The `nsh.yml` workflow in [native-shell/publisher](https://github.com/native-shell/publisher) runs `cargo xtask dist` on macOS (Apple silicon, with the iOS and Mac Catalyst
 runtimes and the iOS SDK, and Intel), Linux and Windows (x86_64 and arm64), each with the desktop runtime and the GPUI
 and terminal development hosts of its machine. The components the same on every machine,
 `android` and `web`, come from x86_64 Linux's build alone: every other build sets `NSH_DIST_NO_ANDROID` and
@@ -1361,7 +1393,7 @@ the run) and publish the draft release the run creates once every platform has b
 without a tag builds the archives only (the run's artifacts): a dry run before tagging, and how to check a change to
 the workflow or to how xtask builds the distribution (`dist.rs`, `android.rs`, `ios.rs`, `cargo.rs`).
 
-Every night (18:00 UTC) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
+At 18:30 UTC (except Wednesday release day in Singapore) the same workflow builds the latest `main` and publishes it as the release `nightly`, a
 prerelease never marked latest, so `releases/latest` and the package managers keep the stable release. A night
 whose `main` the nightly already has builds nothing (the `plan` job compares the commits). There is one `nightly`
 tag: each build deletes the previous nightly release and its tag and creates them again at the new commit (moving
@@ -1373,7 +1405,7 @@ it; the CLI keeps the workspace version, and `-V` shows the commit and `nightly`
 requests and the merge queue never run it: its three builds are CI's longest and held the runners the queue waited for. The binaries are not signed: macOS quarantines downloads from a browser (`xattr -dr
 com.apple.quarantine nsh`), and the Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later).
 
-The same tag runs `.github/workflows/release-crate.yml`, which publishes the library crates to crates.io (secret
+The same tag dispatches `nsh-crates.yml` in the publisher repository, which publishes the library crates to crates.io (secret
 `CARGO_REGISTRY_TOKEN`): the main workspace's crates that do not inherit `publish = false` (they set `homepage`,
 `readme` and `repository` instead), then `nsh-platform-gpui` from `crates/gpui`. The hosts, the runners,
 `nsh-platform-web` and xtask are never published. A new version also sets the `version` of the `nsh-*` entries of
@@ -1432,22 +1464,10 @@ tests, in a job of their own, because they spend minutes building what they run;
 stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
-The release (`release.yml`: `Plan`, the x86_64 Linux and Windows builds, `Release`, `Nightly`) and the crates'
-publication (`release-crate.yml`) run on the self-hosted runners first, so a release does not wait behind the
-organization's other jobs for GitHub's. Only the `public` runners serve this public repository, and they are x86_64
-Linux and Windows machines: the macOS and ARM builds stay on GitHub's runners. GitHub's runners take over:
-
-- for the whole run when it asks for them (the dispatch input *github-runners*, or the repository variable
-  `RELEASE_RUNNERS=github`): the way to release while the self-hosted runners are down, since `Plan`, which picks the
-  runners, cannot fall back on its own;
-- for a system whose self-hosted runners are all offline, when the secret `RUNNERS_TOKEN` (a token with the
-  organization permission "Self-hosted runners: Read") lets `Plan` see them (`.github/actions/runners`);
-- for a job that fails on a self-hosted runner: `dist-github` builds the archives still missing, `Release (GitHub)`
-  and `Nightly (GitHub)` run their job again, `publish-github` publishes the crates not on crates.io yet. A Linux build
-  checks that the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
-
-`Release` and `Nightly` start once every platform built, either way, and check that no archive is missing. The
-Homebrew formula's update and the website's deployment run on GitHub's runners.
+Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.
+Tag pushes dispatch both workflows using the source secret `NATIVE_SHELL_DISPATCH_TOKEN`.
+Publishing a stable draft dispatches a nightly refresh. Manual runs start directly
+in publisher. See its README for credentials and rerun commands.
 
 ### Benchmarks
 

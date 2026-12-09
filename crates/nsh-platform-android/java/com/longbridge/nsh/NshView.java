@@ -28,8 +28,6 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -205,6 +203,8 @@ public class NshView extends FrameLayout {
         TextLayouts.cacheDir = context.getCacheDir();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
+        // What is kept only to draw faster goes under memory pressure and in the background.
+        Caches.watch(context);
         mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -616,6 +616,20 @@ public class NshView extends FrameLayout {
         String json = data == null ? null : Json.stringify(data);
         synchronized (hostLock) {
             return handle != 0 && Native.sendHostEvent(handle, name, json);
+        }
+    }
+
+    /** A component's event ({@link NshComponentContext#emit}): any thread, serialized with destroy as {@link #send}. */
+    void componentEvent(int id, String event, String json) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentEvent(handle, id, event, json);
+        }
+    }
+
+    /** A component's own size ({@link NshComponentContext#setSize}): any thread, as {@link #componentEvent}. */
+    void componentSize(int id, float width, float height) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentSize(handle, id, width, height);
         }
     }
 
@@ -1099,6 +1113,8 @@ public class NshView extends FrameLayout {
         int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
         if (next == lifecycle) return;
         lifecycle = next;
+        // Out of the background: the next stay there trims the caches again.
+        if (next != 2) Caches.shown();
         publishEnvironment(getRootWindowInsets());
     }
 
@@ -1551,14 +1567,7 @@ public class NshView extends FrameLayout {
             String http = assetHttp;
             File dir = assetDir;
             String apk = assetApk;
-            if (http != null) {
-                HttpURLConnection c = (HttpURLConnection) new URL(http + path).openConnection();
-                try {
-                    return Net.readAll(c.getInputStream());
-                } finally {
-                    c.disconnect();
-                }
-            }
+            if (http != null) return Net.readDevServer(http + path);
             if (dir != null) {
                 try (InputStream in = new FileInputStream(new File(dir, path))) {
                     return Net.readAll(in);

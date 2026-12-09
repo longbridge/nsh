@@ -107,6 +107,7 @@ pub(crate) fn trim() {
     if TRIMMED.with(|t| t.replace(true)) {
         return;
     }
+    crate::render::clear_motion_caches();
     crate::decor::clear_caches();
     crate::image::clear_bitmaps();
     let gfx = GFX.with(|g| g.borrow().clone());
@@ -125,12 +126,14 @@ pub(crate) fn trim() {
             dxgi3.Trim();
         }
     }
+    crate::app::release_process_memory();
 }
 
 fn clear_device_caches() {
     crate::canvas::clear_thread_cache();
     crate::decor::clear_thread_cache();
     crate::render::clear_geometry_cache();
+    crate::render::clear_motion_caches();
     crate::text::clear_thread_cache();
     crate::image::clear_thread_cache();
     crate::shader::clear_thread_cache();

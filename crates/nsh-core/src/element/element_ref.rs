@@ -161,6 +161,170 @@ impl super::JsValue for ElementTarget {
     }
 }
 
+/// Ordered elements another one names for assistive technologies
+/// ([`super::Accessible::accessibility_controls`]): built from a single
+/// [`ElementRef`], an `Option<ElementRef>`, or a list (`Vec`, array,
+/// slice). Empty names none.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ElementTargets(pub(crate) Vec<ElementTarget>);
+
+impl From<ElementRef> for ElementTargets {
+    fn from(element: ElementRef) -> Self {
+        Self(element.element_target().into_iter().collect())
+    }
+}
+
+impl From<Option<ElementRef>> for ElementTargets {
+    fn from(element: Option<ElementRef>) -> Self {
+        Self(
+            element
+                .and_then(|e| e.element_target())
+                .into_iter()
+                .collect(),
+        )
+    }
+}
+
+impl From<Vec<ElementRef>> for ElementTargets {
+    fn from(elements: Vec<ElementRef>) -> Self {
+        Self(
+            elements
+                .iter()
+                .filter_map(ElementRef::element_target)
+                .collect(),
+        )
+    }
+}
+
+impl From<&Vec<ElementRef>> for ElementTargets {
+    fn from(elements: &Vec<ElementRef>) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
+impl<const N: usize> From<[ElementRef; N]> for ElementTargets {
+    fn from(elements: [ElementRef; N]) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
+impl<const N: usize> From<&[ElementRef; N]> for ElementTargets {
+    fn from(elements: &[ElementRef; N]) -> Self {
+        Self::from(elements.as_slice())
+    }
+}
+
+impl From<&[ElementRef]> for ElementTargets {
+    fn from(elements: &[ElementRef]) -> Self {
+        Self(
+            elements
+                .iter()
+                .filter_map(ElementRef::element_target)
+                .collect(),
+        )
+    }
+}
+
+impl FromIterator<ElementRef> for ElementTargets {
+    fn from_iter<I: IntoIterator<Item = ElementRef>>(iter: I) -> Self {
+        Self(
+            iter.into_iter()
+                .filter_map(|e| e.element_target())
+                .collect(),
+        )
+    }
+}
+
+crate::static_reactive!(
+    ElementTargets: ElementTargets,
+    ElementRef,
+    Option<ElementRef>,
+    Vec<ElementRef>,
+);
+
+impl super::reactive::IntoReactive<ElementTargets> for &Vec<ElementRef> {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets> for [ElementRef; N] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets> for &[ElementRef; N] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+impl super::reactive::IntoReactive<ElementTargets> for &[ElementRef] {
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Static(ElementTargets::from(self))
+    }
+}
+
+macro_rules! reactive_element_targets {
+    ($($source:ty),* $(,)?) => {$(
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::Reactive<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                self.map(ElementTargets::from)
+            }
+        }
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::Signal<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+            }
+        }
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::Memo<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+            }
+        }
+        impl super::reactive::IntoReactive<ElementTargets> for super::reactive::ReadSignal<$source> {
+            fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+                super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+            }
+        }
+    )*};
+}
+
+reactive_element_targets!(ElementRef, Option<ElementRef>, Vec<ElementRef>);
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Reactive<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        self.map(ElementTargets::from)
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Signal<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::Memo<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
+impl<const N: usize> super::reactive::IntoReactive<ElementTargets>
+    for super::reactive::ReadSignal<[ElementRef; N]>
+{
+    fn into_reactive(self) -> super::reactive::Reactive<ElementTargets> {
+        super::reactive::Reactive::Bound(Rc::new(move || ElementTargets::from(self.get())))
+    }
+}
+
 impl ElementTarget {
     /// Node `node` (JS's ref).
     pub(crate) fn of_node(node: NodeId) -> Self {
@@ -619,9 +783,20 @@ impl ElementRef {
     /// pointer left the element. For a component whose own hit layer lies
     /// over content the app renders (a table's cells), from the hit layer's
     /// `onMouseMove` and `onMouseLeave`. The element's own `pointerEvents`
-    /// do not count.
-    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) {
-        self.reach(|node, executor| executor.act(Action::HoverAt(node, mouse)));
+    /// do not count. Answers the cursor of the innermost view under the
+    /// pointer that sets one ([`crate::Cursor::Auto`] for none, or when the
+    /// pointer left), for the hit layer to show: the platforms pick the
+    /// cursor from the view under the pointer, which is the hit layer's.
+    pub fn hover_at(&self, mouse: Option<crate::MouseEvent>) -> Answer<crate::Cursor> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::HoverAt(node, mouse, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(crate::Cursor::Auto);
+        }
+        answer
     }
 
     /// How long the element's transitions run (`transition*`: the

@@ -367,7 +367,7 @@ impl Shaders {
     pub(crate) fn render(
         &mut self,
         nsh_view: &JObject<'_>,
-        refusals: &mut Vec<(u32, u64)>,
+        refusals: &mut Vec<(u32, u64, bool)>,
     ) -> bool {
         let Some(Some(renderer)) = &self.renderer else {
             return false;
@@ -417,8 +417,11 @@ impl Shaders {
             told.0 = replaces;
             let fresh = view.wants_frame()
                 && view.render_with_refusal(renderer, now, &mut |revision| {
-                    refusals.push((id, revision));
+                    refusals.push((id, revision, false));
                 });
+            if let Some(revision) = view.take_first_frame() {
+                refusals.push((id, revision, true));
+            }
             // Presented to its window: Java has nothing to copy or draw.
             if (fresh && !view.on_window()) || flipped {
                 let frame = view.frame();

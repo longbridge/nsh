@@ -36,6 +36,13 @@ pub(crate) extern "C" fn nsh_shader_pipeline_refused(id: u32, source_revision: u
     super::send(|app| app.control.shader_pipeline_refused(id, source_revision))
 }
 
+/// Reports a fill's or an effect's first frame drawn for the source that
+/// was mounted (`onReady`).
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_shader_first_frame(id: u32, source_revision: u64) -> f64 {
+    super::send(|app| app.control.shader_first_frame(id, source_revision))
+}
+
 /// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
 /// which is all a runtime without a compiler can have.
 pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
@@ -164,7 +171,7 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
         "progress": layer.progress,
         "progressSlot": layer.progress_slot(),
     });
-    if layer.role == ShaderRole::Fill && layer.source_revision != 0 {
+    if matches!(layer.role, ShaderRole::Fill | ShaderRole::Effect) && layer.source_revision != 0 {
         encoded["sourceRevision"] = layer.source_revision.to_string().into();
     }
     encoded.to_string()

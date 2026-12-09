@@ -278,6 +278,10 @@ fn rust_files(name: &str, id: &str, source: Option<&Path>) -> Vec<(&'static str,
 /// for `src/main.rs`, with features chosen so `cargo run` runs the Rust root
 /// without linking QuickJS. Its own workspace, so an app inside another
 /// project builds on its own.
+/// A crate of a TSX app (not `desktop`) takes `nsh-base` without its default
+/// features: they would turn on the editors, charts, terminal and highlighting
+/// in every release runner, whatever the bundle reaches (#4781). A crate
+/// whose Rust code makes one of them names it: `features = ["editor"]`.
 fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let dep = |name: &str, extra: &str| match source {
@@ -289,7 +293,14 @@ fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
         None => format!("{{ version = {version:?}{extra} }}"),
     };
     let core = dep("nsh-core", "");
-    let base = dep("nsh-base", "");
+    let base = dep(
+        "nsh-base",
+        if desktop {
+            ""
+        } else {
+            ", default-features = false"
+        },
+    );
     let mut manifest = format!(
         r#"[package]
 name = {package:?}
@@ -314,7 +325,7 @@ nsh-platform-{platform} = {}
 "#,
                 dep(
                     &format!("nsh-platform-{platform}"),
-                    &crate::rust_app::rust_app_platform(&format!("nsh-platform-{platform}"))
+                    &crate::rust_app::rust_template_platform(&format!("nsh-platform-{platform}"))
                 )
             ));
         }
@@ -776,12 +787,25 @@ mod tests {
             published.contains(&format!("nsh-core = {version:?}")),
             "{published}"
         );
-        assert!(published.contains(&format!(
-            "nsh-platform-macos = {{ version = {version:?}{} }}",
-            crate::rust_app::RUST_APP_PLATFORM
-        )));
-        // Linux names its own `sound` (GStreamer) too, which an app can drop.
-        assert!(published.contains("\"net\", \"sound\"] }"), "{published}");
+        // Only `svg` (and `net` where `fetch` is not the system's): `nsh
+        // run` turns the rest on, a package what the app's code uses
+        // (`rust_app::rust_runner_features`), so a package of the template
+        // has no shaders, formulas, emoji data, WebSocket or updater.
+        assert!(
+            published.contains(&format!(
+                "nsh-platform-macos = {{ version = {version:?}, default-features = false, features = [\"svg\"] }}"
+            )),
+            "{published}"
+        );
+        for platform in ["linux", "windows"] {
+            assert!(
+                published.contains(&format!(
+                    "nsh-platform-{platform} = {{ version = {version:?}, default-features = false, features = [\"svg\", \"net\"] }}"
+                )),
+                "{published}"
+            );
+        }
+        assert!(!published.contains("\"editor\""), "{published}");
         let checkout =
             dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
         let core = checkout.join("crates").join("nsh-core");
@@ -795,12 +819,25 @@ mod tests {
                 "{local}"
             );
             assert_eq!(
-                local.contains(crate::rust_app::RUST_APP_PLATFORM),
+                local.contains("default-features = false, features = [\"svg\"]"),
                 desktop,
                 "{local}"
             );
             assert!(!local.contains(&format!("{version:?}")), "{local}");
+            // A TSX app's crate keeps `nsh package` trimming the runner.
+            assert_eq!(
+                local.contains("nsh-base\", default-features = false }"),
+                !desktop,
+                "{local}"
+            );
         }
+        assert!(
+            manifest("app", None, false).contains(&format!(
+                "nsh-base = {{ version = {version:?}, default-features = false }}"
+            )),
+            "{}",
+            manifest("app", None, false)
+        );
         // Only a checkout, and only for apps with crates.
         let dir = directory("not-a-checkout");
         let error = init(&dir.join("app"), None, Template::Mixed, Some(&dir))

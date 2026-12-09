@@ -1004,7 +1004,7 @@ pub(crate) fn context_menu(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> 
 /// `at`, a point in the window `view` shows in (the window's points), in
 /// the main window's points, where the platform's menus are placed from:
 /// the app's own windows are top-level windows of their own.
-fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
+pub(crate) fn in_main_window(surface: &Surface, view: &NshView, (x, y): (f32, f32)) -> (f32, f32) {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
@@ -1132,12 +1132,11 @@ fn captured_now(surface: &Surface, window: NodeId, event: &KeyEvent) -> bool {
 mod tests {
     use nsh_core::{
         EventMask, MountItem, ROOT_ID, ViewProps,
-        keymap::{Keystroke, Modifiers as CoreModifiers},
+        keymap::{Key, Keystroke, Modifiers as CoreModifiers},
     };
 
     use super::*;
     use crate::{geom::rect, input::Modifiers};
-    use nsh_core::keymap::Key;
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
         for item in items {

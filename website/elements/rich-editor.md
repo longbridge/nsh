@@ -119,6 +119,21 @@ document scrolls in. A chat composer is an editor with a `maxHeight` and no heig
 the viewport and excluding the `content` part's padding. It stays independent of a fixed viewport height.
 Scrolling does not report a change; use `onScroll` for the offset.
 
+### Scrolling
+
+Use `onScroll={({ offset, contentSize, size }) => …}` to follow the reading position. It reports after the first
+layout and whenever the offset, scrollable content size, or viewport size changes. All three are in points.
+`offset.x` is zero. `contentSize` includes the `content` padding and spans at least the viewport.
+
+| Ref method | Description |
+| --- | --- |
+| `scrollOffset()` | Resolves to the current offset. Save it to restore the reading position later. |
+| `setScrollOffset(offset)` | Scrolls immediately to the `y` coordinate of the offset, within the scrollable range. |
+| `scrollToPosition(pos, options?)` | Scrolls to a ProseMirror document position without changing the selection. Align the block or line with `block: "start"`, `"center"`, `"end"`, or `"nearest"` (the default). |
+
+`scrollToPosition` animates by default. Set `animated: false` in its options to move immediately. A position in a
+long document can be revealed before its block has been laid out.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
@@ -227,10 +242,10 @@ editor inserts nothing for them and keeps its selection, where the app inserts w
 images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
 their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. Set `pasteMaxSize` in bytes to limit which
 files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
-On the desktops, files dragged from another application onto
-the editor call its `onFileDrop` with `{ uris, mimeTypes }`, as a [view's file drops](./view.md#desktop-file-drops)
+On the desktops, files or web links dragged from another application onto
+the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
-`onFileDrop` the editor leaves dropped files to the view around it that listens.
+`onFileDrop` the editor leaves dropped files and links to the view around it that listens.
 
 Text dragged onto the editor from another app or another view goes in where it is let go: the caret moves there and
 the text goes in as a paste of it would (with its HTML when the drag has some, through `transformPasted` and
@@ -240,7 +255,7 @@ the text goes in as a paste of it would (with its HTML when the drag has some, t
 <RichEditor
   editor={editor}
   onPasteFiles={({ paste }) => attach(paste.files)}
-  onFileDrop={({ uris, mimeTypes }) => attachFiles(uris, mimeTypes)}
+  onFileDrop={({ uris, mimeTypes, links }) => attachFiles(uris, mimeTypes, links)}
 />
 ```
 
@@ -277,7 +292,8 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+definition anywhere in the document. Export writes their destinations and optional titles inline.
 
 ## Commands
 
@@ -308,6 +324,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 ```
 
 ## The session
+
+`createRichEditor(options)` returns a `RichEditorSession`, the object a `RichEditor` shows (`editor={…}`):
 
 | Member | What it is |
 | --- | --- |

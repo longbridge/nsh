@@ -158,8 +158,14 @@ impl Fill {
 fn new_backdrop(view: &NshView) -> Retained<Container> {
     let c = Container::new(view.mtm(), NSRect::ZERO);
     c.setWantsLayer(true);
-    view.ns()
-        .addSubview_positioned_relativeTo(&c, NSWindowOrderingMode::Below, None);
+    // Below the view's own decoration layers (`BEHIND`, `BORDER_BEHIND`),
+    // so borders and fills drawn on the `NavPage` stay visible over it.
+    if let Some(layer) = c.layer() {
+        layer.setZPosition(crate::decor::BEHIND - 1.0);
+    }
+    view.with_body(|body| {
+        body.addSubview_positioned_relativeTo(&c, NSWindowOrderingMode::Below, None)
+    });
     c
 }
 
@@ -571,7 +577,7 @@ fn set_fade(view: &NshView, fade: f32) {
 /// How far below the window `view` must go to be out of sight with its
 /// shadow.
 fn shadow_room(view: &NshView) -> f32 {
-    if crate::visual::draws_outside(&view.state().style) {
+    if crate::visual::draws_outside(view.state().style()) {
         SHADOW_ROOM
     } else {
         0.0
@@ -711,12 +717,18 @@ impl ScreenNav {
     /// Places the background, and shows the `header` item (where the core
     /// put it) and only that one.
     fn layout(&mut self, surface: &Surface) {
-        let (w, h) = {
-            let f = self.view.state().frame;
-            (f.size.width.0, f.size.height.0)
+        let ((w, h), opaque) = {
+            let st = self.view.state();
+            (
+                (st.frame.size.width.0, st.frame.size.height.0),
+                crate::visual::opaque_background(st.background(), st.style(), false),
+            )
         };
         // `contentBackground={false}`: none, so what is under the stack shows through.
-        let (w, h) = if self.config.content_background {
+        // An opaque background on the screen itself also hides screens below it;
+        // skipping the backdrop sublayer keeps the screen's own backgroundColor
+        // and borders uncovered.
+        let (w, h) = if self.config.content_background && !opaque {
             (w, h)
         } else {
             (0.0, 0.0)
@@ -910,7 +922,7 @@ impl Nav {
                 ..
             } => {
                 view.unparent();
-                view.state_mut().props.pointer_events = pointer_events;
+                view.state_mut().props_mut().pointer_events = pointer_events;
                 view.state_mut().modal_exiting = false;
                 set_fade(&view, 1.0);
                 if let Some(id) = dismiss {
@@ -1302,7 +1314,7 @@ impl Nav {
             // It has left the input scope, even while AppKit composites
             // its glass and backdrop. Restore this prop if it is reused.
             let pointer_events = std::mem::replace(
-                &mut view.state_mut().props.pointer_events,
+                &mut view.state_mut().props_mut().pointer_events,
                 nsh_core::PointerEvents::None,
             );
             self.start(
@@ -1715,16 +1727,15 @@ pub(crate) fn set_shader(
 
 /// `view` is deleted (`inside`: with its parent, in the same batch): a
 /// dialog's `transitionShader` goes with it, and so does a stack with all
-/// it keeps. A page deleted inside its parent goes too: its stack is
-/// deleted with it, or the page was in no stack. Otherwise its stack stays
-/// and reads its `transitionShader` and animation when it is reconciled
-/// ([`Nav::reconcile`]), which forgets the pages it showed (not yet one
-/// inserted and deleted in the same batch, nor one outside any stack whose
-/// parent stays). The pages of a navigator the
-/// app takes away are deleted with it and never detached from it, so no
-/// reconcile would; and the mounter frees deleted views once nothing else
-/// holds them. Done now, while `view`'s id is its own: a later item may
-/// give it to a new view.
+/// it keeps. A page goes too, unless a stack reconciled at the end of this
+/// batch shows it: that stack reads its `transitionShader` and animation as
+/// the page leaves ([`Nav::reconcile`]) and forgets it then. No reconcile
+/// would forget any other: a page deleted with its stack, a page deleted in
+/// a later batch than its stack (a JS page's node is held by its own
+/// handlers, so the cycle collection frees it after the stack's), one the
+/// user popped, or one in no stack. The mounter frees deleted views once
+/// nothing else holds them. Done now, while `view`'s id is its own: a later
+/// item may give it to a new view.
 pub(crate) fn deleted(surface: &Surface, view: &NshView, inside: bool) {
     let mut nav = surface.nav.borrow_mut();
     let id = view.id();
@@ -1733,9 +1744,17 @@ pub(crate) fn deleted(surface: &Surface, view: &NshView, inside: bool) {
             nav.shaders.remove(&id);
         }
         ViewKind::Stack => nav.forget_stack(surface, id),
-        ViewKind::Screen if inside => {
-            nav.screens.remove(&id);
-            nav.shaders.remove(&id);
+        ViewKind::Screen => {
+            let leaving = !inside
+                && nav.dirty.iter().any(|stack| {
+                    nav.stacks
+                        .get(stack)
+                        .is_some_and(|st| st.screens.shown().contains(&id))
+                });
+            if !leaving {
+                nav.screens.remove(&id);
+                nav.shaders.remove(&id);
+            }
         }
         _ => {}
     }

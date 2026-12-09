@@ -107,6 +107,10 @@ pub(crate) struct Compiled {
     pub(crate) map: SourceMap<'static>,
     /// Components taking their props apart ([`crate::props`]), to warn of.
     pub(crate) destructured: Vec<crate::props::DestructuredProps>,
+    /// The unknown classes of its JSX ([`crate::classes`]), when compiled with
+    /// a theme to check them against.
+    #[cfg(feature = "bundle")]
+    pub(crate) unknown_classes: Vec<crate::classes::UnknownClass>,
 }
 
 pub(crate) enum Instrumentation<'a> {
@@ -125,6 +129,9 @@ pub(crate) enum Instrumentation<'a> {
 /// in the same pass; `prologue` runs first. With `meta_path` (the module's
 /// path in the app) its `import.meta.url` is its own. Errors are rendered
 /// with a code frame.
+/// With `classes` (the app's theme) the classes of its JSX are checked
+/// ([`crate::classes`]) on the program as parsed: a module is parsed once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_native(
     path: &Path,
     source_type: SourceType,
@@ -133,6 +140,9 @@ pub(crate) fn compile_native(
     instrumentation: Instrumentation<'_>,
     meta_path: Option<&str>,
     modules: &NativeModules,
+    #[cfg_attr(not(feature = "bundle"), expect(unused_variables))] classes: Option<
+        &nsh_core::tailwind::Theme,
+    >,
 ) -> Result<Compiled, String> {
     let allocator = Allocator::default();
     let parser = Parser::new(&allocator, source, source_type);
@@ -157,6 +167,12 @@ pub(crate) fn compile_native(
     }
     let mut program = parsed.program;
     let destructured = crate::props::check(&program, source);
+    // On the source as written: the hot transform and the JSX compiler
+    // change the program next.
+    #[cfg(feature = "bundle")]
+    let unknown_classes = classes.map_or_else(Vec::new, |theme| {
+        crate::classes::check(&program, source, theme)
+    });
     #[cfg(feature = "bundle")]
     let original = matches!(instrumentation, Instrumentation::Coverage { .. })
         .then(|| crate::coverage::OriginalSpans::of(&program));
@@ -233,6 +249,8 @@ pub(crate) fn compile_native(
         code: out.code,
         map: out.map.expect("source map requested").into_owned(),
         destructured,
+        #[cfg(feature = "bundle")]
+        unknown_classes,
     })
 }
 

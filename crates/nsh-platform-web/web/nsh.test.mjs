@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, CLASSES };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl, cssFont, cssClass, CLASSES };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -73,6 +73,7 @@ function fakePlayer(options = {}) {
     assets: options.assets,
     data: options.data,
     inlineImages: new Map(),
+    heldClasses: new Set(),
     hostEvents: [],
     fileOperations: new Map(),
     requests: new Map(),
@@ -548,6 +549,39 @@ test("pasted and dropped files cross one by one, each taken over by the engine",
   const owned = received.flatMap((r) => r.ptrs);
   assert.equal(frees.filter(([ptr]) => owned.includes(ptr)).length, 0);
   assert.equal(frees.length, 4);
+});
+
+test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, fn) => listeners.set(type, fn) };
+  const target = { _id: 5, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.root = root;
+  player.app = 1;
+  player.point = () => [12, 34];
+  const calls = [];
+  player.fileDrop = (el, kind, info, parts) => calls.push({ id: el._id, kind, info, parts });
+  player.installFileDrop(root);
+
+  const dirDrop = () => ({
+    target,
+    preventDefault() {},
+    dataTransfer: {
+      types: ["Files"],
+      items: [{ kind: "file", type: "", webkitGetAsEntry: () => ({ isDirectory: true }) }],
+    },
+  });
+
+  listeners.get("drop")(dirDrop());
+  assert.equal(calls.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+
+  calls.length = 0;
+  listeners.get("drop")(dirDrop());
+  player.app = 2;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.length, 0);
 });
 
 test("a picked file's bytes are taken over by the engine and let go by the page", async () => {
@@ -1125,6 +1159,99 @@ test("a combo box's field names its highlighted row and its list by DOM id", () 
   assert.equal(field.attrs.get("aria-expanded"), "false");
 });
 
+test("Projects and Docs each control just their direct rows", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "tree-";
+  const make = (id, controls) => ({
+    id,
+    _props: { controls },
+    attrs: new Map(),
+    setAttribute(name, value) { this.attrs.set(name, value); },
+    removeAttribute(name) { this.attrs.delete(name); },
+  });
+  const projects = make("Projects", [4, 6]);
+  const design = make("Design");
+  const docs = make("Docs", 8);
+  const api = make("API");
+  const views = new Map([[2, projects], [4, design], [6, docs], [8, api]]);
+  player.view = (id) => views.get(id);
+  player.relating = new Set([projects, docs]);
+  player.linkRelations();
+  assert.equal(docs.attrs.get("aria-controls"), "API");
+  assert.equal(projects.attrs.get("aria-controls"), "Design Docs");
+});
+
+test("detached live controllers still clear and update aria-controls while deleted ones are skipped", () => {
+  const { player } = fakePlayer();
+  player.classPrefix = "nsh-p1-";
+  const make = (id, extra = {}) => {
+    const attrs = new Map();
+    return {
+      _id: id,
+      id: "",
+      isConnected: true,
+      attrs,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+      ...extra,
+    };
+  };
+  const ctrl = make(4, { _props: { controls: [6, 8] } });
+  const design = make(6);
+  const docs = make(8);
+  const removed = make(10, { _props: { controls: [99] } });
+  const views = new Map([[4, ctrl], [6, design], [8, docs]]);
+  player.views = views;
+  player.view = (id) => views.get(id);
+
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.get("aria-controls"), "nsh-p1-v6 nsh-p1-v8");
+
+  // Overlay closes: controller is detached in the same batch its controls clear.
+  ctrl.isConnected = false;
+  ctrl._props = {};
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.has("aria-controls"), false);
+
+  // Updated while detached: attributes are ready when re-inserted.
+  ctrl._props = { controls: [8, 6] };
+  player.updateAria(ctrl);
+  player.linkRelations();
+  assert.equal(ctrl.attrs.get("aria-controls"), "nsh-p1-v8 nsh-p1-v6");
+
+  // A deleted view is skipped and not re-queued when its target is absent.
+  player.relating = new Set([removed]);
+  player.linkRelations();
+  assert.equal(removed.attrs.has("aria-controls"), false);
+  assert.equal(player.relating, null);
+});
+
+test("reset clears pending relation links from the replaced app", () => {
+  const { player } = fakePlayer();
+  resettable(player);
+  const attrs = new Map();
+  const pending = {
+    _id: 4,
+    id: "",
+    isConnected: true,
+    _props: { controls: [99] },
+    attrs,
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  player.views.set(4, pending);
+  player.updateAria(pending);
+  player.linkRelations();
+  assert.equal(player.relating?.has(pending), true);
+
+  player.reset();
+  assert.equal(player.relating, null);
+});
+
 test("a field names the line describing it by DOM id, followed as it comes and goes", () => {
   const { player } = fakePlayer();
   player.classPrefix = "nsh-p1-";
@@ -1265,6 +1392,48 @@ test("an error that is not a trap leaves the engine taking calls", () => {
     return -1;
   });
   assert.deepEqual(reached, ["later"]);
+});
+
+test("a test step is answered under the engine's guard, keeping its schedule", () => {
+  const { player } = fakePlayer();
+  // A call that returns nothing (a step's answer) keeps the pump the engine
+  // has pending.
+  const pump = setTimeout(() => {}, 1e9);
+  try {
+    player.timer = pump;
+    player.call(() => {});
+    assert.equal(player.timer, pump);
+    // A wait's clock step runs the engine, and the batch it applies asks the
+    // engine for more (a screen's size, a focus): that waits for the step's
+    // call to return, as any call made while the engine runs does.
+    const reached = [];
+    let inAnswer = false;
+    let answer = 0;
+    player.wasm.nsh_test_answer = () => {
+      inAnswer = true;
+      player.event(7, "onFocus");
+      inAnswer = false;
+      const bytes = new TextEncoder().encode('{"page":true}');
+      answer = player.wasm.nsh_alloc(bytes.length);
+      new Uint8Array(player.wasm.memory.buffer, answer, bytes.length).set(bytes);
+      return bytes.length;
+    };
+    player.wasm.nsh_test_answer_ptr = () => answer;
+    player.wasm.nsh_event = () => {
+      reached.push(inAnswer ? "inside the answer" : "after the answer");
+      return -1;
+    };
+    player.views = new Map();
+    const step = { query: { query: "bounds", id: 3 } };
+    assert.deepEqual(player.testStep(step), { outcome: "done", value: null });
+    assert.deepEqual(reached, ["after the answer"]);
+    // An engine that trapped takes no step: the step fails, it is not left
+    // unanswered.
+    player.trapped = true;
+    assert.match(player.testStep(step).message, /trapped/);
+  } finally {
+    clearTimeout(pump);
+  }
 });
 
 test("the overlay keeps the first panic, whichever entry the next one comes from", () => {
@@ -1525,6 +1694,7 @@ test("a native pan with a way starts only that way, and its start says where it 
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
     }]]);
     player.point = (e) => [e.x, e.y];
+    player.pointTransform = () => [0, 0, 1, 1];
     player.track = () => {};
     player.velocity = () => [0, 0];
     player.pressOut = () => {};
@@ -1534,6 +1704,71 @@ test("a native pan with a way starts only that way, and its start says where it 
     if (started) assert.deepEqual(sent[0], [12, 0, 0, 0, 0, 0, 10, 20]);
     else assert.equal(player.pointers.get(7).pan, null);
   }
+});
+
+test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
+  const { player } = fakePlayer();
+  let boxes = 0;
+  let zooms = 0;
+  player.root = { getBoundingClientRect: () => (boxes++, { left: 10, top: 20 }) };
+  player.cssZoom = () => (zooms++, 2);
+  player.pointers = new Map([[7, {
+    touchPath: [5], states: [], mode: null, gate: null, gateState: 0,
+    startX: 17, startY: 22, x: 17, y: 22, t: 0, layer: null,
+  }]]);
+  player.track = () => {};
+  player.pressOut = () => {};
+  let samples = null;
+  player.touchEvent = (phase, id) => {
+    samples = player.pointers.get(id).coalesced;
+  };
+  const at = (clientX, clientY, timeStamp) => ({ clientX, clientY, timeStamp, pressure: 0.5, tiltX: 0, tiltY: 0 });
+  player.pointerMove({
+    pointerId: 7, ...at(44, 64, 3), preventDefault() {},
+    getCoalescedEvents: () => [at(24, 44, 1), at(34, 54, 2), at(44, 64, 3)],
+  });
+  // At zoom 2 below a root at (10, 20): client (24, 44) is (24 / 2 - 5, 44 / 2 - 10).
+  assert.deepEqual(samples.map((s) => [s.pageX, s.pageY, s.time]), [[7, 12, 1], [12, 17, 2]]);
+  const p = player.pointers.get(7);
+  assert.deepEqual([p.x, p.y], [17, 22]);
+  assert.deepEqual([boxes, zooms], [1, 1]);
+});
+
+test("a pointer move reads no coalesced samples when no view listens to touches", () => {
+  const { player } = fakePlayer();
+  player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  player.cssZoom = () => 1;
+  player.pointers = new Map([[7, {
+    touchPath: [], states: [], mode: null, gate: null, gateState: 0,
+    startX: 5, startY: 5, x: 5, y: 5, t: 0, layer: null,
+  }]]);
+  player.track = () => {};
+  player.touchEvent = () => assert.fail("no view listens to touches");
+  player.pointerMove({
+    pointerId: 7, clientX: 6, clientY: 6, preventDefault() {},
+    getCoalescedEvents: () => assert.fail("the samples are read"),
+  });
+  const p = player.pointers.get(7);
+  assert.deepEqual([p.x, p.y, p.coalesced], [6, 6, undefined]);
+});
+
+test("a batch's items run the player's op_ methods by their names, its own first", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { changedStacks: new Set(), removals: [], endLayoutAnimation() {} });
+  const ran = [];
+  const { op_dir } = Player.prototype;
+  Player.prototype.op_dir = function ([, rtl]) {
+    ran.push(["class", this === player, rtl]);
+  };
+  try {
+    player.op_ref = ([, id, refreshing]) => ran.push(["own", id, refreshing]);
+    // A name no method of the class has: still the player's own.
+    player.op_x = () => ran.push(["x"]);
+    player.apply([["dir", true], ["ref", 4, false], ["x"], ["none", 1]]);
+  } finally {
+    Player.prototype.op_dir = op_dir;
+  }
+  assert.deepEqual(ran, [["class", true, true], ["own", 4, false], ["x"]]);
 });
 
 test("a face registered while another loads keeps the app hidden until both have loaded", async () => {
@@ -3241,6 +3476,60 @@ test("a press on a text field is its input's, after the focus it gives", (t) => 
     player.mouseDown({ target: listening, button: 0, preventDefault: () => (prevented = true) });
     assert.ok(prevented);
     assert.deepEqual(focused, ["field"]);
+  });
+});
+
+test("a click with no pointer presses the view it lands on, once", () => {
+  inPage(() => {
+    globalThis.document.elementFromPoint = () => null;
+    globalThis.document.hasFocus = () => true;
+    const { player, sent } = dialogPlayer(false);
+    const view = (id, events, props = {}, up = null) => ({
+      _id: id,
+      _events: new Set(events),
+      _props: props,
+      _tracked: 0,
+      up,
+      getBoundingClientRect: () => ({ left: 600, top: 300, right: 700, bottom: 340 }),
+      closest: () => null,
+    });
+    player.editable = () => false;
+    player.viewOf = (target) => target;
+    player.ancestors = (v) => (v.up ? [v, v.up] : [v]);
+    const button = view(9, ["onPressIn", "onPressOut", "onPress"]);
+    const click = (target, detail = 0, keys = {}) => player.clickPress({ detail, button: 0, target, ...keys });
+    const presses = () => sent.splice(0).filter(([name]) => name === "onPress").length;
+    const pointer = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 640, clientY: 320, target: button };
+    const pointerPress = () => {
+      player.pointerDown(pointer);
+      player.pointerUp({ ...pointer, buttons: 0 }, false);
+    };
+    // `element.click()` presses as Return does, with no position; each call
+    // is a press.
+    click(button);
+    assert.deepEqual(sent.splice(0), [["onPressIn", null], ["onPressOut", null], ["onPress", null]]);
+    click(button);
+    click(button);
+    assert.equal(presses(), 2);
+    // The click of a pointer's press counts its clicks: the pointer pressed.
+    pointerPress();
+    click(button, 1);
+    assert.equal(presses(), 1);
+    // A plain click on a link stays in the app, as its press.
+    const link = { ...button, closest: (selector) => (selector.startsWith("a.") ? {} : null) };
+    click(link);
+    assert.equal(presses(), 1);
+    // What a pointer cannot press, a click does not either: a disabled view
+    // (its press goes to the pressable around it), an inert one, a field, a
+    // link clicked with a modifier key (the browser opens it).
+    const card = view(10, ["onPress"]);
+    click(view(11, ["onPress"], { disabled: true }, card));
+    assert.deepEqual(sent.splice(0), [["onPress", null]]);
+    click(view(12, ["onPress"], { disabled: true }));
+    click({ ...button, closest: (selector) => (selector === "[inert], .nsh-inert" ? {} : null) });
+    click({ ...button, _field: {} });
+    click(link, 0, { ctrlKey: true });
+    assert.deepEqual(sent, []);
   });
 });
 
@@ -4984,6 +5273,344 @@ test("UrlScheme.setUrl gives its address to the entry of the page pushed with it
   }
 });
 
+/** A player in a browser with the Navigation API as browsers have it:
+ * pushes and replaces are same-document navigations too, the current
+ * entry's index moves with a push, and the `navigate` of a traversal the
+ * player asks for comes as it starts, before it lands (`land`). `before`:
+ * the page's own state-less entries before the app's first (the host
+ * page's). `leave()` starts a navigation to another document, `press()`
+ * is the user's, `traverse(i)` the user's back or forward to entry `i`.
+ * `entries: false`: the API's entries are unavailable (an opaque origin),
+ * with no current entry and no `navigate` events. */
+function leavingPlayer(t, { before = 0, entries = true } = {}) {
+  const calls = [];
+  const saved = { history: globalThis.history, location: globalThis.location, document: globalThis.document, window: globalThis.window, navigation: globalThis.navigation };
+  t.after(() => Object.assign(globalThis, saved));
+  globalThis.location = { href: "https://a.test/app/", origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/app/" };
+  globalThis.window = new EventTarget();
+  const states = Array(before + 1).fill(null);
+  let at = before;
+  const navigation = (globalThis.navigation = new EventTarget());
+  Object.defineProperty(navigation, "currentEntry", { get: () => (entries ? { index: at } : null) });
+  const navigate = (destination, more = {}) => {
+    const e = Object.assign(new Event("navigate", { cancelable: true }), { destination, navigationType: "push", downloadRequest: null }, more);
+    if (entries) navigation.dispatchEvent(e);
+    return e;
+  };
+  const started = [];
+  globalThis.history = {
+    get state() {
+      return states[at];
+    },
+    pushState(state) {
+      navigate({ sameDocument: true });
+      calls.push(["push", state.nsh]);
+      states.length = ++at;
+      states.push(state);
+    },
+    replaceState(state) {
+      navigate({ sameDocument: true }, { navigationType: "replace" });
+      states[at] = state;
+    },
+    go(n) {
+      calls.push(["go", n]);
+      started.push(n);
+    },
+  };
+  const app = { depth: 0 };
+  const player = Object.create(Player.prototype);
+  Object.assign(player, {
+    history: true, pageUrl: null, backDepth: () => app.depth, syncHistorySoon() {}, tellAddress() {},
+    back: () => app.depth > 0 && (app.depth--, true),
+    showError: (m) => calls.push(["error", m]),
+  });
+  player.installHistory();
+  // The browser lands on entry `index`: its popstate reaches the player.
+  const land = (index) => {
+    for (const n of started.splice(0)) navigate({ sameDocument: true, index: at + n }, { navigationType: "traverse" });
+    at = index;
+    player.popState({ state: states[index] });
+  };
+  const traverse = (index) => {
+    navigate({ sameDocument: true, index }, { navigationType: "traverse" });
+    land(index);
+  };
+  const leave = () => navigate({ sameDocument: false, url: "https://b.test/" });
+  const press = () => window.dispatchEvent(new Event("pointerdown"));
+  return { player, calls, app, navigation, navigate, land, traverse, leave, press };
+}
+
+test("a page leaving for another document takes no step through the history until it stays", (t) => {
+  const { player, calls, app, navigation, navigate, land, traverse, leave, press } = leavingPlayer(t);
+  // The app sends the page elsewhere and, in the same turn, closes the
+  // dialog over it: the step back over the dialog's entry waits, since it
+  // would cancel the navigation.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(player.ignoredPops, 1);
+  // A page leaving stays so; shown again from the back / forward cache,
+  // the step is taken, and its popstate is the one ignored.
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  // An address written while the page leaves (a replace, a same-document
+  // navigation) keeps the later step waiting.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  history.replaceState(history.state, "");
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  // A navigation that ends without leaving (a 204, a download) tells
+  // nothing: the step goes when the user next acts on the page.
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  // The key that closes the dialog (Escape) comes before the step it
+  // causes and before a navigation started for it, so it ends no wait of
+  // that navigation; nor does a key repeat.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  window.dispatchEvent(new Event("keydown"));
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  window.dispatchEvent(Object.assign(new Event("keydown"), { repeat: true }));
+  assert.deepEqual(calls.splice(0), []);
+  // A dialog opened while the step waits gets its entry once the step's
+  // traversal lands, not after the entry the step leaves.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  player.syncHistorySoon = () => player.syncHistory();
+  land(0);
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  player.syncHistorySoon = () => {};
+  // A navigation the page cancels, or a download, leaves nothing; nor does
+  // a later cancelled navigation hide an earlier one still going.
+  leave().preventDefault();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  navigate({ sameDocument: false, url: "https://a.test/report.csv" }, { downloadRequest: "report.csv" });
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  // A link to a scheme another app takes (`tel:`, `mailto:`) leaves the
+  // page where it is.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  navigate({ sameDocument: false, url: "tel:+15550100" });
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  leave().preventDefault();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  // The user's back while the step waits cancels the navigation and
+  // lands where the step would have gone: its popstate is the step's.
+  traverse(0);
+  assert.equal(player.ignoredPops, 0);
+  press();
+  assert.deepEqual(calls.splice(0), []);
+  // Two levels closed while the page leaves, and the user's back goes one
+  // entry: the rest of the step goes after it lands.
+  app.depth = 2;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  traverse(1);
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  assert.equal(player.historyIndex, 0);
+  // A dialog opened afterwards takes the entry after the first, and back
+  // closes it.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  assert.equal(navigation.currentEntry.index, 1);
+  // A step of the player's asked for before the page started leaving
+  // lands meanwhile: the navigation goes on, and a later step waits.
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  leave();
+  land(0);
+  app.depth = 1;
+  player.syncHistory();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  // A dialog closes, the page starts leaving before that step landed,
+  // and a second one closes: the press that takes the waiting step goes
+  // from where the first lands, not from the entry the page is on.
+  app.depth = 2;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2]]);
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(1);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  // A new run going back to the first entry waits the same way.
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  player.resetHistory();
+  assert.deepEqual(calls.splice(0), []);
+  window.dispatchEvent(new Event("keydown"));
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+  // The user goes forward while a step waits: the navigation is
+  // cancelled, the step's popstate comes no more, and the entry is the
+  // user's own.
+  app.depth = 2;
+  player.syncHistory();
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2], ["go", -1]]);
+  land(1);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  traverse(2);
+  press();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(player.ignoredPops, 0);
+  assert.equal(player.historyIndex, 2);
+});
+
+test("the user's next press ends a navigation that stayed, with no step waiting, so a later step goes at once", (t) => {
+  const { player, calls, app, leave, press } = leavingPlayer(t);
+  app.depth = 1;
+  player.syncHistory();
+  calls.splice(0);
+  // A link to a file served as an attachment: a navigation that stays,
+  // with no event when it ends.
+  leave();
+  press();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+});
+
+test("a step waiting while the page leaves goes from where the player's own step on its way lands", (t) => {
+  const { player, calls, app, land, leave, press } = leavingPlayer(t);
+  app.depth = 2;
+  player.syncHistory();
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["push", 2], ["go", -1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  // The first step lands while the page leaves; the navigation then ends
+  // without leaving, and the user presses.
+  land(1);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+});
+
+test("steps asked for while the page leaves go as one", (t) => {
+  const { player, calls, app, land, leave, press } = leavingPlayer(t);
+  app.depth = 2;
+  player.syncHistory();
+  calls.splice(0);
+  leave();
+  app.depth = 1;
+  player.syncHistory();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(player.ignoredPops, 1);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -2]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+});
+
+test("with the Navigation API's entries unavailable the player's steps go at once and none is kept", (t) => {
+  const { player, calls, app, land } = leavingPlayer(t, { entries: false });
+  for (let i = 0; i < 3; i++) {
+    app.depth = 1;
+    player.syncHistory();
+    app.depth = 0;
+    player.syncHistory();
+    land(0);
+  }
+  assert.equal(calls.filter(([kind]) => kind === "go").length, 3);
+  assert.equal(player.ownSteps.length, 0);
+});
+
+test("a step waiting while the page leaves goes from the browser's entry after a back onto the host page's own", (t) => {
+  const { player, calls, app, land, traverse, leave, press } = leavingPlayer(t, { before: 1 });
+  app.depth = 1;
+  player.syncHistory();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1], ["go", -1]]);
+  land(1);
+  // Back past the app's first entry, onto the host page's: the app's
+  // entries now start at the browser's first.
+  traverse(0);
+  assert.equal(player.historyIndex, 0);
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1]]);
+  leave();
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  press();
+  assert.deepEqual(calls.splice(0), [["go", -1]]);
+  land(0);
+  assert.equal(player.ignoredPops, 0);
+});
+
 test("the main window's title titles the page once the turn's entries exist, under a head's title", async () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location, document: globalThis.document };
@@ -5252,8 +5879,12 @@ test("a forward the app shows goes on from the entry the browser is at", () => {
  * the app's back depth; `calls` what reaches the history and the core. */
 /** `before`: the page's own state-less entries before the app's first (a
  * `#fragment` followed while the app loaded, the host page's `pushState`).
- * `navigation`: whether the browser has the Navigation API. */
-function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigation = true } = {}) {
+ * `earlier`: entries of another document before those (a page the tab was
+ * on before this one); a traversal onto one leaves the page (`left`).
+ * `navigation`: whether the browser has the Navigation API. `drop(i)`
+ * takes entry `i` out of the history, as a browser whose tab history is
+ * full does. */
+function historyPlayer(t, { href = "https://a.test/inbox", before = [], earlier = [], navigation = true } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const calls = [];
   const saved = {
@@ -5264,10 +5895,19 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     navigation: globalThis.navigation,
   };
   t.after(() => Object.assign(globalThis, saved));
-  const entries = [...before.map((url) => ({ state: null, url })), { state: null, url: href }];
+  const entries = [
+    ...earlier.map((url) => ({ state: null, url, other: true })),
+    ...before.map((url) => ({ state: null, url })),
+    { state: null, url: href },
+  ];
   globalThis.document = { baseURI: href };
   let at = entries.length - 1;
-  globalThis.navigation = navigation ? { get currentEntry() { return { index: at }; } } : undefined;
+  globalThis.navigation = navigation
+    ? {
+        get currentEntry() { return { index: at }; },
+        entries: () => entries.map((e, index) => ({ index, url: e.url, sameDocument: !e.other })),
+      }
+    : undefined;
   globalThis.location = { href, origin: "https://a.test" };
   globalThis.window = { addEventListener() {} };
   const land = () => {
@@ -5290,7 +5930,8 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     go(n) {
       calls.push(["go", n]);
       at += n;
-      land();
+      if (entries[at].other) calls.push(["left", entries[at].url]);
+      else land();
     },
   };
   const app = { depth: 0, lets: true };
@@ -5314,8 +5955,52 @@ function historyPlayer(t, { href = "https://a.test/inbox", before = [], navigati
     entries.push({ state: null, url });
     land();
   };
-  return { player, calls, app, user, type, entries: () => entries, at: () => at };
+  const drop = (i) => {
+    entries.splice(i, 1);
+    if (i < at) at--;
+  };
+  return { player, calls, app, user, type, drop, entries: () => entries, at: () => at };
 }
+
+test("the app's own back stops at the page's first entry when the browser dropped some of the page's entries", (t) => {
+  // A tab whose history is full drops the oldest entries a page pushed
+  // with no user action to make room: the page has fewer entries than the
+  // app's pages, and a back by their count would go past its first one.
+  const { player, calls, app, drop, entries, at } = historyPlayer(t, {
+    earlier: ["https://a.test/elsewhere", "https://a.test/elsewhere#2"],
+  });
+  app.depth = 3;
+  player.syncHistory();
+  drop(2);
+  drop(2);
+  calls.splice(0);
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), [["go", -1]]);
+  // The entry it lands on takes the place of the app's first.
+  assert.equal(at(), 2);
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.equal(player.historyIndex, 0);
+  assert.equal(player.historyDepth, 0);
+});
+
+test("the app's own back stays put when the browser kept only the current entry of the page's", (t) => {
+  const { player, calls, app, drop, entries, at } = historyPlayer(t, { earlier: ["https://a.test/elsewhere"] });
+  app.depth = 2;
+  player.syncHistory();
+  drop(1);
+  drop(1);
+  calls.splice(0);
+  app.depth = 0;
+  player.syncHistory();
+  t.mock.timers.tick(0);
+  // No traversal (`history.go(0)` would reload the page).
+  assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), []);
+  assert.equal(at(), 1);
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.equal(player.historyIndex, 0);
+  assert.equal(player.ignoredPops, 0);
+});
 
 test("an address the user types is an entry of the app's, and back and forward between such entries move the app (change)", (t) => {
   const { player, calls, user, type } = historyPlayer(t);
@@ -6940,11 +7625,11 @@ test("a side module that failed keeps the modules it needs that loaded, and its 
   const shared = await player.loadSide("nsh_shared_1", table);
   await player.loadSide("nsh_part_fields", table);
   assert.equal(await player.loadSide("nsh_shared_1", table), shared);
-  assert.deepEqual(compiled, ["shared.wasm", "fields.wasm", "fields.wasm"]);
+  assert.deepEqual(compiled, ["fields.wasm", "shared.wasm", "fields.wasm"]);
   assert.deepEqual(gates, ["g"]);
 });
 
-test("a module that a failed one needs failing is loaded again too", async () => {
+test("a module that a failed one needs failing is loaded again too, and the one that needs it is not downloaded again", async () => {
   const table = {
     nsh_shared_1: { url: "shared.wasm", needs: [] },
     nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_shared_1"] },
@@ -6953,7 +7638,35 @@ test("a module that a failed one needs failing is loaded again too", async () =>
   await assert.rejects(player.loadSide("nsh_part_fields", table), /shared.wasm: HTTP 503/);
   assert.deepEqual(gates, []);
   await player.loadSide("nsh_part_fields", table);
-  assert.deepEqual(compiled, ["shared.wasm", "shared.wasm", "fields.wasm"]);
+  assert.deepEqual(compiled, ["fields.wasm", "shared.wasm", "shared.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+});
+
+test("a side module downloads while the side modules it needs load, and runs after them", async () => {
+  const table = {
+    nsh_shared_1: { url: "shared.wasm", needs: [] },
+    nsh_part_fields: { url: "fields.wasm", gate: "g", needs: ["nsh_shared_1"] },
+  };
+  const { player, compiled, gates } = sidePlayer();
+  const module = await WebAssembly.compile(SIDE_WASM);
+  const held = new Map();
+  player.compileSide = (url) => {
+    compiled.push(url);
+    return new Promise((resolve) => held.set(url, resolve));
+  };
+  const turns = async () => {
+    for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const load = player.loadSide("nsh_part_fields", table);
+  await turns();
+  // Both are requested before the one it needs is in.
+  assert.deepEqual(compiled.sort(), ["fields.wasm", "shared.wasm"]);
+  // Its own module is in; it waits for the one it needs.
+  held.get("fields.wasm")(module);
+  await turns();
+  assert.deepEqual(gates, []);
+  held.get("shared.wasm")(module);
+  await load;
   assert.deepEqual(gates, ["g"]);
 });
 
@@ -7017,6 +7730,42 @@ test("a gate that runs after the engine trapped does not enter it", async () => 
   player.trapped = true;
   await player.loadSide("nsh_part_fields", table);
   assert.equal(entered, 0);
+});
+
+test("an embedded player lets swipes the app does not take scroll the page; by default only in an iframe", () => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  // A player made in a top-level page or an iframe: its root's classes and
+  // those it gives `<html>`.
+  const made = (options, iframe) => {
+    const page = {};
+    page.top = iframe ? {} : page;
+    const html = [];
+    globalThis.window = page;
+    globalThis.document = {
+      baseURI: "https://example.com/",
+      createElement: (tag) => ({ tag, className: "", getContext: () => ({}) }),
+      head: { append() {} },
+      documentElement: { classList: { add: (name) => html.push(name) } },
+    };
+    const player = new Player({ append() {} }, { dark: false, ...options });
+    return { root: player.root.className, html };
+  };
+  try {
+    const page = { root: "nsh-root", html: ["nsh-page"] };
+    const embedded = { root: "nsh-root nsh-embedded", html: [] };
+    assert.deepEqual(made({}, false), page, "the default in a top-level page");
+    assert.deepEqual(made({}, true), embedded, "the default in an iframe");
+    assert.deepEqual(made({ embedded: true }, false), embedded, "embedded: true in a top-level page");
+    assert.deepEqual(made({ embedded: false }, false), page, "embedded: false in a top-level page");
+    assert.deepEqual(made({ embedded: true }, true), embedded, "embedded: true in an iframe");
+    assert.deepEqual(made({ embedded: false }, true), page, "embedded: false in an iframe");
+  } finally {
+    if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+    else delete globalThis.window;
+    if (savedDocument) Object.defineProperty(globalThis, "document", savedDocument);
+    else delete globalThis.document;
+  }
 });
 
 /** A minimal DOM parent with ordered children, recording every node moved. */
@@ -8957,5 +9706,203 @@ test("a range widget keeps aria-value* and no description; an input's field hold
     assert.equal(valueNodes().filter(shown).length, 0);
   } finally {
     restore();
+  }
+});
+
+test("nsh.parse_url resolves URLs, rejects invalid input, and reports overflow length", async () => {
+  const { player } = fakePlayer();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const savedInstantiate = WebAssembly.instantiate;
+  const sentinel = new Error("stop-after-imports");
+  let parseUrl;
+  WebAssembly.instantiate = async (_mod, imports) => {
+    parseUrl = imports.nsh.parse_url;
+    throw sentinel;
+  };
+  try {
+    await assert.rejects(
+      player.load(new Response(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))),
+      sentinel,
+    );
+  } finally {
+    WebAssembly.instantiate = savedInstantiate;
+  }
+
+  const mem = new Uint8Array(player.wasm.memory.buffer);
+  const put = (offset, s) => {
+    const bytes = encoder.encode(s);
+    mem.set(bytes, offset);
+    return [offset, bytes.length];
+  };
+  const call = (input, base, cap) => {
+    const [ip, il] = put(256, input);
+    const [bp, bl] = base ? put(512, base) : [0, 0];
+    const out = 1024;
+    mem.fill(0xaa, out, out + cap + 8);
+    const len = parseUrl(ip, il, bp, bl, out, cap);
+    const ok = len > 0 && len <= cap ? mem[out] === 0 : null;
+    const text = len > 0 && len <= cap ? decoder.decode(mem.subarray(out + 1, out + len)) : null;
+    const guardIntact = mem.subarray(out + cap, out + cap + 8).every((b) => b === 0xaa);
+    return { len, ok, text, guardIntact };
+  };
+
+  // Absolute URL with IDNA host normalization.
+  const abs = call("https://bücher.example:443/a/../b?q=1#f", null, 128);
+  assert.equal(abs.ok, true);
+  assert.equal(abs.text, "https://xn--bcher-kva.example/b?q=1#f");
+  assert.equal(abs.len, encoder.encode(abs.text).length + 1);
+  assert.equal(abs.guardIntact, true);
+
+  // Relative URL resolved against base.
+  const rel = call("../next?x=1", "https://example.com/a/b", 128);
+  assert.equal(rel.ok, true);
+  assert.equal(rel.text, "https://example.com/next?x=1");
+  assert.equal(rel.guardIntact, true);
+
+  // Invalid URL returns status 1 and the browser's TypeError message.
+  let expectedErr;
+  try {
+    new URL("ws://[::1");
+  } catch (error) {
+    expectedErr = error.message;
+  }
+  const bad = call("ws://[::1", null, 128);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.text, expectedErr);
+  assert.equal(bad.len, encoder.encode(expectedErr).length + 1);
+  assert.equal(bad.guardIntact, true);
+
+  // Buffer too small (ok and error): returns required byte length and writes nothing.
+  const want = "https://example.com/some/path";
+  const small = call(want, null, 8);
+  assert.equal(small.len, encoder.encode(want).length + 1);
+  assert.equal(small.text, null);
+  assert.equal(mem.subarray(1024, 1024 + 16).every((b) => b === 0xaa), true);
+
+  const smallErr = call("ws://[::1", null, 2);
+  assert.equal(smallErr.len, encoder.encode(expectedErr).length + 1);
+  assert.equal(smallErr.text, null);
+  assert.equal(mem.subarray(1024, 1024 + 10).every((b) => b === 0xaa), true);
+});
+
+test("released style classes leave the sheets bounded as views come and go", () => {
+  const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
+  const savedSheets = CLASSES.sheets, savedSweepAt = CLASSES.sweepAt;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text, i) {
+      this.cssRules.splice(i, 0, { text, style: {}, parentStyleSheet: this });
+      return i;
+    }
+    deleteRule(i) { this.cssRules.splice(i, 1); }
+    replaceSync() {}
+  }
+  // The elements on the page: one view animating out after its deletion.
+  const shown = [];
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = {
+    adoptedStyleSheets: [],
+    head: { append() {} },
+    getElementsByTagName: () => shown,
+  };
+  CLASSES.sheets = {};
+  const { player } = fakePlayer();
+  Object.assign(player, {
+    classPrefix: "nsh-p9-",
+    changedStacks: new Set(),
+    removals: [],
+    endLayoutAnimation() {},
+  });
+  const ruleCount = () => Object.values(CLASSES.sheets).reduce((n, sheet) => n + sheet.cssRules.length, 0);
+  try {
+    let id = 1001;
+    for (let round = 0; round < 40; round++) {
+      // 20 views, each with 16 shared classes no view had before and a
+      // rule of its own (a style animated from JS), as the engine sends
+      // them; then their deletion.
+      const css = [], released = [];
+      for (let v = 0; v < 20; v++) {
+        id += 2;
+        for (let k = 0; k < 16; k++) {
+          const name = `nsh-${(round * 1000 + v * 16 + k).toString(16).padStart(8, "0")}`;
+          css.push(["css", name, `opacity:0.${k};`]);
+          released.push(name);
+        }
+        css.push(["css", `i${id}`, "opacity:0.5;"]);
+        released.push(`i${id}`);
+      }
+      player.apply(css);
+      player.apply([["uncss", ...released]]);
+      // Without releases the sheets grow by 340 rules a round.
+      assert.ok(ruleCount() <= 256 + 340, `round ${round}: ${ruleCount()} rules`);
+    }
+    assert.ok(CLASSES.rules.size < 1000);
+
+    // A deleted view's class stays while an element still shows it, and
+    // goes in a later sweep once none does.
+    player.apply([["css", "i5", "color:red;"]]);
+    const leaving = { classList: ["nsh-v", "nsh-p9-i5"] };
+    shown.push(leaving);
+    player.apply([["uncss", "i5"]]);
+    const filler = [];
+    for (let k = 0; k < 600; k++) filler.push(`nsh-f${k.toString(16).padStart(7, "0")}`);
+    player.apply(filler.map((name) => ["css", name, "color:blue;"]));
+    player.apply([["uncss", ...filler]]);
+    assert.ok(CLASSES.rules.has("nsh-p9-i5"));
+    assert.ok(!CLASSES.rules.has(filler[0]));
+    shown.length = 0;
+    const more = filler.map((name) => name.replace("nsh-f", "nsh-e"));
+    player.apply(more.map((name) => ["css", name, "color:green;"]));
+    player.apply([["uncss", ...more]]);
+    assert.ok(!CLASSES.rules.has("nsh-p9-i5"));
+
+    // A shared class two engines defined stays until both release it.
+    const other = Object.assign(fakePlayer().player, {
+      classPrefix: "nsh-p10-", changedStacks: new Set(), removals: [], endLayoutAnimation() {},
+    });
+    player.apply([["css", "nsh-0badc0de", "color:teal;"]]);
+    other.apply([["css", "nsh-0badc0de", "color:teal;"]]);
+    player.apply([["uncss", "nsh-0badc0de"]]);
+    assert.ok(!CLASSES.unused.has("nsh-0badc0de"));
+    other.apply([["uncss", "nsh-0badc0de"]]);
+    assert.ok(CLASSES.unused.has("nsh-0badc0de"));
+
+    // A class the runtime makes itself stays when the engine releases the
+    // same text.
+    const pinned = cssClass("color:olive;");
+    player.apply([["css", pinned, "color:olive;"]]);
+    player.apply([["uncss", pinned]]);
+    assert.ok(!CLASSES.unused.has(pinned));
+    assert.ok(CLASSES.rules.has(pinned));
+
+    // A stopped engine (another app replaces the running one) forgets what
+    // it defined without deleting its views: its classes go too, but not a
+    // shared one another player's engine still has.
+    player.apply([["css", "nsh-0decade0", "color:navy;"], ["css", "i77", "color:navy;"]]);
+    other.apply([["css", "nsh-0facade0", "color:navy;"]]);
+    player.apply([["css", "nsh-0facade0", "color:navy;"]]);
+    player.stop();
+    assert.ok(CLASSES.unused.has("nsh-0decade0"));
+    assert.ok(CLASSES.unused.has("nsh-p9-i77"));
+    assert.ok(!CLASSES.unused.has("nsh-0facade0"));
+    assert.equal(player.heldClasses.size, 0);
+    // A release the engine sends for what it no longer holds changes nothing.
+    player.apply([["uncss", "nsh-0facade0"]]);
+    assert.ok(!CLASSES.unused.has("nsh-0facade0"));
+  } finally {
+    for (const name of [...CLASSES.rules.keys()]) {
+      if (CLASSES.rules.get(name)?.parentStyleSheet instanceof Sheet) {
+        CLASSES.rules.delete(name);
+        CLASSES.texts.delete(name);
+        CLASSES.holds.delete(name);
+        CLASSES.unused.delete(name);
+        CLASSES.pinned.delete(name);
+      }
+    }
+    CLASSES.sheets = savedSheets;
+    CLASSES.sweepAt = savedSweepAt;
+    globalThis.document = savedDocument;
+    globalThis.CSSStyleSheet = savedSheet;
   }
 });

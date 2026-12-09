@@ -4,13 +4,14 @@
 //! `render_handle` draws, and the ref's methods
 //! close panels, toggle docks and zoom; a bar's tabs that do not fit
 //! scroll and the displayed one comes into view; `render_toolbar`
-//! draws the toolbar of a group's displayed tab; a locked area moves nothing, and
+//! draws the toolbar of a group's displayed tab; `panels` keeps a panel from
+//! closing, zooming or showing; a locked area moves nothing, and
 //! at compact width the center shows one group with every panel's tab.
 //! The app controls the layout: what it shows is what the area reported.
 
 use nsh_base::dock::{
     DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockDropIndicator, DockLayout, DockNode,
-    DockPanel, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
+    DockPanel, DockPanelOptions, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
 };
 use nsh_core::{
     Size, ViewKind,
@@ -135,6 +136,8 @@ struct WorkspaceProps {
     height: Option<f32>,
     /// The area's `compact`.
     compact: Option<bool>,
+    /// The area's `panels`.
+    panels: Vec<DockPanelOptions>,
 }
 
 /// A dock area of 800 × 600 at the top left (as narrow as the window when
@@ -179,6 +182,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                         .layout(move || layout.get())
                         .locked(move || locked.get())
                         .compact(compact)
+                        .panels(props.panels.clone())
                         .tab_bar_class("flex-row h-6")
                         .render_tab(|tab: &DockTab| {
                             view()
@@ -358,6 +362,7 @@ fn start_in(
                 width: frame.map(|f| f.0),
                 height: frame.map(|f| f.1),
                 compact,
+                panels: Vec::new(),
             }
         }))
     };
@@ -380,6 +385,7 @@ fn start_manual(layout: DockAreaLayout, width: f32) -> Headless {
                 width: None,
                 height: None,
                 compact: None,
+                panels: Vec::new(),
             }
         }))
     };
@@ -506,10 +512,11 @@ fn a_panel_moved_to_another_group_keeps_what_it_rendered() {
     // with its state.
     assert!(app.shows("Mount a #1"), "panel a was rendered again");
     assert!(app.shows("Count a 1"), "panel a lost its state");
-    // Into the middle of c's group: moved again, still the same content.
+    // Into the middle of c's group (401..600, between the split lines):
+    // moved again, still the same content.
     app.drag(
         "id:tab-a",
-        point(px(-110.0), px(288.0)),
+        point(px(-140.0), px(288.0)),
         DragOptions::default(),
     )
     .unwrap();
@@ -874,6 +881,55 @@ fn a_zoomed_group_fills_the_area() {
     assert!(app.shows("Panel a"));
 }
 
+/// The workspace of `layout`, 1000 wide on a desktop, with the area's
+/// `panels`.
+fn start_with_panels(layout: DockAreaLayout, panels: Vec<DockPanelOptions>) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Workspace>(move || {
+            WorkspaceProps {
+                layout: layout.clone(),
+                width: None,
+                height: None,
+                compact: None,
+                panels: panels.clone(),
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app
+}
+
+/// `panels`: a panel listed with a flag off does not close, zoom its group
+/// or show; one listed without the flag allows it, as one not listed does.
+#[test]
+fn panels_keep_a_panel_from_closing_zooming_or_showing() {
+    let mut a = DockPanelOptions::new("a");
+    a.zoomable = Some(false);
+    let mut b = DockPanelOptions::new("b");
+    b.visible = Some(false);
+    let mut c = DockPanelOptions::new("c");
+    c.closable = Some(false);
+    let mut app = start_with_panels(two_groups(), vec![a, b, c]);
+    // `b` is hidden: only the tabs of `a` and `c` show.
+    assert!(!app.shows("Tab b"));
+    assert_eq!(app.screen().count("role:tab").unwrap(), 2);
+    // `c` does not close, and `a`'s group does not zoom while it shows.
+    app.press("id:close-c").unwrap();
+    app.press("id:zoom-a").unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Zoom none"));
+    // `a` leaves `closable` unset: it closes (`c`'s group is beside its own).
+    app.press("id:close-a").unwrap();
+    app.wait_for("Layout h([*b]:400 [*c])").unwrap();
+    app.wait_for("Removed a").unwrap();
+}
+
 #[test]
 fn at_compact_width_the_center_shows_one_group_with_every_tab() {
     let mut app = start(with_files(), 400.0);
@@ -978,6 +1034,96 @@ fn a_tab_dragged_into_a_dock_moves_there() {
         .unwrap();
     assert!(app.shows("Removed none"));
     assert!(app.shows("Panel c"));
+}
+
+#[test]
+fn a_dock_s_last_tab_dragged_out_moves_and_the_dock_gives_back_its_room() {
+    let mut app = start(with_two_docks(), 1000.0);
+    app.wait_for("Panel terminal").unwrap();
+    let before = sizes(&app);
+    // The bottom dock is 200 high under the center (x 200 to 800): its
+    // only tab is at (200, 400) to (280, 424); c's content is x 600 to 800
+    // above it.
+    app.drag(
+        "id:tab-terminal",
+        point(px(460.0), px(-212.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [] open 200")
+        .unwrap();
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Panel terminal"));
+    // The empty dock takes no room: the center's groups grow down to the
+    // area's bottom.
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = sizes(&app);
+    assert!(
+        after["terminal"].1 > before["c"].1 + 150.0,
+        "{before:?} → {after:?}"
+    );
+}
+
+#[test]
+fn a_dock_with_two_tabs_still_gives_one_away_and_keeps_its_room() {
+    let layout = with_files().with_dock(
+        DockPlacement::Bottom,
+        DockRegion::new(DockLayout::tabs().panel("terminal").panel("output")),
+    );
+    let mut app = start(layout, 1000.0);
+    app.wait_for("Panel terminal").unwrap();
+    let before = sizes(&app);
+    // The same drag as from the dock's only tab.
+    app.drag(
+        "id:tab-terminal",
+        point(px(460.0), px(-212.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for(
+        "Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [*output] open 200",
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = sizes(&app);
+    // The dock keeps its room: the center's groups keep their height.
+    assert_eq!(after["terminal"].1, before["c"].1, "{before:?} → {after:?}");
+}
+
+#[test]
+fn the_center_s_last_tab_drags_nothing() {
+    let mut app = start(
+        DockAreaLayout::new(DockLayout::tabs().panel("a")).with_dock(
+            DockPlacement::Left,
+            DockRegion::new(DockLayout::tabs().panel("files")),
+        ),
+        1000.0,
+    );
+    assert!(app.shows("Panel a"));
+    let layout = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("Layout"))
+            .map(str::to_owned)
+    };
+    let before = layout(&app);
+    assert!(
+        before
+            .as_deref()
+            .is_some_and(|l| l.contains("[*a]") && l.contains("left [*files]"))
+    );
+    // From a's tab (200, 0) into the dock's content.
+    app.drag(
+        "id:tab-a",
+        point(px(-140.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Panel a"));
+    assert_eq!(layout(&app), before, "the center's last tab stays");
 }
 
 #[test]
@@ -1154,6 +1300,7 @@ fn a_terminals_compact_sheet_gives_its_panel_the_sheets_rows() {
                 width: None,
                 height: None,
                 compact: Some(true),
+                panels: Vec::new(),
             }
         }))
     };
@@ -1193,6 +1340,7 @@ fn start_web_phone(layout: DockAreaLayout) -> Headless {
                 width: None,
                 height: None,
                 compact: None,
+                panels: Vec::new(),
             }
         }))
     };
@@ -1243,6 +1391,7 @@ fn a_compact_bottom_dock_lifted_by_the_keyboard_stays_below_the_status_bar() {
                 width: None,
                 height: None,
                 compact: Some(true),
+                panels: Vec::new(),
             }
         }))
     };

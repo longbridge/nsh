@@ -117,6 +117,8 @@ mod press_momentum;
 #[cfg(target_os = "macos")]
 mod quit_requests;
 #[cfg(target_os = "macos")]
+mod raised_input_tab;
+#[cfg(target_os = "macos")]
 mod raised_input_unmount;
 #[cfg(target_os = "macos")]
 mod refresh_dismiss;
@@ -136,6 +138,8 @@ mod selection_autoscroll;
 mod selection_keys;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod shader_content;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
 #[cfg(target_os = "macos")]
@@ -289,6 +293,8 @@ fn main() {
                 input_tab_stops::run();
             } else if std::env::var_os("NSH_DISABLED_REGION_TAB_CHECK_ONLY").is_some() {
                 disabled_region_tab::run();
+            } else if std::env::var_os("NSH_RAISED_INPUT_TAB_CHECK_ONLY").is_some() {
+                raised_input_tab::run();
             } else if std::env::var_os("NSH_FITTING_INPUT_CHECK_ONLY").is_some() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
@@ -326,6 +332,11 @@ fn main() {
                 scroll_indicator_hold::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("scroll_indicator_hold needs --features dev");
+            } else if std::env::var_os("NSH_STICKY_LOOKUP_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                sticky_lookup::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("sticky_lookup needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -414,6 +425,7 @@ fn main() {
                 input_hidden::run();
                 input_tab_stops::run();
                 disabled_region_tab::run();
+                raised_input_tab::run();
                 input_clip::run();
                 image_filter_transition::run();
                 image_natural_size::run();
@@ -436,6 +448,8 @@ fn main() {
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();
+                #[cfg(feature = "dev")]
+                sticky_lookup::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 #[cfg(feature = "dev")]

@@ -347,8 +347,8 @@ struct View {
     orientation: Option<nsh_core::geometry::Axis>,
     /// The view its `accessibilityActiveDescendant` names.
     active_descendant: Option<NodeId>,
-    /// The view its `accessibilityControls` names.
-    controls: Option<NodeId>,
+    /// The live views its `accessibilityControls` names, in declaration order.
+    controls: Vec<NodeId>,
     /// The view its `accessibilityDescribedBy` names.
     described_by: Option<NodeId>,
     /// How long a press must last to be a long one (`delayLongPress`), in
@@ -808,7 +808,7 @@ impl Screen {
                 view.description = props.accessibility.description.clone();
                 view.orientation = props.accessibility.orientation;
                 view.active_descendant = props.accessibility.active_descendant;
-                view.controls = props.accessibility.controls;
+                view.controls.clone_from(&props.accessibility.controls);
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
@@ -2302,7 +2302,7 @@ impl Screen {
             // Composite editors place the caret through their own hit layer.
             return self.covering(id, at);
         }
-        let hit = self.hit_pointer(at, self.window_of(id));
+        let hit = self.hit_pointer_for(id, at);
         (hit != id && !self.is_inside(hit, id) && !self.is_inside(id, hit)).then_some(hit)
     }
 
@@ -2560,12 +2560,24 @@ impl Screen {
         Ok(self.nodes.get(&id).and_then(|v| v.active_descendant))
     }
 
-    /// The view whose content the view `selector` names controls (its
-    /// `accessibilityControls`: a combo box's listbox), by its id
-    /// ([`Screen::id`]); an error when none or several match.
+    /// The first view whose content the view `selector` names controls (its
+    /// `accessibilityControls`), by its id; see
+    /// [`Screen::accessibility_control_targets`] for all controlled views.
     pub fn accessibility_controls(&self, selector: &str) -> Result<Option<NodeId>, String> {
+        Ok(self
+            .accessibility_control_targets(selector)?
+            .first()
+            .copied())
+    }
+
+    /// The live views whose contents the view `selector` names controls (its
+    /// `accessibilityControls`), in declaration order by their ids.
+    pub fn accessibility_control_targets(&self, selector: &str) -> Result<&[NodeId], String> {
         let id = self.id(selector)?;
-        Ok(self.nodes.get(&id).and_then(|v| v.controls))
+        Ok(self
+            .nodes
+            .get(&id)
+            .map_or(&[][..], |v| v.controls.as_slice()))
     }
 
     /// The view whose text describes the view `selector` names (its
@@ -2681,18 +2693,21 @@ impl Screen {
     /// `target`: one drawn over it there, neither in it nor around it.
     /// `None` when the pointer reaches `target` (or a view in it), only
     /// views around it (a target scrolled out of view or of no size, which
-    /// a press still reaches as before), or a view that handles presses or
-    /// touches itself.
+    /// a press still reaches as before), or, for a target no pointer can
+    /// reach, a view that handles presses or touches itself.
     pub(crate) fn covering(&self, target: NodeId, at: Point<Points>) -> Option<NodeId> {
-        let hit = self.hit_pointer(at, self.window_of(target));
+        let hit = self.hit_pointer_for(target, at);
         let reaches = hit == target || self.is_inside(hit, target) || self.is_inside(target, hit);
         if reaches {
             return None;
         }
-        // A view over the target that hears presses or touches itself (a
-        // data table's or an editor's input layer) takes the press and
-        // places it as the app wants; only one that hears neither swallows
-        // it.
+        if self.receives_pointer(target) {
+            return Some(hit);
+        }
+        // When the target takes no pointer, a view over it that hears
+        // presses or touches itself (a data table's or an editor's input
+        // layer) takes the press and places it as the app wants; only one
+        // that hears neither swallows it.
         let mut id = hit;
         loop {
             if id == target || self.is_inside(target, id) {
@@ -2733,7 +2748,7 @@ impl Screen {
         if self.receives_pointer(target) {
             return None;
         }
-        let hit = self.hit_pointer(at, self.window_of(target));
+        let hit = self.hit_pointer_for(target, at);
         let to = self.up_to(hit, |v| v.events.contains(EventKind::Press))?;
         if to == target {
             return None;
@@ -2765,11 +2780,24 @@ impl Screen {
         true
     }
 
-    /// The view a pointer at `at` (in the root of `window`, a window's
-    /// root) reaches in that window: the topmost, innermost one there that
-    /// receives touches. Canvas nodes are not views, and the windows of the
-    /// app's own are windows of their own.
-    pub(crate) fn hit_pointer(&self, at: Point<Points>, window: NodeId) -> NodeId {
+    /// The view a pointer at `at` reaches when the target is `target`: a
+    /// target in an input accessory is hit in that accessory, not in the
+    /// screen's content. An accessory is the platform's keyboard-attached
+    /// bar, not a view at its place in the content.
+    fn hit_pointer_for(&self, target: NodeId, at: Point<Points>) -> NodeId {
+        let accessory = self
+            .chain(target)
+            .into_iter()
+            .find(|&id| self.kind(id) == Some(ViewKind::InputAccessory));
+        self.hit_pointer_in(at, self.window_of(target), accessory)
+    }
+
+    fn hit_pointer_in(
+        &self,
+        at: Point<Points>,
+        window: NodeId,
+        accessory: Option<NodeId>,
+    ) -> NodeId {
         let order = self.attached();
         let attached: HashSet<NodeId> = order.iter().copied().collect();
         // The dialogs presented over this window first, the last one on
@@ -2785,6 +2813,9 @@ impl Screen {
             if let Some(hit) = self.hit_in(dialog, at, &attached) {
                 return hit;
             }
+        }
+        if let Some(accessory) = accessory {
+            return self.hit_in(accessory, at, &attached).unwrap_or(accessory);
         }
         self.hit_in(window, at, &attached).unwrap_or(window)
     }
@@ -2815,16 +2846,10 @@ impl Screen {
         if receives != PointerEvents::BoxOnly
             && let Some(children) = self.children.get(&id)
         {
-            // Header items and input accessories are in the bars the
-            // platform draws over a screen's content (a large title's header
-            // included), wherever they are among its children: they are on
-            // top.
-            let placed = |c: &NodeId| {
-                matches!(
-                    self.kind(*c),
-                    Some(ViewKind::HeaderItem | ViewKind::InputAccessory)
-                )
-            };
+            // Header items are in the bar the platform draws over a
+            // screen's content (a large title's header included), wherever
+            // they are among its children: they are on top.
+            let placed = |c: &NodeId| self.kind(*c) == Some(ViewKind::HeaderItem);
             let order = children
                 .iter()
                 .rev()
@@ -2839,8 +2864,15 @@ impl Screen {
                     .get(&child)
                     .is_some_and(|v| v.canvas_node || v.span.is_some());
                 // Windows are windows of their own; dialogs were tried
-                // first ([`Screen::hit_pointer`]).
-                if node || !attached.contains(&child) || self.kind(child) == Some(ViewKind::Modal) {
+                // first. Input accessories are
+                // keyboard-attached platform chrome, not content here.
+                if node
+                    || !attached.contains(&child)
+                    || matches!(
+                        self.kind(child),
+                        Some(ViewKind::Modal | ViewKind::InputAccessory)
+                    )
+                {
                     continue;
                 }
                 if let Some(hit) = self.hit_in(child, at, attached) {
@@ -2859,7 +2891,7 @@ impl Screen {
         if let [id] = matches[..]
             && let Some(at) = self.canvas_node_center(id)
         {
-            let Some(target) = self.up_to(self.hit_pointer(at, self.window_of(id)), |v| {
+            let Some(target) = self.up_to(self.hit_pointer_for(id, at), |v| {
                 v.events.contains(EventKind::Press)
             }) else {
                 return Pick::None;
@@ -3093,7 +3125,6 @@ impl Screen {
 
     /// `id` and the views around it, innermost first: what a finger on it
     /// lands on.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn chain(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut at = Some(id);
@@ -3369,11 +3400,11 @@ impl Screen {
         self.shown().contains(&id) && self.is_tab_stop(id)
     }
 
-    /// The view a pointer at `at` (in the root) reaches in `id`'s window, as
-    /// [`Self::hit_pointer`] has it: a dialog over the window first, the
-    /// innermost view there after it.
+    /// The view a pointer at `at` (in the root) reaches for a target `id`,
+    /// as [`Self::hit_pointer_for`] has it: a dialog over its window first,
+    /// then its input accessory or its window's content.
     pub(crate) fn hit_pointer_at(&self, at: Point<Points>, id: NodeId) -> NodeId {
-        self.hit_pointer(at, self.window_of(id))
+        self.hit_pointer_for(id, at)
     }
 
     /// Whether view `id` hosts native content of its own (a web view, a
@@ -3868,6 +3899,37 @@ impl nsh_core::selection::TextTree for AreaViews<'_> {
 mod tests {
     use super::*;
 
+    /// A target of `kind` in a `pointerEvents: none` container, with a
+    /// pressable hit layer drawn over it.
+    fn hit_layer_screen(kind: ViewKind) -> Screen {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, kind),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 40.0),
+            frame(6, 20.0, 20.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(1, 6),
+        ]));
+        screen.nodes.get_mut(&2).unwrap().pointer_events = PointerEvents::None;
+        screen
+            .nodes
+            .get_mut(&4)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        screen
+    }
+
     /// A canvas over a pressable pad, both inside a plain container.
     fn canvas_screen() -> Screen {
         let mut screen = Screen::default();
@@ -3899,6 +3961,179 @@ mod tests {
             .test_id("cell")],
         );
         screen
+    }
+
+    #[test]
+    fn a_pointer_receiving_target_is_covered_by_an_interactive_view() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 40.0),
+            frame(6, 20.0, 20.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+        ]));
+        screen
+            .nodes
+            .get_mut(&4)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        let at = Point::new(Points(70.0), Points(40.0));
+        for kind in [EventKind::Press, EventKind::Touch] {
+            let events = &mut screen.nodes.get_mut(&6).unwrap().events;
+            events.set(EventKind::Press, false);
+            events.set(EventKind::Touch, false);
+            events.set(kind, true);
+            assert_eq!(screen.covering(4, at), Some(6), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn an_input_accessory_does_not_cover_screen_content_at_its_tree_place() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::InputAccessory),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 100.0, 50.0),
+            frame(4, 0.0, 0.0, 100.0, 50.0),
+            frame(6, 0.0, 0.0, 100.0, 50.0),
+            insert(1, 2),
+            insert(1, 4),
+            insert(4, 6),
+        ]));
+        for id in [2, 6] {
+            screen
+                .nodes
+                .get_mut(&id)
+                .unwrap()
+                .events
+                .set(EventKind::Press, true);
+        }
+        let at = Point::new(Points(20.0), Points(20.0));
+        // The accessory is the platform's keyboard bar, not content at
+        // (0, 0) in its parent: its button does not cover view 2 there.
+        assert_eq!(screen.covering(2, at), None);
+    }
+
+    #[test]
+    fn an_input_accessorys_content_is_hit_in_it_not_in_screen_content() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::InputAccessory),
+            create(6, ViewKind::View),
+            frame(2, 0.0, 0.0, 100.0, 50.0),
+            frame(4, 0.0, 0.0, 100.0, 50.0),
+            frame(6, 0.0, 0.0, 100.0, 50.0),
+            insert(1, 2),
+            insert(1, 4),
+            insert(4, 6),
+        ]));
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Press, true);
+        let at = Point::new(Points(20.0), Points(20.0));
+        // Content at the accessory's tree place is not over its button.
+        assert_eq!(screen.covering(6, at), None);
+        // A later sibling inside the same accessory is.
+        screen.apply(&batch(vec![
+            create(8, ViewKind::View),
+            frame(8, 0.0, 0.0, 100.0, 50.0),
+            insert(4, 8),
+        ]));
+        assert_eq!(screen.covering(6, at), Some(8));
+        // A dialog over the window is over the accessory too.
+        screen.apply(&batch(vec![
+            create(10, ViewKind::Modal),
+            create(12, ViewKind::View),
+            frame(10, 0.0, 0.0, 100.0, 50.0),
+            frame(12, 0.0, 0.0, 100.0, 50.0),
+            insert(1, 10),
+            insert(10, 12),
+        ]));
+        assert_eq!(screen.covering(6, at), Some(12));
+    }
+
+    #[test]
+    fn covering_ignores_views_inside_or_around_the_target() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            create(8, ViewKind::View),
+            frame(2, 0.0, 0.0, 300.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 40.0),
+            frame(6, 0.0, 0.0, 100.0, 40.0),
+            frame(8, 140.0, 20.0, 100.0, 40.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(4, 6),
+            insert(2, 8),
+        ]));
+        for id in [4, 8] {
+            screen
+                .nodes
+                .get_mut(&id)
+                .unwrap()
+                .events
+                .set(EventKind::Press, true);
+        }
+        // At view 4's center the pointer reaches its child 6.
+        assert_eq!(
+            screen.covering(4, Point::new(Points(70.0), Points(40.0))),
+            None
+        );
+        // View 8 takes no pointer of its own, so there it reaches their
+        // parent 2.
+        screen.nodes.get_mut(&8).unwrap().pointer_events = PointerEvents::BoxNone;
+        assert_eq!(
+            screen.covering(8, Point::new(Points(190.0), Points(40.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_hit_layer_routes_a_press_for_a_target_that_takes_no_pointer() {
+        let screen = hit_layer_screen(ViewKind::View);
+        let at = Point::new(Points(70.0), Points(40.0));
+        assert!(!screen.receives_pointer(4));
+        assert_eq!(
+            screen.routed_press(4, at),
+            Some((6, Point::new(Points(50.0), Points(20.0))))
+        );
+        assert_eq!(screen.covering(4, at), None);
+    }
+
+    #[test]
+    #[cfg(feature = "agent")]
+    fn input_cover_keeps_the_hit_layer_carve_out_for_a_target_that_takes_no_pointer() {
+        let mut screen = hit_layer_screen(ViewKind::Input);
+        assert!(!screen.receives_pointer(4));
+        assert_eq!(screen.input_cover(4), None);
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Press, false);
+        assert_eq!(screen.input_cover(4), Some(6));
+        screen
+            .nodes
+            .get_mut(&6)
+            .unwrap()
+            .events
+            .set(EventKind::Touch, true);
+        assert_eq!(screen.input_cover(4), None);
     }
 
     #[test]
@@ -4590,6 +4825,30 @@ mod tests {
         screen.apply(&batch(vec![linked(Vec::new())]));
         assert_eq!(pick(&screen, "Privacy"), Pick::None);
         assert_eq!(screen.span(102), None);
+    }
+
+    #[test]
+    fn accessibility_control_targets_reports_every_target_in_order() {
+        let mut screen = Screen::default();
+        let mut props = nsh_core::ViewProps {
+            test_id: Some("projects".into()),
+            ..Default::default()
+        };
+        props.accessibility.controls = vec![4, 6];
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            frame(2, 0.0, 0.0, 100.0, 30.0),
+            insert(1, 2),
+            MountItem::ViewProps {
+                id: 2,
+                props: Box::new(props),
+            },
+        ]));
+        assert_eq!(screen.accessibility_controls("id:projects"), Ok(Some(4)));
+        assert_eq!(
+            screen.accessibility_control_targets("id:projects"),
+            Ok(&[4, 6][..])
+        );
     }
 
     #[test]

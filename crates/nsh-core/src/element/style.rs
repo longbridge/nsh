@@ -3201,10 +3201,14 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere.
-    fn glass_effect(mut self, glass: crate::GlassEffect) -> Self {
-        self.style()
-            .value(StyleKey::GlassEffect, PropertyValue::GlassEffect(glass));
+    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
+    /// on macOS 27 and later (`"regular interactive"`).
+    fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
+        self.style().value(
+            StyleKey::GlassEffect,
+            PropertyValue::GlassEffect(glass.into()),
+        );
         self
     }
 
@@ -3223,9 +3227,10 @@ pub trait Styled: Sized {
 
     /// The pointer's look over the element (`cursor`; desktops, and iPad
     /// and Android with a mouse).
-    fn cursor(mut self, cursor: Cursor) -> Self {
-        self.style()
-            .value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+    fn cursor(mut self, cursor: impl IntoReactive<Cursor>) -> Self {
+        self.style().bind_value(cursor, |s, cursor: Cursor| {
+            s.value(StyleKey::Cursor, PropertyValue::Cursor(cursor));
+        });
         self
     }
 
@@ -3974,6 +3979,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Explicit OpenType feature settings (an empty list resets inheritance).
+    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
+        self.style().value(
+            StyleKey::FontFeatureSettings,
+            PropertyValue::FontFeatureSettings(Some(settings)),
+        );
+        self
+    }
+
     /// Italic text.
     fn italic(mut self) -> Self {
         self.style()
@@ -4212,6 +4226,17 @@ pub trait Styled: Sized {
     /// a line. A view's reaches the texts in it.
     fn text_pretty(mut self) -> Self {
         self.style().push(Declaration::Pretty);
+        self
+    }
+
+    /// How its texts' glyph edges are smoothed (`fontSmoothing`; classes
+    /// `antialiased` / `subpixel-antialiased`). A view's reaches the texts
+    /// in it.
+    fn font_smoothing(mut self, smoothing: crate::FontSmoothing) -> Self {
+        self.style().value(
+            StyleKey::FontSmoothing,
+            PropertyValue::FontSmoothing(Some(smoothing)),
+        );
         self
     }
 

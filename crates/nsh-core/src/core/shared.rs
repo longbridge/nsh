@@ -184,7 +184,11 @@ impl<M: TextEngine> Core<M> {
         let taken = self.nodes[key as usize].id;
         let mut pending = vec![key];
         while let Some(k) = pending.pop() {
-            pending.extend_from_slice(&self.nodes[k as usize].children);
+            for &c in &self.nodes[k as usize].children {
+                if self.nodes.get(c as usize).is_some_and(|n| n.parent == k) {
+                    pending.push(c);
+                }
+            }
             let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) else {
                 continue;
             };
@@ -422,12 +426,11 @@ impl<M: TextEngine> Core<M> {
     /// putting it back costs the platform a pass over its whole subtree.
     fn set_shared_z(&mut self, key: Key, z: i32) {
         let parent = self.nodes[key as usize].parent;
-        let placed = |core: &Self| (parent != NO_KEY).then(|| core.native_before(parent, key));
-        let was = placed(self);
+        let was = (parent != NO_KEY).then(|| self.native_before(parent, key));
         self.nodes[key as usize].z_index = z;
-        if placed(self) == was {
-            self.rank_noted(key);
-        } else {
+        self.sync_rank(key, None);
+        let now = (parent != NO_KEY).then(|| self.native_before(parent, key));
+        if now != was {
             self.restack(key);
         }
     }
@@ -689,7 +692,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Where `key`'s frame lies in the window, its viewports not cutting
     /// it (the coordinates its children are placed in).
-    fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
+    pub(super) fn window_frame_unclipped(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, false)
     }
 

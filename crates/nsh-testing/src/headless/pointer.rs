@@ -657,7 +657,7 @@ impl Headless {
         let target = match self.screen.receives_pointer(target) {
             true => target,
             false => {
-                let hit = self.screen.hit_pointer(at, self.screen.window_of(target));
+                let hit = self.screen.hit_pointer_at(at, target);
                 match self.screen.chain(target).contains(&hit) {
                     true => target,
                     false => hit,

@@ -171,11 +171,15 @@ fn frame(surface: &Surface, view: &NshView) -> bool {
             return false;
         };
         shader.view.set_size(size, scale);
-        shader
+        let new = shader
             .view
             .render_with_refusal(&renderer, Instant::now(), &mut |revision| {
                 surface.control(|control| control.shader_pipeline_refused(id, revision));
-            })
+            });
+        if let Some(revision) = shader.view.take_first_frame() {
+            surface.control(|control| control.shader_first_frame(id, revision));
+        }
+        new
     };
     if new {
         view.changed();

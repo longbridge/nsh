@@ -356,6 +356,14 @@ late refusal for a replaced source is ignored. A view kept off the tree hears it
 with the same source. Waiting for the first frame, a source validation error
 and a device without shader support do not raise this event. It does not change `shadersAvailable()`.
 
+The first time a source is used, building its pipeline can take a moment (seconds on some Windows drivers), and
+the view shows its background and children until then. `onReady={() => …}` on `<Shader>` and `<ShaderEffect>`
+(Rust: `.on_ready(|_| …)`) fires once when the first frame for the current source is drawn, so the app can keep a
+placeholder up, or start a timed animation, until the shader is actually on screen. The frame shows within a
+display frame or two. Changing uniforms does not repeat it; a new source fires it again. It never fires for a
+source the device refused (`onError`), for a view whose box is empty, or on a device without shader support. It is
+not repeated for a listener added later or for a view that was off the tree when the frame was drawn.
+
 ## Rules and limits
 
 - `shade` has exactly the signature `fn shade(uv: vec2f) -> vec4f`. The source declares its own functions,

@@ -113,16 +113,16 @@ use windows::{
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
-                CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
-                EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
-                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY,
-                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
-                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
-                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
+                CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
+                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
+                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
+                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
+                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
+                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+                TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
                 TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
                 TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
@@ -726,15 +726,16 @@ impl InputState {
         if let Some((l, h)) = &*self.placeholder.borrow() {
             return Some((l.clone(), *h));
         }
-        let (text, align, multiline) = {
+        let (text, align, multiline, style) = {
             let c = self.config.borrow();
             if c.placeholder.is_empty() {
                 return None;
             }
             let text: Vec<u16> = c.placeholder.encode_utf16().collect();
-            (text, dwrite_align(&c), c.multiline)
+            (text, dwrite_align(&c), c.multiline, c.style)
         };
         let layout = self.make_layout(&text, align, multiline)?;
+        crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
         if !multiline {
             let width = self.size.get().0.max(1.0);
             // SAFETY: COM calls on the new layout.
@@ -1859,6 +1860,43 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     None
 }
 
+/// Updates RichEdit's client origin and IME placement when the surface's
+/// focused field lies inside `ancestor` (used on motion-cache hits where
+/// descendant `draw` calls are skipped).
+pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
+    let field = FOCUS.with(|f| f.borrow().get(&surface_key).and_then(|f| f.view.clone()));
+    let Some(field) = field else {
+        return;
+    };
+    if field.attached()
+        && crate::input::holds(ancestor, &field)
+        && let Some(input) = input_of(&field)
+    {
+        input.follow(&field);
+    }
+}
+
+/// True while `view` hosts a text input with an active IME composition.
+pub(crate) fn is_composing(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.is_composing())
+}
+
+/// Toggles the blinking caret phase on `view` and invalidates it (shared
+/// between the system blink timer and unit tests).
+fn toggle_caret_phase(view: &NshView) {
+    if let Some(input) = input_of(view) {
+        input.caret_on.set(!input.caret_on.get());
+        view.changed();
+    }
+}
+
+/// Triggers one caret blink toggle on `view` through the production blink
+/// invalidation path (unit tests only).
+#[cfg(test)]
+pub(crate) fn blink_caret_for_test(view: &NshView) {
+    toggle_caret_phase(view);
+}
+
 /// `view` was removed ([`crate::input::removed`]): a field in it loses the
 /// focus without a blur, its `FOCUSED` state cleared.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
@@ -2815,6 +2853,62 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
     }
 }
 
+/// Opens the edit menu of input `view` (`Command::OpenEditMenu`: a
+/// component drawing its own selection, `RichEditor`'s) at the origin of
+/// `bounds` (in the root view), offering `actions` with Windows' own
+/// labels. Paste is the input's own paste (`onPaste`, as Ctrl+V's); the
+/// others are reported as [`EventKind::EditAction`].
+pub(crate) fn open_edit_menu(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    bounds: nsh_core::Bounds<Points>,
+    actions: &[nsh_core::EditAction],
+) {
+    use nsh_core::{EditAction as A, desktop::MenuRole, element::PropEnum};
+
+    use crate::chrome::{Action, LocalItem};
+    crate::chrome::close_edit_menu(surface);
+    let items: Vec<LocalItem> = [A::Cut, A::Copy, A::Paste, A::SelectAll]
+        .into_iter()
+        .filter(|a| actions.contains(a))
+        .map(|a| {
+            let role = match a {
+                A::Cut => MenuRole::Cut,
+                A::Copy => MenuRole::Copy,
+                A::Paste => MenuRole::Paste,
+                _ => MenuRole::SelectAll,
+            };
+            let target = view.clone();
+            let action: Action = Rc::new(move |s: &Rc<Surface>| {
+                if a == A::Paste {
+                    if let Some(input) = input_of(&target) {
+                        paste(s, &target, &input);
+                    }
+                    return;
+                }
+                s.event(
+                    target.state().id,
+                    EventKind::EditAction,
+                    EventPayload::Map(vec![("action", PayloadValue::Str(a.js_name().into()))]),
+                );
+            });
+            LocalItem::Item {
+                role: Some(role),
+                label: String::new(),
+                enabled: true,
+                action,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    // The menus are placed from the main window; an app window is a
+    // top-level window of its own.
+    let at = crate::keyboard::in_main_window(surface, view, (bounds.origin.x.0, bounds.origin.y.0));
+    crate::chrome::popup_edit_menu(surface, items, at);
+}
+
 /// A right click on field `view`, or the Menu key or Shift+F10 in it: it
 /// takes the focus (keeping its selection) and shows Windows' edit menu,
 /// each item RichEdit's own command, at `at` (in the window's points) or
@@ -3236,11 +3330,7 @@ mod blink {
             return;
         }
         for view in views {
-            let input = input_of(&view);
-            if let Some(input) = input {
-                input.caret_on.set(!input.caret_on.get());
-                view.changed();
-            }
+            toggle_caret_phase(&view);
         }
     }
 }
@@ -5367,10 +5457,10 @@ mod tests {
 
     #[test]
     fn projected_ancestor_paint_preserves_ime_coordinates_in_both_directions() {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
         };
 
         let Ok(gfx) = crate::gfx::get() else {

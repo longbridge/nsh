@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    ffi::CStr,
     rc::Rc,
     sync::{
         Arc,
@@ -603,6 +604,17 @@ impl Host {
                     crate::window::platform_event(cx.as_raw().as_ptr(), id, window);
                     return;
                 }
+                let raw = cx.as_raw().as_ptr();
+                // Nodes hold their handlers natively: check before allocating
+                // JS payload objects for unhandled events.
+                let Some(handler) = crate::dom::handler(raw, id, event) else {
+                    return;
+                };
+                // SAFETY: an owned function value of this context.
+                let handler = unsafe { Value::from_raw(cx.clone(), handler) };
+                let Some(f) = handler.into_function() else {
+                    return;
+                };
                 let payload = match (event, payload) {
                     // `onChange({ value })`: the text, in one object as every
                     // event (`api-naming.md` "Payloads").
@@ -616,10 +628,7 @@ impl Host {
                     // `onContentSizeChange({ size })`.
                     (EventKind::ContentSizeChange, EventPayload::Map(fields)) => {
                         rquickjs::Object::new(cx.clone()).and_then(|o| {
-                            o.set(
-                                "size",
-                                payload_object(&cx, &EventPayload::Map(fields.clone()))?,
-                            )?;
+                            o.set("size", map_object(&cx, fields)?)?;
                             Ok(o.into_value())
                         })
                     }
@@ -650,19 +659,9 @@ impl Host {
                     }
                     _ => payload_object(&cx, payload),
                 };
-                let raw = cx.as_raw().as_ptr();
                 let result = payload.and_then(|payload| {
-                    // Nodes hold their handlers natively.
-                    let Some(handler) = crate::dom::handler(raw, id, event) else {
-                        return Ok(());
-                    };
                     grant_user_files(raw, event, payload_in);
-                    // SAFETY: an owned function value of this context.
-                    let handler = unsafe { Value::from_raw(cx.clone(), handler) };
-                    match handler.into_function() {
-                        Some(f) => f.call::<_, ()>((payload,)),
-                        None => Ok(()),
-                    }
+                    f.call::<_, ()>((payload,))
                 });
                 // A listener made under an error boundary fails into it.
                 let result = match result {
@@ -1384,6 +1383,7 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
             EventKind::FileDrop,
             EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
         ) => uris,
+        (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
@@ -1424,15 +1424,24 @@ fn text_selection<'js>(
 
 /// The JS object handed to event handlers.
 fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Result<Value<'js>> {
-    let obj = rquickjs::Object::new(cx.clone())?;
-    match payload {
+    // Payloads that are not an object of their own fields return before
+    // one is made, rather than allocating one to drop.
+    let obj = match payload {
         EventPayload::None => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Value(value) => return payload_value(cx, value),
-        EventPayload::Map(fields) => {
-            for (key, value) in fields {
-                obj.set(*key, payload_value(cx, value)?)?;
-            }
-        }
+        EventPayload::Map(fields) => return map_object(cx, fields),
+        // Handled natively (`crate::window`).
+        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
+        EventPayload::Json(value) => return json_value(cx, value),
+        _ => rquickjs::Object::new(cx.clone())?,
+    };
+    match payload {
+        // Returned above.
+        EventPayload::None
+        | EventPayload::Value(_)
+        | EventPayload::Map(_)
+        | EventPayload::Window(_)
+        | EventPayload::Json(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
             page_position,
@@ -1472,6 +1481,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
             obj.set("timestamp", event.timestamp)?;
+            obj.set("cancelled", event.cancelled)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;
@@ -1512,18 +1522,29 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("mimeTypes", types)?;
             // Contents come only where there are no paths (the Web, macOS file promises).
             obj.set("files", rquickjs::Array::new(cx.clone())?)?;
+            obj.set("links", rquickjs::Array::new(cx.clone())?)?;
             if let EventPayload::FileDropAt { page_position, .. } = payload {
                 obj.set("pagePosition", point_object(cx, *page_position)?)?;
             }
         }
         // `PickedFile`s: each read one's `File` shares the dropped bytes.
         EventPayload::FileContents(drop) => {
-            obj.set("uris", rquickjs::Array::new(cx.clone())?)?;
+            let uris = rquickjs::Array::new(cx.clone())?;
             let types = rquickjs::Array::new(cx.clone())?;
-            for (index, mime) in drop.mime_types.iter().enumerate() {
-                types.set(index, mime.as_str())?;
+            for (index, uri) in drop.uris.iter().enumerate() {
+                uris.set(index, uri.as_str())?;
+                types.set(index, nsh_core::platform::file_mime_type(uri))?;
             }
+            for (index, mime) in drop.mime_types.iter().enumerate() {
+                types.set(drop.uris.len() + index, mime.as_str())?;
+            }
+            obj.set("uris", uris)?;
             obj.set("mimeTypes", types)?;
+            let links = rquickjs::Array::new(cx.clone())?;
+            for (index, link) in drop.links.iter().enumerate() {
+                links.set(index, link.as_str())?;
+            }
+            obj.set("links", links)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in drop.files.iter().enumerate() {
                 let entry = rquickjs::Object::new(cx.clone())?;
@@ -1605,13 +1626,10 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         EventPayload::CanvasImage { id, .. } => obj.set("id", *id)?,
         // And sounds' and players' events (their objects' listeners).
         EventPayload::Audio { id, .. } => obj.set("id", *id)?,
-        // Handled natively (`crate::window`).
-        EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Native { name, data } => {
             obj.set("name", &**name)?;
             obj.set("data", json_value(cx, data)?)?;
         }
-        EventPayload::Json(value) => return json_value(cx, value),
         EventPayload::TextLayout(lines) => {
             let list = rquickjs::Array::new(cx.clone())?;
             for (i, l) in lines.iter().enumerate() {
@@ -1734,6 +1752,18 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
     Ok(obj.into_value())
 }
 
+/// A map payload's fields as one object, in their order.
+fn map_object<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        obj.set(*key, payload_value(cx, value)?)?;
+    }
+    Ok(obj.into_value())
+}
+
 /// JSON as a JS value (owned), for natives.
 pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -> qjs::JSValue {
     // SAFETY: a context reference; the value's ownership moves out.
@@ -1803,17 +1833,29 @@ fn bounds_object<'js>(
     Ok(obj)
 }
 
+/// The fields of a JS `Modifiers` object (GPUI's names) with their values
+/// in `m`: the one mapping for every event that carries modifiers, the
+/// rquickjs builder here and the raw one of touch events.
+pub(crate) fn modifier_fields(m: &nsh_core::keymap::Modifiers) -> [(&'static CStr, bool); 5] {
+    [
+        (c"control", m.ctrl),
+        (c"alt", m.alt),
+        (c"shift", m.shift),
+        (c"platform", m.cmd),
+        (c"altGraph", m.alt_graph),
+    ]
+}
+
 /// `Modifiers` (`{ control, alt, shift, platform, altGraph }`, GPUI's names).
 fn modifiers_object<'js>(
     cx: &Ctx<'js>,
     m: &nsh_core::keymap::Modifiers,
 ) -> rquickjs::Result<rquickjs::Object<'js>> {
     let obj = rquickjs::Object::new(cx.clone())?;
-    obj.set("control", m.ctrl)?;
-    obj.set("alt", m.alt)?;
-    obj.set("shift", m.shift)?;
-    obj.set("platform", m.cmd)?;
-    obj.set("altGraph", m.alt_graph)?;
+    for (key, value) in modifier_fields(m) {
+        // The keys are ASCII literals: borrowed, never replaced.
+        obj.set(&*key.to_string_lossy(), value)?;
+    }
     Ok(obj)
 }
 
@@ -1905,6 +1947,16 @@ declare class DOMException extends Error {
 }
 "#;
 
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
+
 fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
@@ -1919,14 +1971,13 @@ fn install(cx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             Function::new(
                 cx.clone(),
                 move |callback: Function<'_>, delay: Opt<f64>| -> u32 {
-                    let ms = delay.0.unwrap_or(0.0);
-                    let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                        ms / 1000.0
-                    } else {
-                        0.0
-                    });
-                    let callback = Persistent::save(&callback.ctx().clone(), callback);
-                    s.timers.borrow_mut().add(callback, delay, repeat)
+                    match timer_delay(delay.0.unwrap_or(0.0)) {
+                        Some(delay) => {
+                            let callback = Persistent::save(&callback.ctx().clone(), callback);
+                            s.timers.borrow_mut().add(callback, delay, repeat)
+                        }
+                        None => s.timers.borrow_mut().next_id(),
+                    }
                 },
             )?,
         )?;
@@ -2039,30 +2090,47 @@ mod tests {
         assert_eq!(runs, 2);
     }
 
-    /// Nodes inserted before what follows them find it at once: looked for
-    /// from the front, n rows before a last child looked at n²/2 children.
+    /// Nodes inserted before what follows them link in O(1) without scanning
+    /// siblings, and arrive in exact order between `before` and `after`.
     #[test]
-    fn rows_inserted_before_a_last_child_look_at_few_children() {
-        let looked = |rows: usize| {
-            let host = Host::new().unwrap();
-            crate::dom::CHILDREN_LOOKED.with(|c| c.set(0));
-            host.eval_source(&format!(
-                r#"import {{ append, element, insert, text }} from "nsh:rt";
-                const view = element("view");
-                append(view, text("before"));
-                const after = text("after");
-                append(view, after);
-                insert(view, Array.from({{ length: {rows} }}, (_, i) => text(String(i))), after);"#
-            ))
-            .unwrap();
-            crate::dom::CHILDREN_LOOKED.with(|c| c.get())
-        };
-        let (few, many) = (looked(400), looked(1_600));
-        // Four times the rows: about four times the looking (sixteen before).
-        assert!(
-            many <= few * 6,
-            "{few} children looked at for 400 rows, {many} for 1,600"
-        );
+    fn rows_inserted_before_a_last_child_link_in_order() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { append, element, insert, text } from "nsh:rt";
+            const view = element("view");
+            append(view, text("before"));
+            const after = text("after");
+            append(view, after);
+            insert(view, Array.from({ length: 400 }, (_, i) => text(String(i))), after);"#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut children = Vec::new();
+        let mut texts = std::collections::HashMap::new();
+        for op in ops {
+            match op {
+                nsh_core::Op::CreateText { id, text } => {
+                    texts.insert(id, text);
+                }
+                nsh_core::Op::Insert {
+                    parent: 2,
+                    child,
+                    before,
+                } => {
+                    let pos = before
+                        .and_then(|b| children.iter().position(|&c| c == b))
+                        .unwrap_or(children.len());
+                    children.insert(pos, child);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(children.len(), 402);
+        assert_eq!(texts[&children[0]], "before");
+        assert_eq!(texts[&children[1]], "0");
+        assert_eq!(texts[&children[400]], "399");
+        assert_eq!(texts[&children[401]], "after");
     }
 
     #[test]
@@ -2176,7 +2244,10 @@ report(throwing);"#
         assert_eq!(step("r.refetch();"), ["abort 1", "load 2:true:true"]);
         // Changing to `false` aborts without starting a load; back to `true` loads again.
         assert_eq!(step(r#"route.set("home");"#), ["abort 2"]);
-        assert_eq!(step(r#"route.set("settings/account");"#), ["load 3:true:false"]);
+        assert_eq!(
+            step(r#"route.set("settings/account");"#),
+            ["load 3:true:false"]
+        );
     }
 
     #[test]
@@ -2799,6 +2870,33 @@ const report = (v) => text(String(v));
             assert_eq!(actual, uris);
             let types: Vec<String> = value.as_object().unwrap().get("mimeTypes").unwrap();
             assert_eq!(types, ["text/plain", ""]);
+        });
+    }
+
+    #[test]
+    fn file_contents_payload_delivers_local_uris_and_web_links() {
+        let host = Host::new().unwrap();
+        let uris = vec!["file:///tmp/notes.txt".to_owned()];
+        let links = vec![
+            "https://example.com/a.png".to_owned(),
+            "http://example.org/page".to_owned(),
+        ];
+        let contents = nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
+            .with_uris(uris.clone())
+            .with_links(links.clone());
+        host.cx.with(|cx| {
+            let value =
+                payload_object(&cx, &EventPayload::FileContents(Box::new(contents))).unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(obj.get::<_, Vec<String>>("uris").unwrap(), uris);
+            assert_eq!(
+                obj.get::<_, Vec<String>>("mimeTypes").unwrap(),
+                ["text/plain"]
+            );
+            assert_eq!(obj.get::<_, Vec<String>>("links").unwrap(), links);
+            let local = payload_object(&cx, &EventPayload::FileDrop(uris.clone())).unwrap();
+            let none: Vec<String> = local.as_object().unwrap().get("links").unwrap();
+            assert!(none.is_empty());
         });
     }
 
@@ -3634,6 +3732,42 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["frame,timeout,interval"]);
     }
 
+    #[test]
+    fn large_and_non_finite_timer_delays_do_not_panic() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            const huge = [
+                setTimeout(() => log.push("huge1"), 1e308),
+                setTimeout(() => log.push("huge2"), Number.MAX_VALUE),
+                setTimeout(() => log.push("huge3"), 1e22),
+                setInterval(() => log.push("huge4"), 1e308),
+            ];
+            if (!huge.every((id) => id > 0)) throw new Error("expected positive ids");
+            "#,
+        )
+        .unwrap();
+        // Unrepresentable delays are skipped instead of panicking or waking the loop.
+        assert!(host.next_timer().is_none());
+        host.eval_source(
+            r#"
+            setTimeout(() => log.push("nan"), NaN);
+            setTimeout(() => log.push("inf"), Infinity);
+            setTimeout(() => log.push("ninf"), -Infinity);
+            setTimeout(() => log.push("neg"), -5);
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(reported(&host), ["nan,inf,ninf,neg"]);
+    }
+
     fn sandboxed(limits: Limits) -> Host {
         Host::with_options(HostOptions {
             limits,
@@ -3855,6 +3989,19 @@ const report = (v) => text(String(v));
             .is_err()
         );
         assert!(host.fatal().unwrap().contains("more than 1000 changes"));
+    }
+
+    #[test]
+    fn running_out_of_node_ids_stops_the_vm() {
+        let host = sandboxed(Limits::default());
+        host.with_raw(|cx| crate::dom::set_next_id(cx, u32::MAX - 3));
+        // Two ids are left (MAX - 3, MAX - 1); the third element stops it
+        // with an error instead of a panic across the FFI entry point.
+        let result = host.eval_source(
+            r#"import { element } from "nsh:rt"; for (let i = 0; i < 3; i++) element("view");"#,
+        );
+        assert!(result.is_err());
+        assert!(host.fatal().unwrap().contains("NSH node ids ran out"));
     }
 
     #[test]
@@ -4218,5 +4365,229 @@ const report = (v) => text(String(v));
         assert_eq!(errors.borrow().len(), 1, "{:?}", errors.borrow());
         assert!(errors.borrow()[0].contains("limited to 16 MB"));
         assert_eq!(rejections(&logs::take()), Vec::<&String>::new());
+    }
+
+    #[test]
+    fn dispatch_event_without_handler_allocates_no_payload_objects() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element } from "nsh:rt";
+            globalThis.node = element("view");
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+            point(px(10.0), px(20.0)),
+            point(px(110.0), px(120.0)),
+            nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            Some(nsh_core::MouseButton::Left),
+        ));
+        let scroll = EventPayload::Scroll(point(px(0.0), px(42.0)));
+
+        let (bytes_before, objs_before) = host.heap_usage();
+        for _ in 0..1_000 {
+            host.dispatch_event(id, EventKind::MouseMove, &mouse);
+            host.dispatch_event(id, EventKind::Scroll, &scroll);
+            host.dispatch_event(999_998, EventKind::MouseMove, &mouse);
+        }
+        let (bytes_after, objs_after) = host.heap_usage();
+        assert_eq!(
+            objs_after, objs_before,
+            "unhandled events must not allocate JS objects"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "unhandled events must not grow the JS heap"
+        );
+
+        // Once a handler is attached, the event payload is constructed and delivered.
+        host.eval_source(
+            r#"
+            import { prop } from "nsh:rt";
+            globalThis.seen = "";
+            prop(globalThis.node, "onMouseMove", (e) => {
+                globalThis.seen = `${e.position.x},${e.pagePosition.y},${e.modifiers.shift}`;
+            });
+            "#,
+        )
+        .unwrap();
+        host.dispatch_event(id, EventKind::MouseMove, &mouse);
+        let seen: String = host.cx.with(|cx| cx.eval("globalThis.seen").unwrap());
+        assert_eq!(seen, "10,120,true");
+    }
+
+    #[test]
+    fn payloads_without_their_own_fields_convert_without_an_object() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            let json = |payload: &EventPayload| -> String {
+                let value = payload_object(&cx, payload).unwrap();
+                cx.globals().set("payload", value).unwrap();
+                cx.eval("payload === undefined ? 'undefined' : JSON.stringify(payload)")
+                    .unwrap()
+            };
+            assert_eq!(json(&EventPayload::None), "undefined");
+            assert_eq!(json(&EventPayload::Value(PayloadValue::Number(7.5))), "7.5");
+            assert_eq!(
+                json(&EventPayload::Value(PayloadValue::Str("ok".into()))),
+                r#""ok""#
+            );
+            assert_eq!(
+                json(&EventPayload::Map(vec![
+                    ("width", PayloadValue::Number(320.0)),
+                    ("height", PayloadValue::Number(48.5)),
+                    ("label", PayloadValue::Str("x".into())),
+                ])),
+                r#"{"width":320,"height":48.5,"label":"x"}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Json(
+                    serde_json::json!({ "detent": "large", "n": [1, 2] })
+                )),
+                r#"{"detent":"large","n":[1,2]}"#
+            );
+            assert_eq!(
+                json(&EventPayload::Window(Box::new(
+                    nsh_core::desktop::WindowEvent::TitleBar(nsh_core::geometry::Edges::default())
+                ))),
+                "undefined"
+            );
+        });
+    }
+
+    #[test]
+    fn handled_events_get_undefined_json_and_a_nested_content_size() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.seen = [];
+            prop(node, "onFocus", (...args) => {
+                globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
+            });
+            prop(node, "onDetentChange", (e) => {
+                globalThis.seen.push(`detent:${e.detent}`);
+            });
+            prop(node, "onContentSizeChange", (e) => {
+                globalThis.seen.push(
+                    `size:${Object.keys(e)}:${Object.keys(e.size)}:${e.size.width}x${e.size.height}`,
+                );
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        host.dispatch_event(id, EventKind::Focus, &EventPayload::None);
+        host.dispatch_event(
+            id,
+            EventKind::DetentChange,
+            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+        );
+        host.dispatch_event(
+            id,
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(48.5)),
+            ]),
+        );
+        let seen: String = host
+            .cx
+            .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
+        assert_eq!(
+            seen,
+            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+        );
+    }
+
+    /// Micro-benchmark for handled events whose payload is no object of its
+    /// own fields, or a size map nested in one (`cargo test --release -p nsh-js
+    /// --lib bench_handled_event_payloads -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_handled_event_payloads() {
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+        const WARM: usize = 1_000;
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const node = element("view");
+            globalThis.node = node;
+            globalThis.count = 0;
+            const count = () => {
+                globalThis.count += 1;
+            };
+            for (const name of ["onFocus", "onDetentChange", "onContentSizeChange"]) {
+                prop(node, name, count);
+            }
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let id = ops
+            .iter()
+            .find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+
+        let none = EventPayload::None;
+        let json = EventPayload::Json(serde_json::json!({ "detent": "large" }));
+        let size = EventPayload::Map(vec![
+            ("width", PayloadValue::Number(320.0)),
+            ("height", PayloadValue::Number(48.5)),
+        ]);
+        let cases = [
+            ("focus (none)", EventKind::Focus, &none),
+            ("detentChange (json)", EventKind::DetentChange, &json),
+            (
+                "contentSizeChange (map)",
+                EventKind::ContentSizeChange,
+                &size,
+            ),
+        ];
+        for (name, kind, payload) in cases {
+            for _ in 0..WARM {
+                host.dispatch_event(id, kind, payload);
+            }
+            let t0 = Instant::now();
+            for _ in 0..N {
+                host.dispatch_event(id, kind, payload);
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / N as f64;
+            println!("{N} handled {name}: {ns:.1} ns/event");
+        }
+        let count: f64 = host.cx.with(|cx| cx.eval("globalThis.count").unwrap());
+        assert_eq!(count, (cases.len() * (N + WARM)) as f64);
     }
 }

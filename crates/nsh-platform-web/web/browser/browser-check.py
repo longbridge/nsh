@@ -156,6 +156,17 @@ prop(view,'style',{position:'absolute',left:20,top:20,width:100,height:40,backgr
 prop(view,'hoverStyle',{backgroundColor:'#ffff00'});prop(view,'activeStyle',{backgroundColor:'#00ff00'});
 append(root,view);return root;});
 ''')
+        (root / "slop.js").write_text('''import {mount} from 'nsh';
+import {element,prop,append} from 'nsh:rt';
+parent.slopEvents=[];
+mount(()=>{const root=element('view');const view=element('view');
+prop(view,'testID','slop');prop(view,'onPress',()=>{});prop(view,'hitSlop',8);
+prop(view,'style',{position:'absolute',left:40,top:40,width:100,height:40,padding:10,backgroundColor:'#0000ff'});
+prop(view,'hoverStyle',{backgroundColor:'#ffff00'});
+prop(view,'onMouseEnter',()=>parent.slopEvents.push('enter'));prop(view,'onMouseLeave',()=>parent.slopEvents.push('leave'));
+const icon=element('view');prop(icon,'testID','slop-icon');prop(icon,'style',{width:20,height:20,backgroundColor:'#ffffff'});
+append(view,icon);append(root,view);return root;});
+''')
         (root / "states.js").write_text('''import {mount,List} from 'nsh';
 import {element,prop,append} from 'nsh:rt';
 const box=(id,props)=>{const v=element('view');prop(v,'testID',id);
@@ -213,6 +224,19 @@ mount(()=>{
   prop(view,'testID','touch-area');
   prop(view,'style',{width:240,height:120});
   prop(view,'onTouchMove',e=>parent.touchMoves.push([fields(e),e.touches.map(fields),e.changedTouches.map(fields)]));
+  return view;
+});
+''')
+        (root / "file-drop.js").write_text('''import {mount} from 'nsh';
+import {element,prop} from 'nsh:rt';
+parent.fileDrops=[];
+mount(()=>{
+  const view=element('view');
+  prop(view,'testID','drop-area');
+  prop(view,'style',{width:240,height:120});
+  prop(view,'onFileDragEnter',e=>parent.fileDrops.push({kind:'enter',uris:e.uris,mimeTypes:e.mimeTypes,files:e.files.map(f=>f.name),links:e.links}));
+  prop(view,'onFileDragLeave',()=>parent.fileDrops.push({kind:'leave'}));
+  prop(view,'onFileDrop',e=>parent.fileDrops.push({kind:'drop',uris:e.uris,mimeTypes:e.mimeTypes,files:e.files.map(f=>f.name),links:e.links,pagePosition:e.pagePosition}));
   return view;
 });
 ''')
@@ -308,6 +332,62 @@ async def check_state_styles(page):
         "leave": "rgb(0, 0, 255)",
     }, seen
     assert not [w for w in warnings if "unsupported prop" in w], warnings
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
+async def check_slop_hover(page):
+    """A view with hitSlop stays hovered as the pointer moves from its slop onto a child, and hears one enter and one
+    leave, on a page that listens to boundary events in the capture phase."""
+    # Such a listener (a site's link prefetching has one on its app's container) has Chromium send the slop's
+    # `::before` boundary events of its own, as to a child of the view.
+    await page.evaluate("""errors.length=0; player.options.onError=e=>errors.push(e);
+for (const type of ['pointerenter','pointerleave']) document.querySelector('#app').addEventListener(type,()=>{},true);
+player.runModule('./slop.js')""")
+    view = page.locator("[data-testid=slop]")
+    await view.wait_for()
+    handle = await view.element_handle()
+    color = lambda: view.evaluate("el => getComputedStyle(el).backgroundColor")
+
+    async def settle(expected):
+        try:
+            await page.wait_for_function(
+                "([el, c]) => getComputedStyle(el).backgroundColor === c", arg=[handle, expected], timeout=2000)
+        except TimeoutError:
+            pass
+        return await color()
+
+    async def holds(expected):
+        # Without the fix the hover goes on a later frame: the assertion below says what it read.
+        try:
+            await page.wait_for_function(
+                "([el, c]) => getComputedStyle(el).backgroundColor !== c", arg=[handle, expected], timeout=500)
+        except TimeoutError:
+            pass
+        return await color()
+
+    box = await view.bounding_box()
+    icon = await page.locator("[data-testid=slop-icon]").bounding_box()
+    await page.mouse.move(box["x"] - 4, box["y"] + box["height"] / 2)
+    seen = {"slop": await settle("rgb(255, 255, 0)")}
+    await page.mouse.move(icon["x"] + icon["width"] / 2, icon["y"] + icon["height"] / 2)
+    seen["child"] = await holds("rgb(255, 255, 0)")
+    await page.mouse.move(box["x"] + 4, box["y"] + 4)
+    seen["padding"] = await holds("rgb(255, 255, 0)")
+    await page.mouse.move(0, 0)
+    seen["out"] = await settle("rgb(0, 0, 255)")
+    try:
+        await page.wait_for_function("slopEvents.at(-1) === 'leave'", timeout=2000)
+    except TimeoutError:
+        pass
+    seen["events"] = await page.evaluate("slopEvents")
+    assert seen == {
+        "slop": "rgb(255, 255, 0)",
+        "child": "rgb(255, 255, 0)",
+        "padding": "rgb(255, 255, 0)",
+        "out": "rgb(0, 0, 255)",
+        "events": ["enter", "leave"],
+    }, seen
     assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
     await page.evaluate("player.stop()")
 
@@ -502,6 +582,94 @@ async def check_touch_pointer_fields(page):
                              (pen, ["pen", 0.25, 30, -15]),
                              (touch, ["touch", 0.75, 0, 0])]:
         assert actual == [expected, [expected], [expected]], (expected, actual)
+    await page.evaluate("player.stop()")
+
+
+async def check_file_drop(page):
+    """Web links and files dragged onto a receiver cross Wasm with the per-item rule."""
+    await page.evaluate("player.runModule('./file-drop.js')")
+    target = page.locator("[data-testid=drop-area]")
+    await target.wait_for()
+    got = await page.evaluate('''async () => {
+      const target = document.querySelector('[data-testid=drop-area]');
+      const fire = (type, dt) => {
+        const e = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt, clientX: 40, clientY: 50 });
+        target.dispatchEvent(e);
+        return e.defaultPrevented;
+      };
+      const uriList = (text) => {
+        const dt = new DataTransfer();
+        dt.setData('text/uri-list', text);
+        return dt;
+      };
+      const textDt = new DataTransfer();
+      textDt.setData('text/plain', 'https://example.com/plain');
+      const plainOver = fire('dragover', textDt);
+      const plainDrop = fire('drop', textDt);
+
+      const linksText = '# heading\\r\\nhttps://example.com/cat.png\\r\\njavascript:alert(1)\\r\\nhttp://example.org/page\\r\\n';
+      const enterPrevented = fire('dragenter', uriList(linksText));
+      const overPrevented = fire('dragover', uriList(linksText));
+      const linkDropPrevented = fire('drop', uriList(linksText));
+
+      for (const rejected of ['# only a comment\\r\\n\\r\\n', 'javascript:alert(1)', 'ftp://example.com/a']) {
+        fire('dragenter', uriList(rejected));
+        fire('dragover', uriList(rejected));
+        fire('drop', uriList(rejected));
+      }
+      const unenteredDropPrevented = fire('drop', uriList('javascript:alert(1)'));
+
+      fire('dragenter', uriList('https://example.com/after'));
+      fire('drop', uriList('https://example.com/after'));
+      const beforeBoth = fileDrops.length;
+
+      const bothDt = new DataTransfer();
+      bothDt.items.add(new File(['img'], 'cat.png', { type: 'image/png' }));
+      bothDt.setData('text/uri-list', 'https://example.com/cat.png');
+      const bothDropPrevented = fire('drop', bothDt);
+
+      for (let i = 0; i < 200 && fileDrops.length < beforeBoth + 1; i++) await new Promise(r => setTimeout(r, 10));
+      return { plainOver, plainDrop, enterPrevented, overPrevented, linkDropPrevented, unenteredDropPrevented, bothDropPrevented, events: fileDrops };
+    }''')
+    assert not got["plainOver"] and not got["plainDrop"], got
+    assert got["enterPrevented"] and got["overPrevented"] and got["linkDropPrevented"], got
+    assert got["unenteredDropPrevented"] and got["bothDropPrevented"], got
+    enter = {"kind": "enter", "uris": [], "mimeTypes": [], "files": [], "links": []}
+    leave = {"kind": "leave"}
+    assert got["events"] == [
+        enter,
+        {
+            "kind": "drop",
+            "uris": [],
+            "mimeTypes": [],
+            "files": [],
+            "links": ["https://example.com/cat.png", "http://example.org/page"],
+            "pagePosition": {"x": 40, "y": 50},
+        },
+        enter,
+        leave,
+        enter,
+        leave,
+        enter,
+        leave,
+        enter,
+        {
+            "kind": "drop",
+            "uris": [],
+            "mimeTypes": [],
+            "files": [],
+            "links": ["https://example.com/after"],
+            "pagePosition": {"x": 40, "y": 50},
+        },
+        {
+            "kind": "drop",
+            "uris": [],
+            "mimeTypes": ["image/png"],
+            "files": ["cat.png"],
+            "links": [],
+            "pagePosition": {"x": 40, "y": 50},
+        },
+    ], got
     await page.evaluate("player.stop()")
 
 
@@ -933,7 +1101,9 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                         cases += [(name, test, ()) for name, test in [
                             ("platform-props", check_platform_props),
                             ("pointer-styles", check_state_styles),
+                            ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),
+                            ("file-drop", check_file_drop),
                             ("state-styles", check_other_states),
                             ("tooltip", check_tooltip_function),
                             ("scroll-content", check_scroll_content),

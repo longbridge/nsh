@@ -700,6 +700,37 @@ pub(crate) fn request_restart() -> bool {
     }
 }
 
+/// Gives the standalone app's memory back to Windows once none of its windows
+/// can be seen ([`crate::gfx::trim`]): the process heaps release their free
+/// blocks, and the working set is emptied, so a minimized or hidden app holds
+/// little physical memory. What the app touches again comes back from the
+/// standby list without disk reads. A view embedded in another app leaves the
+/// process to that app.
+pub(crate) fn release_process_memory() {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::{
+            Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
+            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        },
+    };
+    if !STANDALONE.get() {
+        return;
+    }
+    // SAFETY: the process's own heap handles, read into a buffer of the
+    // count asked for; `usize::MAX` for both sizes empties the working set.
+    unsafe {
+        let mut heaps = vec![HANDLE::default(); GetProcessHeaps(&mut []) as usize];
+        let count = GetProcessHeaps(&mut heaps) as usize;
+        for heap in &heaps[..count.min(heaps.len())] {
+            HeapCompact(*heap, HEAP_FLAGS(0));
+        }
+        if let Err(error) = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) {
+            log::debug!("could not empty the working set: {error}");
+        }
+    }
+}
+
 /// Waits, at most [`nsh_core::restart::WAIT_LIMIT`], for the process this
 /// one replaces when the app restarted ([`nsh_core::restart::WAIT_FOR_ENV`]),
 /// so that the two never run side by side.
@@ -771,16 +802,14 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         options.transparent = true;
     }
     // A backdrop shows through a window without a redirection bitmap,
-    // which only a window being made can drop. A development host's
-    // options come with its app, after the window is made: it is composed
-    // in case they bring a backdrop, and draws its opaque background until
-    // they do ([`crate::surface::Surface::transparent`]).
+    // which only a window being made can drop. The app's `<Window
+    // id="main" backdrop>` comes after the window is made (a development
+    // host's whole options do too): where the system draws backdrops the
+    // main window is composed in case one comes, and draws its opaque
+    // background until it does ([`crate::surface::Surface::transparent`]).
     let composed = options.transparent
         || held
-        || launch
-            .attributes
-            .backdrop
-            .is_some_and(|b| crate::shell::system_backdrop(b) != Backdrop::None);
+        || crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
     let kept = match app {

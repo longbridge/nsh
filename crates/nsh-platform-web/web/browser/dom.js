@@ -101,14 +101,30 @@ export function createDom(invoke, values, reactive, live, wake) {
   // Array results may be mutated in place and re-notified via `signal(arr, { equals: false })`,
   // so an item memo must not suppress updates by array identity.
   const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+  // The memos a list's rows own (`own`): read as they are, with no memo
+  // of their own.
+  const owned = new WeakSet();
   const memoize = (value, depth = 0) => {
-    if (typeof value === "function") return itemMemo(value);
+    if (typeof value === "function") return owned.has(value) ? value : itemMemo(value);
     if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) {
       return value.map(item => memoize(item, depth + 1));
     }
     return value;
   };
   const itemMemo = fn => reactive.computed(() => memoize(fn()), { equals: itemEquals });
+  // What a row renders, each function of it given a memo the row owns.
+  const own = (value, depth = 0) => {
+    if (typeof value === "function") {
+      if (owned.has(value)) return value;
+      const memo = itemMemo(value);
+      owned.add(memo);
+      return memo;
+    }
+    if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) {
+      return value.map(item => own(item, depth + 1));
+    }
+    return value;
+  };
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.
@@ -141,10 +157,15 @@ export function createDom(invoke, values, reactive, live, wake) {
   const each = (source, render, key) => {
     const id = call(310, []);
     reactive.cleanup(() => call(312, [id]));
+    // A function a row renders (an `<If>` whose branch is an expression)
+    // gets a memo under the row's root, as QuickJS' rows do
+    // (`own_row_output` in nsh-js' `dom.rs`): called by the list's memo,
+    // the nodes it makes would be made again whenever a row came or went.
+    // The list's parent reads the memo as it is (`owned`).
     const factory = (value, position) => {
       const item = reactive.signal(value), index = reactive.signal(position);
       return reactive.root(dispose => {
-        try { return { item, index, dispose, output: render(item, index) }; }
+        try { return { item, index, dispose, output: own(render(item, index)) }; }
         catch (error) { dispose(); throw error; }
       });
     };

@@ -9,7 +9,10 @@ use std::{
     collections::VecDeque,
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,13 +28,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
-    RichEditorSelection, RichEditorUnreadFile,
-    geometry::{DOC, Geometry, Hit, Shifts, slot_id},
+    RichEditorScrollOptions, RichEditorSelection, RichEditorUnreadFile,
+    geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, slot_id},
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
+    render::{WINDOWED_BLOCKS, estimate_block_rect, unmounted_block_index},
     session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
-    table::{TableGesture, TablePreview},
+    table::{TableGesture, TableMemo, TablePreview},
 };
 use crate::{
     autoscroll::{self, AutoScroll},
@@ -81,6 +85,8 @@ const DIRECT_SLACK: f32 = 6.0;
 /// How many half-line steps a caret moving up or down probes past a gap
 /// between blocks before it takes the document's edge.
 const GAP_PROBES: usize = 64;
+/// Native scroll offsets can be rounded to a device pixel.
+const SCROLL_TOLERANCE: Points = Points(1.0);
 
 /// A rendered block: its id (kept while the block is the same block across
 /// changes), its node and the box its frame is measured in.
@@ -164,6 +170,11 @@ pub(crate) struct ActiveBlocks {
 pub(crate) struct SelRects {
     signals: rustc_hash::FxHashMap<u64, Signal<BlockRects>>,
     active: rustc_hash::FxHashSet<u64>,
+    /// The part of the selection each active block's boxes were found for
+    /// ([`Geometry::selection_key`]): a block whose part did not change,
+    /// as one wholly inside a dragged selection, keeps its boxes. A new
+    /// layout of a block drops its key.
+    keys: rustc_hash::FxHashMap<u64, SelectionKey>,
 }
 
 /// The content's offset from the page (content less page) and the scroll
@@ -312,6 +323,15 @@ struct Floating {
     table: Option<(u64, Points)>,
 }
 
+/// Whether `a` and `b` select the same, as the view draws and reports it.
+fn same_selection(a: &EditorState, b: &EditorState) -> bool {
+    let (a, b) = (a.selection(), b.selection());
+    a.json_id() == b.json_id()
+        && a.anchor() == b.anchor()
+        && a.head() == b.head()
+        && a.affinity() == b.affinity()
+}
+
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
 /// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
 /// up to words) only over text it sees before the input's caret; in an
@@ -332,10 +352,17 @@ fn sink_context_limit() -> usize {
     if os() == Os::MacOs { 8 } else { SINK_CONTEXT }
 }
 
-/// The view's controller. Cloned into the closures that need it.
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Selection,
+    Offset(Points),
+    Position(usize, RichEditorScrollOptions),
+}
+
+/// A pending scroll shares the layout and slot measurements of the view.
 #[derive(Clone, Copy)]
 struct ScrollWait {
-    pending: bool,
+    target: Option<ScrollTarget>,
     /// Generation of the active scroll request (non-zero).
     epoch: u64,
     /// `epoch` for which an `after_answer` callback is currently queued (0 if none).
@@ -344,6 +371,8 @@ struct ScrollWait {
     measure_fallback_epoch: u64,
     /// Off-window estimated jumps issued for the active request.
     unmounted_jumps: u8,
+    /// Origin of a position request and the last destination sent to the scroll view.
+    position_scroll: Option<(Points, Points)>,
     /// Editable node-view slots whose async origin measurement is in flight.
     measuring_slots: u32,
 }
@@ -351,11 +380,12 @@ struct ScrollWait {
 impl Default for ScrollWait {
     fn default() -> Self {
         Self {
-            pending: false,
+            target: None,
             epoch: 1,
             queued_epoch: 0,
             measure_fallback_epoch: 0,
             unmounted_jumps: 0,
+            position_scroll: None,
             measuring_slots: 0,
         }
     }
@@ -370,7 +400,7 @@ impl Drop for SlotMeasure {
         let mut wait = self.0.scroll_wait.get();
         wait.measuring_slots = wait.measuring_slots.saturating_sub(1);
         self.0.scroll_wait.set(wait);
-        if wait.measuring_slots == 0 && wait.pending {
+        if wait.measuring_slots == 0 && wait.target.is_some() {
             self.0.schedule_scroll(false);
         }
     }
@@ -402,6 +432,7 @@ pub(crate) struct Rv {
     /// them (a table's cells) and texts' lines change far more often and
     /// leave it standing.
     pub(crate) doc_frames_rev: Signal<u64>,
+    doc_frames_pending: Rc<Cell<bool>>,
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
     pub(crate) focused: Signal<bool>,
@@ -409,6 +440,15 @@ pub(crate) struct Rv {
     pub(crate) composition: Signal<Option<String>>,
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
+    /// The state the view's own last transaction left the session in, until
+    /// the view takes it (`take_state`): any other state came from outside
+    /// the view (the app's `dispatch`), which none of the sink's own
+    /// handlers see.
+    own_state: Rc<RefCell<Option<EditorState>>>,
+    /// The session's notifications, counted by its subscriber: one while the
+    /// view dispatches is its own transaction's; more are those made in
+    /// answer to it (an app's listener), which the view did not make.
+    notices: Arc<AtomicUsize>,
     next_composition: Rc<Cell<i64>>,
     drag: Rc<RefCell<Option<Drag>>>,
     /// Pastes waiting for the app's JS paste hooks, in order (text, HTML).
@@ -444,7 +484,7 @@ pub(crate) struct Rv {
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
-    /// Pending scroll-to-selection state and in-flight slot measurement count.
+    /// Pending scrolling state and in-flight slot measurement count.
     scroll_wait: Rc<Cell<ScrollWait>>,
     /// Component owner used to schedule post-layout `after_answer` scrolls.
     scroll_owner: Owner,
@@ -470,6 +510,12 @@ pub(crate) struct Rv {
     /// Per-table layout revisions, of the tables whose controls are drawn
     /// (`Rv::watch_table`), moved only for the tables a layout changes.
     pub(crate) table_revs: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<u64>>>>,
+    /// Memoized per-table data (map, widths, cell rects, placements) keyed
+    /// by the table's block id (`Rv::track_table`).
+    pub(crate) table_views: Rc<RefCell<FxHashMap<u64, TableMemo>>>,
+    /// Block ids of cells currently covered by a `CellSelection` (empty
+    /// otherwise); `PartialEq` skips cell updates when none is active.
+    pub(crate) selected_cells: Memo<Rc<FxHashSet<u64>>>,
     /// Position of the current `NodeSelection`, `None` for any other selection.
     pub(crate) node_sel_pos: Signal<Option<usize>>,
     /// The fold of each `details` block, by block id: its spec's `open` is
@@ -487,26 +533,52 @@ impl Rv {
         let mac = apple_keys();
         let base_keymap = Keymap::new(base_keymap_for(mac), &KeymapOptions { mac: Some(mac) })
             .unwrap_or_default();
+        let st: Rc<RefCell<EditorState>> = Rc::new(RefCell::new(state.clone()));
+        let tree: Rc<RefCell<Tree>> = Rc::default();
+        let doc_rev = signal(0);
+        let sel_rev = signal(0);
+        let selected_cells = {
+            let st = st.clone();
+            let tree = tree.clone();
+            computed(move || {
+                sel_rev.get();
+                let state = st.borrow();
+                let Some(cells) = state.selection().as_custom::<CellSelection>() else {
+                    return Rc::new(FxHashSet::default());
+                };
+                doc_rev.get();
+                let tree = tree.borrow();
+                let set: FxHashSet<u64> = cells
+                    .positions()
+                    .iter()
+                    .filter_map(|&pos| tree.id_at(pos))
+                    .collect();
+                Rc::new(set)
+            })
+        };
         let rv = Rv {
             node_views: Rc::new(RefCell::new(session.node_views())),
             session,
             props,
             cx,
-            st: Rc::new(RefCell::new(state.clone())),
-            tree: Rc::default(),
+            st,
+            tree,
             geo: Rc::default(),
             decorations: Rc::default(),
-            doc_rev: signal(0),
-            sel_rev: signal(0),
+            doc_rev,
+            sel_rev,
             deco_rev: signal(0),
             layout_rev: signal(0),
             doc_frames_rev: signal(0),
+            doc_frames_pending: Rc::default(),
             notified: signal(0),
             focused: signal(false),
             blink: signal(true),
             composition: signal(None),
             sink_value: signal(String::new()),
             sink: Rc::default(),
+            own_state: Rc::default(),
+            notices: Arc::default(),
             next_composition: Rc::new(Cell::new(1)),
             drag: Rc::default(),
             pastes: Rc::default(),
@@ -540,6 +612,8 @@ impl Rv {
             active_blocks: Rc::default(),
             sel_rects: Rc::default(),
             table_revs: Rc::default(),
+            table_views: Rc::default(),
+            selected_cells,
             node_sel_pos: signal(None),
             details: Rc::default(),
         };
@@ -558,7 +632,11 @@ impl Rv {
         // which writes the view's signals on the engine thread.
         let wake = Wake::default();
         let changed = wake.clone();
-        let id = self.session.subscribe(Arc::new(move |_| changed.wake()));
+        let notices = self.notices.clone();
+        let id = self.session.subscribe(Arc::new(move |_| {
+            notices.fetch_add(1, Ordering::Relaxed);
+            changed.wake();
+        }));
         let pending: Arc<std::sync::Mutex<Vec<ViewRequest>>> = Arc::default();
         let queue = pending.clone();
         let requested = wake.clone();
@@ -673,7 +751,7 @@ impl Rv {
             rv.layout_rev.get();
             rv.viewport.get();
             let wait = rv.scroll_wait.get();
-            if wait.pending && wait.measuring_slots == 0 {
+            if wait.target.is_some() && wait.measuring_slots == 0 {
                 rv.schedule_scroll(false);
             }
         });
@@ -726,24 +804,28 @@ impl Rv {
         if self.sync_decorations(&state) {
             self.deco_rev.update(|r| *r += 1);
         }
-        let selection_changed = doc_changed
-            || old.selection().json_id() != state.selection().json_id()
-            || old.selection().anchor() != state.selection().anchor()
-            || old.selection().head() != state.selection().head()
-            || old.selection().affinity() != state.selection().affinity();
+        let selection_changed = doc_changed || !same_selection(&old, &state);
+        let own = self
+            .own_state
+            .borrow_mut()
+            .take()
+            .is_some_and(|own| own.doc().ptr_eq(state.doc()) && same_selection(&own, &state));
         if selection_changed {
+            if doc_changed {
+                // Boxes found for the old content are not reused.
+                self.sel_rects.borrow_mut().keys.clear();
+            }
             self.sel_rev.update(|r| *r += 1);
             self.sync_active_blocks();
             self.sync_selection_rects();
             self.sync_node_selection(&state);
             self.touch_follow();
+            if !own {
+                self.resync_sink();
+            }
         }
         if state.scroll_to_selection() != old.scroll_to_selection() {
-            let mut wait = self.scroll_wait.get();
-            wait.pending = true;
-            wait.unmounted_jumps = 0;
-            self.scroll_wait.set(wait);
-            self.schedule_scroll(true);
+            self.request_scroll(ScrollTarget::Selection);
         }
         if doc_changed {
             self.cx.emit(RichEditorEvent::Change(RichEditorChange {
@@ -959,6 +1041,7 @@ impl Rv {
             let mut sr = rects.borrow_mut();
             sr.signals.remove(&id);
             sr.active.remove(&id);
+            sr.keys.remove(&id);
         });
         sig.read_only()
     }
@@ -970,6 +1053,7 @@ impl Rv {
                 if sr.active.is_empty() {
                     return;
                 }
+                sr.keys.clear();
                 let active = std::mem::take(&mut sr.active);
                 active
                     .into_iter()
@@ -981,38 +1065,18 @@ impl Rv {
             }
             return;
         };
-        let computed: Vec<(u64, Vec<Bounds<Points>>)> = {
-            let geo = self.geo.borrow();
-            geo.text_ids_in(from, to)
-                .into_iter()
-                .map(|id| (id, geo.text_range_rects(id, from, to)))
-                .collect()
-        };
         let updates: Vec<(Signal<BlockRects>, BlockRects)> = {
+            let geo = self.geo.borrow();
             let mut sr = self.sel_rects.borrow_mut();
-            let mut next_active = rustc_hash::FxHashSet::default();
-            let mut seen = rustc_hash::FxHashSet::default();
-            let mut out = Vec::new();
-            for (id, rects) in computed {
-                seen.insert(id);
-                if !rects.is_empty() {
-                    next_active.insert(id);
-                }
-                if (!rects.is_empty() || sr.active.contains(&id))
-                    && let Some(&sig) = sr.signals.get(&id)
-                {
-                    out.push((sig, rects));
-                }
-            }
-            for &old_id in &sr.active {
-                if !seen.contains(&old_id)
-                    && let Some(&sig) = sr.signals.get(&old_id)
-                {
-                    out.push((sig, Vec::new()));
-                }
-            }
-            sr.active = next_active;
-            out
+            let SelRects {
+                signals,
+                active,
+                keys,
+            } = &mut *sr;
+            selection_rect_updates(&geo, from, to, active, keys, |id| signals.contains_key(&id))
+                .into_iter()
+                .filter_map(|(id, rects)| Some((*signals.get(&id)?, rects)))
+                .collect()
         };
         for (sig, rects) in updates {
             sig.set(rects);
@@ -1026,6 +1090,7 @@ impl Rv {
         let rects = self.geo.borrow().text_range_rects(id, from, to);
         let sig = {
             let mut sr = self.sel_rects.borrow_mut();
+            sr.keys.remove(&id);
             let was_active = sr.active.contains(&id);
             if rects.is_empty() && !was_active {
                 return;
@@ -1121,9 +1186,22 @@ impl Rv {
 
     pub(crate) fn dispatch(&self, tr: Transaction) {
         let tr = self.keep_selection_in_view(tr);
+        self.dispatch_own(tr);
+    }
+
+    /// Dispatches the view's own `tr` as it is, noting the state it leaves
+    /// (`own_state`) when that is its alone: not when a listener dispatched
+    /// in answer to it, nor when the app commits it later (its own
+    /// `dispatchTransaction`). Whether the session took it.
+    pub(crate) fn dispatch_own(&self, tr: Transaction) -> bool {
+        self.notices.store(0, Ordering::Relaxed);
         if let Err(e) = self.session.dispatch(tr) {
             log::warn!("RichEditor: a transaction was refused: {e}");
+            return false;
         }
+        let own = self.notices.load(Ordering::Relaxed) == 1;
+        *self.own_state.borrow_mut() = own.then(|| self.session.state());
+        true
     }
 
     /// `tr` with its selection moved out of content that is not drawn (a
@@ -1619,6 +1697,29 @@ impl Rv {
         sink.record_emptied(held);
         drop(sink);
         self.sink_value.set(context);
+    }
+
+    /// A state from outside the view (the app's `dispatch`: a toolbar
+    /// button, a command, a remote edit) moved the caret or changed the
+    /// text before it: where the sink holds that text
+    /// ([`sink_holds_context`]) and no longer does, it is set again, as the
+    /// view's own edits and moves set it. Else UIKit's next Delete deletes
+    /// in the text the sink still holds, and that deletion is read against
+    /// the editor's caret (#4854). Left alone while an input method
+    /// composes there, its edit is applied, or the keyboard's trackpad
+    /// moves the caret (`empty_sink`).
+    fn resync_sink(&self) {
+        if !sink_holds_context() {
+            return;
+        }
+        let context = self.sink_context();
+        let stale = {
+            let sink = self.sink.borrow();
+            !sink.composing && !sink.editing && !sink.holds(&context)
+        };
+        if stale {
+            self.empty_sink();
+        }
     }
 
     /// The text the sink holds for the caret on iOS ([`sink_holds_context`]):
@@ -3695,6 +3796,79 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    /// Recompute the virtual window after the layout has delivered all of
+    /// its frames. A gap between one new frame and one from the preceding
+    /// layout can make the window and its spacers chase each other.
+    pub(super) fn document_frames_changed(&self) {
+        if self.doc_frames_pending.get()
+            || self
+                .tree
+                .borrow()
+                .children
+                .get(&DOC)
+                .is_none_or(|blocks| blocks.len() <= WINDOWED_BLOCKS)
+        {
+            return;
+        }
+        self.doc_frames_pending.set(true);
+        let pending = self.doc_frames_pending.clone();
+        let revision = self.doc_frames_rev;
+        self.scroll_owner.run(|| {
+            after_answer(move || {
+                pending.set(false);
+                revision.update(|r| *r += 1);
+            });
+        });
+    }
+
+    /// Takes the scroll view's actual metrics, including geometry-only changes.
+    pub(super) fn scroll_reported(&self, event: &ScrollEvent) {
+        let top = event.offset.y;
+        self.scrolled.set(top);
+        self.scroll_y.set(top);
+        if let Some((_, projected)) = self.scroll_wait.get().position_scroll {
+            let max = (event.content_size.height - event.size.height).max(Points::ZERO);
+            if (top - projected.clamp(Points::ZERO, max)).abs() <= SCROLL_TOLERANCE {
+                self.schedule_scroll(false);
+            }
+        }
+        if event.size != Size::default() {
+            self.cx.emit(RichEditorEvent::Scroll(
+                Point::new(Points::ZERO, top),
+                event.content_size,
+                event.size,
+            ));
+        }
+    }
+
+    pub(super) fn set_scroll_offset(&self, y: Points) {
+        if !y.0.is_finite() {
+            log::warn!("RichEditor.setScrollOffset: expected a finite vertical offset, got {y:?}");
+            return;
+        }
+        self.request_scroll(ScrollTarget::Offset(y.max(Points::ZERO)));
+    }
+
+    pub(super) fn scroll_to_position(&self, pos: usize, options: RichEditorScrollOptions) {
+        let size = self.session.state().doc().content().size();
+        if pos > size {
+            log::warn!(
+                "RichEditor.scrollToPosition: {pos} out of range (the document's positions are 0 to {size})"
+            );
+            return;
+        }
+        self.request_scroll(ScrollTarget::Position(pos, options));
+    }
+
+    fn request_scroll(&self, target: ScrollTarget) {
+        let mut wait = self.scroll_wait.get();
+        wait.target = Some(target);
+        wait.unmounted_jumps = 0;
+        wait.position_scroll = None;
+        self.scroll_wait.set(wait);
+        self.schedule_scroll(true);
+    }
+
     /// Schedules a post-layout scroll inside the current commit's merged
     /// `after_answer` round, after this round's `on_layout` and `on_text_layout`
     /// events have been delivered.
@@ -3702,7 +3876,7 @@ impl Rv {
     /// `fresh_request` advances `epoch` so a newer scroll request waits for its
     /// own commit boundary; retries for the same request coalesce when an
     /// `after_answer` callback is already queued for the current epoch.
-    pub(crate) fn schedule_scroll(&self, fresh_request: bool) {
+    fn schedule_scroll(&self, fresh_request: bool) {
         let mut wait = self.scroll_wait.get();
         let target = if fresh_request {
             wait.epoch = wait.epoch.wrapping_add(1).max(1);
@@ -3723,8 +3897,8 @@ impl Rv {
                     wait.queued_epoch = 0;
                     rv.scroll_wait.set(wait);
                 }
-                if wait.epoch == target && wait.pending {
-                    rv.scroll_into_view(false);
+                if wait.epoch == target {
+                    rv.apply_scroll(false);
                 }
             });
         });
@@ -3741,8 +3915,111 @@ impl Rv {
 
     fn clear_scroll_pending(&self) {
         let mut wait = self.scroll_wait.get();
-        wait.pending = false;
+        wait.target = None;
+        wait.position_scroll = None;
         self.scroll_wait.set(wait);
+    }
+
+    fn apply_scroll(&self, allow_measuring: bool) {
+        match self.scroll_wait.get().target {
+            Some(ScrollTarget::Selection) => self.scroll_into_view(allow_measuring),
+            Some(ScrollTarget::Offset(y)) => {
+                self.clear_scroll_pending();
+                self.scroll.scroll_to(Point::new(Points::ZERO, y), false);
+            }
+            Some(ScrollTarget::Position(pos, options)) => {
+                self.scroll_position_into_view(pos, options, allow_measuring);
+            }
+            None => {}
+        }
+    }
+
+    /// Lets editable slots finish measuring before using geometry inside
+    /// them. A slot can still be in flight on the next frame, when the
+    /// request uses the geometry that is available.
+    fn wait_for_scroll_geometry(&self, allow_measuring: bool) -> bool {
+        let mut wait = self.scroll_wait.get();
+        if allow_measuring || wait.measuring_slots == 0 {
+            return false;
+        }
+        if wait.measure_fallback_epoch != wait.epoch {
+            let target = wait.epoch;
+            wait.measure_fallback_epoch = target;
+            self.scroll_wait.set(wait);
+            let rv = self.clone();
+            self.scroll_owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    if rv.scroll_wait.get().epoch == target {
+                        rv.apply_scroll(true);
+                    }
+                });
+            });
+        }
+        true
+    }
+
+    /// Resolve a position first against the block or text at that position.
+    /// An opaque node view can enclose positions it does not lay out. Use
+    /// its own box for those positions.
+    fn position_rect(&self, pos: usize) -> Option<Bounds<Points>> {
+        self.node_box(pos)
+            .or_else(|| self.geo.borrow().caret_rect(pos, Affinity::Downstream))
+            .or_else(|| self.block_edge_rect(pos))
+            .or_else(|| {
+                let at = self.st.borrow().doc().resolve(pos).ok()?;
+                (1..=at.depth)
+                    .rev()
+                    .find_map(|depth| self.node_box(at.before(depth)))
+            })
+    }
+
+    fn scroll_position_into_view(
+        &self,
+        pos: usize,
+        options: RichEditorScrollOptions,
+        allow_measuring: bool,
+    ) {
+        let height = self.viewport.get_untracked().height;
+        if height <= Points::ZERO {
+            return;
+        }
+        if pos > self.st.borrow().doc().content().size() {
+            self.clear_scroll_pending();
+            return;
+        }
+        let top = self.scrolled.get();
+        let max = (self.content_height.get_untracked() - height).max(Points::ZERO);
+        let alignment = options.block.unwrap_or(ScrollAlignment::Nearest);
+        let animated = options.animated.unwrap_or(true);
+        let mut wait = self.scroll_wait.get();
+        let from = if let Some((from, projected)) = wait.position_scroll {
+            // Blocks mounted along the way can shift the target through their
+            // effect on the spacers. Realign once the scroll and layout land.
+            if (top - projected.clamp(Points::ZERO, max)).abs() > SCROLL_TOLERANCE {
+                return;
+            }
+            from
+        } else {
+            top
+        };
+        let rect = match unmounted_block_index(self, pos, Affinity::Downstream) {
+            Some(index) => Some(estimate_block_rect(self, index)),
+            None if self.wait_for_scroll_geometry(allow_measuring) => return,
+            None => self.position_rect(pos),
+        };
+        if let Some(rect) = rect {
+            // Nearest aligns against the viewport the request started from.
+            let to = aligned_scroll_y(rect, height, from, alignment).clamp(Points::ZERO, max);
+            if (to - top).abs() > SCROLL_TOLERANCE {
+                wait.position_scroll = Some((from, to));
+                self.scroll_wait.set(wait);
+                self.scroll
+                    .scroll_to(Point::new(Points::ZERO, to), animated);
+                return;
+            }
+        }
+        self.clear_scroll_pending();
     }
 
     fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
@@ -3779,7 +4056,12 @@ impl Rv {
         if height <= px(0.0) {
             return;
         }
-        if let Some((y, h)) = super::render::unmounted_block_span(self, state.selection().head()) {
+        // A node selection's head is at the end of the selected node.
+        if let Some(index) =
+            unmounted_block_index(self, state.selection().head(), Affinity::Upstream)
+        {
+            let block = estimate_block_rect(self, index);
+            let (y, h) = (block.origin.y, block.size.height);
             let top = self.scroll_y.get_untracked();
             let margin = self.props.scroll_margin.get_untracked();
             let target =
@@ -3797,23 +4079,7 @@ impl Rv {
             }
             return;
         }
-        if !allow_measuring && self.scroll_wait.get().measuring_slots > 0 {
-            let mut wait = self.scroll_wait.get();
-            if wait.measure_fallback_epoch != wait.epoch {
-                let target = wait.epoch;
-                wait.measure_fallback_epoch = target;
-                self.scroll_wait.set(wait);
-                let rv = self.clone();
-                self.scroll_owner.run(|| {
-                    spawn(async move {
-                        next_frame().await;
-                        let wait = rv.scroll_wait.get();
-                        if wait.epoch == target && wait.pending {
-                            rv.scroll_into_view(true);
-                        }
-                    });
-                });
-            }
+        if self.wait_for_scroll_geometry(allow_measuring) {
             return;
         }
         let Some(caret) = self.scroll_target_rect(&state) else {
@@ -3867,6 +4133,24 @@ fn reveal_offset(
         Some(y + h + mb - height)
     } else {
         None
+    }
+}
+
+/// Places a range of the document in the viewport, with the same nearest-edge
+/// behavior as `ViewRef.reveal` for targets taller than the viewport.
+fn aligned_scroll_y(
+    rect: Bounds<Points>,
+    height: Points,
+    top: Points,
+    alignment: ScrollAlignment,
+) -> Points {
+    let start = rect.origin.y;
+    let end = start + rect.size.height - height;
+    match alignment {
+        ScrollAlignment::Start => start,
+        ScrollAlignment::Center => (start + end) / 2.0,
+        ScrollAlignment::End => end,
+        _ => top.clamp(start.min(end), start.max(end)),
     }
 }
 
@@ -4674,12 +4958,11 @@ pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let start = p.start(p.depth);
     let text = inline_text(p.parent());
     let off = pos - start;
+    let end = utf16_len(&text);
     let mut at = 0;
     for w in text.split_word_bounds() {
         let len = w.encode_utf16().count();
-        if off >= at && off < at + len
-            || (off == at + len && at + len == text.encode_utf16().count())
-        {
+        if off >= at && off < at + len || (off == at + len && at + len == end) {
             return Some((start + at, start + at + len));
         }
         at += len;
@@ -4723,9 +5006,202 @@ fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
     Some(TextSelection::between(&anchor, &head, None))
 }
 
+/// The boxes to give the mounted textblocks for selection `from..to`:
+/// each mounted block in it whose part of it changed, and each block no
+/// longer in it with boxes drawn, with `active` (the blocks with boxes)
+/// and their `keys` brought up to date. Only the mounted blocks draw boxes
+/// (a block mounting later finds its own), and a block whose part of the
+/// selection is the one its boxes were found for keeps them: dragging
+/// across many blocks finds boxes for the two ends, not for every block
+/// between, and leaves the blocks between as they are.
+fn selection_rect_updates(
+    geo: &Geometry,
+    from: usize,
+    to: usize,
+    active: &mut FxHashSet<u64>,
+    keys: &mut FxHashMap<u64, SelectionKey>,
+    mounted: impl Fn(u64) -> bool,
+) -> Vec<(u64, BlockRects)> {
+    let mut next_active = FxHashSet::default();
+    let mut out = Vec::new();
+    for id in geo.text_ids_in(from, to) {
+        if !mounted(id) {
+            continue;
+        }
+        let Some(key) = geo.selection_key(id, from, to) else {
+            continue;
+        };
+        if active.contains(&id) && keys.get(&id) == Some(&key) {
+            next_active.insert(id);
+            continue;
+        }
+        let rects = geo.text_range_rects(id, from, to);
+        if rects.is_empty() {
+            keys.remove(&id);
+            if active.contains(&id) {
+                out.push((id, rects));
+            }
+        } else {
+            next_active.insert(id);
+            keys.insert(id, key);
+            out.push((id, rects));
+        }
+    }
+    for id in std::mem::replace(active, next_active) {
+        if !active.contains(&id) {
+            keys.remove(&id);
+            if mounted(id) {
+                out.push((id, Vec::new()));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `n` paragraphs of 120 characters in three lines of 40, one under
+    /// another, each its own textblock (ids from 1).
+    fn paragraphs(n: usize) -> Geometry {
+        use super::super::geometry::{InlineMap, Run, TextGeo};
+        let mut geo = Geometry::default();
+        for i in 0..n {
+            let id = i as u64 + 1;
+            let start = 1 + i * 122;
+            let frame = Bounds::new(
+                Point::new(px(0.0), px(i as f32 * 60.0)),
+                Size::new(px(400.0), px(60.0)),
+            );
+            geo.frames.insert(id, (Some(DOC), frame));
+            let lines = (0..3)
+                .map(|l| nsh_core::TextLine {
+                    start: l * 40,
+                    end: l * 40 + 40,
+                    y: px(l as f32 * 20.0),
+                    width: px(400.0),
+                    height: px(20.0),
+                    ..nsh_core::TextLine::default()
+                })
+                .collect();
+            geo.texts.insert(
+                id,
+                TextGeo {
+                    start,
+                    map: InlineMap {
+                        runs: vec![Run {
+                            doc: 0,
+                            doc_len: 120,
+                            text: 0,
+                            text_len: 120,
+                            side: 0,
+                        }],
+                        size: 120,
+                        len: 120,
+                    },
+                    lines,
+                    frame: Bounds::new(Point::default(), frame.size),
+                    owner: Some(id),
+                    ..TextGeo::default()
+                },
+            );
+            geo.text_order.push((start, id));
+        }
+        geo
+    }
+
+    /// The boxes each mounted block shows after a drag that grows and
+    /// shrinks across many blocks: those of its part of the selection,
+    /// found afresh, whether or not they were kept from before.
+    #[test]
+    fn kept_selection_boxes_match_boxes_found_afresh() {
+        let geo = paragraphs(60);
+        // Blocks 10..=50 are mounted.
+        let mounted = |id: u64| (10..=50).contains(&id);
+        let mut shown: FxHashMap<u64, BlockRects> = FxHashMap::default();
+        let (mut active, mut keys) = (FxHashSet::default(), FxHashMap::default());
+        let anchor = 1 + 5 * 122 + 17;
+        let mut heads: Vec<usize> = (0..60).map(|i| 1 + i * 122 + (i * 37) % 120).collect();
+        heads.extend((0..60).rev().map(|i| 1 + i * 122 + (i * 13) % 121));
+        for head in heads {
+            let (from, to) = (anchor.min(head), anchor.max(head));
+            if from == to {
+                continue;
+            }
+            for (id, rects) in
+                selection_rect_updates(&geo, from, to, &mut active, &mut keys, mounted)
+            {
+                assert!(mounted(id));
+                shown.insert(id, rects);
+            }
+            for id in 10..=50 {
+                let fresh = geo.text_range_rects(id, from, to);
+                assert_eq!(
+                    shown.get(&id).cloned().unwrap_or_default(),
+                    fresh,
+                    "block {id} for {from}..{to}"
+                );
+            }
+        }
+    }
+
+    /// Times one drag move across 400 of 500 paragraphs, the boxes kept
+    /// against all found again: `cargo test -p nsh-base --release
+    /// selection_rects_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn selection_rects_timing() {
+        let geo = paragraphs(500);
+        let anchor = 1 + 50 * 122 + 3;
+        let moves: Vec<usize> = (0..200).map(|k| 1 + 450 * 122 + k % 120).collect();
+        // Every block mounted (a short document), or a screenful of 30.
+        for (name, mounted) in [
+            (
+                "all mounted",
+                Box::new(|_| true) as Box<dyn Fn(u64) -> bool>,
+            ),
+            ("30 mounted", Box::new(|id| (430..460).contains(&id))),
+        ] {
+            let (mut active, mut keys) = (FxHashSet::default(), FxHashMap::default());
+            selection_rect_updates(&geo, anchor, moves[0], &mut active, &mut keys, &mounted);
+            let start = std::time::Instant::now();
+            let mut sets = 0;
+            for &head in &moves {
+                sets +=
+                    selection_rect_updates(&geo, anchor, head, &mut active, &mut keys, &mounted)
+                        .len();
+            }
+            let kept = start.elapsed() / moves.len() as u32;
+            // Before: every block in the selection found and set again.
+            let start = std::time::Instant::now();
+            let mut all_sets = 0;
+            for &head in &moves {
+                let computed: Vec<(u64, BlockRects)> = geo
+                    .text_ids_in(anchor, head)
+                    .into_iter()
+                    .map(|id| (id, geo.text_range_rects(id, anchor, head)))
+                    .collect();
+                all_sets += computed
+                    .iter()
+                    .filter(|(id, r)| !r.is_empty() && mounted(*id))
+                    .count();
+                std::hint::black_box(computed);
+            }
+            let all = start.elapsed() / moves.len() as u32;
+            println!(
+                "{name}: per move kept {kept:?} ({} signal sets), found again {all:?} ({} signal sets)",
+                sets as f32 / moves.len() as f32,
+                all_sets as f32 / moves.len() as f32
+            );
+        }
+        // Hit testing the pointer over the same document.
+        let start = std::time::Instant::now();
+        for k in 0..2000 {
+            std::hint::black_box(geo.hit(Point::new(px(100.0), px((k * 13 % 30000) as f32))));
+        }
+        println!("hit over 500 paragraphs: {:?}", start.elapsed() / 2000);
+    }
 
     #[test]
     fn reveal_offset_keeps_the_scroll_margin() {
@@ -5792,6 +6268,86 @@ mod tests {
         assert!(!tree.table_holders.contains_key(&top));
         assert!(!tree.table_holders.contains_key(&inner));
         assert_eq!(tree.table_holders.len(), 3);
+    }
+
+    /// `word_at` as it was: the text's UTF-16 length counted again for
+    /// each word.
+    fn word_at_counting_per_word(doc: &Node, pos: usize) -> Option<(usize, usize)> {
+        let p = doc.resolve(pos).ok()?;
+        if !p.parent().inline_content() {
+            return None;
+        }
+        let start = p.start(p.depth);
+        let text = inline_text(p.parent());
+        let off = pos - start;
+        let mut at = 0;
+        for w in text.split_word_bounds() {
+            let len = w.encode_utf16().count();
+            if off >= at && off < at + len
+                || (off == at + len && at + len == text.encode_utf16().count())
+            {
+                return Some((start + at, start + at + len));
+            }
+            at += len;
+        }
+        Some((pos, pos))
+    }
+
+    #[test]
+    fn the_word_at_each_position_is_the_one_found_before() {
+        use crate::rich_editor::tables::test_util::{doc, p, schema};
+        let s = schema();
+        let hard_break = s
+            .node("hardBreak", None, Fragment::empty(), vec![])
+            .unwrap();
+        let mixed = s
+            .node(
+                "paragraph",
+                None,
+                Fragment::from(vec![
+                    s.text("one two, 😀 three", vec![]),
+                    hard_break,
+                    s.text("four", vec![]),
+                ]),
+                vec![],
+            )
+            .unwrap();
+        let d = doc(vec![p("hello world"), p(""), p("a"), mixed, p("end. ")]);
+        for pos in 0..=d.content().size() {
+            assert_eq!(
+                word_at(&d, pos),
+                word_at_counting_per_word(&d, pos),
+                "at {pos}"
+            );
+        }
+        // The end of a paragraph's text is in its last word.
+        assert_eq!(word_at(&d, 12), Some((7, 12)));
+    }
+
+    /// Run with `--ignored --nocapture` in release for the numbers: the
+    /// word at the end of a long paragraph (a double click, a long press).
+    #[test]
+    #[ignore = "timing"]
+    fn bench_word_at_the_end_of_a_long_paragraph() {
+        use std::{hint::black_box, time::Instant};
+
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let d = doc(vec![p(&"word ".repeat(4_000))]);
+        let end = d.content().size() - 1;
+        let at = Instant::now();
+        let mut before = None;
+        for _ in 0..5 {
+            before = black_box(word_at_counting_per_word(&d, end));
+        }
+        let before_time = at.elapsed() / 5;
+        let at = Instant::now();
+        let mut after = None;
+        for _ in 0..5 {
+            after = black_box(word_at(&d, end));
+        }
+        let after_time = at.elapsed() / 5;
+        assert_eq!(before, after);
+        eprintln!("4,000 words: counted per word {before_time:?}, counted once {after_time:?}");
     }
 }
 

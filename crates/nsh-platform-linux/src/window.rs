@@ -33,8 +33,8 @@ use nsh_core::{
     Bounds, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
         CloseReason, DesktopCommand, Display, DisplayId, MainWindowOptions, OpenWindow, ResizeEdge,
-        TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause, WindowControl,
-        WindowEvent, WindowFrameStyle, WindowKind, WindowMode, WindowPlacement,
+        SizeToContent, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause,
+        WindowControl, WindowEvent, WindowFrameStyle, WindowKind, WindowMode, WindowPlacement,
         WindowPointerEvents, WindowProgress, WindowRequest, WindowState,
     },
     geometry::{point, size},
@@ -538,6 +538,45 @@ pub(crate) fn command(
     }
 }
 
+/// Whether the core already laid out the opening window's root in the commit
+/// that opened it at the exact content size GTK is given (`EdgeInsets::default()`),
+/// so the window can show at the end of that batch without a second
+/// `set_root_size` round trip.
+fn core_laid_out_at_content_size(open: &OpenWindow, content: Size<Points>) -> bool {
+    let Some(core_size) = open
+        .placement
+        .map(|p| p.bounds.size)
+        .or(open.options.default_size)
+    else {
+        return false;
+    };
+    if core_size != content {
+        return false;
+    }
+    // `sizeToContent` lays out auto axes at `MaxContent` and resizes via
+    // `WindowRequest::SetContentSize`, not at `content`.
+    if !matches!(
+        open.options.attributes.size_to_content,
+        None | Some(SizeToContent::Off)
+    ) {
+        return false;
+    }
+    // GTK's `set_default_size` takes integer points >= 1; if rounding or
+    // clamping alters the size, keep the explicit `resize` round trip.
+    if pixels(content.width.0) as f32 != content.width.0
+        || pixels(content.height.0) as f32 != content.height.0
+    {
+        return false;
+    }
+    // `minSize` applies `set_size_request`, forcing GTK larger than `content`.
+    if let Some(min) = open.options.attributes.min_size.flatten()
+        && (min.width > content.width || min.height > content.height)
+    {
+        return false;
+    }
+    true
+}
+
 /// Shows dialog root `view` in a new window, hidden until its first frame
 /// is mounted.
 fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
@@ -575,6 +614,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         .map(|p| p.bounds.size)
         .or(options.default_size)
         .unwrap_or(size(Points(DEFAULT_SIZE.0), Points(DEFAULT_SIZE.1)));
+    let already_laid_out = core_laid_out_at_content_size(open, content);
     window.set_default_size(pixels(content.width.0), pixels(content.height.0));
     let mode = open
         .placement
@@ -604,8 +644,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             view: view.downgrade(),
             parent: open.parent,
             attributes: WindowAttributes::default(),
-            reported: None,
-            pending: Some(false),
+            reported: already_laid_out.then_some(content),
+            pending: Some(already_laid_out),
             focus_on_show: false,
             header: Header::System,
             controls: None,
@@ -628,9 +668,22 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if surface.fps_window().is_none() {
         surface.fps_follow(Some((window.upcast_ref(), &overlay_of(surface, id))));
     }
-    // The root is laid out at the window's size before it shows (the
-    // allocation corrects it once mapped).
-    resize(surface, view, content.width.0, content.height.0);
+    if already_laid_out {
+        // The core already laid this root out at `content` in the commit
+        // that opened it: record its frame and environment without asking
+        // the engine for a redundant second layout round trip.
+        let frame = Bounds::new(point(Points(0.0), Points(0.0)), content);
+        if std::mem::replace(&mut view.state_mut().frame, frame) != frame {
+            view.queue_allocate();
+        }
+        crate::system::window_environment(surface);
+        crate::navigation::resize_modals(surface);
+        crate::system::root_resized(view, content.width.0, content.height.0);
+    } else {
+        // The root is laid out at the window's size before it shows (the
+        // allocation corrects it once mapped).
+        resize(surface, view, content.width.0, content.height.0);
+    }
     // Its scale is the app's `pixelRatio()` while it is the primary window.
     let weak = Rc::downgrade(surface);
     view.connect_scale_factor_notify(move |_| {
@@ -638,12 +691,14 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             crate::system::window_environment(&surface);
         }
     });
-    let weak = Rc::downgrade(surface);
-    glib::timeout_add_local_once(FIRST_FRAME, move || {
-        if let Some(surface) = weak.upgrade() {
-            show_first(&surface, id);
-        }
-    });
+    if !already_laid_out {
+        let weak = Rc::downgrade(surface);
+        glib::timeout_add_local_once(FIRST_FRAME, move || {
+            if let Some(surface) = weak.upgrade() {
+                show_first(&surface, id);
+            }
+        });
+    }
 }
 
 /// Follows window `id`'s size, state, focus and close presses.
@@ -709,6 +764,9 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     });
     let weak = Rc::downgrade(surface);
     window.connect_realize(move |window| {
+        if window.renderer().is_some() {
+            crate::app::release_prepared_renderer();
+        }
         let Some(gdk_surface) = window.surface() else {
             return;
         };
@@ -866,6 +924,9 @@ fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
         view.queue_allocate();
     }
     surface.control(|c| c.set_root_size(id, size, EdgeInsets::default()));
+    // This frame shows the root at the new size: with its layout, not the
+    // old one until the engine's answer makes the next frame.
+    surface.answer_resize(view.frame_clock());
     // The primary window's size is the app's `windowSize()`.
     crate::system::window_environment(surface);
     // The dialogs shown in it follow.
@@ -2970,6 +3031,71 @@ mod tests {
             assert!(removed(&surface, &view));
             assert!(removed(&surface, &second));
             assert!(removed(&surface, &third));
+        });
+    }
+
+    #[test]
+    fn core_initial_layout_size_matching() {
+        let content = size(Points(800.0), Points(600.0));
+        // Neither placement nor default_size: core laid out at MaxContent, not DEFAULT_SIZE.
+        let mut open = OpenWindow::default();
+        assert!(!core_laid_out_at_content_size(
+            &open,
+            size(Points(DEFAULT_SIZE.0), Points(DEFAULT_SIZE.1)),
+        ));
+        // Explicit default_size matching integer content size.
+        open.options.default_size = Some(content);
+        assert!(core_laid_out_at_content_size(&open, content));
+        // Mismatched content size.
+        assert!(!core_laid_out_at_content_size(
+            &open,
+            size(Points(900.0), Points(600.0)),
+        ));
+        // Fractional size that GTK's integer `set_default_size` rounds.
+        let fractional = size(Points(800.4), Points(600.0));
+        open.options.default_size = Some(fractional);
+        assert!(!core_laid_out_at_content_size(&open, fractional));
+        // Zero/clamped size.
+        let zero = size(Points(0.0), Points(600.0));
+        open.options.default_size = Some(zero);
+        assert!(!core_laid_out_at_content_size(&open, zero));
+        // Restored placement overrides default_size.
+        open.options.default_size = Some(size(Points(500.0), Points(400.0)));
+        let mut placement = WindowPlacement::default();
+        placement.bounds = Bounds::new(point(Points(0.0), Points(0.0)), content);
+        open.placement = Some(placement);
+        assert!(core_laid_out_at_content_size(&open, content));
+        // `sizeToContent` lays out auto axes at MaxContent, not at `content`.
+        open.options.attributes.size_to_content = Some(SizeToContent::Both);
+        assert!(!core_laid_out_at_content_size(&open, content));
+        open.options.attributes.size_to_content = Some(SizeToContent::Width);
+        assert!(!core_laid_out_at_content_size(&open, content));
+        open.options.attributes.size_to_content = Some(SizeToContent::Off);
+        assert!(core_laid_out_at_content_size(&open, content));
+        // `minSize` larger than `content` forces GTK larger than core's layout.
+        open.options.attributes.min_size = Some(Some(size(Points(900.0), Points(400.0))));
+        assert!(!core_laid_out_at_content_size(&open, content));
+        open.options.attributes.min_size = Some(Some(size(Points(400.0), Points(300.0))));
+        assert!(core_laid_out_at_content_size(&open, content));
+    }
+
+    #[test]
+    fn window_with_matching_initial_size_shows_on_first_batch() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let content = size(Points(640.0), Points(480.0));
+            let mut open_win = OpenWindow::default();
+            open_win.options.default_size = Some(content);
+            let view = NshView::new(140, nsh_core::ViewKind::View);
+            open(&surface, &view, &open_win);
+            assert!(opening(&surface));
+            assert_eq!(surface.windows.borrow()[&140].reported, Some(content));
+            // End of the commit that opened it: already laid out at `content`,
+            // so a single `batch_applied` shows it with no second round trip.
+            batch_applied(&surface);
+            assert!(!opening(&surface));
+            assert!(surface.windows.borrow()[&140].window.is_visible());
+            assert!(removed(&surface, &view));
         });
     }
 
