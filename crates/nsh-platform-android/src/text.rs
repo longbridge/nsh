@@ -195,6 +195,8 @@ fn prepare_options(
             s.background.map_or(0.0, |b| b.radius.0),
             s.background.map_or(0.0, |b| b.top.0),
             s.background.map_or(0.0, |b| b.bottom.0),
+            // `verticalAlign` of the spans it is in (`TextLayouts.Shift`).
+            s.baseline_shift.0,
         ]);
     }
     // Alignment, writing direction (0 from the content, 1 left to
@@ -216,8 +218,9 @@ fn prepare_options(
     let shadow = text.shadow;
     let strut = text.paragraph_strut_or_first();
     // Offset, width, height, `verticalAlign` (0 baseline, 1 text top,
-    // 2 text bottom, 3 middle) and how far below its top its own
-    // baseline is (the first baseline of the text in it; negative: it has none):
+    // 2 text bottom, 3 middle), how far below its top its own
+    // baseline is (the first baseline of the text in it; negative: it has none)
+    // and how far the baseline it stands on is raised (`AttachmentAlignments::shift`):
     // `TextLayouts.Attachment` places it as
     // `AttachmentAlignments::ascent` does, with the run's font metrics.
     let attachments: Vec<f32> = text
@@ -225,13 +228,27 @@ fn prepare_options(
         .iter()
         .flat_map(|a| {
             let align = match alignments.get(a.index) {
-                nsh_core::VerticalAlign::Baseline => 0.0,
                 nsh_core::VerticalAlign::TextTop => 1.0,
                 nsh_core::VerticalAlign::TextBottom => 2.0,
                 nsh_core::VerticalAlign::Middle => 3.0,
+                // The core stores the baseline shifts as the baseline with
+                // a shift (`AttachmentAlignments::shift`).
+                nsh_core::VerticalAlign::Baseline
+                | nsh_core::VerticalAlign::Sub
+                | nsh_core::VerticalAlign::Super
+                | nsh_core::VerticalAlign::Length(_)
+                | nsh_core::VerticalAlign::Percent(_) => 0.0,
             };
             let baseline = alignments.baseline(a.index).map_or(-1.0, |b| b.0.max(0.0));
-            [a.index as f32, a.width.0, a.height.0, align, baseline]
+            let shift = alignments.shift(a.index).0;
+            [
+                a.index as f32,
+                a.width.0,
+                a.height.0,
+                align,
+                baseline,
+                shift,
+            ]
         })
         .collect();
     Prepared(with_env(|env| {

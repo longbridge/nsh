@@ -66,6 +66,14 @@ pub struct ResolvedTextStyle {
     /// no background) and are left out of copies and of what screen readers
     /// read ([`AttributedText::copied_text`], [`AttributedText::visible_text`]).
     pub hidden: bool,
+    /// How far this run's baseline is raised above the line's, in points
+    /// (negative: lowered): the `verticalAlign` (`sub`, `super`, a
+    /// length) of the nested texts it is in, added up and resolved by the
+    /// core ([`crate::VerticalAlign::baseline_shift`]). Layout: engines draw
+    /// the run's glyphs, decorations and background that far up, and its
+    /// line grows to hold them where they reach past the line's other
+    /// content, as CSS grows a line box for a shifted inline box.
+    pub baseline_shift: Points,
 }
 
 /// The background of a nested `<Text>` (`backgroundColor` and
@@ -208,6 +216,7 @@ impl Default for ResolvedTextStyle {
             font_smoothing: None,
             background: None,
             hidden: false,
+            baseline_shift: Points::ZERO,
         }
     }
 }
@@ -263,6 +272,8 @@ impl ResolvedTextStyle {
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
+            // Set by the core per span from its `verticalAlign`.
+            baseline_shift: self.baseline_shift,
         }
     }
 
@@ -307,6 +318,7 @@ impl ResolvedTextStyle {
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
             && self.font_feature_settings == other.font_feature_settings
+            && self.baseline_shift == other.baseline_shift
     }
 }
 
@@ -481,10 +493,21 @@ impl TextAttachment {
     /// The distance of its top above the baseline (negative: below it),
     /// in a line of `font`: CSS `vertical-align` for a replaced inline
     /// box. `baseline` needs no metrics (the height, whatever `font` is).
+    ///
+    /// The values that shift the baseline (`sub`, `super`, a length) need
+    /// the font size and line height around the attachment, which the core
+    /// resolves: it stores such an attachment as on the baseline with its
+    /// shift ([`AttachmentAlignments::shift`]), which
+    /// [`AttachmentAlignments::ascent`] adds. Here they stand on the
+    /// baseline.
     pub fn ascent(&self, font: FontExtent, align: VerticalAlign) -> Points {
         let h = self.height;
         match align {
-            VerticalAlign::Baseline => h,
+            VerticalAlign::Baseline
+            | VerticalAlign::Sub
+            | VerticalAlign::Super
+            | VerticalAlign::Length(_)
+            | VerticalAlign::Percent(_) => h,
             VerticalAlign::TextTop => font.ascent,
             VerticalAlign::TextBottom => h - font.descent,
             VerticalAlign::Middle => (h + font.x_height) / 2.0,
@@ -517,6 +540,9 @@ pub struct AttachmentAlignments {
     /// has one (the first baseline of the text in it): the bits of the points, so the table
     /// compares and hashes.
     baselines: Vec<(u32, u32)>,
+    /// How far an attachment's baseline is raised above the line's
+    /// (`verticalAlign: super`, a length): the bits of the points.
+    shifts: Vec<(u32, u32)>,
 }
 
 impl AttachmentAlignments {
@@ -567,16 +593,42 @@ impl AttachmentAlignments {
         }
     }
 
+    /// How far the baseline the attachment at `index` stands on is raised
+    /// above the line's (negative: lowered): its `verticalAlign`'s `sub`,
+    /// `super` or length, resolved by the core
+    /// ([`VerticalAlign::baseline_shift`]). Zero when it has none.
+    pub fn shift(&self, index: u32) -> Points {
+        self.shifts
+            .binary_search_by_key(&index, |v| v.0)
+            .map_or(Points::ZERO, |i| Points(f32::from_bits(self.shifts[i].1)))
+    }
+
+    /// Sets the attachment's baseline shift ([`Self::shift`]); zero clears
+    /// it.
+    pub fn set_shift(&mut self, index: u32, shift: Points) {
+        let shift = (shift != Points::ZERO && shift.0.is_finite()).then_some(shift);
+        match (self.shifts.binary_search_by_key(&index, |v| v.0), shift) {
+            (Ok(i), Some(s)) => self.shifts[i].1 = s.0.to_bits(),
+            (Ok(i), None) => {
+                self.shifts.remove(i);
+            }
+            (Err(i), Some(s)) => self.shifts.insert(i, (index, s.0.to_bits())),
+            (Err(_), None) => {}
+        }
+    }
+
     /// The distance of attachment `a`'s top above the baseline in a line
     /// of `font` ([`TextAttachment::ascent`]), by its alignment here: on
     /// the baseline, an attachment with a baseline of its own
-    /// ([`Self::baseline`]) puts that one there. What every engine places
+    /// ([`Self::baseline`]) puts that one there, and a shifted one
+    /// ([`Self::shift`]) stands that much higher. What every engine places
     /// an attachment by.
     pub fn ascent(&self, a: &TextAttachment, font: FontExtent) -> Points {
-        match (self.get(a.index), self.baseline(a.index)) {
+        let ascent = match (self.get(a.index), self.baseline(a.index)) {
             (VerticalAlign::Baseline, Some(baseline)) => baseline.max(Points::ZERO).min(a.height),
             (align, _) => a.ascent(font, align),
-        }
+        };
+        ascent + self.shift(a.index)
     }
 
     /// What attachment `a`'s line reserves for it above and below the
@@ -603,7 +655,7 @@ impl AttachmentAlignments {
 
     /// Whether all attachments use the default baseline alignment.
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.baselines.is_empty()
+        self.values.is_empty() && self.baselines.is_empty() && self.shifts.is_empty()
     }
 
     /// The text's layout hash including attachment alignment.
@@ -676,6 +728,18 @@ fn seek(s: &str, mut byte: usize, mut at: u32, to: u32) -> (usize, u32) {
 
 /// The character standing for an attachment.
 pub const ATTACHMENT_CHAR: char = '\u{FFFC}';
+
+/// The character the core glues a span's horizontal padding to its text
+/// with (UAX #14 WJ, U+2060 WORD JOINER): after the empty attachment
+/// ([`TextAttachment::height`] 0) that pads its start, before the one
+/// that pads its end. Every engine's line breaker keeps the characters on
+/// both sides of it together, so a line never breaks between a padded
+/// span's text and its padding, and breaks before the padding at its start
+/// and after the padding at its end as it would around the span's
+/// characters. It is the default ignorable U+2060, which no engine draws
+/// or gives an advance; copies, screen readers and [`TextGeometry`] leave
+/// it out as they do the padding.
+pub(crate) const PADDING_GLUE: char = '\u{2060}';
 
 /// A nested `<text>` span with press listeners: presses on its characters
 /// go to it rather than to the block. It is a stop of the keyboard focus
@@ -907,7 +971,7 @@ impl AttributedText {
         if range.start >= range.end {
             return 0;
         }
-        if !self.has_hidden() && self.copy_texts.is_empty() {
+        if !self.has_hidden() && self.copy_texts.is_empty() && !self.has_padding() {
             if self.text.is_ascii() {
                 let len = self.text.len() as u32;
                 let end = range.end.min(len);
@@ -1078,6 +1142,52 @@ impl AttributedText {
     /// run covers, in order, and the offset it starts at. Characters past
     /// the runs (a text built without them) count as shown.
     fn each_shown(&self, range: Range<u32>, mut f: impl FnMut(&str, u32)) {
+        if self.has_padding() {
+            // The glue of span padding is no content either.
+            self.each_shown_run(range, |s, at| self.each_unglued(s, at, &mut f));
+        } else {
+            self.each_shown_run(range, f);
+        }
+    }
+
+    /// Whether an empty attachment pads a span ([`PADDING_GLUE`]).
+    fn has_padding(&self) -> bool {
+        self.attachments.iter().any(|a| a.height <= Points::ZERO)
+    }
+
+    /// Whether the character at UTF-16 offset `at` is the glue of a span's
+    /// padding ([`PADDING_GLUE`]): a word joiner beside an empty
+    /// attachment.
+    pub(crate) fn is_padding_glue(&self, at: u32, c: char) -> bool {
+        let empty = |index: u32| {
+            self.attachments
+                .binary_search_by_key(&index, |a| a.index)
+                .is_ok_and(|i| self.attachments[i].height <= Points::ZERO)
+        };
+        c == PADDING_GLUE && (at.checked_sub(1).is_some_and(empty) || empty(at + 1))
+    }
+
+    /// Calls `f` with the pieces of `s` (at UTF-16 offset `at`) between
+    /// the glue of spans' padding.
+    fn each_unglued(&self, s: &str, mut at: u32, f: &mut impl FnMut(&str, u32)) {
+        let (mut start, mut start_at) = (0, at);
+        for (i, c) in s.char_indices() {
+            let width = c.len_utf16() as u32;
+            if self.is_padding_glue(at, c) {
+                if i > start {
+                    f(&s[start..i], start_at);
+                }
+                (start, start_at) = (i + c.len_utf8(), at + width);
+            }
+            at += width;
+        }
+        if start < s.len() {
+            f(&s[start..], start_at);
+        }
+    }
+
+    /// [`Self::each_shown`], glue included.
+    fn each_shown_run(&self, range: Range<u32>, mut f: impl FnMut(&str, u32)) {
         let end = range.end.min(self.len_utf16().max(utf16_len(&self.text)));
         let (mut byte, mut at) = seek(&self.text, 0, 0, range.start.min(end));
         // The first span ending after `at`.
@@ -1431,6 +1541,7 @@ impl AttributedText {
             s.style.font_size.0.to_bits().hash(&mut h);
             s.style.line_height.0.to_bits().hash(&mut h);
             s.style.letter_spacing.0.to_bits().hash(&mut h);
+            s.style.baseline_shift.0.to_bits().hash(&mut h);
         }
         for a in &self.attachments {
             (a.index, a.width.0.to_bits(), a.height.0.to_bits()).hash(&mut h);
@@ -1892,6 +2003,9 @@ pub struct ApproxPrepared {
     attachments: Vec<TextAttachment>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
+    /// The indices of its word joiners (the glue of spans' padding,
+    /// [`PADDING_GLUE`]), in order: no advance, as on every engine.
+    joiners: Vec<u32>,
 }
 
 impl ApproxPrepared {
@@ -1915,13 +2029,14 @@ impl Default for ApproxPrepared {
             attachments: Vec::new(),
             astral: Vec::new(),
             breaks: Vec::new(),
+            joiners: Vec::new(),
         }
     }
 }
 
 /// A deterministic, platform-free [`TextEngine`] for headless runs and
 /// tests: every character is `0.55 × font size` wide (in the largest span's
-/// font) and lines are as tall as the spans' `lineHeight` (or `1.2 × font size`
+/// font; a word joiner, [`PADDING_GLUE`], none) and lines are as tall as the spans' `lineHeight` (or `1.2 × font size`
 /// by default); a text with line breaks measures as wide as its widest line and
 /// as tall as its lines (each wrapped on its own), their baseline placed with
 /// half-leading around the natural `1.2 × font size` ascent (its descent 0 when
@@ -1953,11 +2068,24 @@ impl TextEngine for ApproxTextEngine {
             .filter(|(_, c)| c.len_utf16() == 2)
             .filter_map(|(i, _)| u32::try_from(i).ok())
             .collect();
-        // Empty (no allocation) for a text of one line.
+        // Empty (no allocation) for a text of one line. Word joiners take
+        // no room.
         let breaks = match text.text.contains('\n') {
-            true => text.text.split('\n').map(|l| l.chars().count()).collect(),
+            true => text
+                .text
+                .split('\n')
+                .map(|l| l.chars().filter(|&c| c != PADDING_GLUE).count())
+                .collect(),
             false => Vec::new(),
         };
+        // Empty (no allocation) for a text without them.
+        let joiners = text
+            .text
+            .chars()
+            .enumerate()
+            .filter(|&(_, c)| c == PADDING_GLUE)
+            .filter_map(|(i, _)| u32::try_from(i).ok())
+            .collect();
         let metrics = FontExtent::new(font * 1.2, Points::ZERO, font * 0.5);
         ApproxPrepared {
             chars: text.text.chars().count(),
@@ -1981,6 +2109,7 @@ impl TextEngine for ApproxTextEngine {
                 .collect(),
             astral,
             breaks,
+            joiners,
         }
     }
 
@@ -2033,7 +2162,7 @@ impl TextEngine for ApproxTextEngine {
             }
         };
         let (width, mut lines) = match prepared.breaks.is_empty() {
-            true => wrap(prepared.chars),
+            true => wrap(prepared.chars - prepared.joiners.len()),
             false => prepared
                 .breaks
                 .iter()
@@ -2076,8 +2205,12 @@ impl TextEngine for ApproxTextEngine {
             .attachments
             .iter()
             .map(|a| (layout.char_at(a.index), a.width))
+            .chain(prepared.joiners.iter().map(|&k| (k, Points::ZERO)))
             .collect();
         layout.attachment_widths.sort_unstable_by_key(|&(k, _)| k);
+        // Where `measure` wraps a character: as if the joiners were not
+        // there.
+        let visible = |k: u32| k as usize - prepared.joiners.partition_point(|&j| j < k);
         // An attachment sits on the line its character wraps to, as
         // `measure` wraps the text in a box this wide.
         layout.attachments = prepared
@@ -2085,8 +2218,8 @@ impl TextEngine for ApproxTextEngine {
             .iter()
             .map(|a| {
                 let (row, x) = approx_place(
-                    layout.char_at(a.index) as usize,
-                    prepared.chars,
+                    visible(layout.char_at(a.index)),
+                    prepared.chars - prepared.joiners.len(),
                     font,
                     &prepared.breaks,
                     size.width,
@@ -3394,7 +3527,8 @@ impl TextGeometry {
                         .filter(|c| {
                             let at = k;
                             k += c.len_utf16() as u32;
-                            !(*c == ATTACHMENT_CHAR && self.spacers.binary_search(&at).is_ok())
+                            !((*c == ATTACHMENT_CHAR || *c == PADDING_GLUE)
+                                && self.spacers.binary_search(&at).is_ok())
                         })
                         .collect();
                 }

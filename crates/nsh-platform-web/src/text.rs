@@ -1442,13 +1442,22 @@ impl WebTextEngine {
                 } else {
                     end.saturating_sub(1)..end.min(atoms.len())
                 };
+                // A run whose baseline is shifted (`verticalAlign` on a
+                // span) moves its box with it, and the line holds it as it
+                // holds an attachment.
+                let mut shifted = false;
                 for atom in &atoms[range] {
                     let s = &p.styles[atom.style as usize];
                     let (h, lead) = s.line();
+                    let shift = match atom.kind {
+                        AtomKind::Attachment(..) => 0.0,
+                        _ => s.style.baseline_shift.0,
+                    };
+                    shifted |= shift != 0.0;
                     height = height.max(h);
-                    above = above.max(lead + s.ascent);
+                    above = above.max(lead + s.ascent + shift);
                     text_above = text_above.max(lead + s.ascent);
-                    below = below.max(h - lead - s.ascent);
+                    below = below.max(h - lead - s.ascent - shift);
                     if let AtomKind::Attachment(_, _, up, down) = atom.kind {
                         above = above.max(up);
                         attachment_above = attachment_above.max(up);
@@ -1457,7 +1466,7 @@ impl WebTextEngine {
                         reaches_below |= down > 0.0;
                     }
                 }
-                if reaches_below || attachment_above > text_above {
+                if reaches_below || attachment_above > text_above || shifted {
                     height = height.max(above + below);
                 }
                 if height == 0.0 && !p.styles.is_empty() {
@@ -1906,8 +1915,17 @@ impl TextEngine for WebTextEngine {
                     x: Points(x),
                     width: Points(part.width),
                     background: s.style.background,
-                    ascent: Points(if attachment { 0.0 } else { s.ascent }),
-                    descent: Points(if attachment { 0.0 } else { s.descent }),
+                    // A shifted run's box goes with its glyphs.
+                    ascent: Points(if attachment {
+                        0.0
+                    } else {
+                        s.ascent + s.style.baseline_shift.0
+                    }),
+                    descent: Points(if attachment {
+                        0.0
+                    } else {
+                        s.descent - s.style.baseline_shift.0
+                    }),
                 });
                 if let AtomKind::Attachment(_, top, ..) = part.kind
                     && let Some(slot) = part.attachment.and_then(|i| attachments.get_mut(i))
@@ -1966,7 +1984,7 @@ impl TextEngine for WebTextEngine {
                                 .then_some(line.height),
                             x,
                             rtl: positioned.level.is_rtl(),
-                            y: baseline - s.ascent,
+                            y: baseline - s.ascent - s.style.baseline_shift.0,
                             text: text.to_string(),
                             style,
                             start: (!ellipsis).then_some(start),

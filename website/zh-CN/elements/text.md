@@ -78,7 +78,7 @@ text("提交前先运行 ")
     .child("。")
 ```
 
-Tailwind 类同样适用：`<Text class="bg-gray-100 rounded px-1">`。水平内边距会在片段两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致；垂直内边距会让背景向文字上下延伸，但不改变行高；边框对片段不起作用。
+Tailwind 类同样适用：`<Text class="bg-gray-100 rounded px-1">`。水平内边距会在片段两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致，并随片段文字一起换行；`verticalAlign: "super"` 或 `"sub"`（`align-super`、`align-sub`）会抬高或降低片段中的字符，与 `<sup>`、`<sub>` 一致（见[文本](../docs/text.md)）；垂直内边距会让背景向文字上下延伸，但不改变行高；边框对片段不起作用。
 
 ### 隐藏片段
 

@@ -4397,6 +4397,41 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Inside a text, its baseline lowered to a subscript's (`align-sub`):
+    /// on a nested text, its characters (`<sub>`).
+    fn align_sub(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Sub),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline raised to a superscript's
+    /// (`align-super`): on a nested text, its characters (`<sup>`).
+    fn align_super(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Super),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline raised by `shift` above the text's
+    /// (negative: lowered; `align-[4px]`): on a nested text, its
+    /// characters.
+    fn align_shift(mut self, shift: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style().bind_value(shift, |s, shift: AbsoluteLength| {
+            s.value(
+                StyleKey::VerticalAlign,
+                PropertyValue::VerticalAlign(crate::VerticalAlign::Length(crate::geometry::px(
+                    points(shift),
+                ))),
+            );
+        });
+        self
+    }
+
     /// Extra space between letters.
     fn letter_spacing(mut self, spacing: impl IntoReactive<AbsoluteLength>) -> Self {
         self.style()
@@ -5296,6 +5331,10 @@ mod tests {
         same(s().align_text_top(), "align-text-top");
         same(s().align_text_bottom(), "align-text-bottom");
         same(s().align_middle(), "align-middle");
+        same(s().align_sub(), "align-sub");
+        same(s().align_super(), "align-super");
+        same(s().align_shift(px(4.0)), "align-[4px]");
+        same(s().align_shift(px(-2.0)), "align-[-2px]");
         same(s().text_pretty(), "text-pretty");
         same(s().whitespace_nowrap(), "whitespace-nowrap");
         same(s().whitespace_normal(), "whitespace-normal");

@@ -1967,10 +1967,13 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "text-justify" => sets(K::TextAlign, "justify"),
         "text-start" => sets(K::TextAlign, "start"),
         "text-end" => sets(K::TextAlign, "end"),
-        // `vertical-align` of views and images inside a text (`align-top`,
-        // `align-bottom`, `align-sub` and `align-super` are the line box's
-        // or the baseline's, which NSH does not place by).
+        // `vertical-align` of views and images inside a text, and of the
+        // baselines of nested texts (`align-sub`, `align-super`;
+        // `align-top` and `align-bottom` are the line box's, which NSH
+        // does not place by).
         "align-baseline" => sets(K::VerticalAlign, "baseline"),
+        "align-sub" => sets(K::VerticalAlign, "sub"),
+        "align-super" => sets(K::VerticalAlign, "super"),
         "align-text-top" => sets(K::VerticalAlign, "text-top"),
         "align-text-bottom" => sets(K::VerticalAlign, "text-bottom"),
         "align-middle" => sets(K::VerticalAlign, "middle"),
@@ -2562,6 +2565,14 @@ static PREFIXES: &[(&str, Handler)] = &[
         one(spacing(K::TextIndent, t, v, false, false)?)
     }),
     ("line-clamp", |_, v, _| one(clamp(int(v)? as u32))),
+    // `align-[4px]`, `align-[-20%]`: a baseline shift (`verticalAlign`'s
+    // lengths); the keywords are classes of their own.
+    ("align", |_, v, n| {
+        if n {
+            return None;
+        }
+        one(arb(K::VerticalAlign, &arbitrary(v)?)?)
+    }),
     ("decoration", |t, v, _| {
         if let Some(n) = int(v) {
             return one(setn(K::TextDecorationThickness, n));
