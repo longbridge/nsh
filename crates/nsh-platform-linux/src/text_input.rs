@@ -1917,12 +1917,17 @@ pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
     String::new()
 }
 
-#[cfg(all(test, feature = "dev"))]
-pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+/// Whether an input method is composing in `view`.
+pub(crate) fn is_composing(view: &NshView) -> bool {
     view.state()
         .input
         .as_ref()
         .is_some_and(|i| i.composition.borrow().is_some())
+}
+
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+    is_composing(view)
 }
 
 /// `focus()`.
