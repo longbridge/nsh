@@ -20,10 +20,9 @@ NSH today (see `images.md`):
 - Gaps: the budget counts only the cache, not images on screen; GPUI variants
   and Windows' GPU copies are uncounted; Linux/Windows/GPUI decode at full
   size (a 4000×3000 thumbnail costs 48 MB); desktop loads are never cancelled
-  and their queue is unbounded; memory pressure is handled only on iOS
-  (`NSCache`) and Android (`onTrimMemory`), the desktops trimming only while
-  hidden (below); the `svg()` drawing cache is keyed by the whole text and
-  cleared all at once;
+  and their queue is unbounded; memory pressure is handled only on iOS, macOS
+  and Android, the other desktops trimming only while hidden (below); the
+  `svg()` drawing cache is keyed by the whole text and cleared all at once;
   `asset!("x.svg")` has no natural size.
 
 GPUI (Zed) and gpui-kit have **no** disk cache, no HTTP cache semantics, no

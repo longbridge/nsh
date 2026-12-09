@@ -3980,11 +3980,10 @@ impl Mounter {
         self.images.set_disk_cache(cache);
     }
 
-    /// Lets go of the images kept only to show them faster
-    /// ([`ImageLoader::trim`]): the surface went to the background or the
-    /// system runs short of memory.
-    pub(crate) fn trim_images(&self, trim: crate::image::Trim) {
-        self.images.trim(trim);
+    /// The images kept only to show them faster, for the surface to trim
+    /// when it goes to the background or the system runs short of memory.
+    pub(crate) fn image_caches(&self) -> crate::image::ImageCaches {
+        self.images.caches()
     }
 
     pub(crate) fn load_event(&mut self, event: crate::image::LoadEvent) {
