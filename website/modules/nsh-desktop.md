@@ -209,7 +209,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
 | Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar) or `"desktopIcon"` (macOS's desktop icon level, on every space; on Windows, the bottom of the z-order). |
 | | `taskbar` | It has a taskbar button (Windows). |
-| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. |
+| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. On macOS, only a window that does not activate the app (`kind` `"panel"`, `"popup"` or `"overlay"` with `activate: false`, the default for panels and overlays) shows over another app's full screen space; a `"normal"` window or a popup that activates stays on the desktop's spaces. |
 | | `pointerEvents` | `"auto"`; `"none"`: clicks pass through it to what is below; or `"box-none"`: its root is like a view's `box-none`, so it takes clicks on its views and passes the rest through, as for a small panel in a larger transparent window ([below](#clicks-through-the-empty-areas)). `"none"` and `"box-none"` need the `windows` capability's `overlay`. |
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
 | | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
