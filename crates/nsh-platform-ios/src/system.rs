@@ -1,10 +1,14 @@
 //! System UI driven from JS: the status bar and alerts / action sheets.
+//! Also the process's share of memory: when the app goes to the background
+//! and under memory warnings it lets go of the image caches every surface
+//! shares (each surface of its own: `RootView::observe_memory_warning`).
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ptr::NonNull,
     rc::Rc,
+    sync::Once,
     time::{Duration, Instant},
 };
 
@@ -30,10 +34,12 @@ use objc2_ui_kit::{
     NSAttributedStringDocumentFormats, NSDocumentTypeDocumentAttribute,
     NSDocumentTypeDocumentOption, NSHTMLTextDocumentType, NSRTFDTextDocumentType,
     NSRTFTextDocumentType, UIAlertAction, UIAlertActionStyle, UIAlertController,
-    UIAlertControllerStyle, UIApplication, UIDevice, UIDeviceOrientation, UIInterfaceOrientation,
-    UIInterfaceOrientationMask, UIPopoverArrowDirection, UIStatusBarAnimation, UIStatusBarStyle,
-    UITextField, UITextFieldTextDidChangeNotification, UITextInput, UIUserInterfaceIdiom,
-    UIUserInterfaceStyle, UIView, UIViewController, UIWindowSceneGeometryPreferencesIOS,
+    UIAlertControllerStyle, UIApplication, UIApplicationDidEnterBackgroundNotification,
+    UIApplicationDidReceiveMemoryWarningNotification, UIDevice, UIDeviceOrientation,
+    UIInterfaceOrientation, UIInterfaceOrientationMask, UIPopoverArrowDirection,
+    UIStatusBarAnimation, UIStatusBarStyle, UITextField, UITextFieldTextDidChangeNotification,
+    UITextInput, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewController,
+    UIWindowSceneGeometryPreferencesIOS,
 };
 
 thread_local! {
@@ -62,6 +68,52 @@ thread_local! {
 
 /// How long a turn asked for may take before the scene shows it.
 const TURN_TIME: Duration = Duration::from_secs(2);
+
+/// Lets go of the image caches the process's surfaces share when the app
+/// goes to the background (`UIApplicationDidEnterBackgroundNotification`:
+/// it is in the background once all its scenes are, so every surface is)
+/// and under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`).
+/// Once per process, with its first surface.
+pub(crate) fn observe_memory() {
+    static OBSERVED: Once = Once::new();
+    OBSERVED.call_once(|| {
+        let center = NSNotificationCenter::defaultCenter();
+        let background = RcBlock::new(|_: NonNull<NSNotification>| trim_background_caches());
+        let pressure = RcBlock::new(|_: NonNull<NSNotification>| trim_on_memory_pressure());
+        // SAFETY: immutable UIKit constants.
+        let names = unsafe {
+            [
+                (UIApplicationDidEnterBackgroundNotification, &background),
+                (UIApplicationDidReceiveMemoryWarningNotification, &pressure),
+            ]
+        };
+        for (name, block) in names {
+            // No queue: the block runs where UIKit posts, the main thread,
+            // so the memory is free before the system looks again; the
+            // caches it clears lock for themselves. The center holds the
+            // registration for the process's life.
+            // SAFETY: the blocks capture nothing and touch only thread-safe
+            // caches.
+            let _ = unsafe {
+                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, block)
+            };
+        }
+    });
+}
+
+/// Lets go of what the surfaces share only to draw faster once the app is
+/// in the background: the decoded images and drawings no view holds (L4).
+fn trim_background_caches() {
+    nsh_core::image::budget().clear();
+}
+
+/// Lets go of every rebuildable image cache the surfaces share under
+/// memory pressure: the decoded images and drawings no view holds (L4), and
+/// the encoded bytes and remembered failures (L3).
+fn trim_on_memory_pressure() {
+    nsh_core::image::budget().clear();
+    nsh_core::image::loader::loader().clear();
+}
 
 /// The tint of a surface's alerts and action sheets for its design tokens
 /// ([`nsh_core::Command::Tokens`]): the theme's `primary` when the app has
@@ -1263,7 +1315,7 @@ pub(crate) fn accessibility_focus(view: &UIView) {
 mod tests {
     use nsh_core::element::AdaptiveColor;
 
-    use super::{alert_tint, alert_tint_color};
+    use super::{alert_tint, alert_tint_color, observe_memory, trim_background_caches};
 
     /// A surface's alert tint comes from its own tokens alone (each
     /// `Mounter` keeps its own): a themed surface tints with its `primary`,
@@ -1297,5 +1349,72 @@ mod tests {
         assert_eq!(alert_tint_color(tint, true, true), None);
         assert_eq!(alert_tint_color(blue, true, true), Some(blue.dark));
         assert_eq!(alert_tint_color(tint, true, false), Some(tint.dark));
+    }
+
+    /// The background lets go of the shared decoded images no view holds and
+    /// keeps the encoded bytes; a memory warning (posted as UIKit does) lets
+    /// go of both. What a view holds (leased) stays through both.
+    #[test]
+    fn background_and_memory_warnings_reclaim_unleased_images_and_keep_leased_ones() {
+        use std::sync::mpsc;
+
+        use nsh_core::image::{
+            MemoryCache, budget,
+            loader::{Context, Location, Priority, loader},
+        };
+        use objc2_foundation::NSNotificationCenter;
+        use objc2_ui_kit::UIApplicationDidReceiveMemoryWarningNotification;
+
+        let cache = MemoryCache::new(budget());
+        let shown = cache.insert("ios-system-shown", 1_u8, 4096);
+        drop(cache.insert("ios-system-unshown-bg", 2_u8, 4096));
+        assert!(cache.contains(&"ios-system-unshown-bg"));
+
+        let path =
+            std::env::temp_dir().join(format!("nsh-ios-pressure-l3-{}.bin", std::process::id()));
+        std::fs::write(&path, b"encoded-image-bytes").unwrap();
+        let location = Location::File(path.clone());
+        let key = location.key();
+        let (tx, rx) = mpsc::channel();
+        let ticket = loader().read(
+            location,
+            &Context::default(),
+            Priority::Visible,
+            None,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let bytes = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader read completed")
+            .expect("file read succeeded");
+        drop(ticket);
+        assert_eq!(bytes.bytes(), b"encoded-image-bytes");
+        assert!(loader().encoded(&key).is_some());
+
+        trim_background_caches();
+        assert!(cache.contains(&"ios-system-shown"));
+        assert!(!cache.contains(&"ios-system-unshown-bg"));
+        assert!(loader().encoded(&key).is_some(), "the background keeps L3");
+
+        // As UIKit posts it: the observer runs where it is posted.
+        drop(cache.insert("ios-system-unshown-warning", 3_u8, 4096));
+        observe_memory();
+        observe_memory();
+        // SAFETY: an immutable UIKit constant, posted with no object.
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                UIApplicationDidReceiveMemoryWarningNotification,
+                None,
+            );
+        }
+        assert!(cache.contains(&"ios-system-shown"));
+        assert!(!cache.contains(&"ios-system-unshown-warning"));
+        assert!(loader().encoded(&key).is_none(), "a warning lets go of L3");
+
+        drop(shown);
+        cache.clear();
+        let _ = std::fs::remove_file(path);
     }
 }
