@@ -18,8 +18,9 @@
 //!   asks for Face ID with the app's `NSFaceIDUsageDescription`, which
 //!   `nsh` adds from this crate's metadata when the feature is on.
 //! - Windows: Windows Hello's `UserConsentVerifier` (`windows.rs`), which
-//!   always allows the PIN; it does not tell which biometrics the device
-//!   has ([`biometry`] is [`Biometry::None`]).
+//!   always allows the PIN, so a request for biometrics only answers
+//!   [`AuthFailure::NotAvailable`]; it does not tell which biometrics the
+//!   device has ([`biometry`] is [`Biometry::None`]).
 //!
 //! Elsewhere (Android, Linux, the web, the terminal host, headless runs
 //! without the fake) nothing confirms the user: [`available`] is false and
@@ -98,7 +99,9 @@ pub struct AuthRequest {
     /// the passcode; Face ID shows `NSFaceIDUsageDescription`).
     pub reason: String,
     /// Whether the user may confirm with the device's passcode (or
-    /// Windows' PIN) instead of biometrics: true by default.
+    /// Windows' PIN) instead of biometrics: true by default. Windows Hello
+    /// always allows the PIN, so there `false` answers
+    /// [`AuthFailure::NotAvailable`].
     pub device_credential: bool,
     /// The label of the prompt's cancel button, where the platform takes
     /// one (macOS, iOS); `None`: the system's.

@@ -2,7 +2,8 @@
 //! (WinRT), which confirms the user with their face, fingerprint or PIN.
 //! Its calls are asynchronous operations, waited for on the runtime's
 //! blocking threads. Windows Hello always allows the PIN and does not tell
-//! which biometrics it has.
+//! which biometrics it has, so a request for biometrics only answers
+//! `NotAvailable` rather than accept the PIN the app ruled out.
 
 use nsh_core::element::blocking;
 use windows::{
@@ -40,6 +41,9 @@ fn unavailable(availability: UserConsentVerifierAvailability) -> AuthFailure {
 }
 
 pub(super) async fn authenticate(request: AuthRequest) -> Result<(), AuthFailure> {
+    if !request.device_credential {
+        return Err(AuthFailure::NotAvailable);
+    }
     blocking(move || {
         match availability() {
             Some(UserConsentVerifierAvailability::Available) => {}

@@ -39,7 +39,8 @@ impl LocalAuth {
     /// user, else `{ success: false, error }` saying why (`"cancelled"`,
     /// `"system-cancelled"`, `"failed"`, `"lockout"`, `"not-enrolled"`,
     /// `"passcode-not-set"`, `"not-available"`). The passcode is allowed
-    /// unless `deviceCredential` is `false`. Rejects with a `TypeError`
+    /// unless `deviceCredential` is `false` (Windows Hello always allows
+    /// its PIN, so there it answers `"not-available"`). Rejects with a `TypeError`
     /// for an empty reason and a `RangeError` for a reason or label over
     /// 1024 bytes.
     pub(crate) async fn authenticate(options: AuthenticateOptions) -> Result<AuthResult, JsError> {
@@ -64,7 +65,8 @@ pub(crate) struct AuthenticateOptions {
     /// Why the app asks, shown in the prompt.
     reason: String,
     /// Whether the user may confirm with the device's passcode (Windows'
-    /// PIN) instead of biometrics; `true` when not given.
+    /// PIN) instead of biometrics; `true` when not given. Windows answers
+    /// `false` with `"not-available"`.
     device_credential: Option<bool>,
     /// The label of the prompt's cancel button (macOS, iOS).
     cancel_label: Option<String>,

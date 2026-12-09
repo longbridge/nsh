@@ -269,7 +269,8 @@ if (await LocalAuth.available()) {
 `authenticate({ reason, deviceCredential?, cancelLabel? })` resolves once the prompt ends, with
 `{ success: true, error: null }` or `{ success: false, error }`, where `error` is `"cancelled"`, `"system-cancelled"`,
 `"failed"`, `"lockout"`, `"not-enrolled"`, `"passcode-not-set"` or `"not-available"`. The passcode (Windows' PIN) is
-allowed unless `deviceCredential` is `false`. `biometry()` resolves with `"face"`, `"fingerprint"`, `"iris"` or
+allowed unless `deviceCredential` is `false`; Windows Hello always offers its PIN, so there a biometrics-only request
+answers `"not-available"`. `biometry()` resolves with `"face"`, `"fingerprint"`, `"iris"` or
 `"none"` (Windows does not tell). Android, Linux and the web have no prompt: `available()` is `false` and
 `authenticate` answers `"not-available"`. The feature adds `NSFaceIDUsageDescription` to the packaged iOS app.
 

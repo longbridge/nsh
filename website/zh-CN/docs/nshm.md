@@ -246,7 +246,7 @@ if (await LocalAuth.available()) {
 }
 ```
 
-`authenticate({ reason, deviceCredential?, cancelLabel? })` 在提示结束后完成，结果为 `{ success: true, error: null }` 或 `{ success: false, error }`，`error` 是 `"cancelled"`、`"system-cancelled"`、`"failed"`、`"lockout"`、`"not-enrolled"`、`"passcode-not-set"` 或 `"not-available"`。除非 `deviceCredential` 为 `false`，否则允许使用设备密码（Windows 上是 PIN）。`biometry()` 返回 `"face"`、`"fingerprint"`、`"iris"` 或 `"none"`（Windows 不提供这一信息）。Android、Linux 和 Web 上没有这个提示：`available()` 为 `false`，`authenticate` 返回 `"not-available"`。开启这个 feature 后，打包的 iOS 应用会带上 `NSFaceIDUsageDescription`。
+`authenticate({ reason, deviceCredential?, cancelLabel? })` 在提示结束后完成，结果为 `{ success: true, error: null }` 或 `{ success: false, error }`，`error` 是 `"cancelled"`、`"system-cancelled"`、`"failed"`、`"lockout"`、`"not-enrolled"`、`"passcode-not-set"` 或 `"not-available"`。除非 `deviceCredential` 为 `false`，否则允许使用设备密码（Windows 上是 PIN）；Windows Hello 总会提供 PIN，所以在 Windows 上只要求生物识别的请求返回 `"not-available"`。`biometry()` 返回 `"face"`、`"fingerprint"`、`"iris"` 或 `"none"`（Windows 不提供这一信息）。Android、Linux 和 Web 上没有这个提示：`available()` 为 `false`，`authenticate` 返回 `"not-available"`。开启这个 feature 后，打包的 iOS 应用会带上 `NSFaceIDUsageDescription`。
 
 在 `nsh test` 中，提示交给 fake `"nsh-extra/local_auth"`。测试登记设备之前，没有任何方式能确认用户：
 
