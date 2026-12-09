@@ -4407,6 +4407,7 @@ tap id:set-derived
 expect theme result derived 12
 expect theme radius-card 12
 style id:themed borderRadius 12
+expect theme font-weight-medium 500
 style id:themed-calc borderRadius 6
 tap id:built
 expect theme result built
