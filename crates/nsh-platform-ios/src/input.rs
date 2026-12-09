@@ -3016,7 +3016,8 @@ define_class!(
 
         #[unsafe(method_id(selectionRectsForRange:))]
         fn selection_rects(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
-            let mtm = self.mtm();
+            // SAFETY: a main-thread-only class: UIKit calls it there.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
             let rects: Vec<_> = self
                 .rects_for(range)
                 .into_iter()
@@ -3076,7 +3077,11 @@ fn sink_frame(editor: &UIView, ivars: &InputIvars) -> Option<CGRect> {
 impl Input {
     /// What the sink stands for to accessibility clients, from the input's
     /// accessibility value ([`SinkText`]); `None` for any other input.
-    pub(crate) fn set_accessibility_value(&self, value: Option<&nsh_core::AccessibilityValue>) {
+    pub(crate) fn set_accessibility_value(
+        &self,
+        mtm: MainThreadMarker,
+        value: Option<&nsh_core::AccessibilityValue>,
+    ) {
         let Some(ivars) = ivars_of(self.editor_view()) else {
             return;
         };
@@ -3091,7 +3096,6 @@ impl Input {
             ivars.sink_text.replace(None);
             return;
         };
-        let mtm = self.editor_view().mtm();
         let mut slot = ivars.sink_text.borrow_mut();
         let current = slot.take();
         let mirror = match current {

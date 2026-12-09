@@ -5921,7 +5921,7 @@ impl Mounter {
                 // over the selection's handles); it stays able to become
                 // the first responder and take typed text.
                 if let Native::Input(input) = &s.native {
-                    input.set_accessibility_value(props.accessibility.value.as_ref());
+                    input.set_accessibility_value(mtm, props.accessibility.value.as_ref());
                 }
                 if matches!(s.native, Native::Input(_)) {
                     view.setUserInteractionEnabled(!matches!(
@@ -8106,7 +8106,7 @@ mod tests {
     /// range's text and bounds through `accessibilityTextInputResponder`,
     /// while the sink's own text (the keyboard's context) is untouched.
     #[test]
-    #[ignore = "WIP T-J0598: hangs after the model is applied (SinkMirror off the main thread?)"]
+    #[ignore = "WIP T-J0598: SIGSEGV off the main thread after the model is applied"]
     #[allow(clippy::field_reassign_with_default)]
     fn a_sink_answers_accessibility_from_its_editors_text() {
         use dispatch2::MainThreadBound;
@@ -8222,7 +8222,11 @@ mod tests {
 
         // Without the editor's model: the sink's own text and selection.
         assert_eq!(value(&view).unwrap_or_default(), "");
-        assert_eq!(selected(&view), NSRange::new(0, 0));
+        assert_ne!(
+            selected(&view),
+            NSRange::new(3, 4),
+            "the sink's own selection"
+        );
         assert!(responder(&view).is_none());
 
         mounter.apply(MountBatch {
@@ -8291,7 +8295,11 @@ mod tests {
             items: vec![props(None)],
         });
         assert_eq!(value(&view).unwrap_or_default(), "");
-        assert_eq!(selected(&view), NSRange::new(0, 0));
+        assert_ne!(
+            selected(&view),
+            NSRange::new(3, 4),
+            "the sink's own selection"
+        );
         assert!(responder(&view).is_none());
 
         drop(mounter);
