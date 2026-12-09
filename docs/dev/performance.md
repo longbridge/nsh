@@ -1583,6 +1583,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   Decoding that drawing in the core (`nsh_core::js::canvas::decode`, from the QuickJS array) takes ~0.52–0.57ms
   (`cargo test --release -p nsh-js --lib bench_canvas_decode -- --ignored --nocapture`), as the hand-written decoder
   it replaced did (0.57ms).
+  A drawing whose marks each read an animated value of their own (`bench_canvas_decode_animated_slots`: 1 000 /
+  10 000 / 40 000 arcs, a radius each, same command) decodes in ~0.12 / 1.1 / 4.7–5.1ms (Apple M6, 2026-12-09), linear
+  in the values read; before slots were indexed it took 0.22 / 12 / 180ms.
+  Recording the same through `Painter` (`cargo test --release -p nsh-core --lib bench_painter_animated_slots -- --ignored
+  --nocapture`: 1 000 / 10 000 / 40 000 animated values, each read twice) takes ~13µs / 0.15 / 0.65ms (0.25 / 22 /
+  355ms before).
   The native context records into a Rust list (`nsh-js` `canvas.rs`): the same 17 500 calls take ~1.0–1.1ms
   (~1.7ms in the former JS runtime, measured A/B), and 12 of them plus decoding one commit 21–22ms (61ms).
 - Retained SVG paths (`examples/bench/CanvasPaths.tsx`): QuickJS keeps the source of `Path2D(svg)` and parses it on
