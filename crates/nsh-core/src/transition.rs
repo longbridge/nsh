@@ -34,6 +34,7 @@ use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
     KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
     TransformKind, Transition, TransitionProps, ViewStyle,
+    animation::first_frame_stall,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
 
@@ -744,6 +745,9 @@ fn spring(damping: f32, x: f32) -> f32 {
 struct Timing {
     /// Frame time (ms) of the first step.
     start: Option<f64>,
+    /// Its start is its own first step, and no frame has followed it yet
+    /// ([`Timing::at`]).
+    first_frame: bool,
     delay: f32,
     duration: f32,
     curve: Curve,
@@ -753,6 +757,7 @@ impl Timing {
     fn new(delay: f32, duration: f32, curve: Curve) -> Self {
         Timing {
             start: None,
+            first_frame: false,
             delay: delay.max(0.0),
             duration: duration.max(0.0),
             curve,
@@ -779,8 +784,32 @@ impl Timing {
 
     /// Eased progress at `now` (ms): `None` while delayed, then the value
     /// and whether it finished.
+    ///
+    /// The first step starts it. When the frame after it comes long after
+    /// ([`first_frame_stall`]: the UI thread was held by the work committed
+    /// with the change, a layout pass among it), it starts from that frame
+    /// instead, as an animated value does ([`Graph::tick_frame`]), so the
+    /// first frame anyone sees is not already along the curve. A step that
+    /// finds it ended (a hidden window's deadline) keeps the real time.
+    ///
+    /// [`Graph::tick_frame`]: crate::animation::Graph::tick_frame
     fn at(&mut self, now: f64) -> Option<(f32, bool)> {
-        let start = *self.start.get_or_insert(now);
+        let start = match self.start {
+            None => {
+                self.start = Some(now);
+                self.first_frame = true;
+                now
+            }
+            Some(start) => {
+                if std::mem::take(&mut self.first_frame)
+                    && now - start < f64::from(self.delay + self.duration)
+                    && let Some(by) = first_frame_stall(start / 1000.0, now / 1000.0, None)
+                {
+                    self.start = Some(start + by * 1000.0);
+                }
+                self.start.unwrap_or(start)
+            }
+        };
         progress(self.curve, self.delay, self.duration, (now - start) as f32)
     }
 }
@@ -1211,6 +1240,7 @@ mod tests {
         let mut frame = Bounds::default();
         assert_eq!(blur_radius(&style), Some(Points(18.0)));
         live.step(0.0, &mut frame, &mut style);
+        live.step(16.0, &mut frame, &mut style);
         live.step(140.0, &mut frame, &mut style);
         assert!(close(blur_radius(&style).unwrap().0, 9.0));
         assert!(live.step(280.0, &mut frame, &mut style).finished);
@@ -1225,11 +1255,13 @@ mod tests {
         live.restyle(restyle(&old, &mut style, false).unwrap());
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut style);
+        live.step(16.0, &mut frame, &mut style);
         live.step(140.0, &mut frame, &mut style);
         let mut reversed = foreground_style("blur(18px)");
         live.restyle(restyle(&style, &mut reversed, false).unwrap());
         assert!(close(blur_radius(&reversed).unwrap().0, 9.0));
         live.step(140.0, &mut frame, &mut reversed);
+        live.step(156.0, &mut frame, &mut reversed);
         live.step(280.0, &mut frame, &mut reversed);
         assert!(close(blur_radius(&reversed).unwrap().0, 13.5));
         assert!(live.step(420.0, &mut frame, &mut reversed).finished);
@@ -1282,6 +1314,7 @@ mod tests {
         live.restyle(restyle(&from.view, &mut style, false).unwrap());
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut style);
+        live.step(16.0, &mut frame, &mut style);
         live.step(100.0, &mut frame, &mut style);
         assert!(close(blur_radius(&style).unwrap().0, 8.0));
         let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
@@ -1483,6 +1516,7 @@ mod tests {
             assert_eq!(transition.run_ms(), settle);
             let mut t = Timing::layout(&transition);
             t.at(0.0);
+            t.at(16.0);
             assert!(
                 close(t.at(100.0).unwrap().0, FAST_SPATIAL.progress(100.0)),
                 "{duration}"
@@ -1607,6 +1641,7 @@ mod tests {
         assert_eq!(style.clip_path(), Some(&shut));
         let mut frame = Bounds::default();
         live.step(1000.0, &mut frame, &mut style);
+        live.step(1016.0, &mut frame, &mut style);
         live.step(1075.0, &mut frame, &mut style);
         let half = style.clip_path().copied().unwrap();
         assert_eq!(half.fractions.left, percentage(0.5));
@@ -1668,6 +1703,7 @@ mod tests {
         assert_eq!(masks(&style), masks(&old));
         let mut frame = Bounds::default();
         live.step(1000.0, &mut frame, &mut style);
+        live.step(1016.0, &mut frame, &mut style);
         live.step(1075.0, &mut frame, &mut style);
         let half = &mask_images(&style)[0];
         let at = |i: usize| match half.stops[i].position {
@@ -1759,10 +1795,12 @@ mod tests {
     fn presets_time_as_configured() {
         let mut t = Timing::layout(&LayoutAnimation::EASE_IN_EASE_OUT.update.unwrap());
         assert_eq!(t.at(1000.0), Some((0.0, false)));
+        t.at(1016.0);
         assert!(close(t.at(1150.0).unwrap().0, 0.5));
         assert_eq!(t.at(1300.0), Some((1.0, true)));
         let mut t = Timing::layout(&LayoutAnimation::LINEAR.create.unwrap());
         t.at(0.0);
+        t.at(16.0);
         assert!(close(t.at(125.0).unwrap().0, 0.25));
         assert_eq!(t.at(500.0), Some((1.0, true)));
         let spring = LayoutAnimation::SPRING;
@@ -1980,6 +2018,7 @@ mod tests {
         assert_eq!(live.opacity(), 0.0);
         let (mut frame, mut style) = (Bounds::default(), Box::default());
         live.step(0.0, &mut frame, &mut style);
+        live.step(16.0, &mut frame, &mut style);
         let step = live.step(250.0, &mut frame, &mut style);
         assert!(!step.finished && close(live.opacity(), 0.5));
         live.disappear(t);
@@ -2071,6 +2110,7 @@ mod tests {
         let (mut frame, mut shown) = (Bounds::default(), Box::default());
         live.step(1000.0, &mut frame, &mut shown);
         assert_eq!(live.text_color(), Some(red));
+        live.step(1016.0, &mut frame, &mut shown);
         let step = live.step(1060.0, &mut frame, &mut shown);
         assert!(step.restyled && !step.finished);
         assert_eq!(live.text_color(), Some(Color::rgba(153, 0, 102, 255)));
@@ -2083,6 +2123,7 @@ mod tests {
         ));
         assert_eq!(live.text_color(), Some(Color::rgba(153, 0, 102, 255)));
         live.step(2000.0, &mut frame, &mut shown);
+        live.step(2016.0, &mut frame, &mut shown);
         live.step(2060.0, &mut frame, &mut shown);
         assert_eq!(live.text_color(), Some(Color::rgba(194, 0, 61, 255)));
         // New content in the color it is heading to: it goes on.
@@ -2183,6 +2224,7 @@ mod tests {
         );
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut to_style);
+        live.step(16.0, &mut frame, &mut to_style);
         live.step(100.0, &mut frame, &mut to_style);
         assert_eq!(
             live.pure_translation(&to_style),
@@ -2229,5 +2271,59 @@ mod tests {
         );
         live.move_frame(f0, f2, LayoutTransition::new(LayoutCurve::Linear, 200.0));
         assert_eq!(live.pure_translation(&from_style), None);
+    }
+
+    #[test]
+    fn a_stalled_first_frame_moves_a_layout_animation_start_up() {
+        let from = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let to = Bounds::new(
+            point(Points(100.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let (mut frame, mut style) = (from, Box::default());
+        let mut live = Live::default();
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        live.step(0.0, &mut frame, &mut style);
+        assert_eq!(frame, from);
+        // The UI thread was held 200 ms: it counts from about this frame
+        // (one 60 Hz frame along), not from the first step.
+        live.step(200.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 100.0 * (1000.0 / 60.0) / 200.0));
+        // Only the first frame: the next goes by the clock.
+        live.step(300.0, &mut frame, &mut style);
+        assert!(close(
+            frame.origin.x.0,
+            100.0 * (100.0 + 1000.0 / 60.0) / 200.0
+        ));
+        // A frame on time moves nothing.
+        let (mut frame, mut live) = (from, Live::default());
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        live.step(0.0, &mut frame, &mut style);
+        live.step(16.0, &mut frame, &mut style);
+        live.step(100.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 50.0));
+    }
+
+    #[test]
+    fn a_first_step_after_the_end_is_not_a_stall() {
+        let from = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let to = Bounds::new(
+            point(Points(100.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let (mut frame, mut style) = (from, Box::default());
+        let mut live = Live::default();
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 200.0));
+        live.step(0.0, &mut frame, &mut style);
+        // A hidden window's deadline: it ends on time.
+        let step = live.step(201.0, &mut frame, &mut style);
+        assert!(step.finished);
+        assert_eq!(frame, to);
     }
 }
