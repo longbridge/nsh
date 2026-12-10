@@ -473,7 +473,9 @@ mod tests {
         assert_eq!(app_dir_name(Some("..app")), "..app");
         assert_eq!(app_dir_name(None), "default");
         // An id that is no directory name cannot reach another directory.
-        for id in ["", ".", "..", "../etc", "a/b", r"a\b", "a\0b"] {
+        for id in [
+            "", ".", "..", "../etc", "a/b", r"a\b", "a\0b", "C:", "C:x", "a:stream",
+        ] {
             assert_eq!(app_dir_name(Some(id)), "default", "{id:?}");
         }
     }
