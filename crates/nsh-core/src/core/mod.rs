@@ -3686,17 +3686,21 @@ impl<M: TextEngine> Core<M> {
     /// Creates an instance of `template` rooted at `id`
     /// ([`Op::CreateTemplate`]): applies the ops it stands for as JS's
     /// own (a component may take them), each as if JS had sent it, so the
-    /// subtree is the one those ops make. Every op applies; the first
-    /// failure is returned.
+    /// subtree is the one those ops make. Every op applies up to a fatal
+    /// failure, which is returned; else the first failure is.
     fn create_template(
         &mut self,
         id: NodeId,
         template: &crate::Template,
     ) -> Result<(), ApplyError> {
-        let mut result = Ok(());
+        let mut result: Result<(), ApplyError> = Ok(());
         let fits = template.for_each_op(id, |op| {
+            // As with ops sent one by one, none applies past a fatal error.
+            if result.as_ref().is_err_and(ApplyError::is_fatal) {
+                return;
+            }
             if let Err(e) = self.apply_js(op)
-                && result.is_ok()
+                && (result.is_ok() || e.is_fatal())
             {
                 result = Err(e);
             }
