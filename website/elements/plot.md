@@ -1183,7 +1183,8 @@ look, and the layout puts them in place: each label is centered on its tick alon
 edges, the first and last move inward just as far as they need to stay within the plot's ends; beside the left and
 right edges, every label stays on its tick, so it reads as its grid line's, and where a label near an end would pass
 the plot's top or bottom edge, the plot's linear y scales start that far in from it (half the label's height for a tick
-at the end), so every label stays within the plot, on its grid line.
+at the end), so every label stays within the plot, on its grid line. The axis uses the same physical edge and
+inside or outside placement in left-to-right and right-to-left layouts.
 
 ```tsx
 import { Area, Grid, Line, Plot, PlotAxis } from "nsh/base/plot";
