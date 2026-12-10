@@ -5538,14 +5538,16 @@ opt-level = \"s\"
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`
     /// with the app's `libnsh.so` for each of `abis` (empty: each ABI of the
-    /// prebuilt runtime).
+    /// prebuilt runtime). `development`: built for a session that rebuilds it
+    /// on every change (`nsh run`), which is no release runner.
     pub(crate) fn android(
         &self,
         prebuilt: &Path,
         dev: bool,
+        development: bool,
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
-        self.android_runtime(prebuilt, dev, self.root.is_some(), abis)
+        self.android_runtime(prebuilt, dev, development, self.root.is_some(), abis)
     }
 
     /// The Android runtime `nsh test --target android` runs the app in: the
@@ -5553,7 +5555,7 @@ opt-level = \"s\"
     /// when the test session says so), for each of `abis` (empty: each ABI
     /// of the prebuilt runtime).
     pub(crate) fn test_android(&self, prebuilt: &Path, abis: &[String]) -> anyhow::Result<PathBuf> {
-        self.android_runtime(prebuilt, true, false, abis)
+        self.android_runtime(prebuilt, true, true, false, abis)
     }
 
     /// [`Self::android`]; `rust`: a Rust app's runner library, with no
@@ -5562,16 +5564,14 @@ opt-level = \"s\"
         &self,
         prebuilt: &Path,
         dev: bool,
+        development: bool,
         rust: bool,
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
-        let out = self.workspace.join(match (rust, dev) {
-            (true, true) => "android-rust-dev",
-            (true, false) => "android-rust-release",
-            (false, true) => "android-dev",
-            (false, false) => "android-release",
-        });
+        let out = self
+            .workspace
+            .join(android_runtime_dir(rust, dev, development));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
         for entry in fs::read_dir(prebuilt.join("lib"))? {
@@ -5612,7 +5612,10 @@ opt-level = \"s\"
                 // A release library is a runner like the desktop ones: fat
                 // LTO over one codegen unit. `release` alone has neither, and
                 // made an app's library far larger than its desktop runner.
-                profile: (!dev).then_some(RUNNER_PROFILE),
+                // A development session (`nsh run --target android`, which
+                // rebuilds this library on every change) links `release`
+                // alone: minutes of LTO per edit is not worth the size there.
+                profile: android_lib_profile(dev, development),
                 extra: features,
                 artifact: &artifact,
                 what: &match self.packages() {
@@ -6615,7 +6618,32 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with fat LTO over one codegen unit.
 const RUNNER_PROFILE: &str = "runner";
+/// The directory an Android runtime is written to: a Rust app's library
+/// (`rust`) has no development support, and a development session rebuilds
+/// it on every change, so it gets a directory of its own — `nsh run` and
+/// `nsh package` never invalidate each other's build.
+fn android_runtime_dir(rust: bool, dev: bool, development: bool) -> &'static str {
+    match (rust, dev, development) {
+        // A debug build (`dev`) and a development session's plain-release one
+        // never share a directory: alternating them would swap a debug library
+        // and a release one in place, rebuilding both each time.
+        (true, true, _) => "android-rust-dev",
+        (true, false, true) => "android-rust-run",
+        (true, false, false) => "android-rust-release",
+        // The prebuilt runtime's own library, with development support or not.
+        (false, true, _) => "android-dev",
+        (false, false, _) => "android-release",
+    }
+}
 
+/// The profile an Android runtime's library builds with. `nsh package` links
+/// a release runner (fat LTO over one codegen unit, minutes to link); a
+/// development session rebuilds it on every Rust change, so it builds as
+/// plain `release` (`--profile` none), as it did before the runner profile
+/// reached Android.
+fn android_lib_profile(dev: bool, development: bool) -> Option<&'static str> {
+    (!dev && !development).then_some(RUNNER_PROFILE)
+}
 /// The crates whose code runs on loads and one-off events, not every
 /// frame (highlighting a code block, drawing an SVG, decoding an image,
 /// checking a signature, a TLS handshake, parsing HTML, translating a
@@ -9987,7 +10015,40 @@ panic = \"abort\"
         assert!(!manifest.contains("[profile.release]"), "{manifest}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_development_session_links_the_android_library_without_the_runner_profile() {
+        // `nsh run --target android`: rebuilt on every Rust change.
+        assert_eq!(super::android_lib_profile(false, true), None);
+        assert_eq!(super::android_lib_profile(true, true), None);
+        // `nsh package`: the release runner, fat LTO over one codegen unit.
+        assert_eq!(
+            super::android_lib_profile(false, false),
+            Some(super::RUNNER_PROFILE)
+        );
+        // A development host's library (`nsh test`, a TSX app's dev session).
+        assert_eq!(super::android_lib_profile(true, false), None);
+    }
 
+    #[test]
+    fn a_development_session_writes_the_android_runtime_where_packaging_will_not() {
+        assert_eq!(
+            super::android_runtime_dir(true, false, true),
+            "android-rust-run"
+        );
+        assert_eq!(
+            super::android_runtime_dir(true, false, false),
+            "android-rust-release"
+        );
+        assert_eq!(
+            super::android_runtime_dir(true, true, true),
+            "android-rust-dev"
+        );
+        assert_eq!(super::android_runtime_dir(false, true, true), "android-dev");
+        assert_eq!(
+            super::android_runtime_dir(false, false, false),
+            "android-release"
+        );
+    }
     #[test]
     fn the_generated_code_calls_the_entry_of_the_crate() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-app-ws-{}", std::process::id()));
