@@ -847,8 +847,10 @@ impl Ctx {
                 apply_field_text(field, &color, spacing, locale);
             }
         }
-        // The pad changing hosts keeps the focus as far as JS can tell.
-        if input.rehosting.get() {
+        // The pad changing hosts, or the field moving into an overlay's
+        // panel with the focus ([`crate::popup::refocusing`]), keeps the
+        // focus as far as JS can tell.
+        if input.rehosting.get() || crate::popup::refocusing() {
             return;
         }
         if input.focused.replace(focused) == focused {

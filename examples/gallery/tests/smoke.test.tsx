@@ -33,3 +33,18 @@ test("a press outside the input takes the keys from it", async () => {
   await app.waitFor("text:/shortcut: 1/");
   expect(app.value("id:field")).toBe("a");
 });
+
+test("a popover a shortcut opens takes the keys in its focused input", async () => {
+  const app = await open("./fixtures/smoke-popover-search.tsx", { ...desktop, height: 400 });
+  await app.waitFor("id:composer");
+  for (const typed of ["g", "gg"]) {
+    await app.keyboard.press("mod+shift+m");
+    await app.waitFor("id:search");
+    await app.wait(300);
+    await app.keyboard.press("g");
+    await app.waitUntil(() => app.value("id:search") === typed);
+    expect(app.value("id:composer")).toBe("");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:search"));
+  }
+});
