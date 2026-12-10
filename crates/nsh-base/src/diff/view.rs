@@ -1,7 +1,9 @@
-//! The diff view's view: a vertical scroll view over a box of every row's
-//! height, which holds the sides (two side by side, or one) and over them
-//! the separators, the app's hunk actions, its annotations and its add
-//! control. A side is a gutter of line numbers (which select lines) beside
+//! The diff view's view: a vertical scroll view that fills the view, over a
+//! box of every row's height, which holds the sides (two side by side, or
+//! one) and over them the separators, the app's hunk actions, its
+//! annotations and its add control. The view is as tall as its rows when
+//! the app gives it no height, up to its `max-h-*`. A side is a gutter of
+//! line numbers (which select lines) beside
 //! a horizontal scroll view of the text (the split sides scroll together;
 //! with soft wrap nothing scrolls sideways). Rows are as tall as their
 //! wrapped lines and the annotations under them. Only the rows in view
@@ -82,6 +84,7 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         let dv = dv.clone();
         move || dv.rows_height()
     };
+    let spacer_dv = dv.clone();
     let rows = visible_rows(dv.clone());
     let split_dv = dv.clone();
     let unified_dv = dv.clone();
@@ -96,6 +99,15 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         .line_height(move || {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
+        // The one child in the flow gives the view the height of its rows
+        // (and the content inset around them) when the app gives it none,
+        // up to its `max-h-*`, as a multiline `Input` grows. The scroll
+        // fills the view, so any height the app gives (`h-*`, `flex-1`,
+        // stretching in a row) sizes it as before.
+        .child(view().w(px(0.0)).flex_shrink_0().h(move || {
+            let inset = super::controller::clamp_inset(props.content_inset.get());
+            Length::from(inset.top + spacer_dv.rows_height() + inset.bottom)
+        }))
         .child(
             scroll()
                 .element_ref(&dv.vscroll)
