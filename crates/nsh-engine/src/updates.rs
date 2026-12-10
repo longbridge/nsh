@@ -55,7 +55,8 @@ pub const TRYING: &str = "trying.nshpkg";
 const TRUST: &str = "trust";
 const PACKAGES: &str = "packages";
 /// Installed extensions, a directory each; and the extensions an app ships
-/// in its resources (`extensions/*.nshpkg`).
+/// among its assets (`assets/extensions/*.nshpkg`, beside
+/// `nsh-updater.json`, where `nsh package` puts them).
 pub const EXTENSIONS: &str = "extensions";
 const ASSETS: &str = "assets";
 
@@ -128,7 +129,7 @@ pub fn launch(shipped: Bundle, resources: &Path, support_dir: Option<&Path>) -> 
     };
     extensions_to_run(
         &mut launch.bundle,
-        Some(&resources.join(EXTENSIONS)),
+        Some(&resources.join(ASSETS).join(EXTENSIONS)),
         support_dir,
     );
     launch
@@ -512,7 +513,7 @@ impl Trial for PackageTrial {
 /// Chooses the extensions `bundle` runs beside its code
 /// (`docs/dev/extensions.md`): when its update configuration
 /// ([`Bundle::updater_config`]) declares `extensions`, first installs those
-/// it ships in `shipped` (`<resources>/extensions`, `*.nshpkg`) that are
+/// it ships in `shipped` (`<resources>/assets/extensions`, `*.nshpkg`) that are
 /// newer than the installed ones, then picks each installed extension's
 /// `next`, `trying` or `current` as [`launch`] picks the app's package, and
 /// sets [`Bundle::extensions`] and [`Bundle::unloaded_extensions`]. Those
@@ -1709,7 +1710,7 @@ mod tests {
         let dir = temp("ext-launch");
         let resources = dir.join("nsh");
         std::fs::create_dir_all(resources.join("assets")).unwrap();
-        std::fs::create_dir_all(resources.join(EXTENSIONS)).unwrap();
+        std::fs::create_dir_all(resources.join("assets").join(EXTENSIONS)).unwrap();
         let config = serde_json::json!({
             "id": ID, "version": "1.0.0", "github": "o/r", "build": 1,
             "packages": { "roots": [keys.root.public().to_base64()] },
@@ -1721,7 +1722,7 @@ mod tests {
         )
         .unwrap();
         put(
-            &resources.join(EXTENSIONS),
+            &resources.join("assets").join(EXTENSIONS),
             "tools.nshpkg",
             &ext_keys.extension(Ext::default()),
         );

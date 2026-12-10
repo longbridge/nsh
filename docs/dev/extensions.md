@@ -149,7 +149,7 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   `"extensions": { "source": "runtime" }`, from the app's code.
 - `downloadExtension(available)`: verified, written as `next.nshpkg`, used from the next start.
 - `installedExtensions()`: id, version, build, state (running, on trial, incompatible, failed).
-- An app may ship extensions in its resources (`extensions/*.nshpkg`), installed at its first start through the same
+- An app may ship extensions in its resources (`assets/extensions/*.nshpkg`), installed at its first start through the same
   checks, so an app release can carry an add-on without a download. `nsh package` ships each `.nshpkg` in the
   `extensions/` directory beside `nsh.json` as the asset `extensions/<file>` (beside `nsh-updater.json`), after
   checking it as the launcher will: signed under `extensions.roots`, `host` the app's id, `api` one the app offers
@@ -169,7 +169,10 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   (`ServerMessage::Bundle::extensions`, `nsh_dev::protocol::DevExtension`; hosts receive it in
   `DevEvent::Bundle::extensions`). An app change is a hot update as usual; an extension change (its built source
   differs) reloads the app with a whole bundle, not a hot update: QuickJS cannot unload a module and its `activate`
-  ran against the host's registries, so there is no in-place replacement of an extension's module.
+  ran against the host's registries, so there is no in-place replacement of an extension's module. A host that
+  asks before applying a build (`HostInfo::reload_prompt`, the desktop hosts) holds that reload for the developer.
+  Hosts hand the extensions to the engine as `LaunchedExtension::development` (source, no trial, files from the
+  dev server).
 - `nsh verify` (and `nsh publish`) print the extension field: `<id> (an extension of <host>, API <api>)`.
 
 ## Alternatives considered

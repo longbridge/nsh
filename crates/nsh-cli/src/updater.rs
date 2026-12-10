@@ -1007,7 +1007,11 @@ mod tests {
                 )),
             };
             let path = dir.join(SHIPPED_EXTENSIONS).join(name);
-            fs::write(&path, nsh_package::build(&contents, &release, &cert).unwrap()).unwrap();
+            fs::write(
+                &path,
+                nsh_package::build(&contents, &release, &cert).unwrap(),
+            )
+            .unwrap();
             path
         };
         let mut runtime = Config::default();
@@ -1026,8 +1030,12 @@ mod tests {
         let newer = write("newer.nshpkg", "com.example.app", (1, 5));
         assert!(shipped_extensions(&dir, &runtime).is_err());
         fs::remove_file(newer).unwrap();
-        runtime.extensions.as_mut().unwrap().roots =
-            vec![nsh_package::SecretKey::generate().unwrap().public().to_base64()];
+        runtime.extensions.as_mut().unwrap().roots = vec![
+            nsh_package::SecretKey::generate()
+                .unwrap()
+                .public()
+                .to_base64(),
+        ];
         assert!(shipped_extensions(&dir, &runtime).is_err());
         runtime.extensions = None;
         assert!(shipped_extensions(&dir, &runtime).is_err());

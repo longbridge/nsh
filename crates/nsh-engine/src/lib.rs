@@ -351,6 +351,32 @@ pub struct LaunchedExtension {
 }
 
 #[cfg(feature = "js-core")]
+impl LaunchedExtension {
+    /// An extension a development server sends with the app (`nsh run
+    /// --extension`): its module as source, its files served with the app's,
+    /// on no trial. `None` when `api` is not `MAJOR.MINOR`.
+    pub fn development(
+        id: impl Into<String>,
+        version: impl Into<String>,
+        build: u64,
+        api: &str,
+        source: String,
+        source_map: Option<String>,
+    ) -> Option<LaunchedExtension> {
+        Some(LaunchedExtension {
+            id: id.into(),
+            version: version.into(),
+            build,
+            api: api.parse().ok()?,
+            code: BundleCode::Source(source),
+            source_map: source_map.map(Arc::from),
+            assets: None,
+            trial: None,
+        })
+    }
+}
+
+#[cfg(feature = "js-core")]
 impl Default for BundleCode {
     fn default() -> Self {
         BundleCode::Source(String::new())

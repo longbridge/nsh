@@ -199,6 +199,7 @@ nsh run ../notes --extension .
 
 `nsh run` builds the extension with the app and serves both. A change to the app's code updates it in place. A
 change to the extension reloads the app, because a module cannot be unloaded and its `activate` has already run.
+A host that asks before it applies a new build, such as the Windows host, waits for you to accept the reload.
 The app must declare `"extensions"` in its `nsh.json`. `--extension` may be given more than once.
 
 ## Limits

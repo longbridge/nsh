@@ -176,7 +176,7 @@ if (available) await downloadExtension(available); // 下次启动时生效
 nsh run ../notes --extension .
 ```
 
-`nsh run` 会和应用一起构建并提供扩展。修改应用代码时原地热更新；修改扩展时应用会重新加载，因为模块无法卸载，而且 `activate` 已经运行过。应用必须在 `nsh.json` 里声明 `"extensions"`。`--extension` 可以写多次。
+`nsh run` 会和应用一起构建并提供扩展。修改应用代码时原地热更新；修改扩展时应用会重新加载，因为模块无法卸载，而且 `activate` 已经运行过。如果宿主在应用新构建前会先询问（比如 Windows 宿主），重新加载要等你确认。应用必须在 `nsh.json` 里声明 `"extensions"`。`--extension` 可以写多次。
 
 ## 限制
 

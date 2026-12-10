@@ -462,10 +462,6 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             window,
             application,
         } => {
-            // Extension packages (`nsh run --extension`) load once the engine takes them.
-            if !extensions.is_empty() {
-                log::warn!("this host does not run extension packages yet");
-            }
             hide_status(ui);
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
@@ -494,7 +490,8 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // taken the first time a session loads.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -1531,6 +1528,31 @@ fn truncate_at(text: &str, keep: usize) -> String {
     } else {
         format!("{head}\n… {more} more {unit}")
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }
 
 #[cfg(test)]

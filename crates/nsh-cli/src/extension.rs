@@ -30,13 +30,6 @@ pub(crate) struct HostArgs {
     pub(crate) app: Option<PathBuf>,
 }
 
-/// The module name of extension `id`'s code (`ext/<id>.js`): its entry in
-/// the host's chunk table, which `nsh/extensions` imports and its stack
-/// frames show.
-pub(crate) fn module_name(id: &str) -> String {
-    format!("ext/{id}.js")
-}
-
 /// The host and host API an extension is built for: the flags, else the
 /// host's `nsh.json` (`--app`): its id and `"extensions": { "api" }`.
 pub(crate) fn host_of(args: &HostArgs) -> anyhow::Result<Extension> {
@@ -124,14 +117,8 @@ pub(crate) fn compile(
     };
     options.extension = Some(id.to_owned());
     let bundle = nsh_bundler::bundle(&options)?;
-    let name = module_name(id);
-    let bytecode = nsh_js::compile_chunk_bytecode(
-        &bundle.code,
-        &[(name.as_str(), bundle.code.as_str())],
-        strip,
-        &crate::ui_sets(),
-    )?
-    .remove(0);
+    // Under its module name (`ext/<id>.js`), which its stack frames show.
+    let bytecode = nsh_js::compile_extension_bytecode(id, &bundle.code, strip, &crate::ui_sets())?;
     let assets = bundle
         .assets
         .iter()
@@ -183,7 +170,8 @@ pub(crate) struct DevBuilt {
 pub(crate) fn compile_dev(entry: &Path, api: ApiVersion) -> Result<DevBuilt, BuildError> {
     let config = crate::package::read_config(entry).map_err(BuildError::other)?;
     check_config(&config).map_err(BuildError::other)?;
-    let (_, id) = crate::package::release_name_and_id(entry, &config).map_err(BuildError::other)?;
+    // As `nsh run` names an app: a development build needs no id of its own.
+    let (_, id) = crate::package::name_and_id(entry, &config);
     let options = {
         let mut options = nsh_bundler::BundleOptions {
             entry: entry.to_path_buf(),
