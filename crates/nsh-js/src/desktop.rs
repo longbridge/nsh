@@ -865,6 +865,7 @@ fn decode_header_item(
         HeaderItemContent::Label(_) => None,
         _ => label_field,
     };
+    let badge = header_badge(cx, v)?;
     let menu_val = get(cx, v, c"menu");
     let menu = if nullish(menu_val) {
         free(cx, menu_val);
@@ -909,8 +910,29 @@ fn decode_header_item(
             press_id,
             menu,
         )
-        .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true)),
+        .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true))
+        .with_badge(badge),
     ))
+}
+
+/// Item `v`'s `badge`: a text (`""`: a dot), `null` / `undefined` none;
+/// anything else throws.
+fn header_badge(cx: *mut JsContext, v: JsValue) -> Result<Option<Arc<str>>, String> {
+    let badge = get(cx, v, c"badge");
+    if nullish(badge) {
+        return Ok(None);
+    }
+    // SAFETY: an inline tag check of a live value.
+    let text = if unsafe { qjs::JS_IsString(badge) } {
+        dom::string_arg(cx, badge)
+    } else {
+        None
+    };
+    free(cx, badge);
+    match text {
+        Some(text) => Ok(Some(text.into())),
+        None => Err("a header item's badge is a string (`\"\"`: a dot)".into()),
+    }
 }
 
 fn header_system_item(name: &str) -> Option<HeaderSystemItem> {
