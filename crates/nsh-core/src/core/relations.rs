@@ -269,6 +269,10 @@ impl<M: TextEngine> Core<M> {
         let parent = self.nodes[key as usize].parent;
         if parent == super::NO_KEY
             || !self.nodes[key as usize].is_overlay()
+            // An anchored hint is another element's.
+            || !self
+                .overlay(key)
+                .is_some_and(|s| matches!(s.config.anchor, crate::overlay::OverlayAnchor::None))
             // A `tooltip` prop names its element itself.
             || self
                 .overlay_state

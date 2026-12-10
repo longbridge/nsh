@@ -2073,7 +2073,10 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .find(|&c| {
                 self.nodes[c as usize].is_overlay()
-                    && self.overlay(c).is_some_and(|s| s.config.hint.is_some())
+                    && self.overlay(c).is_some_and(|s| {
+                        // An anchored hint is another element's.
+                        s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
+                    })
             })
     }
 
