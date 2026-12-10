@@ -117,6 +117,8 @@ extern crate self as nsh_core;
 /// from a gate of its own.
 #[doc(hidden)]
 pub use image::header as image_header;
+#[doc(hidden)]
+pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
@@ -161,9 +163,9 @@ pub use crate::{
         PayloadValue, PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode,
         ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp,
         ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
-        StatusBarStyle, SubmitBehavior, Tag, Template, TemplateContent, TemplateNode, TemplateProp,
-        TextDrop, TouchEvent, TouchPhase, TouchPoint, TransitionFallback, Viewability, WebElement,
-        WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent, dialog_default_button,
+        StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
+        TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
+        WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,

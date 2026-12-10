@@ -2089,14 +2089,10 @@ fn instantiate(cx: *mut JsContext, template: Rc<nsh_core::Template>) -> Result<J
     )?;
     let mut nodes = d.template_nodes.take();
     let mut root = UNDEFINED;
-    for (i, node) in template.nodes().iter().enumerate() {
-        let (text, tag) = match &node.content {
-            nsh_core::TemplateContent::Element { tag, .. } => (false, Some(*tag)),
-            nsh_core::TemplateContent::Text(_) => (true, None),
-        };
-        let obj = new_node(cx, id + 2 * i as NodeId, text, tag);
+    for (i, (parent, tag)) in template.nodes().enumerate() {
+        let obj = new_node(cx, id + 2 * i as NodeId, tag.is_none(), tag);
         let p = node_ptr(cx, obj);
-        match node.parent {
+        match parent {
             // SAFETY: live, distinct node data (the parent came first, the
             // node is new and detached); the parent takes the new object's
             // reference, as `insert_before` takes a dup.

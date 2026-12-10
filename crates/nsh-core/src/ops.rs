@@ -4441,6 +4441,10 @@ pub enum NativeProp {
 /// A static subtree decoded once and created whole by each
 /// [`Op::CreateTemplate`]: host elements with their props (styles
 /// included), and raw text, in document order (preorder), the root first.
+///
+/// Hidden, as [`Op::CreateTemplate`] and [`TemplateProp`] are: what the JS
+/// renderer sends the core, no API to build on.
+#[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct Template {
     nodes: Vec<TemplateNode>,
@@ -4448,17 +4452,16 @@ pub struct Template {
 
 /// One node of a [`Template`].
 #[derive(Debug)]
-#[non_exhaustive]
-pub struct TemplateNode {
+struct TemplateNode {
     /// The index of its parent in the template (`None`: the root).
-    pub parent: Option<u32>,
+    parent: Option<u32>,
     /// What it is.
-    pub content: TemplateContent,
+    content: TemplateContent,
 }
 
 /// What a [`TemplateNode`] is.
 #[derive(Debug)]
-pub enum TemplateContent {
+enum TemplateContent {
     /// A host element.
     Element {
         /// Its tag.
@@ -4470,8 +4473,8 @@ pub enum TemplateContent {
     Text(String),
 }
 
-/// A prop of a [`TemplateContent::Element`], as the op setting it carries
-/// it.
+/// A prop of a [`Template`]'s element, as the op setting it carries it.
+#[doc(hidden)]
 #[derive(Debug)]
 pub enum TemplateProp {
     /// Its `style`: the style and the declarations it was built from
@@ -4513,9 +4516,16 @@ impl Template {
         index
     }
 
-    /// The nodes, the root first.
-    pub fn nodes(&self) -> &[TemplateNode] {
-        &self.nodes
+    /// Each node's parent, by its index (`None`: the root), and its tag
+    /// (`None`: raw text), the root first.
+    pub fn nodes(&self) -> impl Iterator<Item = (Option<u32>, Option<Tag>)> + '_ {
+        self.nodes.iter().map(|node| {
+            let tag = match node.content {
+                TemplateContent::Element { tag, .. } => Some(tag),
+                TemplateContent::Text(_) => None,
+            };
+            (node.parent, tag)
+        })
     }
 
     /// How many nodes an instance creates.
@@ -4628,6 +4638,7 @@ pub enum Op {
     /// the `Create`, `CreateText`, `SetStyle`, `SetProp` and `Insert` ops
     /// it stands for would, in one op whose styles and props were decoded
     /// once for every instance.
+    #[doc(hidden)]
     CreateTemplate {
         /// The root's id; the others follow it.
         id: NodeId,
