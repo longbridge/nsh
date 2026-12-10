@@ -1812,7 +1812,7 @@ struct ReorderBatch {
 /// the runtime to render more items ([`Core::take_list_binds`]); the engine
 /// runs those and commits again within the same frame.
 pub struct Core<M: TextEngine> {
-    nodes: Slab<Node>,
+    nodes: measure::Nodes,
     /// Node id -> key + 1 (0 = none). Ids are dense, so this is a flat vec.
     slots: crate::id_table::IdTable<Key>,
     /// The extent reached by admitted ids. JS keeps issuing new ids after a page is freed.
@@ -2366,7 +2366,7 @@ impl<M: TextEngine> Core<M> {
         let mut slots = crate::id_table::IdTable::new();
         slots.insert(ROOT_ID as usize, root);
         Self {
-            nodes,
+            nodes: measure::Nodes::new(nodes),
             admitted_id_extent: slots.extent(),
             slots,
             layout,
@@ -2561,6 +2561,8 @@ impl<M: TextEngine> Core<M> {
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
         if self.header_heights != (normal, large) {
             self.header_heights = (normal, large);
+            // Whether a screen's header slot is a root view of its own.
+            self.nodes.invalidate_pages();
             self.needs_layout = true;
         }
     }
