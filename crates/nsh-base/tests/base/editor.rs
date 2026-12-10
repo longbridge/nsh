@@ -1097,13 +1097,61 @@ fn a_read_only_editor_moves_but_does_not_edit() {
         read_only: true,
         ..props("locked")
     });
-    app.type_text("id:editor", "x").unwrap();
+    // Its sink is a read-only input: nothing can be typed into it.
+    assert!(app.type_text("id:editor", "x").is_err());
+    keys(&mut app, &["tab"]);
     keys(&mut app, &["backspace", "enter", "tab", "mod+/", "right"]);
     see(&mut app, "Sel 0:1");
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(app.shows(&value("locked")));
     assert!(app.shows("Changes 0"));
     assert!(app.shows("locked"));
+}
+
+/// A read-only editor's caret sink is a read-only input, so a phone raises
+/// no soft keyboard for it (nsh#5492), and an editable one's stays
+/// editable; read-only, it is still a stop of Tab whose keys move the
+/// caret.
+#[test]
+fn a_read_only_editor_s_sink_is_a_read_only_input_that_takes_the_focus() {
+    for read_only in [true, false] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+                HarnessProps {
+                    read_only,
+                    ..props("locked")
+                }
+            }))
+        };
+        config.environment.os = Os::Ios;
+        config.environment.idiom = Idiom::Phone;
+        let mut app = Headless::start(config).expect("the engine starts");
+        let editable = Arc::new(Mutex::new(Vec::new()));
+        let into = editable.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Input { config, .. } = item
+                    && config.multiline
+                {
+                    into.lock().unwrap().push(config.editable);
+                }
+            }
+        });
+        app.wait_for("text:Changes 0").unwrap();
+        assert_eq!(
+            editable.lock().unwrap().last().copied(),
+            Some(!read_only),
+            "the sink is editable exactly when the editor is (read_only {read_only})"
+        );
+    }
+    let mut app = start(HarnessProps {
+        read_only: true,
+        ..props("locked")
+    });
+    keys(&mut app, &["tab", "right"]);
+    see(&mut app, "Sel 0:1");
+    assert!(app.shows(&value("locked")));
 }
 
 /// Scrolling far moves the rows already made to the lines it shows (their
