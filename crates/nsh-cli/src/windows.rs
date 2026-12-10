@@ -36,10 +36,21 @@ const ICON_ID: u16 = 1;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
 
 /// The id of the version resource: Explorer's Details tab, Task Manager's
 /// description and `(Get-Item app.exe).VersionInfo` read the first one.
 const VERSION_ID: u16 = 1;
+
+/// The id of the manifest resource (`CREATEPROCESS_MANIFEST_RESOURCE_ID`),
+/// the one the loader reads for the process.
+const MANIFEST_ID: u16 = 1;
+
+/// The manifest of a packaged runner: the Common-Controls 6.0 dependency
+/// and per-monitor v2 DPI awareness, which the runner asks for in code too
+/// (`SetProcessDpiAwarenessContext`), so the two agree. The development
+/// host links the same file (`crates/nsh-windows-host/windows.manifest`).
+const MANIFEST: &str = include_str!("windows.manifest");
 
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
@@ -193,6 +204,14 @@ pub(crate) fn package(
             config.build.unwrap_or(1),
         ),
     )];
+    // A manifest the app linked (a `build.rs` resource script) stays.
+    let has_manifest = fs::read(&exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .is_some_and(|types| types.contains(&RT_MANIFEST));
+    if !has_manifest {
+        embedded.push((RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec()));
+    }
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
@@ -896,7 +915,6 @@ fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Resul
 
 /// The resource types in the root resource directory of the PE image `bytes`,
 /// or `None` when it is not a PE image nsh can read.
-#[cfg_attr(windows, allow(dead_code))]
 fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -1022,6 +1040,15 @@ mod tests {
         );
         assert_eq!(resource_types(&pe_with_resources(&[])), Some(vec![]));
         assert_eq!(resource_types(b"not an executable"), None);
+    }
+
+    /// The runner's manifest asks for the themed common controls and the
+    /// DPI awareness the runner sets in code.
+    #[test]
+    fn the_manifest_asks_for_common_controls_and_per_monitor_dpi() {
+        assert!(MANIFEST.contains("Microsoft.Windows.Common-Controls"));
+        assert!(MANIFEST.contains("6.0.0.0"));
+        assert!(MANIFEST.contains(">PerMonitorV2</dpiAwareness>"));
     }
 
     /// A package cross-built on Linux or macOS is the update of Windows, not
