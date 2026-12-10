@@ -2424,4 +2424,59 @@ mod tests {
             assert_eq!(source(not), None, "{not}");
         }
     }
+
+    fn fn_body<'a>(src: &'a str, head: &str) -> &'a str {
+        let start = src.find(head).expect("function");
+        let end = start + src[start..].find("\n}\n").expect("end of function") + 3;
+        &src[start..end]
+    }
+
+    fn string_literals(body: &str) -> std::collections::BTreeSet<&str> {
+        body.split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .collect()
+    }
+
+    #[test]
+    fn packed_props_stay_in_step() {
+        use std::collections::BTreeSet;
+        let dom = include_str!("../../nsh-js/src/dom.rs");
+        let compiler = string_literals(fn_body(include_str!("jsx.rs"), "fn packable("));
+        let not_prop_names: BTreeSet<&str> = ["on", "style", "class"].into();
+        let runtime: BTreeSet<&str> = string_literals(fn_body(dom, "fn packs("))
+            .difference(&not_prop_names)
+            .copied()
+            .collect();
+        let set_prop = string_literals(fn_body(dom, "fn set_prop("));
+        let runtime_only: BTreeSet<&str> = [
+            "contentClass",
+            "contentStyle",
+            "headerLeftItems",
+            "headerRightItems",
+            "pan",
+            "pinch",
+            "pullValue",
+            "rotation",
+            "scrollValue",
+            "stickyHeaderOffset",
+            "uniforms",
+        ]
+        .into();
+        for name in &compiler {
+            assert!(
+                runtime.contains(name),
+                "packable denies {name}, packs does not"
+            );
+        }
+        let only_runtime: BTreeSet<&str> = runtime.difference(&compiler).copied().collect();
+        assert_eq!(only_runtime, runtime_only, "packs and packable disagree");
+        for name in set_prop.difference(&not_prop_names) {
+            assert!(
+                runtime.contains(name),
+                "set_prop handles {name}, packs packs it"
+            );
+        }
+    }
 }
