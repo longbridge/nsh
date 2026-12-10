@@ -1955,6 +1955,32 @@ Priorities for further implementation, with before/after measurements on the sam
 Track first-frame and settled RSS, PSS, USS, process-tree memory where appropriate, image-cache costs and page
 identity. Keep fresh storage and equal dimensions across comparisons; retain launch ranges and rendering failures.
 
+## Apple truncated text measurement
+
+`cargo test -p nsh-platform-macos --lib measure_truncated_texts -- --ignored --nocapture --test-threads=1`
+measures prepared texts at 101 varying widths, the median of five sets of 2,000 measures (debug,
+Apple Silicon, macOS 27.2.1, against `368061d77`):
+
+| Text | Before (µs) | After (µs) |
+|---|---:|---:|
+| 1-line Latin label, tail | 5.10 | 5.11 |
+| 1-line Latin label, head | 4.64 | 4.64 |
+| 300 words, 3 lines, tail | 13.82 | 13.18 |
+| 2-line CJK, weight 500 | 9.77 | 9.92 |
+| 2-line CJK, weight 450 | 9.78 | 16.95 |
+| 2-line CJK, weight 900 | — | 17.18 |
+
+The common path still skips making a truncated line: the token's font covers U+2026 and fits the set
+line's metrics. The last two cases need a height adjustment when the Latin ellipsis is taller than the
+CJK fallback. CoreText on this OS takes about 300 µs to create a fresh framesetter when resolving a
+variation-synthesized PingFang fallback (intermediate weights such as 450, and native weight 900);
+`truncated_line_growth` avoids that ~670 µs cost by reusing `Prepared`'s framesetter for the set line,
+reusing already-resolved run fonts in `line_slot` when no omitted source font elevates the line, reading
+line slots from a single `CTFrame`, and lazily boxing a one-entry `Option<Box<TruncationGrowthCache>>`
+(8 bytes inline on untruncated `Prepared`s) keyed by the resolved `CTFont` tuples on uniform-style texts. Standard weights preserve the native UI face at 14 pt medium. The counter's
+headless trace keeps the documented 56 ops, 50 mount items and 15 nodes (789 µs commit, 3,872 µs first
+frame in one run); it does not measure CoreText.
+
 ## Idle collections after text-only commits
 
 The engine's idle cycle collection (`collect_if_idle`) runs only after commits that made or detached nodes

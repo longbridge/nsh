@@ -238,6 +238,22 @@ Things that were found the hard way. Read the section of the area you change bef
 
 - **UIFont and CTFont are toll-free bridged**: the text engine gets system fonts with `UIFont::systemFontOfSize_weight` and uses them as
   CTFonts (verified by rendering). CoreText attributes must use CT keys (colors are CGColors), not UIKit's NSForegroundColor.
+- **Do not rewrite the system UI font's standard weights** (macOS and iOS): AppKit / UIKit already match
+  the nine CSS weight steps to the platform's UI faces. Copying their descriptor with a `wght` variation can
+  discard the calibrated CJK fallback metrics (14 pt medium Chinese text measured shorter on macOS 27).
+  Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
+  families need the OpenType coordinate. Use the face's selection through a generic family, not its private
+  family name, to distinguish the two.
+- **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
+  glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
+  truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
+  supply the token's metrics without a new line; a missing glyph or a run delegate needs the actual token.
+  When growth is computed, `truncated_line_growth` reuses `Prepared`'s framesetter for the set line and
+  already-resolved run fonts in `line_slot` (unless an unused source font still elevates the line), avoiding
+  fresh CoreText variation-fallback framesetters (~300 µs each on intermediate weights and weight 900).
+  Under a fixed `lineHeight`, if either the set or shown line's font ascent exceeds `MaximumLineHeight`
+  (yielding negative clamped descent in CoreText), `truncated_line_growth` reports zero growth
+  symmetrically rather than clamping one side alone or depending on a `+1 pt` frame-height margin.
 - **CoreText synthesizes no italic** (macOS too; verified on macOS 26 and the iOS 26 simulator): a family without an italic face (PingFang,
   Hiragino, a family shipped without its italic files) has no italic copy (`CTFontCreateCopyWithSymbolicTraits` returns
   NULL), and the fonts an italic face falls back to stay upright (CJK in SF's italic). A shear in a font's matrix leans

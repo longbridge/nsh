@@ -7,7 +7,9 @@
   its first strong character's, as CoreText resolves a natural direction), so the beginning of the text stays in view;
   such a right-to-left line's box starts left of the content box, and `onTextLayout` reports its negative `x`),
   `fontFamily` (system or imported fonts:
-  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself, `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight`,
+  `import Inter from "./Inter.ttf"` evaluates to the family name and registers the font before the first frame; a host can register the same files itself,
+  `NshView.registerFont` / `NshAppView.registerFont`, and the app names the family), `fontWeight` (on Apple,
+  the native UI faces selected for the nine standard weights keep their calibrated CJK fallback metrics; only intermediate weights and explicitly named variable faces receive an OpenType `wght` override),
   `fontStyle` (italic runs leave color emoji upright, in runs of their own: `AttributedText::push`, as WebKit does;
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
@@ -30,7 +32,13 @@
   On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
   `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
   larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
-  larger font there as on any line. A box too short for the text keeps such a line below the line above too.
+  larger font there as on any line (if either the set or shown line's font ascent exceeds `MaximumLineHeight`,
+  yielding negative clamped descent in CoreText, zero growth is reported symmetrically rather than clamping
+  one side alone or depending on a `+1 pt` frame-height margin). Even a uniform CJK run can be shorter than the ellipsis in its Latin UI
+  font. Measuring skips truncating only when both the rest of the text and the token's ascent, descent and
+  leading fit the line set in its place. The token is typeset only if needed (or if its metrics require a fallback
+  font or attachment delegate), and its construction is shared with final layout. A box too short for the text
+  keeps such a line below the line above too.
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
