@@ -6755,6 +6755,11 @@ impl<M: TextEngine> Core<M> {
     /// keep their sides, as in CSS; its start / end ones move with the
     /// direction, so it is styled again when it has some.
     fn flip_direction(&mut self, key: Key, rtl: bool) {
+        self.components
+            .executor
+            .watches
+            .borrow_mut()
+            .directions_dirty = true;
         let direction = if rtl {
             taffy::Direction::Rtl
         } else {
