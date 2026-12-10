@@ -30,8 +30,18 @@ use crate::sink_text::{sink_edit, utf16_to_byte};
 const SINK_LIMIT: usize = 256;
 
 /// How many reported texts an echo of the app's `value` is looked for in
-/// (`State::unechoed`).
-const UNECHOED_LIMIT: usize = 64;
+/// (`State::unechoed`). Each is kept as a hash, so the bound is large
+/// enough for a burst of input that comes before the app runs (a typed
+/// string in a test, a held key on a busy thread; #5319).
+const UNECHOED_LIMIT: usize = 4096;
+
+/// The key an unechoed report is kept under (`State::unechoed`).
+fn echo_key(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    (text.len(), h.finish())
+}
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -479,11 +489,8 @@ impl Ed {
             // A text reported before the last one, from an app that passes
             // `onChange` back: an older report, the newer ones on their way.
             // (An app that does not pass reports back sets its own texts.)
-            if let Some(i) = st
-                .unechoed
-                .iter()
-                .position(|t| st.echoes && t.as_ref() == value)
-            {
+            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
+            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
                 st.unechoed.drain(..=i);
                 return;
             }
@@ -1634,7 +1641,7 @@ impl Ed {
                 if st.unechoed.len() == UNECHOED_LIMIT {
                     st.unechoed.pop_front();
                 }
-                st.unechoed.push_back(last);
+                st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
             text

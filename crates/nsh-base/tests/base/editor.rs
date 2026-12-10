@@ -704,6 +704,65 @@ fn a_controlled_value_from_the_parent_replaces_the_text() {
     see(&mut app, "Api \"> from parent\\nsecond\"");
 }
 
+/// A parent that passes `onChange` back late: the reports wait in a queue
+/// until `echo` passes the oldest back as `value`, one per press.
+#[component]
+fn LaggingParent() -> impl IntoElement {
+    let value = signal(String::new());
+    let queue = signal(std::collections::VecDeque::<String>::new());
+    let last = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(value.get()))
+                    .on_change(move |text: &SharedString| {
+                        last.set(text.to_string());
+                        queue.update(|q| q.push_back(text.to_string()));
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(text(move || format!("Queued {}", queue.get().len())))
+        .child(
+            view()
+                .test_id("echo")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    let mut popped = None;
+                    queue.update(|q| popped = q.pop_front());
+                    if let Some(t) = popped {
+                        value.set(t);
+                    }
+                }),
+        )
+}
+
+/// More keystrokes than any small bound arrive before the parent passes
+/// the first of them back; the late echoes are not taken as new texts
+/// (#5319).
+#[test]
+fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    // The first echo makes the editor controlled.
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, "Queued 1");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    let long = "the quick brown fox jumps over the lazy dog, ".repeat(4);
+    app.type_text("id:editor", &long).unwrap();
+    let n = long.chars().count();
+    see(&mut app, &format!("Queued {n}"));
+    for _ in 0..n {
+        app.press("id:echo").unwrap();
+    }
+    see(&mut app, "Queued 0");
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value(&format!("x{long}!")));
+}
+
 #[test]
 fn a_search_finds_its_matches_and_replace_all_replaces_them() {
     let mut app = start(props("foo bar foo\nfoo"));

@@ -368,7 +368,9 @@ pub(crate) struct State {
     /// the app, so a busy app passes back a text the user has typed past.
     /// Such a `value` is an echo, not an edit (taking it would undo the
     /// newer keystrokes and type them again where the caret went).
-    pub(crate) unechoed: std::collections::VecDeque<nsh_core::element::SharedString>,
+    /// Kept as `(length, hash)` of each text, so a long burst costs no
+    /// copies of the document.
+    pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
     /// controlled): only then is a `value` in `unechoed` read as an echo.
     pub(crate) echoes: bool,
