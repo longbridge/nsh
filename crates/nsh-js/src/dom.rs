@@ -2059,7 +2059,7 @@ pub(crate) fn is_ancestor_of(cx: *mut JsContext, node: NodeId, of: NodeId) -> bo
 
 /// The own enumerable string keys of an object (none for other values),
 /// as QuickJS lists them; the table goes with this.
-struct OwnKeys {
+pub(crate) struct OwnKeys {
     cx: *mut JsContext,
     tab: *mut qjs::JSPropertyEnum,
     len: u32,
@@ -2068,7 +2068,7 @@ struct OwnKeys {
 impl OwnKeys {
     /// `Err` (an exception pending) when listing threw (a Proxy's
     /// `ownKeys`, or the descriptor reads the enumerable filter makes).
-    fn of(cx: *mut JsContext, obj: JsValue) -> Result<OwnKeys, JsValue> {
+    pub(crate) fn of(cx: *mut JsContext, obj: JsValue) -> Result<OwnKeys, JsValue> {
         let mut keys = OwnKeys {
             cx,
             tab: ptr::null_mut(),
@@ -2095,8 +2095,13 @@ impl OwnKeys {
         Ok(keys)
     }
 
+    /// How many keys there are.
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
     /// The keys' atoms (the table's), in the order listed.
-    fn atoms(&self) -> impl Iterator<Item = qjs::JSAtom> + '_ {
+    pub(crate) fn atoms(&self) -> impl Iterator<Item = qjs::JSAtom> + '_ {
         // SAFETY: the table has `len` entries.
         (0..self.len as usize).map(|i| unsafe { (*self.tab.add(i)).atom })
     }

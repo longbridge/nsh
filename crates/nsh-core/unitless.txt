@@ -457,6 +457,7 @@ element::js::JsIn::as_date ->                                         # time (a 
 element::js::JsIn::as_number ->                                       # a generic number (a JS value, a recorded slot)
 element::js::JsPrimitive::Date.0                                      # time (a JS Date's milliseconds since the epoch)
 element::js::JsPrimitive::Number.0                                    # a generic number (a JS value, a recorded slot)
+element::js::RowField::Number.0                                       # the app's data: numbers of any unit, which a component scales
 element::module::ConstantValue::Number.0                              # a generic number (a module constant's JS value)
 element::responder::PanGesture.vx                                     # a velocity, points per second
 element::responder::PanGesture.vy                                     # a velocity, points per second
