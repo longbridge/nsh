@@ -1299,6 +1299,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                 max: v.max.map(|n| n as f32),
                 now: v.now.map(|n| n as f32),
                 text: v.text.map(|t| std::sync::Arc::from(&*t)),
+                ..Default::default()
             })
         })
         .map(|root| match actions {

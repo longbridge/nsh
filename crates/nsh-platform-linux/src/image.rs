@@ -1006,12 +1006,26 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `view`'s frame changed: an image now shown larger than it was decoded
-/// loads the larger size, showing the smaller one meanwhile.
+/// The size `view` is to show its image at: the frame a running layout
+/// animation heads to, not the in-between one it shows (a load that ends
+/// mid-move would be sized for it and swapped again a bucket later), else
+/// its frame. None while it animates out: it is gone when it ends.
+fn target_size(view: &NshView) -> Option<Size<Points>> {
+    if crate::transition::animating_out(view) {
+        return None;
+    }
+    Some(crate::transition::frame_target(view).map_or(view.state().frame.size, |b| b.size))
+}
+
+/// `view`'s frame changed, or the move it animated ended: an image now
+/// shown larger than it was decoded loads the larger size, showing the
+/// smaller one meanwhile.
 pub(crate) fn resized(surface: &Surface, view: &NshView) {
+    let Some(frame) = target_size(view) else {
+        return;
+    };
     let (generation, source, want) = {
         let s = view.state();
-        let frame = s.frame.size;
         let Some(image) = s.image.as_ref() else {
             return;
         };
@@ -1568,6 +1582,86 @@ mod tests {
             "failed placeholder load must clear placeholder_load"
         );
         assert!(img.placeholder.is_none());
+    }
+
+    /// An image on its way to a larger frame is sized for the frame it is
+    /// heading to, checks again once when the move lands, and is not sized
+    /// at all while it animates out.
+    #[test]
+    fn an_image_is_sized_for_where_its_move_ends() {
+        use nsh_core::{
+            LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, ROOT_ID, ViewKind,
+        };
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let small = crate::gtk_test::frame(0.0, 0.0, 32.0, 32.0);
+            let large = crate::gtk_test::frame(0.0, 0.0, 128.0, 128.0);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Image,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: small,
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, 2);
+            assert_eq!(target_size(&view), Some(small.size));
+
+            let linear = LayoutTransition::new(LayoutCurve::Linear, 200.0);
+            let animation = LayoutAnimation {
+                update: Some(linear),
+                delete: Some(linear),
+                ..Default::default()
+            };
+            view.state_mut().frame = large;
+            crate::transition::frame_changed(&surface, &view, small, Some(&animation));
+            assert_eq!(view.state().frame, small, "the old frame shows at first");
+            assert_eq!(
+                target_size(&view),
+                Some(large.size),
+                "it is sized for the target"
+            );
+
+            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(
+                !crate::transition::step_for_test(&view, 100.0),
+                "still on its way"
+            );
+            assert!(view.state().frame.size.width.0 < large.size.width.0);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                crate::transition::step_for_test(&view, 1000.0),
+                "the move landed"
+            );
+            assert_eq!(view.state().frame, large);
+            assert_eq!(target_size(&view), Some(large.size));
+            assert!(
+                !crate::transition::step_for_test(&view, 1100.0),
+                "it lands once"
+            );
+
+            assert!(crate::transition::removing(
+                &surface,
+                &view,
+                Some(&animation)
+            ));
+            assert_eq!(
+                target_size(&view),
+                None,
+                "a view animating out is not sized"
+            );
+        });
     }
 
     #[test]

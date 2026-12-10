@@ -168,7 +168,7 @@ fn selectors_find_one_view_and_steps_act_on_it() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -806,6 +806,17 @@ fn view_styles_read_background_and_opacity() {
 }
 
 #[test]
+fn view_styles_read_corner_radii_and_borders() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ViewStyleBorders.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
 fn layout_and_accessibility_read_what_is_on_screen() {
     let file = todo().parent().unwrap().join("queries/Layout.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
@@ -877,5 +888,21 @@ fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
         .unwrap()
         .join("queries/ReparentInButton.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/DataTableRows.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
 }

@@ -68,6 +68,10 @@ pub(crate) fn runner_registry() -> Registry {
 /// How long a test or a hook may take unless it says (Jest's `timeout`).
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The longest a wait step may last: ten years. A longer one is no wait a
+/// test means, and the platforms differ in how far off a clock can be set.
+const LONGEST_WAIT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
 /// A `describe` block, or the file: its tests and blocks in order, and the
 /// hooks that run around them.
 #[derive(Default)]
@@ -1421,7 +1425,8 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
 }
 
 /// The style of a view as the app set it (`app.viewStyle`). Colors are
-/// `#rrggbbaa`. The values are those the app set last: while an animation
+/// `#rrggbbaa`; the corner radii and borders are listed only when the view
+/// has some. The values are those the app set last: while an animation
 /// runs, its end value. A background the platform draws itself (a native
 /// control's) is not here; check it with a screenshot.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1434,6 +1439,18 @@ pub struct ViewStyle {
     pub opacity: f64,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f64,
+    /// The radius of each corner in points: top left, top right, bottom
+    /// right, bottom left. Absent when every corner is square.
+    #[prop(skip_none)]
+    pub corner_radii: Option<Vec<f64>>,
+    /// The width of each border in points: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_widths: Option<Vec<f64>>,
+    /// The color of each border, `#rrggbbaa`: top, right, bottom, left.
+    /// Absent without a border.
+    #[prop(skip_none)]
+    pub border_colors: Option<Vec<String>>,
 }
 
 impl From<crate::screen::ViewStyle> for ViewStyle {
@@ -1442,8 +1459,20 @@ impl From<crate::screen::ViewStyle> for ViewStyle {
             background_color: style.background_color.map(|c| format!("#{c:08x}")),
             opacity: f64::from(style.opacity),
             effective_opacity: f64::from(style.effective_opacity),
+            corner_radii: points(style.corner_radii),
+            border_widths: points(style.border_widths),
+            border_colors: points(style.border_widths)
+                .map(|_| style.border_colors.map(|c| format!("#{c:08x}")).to_vec()),
         }
     }
+}
+
+/// `values` in points, `None` when all are zero.
+fn points(values: [nsh_core::Points; 4]) -> Option<Vec<f64>> {
+    values
+        .iter()
+        .any(|v| v.0 > 0.0)
+        .then(|| values.iter().map(|v| f64::from(v.0)).collect())
 }
 
 /// Where layout placed a view (`app.layout`), in the root's points.
@@ -1556,11 +1585,19 @@ pub enum WaitState {
 }
 
 impl WaitOptions {
-    fn timeout(&self) -> Duration {
-        self.timeout.map_or(crate::headless::WAIT, |ms| {
-            Duration::from_secs_f64(ms.max(0.0) / 1000.0)
-        })
+    fn timeout(&self) -> Result<Duration, JsError> {
+        self.timeout.map_or(Ok(crate::headless::WAIT), wait_time)
     }
+}
+
+/// How long a wait lasts when a test gives `ms` milliseconds: a negative
+/// number is no time, and one longer than [`LONGEST_WAIT`] (`Infinity`)
+/// rejects, as it would panic or never end where the wait sets a deadline.
+fn wait_time(ms: f64) -> Result<Duration, JsError> {
+    Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
+        .ok()
+        .filter(|time| *time <= LONGEST_WAIT)
+        .ok_or_else(|| JsError::Range(format!("a time is milliseconds, not {ms}")))
 }
 
 impl From<&nsh_core::AlertDialogRequest> for Dialog {
@@ -2527,7 +2564,7 @@ impl App {
     /// manual clock, moves it by `ms` (`clock.runFor`); on a paused one
     /// (`clock.pause()`) it waits in real time only.
     pub async fn wait(this: Instance<Self>, ms: f64) -> Result<(), JsError> {
-        let time = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        let time = wait_time(ms)?;
         step(&this, move |app| app.wait(time)).await
     }
 
@@ -2544,7 +2581,7 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
-        let timeout = options.timeout();
+        let timeout = options.timeout()?;
         match options.state.unwrap_or_default() {
             WaitState::Shown => {
                 step(&this, move |app| app.wait_for_within(&selector, timeout)).await
@@ -2566,7 +2603,7 @@ impl App {
         condition: Callback<(), bool>,
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
-        let timeout = options.unwrap_or_default().timeout();
+        let timeout = options.unwrap_or_default().timeout()?;
         let deadline = std::time::Instant::now() + timeout;
         let app = this.with(|a| a.steps.app.clone());
         let server = this.with(|a| a.steps.server.clone());

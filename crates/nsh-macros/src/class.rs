@@ -304,7 +304,7 @@ fn member_def(f: &ImplItemFn, class: &str) -> syn::Result<TokenStream2> {
     let ident = &f.sig.ident;
     let rust_name = ident.to_string();
     let js = match kind {
-        Kind::Setter { .. } => camel(rust_name.trim_start_matches("set_")),
+        Kind::Setter { .. } => camel(rust_name.strip_prefix("set_").unwrap_or(&rust_name)),
         _ => camel(&rust_name),
     };
     let what = match kind {

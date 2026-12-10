@@ -400,6 +400,10 @@ struct View {
     opacity: Option<f32>,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
+    /// Its border widths (top, right, bottom, left).
+    border_widths: [Points; 4],
+    /// Its border colors, `0xRRGGBBAA` (top, right, bottom, left).
+    border_colors: [u32; 4],
     /// A span of a text that takes presses (a nested `<Text onPress>`):
     /// not a view of its own, its parent is the text view showing it, or
     /// the span around it.
@@ -433,6 +437,13 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f32,
+    /// The radii of its corners: top left, top right, bottom right,
+    /// bottom left.
+    pub corner_radii: [Points; 4],
+    /// Its border widths: top, right, bottom, left.
+    pub border_widths: [Points; 4],
+    /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
+    pub border_colors: [u32; 4],
 }
 
 /// Where layout placed the view [`Screen::layout`] names, in the root's
@@ -805,6 +816,8 @@ impl Screen {
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
+                view.border_widths = style.borders.widths.to_array();
+                view.border_colors = style.borders.colors.map(|c| c.0);
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 if let Some(scroll) = self.scroll_mut(*id) {
@@ -1217,8 +1230,9 @@ impl Screen {
     }
 
     /// The style of the view `selector` names: its `backgroundColor` (when
-    /// not transparent), its own `opacity`, and the opacity it shows with
-    /// (its own times every view's around it). The values are those the
+    /// not transparent), its own `opacity`, the opacity it shows with
+    /// (its own times every view's around it), the radii of its corners and
+    /// its border widths and colors. The values are those the
     /// app set last, an animation's end value while it runs. `None` when no
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
@@ -1241,6 +1255,9 @@ impl Screen {
             background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
+            corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
+            border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
+            border_colors: view.map_or([0; 4], |v| v.border_colors),
         }))
     }
 
@@ -1533,8 +1550,8 @@ impl Screen {
     /// scroll, the window), transforms aside. A scroll view the user can
     /// scroll shows all of its content: it scrolls into view. The views a
     /// platform places show where it puts them: modals over the window,
-    /// screens in their stack, header items and input accessories
-    /// anywhere.
+    /// screens in their stack, header items, input accessories and
+    /// overlays shown beyond their window anywhere.
     fn shown(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
         let window = self.viewport.map_or(Clip::All, |size| {
@@ -1568,6 +1585,11 @@ impl Screen {
                     Clip::Within(Bounds::new(Point::default(), *size))
                 });
                 (Point::default(), clip)
+            } else if view.beyond_root {
+                // Shown in a popup window of its own past its window's
+                // edges (a desktop's menu or tooltip): wherever the core
+                // placed it, as the agent reaches it there.
+                (origin, Clip::All)
             } else {
                 (origin, clip)
             };
@@ -3102,7 +3124,9 @@ impl Screen {
             if cur != id && self.nodes.get(&cur).is_some_and(|v| v.accessibility_hidden) {
                 continue;
             }
-            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref()) {
+            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref())
+                && !text.trim().is_empty()
+            {
                 texts.push(text.trim());
             }
             if let Some(children) = self.children.get(&cur) {
@@ -4896,6 +4920,63 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_shown_beyond_its_window_is_on_screen_past_its_edges() {
+        // A tooltip of a view at the window's top edge, which a desktop
+        // shows above it in a popup window of its own (#5274).
+        let mut screen = Screen::default();
+        screen.set_viewport(Size::new(Points(300.0), Points(200.0)));
+        let beyond = |id, beyond_root| {
+            let mut props = nsh_core::ViewProps {
+                test_id: Some("tip".into()),
+                ..Default::default()
+            };
+            props.beyond_root = beyond_root;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::Text),
+            create(6, ViewKind::Scroll),
+            create(8, ViewKind::Text),
+            create(10, ViewKind::Text),
+            text(4, "Copy the id"),
+            text(8, "row"),
+            text(10, "Inside"),
+            frame(2, 3.0, -25.0, 90.0, 25.0),
+            frame(4, 8.0, 4.0, 74.0, 17.0),
+            // A locked scroll view in it still clips its content.
+            frame(6, 0.0, 0.0, 90.0, 25.0),
+            frame(8, 0.0, 40.0, 50.0, 17.0),
+            frame(10, 0.0, 0.0, 50.0, 17.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(6, 8),
+            insert(1, 10),
+            MountItem::ScrollBehavior {
+                id: 6,
+                behavior: Box::new(nsh_core::ScrollBehavior {
+                    enabled: false,
+                    ..Default::default()
+                }),
+            },
+        ]));
+        // Kept to its window, it is not on screen.
+        assert_eq!(screen.texts(), ["Inside"]);
+        assert_eq!(screen.layout("id:tip"), Ok(None));
+        screen.apply(&batch(vec![beyond(2, true)]));
+        assert_eq!(screen.texts(), ["Copy the id", "Inside"]);
+        let layout = screen.layout("id:tip").unwrap().expect("on screen");
+        assert_eq!(layout.bounds.origin.y, Points(-25.0));
+        assert!(!layout.hidden);
+        screen.apply(&batch(vec![beyond(2, false)]));
+        assert_eq!(screen.texts(), ["Inside"]);
+    }
+
+    #[test]
     fn visible_bounds_stop_at_the_views_around_that_clip() {
         let mut screen = Screen::default();
         screen.apply(&batch(vec![
@@ -5125,6 +5206,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(by_role.name, "Shown");
+    }
+
+    #[test]
+    fn a_name_joins_the_texts_in_a_view_without_the_empty_ones() {
+        let text = |id, value: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: value.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::Text),
+            create(4, ViewKind::Text),
+            create(5, ViewKind::Text),
+            frame(2, 0.0, 0.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 3),
+            insert(2, 4),
+            insert(2, 5),
+            MountItem::ViewProps {
+                id: 2,
+                props: Box::new({
+                    let mut p = nsh_core::ViewProps::default();
+                    p.accessibility.role = AccessibilityRole::Button;
+                    p
+                }),
+            },
+            text(3, "Save"),
+            text(4, "  "),
+            text(5, "now"),
+        ]));
+        assert_eq!(screen.id("role:button[Save now]").unwrap(), 2);
     }
 
     #[test]

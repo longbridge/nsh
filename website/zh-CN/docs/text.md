@@ -170,6 +170,8 @@ text("Made with ")
 复制结果在它的位置放上这段文字（例如行内公式的 `$x^2$`）。行内元素里的文字沿用外围文字的颜色（如同 CSS 的
 `color` 会传到行内块），自己设置了颜色时除外（上面的 `LIVE` 标签即是）；字体和行高仍是它自己的。
 
+行内元素在文本内容区的宽度内布局，与 CSS 布局 `inline-block` 的方式一致：百分比宽度（`width: "100%"`）按这个宽度计算，比它宽的内容会换行（例如装着一段长句的卡片），比它窄的元素保持自身尺寸。文本宽度变化时，其中的行内元素会按新宽度重新布局。
+
 样式键 `verticalAlign` 决定行内元素在所在行中的位置，与 CSS 的 `vertical-align` 摆放图片的方式一致：`"baseline"`（默认）让元素底边落在基线上，`"text-top"` 和 `"text-bottom"` 让元素顶边或底边对齐文本字体的顶部或底部，`"middle"` 让元素中心位于基线上方半个 x 高度处。元素超出字体的部分会撑高所在行，设置了固定 `lineHeight` 时也是如此。段首图标若要像 Android 的 `ImageSpan` 那样与文字底部对齐，使用 `"text-bottom"`。对应的类是 `align-baseline`、`align-text-top`、`align-text-bottom` 和 `align-middle`；Rust 中是同名的 `.align_text_bottom()` 等方法。
 
 ```tsx
