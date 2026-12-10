@@ -38002,6 +38002,22 @@ mod rust_windows {
             )
     }
 
+    /// A dialog whose first control sits in a disabled view, before an
+    /// enabled one.
+    #[component]
+    fn DisabledGroupFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(
+                    view()
+                        .disabled(true)
+                        .child(view().on_press(|| {}).child(text("off")))
+                        .child(input()),
+                )
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
     /// A dialog whose only control is after a hidden overlay of its own
     /// holding another.
     #[component]
@@ -38048,6 +38064,20 @@ mod rust_windows {
             let ok = text_parent(&batch, "ok").expect("the ok button");
             assert_eq!(focus_commands(&batch), [ok], "{os:?}");
         }
+    }
+
+    #[test]
+    fn a_dialog_passes_over_the_controls_of_a_disabled_view() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&Root::of::<DisabledGroupFocusDialog>());
+        let batch = c.commit().unwrap();
+        let ok = text_parent(&batch, "ok").expect("the ok button");
+        assert_eq!(focus_commands(&batch), [ok]);
     }
 
     #[test]

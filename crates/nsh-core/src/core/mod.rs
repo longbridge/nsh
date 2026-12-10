@@ -10636,21 +10636,22 @@ impl<M: TextEngine> Core<M> {
 
     /// The first view under modal `key` (depth first) the keyboard focus
     /// can go to: an enabled input, or an enabled view that takes presses
-    /// or is `focusable`. Not in a hidden subtree, another modal or an
-    /// overlay shown elsewhere (or not at all). An overlay shown in this
-    /// modal's own root view counts where the app put it, as in the Tab
-    /// order: a dialog may draw its panel in one.
+    /// or is `focusable`, with no disabled view around it. Not in a hidden
+    /// subtree, another modal or an overlay shown elsewhere (or not at
+    /// all). An overlay shown in this modal's own root view counts where
+    /// the app put it, as in the Tab order: a dialog may draw its panel in
+    /// one.
     /// `Err` when an input under it focuses itself (`autoFocus`).
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
         let host = self.nodes[key as usize].id;
         let mut found = None;
-        let mut stack: Vec<Key> = self.nodes[key as usize]
+        let mut stack: Vec<(Key, bool)> = self.nodes[key as usize]
             .children
             .iter()
             .rev()
-            .copied()
+            .map(|&c| (c, false))
             .collect();
-        while let Some(k) = stack.pop() {
+        while let Some((k, ancestor_disabled)) = stack.pop() {
             let node = &self.nodes[k as usize];
             let shown_elsewhere =
                 node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host != Some(host));
@@ -10660,7 +10661,7 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let disabled = ancestor_disabled || node.states & crate::tailwind::state::DISABLED != 0;
             let focusable = node.props.as_ref().and_then(|p| p.focusable);
             if let Some(input) = node.input.as_ref() {
                 if input.config.auto_focus {
@@ -10676,7 +10677,7 @@ impl<M: TextEngine> Core<M> {
             {
                 found = Some(node.id);
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children.iter().rev().map(|&c| (c, disabled)));
         }
         Ok(found)
     }
