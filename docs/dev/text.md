@@ -70,12 +70,14 @@
   with the same text share for the rest of the commit (`SharedPrepared` in `MeasureCache`, keyed by the block's
   layout hash and checked against the text: equal, or equal but for colors when the engine draws them from the text).
   The states go when the commit is laid out, as each block's own went before, so no typesetting outlives a commit
-  but during a live resize. An engine whose preparation is safe on any thread says so
-  (`TextEngine::prepares_concurrently`) and implements `prepare_many` with `nsh_core::prepare_on_threads`, which
-  splits a batch over threads scoped to the call (the calling one among them, at least `PREPARE_CHUNK` texts each).
+  but during a live resize. An engine whose preparation is safe on any thread says on how many
+  (`TextEngine::max_prepare_threads`, 1 by default), and the core's `prepare_on_threads` splits a batch over threads
+  scoped to the call (the calling one among them, at least `PREPARE_CHUNK` texts each). More than 1 is the engine's
+  promise that it is `Sync` and its `Prepared` is `Send`: the trait asks for neither, as most engines are not, so an
+  engine that overrides it asserts both there.
   Before `Core::layout_cells` lays out the cells that changed, `prepare_cold_cells` gathers their texts never
   measured (no state, no measurement, not estimated), dedupes them and, at `COLD_BATCH_MIN` distinct texts or more,
-  prepares them in one call: each cell is a layout root of its own and preparing reads only its text, so Taffy still
+  prepares them in one batch: each cell is a layout root of its own and preparing reads only its text, so Taffy still
   lays the cells out on the engine thread and only the shaping moves. The macOS CoreText engine opts in (its font
   and paragraph-style caches are behind locks; up to four threads); the other engines prepare one text at a time as
   layout first needs it.

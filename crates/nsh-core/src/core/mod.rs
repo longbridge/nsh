@@ -1660,10 +1660,10 @@ fn take_queued_binds(binds: &mut Vec<ListBind>, list: NodeId) -> Vec<u32> {
 pub const MAX_TREE_DEPTH: usize = 1024;
 
 /// The fewest never measured texts of list cells laid out together that
-/// [`Core::prepare_cold_cells`] prepares in one call to an engine that
-/// prepares on several threads: two of [`crate::text::PREPARE_CHUNK`]'s
-/// runs, so at least one other thread takes part.
-const COLD_BATCH_MIN: usize = 2 * crate::text::PREPARE_CHUNK;
+/// [`Core::prepare_cold_cells`] prepares in one batch, on several threads.
+/// With CoreText a batch of 16 takes as long as one text after another,
+/// and one of 40 takes less (`docs/dev/performance.md`).
+const COLD_BATCH_MIN: usize = 32;
 
 /// The work a [`Core`] did since it was created ([`Core::work_counts`]):
 /// counts that depend on the app and its input alone, not on the machine's
@@ -13675,9 +13675,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Prepares the texts of the `cells` about to be laid out
-    /// (`layout_cells`) that were never measured, in one call to the
-    /// engine, when it prepares texts on several threads
-    /// ([`TextEngine::prepares_concurrently`]): a list's first page, or a
+    /// (`layout_cells`) that were never measured, in one batch, when the engine prepares texts on several threads
+    /// ([`TextEngine::max_prepare_threads`]): a list's first page, or a
     /// fast scroll binding many rows, shapes its labels at once instead of
     /// one by one as Taffy first measures each.
     ///
@@ -13689,7 +13688,7 @@ impl<M: TextEngine> Core<M> {
     /// texts are left to layout, as an engine preparing one at a time
     /// always leaves them: a thread would cost more than it saves.
     fn prepare_cold_cells(&mut self, cells: &[Key], resized: bool) {
-        if !self.text_engine.prepares_concurrently() || self.measure_cache.resizing.is_some() {
+        if self.text_engine.max_prepare_threads() <= 1 || self.measure_cache.resizing.is_some() {
             return;
         }
         let mut found: Vec<LayoutId> = Vec::new();
@@ -13787,15 +13786,11 @@ impl<M: TextEngine> Core<M> {
                 crate::text::PrepareRequest::new(text, alignments, options)
             })
             .collect();
-        let prepared = self.text_engine.prepare_many(&requests);
+        let started = self.measure_cache.timing.then(crate::time::Instant::now);
+        let prepared = crate::text::prepare_on_threads(&self.text_engine, &requests);
         drop(requests);
-        if prepared.len() != texts.len() {
-            log::error!(
-                "text engine prepared {} of {} texts; the rest are prepared as layout needs them",
-                prepared.len(),
-                texts.len()
-            );
-            return;
+        if let Some(started) = started {
+            self.measure_cache.typeset += started.elapsed();
         }
         self.measure_cache.prepares += prepared.len() as u64;
         let prepared: Vec<Rc<M::Prepared>> = prepared

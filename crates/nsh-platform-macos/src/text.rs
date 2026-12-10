@@ -69,8 +69,8 @@ type FontKey = (
 /// `fontSize` would otherwise grow it without limit, and clearing it when
 /// full would make the fonts every other text uses again.
 ///
-/// Behind a lock: the threads [`CoreTextEngine::prepare_many`] prepares
-/// on share it. Uncontended but for those, and held for one lookup (or
+/// Behind a lock: the threads the core prepares texts on
+/// ([`TextEngine::max_prepare_threads`]) share it. Uncontended but for those, and held for one lookup (or
 /// the making of one font, which the other threads would make too).
 #[derive(Default)]
 struct FontCache {
@@ -414,7 +414,7 @@ struct Measured {
 unsafe impl Send for Measured {}
 
 // SAFETY: a text's typesetting state moves once, from the thread that
-// prepared it (`CoreTextEngine::prepare_many`) to the engine thread, and
+// prepared it (`TextEngine::max_prepare_threads`) to the engine thread, and
 // is used from one thread at a time after that, as before. Its string is
 // no longer changed once prepared, its framesetter is only used under its
 // `typesetting` lock, and CoreText and CoreFoundation objects may be used
@@ -525,17 +525,17 @@ unsafe impl Sync for CoreTextLayout {}
 pub struct CoreTextEngine {
     fonts: FontCache,
     paragraphs: ParagraphStyles,
-    /// How many threads [`TextEngine::prepare_many`] prepares on: the
-    /// cores the process may use, up to [`PREPARE_THREADS`].
+    /// [`TextEngine::max_prepare_threads`]: the cores the process may use,
+    /// up to [`PREPARE_THREADS`].
     threads: OnceLock<usize>,
 }
 
 // SAFETY: its caches are behind locks, and what they hold (fonts,
 // paragraph styles) are immutable CoreText objects, which CoreText allows
-// any thread to use: the threads `prepare_many` prepares on share them.
+// any thread to use: the threads the core prepares texts on share them.
 unsafe impl Sync for CoreTextEngine {}
 
-/// The most threads [`CoreTextEngine::prepare_many`] prepares on: past a
+/// The most threads the core prepares texts on with CoreText: past a
 /// few the lock on the font cache and CoreText's own locks take back what
 /// another thread gives.
 const PREPARE_THREADS: usize = 4;
@@ -1405,16 +1405,14 @@ impl TextEngine for CoreTextEngine {
 
     /// CoreText typesets on any thread: making a text's attributed string
     /// and framesetter (which shapes it) reads nothing but the text, the
-    /// fonts and the paragraph styles, both behind locks. The threads are
-    /// scoped to the call ([`nsh_core::prepare_on_threads`]), so what
-    /// AppKit autoreleases on them (a font made there) is drained as each
-    /// exits.
-    fn prepares_concurrently(&self) -> bool {
-        self.threads() > 1
-    }
-
-    fn prepare_many(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
-        nsh_core::prepare_on_threads(self, texts, self.threads())
+    /// fonts and the paragraph styles, both behind locks. The core's
+    /// threads end with the batch they prepare, so what AppKit autoreleases
+    /// on them (a font made there) is drained as each exits.
+    fn max_prepare_threads(&self) -> usize {
+        // What returning more than 1 promises.
+        const fn promised<E: Sync, P: Send>() {}
+        const { promised::<CoreTextEngine, Prepared>() };
+        self.threads()
     }
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
@@ -4032,16 +4030,19 @@ mod tests {
                 t
             })
             .collect();
-        let (alignments, options) = Default::default();
-        let requests: Vec<_> = texts
-            .iter()
-            .map(|t| nsh_core::PrepareRequest::new(t, &alignments, &options))
-            .collect();
-        let together = if engine.prepares_concurrently() {
-            engine.prepare_many(&requests)
-        } else {
-            nsh_core::prepare_on_threads(&engine, &requests, 4)
-        };
+        let engine = &engine;
+        let together: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = texts
+                .chunks(16)
+                .map(|texts| {
+                    scope.spawn(move || texts.iter().map(|t| engine.prepare(t)).collect::<Vec<_>>())
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
         assert_eq!(together.len(), texts.len());
         for (prepared, text) in together.iter().zip(&texts) {
             let alone = engine.prepare(text);

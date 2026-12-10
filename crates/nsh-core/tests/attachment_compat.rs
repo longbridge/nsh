@@ -1,7 +1,7 @@
 //! Compile and exercise the public types as an existing external engine does.
 use nsh_core::{
-    AttachmentAlignments, AttributedText, Points, PrepareRequest, ResolvedTextStyle, Size,
-    TextAttachment, TextEngine, TextLayout, TextOptions, VerticalAlign, prepare_on_threads,
+    AttachmentAlignments, AttributedText, Points, ResolvedTextStyle, Size, TextAttachment,
+    TextEngine, TextLayout, VerticalAlign,
 };
 
 struct ExistingEngine;
@@ -96,32 +96,4 @@ fn shared_engines_receive_alignment_separately_from_legacy_text() {
     assert_ne!(alignments.layout_hash(&text), text.layout_hash());
     alignments.set(0, VerticalAlign::Baseline);
     assert_eq!(alignments.layout_hash(&text), text.layout_hash());
-}
-
-#[test]
-fn existing_engines_prepare_batches_one_text_at_a_time() {
-    let texts: Vec<AttributedText> = (0..20)
-        .map(|i| {
-            let mut text = AttributedText::default();
-            AttachmentAlignments::default().push(
-                &mut text,
-                Size::new(Points(i as f32), Points(20.0)),
-                VerticalAlign::Baseline,
-                ResolvedTextStyle::default(),
-            );
-            text
-        })
-        .collect();
-    let (alignments, options) = (AttachmentAlignments::default(), TextOptions::default());
-    let requests: Vec<_> = texts
-        .iter()
-        .map(|t| PrepareRequest::new(t, &alignments, &options))
-        .collect();
-    let engine = ExistingEngine;
-    // The new methods have defaults: an old engine prepares one at a time.
-    assert!(!engine.prepares_concurrently());
-    let expected: Vec<_> = texts.iter().map(|t| t.attachments.clone()).collect();
-    assert_eq!(engine.prepare_many(&requests), expected);
-    // And any engine safe on several threads can use the shared splitter.
-    assert_eq!(prepare_on_threads(&engine, &requests, 4), expected);
 }

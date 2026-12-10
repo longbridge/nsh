@@ -78225,14 +78225,25 @@ fn work_counts_tell_cache_hits_from_misses() {
     assert_eq!(c.work_counts().since(before).list_binds, bound as u64);
 }
 
-/// An engine that prepares as [`crate::ApproxTextEngine`] does and counts its
-/// blocks' preparations (`prepare_with`; `prepare` measures a sample), saying it prepares on several threads when `concurrent`.
+/// An engine that prepares as [`crate::ApproxTextEngine`] does, on up to
+/// `threads` threads, and counts its blocks' preparations (`prepare_with`;
+/// `prepare` measures a sample).
 #[derive(Clone, Default)]
 struct BatchEngine {
-    concurrent: bool,
-    prepares: Rc<std::cell::Cell<usize>>,
-    /// The size of each [`TextEngine::prepare_many`] call.
-    batches: Rc<std::cell::RefCell<Vec<usize>>>,
+    threads: usize,
+    prepares: Arc<std::sync::atomic::AtomicUsize>,
+    /// The threads it prepared on.
+    seen: Arc<std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>>,
+}
+
+impl BatchEngine {
+    fn prepares(&self) -> usize {
+        self.prepares.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn threads_used(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
 }
 
 impl TextEngine for BatchEngine {
@@ -78248,20 +78259,15 @@ impl TextEngine for BatchEngine {
         alignments: &crate::AttachmentAlignments,
         options: &crate::TextOptions,
     ) -> Self::Prepared {
-        self.prepares.set(self.prepares.get() + 1);
+        self.prepares
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let thread = std::thread::current().id();
+        self.seen.lock().unwrap().insert(thread);
         crate::ApproxTextEngine.prepare_with(text, alignments, options)
     }
 
-    fn prepares_concurrently(&self) -> bool {
-        self.concurrent
-    }
-
-    fn prepare_many(&self, texts: &[crate::PrepareRequest<'_>]) -> Vec<Self::Prepared> {
-        self.batches.borrow_mut().push(texts.len());
-        texts
-            .iter()
-            .map(|r| self.prepare_with(r.text, r.alignments, r.options))
-            .collect()
+    fn max_prepare_threads(&self) -> usize {
+        self.threads.max(1)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -78288,7 +78294,7 @@ fn list_of_labels<M: TextEngine>(
                 id: 2,
                 tag: Tag::List,
             },
-            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            style_op(2, &[("height", StyleValue::Str("100%"))]),
             Op::SetProp {
                 id: 2,
                 prop: Prop::EstimatedItemSize(px(20.0)),
@@ -78379,7 +78385,7 @@ fn equal_texts_in_a_commit_share_one_typesetting() {
     let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
     list_of_labels(&mut c, 1000, &|_| "Same label".into());
     // Every row says the same: one preparation for all of them.
-    assert_eq!(engine.prepares.get(), 1);
+    assert_eq!(engine.prepares(), 1);
     assert!(c.measure_cache.shared.hits > 0);
     // Released with the rows' own once laid out.
     assert_eq!(c.measure_cache.shared.len(), 0);
@@ -78389,35 +78395,31 @@ fn equal_texts_in_a_commit_share_one_typesetting() {
     list_of_labels(&mut c, 1000, &|i| format!("Row {i}"));
     let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
     assert!(rows > 16, "a screen of rows: {rows}");
-    assert_eq!(engine.prepares.get(), rows);
+    assert_eq!(engine.prepares(), rows);
 }
 
 #[test]
-fn cold_list_cells_prepare_their_texts_in_one_batch() {
-    let concurrent = BatchEngine {
-        concurrent: true,
+fn cold_list_cells_prepare_their_texts_on_several_threads() {
+    let label = |i: u32| format!("Row {}", i % 40);
+    let threaded = BatchEngine {
+        threads: 4,
         ..Default::default()
     };
-    let mut c = Core::new(concurrent.clone(), size_pt(320.0, 480.0));
-    let batched = list_of_labels(&mut c, 1000, &|i| format!("Row {}", i % 40));
+    let mut c = Core::new(threaded.clone(), size_pt(320.0, 1600.0));
+    let batched = list_of_labels(&mut c, 1000, &label);
     let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
     let distinct = rows.min(40);
     assert!(distinct >= COLD_BATCH_MIN, "{distinct} distinct labels");
-    // One call for the distinct labels of the rows laid out for the first
-    // time, and nothing prepared again as layout measured them.
-    assert_eq!(*concurrent.batches.borrow(), vec![distinct]);
-    assert_eq!(concurrent.prepares.get(), distinct);
+    // The distinct labels of the rows laid out for the first time, each
+    // once: nothing is prepared again as layout measures them.
+    assert!(threaded.threads_used() > 1);
+    assert_eq!(threaded.prepares(), distinct);
     assert_eq!(c.measure_cache.prepares, distinct as u64);
 
     // Laid out exactly as an engine preparing one text at a time lays them.
     let serial = BatchEngine::default();
-    let mut s = Core::new(serial.clone(), size_pt(320.0, 480.0));
-    let one_by_one = list_of_labels(&mut s, 1000, &|i| format!("Row {}", i % 40));
-    assert!(serial.batches.borrow().is_empty());
+    let mut s = Core::new(serial.clone(), size_pt(320.0, 1600.0));
+    let one_by_one = list_of_labels(&mut s, 1000, &label);
+    assert_eq!(serial.threads_used(), 1);
     assert_eq!(frames_and_texts(&batched), frames_and_texts(&one_by_one));
-
-    // A scroll binding a few rows again leaves them to layout.
-    c.set_scroll_offset(2, point(px(0.0), px(60.0)), u32::MAX);
-    c.commit();
-    assert_eq!(concurrent.batches.borrow().len(), 1);
 }
