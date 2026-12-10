@@ -755,11 +755,11 @@ mod imp {
                     state.frame.size.height.0,
                 ));
             }
-            crate::shader::draw(snapshot, &state);
-            crate::gpu::draw(snapshot, &state);
-            crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
             let scale = surface_scale(&*obj) as f64;
+            crate::shader::draw(snapshot, &state, scale as f32);
+            crate::gpu::draw(snapshot, &state);
+            crate::text::draw(snapshot, &state);
             crate::image::draw(snapshot, &state, scale as f32);
             if state.canvas.is_some() {
                 crate::canvas::draw(snapshot, &obj, &state, scale);
