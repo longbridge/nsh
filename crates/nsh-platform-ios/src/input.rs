@@ -35,8 +35,9 @@ use objc2_ui_kit::{
     NSObjectUIAccessibility, NSTextAlignment, UIAccessibilityIdentification, UIColor, UIControl,
     UIControlEvents, UIEdgeInsets, UIKeyCommand, UIKeyboardAppearance, UIKeyboardType, UILabel,
     UIPress, UIPressesEvent, UIResponder, UIReturnKeyType, UITextAutocapitalizationType,
-    UITextAutocorrectionType, UITextField, UITextInlinePredictionType, UITextSmartDashesType,
-    UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
+    UITextAutocorrectionType, UITextField, UITextInlinePredictionType, UITextInput, UITextRange,
+    UITextSelectionRect, UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType,
+    UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -115,6 +116,9 @@ pub(crate) struct InputIvars {
     /// How deep the text area's `setFrame:` / `setBounds:` calls are nested:
     /// UIKit's `setFrame:` sets the bounds too.
     resizing: Cell<u32>,
+    /// What a sink ([`is_sink`]) stands for to accessibility clients: its
+    /// editor's text, selection and selection's rects ([`SinkText`]).
+    sink_text: RefCell<Option<SinkText>>,
 }
 
 /// A change of a text area's width that its text is not laid out for yet,
@@ -172,6 +176,7 @@ impl Default for InputIvars {
             editable_changing: Cell::new(false),
             resize: Cell::new(None),
             resizing: Cell::new(0),
+            sink_text: RefCell::new(None),
         }
     }
 }
@@ -213,6 +218,49 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink's value is its editor's text ([`SinkText`]).
+        #[unsafe(method_id(accessibilityValue))]
+        fn sink_accessibility_value(&self) -> Option<Retained<NSString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSString::from_str(&t.value)),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityValue] },
+            }
+        }
+
+        /// UIKit reads the attributed value first.
+        #[unsafe(method_id(accessibilityAttributedValue))]
+        fn sink_accessibility_attributed_value(&self) -> Option<Retained<NSAttributedString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSAttributedString::from_nsstring(&NSString::from_str(&t.value))),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityAttributedValue] },
+            }
+        }
+
+        /// A sink is as large as the text box it types into.
+        #[unsafe(method(accessibilityFrame))]
+        fn sink_accessibility_frame(&self) -> CGRect {
+            if let Some(frame) = sink_frame(self.ivars()) {
+                return frame;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), accessibilityFrame] }
+        }
+
+        /// Ranged reads (a range's text and bounds) go to the sink's
+        /// [`SinkMirror`], never to the sink's own `UITextInput`, which the
+        /// keyboard uses.
+        #[unsafe(method_id(accessibilityTextInputResponder))]
+        fn sink_text_input_responder(&self) -> Option<Retained<AnyObject>> {
+            self.ivars()
+                .sink_text
+                .borrow()
+                .as_ref()
+                // SAFETY: every object is an `AnyObject`.
+                .map(|t| unsafe { Retained::cast_unchecked::<AnyObject>(t.mirror.clone()) })
         }
 
         /// A sink ([`is_sink`]: an editor's, which holds the text itself)
@@ -842,6 +890,76 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink's value is its editor's text ([`SinkText`]).
+        #[unsafe(method_id(accessibilityValue))]
+        fn sink_accessibility_value(&self) -> Option<Retained<NSString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSString::from_str(&t.value)),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityValue] },
+            }
+        }
+
+        /// UIKit reads the attributed value first.
+        #[unsafe(method_id(accessibilityAttributedValue))]
+        fn sink_accessibility_attributed_value(&self) -> Option<Retained<NSAttributedString>> {
+            match &*self.ivars().sink_text.borrow() {
+                Some(t) => Some(NSAttributedString::from_nsstring(&NSString::from_str(&t.value))),
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), accessibilityAttributedValue] },
+            }
+        }
+
+        /// A sink is as large as the text box it types into.
+        #[unsafe(method(accessibilityFrame))]
+        fn sink_accessibility_frame(&self) -> CGRect {
+            if let Some(frame) = sink_frame(self.ivars()) {
+                return frame;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), accessibilityFrame] }
+        }
+
+        /// Ranged reads (a range's text and bounds) go to the sink's
+        /// [`SinkMirror`], never to the sink's own `UITextInput`, which the
+        /// keyboard uses.
+        #[unsafe(method_id(accessibilityTextInputResponder))]
+        fn sink_text_input_responder(&self) -> Option<Retained<AnyObject>> {
+            self.ivars()
+                .sink_text
+                .borrow()
+                .as_ref()
+                // SAFETY: every object is an `AnyObject`.
+                .map(|t| unsafe { Retained::cast_unchecked::<AnyObject>(t.mirror.clone()) })
+        }
+
+        /// The selection clients read is the editor's. UIKit's
+        /// accessibility reads it here (not through
+        /// `accessibilityTextInputResponder`) from the view's own
+        /// `selectedRange`, which UIKit's editing uses too and so has to
+        /// stay the sink's: this one accessibility method answers instead.
+        /// Private, so only answered for a sink with its editor's text;
+        /// any other text view never reaches this override's own answer.
+        #[unsafe(method(_accessibilitySelectedTextRange))]
+        fn sink_accessibility_selected_range(&self) -> NSRange {
+            if let Some(t) = &*self.ivars().sink_text.borrow() {
+                let (a, b) = t.mirror.ivars().selection.get();
+                return NSRange::new(a as usize, (b - a) as usize);
+            }
+            use objc2::ClassType;
+            // UIKit's accessibility adds the method to UITextView when it
+            // loads; until then (nothing calls it) the view's selection.
+            if UITextView::class()
+                .instance_method(sel!(_accessibilitySelectedTextRange))
+                .is_none()
+            {
+                // SAFETY: UITextView's own getter.
+                return unsafe { msg_send![self, selectedRange] };
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), _accessibilitySelectedTextRange] }
         }
 
         /// A sink ([`is_sink`]: an editor's, which holds the text itself)
@@ -2126,6 +2244,9 @@ impl Input {
             let focused = self.editor_view().isFirstResponder();
             let label = self.editor_view().accessibilityLabel(mtm);
             let identifier = self.editor_view().accessibilityIdentifier();
+            // What a sink stands for to accessibility clients, which can
+            // arrive (with the view's props) before this configuration.
+            let sink_text = ivars_of(self.editor_view()).and_then(|i| i.sink_text.take());
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -2143,6 +2264,9 @@ impl Input {
                 .setAccessibilityLabel(label.as_deref(), mtm);
             self.editor_view()
                 .setAccessibilityIdentifier(identifier.as_deref());
+            if let Some(ivars) = ivars_of(self.editor_view()) {
+                ivars.sink_text.replace(sink_text);
+            }
             self.set_text(&text);
             self.set_content(self.content);
             if focused {
@@ -2938,6 +3062,176 @@ fn placeholder_attributed(
 fn ui_color(color: Color) -> Retained<UIColor> {
     let (r, g, b, a) = color.to_f64();
     UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
+}
+
+/// The text a sink ([`is_sink`]) stands for, as its editor gives it in the
+/// input's accessibility value ([`nsh_core::AccessibilityValue::text_selection`],
+/// nsh#5292): accessibility clients read the sink as the text box its
+/// parent is, with the editor's text, selection and selection's rects. The
+/// sink's own text and `UITextInput` stay the keyboard's.
+pub(crate) struct SinkText {
+    /// The editor's text.
+    value: std::sync::Arc<str>,
+    /// What answers clients' ranged reads ([`SinkMirror`]).
+    mirror: Retained<SinkMirror>,
+}
+
+/// A text view that is never shown nor focused, holding a sink's editor
+/// text and selection: the sink's `accessibilityTextInputResponder`, which
+/// UIKit's accessibility reads a range's text and bounds through
+/// (`_accessibilityBoundsForRange:` asks it for `selectionRectsForRange:`,
+/// converted from its `textInputView`). The keyboard keeps the sink's own
+/// `UITextInput`, whose text is only the context before the caret.
+pub(crate) struct SinkMirrorIvars {
+    /// The input's outer view: the selection's rects are relative to it.
+    input: RefCell<Weak<UIView>>,
+    /// The selection, UTF-16 offsets into the text.
+    selection: Cell<(u32, u32)>,
+    /// The selection's rects, in the input's coordinates.
+    rects: RefCell<Vec<CGRect>>,
+}
+
+define_class!(
+    /// See [`SinkMirrorIvars`].
+    #[unsafe(super(UITextView, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SinkMirrorIvars]
+    pub(crate) struct SinkMirror;
+
+    impl SinkMirror {
+        /// Rects are given in the input's coordinates.
+        #[unsafe(method_id(textInputView))]
+        fn text_input_view(&self) -> Retained<UIView> {
+            match self.ivars().input.borrow().load() {
+                Some(input) => input,
+                // SAFETY: calling the superclass implementation.
+                None => unsafe { msg_send![super(self), textInputView] },
+            }
+        }
+
+        #[unsafe(method_id(selectionRectsForRange:))]
+        fn selection_rects(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
+            // SAFETY: a main-thread-only class: UIKit calls it there.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
+            let rects = self.rects_for(range);
+            let last = rects.len().saturating_sub(1);
+            let rects: Vec<_> = rects
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| crate::text_selection::SelectionRect::line(mtm, r, i == 0, i == last))
+                .collect();
+            NSArray::from_retained_slice(&rects)
+        }
+
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &UITextRange) -> CGRect {
+            self.rects_for(range).first().copied().unwrap_or(NULL_RECT)
+        }
+    }
+);
+
+impl SinkMirror {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(SinkMirrorIvars {
+            input: RefCell::default(),
+            selection: Cell::new((0, 0)),
+            rects: RefCell::default(),
+        });
+        // SAFETY: UITextView's designated initializer.
+        unsafe {
+            msg_send![super(this), initWithFrame: CGRect::ZERO, textContainer: Option::<&AnyObject>::None]
+        }
+    }
+
+    /// The selection's rects for the selection itself or an empty range at
+    /// either of its ends (what a client asks to draw by the caret), else
+    /// none: the editor gives no rects for other text.
+    fn rects_for(&self, range: &UITextRange) -> Vec<CGRect> {
+        let start = self.beginningOfDocument();
+        let from = self.offsetFromPosition_toPosition(&start, &range.start());
+        let to = self.offsetFromPosition_toPosition(&start, &range.end());
+        let (a, b) = self.ivars().selection.get();
+        let (a, b) = (a as isize, b as isize);
+        let at = (from == a && to == b) || (from == to && (from == a || from == b));
+        if at {
+            self.ivars().rects.borrow().clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// A sink's frame for accessibility clients: the text box it types into,
+/// its outer view's parent, on screen.
+fn sink_frame(ivars: &InputIvars) -> Option<CGRect> {
+    let text = ivars.sink_text.borrow();
+    let input = text.as_ref()?.mirror.ivars().input.borrow().load()?;
+    let parent = input.superview()?;
+    Some(objc2_ui_kit::UIAccessibilityConvertFrameToScreenCoordinates(parent.bounds(), &parent))
+}
+
+impl Input {
+    /// What the sink stands for to accessibility clients, from the input's
+    /// accessibility value ([`SinkText`]); `None` for any other input.
+    pub(crate) fn set_accessibility_value(
+        &self,
+        mtm: MainThreadMarker,
+        value: Option<&nsh_core::AccessibilityValue>,
+    ) {
+        let Some(ivars) = ivars_of(self.editor_view()) else {
+            return;
+        };
+        let given = value.and_then(|v| {
+            Some((
+                v.text.clone()?,
+                v.text_selection?,
+                v.text_selection_rects.clone(),
+            ))
+        });
+        let Some((text, selection, rects)) = given else {
+            ivars.sink_text.replace(None);
+            return;
+        };
+        // Updated outside the borrow: UIKit's accessibility may read the
+        // sink while the mirror changes.
+        let current = ivars.sink_text.borrow_mut().take();
+        let mirror = match current {
+            Some(t) => t.mirror,
+            None => SinkMirror::new(mtm),
+        };
+        mirror
+            .ivars()
+            .input
+            .replace(Weak::from_retained(&self.container));
+        if mirror.text().to_string() != *text {
+            mirror.setText(Some(&NSString::from_str(&text)));
+        }
+        // Within the text: UIKit raises for a range past its end.
+        let len = text.encode_utf16().count() as u32;
+        let (a, b) = (
+            selection.0.min(selection.1).min(len),
+            selection.0.max(selection.1).min(len),
+        );
+        mirror.ivars().selection.set((a, b));
+        // Deprecated for `selectedRanges` (iOS 26), which older systems lack.
+        #[allow(deprecated)]
+        mirror.setSelectedRange(NSRange::new(a as usize, (b - a) as usize));
+        mirror.ivars().rects.replace(
+            rects
+                .iter()
+                .map(|r| {
+                    CGRect::new(
+                        CGPoint::new(r.origin.x.0 as CGFloat, r.origin.y.0 as CGFloat),
+                        CGSize::new(r.size.width.0 as CGFloat, r.size.height.0 as CGFloat),
+                    )
+                })
+                .collect(),
+        );
+        ivars.sink_text.replace(Some(SinkText {
+            value: text,
+            mirror,
+        }));
+    }
 }
 
 /// Whether an input draws no caret and no text: another view's sink for
