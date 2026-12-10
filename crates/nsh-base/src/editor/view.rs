@@ -736,13 +736,19 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
     })
 }
 
+/// The rows' height read by [`rows_height`]: reads `display.rows_height()`
+/// directly so vertical sizing never triggers a `widest_row()` scan.
+pub(crate) fn rows_content_height(st: &super::state::State) -> Points {
+    st.display.rows_height()
+}
+
 /// The height of the rows' box: every row, and a screen more past the end
 /// when the text scrolls beyond its last line.
 fn rows_height(ed: &Ed) -> Points {
     ed.text_rev.get();
     let (content, lh) = {
         let st = ed.st.borrow();
-        (st.content_size().height, st.line_height())
+        (rows_content_height(&st), st.line_height())
     };
     // An editor growing with its text has no room past it.
     let grows = ed.props.min_rows.get().is_some() || ed.props.max_rows.get().is_some();

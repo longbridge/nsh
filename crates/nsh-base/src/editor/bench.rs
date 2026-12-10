@@ -398,3 +398,148 @@ fn bench_diff_wrap_200k() {
     );
     bench_diff_wrap("25k flags, one line", &"🇨🇳".repeat(25_000));
 }
+
+#[test]
+#[ignore]
+fn bench_rows_height_and_widest_200k() {
+    let rust = corpus("rs", &["crates"], LINES);
+    let rust_15k = corpus("rs", &["crates"], 15_000);
+    println!(
+        "200k Rust corpus ({:.2} MB, {} lines), 15k eager corpus ({:.2} KB)",
+        rust.len() as f64 / (1024.0 * 1024.0),
+        LINES,
+        rust_15k.len() as f64 / 1024.0,
+    );
+
+    // 1. rows_height after an edit with soft_wrap enabled (200k lines).
+    {
+        let mut st = state(&rust, "rust");
+        st.display.set_wrap_width(Some(px(600.0)));
+        st.relayout();
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            std::hint::black_box(super::view::rows_content_height(&st));
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_after_edit_soft_wrap_200k",
+            median(&mut times)
+        );
+    }
+
+    // 2. rows_height after an edit unwrapped (200k lazy & 15k eager).
+    {
+        let mut st = state(&rust, "rust");
+        st.display.measure_rows(100..100 + VIEW);
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            std::hint::black_box(super::view::rows_content_height(&st));
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_after_edit_unwrapped_200k",
+            median(&mut times)
+        );
+    }
+    {
+        let mut st = state(&rust_15k, "rust");
+        // Cold eager state: rows_height should not trigger eager measurement of 15k rows.
+        let t_cold = Instant::now();
+        std::hint::black_box(super::view::rows_content_height(&st));
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_cold_15k_eager",
+            t_cold.elapsed()
+        );
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            std::hint::black_box(super::view::rows_content_height(&st));
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_after_edit_15k_eager",
+            median(&mut times)
+        );
+    }
+
+    // 3. measure_rows + widest_row after editing a non-widest line (200k unwrapped).
+    {
+        let mut st = state(&rust, "rust");
+        // Put a uniquely wide line at row 50 so line 100 is never the widest.
+        let wide_at = st.buffer.line_end(50);
+        typed(&mut st, wide_at, &"W".repeat(400));
+        st.display.measure_rows(45..165);
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            st.display.measure_rows(100..100 + VIEW);
+            std::hint::black_box(st.content_size().width);
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "measure_and_widest_after_edit_200k",
+            median(&mut times)
+        );
+    }
+
+    // 4. Edit + widest_row on a 15k eager file (non-widest line vs shrinking widest line).
+    {
+        let mut st = state(&rust_15k, "rust");
+        let wide_at = st.buffer.line_end(50);
+        typed(&mut st, wide_at, &"W".repeat(400));
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            let t = Instant::now();
+            typed(&mut st, at, "a");
+            std::hint::black_box(st.content_size().width);
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "edit_and_widest_15k_eager",
+            median(&mut times)
+        );
+
+        // Control: shrinking the unique widest line (still requires rescanning).
+        let mut shrink_times = Vec::new();
+        for _ in 0..15 {
+            let start = st.buffer.line_start(50);
+            let end = st.buffer.line_end(50);
+            let t = Instant::now();
+            if let Outcome::Edited(changes) =
+                st.editing(40, |e| e.replace(vec![(end - 1..end, String::new())]))
+            {
+                st.changed(&changes);
+            }
+            std::hint::black_box(st.content_size().width);
+            shrink_times.push(t.elapsed());
+            assert_eq!(st.buffer.line_end(50), end - 1);
+            assert!(st.buffer.line_end(50) > start + 200);
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "shrink_widest_15k_eager_control",
+            median(&mut shrink_times)
+        );
+    }
+}
