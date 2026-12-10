@@ -59,6 +59,10 @@ pub(super) struct Finger {
     /// Milliseconds since the drag began: a display frame per step of the
     /// drag, then the app's time while `dragAndHold` leaves it down.
     time: f64,
+    /// The app's time ([`Headless::event_time`]) when the finger went
+    /// down: its touches are timed from there by `time`, so a drag's
+    /// speed is its frames', however fast the host runs them.
+    down: f64,
     velocity: VelocityTracker,
     target: NodeId,
     /// Where the target's bounds start in the root, for touches' locations.
@@ -230,6 +234,7 @@ impl Headless {
             start,
             at: start,
             time: 0.0,
+            down: self.event_time(self.clock.now()),
             velocity: VelocityTracker::default(),
             target,
             origin: bounds.origin,
@@ -437,9 +442,10 @@ impl Headless {
     fn finger_touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
         let event = TouchEvent {
             phase,
-            // The app's clock now, as keys are timed: a drag's frames move
-            // it, and on the system's clock they take what they take.
-            timestamp: self.event_time(self.clock.now()),
+            // On the app's clock, as keys are timed, but spaced by the
+            // finger's own frames: on the system's clock a frame that
+            // renders early must not speed the drag up (#5346).
+            timestamp: finger.down + finger.time,
             points: vec![TouchPoint {
                 id: 1,
                 target: finger.target,
