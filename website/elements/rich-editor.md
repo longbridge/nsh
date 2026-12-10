@@ -232,8 +232,10 @@ A copy or cut puts the selection on the clipboard in two forms at once, as Prose
 `markdown` extension's `copyAsMarkdown`) and as HTML written by the schema's `renderHTML`, which mail, documents and
 other editors paste with its formatting. The HTML marks the copied slice (`data-pm-slice`), so a paste into a
 `RichEditor` gets the same nodes back, mentions and other inline nodes included, a part of a list item stays a part of
-one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. A Rust plugin changes what
-is copied with `transform_copied`.
+one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. Text pasted without
+formatting (a clipboard with text alone) takes a format turned on or off with nothing selected (a toolbar's Bold just
+before the paste), as typed text does, and otherwise the format where it goes in; a paste with formatting keeps its
+own. A Rust plugin changes what is copied with `transform_copied`.
 
 ### Pasted and dropped files
 
