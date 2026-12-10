@@ -2357,7 +2357,7 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
-    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI, and the web; ignored
     /// elsewhere): the opaque background in the window's color under the
     /// page's content, which hides the page below it. Off, the page has no
     /// background but its own, so what is under the stack (a window's glass

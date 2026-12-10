@@ -145,6 +145,18 @@ pub(crate) enum Back {
     Nothing,
 }
 
+/// Who hears a right click on macOS, Windows and Linux
+/// ([`Screen::right_click_target`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RightClick {
+    /// The view listening to `onContextMenu` nearest the one clicked.
+    Listener(NodeId),
+    /// The root of the window clicked in, outside the overlays watching
+    /// presses shown there: the click only closes them
+    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`]).
+    Dismiss(NodeId),
+}
+
 /// The native views as the mount items built them: their tree, what they
 /// show (text, test id, accessibility label), the events they report,
 /// inputs' text, scroll views' offsets, the screens and modals a back
@@ -460,6 +472,8 @@ pub struct AccessibilityNode {
     /// Its `accessibilityState.pressed`, for a toggle button; `None` when
     /// it is unset.
     pub pressed: Option<nsh_core::Checked>,
+    /// The kind of current item in its set (`accessibilityState.current`).
+    pub current: Option<nsh_core::AccessibilityCurrent>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
     /// Its `accessibilityValue.text`.
@@ -1327,6 +1341,7 @@ impl Screen {
                 checked: v.accessibility_state.checked,
                 expanded: v.accessibility_state.expanded,
                 pressed: v.accessibility_state.pressed,
+                current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
@@ -3363,26 +3378,48 @@ impl Screen {
         self.edit_menu = None;
     }
 
-    /// The view a right click on `id` asks for a context menu: it, or the
-    /// nearest around it listening to `onContextMenu`.
-    ///
-    /// Outside the overlays watching presses shown in its root view, the
-    /// root hears it, which only closes them
-    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`], as the desktops
-    /// pick it).
-    pub(crate) fn context_menu_target(&self, id: NodeId) -> Option<NodeId> {
-        let mut chain = Vec::new();
-        let mut at = Some(id);
-        while let Some(view) = at.and_then(|id| self.nodes.get(&id).map(|v| (id, v))) {
-            chain.push((view.0, view.1.events.contains(EventKind::PressOutside)));
-            at = view.1.parent;
-        }
-        if let Some(((root, true), inner)) = chain.split_last()
-            && !inner.iter().any(|&(_, p)| p)
-        {
-            return Some(*root);
-        }
+    /// `id`, or the nearest view around it listening to `onContextMenu`:
+    /// what hears the context menu the keyboard asks for on `id`, and a
+    /// right click on the web and in a terminal, whose hosts walk out to
+    /// the first listener.
+    pub(crate) fn context_menu_listener(&self, id: NodeId) -> Option<NodeId> {
         self.up_to(id, |v| v.events.contains(EventKind::ContextMenu))
+    }
+
+    /// Who hears a right click on `id` on macOS, Windows and Linux, picked
+    /// as they pick it ([`nsh_core::input::context_menu_target`]) from `id`
+    /// and the views around it up to the root of its window, where their
+    /// native view trees end: the nearest view listening to
+    /// `onContextMenu`, or, outside the overlays watching presses shown in
+    /// that window, its root, which only closes them. A field's and
+    /// selectable text's own menus are the platform's, which the screen
+    /// does not model: those views count as any other here.
+    pub(crate) fn right_click_target(&self, id: NodeId) -> Option<RightClick> {
+        use nsh_core::input::{ContextMenuHop, ContextMenuTarget, context_menu_target};
+        let window = self.window_of(id);
+        let mut views = Vec::new();
+        let mut at = Some(id);
+        while let Some(id) = at {
+            let Some(view) = self.nodes.get(&id) else {
+                break;
+            };
+            views.push(id);
+            at = if id == window { None } else { view.parent };
+        }
+        let hops: Vec<_> = views
+            .iter()
+            .map(|&id| ContextMenuHop {
+                listens: self.hears(id, EventKind::ContextMenu),
+                press_outside: self.hears(id, EventKind::PressOutside),
+                ..Default::default()
+            })
+            .collect();
+        match context_menu_target(&hops)? {
+            ContextMenuTarget::Listener(i) => Some(RightClick::Listener(views[i])),
+            ContextMenuTarget::Dismiss(i) => Some(RightClick::Dismiss(views[i])),
+            // No hop above is a field or selectable.
+            ContextMenuTarget::Field(_) | ContextMenuTarget::EditMenu(_) => None,
+        }
     }
 
     /// The views that hear a mouse button released on `id`: it and every
@@ -3928,6 +3965,18 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
     out.checked = n.checked.map(name);
     out.expanded = n.expanded;
     out.pressed = n.pressed.map(name);
+    out.current = n.current.map(|current| {
+        use nsh_core::AccessibilityCurrent;
+        match current {
+            AccessibilityCurrent::True => "true",
+            AccessibilityCurrent::Page => "page",
+            AccessibilityCurrent::Step => "step",
+            AccessibilityCurrent::Location => "location",
+            AccessibilityCurrent::Date => "date",
+            AccessibilityCurrent::Time => "time",
+        }
+        .to_owned()
+    });
     out.busy = n.busy;
     out.value = n.value;
     out.level = n.level;

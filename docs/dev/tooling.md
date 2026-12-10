@@ -414,7 +414,13 @@ views that report it:
   a `MouseLeave` or `Blur` (`Screen::taken_out`), as a removed DOM element: JS may keep a removed view alive
   (a cycle through its ref) after its component is gone;
 - `right_click`, `choose_menu_item`, `close_menu` (`headless/menus.rs`): on a desktop environment the match, or the
-  nearest view around it listening, hears `ContextMenu`; the menu the app then shows (`Menu.popup`,
+  nearest view around it listening, hears `ContextMenu`, picked as the platform picks it. macOS, Windows and Linux
+  walk up to the root of the match's window only (`Screen::right_click_target`, with
+  `nsh_core::input::context_menu_target`): outside the overlays watching presses shown in that window, the root hears
+  it whether it listens or not, and the click only closes them (`ContextMenuTarget::Dismiss`). The web and a terminal
+  send it to the nearest view listening (`Screen::context_menu_listener`, as `nsh.js`'s `contextMenu`), whose
+  `onContextMenu` the core skips when the click closes an overlay. The context menu the keyboard asks for (Shift+F10
+  on the web and Linux) goes to that view too, as on every platform. The menu the app then shows (`Menu.popup`,
   `DesktopCommand::PopupMenu`) is the model's (`Screen::menu`, read through `menu.rs`: its actions by label, a
   submenu's as `"Share > Mail"`) until it is chosen from (the root hears `Menu` with the action's id, then
   `Menu { closed }`) or closed;

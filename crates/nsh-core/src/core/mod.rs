@@ -1942,6 +1942,16 @@ pub struct Core<M: TextEngine> {
     /// The multiline inputs scroll watches follow, sorted
     /// ([`Core::sync_watched_inputs`]).
     watched_inputs: Vec<NodeId>,
+    /// The measure watches as the round looking at them sees them, kept
+    /// for the next round (`watch.rs`).
+    measure_seen: Vec<watch::SeenMeasure>,
+    /// The measure watches whose handlers ran in the last round that
+    /// looked at them (`watch.rs`).
+    measure_ran: Vec<u32>,
+    /// How many times each measure watch's handler ran in this commit, by
+    /// watch: a watch that runs again in every round moves what it
+    /// measures itself (`watch.rs`).
+    measure_runs: Vec<(u32, u32)>,
     /// Canvases fitting a view box into their box
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
@@ -2444,6 +2454,9 @@ impl<M: TextEngine> Core<M> {
             builtin_scrollbars: None,
             scrollbars_pending: Vec::new(),
             watched_inputs: Vec::new(),
+            measure_seen: Vec::new(),
+            measure_ran: Vec::new(),
+            measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
             decorated: Vec::new(),
             sticky_changed: false,
@@ -3680,10 +3693,61 @@ impl<M: TextEngine> Core<M> {
         {
             return self.apply_op(op);
         }
-        match self.intercept(op)? {
+        // JS moves a node by inserting it elsewhere: the host it was a
+        // child of hears it leave first, as if JS had removed it (#5306).
+        let tracked = match op {
+            Op::Insert { parent, child, .. } => {
+                if let Some(&host) = self.components.js_child_hosts.get(&child)
+                    && host != parent
+                {
+                    self.components.js_child_hosts.remove(&child);
+                    if self
+                        .components
+                        .instances
+                        .get(&host)
+                        .is_some_and(|inst| inst.js_children.contains(&child))
+                    {
+                        self.intercept(Op::Remove {
+                            parent: host,
+                            child,
+                        })?;
+                    }
+                }
+                self.is_host(parent).then_some((parent, child))
+            }
+            Op::Remove { parent, child } => {
+                if !self.components.js_child_hosts.is_empty()
+                    && self.components.js_child_hosts.get(&child) == Some(&parent)
+                {
+                    self.components.js_child_hosts.remove(&child);
+                }
+                None
+            }
+            Op::Release { id } => {
+                if !self.components.js_child_hosts.is_empty() {
+                    self.components.js_child_hosts.remove(&id);
+                }
+                if !self.components.left_each.is_empty() {
+                    self.components.left_each.remove(&id);
+                }
+                None
+            }
+            _ => None,
+        };
+        let applied = match self.intercept(op)? {
             Some(op) => self.apply_op(op),
             None => Ok(()),
+        };
+        if let Some((host, child)) = tracked
+            && self
+                .components
+                .instances
+                .get(&host)
+                .is_some_and(|inst| inst.js_children.contains(&child))
+        {
+            self.components.js_child_hosts.insert(child, host);
         }
+        applied
     }
 
     /// Applies one op as is (also for the nodes components expand).
@@ -4473,6 +4537,9 @@ impl<M: TextEngine> Core<M> {
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
         let batch = self.commit_items();
+        // The hosts the children left have rendered: an entry left (a host
+        // that made no element for the child) must not spare a later one.
+        self.components.left_each.clear();
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
@@ -4520,11 +4587,13 @@ impl<M: TextEngine> Core<M> {
         // page out again, so it settles in this batch.
         // Views watching scroll views they did not make hear what this
         // round moved, and what they change goes out in this batch too.
+        let mut settled = false;
+        self.measure_runs.clear();
         for _ in 0..MAX_VIRTUAL_ROUNDS {
             let watched = self.sync_watches();
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            let settled = !self.bind_virtual_lists()
+            settled = !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
@@ -4539,6 +4608,12 @@ impl<M: TextEngine> Core<M> {
                 break;
             }
             self.commit_round();
+        }
+        // Rounds that never settled stop here. A measure watch still
+        // moving its own element (its placing moves it again) takes this
+        // layout as seen, or every later commit would run the rounds again.
+        if !settled {
+            self.settle_measure_watches();
         }
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
