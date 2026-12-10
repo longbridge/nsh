@@ -16502,6 +16502,235 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
     assert_eq!(current(&batch), None);
 }
 
+/// One line of characters 8pt wide, where each attachment takes its own
+/// width (as CoreText's run delegates do): a text's width follows its
+/// attachments'.
+struct AttachmentWidthEngine;
+
+impl TextEngine for AttachmentWidthEngine {
+    type Prepared = f32;
+
+    fn prepare(&self, text: &AttributedText) -> f32 {
+        let chars = text.text.chars().count() - text.attachments.len();
+        chars as f32 * 8.0 + text.attachments.iter().map(|a| a.width.0).sum::<f32>()
+    }
+
+    fn measure(&self, w: &f32, _: Option<Points>) -> Size<Points> {
+        size_pt(*w, 16.0)
+    }
+
+    fn layout(&self, _: &f32, _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+/// A text sized by its content holding an attachment sized by the text's
+/// width (a cyclic percentage, as CSS calls it) settles: its attachments
+/// take its width once per commit, it keeps the width it then takes, and
+/// later changes that leave that width alone do not fit them again (each
+/// fit would widen the text again).
+#[test]
+fn an_attachment_sized_by_a_text_sized_by_it_settles() {
+    let mut c = Core::new(AttachmentWidthEngine, size_pt(320.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("flexDirection", StyleValue::Str("row")),
+                    ("alignItems", StyleValue::Str("flex-start")),
+                ],
+            ),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "abcd".into(),
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(
+                5,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("height", StyleValue::Number(10.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // Its 4 characters (32pt), then the attachment in that width.
+    assert_eq!(frame_of(&batch, 5).map(|f| f.size.width.0), Some(32.0));
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width.0), Some(64.0));
+    assert!(c.commit().is_none(), "nothing changed");
+    // Text of the same width, laid out again: neither grows.
+    for text in ["abce", "abcd"] {
+        apply(
+            &mut c,
+            vec![Op::SetText {
+                id: 4,
+                text: text.into(),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 5), None, "the attachment keeps its size");
+        assert_eq!(frame_of(&batch, 3), None, "the text keeps its size");
+    }
+}
+
+/// An attachment is laid out in the width of its text's content box, as
+/// CSS lays out an `inline-block` in its containing block: a percentage
+/// width is of that width, content wider than it wraps, and content
+/// narrower than it keeps its own size. A narrower text lays them out
+/// again.
+#[test]
+fn attachments_are_laid_out_in_their_texts_width() {
+    let mut c = core();
+    let raw = |id, text: &str| Op::CreateText {
+        id,
+        text: text.into(),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            raw(3, "ab"),
+            // Half the text's width.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("width", StyleValue::Str("50%")),
+                    ("height", StyleValue::Number(10.0)),
+                ],
+            ),
+            // A card holding 60 characters (480pt on one line).
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            raw(7, &"x".repeat(60)),
+            insert(6, 7),
+            insert(5, 6),
+            // A badge of its own size.
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(
+                8,
+                &[
+                    ("width", StyleValue::Number(20.0)),
+                    ("height", StyleValue::Number(12.0)),
+                ],
+            ),
+            insert(2, 3),
+            insert(2, 4),
+            insert(2, 5),
+            insert(2, 8),
+            style_op(2, &[("padding", StyleValue::Number(10.0))]),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    let sizes = |c: &mut Core<FakeEngine>| {
+        let batch = c.commit().unwrap();
+        let texts = batch
+            .items
+            .iter()
+            .filter(|i| matches!(i, MountItem::Text { id: 2, .. }))
+            .count();
+        assert_eq!(
+            texts, 1,
+            "the text is sent once, with its attachments' sizes"
+        );
+        let text = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("the text is built again");
+        let sizes: Vec<_> = text
+            .attachments
+            .iter()
+            .map(|a| (a.width.0, a.height.0))
+            .collect();
+        (batch, sizes)
+    };
+    // 320pt wide, 300pt of content.
+    let (batch, attached) = sizes(&mut c);
+    assert_eq!(attached, vec![(150.0, 10.0), (300.0, 32.0), (20.0, 12.0)]);
+    assert_eq!(frame_of(&batch, 4).map(|f| f.size.width.0), Some(150.0));
+    assert_eq!(
+        frame_of(&batch, 6).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((300.0, 32.0))
+    );
+
+    // 200pt wide, 180pt of content.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (batch, attached) = sizes(&mut c);
+    assert_eq!(attached, vec![(90.0, 10.0), (180.0, 48.0), (20.0, 12.0)]);
+    assert_eq!(frame_of(&batch, 4).map(|f| f.size.width.0), Some(90.0));
+    assert_eq!(
+        frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((180.0, 48.0))
+    );
+}
+
 #[test]
 fn views_inside_text_are_attachments() {
     let mut c = core();
