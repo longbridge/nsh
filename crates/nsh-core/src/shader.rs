@@ -795,6 +795,7 @@ impl Shader {
     /// one, made on the GPU each time the picture changes. Without a chain
     /// (a device that cannot render into the picture's format) those read
     /// the picture itself.
+    #[doc(hidden)]
     pub fn reads_backdrop_mips(&self) -> bool {
         self.0.backdrop_mips
     }
