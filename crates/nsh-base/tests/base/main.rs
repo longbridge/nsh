@@ -39,6 +39,7 @@ mod number_input;
 mod otp_input;
 mod pagination;
 mod plot;
+mod plot_moves;
 mod popups;
 mod radio;
 mod resizable;
