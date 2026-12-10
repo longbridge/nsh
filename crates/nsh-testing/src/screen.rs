@@ -460,6 +460,8 @@ pub struct AccessibilityNode {
     /// Its `accessibilityState.pressed`, for a toggle button; `None` when
     /// it is unset.
     pub pressed: Option<nsh_core::Checked>,
+    /// The kind of current item in its set (`accessibilityState.current`).
+    pub current: Option<nsh_core::AccessibilityCurrent>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
     /// Its `accessibilityValue.text`.
@@ -1327,6 +1329,7 @@ impl Screen {
                 checked: v.accessibility_state.checked,
                 expanded: v.accessibility_state.expanded,
                 pressed: v.accessibility_state.pressed,
+                current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
@@ -3928,6 +3931,18 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
     out.checked = n.checked.map(name);
     out.expanded = n.expanded;
     out.pressed = n.pressed.map(name);
+    out.current = n.current.map(|current| {
+        use nsh_core::AccessibilityCurrent;
+        match current {
+            AccessibilityCurrent::True => "true",
+            AccessibilityCurrent::Page => "page",
+            AccessibilityCurrent::Step => "step",
+            AccessibilityCurrent::Location => "location",
+            AccessibilityCurrent::Date => "date",
+            AccessibilityCurrent::Time => "time",
+        }
+        .to_owned()
+    });
     out.busy = n.busy;
     out.value = n.value;
     out.level = n.level;
