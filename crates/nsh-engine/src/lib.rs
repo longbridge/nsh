@@ -3629,8 +3629,10 @@ impl<M: TextEngine + 'static> Driver<M> {
             .window_state
             .settles
             .is_some_and(|due| due <= nsh_core::time::now())
-            && let Some(env) = state.window_state.reported
+            && let Some(mut env) = state.window_state.reported
         {
+            // Held back since before the platform may have found no GPU.
+            drawn_shaders(&mut env, state.shaders_unavailable);
             state.window_state.settles = None;
             state.window_state.shown = env.window_state;
             apply_environment(script, state, env);
@@ -5024,6 +5026,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         keyboard_height: env.keyboard_height,
         keyboard_duration: env.keyboard_duration,
         dark: env.color_scheme == ColorScheme::Dark,
+        accent_color: env.accent_color,
         font_scale: env.font_scale,
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,

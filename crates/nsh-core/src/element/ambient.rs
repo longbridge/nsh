@@ -101,6 +101,7 @@ struct EnvSignals {
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
     dark: Memo<bool>,
+    accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
@@ -149,6 +150,7 @@ impl EnvSignals {
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
                 dark: part!(dark),
+                accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
@@ -405,6 +407,15 @@ pub fn dark() -> bool {
 pub fn color(color: impl Into<AdaptiveColor>) -> Hsla {
     let color = color.into();
     if dark() { color.dark } else { color.light }
+}
+
+/// The accent color the user chose in the system's settings, in a shade
+/// for each appearance (reactive; TS: `accentColor()`, the shade of the
+/// appearance shown). `None` where the system has none (iOS, the terminal)
+/// or does not say (a browser without the `AccentColor` system color), so
+/// an app falls back to its own: `accent_color().unwrap_or(theme().ring)`.
+pub fn accent_color() -> Option<AdaptiveColor> {
+    env(|e| e.accent_color)
 }
 
 /// The user's text size relative to the default (TS: `fontScale()`).

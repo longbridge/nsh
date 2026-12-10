@@ -986,13 +986,7 @@ impl Dv {
     }
 
     pub(crate) fn stats(&self) -> DiffStats {
-        let st = self.st.borrow();
-        let (added, deleted) = st.model.stats();
-        DiffStats {
-            added: added as u32,
-            deleted: deleted as u32,
-            hunks: st.model.hunks.len() as u32,
-        }
+        DiffStats::of(&self.st.borrow().model)
     }
 
     /// Reports the stats when they changed.

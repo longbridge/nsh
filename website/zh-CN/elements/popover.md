@@ -133,6 +133,26 @@ popover()
 
 `onPosition({ placement, bounds, available })` 说明弹出层放在了哪里：它位于触发元素的哪一侧（`placement` 那一侧空间不够时是另一侧）、它的框以及那一侧的空间，方便箭头或出现动画指向触发元素。
 
+### 内容较长时
+
+内容可能比触发元素旁边的空间更高时，把弹出层高度限制在 `available.height`，并让内容在里面滚动，和 [Menu](./menu.md) 的做法一样：
+
+```tsx
+const maxHeight = signal<number | undefined>(undefined);
+
+<Popover
+  popupStyle={{ maxHeight: maxHeight() }}
+  onPosition={(e) => maxHeight.set(e.available.height)}
+  trigger={<Text>Filters</Text>}
+>
+  <Scroll>
+    <FilterList />
+  </Scroll>
+</Popover>
+```
+
+Popover 仍按完整尺寸选择方向：完整内容能放进上方时会放到上方，`available` 报告新的空间。
+
 <a id="props"></a>
 
 ## 属性

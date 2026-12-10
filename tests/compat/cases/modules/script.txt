@@ -251,6 +251,7 @@ expect Font scale: 1
 expect Window: 390x844
 expect Size classes: compact regular
 expect Scheme: light
+expect Accent: null
 expect Lifecycle: active
 expect Wakes: 0
 expect Network: true unknown false false unknown
@@ -273,6 +274,7 @@ covers [nsh] platform
 covers [nsh] pixelRatio
 covers [nsh] colorScheme
 covers [nsh] setColorScheme
+covers [nsh] accentColor
 covers [nsh] fontScale
 covers [nsh] windowSize
 covers [nsh] horizontalSizeClass
@@ -312,8 +314,10 @@ expect Label alt: ⌥↩
 expect Invalid: refused
 expect Kept: refused
 expect Bound: not bound
+expect Keys: 0
 tap id:bind
 expect Bound: function function
+expect Keys: cmd+k
 covers [nsh] keymap
 # mod-mobile
 tap id:case-mod-mobile

@@ -39,9 +39,10 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
-    UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemStyle,
-    UIBarButtonSystemItem, UIBehavioralStyle, UIButton, UIButtonConfiguration, UIColor,
-    UIControlEvents, UIEdgeInsets, UIGestureRecognizer, UIGestureRecognizerDelegate, UIImage,
+    UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
+    UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
+    UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
     UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
@@ -1807,11 +1808,15 @@ fn menu_children(
     NSArray::from_retained_slice(&children)
 }
 
-/// A bar button from its content only (no menu, target or action yet).
+/// A bar button from its content only (no menu, target or action yet);
+/// `badge` picks a symbol's badge variant where bar buttons have no badge
+/// of their own ([`header_symbol`]).
 fn make_header_item_content(
     mtm: MainThreadMarker,
     content: &HeaderItemContent,
     fallback_title: &str,
+    badge: Option<&str>,
+    enabled: bool,
 ) -> Retained<UIBarButtonItem> {
     match content {
         // SAFETY: UIKit's designated initializer with no target yet; the
@@ -1824,7 +1829,7 @@ fn make_header_item_content(
                 None,
             )
         },
-        HeaderItemContent::Symbol(name) => match system_image(name) {
+        HeaderItemContent::Symbol(name) => match header_symbol(name, badge, enabled) {
             Some(image) => unsafe {
                 UIBarButtonItem::initWithImage_style_target_action(
                     UIBarButtonItem::alloc(mtm),
@@ -1855,7 +1860,12 @@ fn make_header_item_content(
         },
         HeaderItemContent::SymbolTitle { symbol, title } => {
             let button = symbol_title_button(mtm);
-            show_symbol_title(mtm, &button, symbol, title);
+            show_symbol_title(
+                mtm,
+                &button,
+                header_symbol(symbol, badge, enabled).as_deref(),
+                title,
+            );
             UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &button)
         }
         _ => unsafe {
@@ -1879,13 +1889,18 @@ fn symbol_title_button(mtm: MainThreadMarker) -> Retained<UIButton> {
     UIButton::buttonWithConfiguration_primaryAction(&config, None)
 }
 
-/// Shows `symbol` (`title` alone for a name SF Symbols does not have) and
-/// `title` on `button` ([`symbol_title_button`]).
-fn show_symbol_title(mtm: MainThreadMarker, button: &UIButton, symbol: &str, title: &str) {
+/// Shows `image` (`title` alone without one: a name SF Symbols does not
+/// have) and `title` on `button` ([`symbol_title_button`]).
+fn show_symbol_title(
+    mtm: MainThreadMarker,
+    button: &UIButton,
+    image: Option<&UIImage>,
+    title: &str,
+) {
     let config = button
         .configuration()
         .unwrap_or_else(|| UIButtonConfiguration::plainButtonConfiguration(mtm));
-    config.setImage(system_image(symbol).as_deref());
+    config.setImage(image);
     config.setTitle(Some(&NSString::from_str(title)));
     // The gap UIKit leaves between a symbol and its label in a menu row.
     config.setImagePadding(4.0);
@@ -1913,19 +1928,26 @@ fn update_header_item(
             button.setTitle(Some(&NSString::from_str(title)));
             button.setImage(None);
         }
-        KeptContent::Symbol { name, fallback } => match system_image(name) {
-            Some(image) => {
-                button.setImage(Some(&image));
-                button.setTitle(None);
+        KeptContent::Symbol { name, fallback } => {
+            match header_symbol(name, kept.badge, kept.enabled) {
+                Some(image) => {
+                    button.setImage(Some(&image));
+                    button.setTitle(None);
+                }
+                None => {
+                    button.setTitle(Some(&NSString::from_str(fallback)));
+                    button.setImage(None);
+                }
             }
-            None => {
-                button.setTitle(Some(&NSString::from_str(fallback)));
-                button.setImage(None);
-            }
-        },
+        }
         KeptContent::SymbolTitle { name, title } => {
             if let Some(custom) = custom_button(button) {
-                show_symbol_title(mtm, &custom, name, title);
+                show_symbol_title(
+                    mtm,
+                    &custom,
+                    header_symbol(name, kept.badge, kept.enabled).as_deref(),
+                    title,
+                );
             }
         }
         KeptContent::Unchanged => {}
@@ -1946,6 +1968,7 @@ fn update_header_item(
     }
     button.setEnabled(kept.enabled);
     set_shares_background(button, kept.shares_background);
+    set_badge(mtm, button, kept.badge);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
@@ -1958,6 +1981,65 @@ fn set_shares_background(button: &UIBarButtonItem, shares: bool) {
     if button.respondsToSelector(objc2::sel!(setSharesBackground:)) {
         button.setSharesBackground(shares);
     }
+}
+
+/// Whether bar buttons draw a badge of their own (iOS 26's
+/// `UIBarButtonItemBadge` and `UIBarButtonItem.badge`).
+fn bar_buttons_have_badges() -> bool {
+    AnyClass::get(c"UIBarButtonItemBadge").is_some()
+        && UIBarButtonItem::class().responds_to(objc2::sel!(setBadge:))
+}
+
+/// The system's badge on `button`: `""` a dot, other text as given (`None`
+/// takes the one set before away). Earlier iOS versions have no such badge:
+/// there [`header_symbol`] shows a symbol's badge variant instead.
+fn set_badge(mtm: MainThreadMarker, button: &UIBarButtonItem, badge: Option<&str>) {
+    if !bar_buttons_have_badges() {
+        return;
+    }
+    let badge = badge.map(|text| match text {
+        "" => UIBarButtonItemBadge::indicatorBadge(mtm),
+        text => UIBarButtonItemBadge::badgeWithString(&NSString::from_str(text), mtm),
+    });
+    button.setBadge(badge.as_deref());
+}
+
+/// The SF Symbol that draws `name` with a badge, for a badged symbol
+/// button where bar buttons have no badge of their own (before iOS 26):
+/// `.badge` goes before a trailing `.fill`, as SF Symbols names them
+/// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`). The caller
+/// keeps `name` when SF Symbols has no such symbol.
+fn badge_symbol(name: &str) -> String {
+    match name.strip_suffix(".fill") {
+        Some(base) => format!("{base}.badge.fill"),
+        None => format!("{name}.badge"),
+    }
+}
+
+/// The SF Symbol `name` on a bar button with `badge`. Where bar buttons
+/// draw no badge of their own (before iOS 26), a badged button shows the
+/// symbol's badge variant (`bell.badge`; `name` itself when SF Symbols has
+/// none), the badge in red and the rest in the tint. The bar draws its
+/// buttons' images as templates, in one color, so the image keeps its own
+/// colors, which a disabled button does not dim: there the variant is a
+/// template like the other buttons, dimmed with its badge.
+fn header_symbol(name: &str, badge: Option<&str>, enabled: bool) -> Option<Retained<UIImage>> {
+    if badge.is_some()
+        && !bar_buttons_have_badges()
+        && let Some(image) = system_image(&badge_symbol(name))
+    {
+        if !enabled {
+            return Some(image);
+        }
+        let colors =
+            NSArray::from_retained_slice(&[UIColor::systemRedColor(), UIColor::tintColor()]);
+        let palette = UIImageSymbolConfiguration::configurationWithPaletteColors(&colors);
+        let image = image
+            .imageByApplyingSymbolConfiguration(&palette)
+            .unwrap_or(image);
+        return Some(image.imageWithRenderingMode(UIImageRenderingMode::AlwaysOriginal));
+    }
+    system_image(name)
 }
 
 /// VoiceOver's label of a bar button, on the system button it shows when
@@ -1996,7 +2078,13 @@ fn make_header_item(
         HeaderItemContent::Symbol(s) => s.as_ref(),
         _ => "",
     });
-    let button = make_header_item_content(mtm, &item.content, fallback);
+    let button = make_header_item_content(
+        mtm,
+        &item.content,
+        fallback,
+        item.badge.as_deref(),
+        !item.disabled,
+    );
     let custom = custom_button(&button);
     // On every button, as a later binding can give it a menu
     // (`update_header_item`).
@@ -2039,6 +2127,7 @@ fn make_header_item(
     }
     button.setEnabled(!item.disabled);
     set_shares_background(&button, item.shares_background);
+    set_badge(mtm, &button, item.badge.as_deref());
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }
@@ -2391,15 +2480,21 @@ fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
             return;
         }
         for sub in view.subviews().iter() {
-            if sub.isHidden() {
-                continue;
-            }
             // SAFETY: asking UIKit for the class of a subview.
             let is_bar: bool =
                 unsafe { msg_send![&*sub, isKindOfClass: objc2_ui_kit::UITabBar::class()] };
             if is_bar {
-                out.push(sub.clone());
-            } else {
+                // Our bar hides itself once a push has moved it out of sight
+                // (`nshSetBottomHidden:`), so a hidden one is still the bar
+                // the pop has to bring back. A hidden container still rules
+                // it out (checked above at each level).
+                // SAFETY: asking a view whether it is ours.
+                let ours: bool =
+                    unsafe { msg_send![&*sub, respondsToSelector: sel!(nshSetBottomHidden:)] };
+                if ours || !sub.isHidden() {
+                    out.push(sub.clone());
+                }
+            } else if !sub.isHidden() {
                 collect_tab_bars(&sub, depth - 1, out);
             }
         }
@@ -3394,4 +3489,16 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
         responder = r.nextResponder();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::badge_symbol;
+
+    #[test]
+    fn the_badge_symbol_goes_before_fill() {
+        assert_eq!(badge_symbol("bell"), "bell.badge");
+        assert_eq!(badge_symbol("bell.fill"), "bell.badge.fill");
+        assert_eq!(badge_symbol("envelope.open"), "envelope.open.badge");
+    }
 }

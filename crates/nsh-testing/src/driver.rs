@@ -987,6 +987,9 @@ impl Driver for Remote {
             background_color: s.background_color,
             opacity: s.opacity,
             effective_opacity: s.effective_opacity,
+            corner_radii: s.corner_radii.map(nsh_core::Points),
+            border_widths: s.border_widths.map(nsh_core::Points),
+            border_colors: s.border_colors,
         }))
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
