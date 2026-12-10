@@ -2598,6 +2598,19 @@ canvas recorded twice per update, four times with `motion.update`.
 a y axis, 100 updates, Mac mini (Apple Silicon): median 1.105 → 0.713 ms, 6 → 3 drawings per update; with
 `motion.update` 1.081 → 0.617 ms, 6.03 → 3 drawings. Mount items per update: 60.6 → 60.6, 76.9 → 76.1.
 
+Lines and areas with more rows than the plot has device pixel columns draw only as finely as the screen shows them;
+the hover and the dots keep every row. The same benchmark (10,000 rows on a 300 pt plot at 1x) then takes 0.672 →
+0.234 ms per update, 0.662 → 0.239 ms with `motion.update`. `cargo test --release -p nsh-base --test base
+bench_plot_dense -- --ignored --nocapture` times the update turn of a 256 pt plot on a 2x screen with a smooth
+line and a smooth band, and counts the operations of the drawings it mounts. Mac mini (Apple Silicon), medians of
+three alternating runs:
+
+| Rows | Update turn | Drawing operations per update |
+| --- | --- | --- |
+| 1,000 | 0.097 → 0.101 ms | 4,020 → 4,020 |
+| 10,000 | 0.932 → 0.358 ms | 40,020 → 9,813 |
+| 100,000 | 11.186 → 1.997 ms | 400,020 → 10,860 |
+
 ## Cross-platform baseline sampler (`bench.py`)
 
 `examples/gallery/tools/bench.py` measures fresh processes from outside, in one versioned format (`nsh-bench/1`,

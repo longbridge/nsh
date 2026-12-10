@@ -1763,26 +1763,15 @@ fn layer() -> View {
 /// nothing outside itself. Strokes up to twice this wide draw whole.
 const STROKE_ROOM: f32 = 8.0;
 
-/// How far what a mark traces through `points` reaches past the plot's
-/// top and bottom edges (`height` apart): a smooth curve swings past its
-/// highest and lowest points, never past its control points.
-fn reach(points: &[Point<Points>], curve: Curve, height: f32) -> f32 {
-    let mut over = 0.0_f32;
-    let mut take = |y: f32| over = over.max(-y).max(y - height);
-    for q in points {
-        take(q.y.0);
+/// The columns along x a mark's drawing shows apart per point: the
+/// screen's device pixels, or in a terminal the braille dots a canvas is
+/// drawn in (2 across a Cell).
+fn columns_per_point() -> f32 {
+    if crate::terminal::is_terminal() {
+        2.0 / crate::terminal::cell_width().0.max(f32::MIN_POSITIVE)
+    } else {
+        pixel_ratio()
     }
-    if curve == Curve::Natural {
-        let n = points.len();
-        for i in 0..n.saturating_sub(1) {
-            let p0 = points[i.saturating_sub(1)];
-            let (p1, p2) = (points[i], points[i + 1]);
-            let p3 = points[(i + 2).min(n - 1)];
-            take(p1.y.0 + (p2.y.0 - p0.y.0) / 6.0);
-            take(p2.y.0 - (p3.y.0 - p1.y.0) / 6.0);
-        }
-    }
-    over
 }
 
 /// A mark's canvas: the plot's area and `bleed()` points around it (half
@@ -1884,7 +1873,7 @@ mod tests {
 
     use nsh_core::geometry::{point, px};
 
-    use super::{Curve, nearest_row, reach, sorted_places};
+    use super::{Curve, line, nearest_row, sorted_places};
 
     /// [`nearest_row`] as a scan of the rows finds it: the first row of
     /// the least distance.
@@ -2005,13 +1994,18 @@ mod tests {
                 .map(|(i, y)| point(px(i as f32 * 10.0), px(*y)))
                 .collect::<Vec<_>>()
         };
-        let rise = pts(&[100.0, 50.0, 0.0, 0.0]);
-        assert_eq!(reach(&rise, Curve::Linear, 100.0), 0.0);
-        assert_eq!(reach(&rise, Curve::StepAfter, 100.0), 0.0);
-        let swing = reach(&rise, Curve::Natural, 100.0);
+        let reach = |ys: &[f32], curve| {
+            line::edges(&pts(ys).into(), &Vec::new().into(), curve, 1.0)
+                .top
+                .reach(100.0)
+        };
+        let rise = [100.0, 50.0, 0.0, 0.0];
+        assert_eq!(reach(&rise, Curve::Linear), 0.0);
+        assert_eq!(reach(&rise, Curve::StepAfter), 0.0);
+        let swing = reach(&rise, Curve::Natural);
         assert!((swing - 50.0 / 6.0).abs() < 1e-4, "{swing}");
         // Points outside the plot (a domain narrower than the data) count.
-        assert_eq!(reach(&pts(&[-5.0, 50.0]), Curve::Linear, 100.0), 5.0);
-        assert_eq!(reach(&pts(&[]), Curve::Natural, 100.0), 0.0);
+        assert_eq!(reach(&[-5.0, 50.0], Curve::Linear), 5.0);
+        assert_eq!(reach(&[], Curve::Natural), 0.0);
     }
 }

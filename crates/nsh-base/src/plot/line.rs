@@ -1,5 +1,7 @@
 //! `Line`: a series drawn as a line through its points.
 
+use std::sync::Arc;
+
 use nsh_core::{
     SvgPaint,
     element::{RowAccessor, RowText, Rows, Style},
@@ -7,7 +9,7 @@ use nsh_core::{
 };
 
 use super::{
-    PlotContext, STROKE_ROOM, ValueScale, layer, mark_canvas, reach,
+    PlotContext, STROKE_ROOM, ValueScale, layer, mark_canvas,
     series::{self, HoverDot, Series},
 };
 
@@ -26,68 +28,348 @@ pub enum Curve {
     StepAfter,
 }
 
-/// Records the path through `points` (already moved to the first one) as
-/// `curve` connects them.
-pub(super) fn trace(mut p: Painter, points: &[Point<Points>], curve: Curve) -> Painter {
-    let n = points.len();
+/// A piece of an [`Edge`], to its end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seg {
+    Line(Point<Points>),
+    Cubic(Point<Points>, Point<Points>, Point<Points>),
+}
+
+impl Seg {
+    fn end(self) -> Point<Points> {
+        match self {
+            Seg::Line(to) | Seg::Cubic(_, _, to) => to,
+        }
+    }
+
+    /// Records it (the path at its start).
+    fn record(self, p: Painter) -> Painter {
+        match self {
+            Seg::Line(to) => p.line_to(to.x, to.y),
+            Seg::Cubic(c1, c2, to) => p.bezier_curve_to(c1, c2, to),
+        }
+    }
+
+    /// Records it the other way, back to `from` (the path at its end).
+    fn record_back(self, p: Painter, from: Point<Points>) -> Painter {
+        match self {
+            Seg::Line(_) => p.line_to(from.x, from.y),
+            Seg::Cubic(c1, c2, _) => p.bezier_curve_to(c2, c1, from),
+        }
+    }
+
+    /// Its points, its controls included.
+    fn points(self) -> impl Iterator<Item = Point<Points>> {
+        let (all, len) = match self {
+            Seg::Line(to) => ([to, to, to], 1),
+            Seg::Cubic(c1, c2, to) => ([c1, c2, to], 3),
+        };
+        all.into_iter().take(len)
+    }
+}
+
+/// The pieces from `points[a]` to `points[b]` as `curve` connects them:
+/// straight (a step for `StepAfter`) when `joined` (two points `reduce`
+/// kept in one column), else the curve's (`b` then follows `a` in the
+/// series).
+fn piece(
+    points: &[Point<Points>],
+    a: usize,
+    b: usize,
+    joined: bool,
+    curve: Curve,
+) -> ([Seg; 2], usize) {
+    let (p1, p2) = (points[a], points[b]);
     match curve {
-        Curve::Linear => {
-            for q in &points[1..] {
-                p = p.line_to(q.x, q.y);
-            }
-        }
-        Curve::StepAfter => {
-            for w in points.windows(2) {
-                p = p.line_to(w[1].x, w[0].y).line_to(w[1].x, w[1].y);
-            }
-        }
+        Curve::Linear => ([Seg::Line(p2); 2], 1),
+        Curve::StepAfter => ([Seg::Line(point(p2.x, p1.y)), Seg::Line(p2)], 2),
+        Curve::Natural if joined => ([Seg::Line(p2); 2], 1),
         // Each segment a cubic through its neighbours' tangents, the end
         // points their own neighbours (`gpui-base`'s `Curve::Natural`).
         Curve::Natural => {
-            for i in 0..n - 1 {
-                let p0 = points[i.saturating_sub(1)];
-                let (p1, p2) = (points[i], points[i + 1]);
-                let p3 = points[(i + 2).min(n - 1)];
-                let c1 = point(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0);
-                let c2 = point(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0);
-                p = p.bezier_curve_to(c1, c2, p2);
-            }
+            let n = points.len();
+            let p0 = points[a.saturating_sub(1)];
+            let p3 = points[(b + 1).min(n - 1)];
+            let c1 = point(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0);
+            let c2 = point(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0);
+            ([Seg::Cubic(c1, c2, p2); 2], 1)
         }
     }
-    p
 }
 
-/// Records the path [`trace`] records through `points`, the other way:
-/// from the last point (already moved or lined to) back to the first, so
-/// the bottom edge of a band follows the same curve as its top edge (d3's
-/// area traces its `y0` line in reverse with the area's curve).
-pub(super) fn trace_back(mut p: Painter, points: &[Point<Points>], curve: Curve) -> Painter {
-    let n = points.len();
-    match curve {
-        Curve::Linear => {
-            for q in points[..n - 1].iter().rev() {
-                p = p.line_to(q.x, q.y);
-            }
+/// The path a [`Line`] strokes, or an [`Area`](super::Area) fills along,
+/// through a series' points as its curve connects them, only as fine as
+/// the screen shows it ([`edges`]).
+#[derive(Debug, Clone)]
+pub(super) struct Edge {
+    /// The series' points.
+    points: Arc<[Point<Points>]>,
+    curve: Curve,
+    /// The pieces through the points a dense series keeps; `None`: through
+    /// every point.
+    reduced: Option<Box<[Seg]>>,
+    /// Its highest and lowest y, its controls included: what its canvas
+    /// reads on each drawing ([`Edge::reach`]).
+    extent: [f32; 2],
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Self {
+            points: Arc::new([]),
+            curve: Curve::default(),
+            reduced: None,
+            extent: [f32::INFINITY, f32::NEG_INFINITY],
         }
-        Curve::StepAfter => {
-            for w in points.windows(2).rev() {
-                p = p.line_to(w[1].x, w[0].y).line_to(w[0].x, w[0].y);
-            }
-        }
-        // `trace`'s cubics, each from its end to its start: the same
-        // control points, in the other order.
-        Curve::Natural => {
-            for i in (0..n - 1).rev() {
-                let p0 = points[i.saturating_sub(1)];
-                let (p1, p2) = (points[i], points[i + 1]);
-                let p3 = points[(i + 2).min(n - 1)];
-                let c1 = point(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0);
-                let c2 = point(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0);
-                p = p.bezier_curve_to(c2, c1, p1);
+    }
+}
+
+impl Edge {
+    /// Where it starts (`None`: an edge of no points).
+    pub(super) fn start(&self) -> Option<Point<Points>> {
+        self.points.first().copied()
+    }
+
+    /// Where it ends (a dense series keeps its last point).
+    pub(super) fn end(&self) -> Option<Point<Points>> {
+        self.points.last().copied()
+    }
+
+    /// It has no points.
+    pub(super) fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// The points it goes through, controls left out.
+    pub(super) fn vertices(&self) -> impl Iterator<Item = Point<Points>> + '_ {
+        let (points, segs): (&[Point<Points>], &[Seg]) = match &self.reduced {
+            None => (&self.points, &[]),
+            Some(segs) => (&self.points[..1], segs),
+        };
+        points.iter().copied().chain(segs.iter().map(|s| s.end()))
+    }
+
+    /// Each of its pieces, in order.
+    fn for_each(&self, mut f: impl FnMut(Seg)) {
+        match &self.reduced {
+            Some(segs) => segs.iter().copied().for_each(f),
+            None => {
+                for i in 1..self.points.len() {
+                    let (segs, len) = piece(&self.points, i - 1, i, false, self.curve);
+                    segs[..len].iter().copied().for_each(&mut f);
+                }
             }
         }
     }
-    p
+
+    /// Records it (the path already at its start).
+    pub(super) fn trace(&self, mut p: Painter) -> Painter {
+        match &self.reduced {
+            Some(segs) => {
+                for &seg in segs.iter() {
+                    p = seg.record(p);
+                }
+            }
+            None => {
+                for i in 1..self.points.len() {
+                    let (segs, len) = piece(&self.points, i - 1, i, false, self.curve);
+                    for &seg in &segs[..len] {
+                        p = seg.record(p);
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    /// Records it the other way, from its end (already moved or lined to)
+    /// back to its start, so the bottom edge of a band follows the same
+    /// curve as its top edge (d3's area traces its `y0` line in reverse with
+    /// the area's curve).
+    pub(super) fn trace_back(&self, mut p: Painter) -> Painter {
+        let Some(start) = self.start() else { return p };
+        match &self.reduced {
+            Some(segs) => {
+                for (i, seg) in segs.iter().enumerate().rev() {
+                    let from = match i {
+                        0 => start,
+                        _ => segs[i - 1].end(),
+                    };
+                    p = seg.record_back(p, from);
+                }
+            }
+            None => {
+                for i in (1..self.points.len()).rev() {
+                    let (segs, len) = piece(&self.points, i - 1, i, false, self.curve);
+                    for j in (0..len).rev() {
+                        let from = match j {
+                            0 => self.points[i - 1],
+                            _ => segs[j - 1].end(),
+                        };
+                        p = segs[j].record_back(p, from);
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    /// How far it reaches past the plot's top and bottom edges (`height`
+    /// apart): a smooth curve swings past its highest and lowest points,
+    /// never past its control points.
+    pub(super) fn reach(&self, height: f32) -> f32 {
+        let [top, bottom] = self.extent;
+        0.0_f32.max(-top).max(bottom - height)
+    }
+
+    /// Its highest and lowest y, its controls included.
+    fn measure(mut self) -> Self {
+        let mut extent = [f32::INFINITY, f32::NEG_INFINITY];
+        let mut take = |q: Point<Points>| {
+            extent = [extent[0].min(q.y.0), extent[1].max(q.y.0)];
+        };
+        self.start().into_iter().for_each(&mut take);
+        self.for_each(|seg| seg.points().for_each(&mut take));
+        self.extent = extent;
+        self
+    }
+}
+
+/// The edges of a series: its line, and a band's bottom edge (empty
+/// without one). Equal only to themselves: they are rebuilt when the points
+/// change, and what draws them records again.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Edges {
+    pub(super) top: Arc<Edge>,
+    pub(super) bottom: Arc<Edge>,
+}
+
+impl PartialEq for Edges {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.top, &other.top) && Arc::ptr_eq(&self.bottom, &other.bottom)
+    }
+}
+
+/// The edges through `points` and a band's `lows` (one under each point,
+/// or none) as `curve` connects them, on a screen of `columns` device
+/// columns per point.
+///
+/// A series of more points than the columns it spans would keep keeps, of
+/// the points in each column, the first, the last and the highest and
+/// lowest of either edge, in order: the straight lines through them cover
+/// the same pixels as the lines through all of them, and a smooth curve
+/// inside one column cannot be told from them. Between columns each piece
+/// is the series' own. A sparser series, or one that would keep most of
+/// its points, draws them all, exactly. The points themselves stay whole
+/// for what reads them (the hover, the dots).
+pub(super) fn edges(
+    points: &Arc<[Point<Points>]>,
+    lows: &Arc<[Point<Points>]>,
+    curve: Curve,
+    columns: f32,
+) -> Edges {
+    let kept = reduce(points, lows, columns).filter(|kept| kept.len() * 4 < points.len() * 3);
+    let edge = |points: &Arc<[Point<Points>]>| {
+        Edge {
+            points: points.clone(),
+            curve,
+            reduced: kept
+                .as_deref()
+                .filter(|_| !points.is_empty())
+                .map(|kept| reduced(points, kept, curve)),
+            ..Edge::default()
+        }
+        .measure()
+    };
+    Edges {
+        top: Arc::new(edge(points)),
+        bottom: Arc::new(edge(lows)),
+    }
+}
+
+/// A point `reduce` keeps: its index, and whether it shares the column of
+/// the point kept before it.
+type Kept = (u32, bool);
+
+/// The points of `points` (and of `lows`, at the same indices) that draw
+/// the same pixels at `columns` device columns per point; `None`: all of
+/// them, the series no denser than its columns, or not in order along x.
+fn reduce(points: &[Point<Points>], lows: &[Point<Points>], columns: f32) -> Option<Vec<Kept>> {
+    let n = points.len();
+    if n < 3 || !(columns.is_finite() && columns > 0.0) || u32::try_from(n).is_err() {
+        return None;
+    }
+    let column = |q: Point<Points>| (q.x.0 * columns).floor();
+    let span = (column(points[n - 1]) - column(points[0])).abs() + 1.0;
+    // The first, the last, and the highest and lowest of each edge: a
+    // series of no more points than its columns would keep stays exact.
+    let cap = if lows.is_empty() { 4 } else { 6 };
+    if n as f32 <= span * cap as f32 {
+        return None;
+    }
+    // A column's points are one run only while x goes one way.
+    let rising = points[n - 1].x >= points[0].x;
+    if !points.windows(2).all(|w| match rising {
+        true => w[0].x <= w[1].x,
+        false => w[0].x >= w[1].x,
+    }) {
+        return None;
+    }
+    let mut kept = Vec::with_capacity((span as usize * cap).min(n));
+    let mut start = 0;
+    while start < n {
+        let at = column(points[start]);
+        let mut end = start;
+        while end + 1 < n && column(points[end + 1]) == at {
+            end += 1;
+        }
+        // A run no longer than what it would keep keeps all of it.
+        if end - start < cap {
+            kept.extend((start..=end).map(|i| (i as u32, i > start)));
+            start = end + 1;
+            continue;
+        }
+        let mut picks = [start, end, start, start, start, start];
+        let mut len = 2;
+        for ys in [points, lows] {
+            if ys.is_empty() {
+                continue;
+            }
+            let (mut low, mut high) = (start, start);
+            for i in start + 1..=end {
+                if ys[i].y < ys[low].y {
+                    low = i;
+                }
+                if ys[i].y > ys[high].y {
+                    high = i;
+                }
+            }
+            picks[len] = low;
+            picks[len + 1] = high;
+            len += 2;
+        }
+        let picks = &mut picks[..len];
+        picks.sort_unstable();
+        let mut last = None;
+        for &i in picks.iter() {
+            if last != Some(i) {
+                kept.push((i as u32, last.is_some()));
+                last = Some(i);
+            }
+        }
+        start = end + 1;
+    }
+    Some(kept)
+}
+
+/// The pieces through the points of `points` that `reduce` kept.
+fn reduced(points: &[Point<Points>], kept: &[Kept], curve: Curve) -> Box<[Seg]> {
+    let mut segs = Vec::with_capacity(kept.len() * 2);
+    for w in kept.windows(2) {
+        let (pieces, len) = piece(points, w[0].0 as usize, w[1].0 as usize, w[1].1, curve);
+        segs.extend_from_slice(&pieces[..len]);
+    }
+    segs.into()
 }
 
 /// The props of [`Line`].
@@ -169,6 +451,7 @@ pub fn Line(props: LineProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         series.join(plot, || None, hover_dot);
         series
     });
+    let edges = series.map(|series| series.edges(curve));
     let (dot, dot_class, dot_style) = (props.dot, props.dot_class, props.dot_style);
     let (data, color) = (props.data, props.color);
     let colors = plot.map(|plot| {
@@ -182,15 +465,11 @@ pub fn Line(props: LineProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         .child(mark_canvas(
             plot,
             move || {
-                let (Some(plot), Some(series)) = (plot, series) else {
+                let (Some(plot), Some(edges)) = (plot, edges) else {
                     return STROKE_ROOM;
                 };
                 let height = plot.size.get().height.0;
-                STROKE_ROOM
-                    + series
-                        .points
-                        .with(|ps| reach(ps, curve.get(), height))
-                        .ceil()
+                STROKE_ROOM + edges.with(|e| e.top.reach(height)).ceil()
             },
             move |p, bleed| {
                 let p = p
@@ -200,16 +479,16 @@ pub fn Line(props: LineProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     ))
                     .line_width_from_view()
                     .line_dash_from_view();
-                let (Some(plot), Some(series)) = (plot, series) else {
+                let (Some(plot), Some(series), Some(edges)) = (plot, series, edges) else {
                     return p;
                 };
-                let points = series.points.get();
-                let Some(first) = points.first() else {
+                let top = edges.with(|e| e.top.clone());
+                let Some(first) = top.start() else {
                     return p;
                 };
                 let p = plot.clip(p, bleed).begin_path();
                 plot.traced(p, true, Some(series.scale.get()), |p| {
-                    trace(p.move_to(first.x, first.y), &points, curve.get())
+                    top.trace(p.move_to(first.x, first.y))
                 })
                 .stroke()
             },
