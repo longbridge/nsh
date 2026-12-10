@@ -15171,6 +15171,21 @@ impl<M: TextEngine> Core<M> {
                 ));
             }
         }
+        // Raised only for lists that listen: the rows next in the
+        // direction of travel, off the frame that scrolled (JS hears it
+        // after this commit's batch).
+        if events.contains(EventKind::Prefetch) {
+            for (first, last) in list.prefetch().into_iter().flatten() {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Prefetch,
+                    EventPayload::Map(vec![
+                        ("first", PayloadValue::Number(f64::from(first))),
+                        ("last", PayloadValue::Number(f64::from(last))),
+                    ]),
+                ));
+            }
+        }
 
         // Position cells that show their item (the window may have
         // changed which ones). Descendant frames only change when the
