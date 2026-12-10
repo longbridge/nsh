@@ -271,6 +271,13 @@ Issues are always welcome, but when practical, we encourage you to try a fix and
 often communicates a problem more efficiently than a long discussion. A pull request is still subject to review and
 is not a guarantee that the proposed change will be accepted.
 
+## License of contributions
+
+NSH is licensed under the [Apache License, Version 2.0](LICENSE-APACHE), and stays so. There is no CLA: as section 5
+of the license provides, a contribution you submit for inclusion is licensed under Apache-2.0, without additional
+terms or conditions, unless you explicitly state otherwise. Submit only work you have the right to license this way;
+code copied from elsewhere keeps its own license and notice, which the pull request names.
+
 ## Commits and pull requests
 
 Commit subjects and pull request titles name the area first, then say what changed as an imperative sentence:
