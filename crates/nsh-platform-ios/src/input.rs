@@ -99,6 +99,10 @@ pub(crate) struct InputIvars {
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// A read-only text area took the focus and [`Area`] reported it:
+    /// UIKit calls the delegate's did-begin / did-end-editing only for an
+    /// editable one, so its blur is the area's to report too.
+    read_only_focus: Cell<bool>,
     /// A change of the text area's width that its text is not laid out
     /// for yet ([`Area::will_resize`]).
     resize: Cell<Option<Resize>>,
@@ -158,6 +162,7 @@ impl Default for InputIvars {
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
             focus_when_shown: Cell::new(false),
+            read_only_focus: Cell::new(false),
             resize: Cell::new(None),
             resizing: Cell::new(0),
         }
@@ -389,6 +394,14 @@ define_class!(
 );
 
 impl Area {
+    /// Reports that the area took or lost the focus, as the delegate's
+    /// did-begin / did-end-editing do for an editable one.
+    fn report_focus(&self, focused: bool) {
+        if let Some(target) = self.ivars().target.borrow().load() {
+            target.input_focus_changed(self.as_ref(), focused);
+        }
+    }
+
     /// Reports the scrolling through the delegate, the event target, which
     /// holds the engine's control.
     fn scroll_changed(&self) {
@@ -1051,6 +1064,33 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
             native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+        }
+
+        /// A read-only text area can take the focus (its text is still
+        /// selected and copied, and a read-only `Editor`'s sink is one,
+        /// nsh#5492), but UIKit begins no editing for it, so no delegate
+        /// reports the focus: the area does.
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let had = self.isFirstResponder();
+            // SAFETY: calling the superclass implementation.
+            let took: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if took && !had && !self.isEditable() && !self.ivars().read_only_focus.get() {
+                self.ivars().read_only_focus.set(true);
+                self.report_focus(true);
+            }
+            took
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let had = self.isFirstResponder();
+            // SAFETY: calling the superclass implementation.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if resigned && had && self.ivars().read_only_focus.replace(false) {
+                self.report_focus(false);
+            }
+            resigned
         }
 
         #[unsafe(method(didMoveToWindow))]

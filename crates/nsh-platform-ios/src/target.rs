@@ -729,6 +729,13 @@ impl EventTarget {
             .or_default() += 1;
     }
 
+    /// Reports that input `view` took or lost the focus without the
+    /// delegate's editing callbacks (a read-only text area, `Area`).
+    pub(crate) fn input_focus_changed(&self, view: &UIView, focused: bool) {
+        let id = view.tag() as NodeId;
+        self.with_mounter(move |m| m.input_focused(id, focused));
+    }
+
     /// Reports how far text area `view` scrolled, if a bar of the app's
     /// follows it and it changed (`input::report_scroll`).
     pub(crate) fn input_scrolled(&self, view: &UIView) {
