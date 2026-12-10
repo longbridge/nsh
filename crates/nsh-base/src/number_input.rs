@@ -359,6 +359,7 @@ impl Ctl {
             max: max.map(|v| v as f32),
             now: numeric::parse_number(&text).map(|v| v as f32),
             text: (!text.is_empty()).then(|| text.into()),
+            ..Default::default()
         }
     }
 }

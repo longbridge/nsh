@@ -6323,6 +6323,7 @@ fn a_base_progress_shows_the_apps_value_in_its_indicator() {
         max: Some(100.0),
         now,
         text: None,
+        ..Default::default()
     };
     let width = |batches: &[MountBatch]| frame_of(batches, indicator).map(|f| f.size.width.0);
 
@@ -6466,6 +6467,7 @@ fn a_base_slider_moves_the_nearer_thumb_and_tells_screen_readers_each_value() {
         max: Some(max),
         now: Some(now),
         text: Some(format!("{now}").into()),
+        ..Default::default()
     };
     assert_eq!(
         props_of(first, start_thumb).accessibility.value,
@@ -7426,6 +7428,7 @@ fn a_base_number_input_steps_its_field_and_refuses_text_that_is_no_number() {
         max: Some(10.0),
         now: Some(now),
         text: Some(format!("{now}").into()),
+        ..Default::default()
     };
     assert_eq!(props.accessibility.value, Some(value(2.0)));
     let text_of = |batches: &[MountBatch]| {

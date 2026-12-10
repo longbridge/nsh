@@ -443,6 +443,7 @@ impl HostValue for AccessibilityValue {
             max: number(input, "max"),
             now: number(input, "now"),
             text: field(input, "text", cx),
+            ..AccessibilityValue::default()
         })
     }
 

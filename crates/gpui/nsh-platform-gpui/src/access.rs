@@ -1738,6 +1738,7 @@ mod tests {
                     max: Some(10.0),
                     now: Some(3.0),
                     text: Some("3 of 10".into()),
+                    ..Default::default()
                 }),
                 actions: vec![
                     AccessibilityActionDef {
@@ -2172,6 +2173,7 @@ mod tests {
             max: Some(10.0),
             now: Some(3.0),
             text: Some("3 of 10".into()),
+            ..Default::default()
         };
         let button = Accessibility {
             role: AxRole::Button,
