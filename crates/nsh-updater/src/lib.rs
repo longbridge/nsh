@@ -221,7 +221,9 @@ impl Config {
             ));
         }
         match (&self.github, &self.url) {
-            (None, None) if runtime || self.runtime_packages() || self.runtime_extensions() => {}
+            // A host app whose extensions have feeds of their own (or ship in
+            // its resources) needs none of its own.
+            (None, None) if runtime || self.runtime_packages() || self.extensions.is_some() => {}
             (Some(repo), None) => {
                 let mut parts = repo.split('/');
                 let valid = |part: Option<&str>| {
@@ -1432,6 +1434,15 @@ mod tests {
         }
         // No extensions: none.
         assert!(config().extension_roots().is_empty());
+        // A host with extensions needs no feed of its own; without them it
+        // still does.
+        let mut host = serde_json::json!({
+            "id": "com.example.app", "version": "1.2.0",
+            "extensions": { "api": "1.0", "roots": [public()] },
+        });
+        assert!(Config::parse(&serde_json::to_vec(&host).unwrap()).is_ok());
+        host.as_object_mut().unwrap().remove("extensions");
+        assert!(Config::parse(&serde_json::to_vec(&host).unwrap()).is_err());
     }
 
     #[test]
