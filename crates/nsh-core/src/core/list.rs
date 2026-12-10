@@ -401,6 +401,8 @@ const LEAD_DECAY: f32 = 0.75;
 const END_THRESHOLD: f32 = 1.0;
 /// Default `loadMoreAtStartThreshold`, in viewports.
 const START_THRESHOLD: f32 = 1.0;
+/// How many rows past the render window `onPrefetch` reports.
+const PREFETCH_LOOKAHEAD: u32 = 6;
 /// With `maintainVisibleContentPosition={{ animated }}`: how far the end
 /// must move away at once, in viewports, for the list to animate there
 /// rather than jump. Text streaming into the last row moves it a line or
@@ -735,6 +737,10 @@ pub(super) struct ListState {
     pub(super) revealing: bool,
     /// `loadMoreAtStartThreshold`, in viewports.
     pub(super) start_threshold: f32,
+    /// The lookahead `onPrefetch` last covered (items `first..=last`); `None`
+    /// after a change of the items that moves or replaces rows, which starts
+    /// over.
+    prefetched: Option<(u32, u32)>,
     /// Main-axis offset the list's window is at, in content coordinates:
     /// the platform's reports, the jumps the core sent at once, and the
     /// targets its pending scrolls replay over reports that predate them.
@@ -861,6 +867,7 @@ impl ListState {
             revealing: false,
             resized: false,
             start_threshold: START_THRESHOLD,
+            prefetched: None,
             offset: 0.0,
             viewport: 0.0,
             inset: (0.0, 0.0),
@@ -1008,6 +1015,11 @@ impl ListState {
             .map(|(index, from_top)| (index - removed + inserted, from_top));
         let natural_before = self.natural_offset();
         let old_count = self.count;
+        // Rows replaced or moved: the lookahead starts over. A pure append
+        // leaves the rows it named where they were.
+        if removed != 0 || at != old_count {
+            self.prefetched = None;
+        }
         self.count = self.count - removed + inserted;
         if !self.sizes.items.is_empty() {
             if at == 0 && removed == old_count {
@@ -1076,6 +1088,7 @@ impl ListState {
             return;
         }
         self.items_changed = true;
+        self.prefetched = None;
         self.pin = None;
         self.reorder_sparse(diff);
     }
@@ -1273,7 +1286,7 @@ impl ListState {
             if self.inverted {
                 // `anchor_end` restores the natural offset the list had;
                 // the visible rows need it moved by as much as they did.
-                let delta = (self.item_at(moved_to) - from_top).max(0.0) - natural_before;
+                let delta = (self.item_at(moved_to) - from_top).max(-self.inset.1) - natural_before;
                 self.offset -= delta;
                 self.splice_anchor -= delta;
             } else {
@@ -1395,8 +1408,12 @@ impl ListState {
 
     /// [`ListState::keeps_visible_rows`] with the viewport at `natural`.
     fn keeps_visible_rows_at(&self, natural: f32) -> bool {
+        // At rest, an inverted list's viewport starts the trailing inset
+        // before item 0 (under a composer floating over it).
         !self.inverted
-            || (self.loads_at_start && !self.anchored_end.is_nan() && natural > PIN_SLACK)
+            || (self.loads_at_start
+                && !self.anchored_end.is_nan()
+                && natural + self.inset.1 > PIN_SLACK)
     }
 
     /// Where the viewport starts in natural coordinates while a layout
@@ -1411,7 +1428,9 @@ impl ListState {
     /// scroll view clamps it (#3925).
     fn measuring_natural_offset(&self) -> f32 {
         if self.inverted && !self.anchored_end.is_nan() {
-            self.anchored_end - self.offset - self.measured_scroll
+            // The end it anchored to rests the content's end the trailing
+            // inset above the viewport's end.
+            self.anchored_end - self.inset.1 - self.offset - self.measured_scroll
         } else if self.inverted {
             self.natural_offset()
         } else if self.parent {
@@ -1843,7 +1862,12 @@ impl ListState {
     /// scrolls).
     pub(super) fn content_len(&self) -> f32 {
         let total = self.blocks().total;
-        if self.inverted || self.bottom() {
+        if self.inverted {
+            // What the content insets leave of the viewport: short content
+            // lies between them, where the platforms rest a scroll view too
+            // short to scroll.
+            total.max((self.viewport - self.inset.0 - self.inset.1).max(0.0))
+        } else if self.bottom() {
             total.max(self.viewport)
         } else {
             total
@@ -1958,6 +1982,10 @@ impl ListState {
                 s.placed = None;
             }
         }
+        if count < old {
+            // Rows past the new end went: the lookahead starts over.
+            self.prefetched = None;
+        }
         if count < old && !self.sizes.items.is_empty() {
             self.sizes.items.split_off(&count);
             self.sizes.row_deltas.truncate(self.row_count());
@@ -2005,6 +2033,8 @@ impl ListState {
             self.columns = columns;
             // Cells change width: their sizes are measured again.
             self.sizes.clear();
+            // Items regroup into other rows: the lookahead starts over.
+            self.prefetched = None;
             self.cells_cross = f32::NAN;
             self.dirty = true;
             if let Some((index, from_top)) = anchor {
@@ -2230,7 +2260,7 @@ impl ListState {
         match (keep, self.inverted) {
             (false, _) => 0.0,
             (true, false) => delta,
-            (true, true) => -delta.max(-natural),
+            (true, true) => -delta.max(-(natural + self.inset.1)),
         }
     }
 
@@ -2361,7 +2391,7 @@ impl ListState {
             self.offset = end;
             return delta;
         }
-        let end = (self.content_len() - self.viewport).max(0.0);
+        let end = self.own_end();
         let delta = if self.anchored_end.is_nan() {
             end - self.offset
         } else {
@@ -2405,7 +2435,7 @@ impl ListState {
     pub(super) fn jump(&mut self, offset: f32) {
         self.offset = offset;
         if self.inverted {
-            self.anchored_end = (self.content_len() - self.viewport).max(0.0);
+            self.anchored_end = self.own_end();
         }
         self.dirty = true;
     }
@@ -2430,7 +2460,8 @@ impl ListState {
 
     pub(super) fn end_offset(&self) -> f32 {
         if self.inverted {
-            0.0
+            // Its end is at the top, under the leading inset.
+            -self.inset.0
         } else if self.parent {
             // The list's end at the end of the viewport.
             let (min, max) = self.limits;
@@ -2871,6 +2902,51 @@ impl ListState {
             self.by_index.remove(&i);
             self.free.push(slot);
         }
+    }
+
+    /// The items `onPrefetch` reports after a window update: the
+    /// [`PREFETCH_LOOKAHEAD`] rows just past the render window in the
+    /// direction of travel (towards the end until the user scrolls back),
+    /// less those the lookahead of the report before already held, as
+    /// items `first..=last`. Two ranges when the lookahead grew on both
+    /// sides of the last one; none while it stays (an idle list reports
+    /// nothing) or at an end. A change of the items starts over, as indices
+    /// may name other items now; rows added at the end do not.
+    pub(super) fn prefetch(&mut self) -> [Option<(u32, u32)>; 2] {
+        let lookahead = self.lookahead();
+        let before = std::mem::replace(&mut self.prefetched, lookahead);
+        let Some((first, last)) = lookahead else {
+            return [None, None];
+        };
+        match before {
+            Some((f, l)) if f <= last && first <= l => [
+                (first < f).then(|| (first, f - 1)),
+                (last > l).then(|| (l + 1, last)),
+            ],
+            _ => [Some((first, last)), None],
+        }
+    }
+
+    /// The rows `onPrefetch` looks ahead to now, as items (`prefetch`).
+    fn lookahead(&self) -> Option<(u32, u32)> {
+        if self.count == 0 || self.viewport <= 0.0 {
+            return None;
+        }
+        let (start, end) = self.item_window(self.natural_offset());
+        let (first, last) = self.items_in(start, end)?;
+        let (first_row, last_row) = (self.row_of(first), self.row_of(last));
+        let rows = self.row_of(self.count - 1) + 1;
+        let ahead = PREFETCH_LOOKAHEAD;
+        let (from, to) = if self.lead < 0.0 {
+            (first_row > 0).then(|| (first_row.saturating_sub(ahead), first_row - 1))?
+        } else {
+            (last_row + 1 < rows)
+                .then(|| (last_row + 1, last_row.saturating_add(ahead).min(rows - 1)))?
+        };
+        Some((
+            from * self.columns,
+            (to.saturating_add(1).saturating_mul(self.columns) - 1).min(self.count - 1),
+        ))
     }
 
     /// The viewable items under the list's viewability rules (React
@@ -3521,6 +3597,91 @@ mod tests {
     }
 
     #[test]
+    fn inverted_lists_rest_with_their_first_item_above_the_trailing_inset() {
+        // A chat: a card floats over the list's top and a composer over its
+        // bottom, each with a content inset to keep the rows clear of it.
+        let mut l = list(40, 50.0, 800.0);
+        l.set_inverted(true);
+        l.inset = (120.0, 100.0);
+        l.anchor_end(0.0);
+        // Item 0 ends where the composer starts, not under it, and the list
+        // is at its start.
+        let item_0_end = l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset;
+        assert_eq!(item_0_end, 700.0);
+        assert_eq!(l.offset, l.offset_limits().1);
+        // The viewport itself starts under the composer: the rows it shows
+        // are the ones between the card and the composer, not the ones
+        // above the screen.
+        assert_eq!(l.natural_offset(), -100.0);
+        assert_eq!(l.viewable_items(), Some((0, 13)));
+        // A chat that loads at its start is at its start: a new message
+        // shows, until the user scrolls away from item 0.
+        l.loads_at_start = true;
+        assert!(!l.keeps_visible_rows());
+        l.offset -= 2.0 * PIN_SLACK;
+        assert!(l.keeps_visible_rows());
+        l.offset += 2.0 * PIN_SLACK;
+        // Its end (the oldest rows) is at the top, under the card.
+        assert_eq!(l.end_offset(), -120.0);
+        // The composer grows a line: the list keeps item 0 above it, and
+        // back when it shrinks.
+        l.inset = (120.0, 140.0);
+        assert_eq!(l.anchor_end(0.0), 40.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 660.0);
+        l.inset = (120.0, 100.0);
+        assert_eq!(l.anchor_end(0.0), -40.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 700.0);
+        // A thread shorter than the screen lies between the insets, where
+        // the platforms rest a scroll view too short to scroll.
+        let mut l = list(3, 50.0, 800.0);
+        l.set_inverted(true);
+        l.inset = (120.0, 100.0);
+        l.anchor_end(0.0);
+        assert_eq!(l.offset_limits(), (-120.0, -120.0));
+        assert_eq!(l.offset, -120.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 700.0);
+        assert_eq!(l.to_content(l.item_at(2), 50.0) - l.offset, 550.0);
+        assert_eq!(l.viewable_items(), Some((0, 2)));
+        // The composer grows: the rows move up with it, the list still at
+        // its start under the card.
+        l.inset = (120.0, 140.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, -120.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 660.0);
+    }
+
+    #[test]
+    fn inverted_lists_scrolled_within_their_trailing_inset_keep_the_visible_rows() {
+        // A chat scrolled up less than its composer's inset is away from
+        // its start: changes around item 0 keep what shows in place, as
+        // they do further up.
+        let on_screen = |l: &ListState, i: u32| l.to_content(l.item_at(i), 50.0) - l.offset;
+        let mut l = list(100, 50.0, 400.0);
+        l.set_inverted(true);
+        l.loads_at_start = true;
+        l.inset = (0.0, 100.0);
+        l.anchor_end(0.0);
+        assert_eq!(l.offset, 4700.0);
+        l.measured(0, 50.0);
+        l.anchor_end(0.0);
+        l.reported(4650.0, 0);
+        assert_eq!(l.natural_offset(), -50.0);
+        // Item 0 grows (a reaction): it grows down, under the composer,
+        // the rows above it stay.
+        let before = on_screen(&l, 1);
+        let scroll = l.measured(0, 60.0);
+        l.offset += scroll;
+        l.anchor_end(0.0);
+        assert_eq!(on_screen(&l, 1), before);
+        // A new message arrives before item 0: the rows on screen stay.
+        let before = on_screen(&l, 1);
+        l.splice(0, 0, 1);
+        l.take_splice_anchor();
+        l.anchor_end(0.0);
+        assert_eq!(on_screen(&l, 2), before);
+    }
+
+    #[test]
     fn inverted_lists_load_at_their_start_and_keep_the_visible_rows() {
         let mut l = list(100, 50.0, 400.0);
         l.set_inverted(true);
@@ -3842,6 +4003,58 @@ mod tests {
         l.update_window(&mut binds);
         assert!(bound(&l, 30) && bound(&l, 0), "{binds:?}");
         assert!(!bound(&l, 60));
+    }
+
+    #[test]
+    fn prefetch_reports_the_rows_ahead_in_the_direction_of_travel_once() {
+        let window = |l: &ListState| {
+            let (start, end) = l.item_window(l.natural_offset());
+            l.items_in(start, end).unwrap()
+        };
+        let reported = |l: &mut ListState| l.prefetch().into_iter().flatten().collect::<Vec<_>>();
+        let mut l = list(200, 50.0, 400.0);
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        // At rest where it opens: the rows past the window, towards the end.
+        let (_, last) = window(&l);
+        assert_eq!(reported(&mut l), [(last + 1, last + 6)]);
+        // Idle: nothing more.
+        assert_eq!(reported(&mut l), []);
+        // Scrolled down: only the rows that came into the lookahead.
+        l.reported(500.0, 0);
+        l.update_window(&mut binds);
+        let (_, next) = window(&l);
+        assert!(next > last);
+        assert_eq!(reported(&mut l), [(last + 7, next + 6)]);
+        // Far down, then back up: the rows before the window.
+        l.reported(3000.0, 0);
+        l.update_window(&mut binds);
+        reported(&mut l);
+        l.reported(2800.0, 0);
+        l.update_window(&mut binds);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // A change of the items starts over.
+        l.set_count(150);
+        l.update_window(&mut binds);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // Rows replaced at the start: the lookahead is reported again, from the
+        // window after the update, still in the direction of travel (back).
+        l.splice(0, 5, 5);
+        l.update_window(&mut binds);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // Rows appended at the end: nothing; the lookahead holds.
+        l.splice(l.count, 0, 10);
+        l.update_window(&mut binds);
+        assert_eq!(reported(&mut l), []);
+        // In whole rows of columns.
+        let mut l = list(200, 50.0, 400.0);
+        l.set_columns(3);
+        l.update_window(&mut binds);
+        let (_, last) = window(&l);
+        assert_eq!(reported(&mut l), [(last + 1, last + 18)]);
     }
 
     #[test]

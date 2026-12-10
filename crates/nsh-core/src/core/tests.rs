@@ -16744,6 +16744,68 @@ fn attachments_are_laid_out_in_their_texts_width() {
     );
 }
 
+/// In a terminal an attachment whose width is auto keeps its content's
+/// width rather than filling its text's, as an `inline-block` shrinks to
+/// fit: a mention stays on the line between the words around it.
+#[test]
+fn an_attachment_shrinks_to_fit_in_a_terminal() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        cell: Some(size_pt(8.0, 16.0)),
+        ..Default::default()
+    });
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 3,
+                text: "ab".into(),
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 6,
+                text: "xy".into(),
+            },
+            insert(5, 6),
+            insert(4, 5),
+            insert(2, 3),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    let mut batch = c.commit().unwrap();
+    while let Some(next) = c.commit() {
+        batch.items.extend(next.items);
+    }
+    let text = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the text is sent");
+    let widths: Vec<_> = text.attachments.iter().map(|a| a.width.0).collect();
+    assert_eq!(widths, vec![16.0], "two Cells, not the text's width");
+}
+
 #[test]
 fn views_inside_text_are_attachments() {
     let mut c = core();
@@ -16909,6 +16971,19 @@ fn views_inside_text_are_attachments() {
         align_of(&mut c, "baseline"),
         Some(crate::VerticalAlign::Baseline)
     );
+    // A baseline shift stands it on the baseline, raised or lowered by
+    // what the core resolves from the font around it (14 pt here).
+    let shift_of = |c: &mut Core<FakeEngine>, align: &str| {
+        let align = align_of(c, align)?;
+        let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
+        let cx = c.text_cx(layout);
+        Some((align, cx.alignments.shift(cx.text.attachments[0].index)))
+    };
+    use crate::VerticalAlign::Baseline;
+    assert_eq!(shift_of(&mut c, "super"), Some((Baseline, Points(5.0))));
+    assert_eq!(shift_of(&mut c, "sub"), Some((Baseline, Points(-3.0))));
+    assert_eq!(shift_of(&mut c, "-2px"), Some((Baseline, Points(-2.0))));
+    assert_eq!(align_of(&mut c, "baseline"), Some(Baseline));
 
     // Taken out of the text: its view leaves the text view.
     apply(
@@ -30756,6 +30831,45 @@ mod views {
             "{:?}",
             texts(&batch)
         );
+    }
+
+    thread_local! {
+        static ACCENT_RUNS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[component]
+    fn Accent() -> impl IntoElement {
+        effect(move || {
+            accent_color();
+            ACCENT_RUNS.with(|n| n.set(n.get() + 1));
+        });
+        text(move || match accent_color() {
+            Some(accent) => format!("{} {}", accent.light.to_hex(), accent.dark.to_hex()),
+            None => "none".into(),
+        })
+    }
+
+    #[test]
+    fn the_accent_color_follows_the_system_and_notifies_only_its_readers() {
+        ACCENT_RUNS.with(|n| n.set(0));
+        let mut c = core();
+        c.mount_root(&Root::new::<Accent>(|| ()));
+        assert_eq!(texts(&c.commit().unwrap()), ["none"]);
+        let mut environment = crate::element::Environment {
+            accent_color: Some(AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+            ..Default::default()
+        };
+        c.set_environment(environment);
+        assert_eq!(texts(&c.commit().unwrap()), ["#005FB8 #60CDFF"]);
+        assert_eq!(ACCENT_RUNS.with(Cell::get), 2);
+        // Another part of the environment leaves its readers be.
+        environment.font_scale = 1.5;
+        c.set_environment(environment);
+        c.commit();
+        assert_eq!(ACCENT_RUNS.with(Cell::get), 2);
+        environment.accent_color = None;
+        c.set_environment(environment);
+        assert_eq!(texts(&c.commit().unwrap()), ["none"]);
     }
 
     thread_local! {
@@ -68304,8 +68418,9 @@ fn span_padding_widens_its_box_in_the_line() {
     let batch = c.commit().unwrap();
     let text = text_item(&batch).unwrap();
     // An empty attachment at each end of the span takes its padding in the
-    // line, in the span's background.
-    assert_eq!(text.text, "a \u{FFFC}b\u{FFFC} c");
+    // line, in the span's background, glued to the span's characters by a
+    // word joiner on its inner side.
+    assert_eq!(text.text, "a \u{FFFC}\u{2060}b\u{2060}\u{FFFC} c");
     let pads: Vec<_> = text
         .attachments
         .iter()
@@ -68313,15 +68428,41 @@ fn span_padding_widens_its_box_in_the_line() {
         .collect();
     assert_eq!(
         pads,
-        [(2, Points(4.0), Points(0.0)), (4, Points(4.0), Points(0.0))]
+        [(2, Points(4.0), Points(0.0)), (6, Points(4.0), Points(0.0))]
     );
-    for i in 2..5 {
+    for i in 2..7 {
         assert_eq!(text.background_at(i).map(|b| b.node), Some(4));
     }
-    assert_eq!(text.background_at(5), None);
+    assert_eq!(text.background_at(7), None);
     // Copies and reads without them.
     assert_eq!(text.copied_text(0..text.len_utf16()), "a b c");
+    assert_eq!(text.copied_utf16_len(0..text.len_utf16()), 5);
+    assert_eq!(text.copied_html(0..text.len_utf16()).0, "a b c");
     assert_eq!(text.visible_text(), "a b c");
+    assert_eq!(text.text_without_attachments(0..text.len_utf16()), "a b c");
+    // A line may break before the padding at the span's start and after
+    // the one at its end, never between the padding and the span's
+    // characters (UAX #14, as every engine breaks lines).
+    let breaks: Vec<usize> = unicode_linebreak::linebreaks(&text.text)
+        .map(|(i, _)| text.text[..i].encode_utf16().count())
+        .collect();
+    assert_eq!(breaks, [2, 8, 9]);
+    // The app's offsets skip the padding and its glue.
+    let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
+    let spacers = c.text_cx(layout).spacers.clone();
+    assert_eq!(spacers, [2, 3, 5, 6]);
+    let geometry = crate::text::TextGeometry::new(
+        std::rc::Rc::new(crate::text::ApproxTextEngine),
+        crate::text::ApproxTextEngine.layout(
+            &crate::text::ApproxTextEngine.prepare(&text),
+            size_pt(320.0, 20.0),
+        ),
+        text.clone(),
+        &spacers,
+    );
+    let lines = geometry.lines();
+    assert_eq!((lines[0].start, lines[0].end), (0, 5));
+    assert_eq!(lines[0].text, "a b c");
 
     // Another padding lays the text out again.
     apply(&mut c, vec![span_style(6.0)]);
@@ -68352,6 +68493,102 @@ fn span_padding_widens_its_box_in_the_line() {
     assert!(text.attachments.is_empty());
     let b = text.background_at(2).unwrap();
     assert_eq!((b.top, b.bottom), (Points(3.0), Points(1.0)));
+}
+
+#[test]
+fn span_vertical_align_shifts_its_baseline() {
+    // <Text fontSize=15>a<Text super>2<Text verticalAlign=3>x</Text></Text>
+    //   <Text sub>i</Text></Text>
+    let mut c = core();
+    let span = |id: NodeId, parent: NodeId| {
+        [
+            Op::Create { id, tag: Tag::Text },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let raw = |id: NodeId, parent: NodeId, text: &str| {
+        [
+            Op::CreateText {
+                id,
+                text: text.into(),
+            },
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut ops = vec![Op::Create {
+        id: 2,
+        tag: Tag::Text,
+    }];
+    ops.push(style_op(2, &[("fontSize", StyleValue::Number(15.0))]));
+    ops.extend(raw(3, 2, "a"));
+    ops.extend(span(4, 2));
+    ops.push(style_op(4, &[("verticalAlign", StyleValue::Str("super"))]));
+    ops.extend(raw(5, 4, "2"));
+    ops.extend(span(6, 4));
+    ops.push(style_op(
+        6,
+        &[
+            ("verticalAlign", StyleValue::Number(3.0)),
+            ("fontSize", StyleValue::Number(10.0)),
+        ],
+    ));
+    ops.extend(raw(7, 6, "x"));
+    ops.extend(span(8, 2));
+    ops.push(style_op(8, &[("verticalAlign", StyleValue::Str("sub"))]));
+    ops.extend(raw(9, 8, "i"));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(&mut c, ops);
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.text, "a2xi");
+    let shift = |i: u32| text.span_at(i).unwrap().style.baseline_shift;
+    // Super: a third of the parent's 15 pt and a point; a length nested in
+    // it adds to it; sub: a fifth and a point, down.
+    assert_eq!(
+        [shift(0), shift(1), shift(2), shift(3)],
+        [Points(0.0), Points(6.0), Points(9.0), Points(-4.0)]
+    );
+    // A shift is layout: the text lays out again.
+    let mut moved = (*text).clone();
+    moved.spans[1].style.baseline_shift = Points(5.0);
+    assert!(!moved.layout_eq(&text));
+    assert_ne!(moved.layout_hash(), text.layout_hash());
+
+    // Changing it builds the text again; a percentage is of the span's line
+    // height.
+    apply(
+        &mut c,
+        vec![style_op(
+            8,
+            &[
+                ("verticalAlign", StyleValue::Str("-50%")),
+                ("lineHeight", StyleValue::Number(20.0)),
+            ],
+        )],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.span_at(3).unwrap().style.baseline_shift, Points(-10.0));
+    // The values that place by the font's edges shift no span.
+    apply(
+        &mut c,
+        vec![style_op(
+            8,
+            &[("verticalAlign", StyleValue::Str("text-top"))],
+        )],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.span_at(3).unwrap().style.baseline_shift, Points(0.0));
 }
 
 #[test]
@@ -69663,7 +69900,7 @@ mod resolved_style_cache {
                 n.rtl,
                 n.has_logical,
                 n.z_index,
-                n.vertical_align,
+                n.rare().vertical_align,
                 n.rare().resting_fill,
                 n.frame,
                 n.direction,

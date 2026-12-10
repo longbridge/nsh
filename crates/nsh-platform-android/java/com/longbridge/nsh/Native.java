@@ -107,6 +107,7 @@ final class Native {
     static final int BACK_PROGRESS = 95;
     static final int FLOATING_CURSOR = 96;
     static final int READY = 97;
+    static final int PREFETCH = 98;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -315,9 +316,11 @@ final class Native {
      * languages: the preferred languages' tags, most preferred first, comma-separated.
      * regional: the system's format locale's tag, with Android 14's regional
      * preferences as its Unicode extension (`en-US-u-fw-mon-mu-celsius`).
+     * accent: the system's accent color in light and in dark (ARGB), or null
+     * without one (before Android 12).
      */
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
-            String languages, String regional);
+            String languages, String regional, int[] accent);
 
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
 

@@ -38,11 +38,12 @@ use objc2_core_text::{
     CTFramesetter, CTLine, CTLineBoundsOptions, CTLineTruncationType, CTParagraphStyle,
     CTParagraphStyleSetting, CTParagraphStyleSpecifier, CTRun, CTRunDelegate,
     CTRunDelegateCallbacks, CTRunStatus, CTTextAlignment, CTTypesetter, CTWritingDirection,
-    kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
-    kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
-    kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorFromContextAttributeName,
-    kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
-    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
+    kCTBaselineOffsetAttributeName, kCTFontAttributeName, kCTFontCascadeListAttribute,
+    kCTFontFamilyNameAttribute, kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag,
+    kCTFontOpenTypeFeatureValue, kCTFontTraitsAttribute, kCTFontWeightTrait,
+    kCTForegroundColorFromContextAttributeName, kCTKernAttributeName, kCTLanguageAttributeName,
+    kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
+    kCTUnderlineStyleAttributeName,
 };
 
 mod raster;
@@ -582,13 +583,20 @@ impl CoreTextEngine {
     /// grows past `lineHeight`, combine the widest extent above and below
     /// the baseline across attachments and spans so mixed alignments or
     /// larger text spans on that line are not clamped by `CTParagraphStyle`.
+    /// A span's baseline shift (`ResolvedTextStyle::baseline_shift`,
+    /// `kCTBaselineOffsetAttributeName`) moves its extent as it moves an
+    /// attachment's.
     fn tallest_attachment_line(
         &self,
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> CGFloat {
         let line_height = line_height(text);
-        if line_height <= 0.0 || text.attachments.is_empty() {
+        let shifted = text
+            .spans
+            .iter()
+            .any(|s| s.start < s.end && s.style.baseline_shift != Points::ZERO);
+        if line_height <= 0.0 || (text.attachments.is_empty() && !shifted) {
             return 0.0;
         }
         let (mut fit_up, mut fit_down, mut fit_lead) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -612,7 +620,11 @@ impl CoreTextEngine {
             let f = self.fonts.get(&span.style);
             // SAFETY: a valid font.
             let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
-            if ascent + descent + leading <= line_height + 1e-4 {
+            let shift = span.style.baseline_shift.0 as CGFloat;
+            let (ascent, descent) = ((ascent + shift).max(0.0), (descent - shift).max(0.0));
+            // A shifted run counts as an attachment does: its line holds
+            // it wherever it reaches.
+            if shift != 0.0 || ascent + descent + leading <= line_height + 1e-4 {
                 fit_up = fit_up.max(ascent);
                 fit_down = fit_down.max(descent);
                 fit_lead = fit_lead.max(leading);
@@ -728,6 +740,16 @@ impl CoreTextEngine {
             {
                 let kern = CFNumber::new_cgfloat(style.letter_spacing.0 as CGFloat);
                 set(range, unsafe { kCTKernAttributeName }, kern.as_ref());
+            }
+            // `verticalAlign` on a span: CoreText moves the run's glyph
+            // positions up by it and grows its line to hold them.
+            if style.baseline_shift != Points::ZERO {
+                let shift = CFNumber::new_cgfloat(style.baseline_shift.0 as CGFloat);
+                set(
+                    range,
+                    unsafe { kCTBaselineOffsetAttributeName },
+                    shift.as_ref(),
+                );
             }
             let custom = style.decoration_style != nsh_core::DecorationStyle::Solid
                 || style.decoration_thickness.is_some()
@@ -2378,6 +2400,11 @@ fn draw_backgrounds(
                 // around it sets the box.
                 if text.attachments.iter().any(|a| a.index == index) {
                     (ascent, descent) = (0.0, 0.0);
+                } else {
+                    // A shifted run's glyphs (`kCTBaselineOffsetAttributeName`)
+                    // stand above the baseline by their position: its box
+                    // goes with them.
+                    (ascent, descent) = (ascent + first.y, descent - first.y);
                 }
                 pieces.push(nsh_core::LinePiece {
                     x: Points((line.origin.x + first.x) as f32),
@@ -3916,6 +3943,12 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
             if thickness <= 0.0 {
                 thickness = font.underline_thickness().max(1.0);
             }
+            // The lines of a shifted run go with its glyphs.
+            let shift = attributes
+                .get(kCTBaselineOffsetAttributeName)
+                .and_then(|n| n.downcast::<CFNumber>().ok())
+                .and_then(|n| n.as_cgfloat())
+                .unwrap_or(0.0);
             let mut positions = Vec::new();
             stretches.each(run, |range, span| {
                 if span.hidden {
@@ -3927,7 +3960,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                 let x = line.origin.x + left;
                 let color = cg_color(span.decoration_color.unwrap_or(span.color));
                 if strike {
-                    let y = line.origin.y + font.x_height() / 2.0;
+                    let y = line.origin.y + shift + font.x_height() / 2.0;
                     stroke_decoration(cx, &color, style, x, y, width, thickness);
                 }
                 if under {
@@ -3942,7 +3975,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                         &color,
                         style,
                         x,
-                        line.origin.y - below,
+                        line.origin.y + shift - below,
                         width,
                         thickness,
                     );
@@ -3957,6 +3990,83 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    #[test]
+    fn baseline_shift_grows_the_line_of_a_shifted_run() {
+        let engine = CoreTextEngine::default();
+        let height = |shift: f32, line_height: f32| {
+            let base = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let mut text = AttributedText::default();
+            text.push("x", base);
+            text.push(
+                "2",
+                ResolvedTextStyle {
+                    font_size: Points(10.0),
+                    baseline_shift: Points(shift),
+                    ..base
+                },
+            );
+            text.push("y", base);
+            engine.measure(&engine.prepare(&text), None).height.0
+        };
+        let flat = height(0.0, 0.0);
+        // Raised past the 14 pt text's ascent, or lowered past its
+        // descent: the line holds the shifted glyphs.
+        assert!(
+            height(12.0, 0.0) >= flat + 7.0,
+            "{flat} {}",
+            height(12.0, 0.0)
+        );
+        assert!(
+            height(-9.0, 0.0) >= flat + 5.0,
+            "{flat} {}",
+            height(-9.0, 0.0)
+        );
+        // A superscript's shift keeps a 10 pt run inside the line.
+        assert_eq!(height(4.0, 0.0), flat);
+        // A fixed line height holds what fits and grows for what does not,
+        // as for attachments.
+        assert_eq!(height(4.0, 24.0), 24.0);
+        assert!(height(20.0, 24.0) > 24.0, "{}", height(20.0, 24.0));
+    }
+
+    #[test]
+    fn padding_glued_to_its_span_wraps_with_it() {
+        // `aaaa <Text paddingHorizontal=30>bbbb</Text> cc` as the core
+        // builds it: the padding's empty attachments, glued to the span's
+        // characters by word joiners.
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        let pad = Size {
+            width: Points(30.0),
+            height: Points::ZERO,
+        };
+        let mut text = AttributedText::default();
+        text.push("aaaa ", style);
+        text.push_attachment(pad, style);
+        text.push("\u{2060}bbbb\u{2060}", style);
+        text.push_attachment(pad, style);
+        text.push(" cc", style);
+        let prepared = engine.prepare(&text);
+        let mut word = AttributedText::default();
+        word.push("bbbb", style);
+        let word = engine.measure(&engine.prepare(&word), None).width;
+        // Room for the padded span, not for the words before it too.
+        let width = word + Points(64.0);
+        let size = engine.measure(&prepared, Some(width));
+        let lines = engine.lines(&engine.layout(&prepared, size));
+        let starts: Vec<u32> = lines.iter().map(|l| l.start).collect();
+        // The padding at the span's start goes to the next line with it,
+        // and the one at its end stays there: the line breaks after it.
+        assert_eq!(starts, [0, 5, 14], "{lines:?}");
+    }
 
     #[test]
     fn explicit_features_change_ligature_measurement() {

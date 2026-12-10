@@ -818,8 +818,6 @@ struct Node {
     events: EventMask,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
-    /// `verticalAlign`: where it sits in its line as an attachment.
-    vertical_align: crate::style::VerticalAlign,
     /// Laid out right to left (the resolved `direction`).
     rtl: bool,
     /// `direction`: `None` inherits.
@@ -917,6 +915,9 @@ struct Node {
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
+    /// `verticalAlign`: where it sits in its line as an attachment, or
+    /// how far a span's baseline is shifted; most nodes keep the default.
+    vertical_align: crate::style::VerticalAlign,
     image: Option<Box<ImageState>>,
     /// Switches, sliders, activity indicators, web views and videos.
     control: Option<Box<NativeProps>>,
@@ -1037,6 +1038,7 @@ impl Default for Rare {
     fn default() -> Self {
         Self {
             inline_style: StylePatch::default(),
+            vertical_align: crate::style::VerticalAlign::Baseline,
             image: None,
             component: None,
             control: None,
@@ -1346,7 +1348,6 @@ impl Node {
             pointer_auto_inside: false,
             events: EventMask::default(),
             z_index: 0,
-            vertical_align: crate::style::VerticalAlign::Baseline,
             rtl: false,
             direction: None,
             has_logical: false,
@@ -6426,11 +6427,11 @@ impl<M: TextEngine> Core<M> {
         let animation_changed = node.rare().animated != animated;
         let paint_changed = !opt_rc_eq(node.rare().paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
-        // An attachment's place in its line is part of its block's text.
-        let align_changed =
-            node.vertical_align != vertical_align && node.inline && node.kind != Kind::Text;
+        // An attachment's place in its line is part of its block's text,
+        // and so is a span's baseline shift.
+        let align_changed = node.rare().vertical_align != vertical_align && node.inline;
         // ... and so is the content's of a render placed there.
-        let content_align_changed = node.vertical_align != vertical_align && !node.inline;
+        let content_align_changed = node.rare().vertical_align != vertical_align && !node.inline;
         let accent_changed = !view_same && node.view_style.accent_color != new_view.accent_color;
         // The color transition the texts inside ease their inherited color
         // with ([`Inherited::color_transition`]).
@@ -6444,7 +6445,7 @@ impl<M: TextEngine> Core<M> {
         }
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
-        node.vertical_align = vertical_align;
+        node.set_rare(vertical_align, |r| &mut r.vertical_align);
         if !view_same || animation_changed {
             self.sync_reclaim_self(key);
         }
@@ -12600,6 +12601,16 @@ impl<M: TextEngine> Core<M> {
                 Kind::Text => {
                     let start = out.len_utf16();
                     let mut inner = style.inherit(&child.text_style);
+                    // `verticalAlign` (`sub`, `super`, a length) moves
+                    // its baseline from its parent's, and the spans inside
+                    // it with it, as CSS shifts an inline box.
+                    if let Some(shift) = child
+                        .rare()
+                        .vertical_align
+                        .baseline_shift(style.font_size, inner.approx_line_height())
+                    {
+                        inner.baseline_shift += shift;
+                    }
                     if let Some(mut b) = span_background(&child.view_style, child.id) {
                         (b.top, b.bottom) = span_vertical_padding(child);
                         inner.background = Some(b);
@@ -12617,17 +12628,35 @@ impl<M: TextEngine> Core<M> {
                     let hovers = tracked & crate::tailwind::state::HOVERED != 0;
                     // Horizontal padding takes room in the line, as a CSS
                     // inline box's does: an empty attachment at each end in
-                    // the span's style, so its background spans it too.
+                    // the span's style, so its background spans it too,
+                    // glued to the span's characters by a word joiner on
+                    // its inner side, so a line breaks around the padded
+                    // span as around its characters, never between them and
+                    // their padding (`crate::text::PADDING_GLUE`). Both are
+                    // synthetic: offsets for the app skip them.
                     let (first, last) = span_padding(child, out.rtl);
-                    let pad = |out: &mut AttributedText, spacers: &mut Vec<u32>, w: f32| {
-                        if w > 0.0 {
+                    let pad =
+                        |out: &mut AttributedText, spacers: &mut Vec<u32>, w: f32, start: bool| {
+                            if w <= 0.0 {
+                                return;
+                            }
+                            let glue = |out: &mut AttributedText, spacers: &mut Vec<u32>| {
+                                spacers.push(out.len_utf16());
+                                let mut buf = [0; 4];
+                                out.push(crate::text::PADDING_GLUE.encode_utf8(&mut buf), inner);
+                            };
+                            if !start {
+                                glue(out, spacers);
+                            }
                             spacers.push(out.len_utf16());
                             out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
-                        }
-                    };
-                    pad(out, &mut parts.spacers, first);
+                            if start {
+                                glue(out, spacers);
+                            }
+                        };
+                    pad(out, &mut parts.spacers, first, true);
                     self.collect_text(c, inner, out, parts, in_press || press);
-                    pad(out, &mut parts.spacers, last);
+                    pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
                     // no presses (a `RichEditor`'s link mark: the editor's
@@ -12697,10 +12726,30 @@ impl<M: TextEngine> Core<M> {
                                 copy.clone(),
                             ));
                         }
+                        // A baseline shift (`sub`, `super`, a length) is
+                        // resolved here, where the font around it is known,
+                        // and added to the shift of the spans it is in.
+                        let align = self.attachment_align(c);
+                        let shift = align
+                            .baseline_shift(style.font_size, style.approx_line_height())
+                            .map(|own| own + style.baseline_shift)
+                            .unwrap_or(style.baseline_shift);
+                        let align = if is_baseline_shift(align) {
+                            crate::style::VerticalAlign::Baseline
+                        } else {
+                            align
+                        };
+                        parts.alignments.set_shift(out.len_utf16(), shift);
+                        // Engines shift it by its alignments' shift alone:
+                        // its placeholder's run is not shifted again.
+                        let style = ResolvedTextStyle {
+                            baseline_shift: Points::ZERO,
+                            ..style
+                        };
                         parts.alignments.push(
                             out,
                             crate::geometry::size_pt(size.width, size.height),
-                            self.attachment_align(c),
+                            align,
                             style,
                         );
                     }
@@ -12717,14 +12766,13 @@ impl<M: TextEngine> Core<M> {
     fn attachment_align(&self, key: Key) -> crate::style::VerticalAlign {
         use crate::style::VerticalAlign;
         let node = &self.nodes[key as usize];
-        if node.vertical_align != VerticalAlign::Baseline
-            || !self.components.renders.is_place(node.id)
-        {
-            return node.vertical_align;
+        let align = node.rare().vertical_align;
+        if align != VerticalAlign::Baseline || !self.components.renders.is_place(node.id) {
+            return align;
         }
         self.render_content(key)
             .map_or(VerticalAlign::Baseline, |content| {
-                self.nodes[content as usize].vertical_align
+                self.nodes[content as usize].rare().vertical_align
             })
     }
 
@@ -12771,7 +12819,10 @@ impl<M: TextEngine> Core<M> {
     fn attachment_baselines(&mut self, key: Key) -> Vec<(Key, Points)> {
         let mut keys = Vec::new();
         self.attachments_of(key, &mut keys);
-        keys.retain(|&a| self.attachment_align(a) == crate::style::VerticalAlign::Baseline);
+        keys.retain(|&a| {
+            let align = self.attachment_align(a);
+            align == crate::style::VerticalAlign::Baseline || is_baseline_shift(align)
+        });
         keys.into_iter()
             .filter_map(|a| Some((a, self.first_text_baseline(a, true)?)))
             .collect()
@@ -12988,6 +13039,23 @@ impl<M: TextEngine> Core<M> {
             self.attachments_resized = true;
         }
         resized
+    }
+
+    /// Lays out attachment `layout` in its text's content width `width`
+    /// ([`attachment_space`]). One whose own width is auto shrinks to fit,
+    /// as an `inline-block` does: its max-content width when that fits in
+    /// `width`, else `width` (its content wraps). A layout root with an auto
+    /// width would otherwise fill all of `width`.
+    fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
+        if let Some(width) = width
+            && self.layout.style(layout).size.width.is_auto()
+        {
+            self.layout_root(layout, attachment_space(None));
+            if self.layout.unrounded_layout(layout).size.width <= width {
+                return;
+            }
+        }
+        self.layout_root(layout, attachment_space(width));
     }
 
     /// Text blocks whose attachments' content changed are built again.
@@ -15169,6 +15237,21 @@ impl<M: TextEngine> Core<M> {
                 ));
             }
         }
+        // Raised only for lists that listen: the rows next in the
+        // direction of travel, off the frame that scrolled (JS hears it
+        // after this commit's batch).
+        if events.contains(EventKind::Prefetch) {
+            for (first, last) in list.prefetch().into_iter().flatten() {
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Prefetch,
+                    EventPayload::Map(vec![
+                        ("first", PayloadValue::Number(f64::from(first))),
+                        ("last", PayloadValue::Number(f64::from(last))),
+                    ]),
+                ));
+            }
+        }
 
         // Position cells that show their item (the window may have
         // changed which ones). Descendant frames only change when the
@@ -16232,9 +16315,9 @@ fn min_content_width<M: TextEngine>(
 
 /// The space an attachment of a text is laid out in, as CSS lays out an
 /// `inline-block` in its containing block: `width`, the text's content
-/// box's, which its percentages are of and which it shrinks to fit (its
-/// own content's width when narrower, its min-content width at least), and
-/// its content's height. Before the text has a width, its max-content.
+/// box's, which its percentages are of, and its content's height. Before
+/// the text has a width, its max-content. One with an auto width shrinks
+/// to fit in it ([`Core::layout_attachment`]).
 fn attachment_space(width: Option<f32>) -> taffy::Size<AvailableSpace> {
     taffy::Size {
         width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite),
@@ -16986,6 +17069,21 @@ const DISABLED_OFF: [EventKind; 8] = [
 /// Whether `disabled` changes what a view with `events` mounts.
 fn disabling_changes(events: EventMask) -> bool {
     DISABLED_OFF.iter().any(|&e| events.contains(e))
+}
+
+/// Whether `align` moves the baseline an attachment stands on (`sub`,
+/// `super`, a length) rather than placing it by the font's edges: the
+/// core stands it on the baseline with that shift
+/// ([`crate::AttachmentAlignments::shift`]).
+fn is_baseline_shift(align: crate::style::VerticalAlign) -> bool {
+    use crate::style::VerticalAlign;
+    matches!(
+        align,
+        VerticalAlign::Sub
+            | VerticalAlign::Super
+            | VerticalAlign::Length(_)
+            | VerticalAlign::Percent(_)
+    )
 }
 
 /// A span's horizontal padding at its first and last character, in

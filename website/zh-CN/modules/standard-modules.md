@@ -1,10 +1,10 @@
 ---
 title: 标准模块
-description: "十一个 Node 风格的标准模块：固定版本的 LLRT 工具模块，以及经能力检查的文件、进程和网络。"
+description: "十一个面向 TSX 层的标准模块：固定版本的 LLRT 工具模块，以及经能力检查的文件、进程和网络。"
 order: 14.5
 ---
 
-Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 代码使用 Rust 自己的库：见[在 Rust 中](#在-rust-中)）：与 gpui-shell 兼容的 Node 风格接口，运行在应用的 VM 中，由 NSH 的原生运行时实现，能力检查在 Rust 中进行。`.nsh/types` 中的 TypeScript 声明与模块由同一份规格生成，类型所示即运行时所导出。
+Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 代码使用 Rust 自己的库：见[在 Rust 中](#在-rust-中)）。它们基于 JS 为 TSX 层提供基础开发能力，运行在应用的 VM 中，由 NSH 的原生运行时实现，能力检查在 Rust 中进行。部分名称和形状沿用 Node.js 是因为大家熟悉，但它们不是 Node.js 兼容层：只覆盖应用需要的能力，NSH 不会为了让 Node 包原样运行而增加 API。`.nsh/types` 中的 TypeScript 声明与模块由同一份规格生成，类型所示即运行时所导出。
 
 | 模块 | 导出 |
 |---|---|

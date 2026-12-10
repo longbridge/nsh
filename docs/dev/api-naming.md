@@ -156,6 +156,9 @@ go elsewhere under these rules rather than into them.
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
+  The user's accent is `accentColor()`, CSS's `AccentColor` system color as a value (React Native has it only as
+  `PlatformColor` names, one per platform); Rust's `accent_color()` gives both shades as an `AdaptiveColor`, as
+  theme colors are.
 - **Parts**: a component's own `class` / `style` style its main part; every other part gets `<part>Class` /
   `<part>Style`, named after `gpui-base`'s part (`Dialog::backdrop` / `Dialog::popup`; `gpui-component`
   `Settings::header_style`). The part name never repeats the component (`contentStyle`, not `contentContainerStyle`:

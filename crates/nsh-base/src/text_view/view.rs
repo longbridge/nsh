@@ -2339,15 +2339,17 @@ impl Cx {
                 };
                 self.part(span, Part::TextStyle).into_element()
             }
+            // Smaller, and off the baseline as a browser's `<sup>` and
+            // `<sub>` (`vertical-align: super` / `sub`).
             Inline::Superscript { content } => self
                 .part(
-                    self.span(content, key).text_size(rems(0.75)),
+                    self.span(content, key).text_size(rems(0.75)).align_super(),
                     Part::Superscript,
                 )
                 .into_element(),
             Inline::Subscript { content } => self
                 .part(
-                    self.span(content, key).text_size(rems(0.75)),
+                    self.span(content, key).text_size(rems(0.75)).align_sub(),
                     Part::Subscript,
                 )
                 .into_element(),
@@ -2457,6 +2459,7 @@ impl Cx {
                 self.part(
                     text(number)
                         .text_size(rems(0.75))
+                        .align_super()
                         .text_color(move || theme().primary)
                         .role(AccessibilityRole::Link)
                         .on_press(move |press: &PressEvent| {

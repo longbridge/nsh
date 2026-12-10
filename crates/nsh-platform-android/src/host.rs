@@ -1377,7 +1377,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
-/// locale's, with Android 14's regional preferences as its extension.
+/// locale's, with Android 14's regional preferences as its extension;
+/// `accent`: the dynamic colors' primary in light and in dark (ARGB), null
+/// before Android 12.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_environment(
     mut env: JNIEnv<'_>,
@@ -1389,6 +1391,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     time_zone: JString<'_>,
     languages: JString<'_>,
     regional: JString<'_>,
+    accent: jni::objects::JIntArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1470,6 +1473,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     } else {
         ColorScheme::Light
     };
+    let mut shades = [0; 2];
+    environment.accent_color = (!accent.is_null()
+        && env.get_int_array_region(&accent, 0, &mut shades).is_ok())
+    .then(|| {
+        let [light, dark] = shades.map(|argb| {
+            let [_, r, g, b] = (argb as u32).to_be_bytes();
+            nsh_core::Color::rgba(r, g, b, 255)
+        });
+        nsh_core::element::AdaptiveColor::new(light, dark)
+    });
     let environment = *environment;
     // `wm density` or a display change: `NshView` resized the viewport in
     // dp, and every value it converted to pixels is sent again.

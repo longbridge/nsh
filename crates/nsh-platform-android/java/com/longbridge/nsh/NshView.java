@@ -1012,7 +1012,13 @@ public class NshView extends FrameLayout {
                 // The system's, whatever the embedding app's language: Android
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
-                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                // `accentColor()`: the dynamic colors' primary in light and
+                // in dark (Material 3's tones 40 and 80), Android 12 on.
+                Build.VERSION.SDK_INT >= 31 ? new int[] {
+                    getContext().getColor(android.R.color.system_accent1_600),
+                    getContext().getColor(android.R.color.system_accent1_200),
+                } : null);
         // What the keyboard covers is measured once the app answered its height.
         if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
