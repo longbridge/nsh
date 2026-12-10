@@ -1905,6 +1905,27 @@ test("a WOFF decoder that does not load is answered, and the first frame shows w
   clearTimeout(player.fontTimer);
 });
 
+test("a part of a Rust app's own UI set made by name loads its side module, then the gate is announced", async () => {
+  const gate = "nsh_ui_set_app_ui__Editor";
+  const { player } = fakePlayer({ sides: { [gate]: { url: "editor.wasm", gate, needs: [], onDemand: true } } });
+  const loads = [];
+  player.loadSide = async (name) => loads.push(name);
+  const after = [];
+  player.call = (f) => f({ nsh_after_gate: (p, l) => after.push(player.str(p, l)) });
+  await player.loadData("ui_set:app_ui__Editor");
+  assert.deepEqual(loads, [gate]);
+  assert.deepEqual(after, [gate]);
+  // A runtime published whole (development) runs the gate it exports.
+  const { player: whole } = fakePlayer();
+  let ran = 0;
+  whole.wasm[gate] = () => ran++;
+  const announced = [];
+  whole.call = (f) => f({ nsh_after_gate: (p, l) => announced.push(whole.str(p, l)) });
+  await whole.loadData("ui_set:app_ui__Editor");
+  assert.equal(ran, 1);
+  assert.deepEqual(announced, [gate]);
+});
+
 test("compileAndRun hands the compiled module to runSource, or returns the compile error", async () => {
   const { player } = fakePlayer();
   const ran = [];

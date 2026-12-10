@@ -115,6 +115,10 @@ thread_local! {
     /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
     /// parts.
     static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
+    /// A Rust app's components whose part of its own UI set the page
+    /// loads on demand, with the part's gate ([`ui_set_parts_on_demand`]).
+    #[cfg(feature = "rust-parts")]
+    static APP_PARTS: Cell<&'static [(&'static str, &'static str)]> = const { Cell::new(&[]) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -173,6 +177,19 @@ pub fn add_ui_set_part(
     });
 }
 
+/// Says which of a Rust app's components (`nsh.json` `"root"`, feature
+/// `rust-parts`) are registered by a part of its own UI sets the page loads
+/// on demand: `(component, gate)`, the gate a [`ui_set_part!`] exports. An
+/// element of one made by name (`ComponentElement::by_name`) loads its
+/// part the first time it is made, as one of `nsh/base`'s does.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+#[cfg(feature = "rust-parts")]
+pub fn ui_set_parts_on_demand(parts: &'static [(&'static str, &'static str)]) {
+    APP_PARTS.with(|p| p.set(parts));
+}
+
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
 /// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
 /// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
@@ -224,13 +241,15 @@ fn open_current_filesystem() -> Option<std::sync::Arc<dyn nsh_core::filesystem::
     FS_NAMESPACE.with(|n| n.borrow().as_deref().and_then(open_filesystem))
 }
 
-/// A Rust app's sets with the parts of `nsh/base` whose gates ran since
-/// (feature `rust-parts`): the side modules of the components it makes by
-/// name (`ComponentElement::by_name`).
+/// A Rust app's sets with the parts of its own sets and of `nsh/base`
+/// whose gates ran since (feature `rust-parts`): those of its main module,
+/// which ran before it started, and the side modules of the components it
+/// makes by name (`ComponentElement::by_name`).
 fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     #[cfg(feature = "rust-parts")]
     {
         let mut sets = sets;
+        APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
         for part in nsh_base::gated_parts() {
             let mut set = Registry::ui_set(nsh_base::SPECIFIER);
             part(&mut set);
@@ -245,11 +264,26 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 /// Asks the page for the part of `nsh/base` that registers component
 /// `name`, made by name and not registered yet: it loads the part's side
 /// module and runs its gate, then [`nsh_after_gate`].
+///
+/// A part of the app's own UI sets that registers a component of that name
+/// ([`ui_set_parts_on_demand`]) loads the same way, by its gate. A name both
+/// register loads both: the request names no type, and the one whose type
+/// the element has makes it.
 #[cfg(feature = "rust-parts")]
 fn request_part(name: &str) {
+    let app = APP_PARTS.with(|p| p.get().iter().find(|(c, _)| *c == name).map(|(_, g)| *g));
+    if let Some(gate) = app {
+        ffi::load_data(&format!(
+            "ui_set:{}",
+            gate.strip_prefix("nsh_ui_set_").unwrap_or(gate)
+        ));
+    }
     match nsh_base::part_of_component(name) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
-        None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
+        None if app.is_some() => {}
+        None => log::warn!(
+            "`{name}` is made by name, and neither nsh/base nor a part of the app's UI sets registers it"
+        ),
     }
 }
 

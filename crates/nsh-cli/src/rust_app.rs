@@ -4348,7 +4348,6 @@ incremental = false
             ),
         )?;
         write(&ws.join("rust-android/build.rs"), ANDROID_BUILD_RS)?;
-        let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
         write(
             &ws.join("rust-web/Cargo.toml"),
             &format!(
@@ -4370,8 +4369,67 @@ incremental = false
             ),
         )?;
         self.write_rust_app(ws, root)?;
-        write(&ws.join("rust-web/build.rs"), WEB_BUILD_RS)?;
-        let sets = self.rust_sets();
+        // Its library waits for the app's description, as the TSX
+        // runtime's does ([`Self::write_rust_web_lib`]).
+        write(&ws.join("rust-web/build.rs"), WEB_BUILD_RS)
+    }
+
+    /// Writes the library of a Rust app's web runtime (`<ws>/rust-web`),
+    /// right before it is built: its root and UI sets, `nsh/base`'s core
+    /// part and the app's sets as described (`described`,
+    /// [`crate::web::described_app_sets`]). A set registered in parts
+    /// (`#[native_module]`) is registered by a gate per part
+    /// ([`Self::part_gates`]), as in the TSX runtime, which `nsh package`
+    /// keeps in the main module or splits off: a component the app makes
+    /// only by name (`ComponentElement::by_name`) loads with its part the
+    /// first time it is made (`crate::web::rust_on_demand_parts`), which
+    /// `ui_set_parts_on_demand` tells the runtime. Any other set is
+    /// registered whole.
+    fn write_rust_web_lib(
+        &self,
+        ws: &Path,
+        described: &[crate::web::AppSet],
+    ) -> anyhow::Result<()> {
+        let Some(root) = &self.root else {
+            anyhow::bail!("only a Rust app (nsh.json \"root\") has a Rust web runtime");
+        };
+        let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
+        let (whole, parted): (Vec<&AppCrate>, Vec<&AppCrate>) = self
+            .crates
+            .iter()
+            .partition(|c| parts_of(c, described).is_empty());
+        let mut sets = vec![
+            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])".to_owned(),
+        ];
+        sets.extend(whole.iter().map(|c| format!("{}()", set_fn(c))));
+        let sets = format!("vec![{}]", sets.join(", "));
+        let mut on_demand = String::new();
+        let mut gates = String::new();
+        for krate in &parted {
+            let specifier = specifier_of(&krate.dir).unwrap_or_else(|| krate.name());
+            let parts = parts_of(krate, described);
+            gates.push_str(&self.part_gates(wasm, krate, &specifier, parts));
+            for part in parts.iter().filter(|p| !p.set_level) {
+                let gate = crate::web::ui_set_part_gate(&specifier, &part.name);
+                for export in &part.exports {
+                    on_demand.push_str(&format!("        ({export:?}, {gate:?}),\n"));
+                }
+            }
+        }
+        let register = if on_demand.is_empty() {
+            format!("{wasm}nsh_platform_web::rust_app!({sets}, app_root());\n")
+        } else {
+            format!(
+                "{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n\n\
+                 /// The UI sets the runtime starts with: `nsh/base`'s core part and the\n\
+                 /// app's sets registered whole. The parts of the others register through\n\
+                 /// their gates; those of components the app makes only by name load the\n\
+                 /// first time one is made.\n\
+                 {wasm}fn rust_web_sets() -> Vec<nsh_core::element::Registry> {{\n    \
+                 nsh_platform_web::ui_set_parts_on_demand(&[\n{on_demand}    ]);\n    \
+                 {sets}\n}}\n"
+            )
+        };
         write(
             &ws.join("rust-web/lib.rs"),
             &format!(
@@ -4379,11 +4437,11 @@ incremental = false
                  //! `nsh/base` and the app's components; no QuickJS. `nsh/base` is its\n\
                  //! core part: the app makes its components by type, which links\n\
                  //! only those it uses.\n\n\
-                 {wasm}nsh_platform_web::rust_app!({sets}, app_root());\n\n\
+                 {register}{gates}\n\
                  // Off WebAssembly it is empty, as nsh-platform-web is.\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n{}{}",
-                self.app_sets(wasm),
+                set_fns(wasm, &whole),
                 self.root_fn(wasm, root),
             ),
         )
@@ -4740,7 +4798,9 @@ opt-level = \"s\"
         if !build {
             return Ok((runtime.wasm.exists() && runtime.js.exists()).then_some(runtime));
         }
-        if !rust {
+        if rust {
+            self.write_rust_web_lib(&self.workspace, &crate::web::described_app_sets())?;
+        } else {
             self.write_web_lib(&self.workspace, &crate::web::described_app_sets())?;
         }
         let mut cmd = Command::new(cargo());
@@ -5842,19 +5902,32 @@ impl RustApp {
                         set_fn(krate)
                     );
                 }
-                parts
-                    .iter()
-                    .enumerate()
-                    .map(|(index, part)| {
-                        format!(
-                            "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {:?}, {index}, {}::{PART}{});\n",
-                            crate::web::ui_set_part_gate(&specifier, &part.name),
-                            part.name,
-                            krate.name(),
-                            part.name,
-                        )
-                    })
-                    .collect()
+                self.part_gates(cfg, krate, &specifier, parts)
+            })
+            .collect()
+    }
+
+    /// The gates of `parts`, the parts of `krate`'s set imported as
+    /// `specifier`: one `nsh_platform_web::ui_set_part!` each, exporting
+    /// [`crate::web::ui_set_part_gate`], which names only its part's function.
+    fn part_gates(
+        &self,
+        cfg: &str,
+        krate: &AppCrate,
+        specifier: &str,
+        parts: &[PartDescription],
+    ) -> String {
+        parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                format!(
+                    "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {:?}, {index}, {}::{PART}{});\n",
+                    crate::web::ui_set_part_gate(specifier, &part.name),
+                    part.name,
+                    krate.name(),
+                    part.name,
+                )
             })
             .collect()
     }
@@ -8849,6 +8922,7 @@ mod tests {
         );
         app.write_workspace().unwrap();
         app.write_web_lib(&app.workspace, &[]).unwrap();
+        app.write_rust_web_lib(&app.workspace, &[]).unwrap();
         let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
         let manifest = read("Cargo.toml");
         assert!(manifest.contains("\"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\"]"), "{manifest}");
@@ -9038,6 +9112,89 @@ mod tests {
         let lib = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
         assert!(!lib.contains("fn set_app_"), "{lib}");
         assert!(!lib.contains("no_native_module"), "{lib}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Rust app's web runtime registers a set made of parts through a
+    /// gate per part, as the TSX runtime does, and tells the runtime which
+    /// components those parts register, so that one made by name loads its
+    /// part when first made; a set of one function stays in the sets it
+    /// starts with.
+    #[test]
+    fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-web-root-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = app(
+            &dir,
+            &[("ui", dir.join("ui")), ("app-storage", dir.join("storage"))],
+            Some(super::RootConfig {
+                component: "App".into(),
+                theme: None,
+                appearance: None,
+                app_id: None,
+                status_bar: None,
+                url_schemes: Vec::new(),
+                links: None,
+                window: None,
+                application: None,
+                capabilities: None,
+                translations: None,
+                app_info: "{}".into(),
+            }),
+        );
+        app.write_workspace().unwrap();
+        // Written once the app is described: not before.
+        assert!(!app.workspace.join("rust-web/lib.rs").exists());
+        let part = |name: &str, exports: &[&str], set_level: bool| {
+            let mut part = super::PartDescription::default();
+            part.name = name.to_owned();
+            part.exports = exports.iter().map(|e| (*e).to_owned()).collect();
+            part.set_level = set_level;
+            part
+        };
+        let described = [
+            crate::web::AppSet {
+                specifier: "app_ui".to_owned(),
+                parts: vec![
+                    part("__set", &[], true),
+                    part("App", &["App"], false),
+                    part("Editor", &["Editor"], false),
+                ],
+                ..crate::web::AppSet::default()
+            },
+            crate::web::AppSet {
+                specifier: "app_app_storage".to_owned(),
+                ..crate::web::AppSet::default()
+            },
+        ];
+        app.write_rust_web_lib(&app.workspace, &described).unwrap();
+        let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
+        let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
+        for line in [
+            format!("{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n"),
+            // The core part and the set of one function; not `app_ui`.
+            "    vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_storage()]\n".to_owned(),
+            "    nsh_platform_web::ui_set_parts_on_demand(&[\n        (\"App\", \"nsh_ui_set_app_ui__App\"),\n        (\"Editor\", \"nsh_ui_set_app_ui__Editor\"),\n    ]);\n".to_owned(),
+            format!(
+                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui____set, \"app_ui\", \"__set\", 0, app_ui::__nsh_native_part___set);\n"
+            ),
+            format!(
+                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__Editor, \"app_ui\", \"Editor\", 2, app_ui::__nsh_native_part_Editor);\n"
+            ),
+            format!("{wasm}fn set_app_app_storage() -> nsh_core::element::Registry {{"),
+            "nsh_core::element::Root::of::<app_ui::App>()".to_owned(),
+        ] {
+            assert!(lib.contains(&line), "no {line:?} in\n{lib}");
+        }
+        // The whole set's function would link every part.
+        assert!(!lib.contains("fn set_app_ui()"), "{lib}");
+        assert!(!lib.contains("set_app_ui(),"), "{lib}");
+        // Undescribed (or only sets of one function): as before.
+        app.write_rust_web_lib(&app.workspace, &[]).unwrap();
+        let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
+        assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
+        assert!(!lib.contains("ui_set_parts_on_demand"), "{lib}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10413,6 +10570,7 @@ panic = \"abort\"
         app.write_workspace().unwrap();
         app.gpui_workspace().unwrap();
         app.write_web_lib(&app.workspace, &[]).unwrap();
+        app.write_rust_web_lib(&app.workspace, &[]).unwrap();
         let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
         let sets = "vec![nsh_base::registry(), set_app_charts(), set_app_app_storage()]";
         for dir in [
