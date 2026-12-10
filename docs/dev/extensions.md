@@ -1,6 +1,6 @@
 # Extension packages
 
-Design proposal (not implemented yet). An extension package carries part of an app's code: an add-on built once
+An extension package carries part of an app's code: an add-on built once
 against the API its host app declares, which runs on top of the installed app in the app's own engine, for as long as
 the host keeps that API. It is the counterpart of an OTA package (`docs/dev/updater.md`), which replaces the whole
 app's code.
@@ -39,16 +39,20 @@ compatibility check against the host rather than the runtime alone.
 ```json
 "extensions": {
   "api": "1.4",
-  "roots": ["keys/extensions-root.pub"]
+  "roots": ["<contents of keys/extensions-root.pub>"]
 }
 ```
 
 - `api`: the extension API the app offers, `MAJOR.MINOR`. A minor adds to the API; a major changes or removes. An app
   release that keeps the API keeps every extension built for it running.
-- `roots`: the root keys trusted for extensions (as `updater.packages.roots`), so an app can trust its add-ons'
-  signer without trusting it for OTA packages of the app itself.
+- `roots`: the root keys trusted for extensions (base64, as `updater.packages.roots`), so an app can trust its
+  add-ons' signer without trusting it for OTA packages of the app itself.
+- `source`: `"runtime"` lets the app's code name each extension's feed at each check, as `packages.source` does.
 
-`nsh package` writes both into `nsh-updater.json` (`Config::extensions`), read by the launcher, never from a package.
+`nsh package` writes it into `nsh-updater.json` (`nsh_updater::Config::extensions`, `Extensions`), read by the
+launcher, never from a package; an app with `"extensions"` and no `"updater"` gets the file all the same
+(`updater.rs`, `runtime_config`). The CLI reads the key leniently, as the rest of `nsh.json`: an unknown key inside it
+is warned of and ignored.
 
 ### The extension package
 
@@ -86,8 +90,19 @@ export default function activate(host: HostApi) {
   export names, and bytecode links imports by name at compile time, so a static import of the app would tie the
   extension to one build of it. An API object is plain JS, versioned by `extensions.api`, and type-checked against the
   `.d.ts` the app publishes for it.
-- The bundler builds an extension as a chunk-like module with NSH's and the app's native modules external
-  (`plugin.rs`), refusing any other bare import it cannot bundle.
+- The bundler builds an extension (`BundleOptions::extension`, the extension's id) as one module with NSH's and the
+  app's native modules external, bundling every other import and refusing one that resolves to nothing with a
+  message that says what an extension may import. The entry must have a default export (rolldown's entry chunk
+  `exports`). It sets up nothing of the app: no `virtual:nsh-app` (`setup`, `target`, `appInfo()`) or translations
+  module, which are the host's. The `asset:/` URLs of its files are `asset:/ext/<id>/<path>`
+  (`NshPlugin::asset_prefix`).
+- The CLI compiles the module to bytecode under its module name, `ext/<id>.js` (`nsh_js::compile_chunk_bytecode`),
+  as chunks are, so the name the engine adds it under is the one its stack frames carry.
+- The app's native modules: the CLI cannot link an app's Rust UI sets, it describes them. `nsh publish --extension
+  --app <host dir>` describes the host's crates (`rust_app::of` on the host's entry, the same describing program a
+  build of the host runs) and bundles and compiles against them; `.nsh/types` of the extension then declare them too.
+  Without `--app`, an extension imports only NSH's modules. An extension's own `nsh.json` may not have `"rust"` or
+  `"root"`: its host's binary has only the host's native code (`extension.rs`, `check_config`).
 
 ### Loading
 
@@ -135,16 +150,27 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
 - `downloadExtension(available)`: verified, written as `next.nshpkg`, used from the next start.
 - `installedExtensions()`: id, version, build, state (running, on trial, incompatible, failed).
 - An app may ship extensions in its resources (`extensions/*.nshpkg`), installed at its first start through the same
-  checks, so an app release can carry an add-on without a download.
+  checks, so an app release can carry an add-on without a download. `nsh package` ships each `.nshpkg` in the
+  `extensions/` directory beside `nsh.json` as the asset `extensions/<file>` (beside `nsh-updater.json`), after
+  checking it as the launcher will: signed under `extensions.roots`, `host` the app's id, `api` one the app offers
+  (`updater.rs`, `shipped_extensions`).
 
 ### CLI
 
-- `nsh publish --extension --host <app id> --api <major.minor> [--id] [--app-version] [--build]` builds and signs an
-  extension from its entry (externals as above).
-- `nsh update-manifest --package <extension.nshpkg>` as for packages.
-- `nsh run` of an app with `--extension <entry>`: the extension built and served by the dev server, activated as an
-  installed one would be, with hot reload of its module.
-- `nsh verify` reports the extension field.
+- `nsh publish --extension [--host <app id>] [--api <major.minor>] [--app <host dir>] [--id] [--app-version]
+  [--build]` builds and signs an extension from its entry (externals as above). `--host` and `--api` default to
+  `--app`'s id and `"extensions": { "api" }`; a given `--api` that the host's API does not accept is refused. The
+  header's `extension` field (`nsh_package::Contents::extension`) makes it one.
+- `nsh update-manifest --package <extension.nshpkg>`, run in the extension's directory: the manifest of the
+  extension's own feed, by its own id. Its signature is checked against that directory's `updater.packages.roots`
+  when it lists the hosts' extension roots there; otherwise the command warns.
+- `nsh run <app> --extension <entry>` (repeatable): the dev server builds each extension (development, source) for
+  the API the app declares, serves its files under `ext/<id>/`, and sends it with every bundle
+  (`ServerMessage::Bundle::extensions`, `nsh_dev::protocol::DevExtension`; hosts receive it in
+  `DevEvent::Bundle::extensions`). An app change is a hot update as usual; an extension change (its built source
+  differs) reloads the app with a whole bundle, not a hot update: QuickJS cannot unload a module and its `activate`
+  ran against the host's registries, so there is no in-place replacement of an extension's module.
+- `nsh verify` (and `nsh publish`) print the extension field: `<id> (an extension of <host>, API <api>)`.
 
 ## Alternatives considered
 
