@@ -113,6 +113,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod pan_input;
+#[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
 mod presenting;
@@ -321,6 +323,8 @@ fn main() {
                 scaled_input::run();
             } else if std::env::var_os("NSH_SHAKE_INPUT_CHECK_ONLY").is_some() {
                 shake_input::run();
+            } else if std::env::var_os("NSH_PAN_INPUT_CHECK_ONLY").is_some() {
+                pan_input::run();
             } else if std::env::var_os("NSH_GLASS_OVERLAYS_CHECK_ONLY").is_some() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
@@ -476,6 +480,7 @@ fn main() {
                 fps_collapse::run();
                 scaled_input::run();
                 shake_input::run();
+                pan_input::run();
                 popover_input::run();
                 zoom::run();
                 deleted_scroll::run();
