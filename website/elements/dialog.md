@@ -371,22 +371,36 @@ short window or with the keyboard up:
 ```
 
 ```rust tabs
-dialog()
-    .animation(ModalAnimation::Fade)
-    .on_cancel(move || open.set(false))
-    .m(auto())
-    .mt_safe_area_plus(px(12.0))
-    .mb_safe_area_plus(px(12.0))
-    .max_h(relative(1.0))
-    .flex_shrink(1.0)
-    .w_80()
-    .gap_3()
-    .rounded_2xl()
-    .bg(white())
-    .p_5()
-    .child(text("Terms").text_xl().font_weight(FontWeight::BOLD))
-    .child(scroll().flex_shrink(1.0).child(text(terms)))
-    .child(primary("Accept", move || open.set(false)))
+when(open, move || {
+    dialog()
+        .animation(ModalAnimation::Fade)
+        .on_cancel(move || open.set(false))
+        .flex_1()
+        .child(
+            // The backdrop: a press on it closes the dialog.
+            view()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .on_press(move || open.set(false)),
+        )
+        .child(
+            view()
+                .m(auto())
+                .mt_safe_area_plus(px(12.0))
+                .mb_safe_area_plus(px(12.0))
+                .max_h(relative(1.0))
+                .flex_shrink(1.0)
+                .w_80()
+                .gap_3()
+                .rounded_2xl()
+                .bg(white())
+                .p_5()
+                .child(text("Terms").text_xl().font_weight(FontWeight::BOLD))
+                .child(scroll().flex_shrink(1.0).child(text(terms)))
+                .child(primary("Accept", move || open.set(false))),
+        )
+})
 ```
 
 A dialog that fills the screen (`fullScreen` with `flex-1`) pads for the safe area itself, as in the first example,
