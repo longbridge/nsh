@@ -457,7 +457,7 @@ pub struct ScreenConfig {
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
     /// The opaque background in the window's color under the page's content
-    /// (the desktops; on by default).
+    /// (the desktops and the web; on by default).
     pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
@@ -480,9 +480,6 @@ pub struct ScreenConfig {
     pub prevent_back: bool,
     /// Push / pop transition.
     pub animation: ScreenAnimation,
-    /// The page's `screenTransition`, which wins over `animation` where
-    /// set: read both through [`ScreenConfig::screen_transition`].
-    pub transition: Option<crate::ScreenTransition>,
     /// The view the page zooms from and back into (`ios={{ zoomTransition
     /// }}`, iOS 18+): the shared element of that key showing outside the
     /// page, as the core found it when it sent the options.
@@ -521,16 +518,6 @@ pub struct ScreenConfig {
     pub header_height: Points,
 }
 
-impl ScreenConfig {
-    /// How the page comes and goes: its `screenTransition`, else its
-    /// `animation` as one.
-    pub fn screen_transition(&self) -> crate::ScreenTransition {
-        self.transition
-            .clone()
-            .unwrap_or_else(|| self.animation.into())
-    }
-}
-
 impl Default for ScreenConfig {
     fn default() -> Self {
         Self {
@@ -551,7 +538,6 @@ impl Default for ScreenConfig {
             gesture_enabled: true,
             prevent_back: false,
             animation: ScreenAnimation::Default,
-            transition: None,
             zoom_source: None,
             left: None,
             right: None,

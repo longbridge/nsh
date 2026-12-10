@@ -1305,6 +1305,15 @@ pub(super) struct Components {
     /// Region hosts to clean before the next binding/event round. Several
     /// regions of one view can release nodes in the same patch batch.
     pub(super) released_hosts: FxHashSet<NodeId>,
+    /// JS child -> the host JS inserted it in: JS moves a node by
+    /// inserting it elsewhere (no `Remove` first), which the host must
+    /// hear as the child leaving it ([`Core::apply`]).
+    pub(super) js_child_hosts: FxHashMap<NodeId, NodeId>,
+    /// JS children that left a host placing them one by one
+    /// (`children_each`), detached then, whose element in the host's view
+    /// goes at its next render -> that host. Releasing that element leaves
+    /// the node where JS has put it since. Cleared after each commit.
+    pub(super) left_each: FxHashMap<NodeId, NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1591,6 +1600,8 @@ impl Default for Components {
             owners: FxHashMap::default(),
             release_generation: 0,
             released_hosts: FxHashSet::default(),
+            js_child_hosts: FxHashMap::default(),
+            left_each: FxHashMap::default(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -2701,6 +2712,12 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let (moved, at) = inst.js_children.insert_before(child, before);
+                // Back in the host it left: its element there stays its own.
+                if !self.components.left_each.is_empty()
+                    && self.components.left_each.get(&child) == Some(&parent)
+                {
+                    self.components.left_each.remove(&child);
+                }
                 if is_text {
                     inst.js_texts.insert(child, kind == Kind::RawText);
                 } else if moved {
@@ -2742,6 +2759,9 @@ impl<M: TextEngine> Core<M> {
                 let place = inst.children_at;
                 let empty = inst.js_children.is_empty();
                 if removed {
+                    if place == Placement::Each {
+                        self.components.left_each.insert(child, parent);
+                    }
                     self.mark_js_children_changed(parent);
                     if empty || place == Placement::Each {
                         self.components.mark(parent);
@@ -7166,9 +7186,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return;
             }
-            // A JS child leaves the wrapper being released.
+            // A JS child leaves the wrapper being released, unless it left
+            // the host before (detached then): JS may have put it in a
+            // view of its own since (#5306).
             Part::JsChild => {
-                self.detach_id(e.id);
+                if self.components.left_each.is_empty()
+                    || self.components.left_each.remove(&e.id).is_none()
+                {
+                    self.detach_id(e.id);
+                }
                 return;
             }
             Part::Raw => {
@@ -9306,8 +9332,10 @@ impl<M: TextEngine> Core<M> {
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
-                if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_cancel(false);
+                // Escape in a window showing an overlay listening to
+                // `onCancel`: that window's top one hears it.
+                if let Some(window) = self.escape_window(binding) {
+                    self.overlay_cancel(window, false);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -9379,8 +9407,9 @@ impl<M: TextEngine> Core<M> {
                 true
             }
             EventKind::BackPress if id == crate::ROOT_ID => {
-                // The top overlay listening to it takes it first.
-                if self.overlay_cancel(true) {
+                // The main window's top overlay listening to it takes it
+                // first.
+                if self.overlay_cancel(crate::ROOT_ID, true) {
                     return true;
                 }
                 let listeners = self.components.executor.back.borrow().newest_first();
@@ -9797,7 +9826,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust || self.components.js_keys || self.overlay_state.cancel,
+            enabled: rust || self.components.js_keys || !self.overlay_state.cancel.is_empty(),
         });
     }
 
@@ -9805,8 +9834,8 @@ impl<M: TextEngine> Core<M> {
     /// may fire wins, so a view's wins over JS's of the same keystroke).
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
-        let overlay = self.overlay_key_binding();
-        if keys.list.is_empty() && overlay.is_none() {
+        let overlay = self.overlay_key_bindings();
+        if keys.list.is_empty() && overlay.is_empty() {
             keys.unplaced = false;
             return self.components.js_keymap.clone();
         }
@@ -9825,10 +9854,17 @@ impl<M: TextEngine> Core<M> {
             })
         };
         drop(keys);
+        // The overlays' Escape ids, counting down from `u32::MAX` by window
+        // ([`super::overlay::escape_binding`]), stay above the views', which
+        // count up from 2^31.
+        debug_assert!({
+            let highest_view = views.iter().chain(&typed).map(|v| v.id).max();
+            overlay.iter().all(|o| highest_view < Some(o.id))
+        });
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // the overlay's Escape (a popup closing) stays last.
+        // the overlays' Escape (a popup closing) stays last.
         let js = self.components.js_keymap.bindings();
         let bindings = js
             .iter()

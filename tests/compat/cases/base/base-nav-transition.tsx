@@ -1,7 +1,6 @@
-// A case of the API's test suite (docs/dev/compatibility.md): pages with a
-// `screenTransition` (a type, and a type with options: a shared-element
-// page growing its hero out of the view with the same `sharedElement` key
-// on the page below), and the page's transition events as a platform
+// A case of the API's test suite (docs/dev/compatibility.md): a page with
+// `animation="shared"`, whose view grows out of the one with the same
+// `sharedElement` key on the page below, and its transition events as a platform
 // reports them: `onTransitionStart` and `onTransitionEnd` around a push or
 // a pop (`closing`), `onGestureCancel` when the user lets a back gesture
 // go. Its script checks the events; the headless runtime runs no motion.
@@ -13,7 +12,7 @@ const heard = signal("none");
 
 function List() {
   return (
-    <NavPage {...{ testID: "list" }} screenTransition="fade">
+    <NavPage {...{ testID: "list" }} animation="fade">
       <View sharedElement="photo" style={{ width: 40, height: 40 }} />
       <Text>List page</Text>
     </NavPage>
@@ -24,7 +23,7 @@ function Detail() {
   return (
     <NavPage
       {...{ testID: "detail" }}
-      screenTransition={{ type: "shared", hero: "photo", duration: 400 }}
+      animation="shared"
       onTransitionStart={(e) => heard.set(`start ${e.closing}`)}
       onTransitionEnd={(e) => heard.set(`end ${e.closing}`)}
       onGestureCancel={(e) => heard.set(`cancel ${e.closing}`)}

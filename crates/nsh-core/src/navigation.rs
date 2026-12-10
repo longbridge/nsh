@@ -10,8 +10,8 @@
 use std::time::Duration;
 
 use crate::{
-    Bounds, EdgeInsets, EventPayload, ModalAnimation, NodeId, PayloadValue, Point, Points,
-    ScreenAnimation, ScreenTransition, ScreenTransitionKind, Size, SlideFrom, geometry::Percentage,
+    Bounds, EdgeInsets, EventPayload, ModalAnimation, NodeId, PayloadValue, Points,
+    ScreenAnimation, Size,
 };
 
 /// Push and pop.
@@ -37,128 +37,17 @@ pub fn ease(t: f64) -> f32 {
 pub fn screen_motion(animation: ScreenAnimation, reduce_motion: bool) -> Option<(Duration, bool)> {
     match animation {
         ScreenAnimation::None => None,
-        ScreenAnimation::Fade => Some((FADE, true)),
+        // A page fades around its shared elements.
+        ScreenAnimation::Fade | ScreenAnimation::Shared => Some((FADE, true)),
         ScreenAnimation::Default if reduce_motion => Some((FADE, true)),
         ScreenAnimation::Default => Some((SLIDE, false)),
     }
 }
 
-/// How a page comes and goes, as every platform draws it: one
-/// [`ScreenTransition`] turned into its duration, whether it fades, and
-/// where the page and the one below it move ([`transition_motion`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct ScreenMotion {
-    /// How long it lasts.
-    pub duration: Duration,
-    /// It fades rather than slides.
-    pub fade: bool,
-    /// The edge a slide comes from.
-    pub from: SlideFrom,
-    /// How far the page below moves against the slide, a share of the
-    /// stack's size.
-    pub behind: Percentage,
-    /// The opacity of the black over the page below while it is covered
-    /// (where the backend dims it).
-    pub dim: Percentage,
-}
-
-impl Default for ScreenMotion {
-    /// The platform's push and pop ([`ScreenTransitionKind::Default`]).
-    fn default() -> Self {
-        ScreenMotion {
-            duration: SLIDE,
-            fade: false,
-            from: SlideFrom::End,
-            behind: Percentage(PARALLAX),
-            dim: Percentage(DIM),
-        }
-    }
-}
-
-impl ScreenMotion {
-    /// A push at eased progress `e` in a stack of `size`: where the
-    /// entering page is, and where the one below it is, from where they
-    /// rest.
-    pub fn push_offsets(&self, size: Size<Points>, e: f32) -> (Point<Points>, Point<Points>) {
-        if self.fade {
-            return (Point::default(), Point::default());
-        }
-        let (dx, dy) = self.direction();
-        let (w, h) = (size.width.0, size.height.0);
-        let rest = 1.0 - e;
-        let behind = self.behind.0;
-        (
-            Point::new(Points(dx * w * rest), Points(dy * h * rest)),
-            Point::new(Points(-dx * behind * w * e), Points(-dy * behind * h * e)),
-        )
-    }
-
-    /// A pop at eased progress `e`: the push run backwards.
-    pub fn pop_offsets(&self, size: Size<Points>, e: f32) -> (Point<Points>, Point<Points>) {
-        self.push_offsets(size, 1.0 - e)
-    }
-
-    /// The opacity of the black over the page below at how far it is
-    /// covered (`amount`, 0 to 1).
-    pub fn dim(&self, amount: f32) -> f32 {
-        self.dim.0 * amount.clamp(0.0, 1.0)
-    }
-
-    /// The unit direction a slide's page comes from (its offset at the
-    /// start, of the stack's size).
-    fn direction(&self) -> (f32, f32) {
-        match self.from {
-            SlideFrom::End => (1.0, 0.0),
-            SlideFrom::Start => (-1.0, 0.0),
-            SlideFrom::Bottom => (0.0, 1.0),
-            SlideFrom::Top => (0.0, -1.0),
-        }
-    }
-}
-
-/// How a page comes and goes with `transition`; `None`: at once. The one
-/// place that decides a page's duration, direction and fade, for every
-/// platform: a slide (the default, a `Slide`, a `Cover`) lasts [`SLIDE`],
-/// a fade and the page around a shared element [`FADE`], unless the
-/// transition gives a duration. With reduced motion, everything but `None`
-/// fades.
-pub fn transition_motion(
-    transition: &ScreenTransition,
-    reduce_motion: bool,
-) -> Option<ScreenMotion> {
-    let (fade, from, default) = match transition.kind {
-        ScreenTransitionKind::None => return None,
-        ScreenTransitionKind::Fade | ScreenTransitionKind::Shared => (true, SlideFrom::End, FADE),
-        ScreenTransitionKind::Cover => (false, SlideFrom::Bottom, SLIDE),
-        ScreenTransitionKind::Slide => (false, transition.from, SLIDE),
-        _ => (false, SlideFrom::End, SLIDE),
-    };
-    let fade = fade || reduce_motion;
-    let duration = match transition.duration {
-        _ if reduce_motion => FADE,
-        Some(duration) => duration,
-        None => default,
-    };
-    let sideways = matches!(from, SlideFrom::End | SlideFrom::Start);
-    let behind = match transition.kind {
-        ScreenTransitionKind::Cover => 0.0,
-        _ => transition
-            .behind
-            .map_or(if sideways { PARALLAX } else { 0.0 }, |b| b.0),
-    };
-    Some(ScreenMotion {
-        duration,
-        fade,
-        from,
-        behind: Percentage(behind.clamp(0.0, 1.0)),
-        dim: Percentage(transition.dim.map_or(DIM, |d| d.0).clamp(0.0, 1.0)),
-    })
-}
-
 /// The payload of `onTransitionStart`, `onTransitionEnd` and
 /// `onGestureCancel`: `closing`, the page is going (popped) rather than
 /// coming in (pushed).
+#[doc(hidden)]
 pub fn transition_payload(closing: bool) -> EventPayload {
     EventPayload::Map(vec![("closing", PayloadValue::Bool(closing))])
 }
@@ -585,6 +474,10 @@ mod tests {
             Some((FADE, true))
         );
         assert_eq!(
+            screen_motion(ScreenAnimation::Shared, false),
+            screen_motion(ScreenAnimation::Fade, false)
+        );
+        assert_eq!(
             screen_motion(ScreenAnimation::Fade, false),
             Some((FADE, true))
         );
@@ -597,103 +490,6 @@ mod tests {
             modal_motion(ModalAnimation::Slide, true),
             Some((FADE, true))
         );
-    }
-
-    #[test]
-    fn transitions_decide_duration_direction_and_fade() {
-        use crate::{ScreenTransition as T, ScreenTransitionKind as K};
-        assert_eq!(transition_motion(&T::new(K::None), false), None);
-        assert_eq!(transition_motion(&T::new(K::None), true), None);
-        let default = transition_motion(&T::default(), false).expect("moves");
-        assert_eq!(
-            (default.duration, default.fade, default.from),
-            (SLIDE, false, SlideFrom::End)
-        );
-        assert_eq!(
-            (default.behind, default.dim),
-            (Percentage(PARALLAX), Percentage(DIM))
-        );
-        // The compact animation maps onto the same motions.
-        for a in [
-            ScreenAnimation::Default,
-            ScreenAnimation::Fade,
-            ScreenAnimation::None,
-        ] {
-            for reduce in [false, true] {
-                assert_eq!(
-                    transition_motion(&T::from(a), reduce).map(|m| (m.duration, m.fade)),
-                    screen_motion(a, reduce),
-                    "{a:?} {reduce}"
-                );
-            }
-        }
-        let fade = transition_motion(&T::new(K::Fade).duration(Duration::from_millis(450)), false)
-            .expect("fades");
-        assert_eq!(
-            (fade.duration, fade.fade),
-            (Duration::from_millis(450), true)
-        );
-        let shared = transition_motion(&T::shared("photo"), false).expect("fades");
-        assert_eq!((shared.duration, shared.fade), (FADE, true));
-        let cover = transition_motion(&T::new(K::Cover), false).expect("covers");
-        assert_eq!(
-            (cover.from, cover.behind),
-            (SlideFrom::Bottom, Percentage(0.0))
-        );
-        let up = transition_motion(
-            &T::new(K::Slide)
-                .slide_from(SlideFrom::Top)
-                .behind(Percentage(0.5)),
-            false,
-        )
-        .expect("slides");
-        assert_eq!((up.from, up.behind), (SlideFrom::Top, Percentage(0.5)));
-        // Reduced motion fades whatever was asked, at the fade's length.
-        let reduced =
-            transition_motion(&T::new(K::Slide).duration(Duration::from_millis(900)), true)
-                .expect("fades");
-        assert_eq!((reduced.duration, reduced.fade), (FADE, true));
-    }
-
-    #[test]
-    fn transition_offsets_follow_their_edge() {
-        use crate::{ScreenTransition as T, ScreenTransitionKind as K};
-        let size = Size::new(Points(400.0), Points(800.0));
-        let at = |p: Point<Points>| (p.x.0, p.y.0);
-        let slide =
-            |from| transition_motion(&T::new(K::Slide).slide_from(from), false).expect("slides");
-        // The default slide matches the desktops' offsets.
-        let end = slide(SlideFrom::End);
-        for e in [0.0, 0.25, 1.0] {
-            let (a, b) = end.push_offsets(size, e);
-            let (x, below) = push_offsets(size.width, e);
-            assert_eq!((at(a), at(b)), ((x.0, 0.0), (below.0, 0.0)));
-            let (a, b) = end.pop_offsets(size, e);
-            let (x, below) = pop_offsets(size.width, e);
-            assert_eq!((at(a), at(b)), ((x.0, 0.0), (below.0, 0.0)));
-        }
-        assert_eq!(
-            at(slide(SlideFrom::Start).push_offsets(size, 0.0).0),
-            (-400.0, 0.0)
-        );
-        assert_eq!(
-            at(slide(SlideFrom::Bottom).push_offsets(size, 0.0).0),
-            (0.0, 800.0)
-        );
-        assert_eq!(
-            at(slide(SlideFrom::Top).push_offsets(size, 0.0).0),
-            (0.0, -800.0)
-        );
-        // Vertical slides leave the page below still by default.
-        assert_eq!(
-            at(slide(SlideFrom::Bottom).push_offsets(size, 1.0).1),
-            (0.0, 0.0)
-        );
-        // Fades do not move.
-        let fade = transition_motion(&T::new(K::Fade), false).expect("fades");
-        assert_eq!(at(fade.push_offsets(size, 0.0).0), (0.0, 0.0));
-        assert_eq!(end.dim(1.0), DIM);
-        assert_eq!(end.dim(2.0), DIM);
     }
 
     #[test]

@@ -204,11 +204,9 @@ const MOMENTUM_MOST_MS = 5000;
    animation-composition: add: their transforms follow the view's own (as the
    native backends apply them), and --nsh-ko is added to 1 to make the factor
    the view's opacity is multiplied by (opacity: calc(<opacity> * var(--nsh-ko))). */
-/** Screen motion (the Linux backend's): the core decides each page's
- * (`transition_motion`, sent with its options); a page without options
- * slides for SLIDE_MS while the screen under it moves by PARALLAX of the
- * width, a fade under reduced motion takes FADE_MS, all easing out
- * cubically (1 - (1 - t)^3, exactly). */
+/** Screen motion (the Linux backend's): a push or pop slides for SLIDE_MS
+ * while the screen under it moves by PARALLAX of the width, a fade takes
+ * FADE_MS, both easing out cubically (1 - (1 - t)^3, exactly). */
 const SLIDE_MS = 300;
 const FADE_MS = 200;
 /** How long a back that popped pages waits for the app's answer (a page's
@@ -472,6 +470,13 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 /* A page's header (the app's view): above the page's content. */
 .nsh-page-header { z-index: 1; }
 .nsh-screen { isolation: isolate; }
+/* contentBackground (on unless the page sets it off): a fill in the window's color (the page's, nsh-cli's web.rs
+   LIGHT and DARK) under the page's content, as the desktop backends draw, so the page below does not show through
+   during a push or pop. Not drawn when the page's own
+   background is opaque (op_scr), which already hides it; in the screen's stacking context it stays under its children. */
+.nsh-screen-fill::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit;
+  background: #fff; pointer-events: none; }
+.nsh-dark .nsh-screen-fill::after { background: #000; }
 /* Modals: transparent layers over the root; what shows is the app's. */
 .nsh-modal { transition: transform .35s cubic-bezier(.2,.8,.2,1), opacity .25s ease; z-index: 100; }
 /* Dialogs and alerts over the window (dialogs: "viewport") are popovers in
@@ -3501,7 +3506,7 @@ class Player {
     if (kind === "screen") el.classList.add("nsh-screen");
     if (kind === "modal") el.classList.add("nsh-modal");
     if (kind === "stack") el.classList.add("nsh-clip");
-    if (this.layoutAnimation?.create) this.appearing.push(el);
+    if (this.layoutAnimation?.create) this.appearing.push([el, this.layoutAnimation.create]);
     this.views.set(id, el);
   }
 
@@ -3552,27 +3557,58 @@ class Player {
     }
   }
 
-  /// Puts `child` before `ref` in `host`. A restack (`zIndex` changed)
-  /// re-inserts a view already there; moving the node holding the focus
-  /// would drop it (and fire blur), so its siblings move around it instead.
+  /// Puts `child` before `ref` in `host`. Moving an already-connected view
+  /// (a `zIndex` / `sharedElement` restack, or `sharedBounds` reparenting its
+  /// fading view) uses atomic `moveBefore` when available so iframes do not
+  /// reload and focus, scroll offsets, and animations stay intact. Without
+  /// `moveBefore`, a same-parent restack preserves focus first (never moving
+  /// whichever side holds `document.activeElement`), and otherwise spares an
+  /// iframe inside `child` by moving its siblings when none of them hold
+  /// focus or an iframe.
   placeChild(host, child, ref) {
-    const active = document.activeElement;
-    if (child.parentNode !== host || !active || active === document.body || !child.contains(active)) {
+    ref ??= null;
+    if (child.parentNode === host && (child === ref || child.nextSibling === ref)) return;
+    if (
+      typeof host.moveBefore === "function"
+      && child.isConnected
+      && host.isConnected
+      && child.getRootNode?.() === host.getRootNode?.()
+    ) {
+      host.moveBefore(child, ref);
+      return;
+    }
+    if (child.parentNode !== host) {
       host.insertBefore(child, ref);
       return;
     }
-    if (child === ref || child.nextSibling === ref) return;
-    const moved = [];
-    let forward = false;
-    for (let n = child.nextSibling; n; n = n.nextSibling) {
-      if (n === ref) { forward = true; break; }
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const hasFocus = (el) => !!active && active !== document.body && el.contains(active);
+    const hasFrame = (el) => el._kind === "web" || !!el.querySelector?.("iframe");
+    const keepFocus = hasFocus(child);
+    const keepFrame = !keepFocus && hasFrame(child);
+    if (!keepFocus && !keepFrame) {
+      host.insertBefore(child, ref);
+      return;
     }
-    if (ref === null) forward = true;
+    const moved = [];
+    let forward = ref === null;
+    if (!forward) {
+      for (let n = child.nextSibling; n; n = n.nextSibling) {
+        if (n === ref) { forward = true; break; }
+      }
+    }
     if (forward) {
       for (let n = child.nextSibling; n && n !== ref; n = n.nextSibling) moved.push(n);
-      for (const n of moved) host.insertBefore(n, child);
     } else {
       for (let n = ref; n && n !== child; n = n.nextSibling) moved.push(n);
+    }
+    if (keepFrame && moved.some((n) => hasFocus(n) || hasFrame(n))) {
+      host.insertBefore(child, ref);
+      return;
+    }
+    if (forward) {
+      for (const n of moved) host.insertBefore(n, child);
+    } else {
       const anchor = child.nextSibling;
       for (const n of moved) host.insertBefore(n, anchor);
     }
@@ -3638,9 +3674,10 @@ class Player {
       el._removedFrom = parent;
       this.changedStacks.add(parent);
     } else if (this.layoutAnimation?.delete && parent && !this.navigated(el, parent)) {
-      el._dying = true;
+      const entry = [el, this.layoutAnimation.delete];
+      el._dying = entry;
       el.style.pointerEvents = "none";
-      this.disappearing.push(el);
+      this.disappearing.push(entry);
     } else {
       el._removing = true;
       this.removals.push(el);
@@ -3797,6 +3834,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     swapClass(el, "_class", this.styleClass(css));
+    if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
       el._transform = nextTransform;
@@ -4676,18 +4714,23 @@ class Player {
   /** The batch is applied: views it created appear, those it removed
    * disappear. */
   endLayoutAnimation() {
-    const t = this.layoutAnimation;
     this.layoutAnimation = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
     if (disappearing.length) this.disappearing = [];
-    if (t?.create) {
-      for (const el of appearing) {
-        if (el.parentNode && !el._dying && !this.navigated(el, el.parentNode)) this.appear(el, t.create);
-      }
+    for (const [el, transition] of appearing) {
+      if (el.parentNode && !el._dying && !this.navigated(el, el.parentNode)) this.appear(el, transition);
     }
-    for (const el of disappearing) {
+    for (const entry of disappearing) {
+      const [el, transition] = entry;
+      // Revived by a later insert in the same batch, or superseded by a later removal.
+      if (el._dying !== entry) continue;
+      if (!el.parentNode) {
+        el._dying = false;
+        el.style.pointerEvents = "";
+        continue;
+      }
       // A view inside one that disappears goes with it.
       let up = el.parentNode;
       while (up && up !== this.root && !up._dying) up = up.parentNode;
@@ -4696,7 +4739,7 @@ class Player {
         el._leftWith = up;
         continue;
       }
-      this.disappear(el, t.delete);
+      this.disappear(el, transition);
     }
   }
 
@@ -7578,15 +7621,22 @@ class Player {
 
   // Navigation
 
-  op_scr([, id, height, preventBack, header, animation, duration, fade, from, behind]) {
+  op_scr([, id, height, preventBack, header, animation, contentBackground]) {
     const el = this.view(id);
     if (!el) return;
-    // The motion is the core's (`transition_motion`): null is at once.
-    const motion = duration == null ? null : { duration, fade, from, behind };
-    el._screen = { height, preventBack, header, animation, motion };
+    el._screen = { height, preventBack, header, animation, contentBackground: contentBackground !== false };
     this.placeHeader(el);
+    this.screenFill(el);
     const stack = el.parentNode;
     if (stack?._kind === "stack" && stack._frame) this.reportRoot(el, stack._frame[2], stack._frame[3], this.screenInsets(el));
+  }
+
+  /** Gives screen `screen` its `contentBackground` fill (`.nsh-screen-fill`) unless it is off or the screen's own
+   * background color is opaque, as the desktop backends do (CSSOM writes an opaque color as `rgb(…)`). Like their
+   * fill, it covers a translucent background of the screen's own. */
+  screenFill(screen) {
+    const opaque = /^rgb\(/.test(CLASSES.rules.get(screen._class)?.style.backgroundColor || "");
+    screen.classList.toggle("nsh-screen-fill", !!screen._screen?.contentBackground && !opaque);
   }
 
   /** Puts screen `screen`'s `header` (the app's view, which the core
@@ -7641,15 +7691,13 @@ class Player {
     return [...stack.children].filter((s) => s._kind === "screen" && !s._popping && !s._removedFrom);
   }
 
-  /** How screen `screen` comes and goes: `{ duration, fade, from, behind }`
-   * as the core decided it for its `screenTransition` (or `animation`), or
-   * null for at once; with reduced motion, a fade. */
+  /** How screen `screen` comes and goes: `{ duration, fade }`, or null
+   * for at once (the Linux backend's motion). */
   screenMotion(screen) {
-    const s = screen?._screen;
-    const motion = s ? s.motion : { duration: SLIDE_MS, fade: false, from: "end", behind: PARALLAX };
-    if (!motion) return null;
-    if (this.reduceMotion()) return { duration: FADE_MS, fade: true, from: "end", behind: 0 };
-    return motion;
+    const animation = screen?._screen?.animation ?? "default";
+    if (animation === "none") return null;
+    if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
+    return { duration: SLIDE_MS, fade: false };
   }
 
   /** Animates a stack's top screen changing from `old` to `top`:
@@ -7682,25 +7730,19 @@ class Player {
       return;
     }
     const options = { duration: motion.duration, easing: EASE_OUT_CUBIC };
-    // The edge the page comes from: its axis and sign.
-    const axis = motion.from === "bottom" || motion.from === "top" ? "Y" : "X";
-    const sign = motion.from === "start" || motion.from === "top" ? -1 : 1;
-    const shift = (from, to) => [
-      { transform: `translate${axis}(${sign * from}%)` },
-      { transform: `translate${axis}(${sign * to}%)` },
-    ];
-    const behind = -motion.behind * 100;
+    const shift = (from, to) => [{ transform: `translateX(${from}%)` }, { transform: `translateX(${to}%)` }];
+    const parallax = -PARALLAX * 100;
     let a;
     if (pushing) {
       a = top.animate(motion.fade ? [{ opacity: 0 }, { opacity: 1 }] : shift(100, 0), options);
-      if (!motion.fade && old && behind !== 0) {
-        old.animate(shift(0, behind), options);
-        setTransientTransform(old, `translate${axis}(${sign * behind}%)`);
+      if (!motion.fade && old) {
+        old.animate(shift(0, parallax), options);
+        setTransientTransform(old, `translateX(${parallax}%)`);
       }
     } else {
       a = old.animate(motion.fade ? [{ opacity: 1 }, { opacity: 0 }] : shift(0, 100), { ...options, fill: "forwards" });
       old.style.pointerEvents = "none";
-      if (!motion.fade && top && behind !== 0) top.animate(shift(behind, 0), options);
+      if (!motion.fade && top) top.animate(shift(parallax, 0), options);
     }
     // Web Animations finish as the page renders, which stops with its
     // frames (a hidden tab): a timer ends the change on time without them.

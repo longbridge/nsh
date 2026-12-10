@@ -1264,16 +1264,6 @@ impl NavPage {
         self.bind_prop(animation, |a| Prop::Screen(ScreenProp::Animation(a)))
     }
 
-    /// How the screen enters and leaves, with its duration, direction and
-    /// hero (TS: `screenTransition`); wins over [`Self::animation`] where
-    /// set, `None` leaves it to the animation.
-    pub fn screen_transition(
-        self,
-        transition: impl IntoReactive<Option<crate::ScreenTransition>>,
-    ) -> Self {
-        self.bind_prop(transition, |t| Prop::Screen(ScreenProp::Transition(t)))
-    }
-
     /// The program it comes and goes through instead of its
     /// [`Self::animation`] (TS: `transitionShader`); `None` (a binding can
     /// go back to it) leaves the change to the animation.
@@ -1353,12 +1343,12 @@ impl NavPage {
     }
 
     /// The user let a back gesture go without popping the screen, which
-    /// stays (TS: `onGestureCancel`).
-    pub fn on_gesture_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
+    /// stays (TS: `onGestureCancel`), with `closing` (true).
+    pub fn on_gesture_cancel<M>(self, listener: impl IntoListener<bool, M>) -> Self {
         self.listen(
             EventKind::GestureCancel,
             listener.into_listener(),
-            events::unit,
+            events::transition_closing,
         )
     }
 }
@@ -1532,8 +1522,9 @@ impl Overlay {
     }
 
     /// Escape or the Android back button, while it is the top overlay
-    /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// listening in its window (it takes them from those below, the pages
+    /// and [`super::on_back_press`]; Escape pressed in another window goes
+    /// to that window's). A dialog shown above it takes them first:
     /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)

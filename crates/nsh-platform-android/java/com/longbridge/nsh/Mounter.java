@@ -134,11 +134,6 @@ final class Mounter {
         /** `headerTitleAlign` "center". */
         boolean centerTitle;
         boolean hidesBottomBar;
-        /** The page's motion as the core decided it: milliseconds (-1: at
-         * once), the edge it slides from (0 end, 1 start, 2 bottom, 3 top)
-         * and how far the page below moves against it. */
-        int duration = 300, from;
-        float behind = 0.3f;
     }
 
     /** Properties that animations can override, as last set by a style. */
@@ -2429,10 +2424,6 @@ final class Mounter {
         o.backTitle = string(objects, b.getInt());
         o.centerTitle = b.getInt() == 1;
         o.hidesBottomBar = b.getInt() != 0;
-        o.duration = b.getInt();
-        o.from = b.getInt();
-        o.behind = b.getFloat();
-        b.getInt(); // fades: `animation` says so
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
@@ -2459,7 +2450,7 @@ final class Mounter {
                     View sv = views.get(s);
                     ScreenOptions so = screenOptions.get(s);
                     if (sv instanceof StackBox.ScreenBox && so != null) {
-                        ((StackBox.ScreenBox) sv).motion(so);
+                        ((StackBox.ScreenBox) sv).animation = so.animation;
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
                     }
                 }
@@ -2481,7 +2472,6 @@ final class Mounter {
                     o.tint, o.background, o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation,
                     o.left, o.right, o.titleView, o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack,
                     below != null ? below.backTitle : null);
-            ((StackBox.ScreenBox) v).motion(o);
             if (o.transparent && o.backgroundOnScroll) scrollFollowScreens.add(id);
             else scrollFollowScreens.remove(id);
             reportScreenInsets(id, o);
@@ -2760,9 +2750,12 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
+        // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
+        boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
-        boolean same = (uri == null ? image.uri == null : uri.equals(image.uri))
+        boolean same = sameDecode
+                && (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && blurPx == image.blurPx
                 && transientSource == image.transientSource
@@ -2817,9 +2810,16 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
+        // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
+        Box.Frame f = Box.frame(image);
+        boolean cover = image.resizeMode == 0 && maxPx > 0;
+        int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
-            Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
+            image.coverWidth = coverWidth;
+            image.coverHeight = coverHeight;
+            Images.Image cached = images.request(
+                    image.uri, maxPx, coverWidth, coverHeight, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
@@ -2837,7 +2837,10 @@ final class Mounter {
                 && !image.placeholderSettled
                 && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
-            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
+            image.placeholderCoverWidth = coverWidth;
+            image.placeholderCoverHeight = coverHeight;
+            Images.Image cached = images.request(image.placeholderUri, maxPx, coverWidth, coverHeight, 0,
+                    !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
@@ -2847,9 +2850,12 @@ final class Mounter {
     }
 
     private void cancelImage(ImageBox image) {
-        if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
+        if (image.uri != null && image.requestedPx != 0) {
+            images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx, image.callback);
+        }
         if (image.placeholderUri != null && image.placeholderPx != 0) {
-            images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
+            images.cancel(image.placeholderUri, image.placeholderPx, image.placeholderCoverWidth,
+                    image.placeholderCoverHeight, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;

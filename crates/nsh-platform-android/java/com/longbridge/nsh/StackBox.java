@@ -161,7 +161,6 @@ final class StackBox extends FrameLayout implements Node {
         upper.setVisibility(push ? INVISIBLE : VISIBLE);
         for (ScreenBox s : new ScreenBox[] {lower, upper}) {
             s.setTranslationX(0);
-            s.setTranslationY(0);
             s.setAlpha(1);
         }
         View[] both = {lower, upper}, one = {lower};
@@ -248,7 +247,6 @@ final class StackBox extends FrameLayout implements Node {
             ScreenBox s = shown.get(i);
             boolean top = i == shown.size() - 1;
             s.setTranslationX(0);
-            s.setTranslationY(0);
             s.setAlpha(1);
             s.setLayerType(LAYER_TYPE_NONE, null);
             s.setVisibility(top ? VISIBLE : GONE);
@@ -284,17 +282,13 @@ final class StackBox extends FrameLayout implements Node {
 
     /**
      * Moves `upper` over `lower` (push) or away from it (pop), from
-     * `progress` (0..1 of the way to the popped state; past 0, a back
-     * gesture moved it sideways), with `upper`'s motion: its duration, edge
-     * and how far `lower` moves against it. `started`: the page already
-     * heard its transition start.
+     * `progress` (0..1 of the way to the popped state). `started`: the page
+     * already heard its transition start.
      */
     private void animate(ScreenBox lower, ScreenBox upper, boolean push, boolean fade, float progress,
                          List<ScreenBox> leaving, boolean started) {
-        if (!started && progress == 0) tell(upper, Native.TRANSITION_START, !push);
-        // A back gesture moved the page sideways: it goes on that way.
-        int from = progress > 0 ? 0 : upper.from;
-        float behind = progress > 0 ? GESTURE_BEHIND : upper.behind;
+        if (!started) tell(upper, Native.TRANSITION_START, !push);
+        float w = getWidth();
         lower.setVisibility(VISIBLE);
         upper.setVisibility(VISIBLE);
         lower.setAlpha(1);
@@ -305,10 +299,9 @@ final class StackBox extends FrameLayout implements Node {
         slideLayer(lower);
         slideLayer(upper);
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(push ? 1 : progress, push ? 0 : 1);
-        int ms = Math.max(0, upper.duration);
-        a.setDuration(push ? ms : Math.round(ms * (1 - progress)));
+        a.setDuration(push ? 300 : Math.round(300 * (1 - progress)));
         a.setInterpolator(new DecelerateInterpolator(1.5f));
-        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), fade, from, behind));
+        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), w, fade));
         a.addListener(new AnimatorListenerAdapter() {
             private boolean cancelled;
 
@@ -324,7 +317,7 @@ final class StackBox extends FrameLayout implements Node {
                 tell(upper, Native.TRANSITION_END, !push);
             }
         });
-        place(lower, upper, push ? 1 : progress, fade, from, behind);
+        place(lower, upper, push ? 1 : progress, w, fade);
         transition = a;
         a.start();
     }
@@ -335,32 +328,16 @@ final class StackBox extends FrameLayout implements Node {
      * part of their position, so a fractional offset each frame blurs every
      * shadow the screens draw again, frame after frame.
      */
-    private void place(View lower, View upper, float t, boolean fade, int from, float behind) {
-        upper.setTranslationX(0);
-        upper.setTranslationY(0);
-        lower.setTranslationX(0);
-        lower.setTranslationY(0);
+    private static void place(View lower, View upper, float t, float w, boolean fade) {
         if (fade) {
+            upper.setTranslationX(0);
+            lower.setTranslationX(0);
             upper.setAlpha(1 - t);
-            return;
-        }
-        // `from`: 0 end, 1 start, 2 bottom, 3 top (`encode.rs` `screen_config`).
-        boolean vertical = from == 2 || from == 3;
-        float sign = from == 1 || from == 3 ? -1 : 1;
-        float size = vertical ? getHeight() : getWidth();
-        float up = Math.round(sign * t * size);
-        float down = Math.round(-sign * (1 - t) * size * behind);
-        if (vertical) {
-            upper.setTranslationY(up);
-            lower.setTranslationY(down);
         } else {
-            upper.setTranslationX(up);
-            lower.setTranslationX(down);
+            upper.setTranslationX(Math.round(t * w));
+            lower.setTranslationX(Math.round(-(1 - t) * w * 0.25f));
         }
     }
-
-    /** How far the page below moves against a back gesture, of the width. */
-    private static final float GESTURE_BEHIND = 0.25f;
 
     /** Whether any shown screen in this stack hides the bottom tab bar. */
     boolean hidesBottomBar() {
@@ -463,7 +440,7 @@ final class StackBox extends FrameLayout implements Node {
         // As in `animate`: the screens follow the finger as layers.
         slideLayer(lower);
         slideLayer(top());
-        place(lower, top(), 0, false, 0, GESTURE_BEHIND);
+        place(lower, top(), 0, getWidth(), false);
         tell(top(), Native.TRANSITION_START, true);
     }
 
@@ -472,7 +449,7 @@ final class StackBox extends FrameLayout implements Node {
         if (backProgress < 0) return;
         backProgress = progress;
         // Follow the finger part of the way, like the system animation.
-        place(shown.get(shown.size() - 2), top(), progress * 0.4f, false, 0, GESTURE_BEHIND);
+        place(shown.get(shown.size() - 2), top(), progress * 0.4f, getWidth(), false);
     }
 
     /** Predictive back: the gesture was abandoned. */
@@ -483,7 +460,7 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox lower = shown.get(shown.size() - 2), upper = top();
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(upper.getTranslationX() / Math.max(1, getWidth()), 0);
         a.setDuration(200);
-        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), false, 0, GESTURE_BEHIND));
+        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), getWidth(), false));
         a.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
@@ -532,9 +509,6 @@ final class StackBox extends FrameLayout implements Node {
         final Box root;
         final Toolbar toolbar;
         int animation;
-        /** Its motion as the core decided it (`Mounter.ScreenOptions`). */
-        int duration = 300, from;
-        float behind = 0.3f;
         boolean hidesBottomBar;
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
@@ -838,14 +812,6 @@ final class StackBox extends FrameLayout implements Node {
             float d = mounter.density;
             toolbar.setPadding(Math.round(mounter.host.safeLeft() * d), barTop,
                     Math.round(mounter.host.safeRight() * d), 0);
-        }
-
-        /** Takes the motion of its options (`encode.rs` `screen_config`). */
-        void motion(Mounter.ScreenOptions o) {
-            animation = o.animation;
-            duration = o.duration;
-            from = o.from;
-            behind = o.behind;
         }
 
         /** Applies `encode.rs` `screen_config`. */

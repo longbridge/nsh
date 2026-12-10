@@ -1026,14 +1026,8 @@ and `Input`'s React Native names follow the rules as well.
 
 ## Page transitions
 
-A page's `screenTransition` sits beside its `animation` and `ios={{ zoomTransition }}`, named as the screen options
-(`ScreenProp`, `ScreenConfig`, `ScreenAnimation`) and as React Navigation's stack options name their presets;
-Rust's value is `ScreenTransition` (`ScreenTransitionKind`, `SlideFrom`). TS declares its shape as
-`NavPageTransition`: `ScreenTransition` there is already the `<ScreenTransition>` shader component. Its types are
-semantic, not per platform (`"default"`, `"fade"`, `"slide"` with `from`, `"cover"`, `"shared"` with `hero`,
-`"none"`): React Navigation's `ios_from_left` / `fade_from_bottom` names are a `from` and a type, and the
-platforms map each type to their own motion. `hero` is Flutter's and SwiftUI's word for the shared element of a
-page transition; the key is a `sharedElement` key, as `zoomTransition`'s is. `onTransitionStart`,
+`"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has
+one name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart`,
 `onTransitionEnd` and `onGestureCancel` are React Navigation's `transitionStart`, `transitionEnd` and
 `gestureCancel` events, on the page, with `closing` as its payload names it; `onDismiss` keeps meaning the route
 is gone.

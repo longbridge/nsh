@@ -192,18 +192,13 @@
 
 ## Page transitions
 
-A page's `screenTransition` (`ScreenTransition`, TS `NavPageTransition`) wins over its `animation`, which
-`ScreenConfig::screen_transition` turns into one; `navigation::transition_motion` is the one place that decides its
-duration, fade, edge, how far the page below moves (`behind`) and its dim, reduced motion included. The desktops
-step it in `Transitions` (`ScreenMotion::push_offsets` / `pop_offsets`), Android's `StackBox` and the web's
-`moveScreens` read it from the encoded options, and iOS keeps UIKit's push and pop for slides and covers (a fade
-takes the motion's duration). A `"shared"` page is a fade around its hero: `core/shared.rs` pairs the hero
-(`sharedElement` = `hero`, keyed in the commit that pushes the page on top) with `shared_source` on the page
-below, noted as leaving without leaving, and on the pop the source with the leaving hero, as same-commit pairs
-(`pair_heroes`). The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload
-`navigation::transition_payload`) from the backend that runs the motion: `Nav::start` / `end` on the desktops,
-`moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its coordinator on
-iOS; a change at once sends start and end together.
+A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+`core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
+below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
+(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
+`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
+`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
+coordinator on iOS; a change at once sends start and end together.
 
 ## Pointer-driven motion follows the pointer
 

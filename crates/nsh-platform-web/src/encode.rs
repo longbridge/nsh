@@ -1752,25 +1752,14 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 Some(n) => out.num(n),
                 None => out.raw("null"),
             };
-            let transition = config.screen_transition();
-            out.str(match transition.animation() {
+            out.str(match config.animation {
                 ScreenAnimation::Default => "default",
-                ScreenAnimation::Fade => "fade",
+                // A page fades around its shared elements.
+                ScreenAnimation::Fade | ScreenAnimation::Shared => "fade",
                 ScreenAnimation::None => "none",
-            });
-            // The motion the core decides (`transition_motion`), before
-            // reduced motion, which the page applies as it runs: its
-            // duration (null: at once), fade, edge and the page below's
-            // share of the move.
-            match nsh_core::navigation::transition_motion(&transition, false) {
-                Some(m) => out
-                    .num(m.duration.as_secs_f64() * 1000.0)
-                    .bool(m.fade)
-                    .str(enum_name(&m.from))
-                    .num(m.behind.0),
-                None => out.raw("null").bool(false).str("end").num(0.0),
-            };
-            out.end();
+            })
+            .bool(config.content_background)
+            .end();
         }
         MountItem::ModalConfig { id, config } => {
             out.item("mc")

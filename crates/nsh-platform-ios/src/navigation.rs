@@ -23,7 +23,7 @@ use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
     Color, EdgeInsets, EventKind, EventPayload, HeaderItem, HeaderItemContent, HeaderSystemItem,
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
-    ScreenAnimation, ScreenConfig, ScreenTransition, SheetDetent, Size,
+    ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
     element::header::{KeptContent, same_buttons},
 };
@@ -54,7 +54,10 @@ use objc2_ui_kit::{
     UIViewControllerTransitionCoordinatorContext,
 };
 
-use crate::{bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView};
+use crate::{
+    bottom_bar::Update as BottomBarUpdate, mount::SharedMounter, native_view::NshView,
+    system_menu_button::keep_item_order,
+};
 
 fn insets_payload(i: EdgeInsets) -> EventPayload {
     EventPayload::Map(vec![
@@ -2000,6 +2003,12 @@ fn make_header_item(
     });
     let button = make_header_item_content(mtm, &item.content, fallback);
     let custom = custom_button(&button);
+    // On every button, as a later binding can give it a menu
+    // (`update_header_item`).
+    keep_item_order(&button);
+    if let Some(custom) = &custom {
+        keep_item_order(custom);
+    }
     if let Some(menu) = &item.menu {
         let menu = make_menu(mtm, menu, &mounter);
         match &custom {
@@ -2283,8 +2292,8 @@ impl StackHost {
     /// it cannot, the screens change with their own motion).
     pub(crate) fn reconcile(
         &self,
-        screens: &[(NodeId, Retained<ScreenController>, ScreenTransition)],
-        leaving: Option<ScreenTransition>,
+        screens: &[(NodeId, Retained<ScreenController>, ScreenAnimation)],
+        leaving: Option<ScreenAnimation>,
         shaders: (Option<&NavShader>, Option<&NavShader>),
         before: impl FnOnce(&UIView, &NavShader, bool) -> bool,
     ) {
@@ -2307,15 +2316,17 @@ impl StackHost {
         };
         // The animation of the screen that appears (push) or leaves (pop).
         let pushing = desired.len() >= current.count();
-        let transition = if pushing {
-            screens.last().map(|s| s.2.clone())
+        let animation = if pushing {
+            screens.last().map(|s| s.2)
         } else {
             leaving
         }
         .unwrap_or_default();
-        // UIKit's push and pop for slides and covers; a fade (and the page
-        // around a shared element) cross-fades for the core's duration.
-        let animation = transition.animation();
+        // A page cross-fades around its shared elements.
+        let fades = matches!(
+            animation,
+            ScreenAnimation::Fade | ScreenAnimation::Shared
+        );
         let shader = if pushing { shaders.0 } else { shaders.1 }
             .filter(|_| top_changed && current.count() > 0);
         let through = match (shader, self.nav.view()) {
@@ -2324,10 +2335,9 @@ impl StackHost {
         };
         let animated =
             !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
-        if !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Fade {
+        if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
-            let motion = nsh_core::navigation::transition_motion(&transition, false);
-            fade.setDuration(motion.map_or(0.0, |m| m.duration.as_secs_f64()));
+            fade.setDuration(0.25);
             if let Some(view) = self.nav.view() {
                 view.layer().addAnimation_forKey(&fade, None);
             }

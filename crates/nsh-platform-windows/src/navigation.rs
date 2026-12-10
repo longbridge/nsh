@@ -50,9 +50,8 @@ use nsh_core::{
     Bounds, Color, EdgeInsets, EventKind, EventPayload, ModalAnimation, ModalConfig, NodeId,
     PayloadValue, Points, ROOT_ID, ScreenConfig, Size, ViewKind,
     navigation::{
-        Back, Reported, ScreenMotion, Stack, Tick, Transitions, back_target, innermost,
-        insets_payload, modal_in_offset, modal_motion, modal_out_offset, transition_motion,
-        transition_payload,
+        Back, Reported, Stack, Tick, Transitions, back_target, dim, innermost, insets_payload,
+        modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion, transition_payload,
     },
 };
 use rustc_hash::FxHashMap;
@@ -532,10 +531,10 @@ impl Dim {
         }
     }
 
-    /// Dims with black at `opacity` (0 to 1).
-    fn set(&self, opacity: f32) {
+    /// Dims at `amount` (0 to 1).
+    fn set(&self, amount: f32) {
         self.fill
-            .set_color(with_alpha(Color::BLACK, opacity), &self.view);
+            .set_color(with_alpha(Color::BLACK, dim(amount)), &self.view);
     }
 
     fn remove(&self) {
@@ -558,7 +557,7 @@ enum Motion {
         entering: NshView,
         below: Option<NshView>,
         dim: Option<Dim>,
-        screen: ScreenMotion,
+        fade: bool,
         shader: Option<NavRun>,
     },
     Pop {
@@ -566,7 +565,7 @@ enum Motion {
         leaving: Leaving,
         below: Option<NshView>,
         dim: Option<Dim>,
-        screen: ScreenMotion,
+        fade: bool,
         /// The screen the user popped: concealed and reported at the end.
         popped: Option<NodeId>,
         shader: Option<NavRun>,
@@ -803,20 +802,20 @@ impl Nav {
                 entering,
                 below,
                 dim,
-                screen,
+                fade,
                 ..
             } => {
-                let (at, below_at) = screen.push_offsets(stack.state().frame.size, e);
-                if screen.fade {
+                let (x, below_x) = push_offsets(stack.state().frame.size.width, e);
+                if *fade {
                     set_fade(entering, e);
                 } else {
-                    set_shift(entering, (at.x.0, at.y.0));
+                    set_shift(entering, (x.0, 0.0));
                     if let Some(below) = below {
-                        set_shift(below, (below_at.x.0, below_at.y.0));
+                        set_shift(below, (below_x.0, 0.0));
                     }
                 }
                 if let Some(dim) = dim {
-                    dim.set(screen.dim(e));
+                    dim.set(e);
                 }
             }
             Motion::Pop {
@@ -824,23 +823,23 @@ impl Nav {
                 leaving,
                 below,
                 dim,
-                screen,
+                fade,
                 ..
             } => {
-                let (at, below_at) = screen.pop_offsets(stack.state().frame.size, e);
+                let (x, below_x) = pop_offsets(stack.state().frame.size.width, e);
                 let v = match leaving {
                     Leaving::View(v) | Leaving::Image(v) => v,
                 };
-                if screen.fade {
+                if *fade {
                     set_fade(v, 1.0 - e);
                 } else {
-                    set_shift(v, (at.x.0, at.y.0));
+                    set_shift(v, (x.0, 0.0));
                     if let Some(below) = below {
-                        set_shift(below, (below_at.x.0, below_at.y.0));
+                        set_shift(below, (below_x.0, 0.0));
                     }
                 }
                 if let Some(dim) = dim {
-                    dim.set(screen.dim(1.0 - e));
+                    dim.set(1.0 - e);
                 }
             }
             Motion::ModalIn { view, fade, .. } => {
@@ -1019,7 +1018,7 @@ impl Nav {
         };
         let leaving_animation = old.and_then(|id| {
             let s = self.screens.get(&id)?;
-            Some((s.config.screen_transition(), self.shader(surface, id)))
+            Some((s.config.animation, self.shader(surface, id)))
         });
         for id in &prev {
             if find(*id).is_none() {
@@ -1049,14 +1048,14 @@ impl Nav {
         let animation = if pushing {
             self.screens
                 .get(&new)
-                .map(|s| (s.config.screen_transition(), self.shader(surface, new)))
+                .map(|s| (s.config.animation, self.shader(surface, new)))
         } else {
             leaving_animation
         };
         let (animation, shader) = animation.unwrap_or_default();
         // The shader replaces the page's own motion, which runs where it
         // does not (`"none"`: at once).
-        let own = transition_motion(&animation, reduce_motion(surface));
+        let own = screen_motion(animation, reduce_motion(surface));
         if own.is_none() && shader.is_none() {
             // At once: the page still hears it came or went.
             let page = if pushing { find(new) } else { find(old) };
@@ -1065,13 +1064,13 @@ impl Nav {
             }
             return;
         }
-        let screen = own.unwrap_or_default();
-        let own = own.map(|m| m.duration);
+        let fade = own.is_some_and(|(_, fade)| fade);
+        let own = own.map(|(duration, _)| duration);
         let below = if pushing { find(old) } else { find(new) };
         if let Some(b) = &below {
             set_concealed(surface, b, false);
         }
-        let dim = below.as_ref().filter(|_| !screen.fade).map(Dim::new);
+        let dim = below.as_ref().filter(|_| !fade).map(Dim::new);
         if pushing {
             let Some(entering) = find(new) else { return };
             let motion = Motion::Push {
@@ -1079,7 +1078,7 @@ impl Nav {
                 entering,
                 below,
                 dim,
-                screen,
+                fade,
                 shader: None,
             };
             self.start(surface, own, motion, shader.as_ref());
@@ -1116,7 +1115,7 @@ impl Nav {
                 leaving,
                 below,
                 dim,
-                screen,
+                fade,
                 popped: None,
                 shader: None,
             };
@@ -1151,33 +1150,32 @@ impl Nav {
         let (animation, shader) = self
             .screens
             .get(&top)
-            .map(|s| (s.config.screen_transition(), self.shader(surface, top)))
+            .map(|s| (s.config.animation, self.shader(surface, top)))
             .unwrap_or_default();
-        let own = transition_motion(&animation, reduce_motion(surface));
+        let own = screen_motion(animation, reduce_motion(surface));
         match (own.is_some() || shader.is_some(), find(top)) {
             (true, Some(leaving)) => {
-                let screen = own.unwrap_or_default();
+                let fade = own.is_some_and(|(_, fade)| fade);
                 if let Some(b) = &below {
                     set_concealed(surface, b, false);
                 }
-                let dim = below.as_ref().filter(|_| !screen.fade).map(Dim::new);
+                let dim = below.as_ref().filter(|_| !fade).map(Dim::new);
                 let motion = Motion::Pop {
                     stack,
                     leaving: Leaving::View(leaving),
                     below,
                     dim,
-                    screen,
+                    fade,
                     popped: Some(top),
                     shader: None,
                 };
-                self.start(surface, own.map(|m| m.duration), motion, shader.as_ref());
+                self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            (false, Some(leaving)) => {
-                page_events_at_once(surface, &leaving, true);
-                self.settle(surface, stack_id);
-                surface.event(top, EventKind::Dismiss, EventPayload::None);
-            }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1534,9 +1532,10 @@ pub(crate) fn removing(surface: &Rc<Surface>, view: &NshView) {
                 });
                 if on_top {
                     let animated = nav.shader(surface, id).is_some()
-                        || nav.screens.get(&id).is_none_or(|s| {
-                            transition_motion(&s.config.screen_transition(), reduce).is_some()
-                        });
+                        || nav
+                            .screens
+                            .get(&id)
+                            .is_none_or(|s| screen_motion(s.config.animation, reduce).is_some());
                     nav.capture(surface, &child, animated);
                 }
             }
@@ -2016,7 +2015,7 @@ mod tests {
             entering: screens[1].clone(),
             below: Some(screens[0].clone()),
             dim: None,
-            screen: ScreenMotion::default(),
+            fade: false,
             shader: None,
         }
     }

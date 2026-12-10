@@ -114,10 +114,11 @@ pub(super) struct SharedElements {
     pub(super) zooming: Vec<Key>,
     /// Of those, the ones whose source may have changed in this commit.
     pub(super) zoom_changed: Vec<Key>,
-    /// The pages with a shared-element `screenTransition` (hero pages).
+    /// The pages with `animation="shared"` (hero pages): their shared
+    /// elements are heroes.
     pub(super) heroes: Vec<Key>,
     /// The pages inserted in this commit: only a page pushed in it grows
-    /// its hero out of the page below, not one already on top whose hero
+    /// its heroes out of the page below, not one already on top whose hero
     /// view comes later (an image shown once it loads).
     pub(super) pushed: Vec<Key>,
 }
@@ -220,7 +221,7 @@ impl<M: TextEngine> Core<M> {
                 let reverse = if self.shared.heroes.is_empty() {
                     None
                 } else {
-                    self.hero_page(k, &name, Some(key))
+                    self.hero_page(k, Some(key))
                         .and_then(|page| self.shared_source(&name, page))
                 };
                 self.shared.leaving.push(Leaving {
@@ -324,7 +325,9 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // Its frames in the batch give way to the move: it starts at
-            // its pair's at once, then moves to its own.
+            // its pair's at once, then moves to its own, and the batch's
+            // layout animation resumes after it.
+            let before = self.current_layout_animation();
             self.mount
                 .retain(|m| !matches!(m, MountItem::Frame { id: f, .. } if *f == id));
             self.mount.extend([
@@ -335,7 +338,7 @@ impl<M: TextEngine> Core<M> {
                     ..LayoutAnimation::default()
                 }),
                 MountItem::Frame { id, frame: target },
-                MountItem::LayoutAnimation(LayoutAnimation::default()),
+                MountItem::LayoutAnimation(before),
             ]);
             // The window area it crosses: from its pair's frame to its own
             // (through its parent's scroll offset and zoom).
@@ -354,9 +357,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The hero pairs of this commit (`screenTransition: { type: "shared",
-    /// hero }`), as same-commit pairs: a view keyed `hero` coming in with
-    /// a page pushed on top of its stack pairs with the view of its key
+    /// The hero pairs of this commit (`animation="shared"`), as
+    /// same-commit pairs: a shared element coming in with a page pushed
+    /// on top of its stack pairs with the view of its key
     /// showing on the page below, which stays where it is (it is noted as
     /// leaving without leaving: nothing of it moves, fades or goes); a
     /// popped page's hero pairs with that view again, which then comes
@@ -386,7 +389,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let Some(page) = self
-                .hero_page(key, &name, None)
+                .hero_page(key, None)
                 .filter(|page| pushed.contains(page))
             else {
                 continue;
@@ -418,11 +421,10 @@ impl<M: TextEngine> Core<M> {
         self.shared.leaving.extend(virtual_leaving);
     }
 
-    /// The hero page `view` is on whose hero is `name`: the nearest page
-    /// around it (itself included) in [`SharedElements::heroes`], when it
-    /// is that page's `hero`. With `within`, only a page at or inside it
-    /// (the view taken out with it).
-    fn hero_page(&self, view: Key, name: &str, within: Option<Key>) -> Option<Key> {
+    /// The hero page `view` is on: the nearest page around it (itself
+    /// included), when it is in [`SharedElements::heroes`]. With `within`,
+    /// only a page at or inside it (the view taken out with it).
+    fn hero_page(&self, view: Key, within: Option<Key>) -> Option<Key> {
         let mut page = view;
         while self.nodes[page as usize].kind != super::Kind::Screen {
             page = self.nodes[page as usize].parent;
@@ -439,18 +441,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        if !self.shared.heroes.contains(&page) {
-            return None;
-        }
-        let hero = self.nodes[page as usize]
-            .root
-            .as_ref()?
-            .screen
-            .transition
-            .as_ref()?
-            .hero
-            .clone()?;
-        (&*hero == name).then_some(page)
+        self.shared.heroes.contains(&page).then_some(page)
     }
 
     /// Shared element `key` (`id`) starts moving with `transition` across
@@ -643,15 +634,7 @@ impl<M: TextEngine> Core<M> {
             _ => true,
         });
         // The layout animation the batch ends with goes on after it.
-        let before = self
-            .mount
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                MountItem::LayoutAnimation(a) => Some(*a),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let before = self.current_layout_animation();
         // It moves onto the new bounds (an update) as it fades (a delete).
         let fade = LayoutAnimation {
             update: Some(transition),
@@ -682,6 +665,18 @@ impl<M: TextEngine> Core<M> {
             MountItem::LayoutAnimation(before),
         ]);
         fading
+    }
+
+    /// The layout animation currently active at the end of `self.mount`.
+    fn current_layout_animation(&self) -> LayoutAnimation {
+        self.mount
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                MountItem::LayoutAnimation(a) => Some(*a),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):
