@@ -61,6 +61,12 @@ expect Write: not written
 tap id:copy-html
 expect Write: written
 covers [nsh] Clipboard
+# mod-extensions
+tap id:case-mod-extensions
+# no extension packages: none listed, and activating resolves with no results, once.
+expect Extensions: 0
+expect Activated: 0 results, once true
+covers [nsh/extensions] Extensions
 # mod-i18n
 tap id:case-mod-i18n
 # en-US shows English; a missing key reads as its locale and key; German
