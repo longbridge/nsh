@@ -61,6 +61,12 @@ observes the session's updated `composing` value and any committed text, so an a
 while composition is active and release it when it ends. Starting or canceling composition can keep the document
 and its revision unchanged; `onChange` reports document edits.
 
+When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
+`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
+being composed is dropped rather than typed into the new content later. Text the input method already committed is in
+the document as usual, and a change elsewhere in the document leaves the composition going.
+
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
 typing and an input method's commit, once per change. An app can use it to offer editing, as a

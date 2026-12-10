@@ -1103,8 +1103,14 @@ final class Mounter {
             View before = views.get(beforeId);
             if (before != null) index = group.indexOfChild(before);
         }
+        // A view never placed (just made: its `FRAME` follows in the same
+        // batch) gets its frame params before it joins, so adding it neither
+        // makes default params that `FRAME` then swaps nor measures and lays
+        // it out at 0x0 only to do both again at its frame.
+        boolean fresh = !(child.getLayoutParams() instanceof Box.Frame);
+        if (fresh) Box.frame(child);
         group.addView(child, index);
-        Box.place(child);
+        if (!fresh) Box.place(child);
         // Cells of a mirrored list flip back.
         int mirror = parent instanceof ScrollBox && mirrors.get(parentId) == 1 ? 2 : 0;
         if (mirrors.get(childId) != mirror) {
