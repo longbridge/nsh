@@ -3518,7 +3518,11 @@ impl StyleKey {
             }
             K::AspectRatio => PropertyValue::OptNumber(match value {
                 StyleValue::Str(s) => aspect_ratio(s)?.map(of),
-                v => opt_number(v)?.map(of),
+                v => match opt_number(v)? {
+                    Some(r) if r.is_finite() && r > 0.0 => Some(of(r)),
+                    Some(_) => return Err(StyleError::InvalidValue),
+                    None => None,
+                },
             }),
             K::Margin
             | K::MarginHorizontal
@@ -4862,6 +4866,15 @@ mod tests {
             ratio(StyleValue::Str("1 / 0")),
             Err(StyleError::InvalidValue)
         );
+        // A number is held to the same rule as a string: a ratio is positive
+        // and finite, or layout divides by it.
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                ratio(StyleValue::Number(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad}"
+            );
+        }
         let mut s = Style::default();
         s.set("fontVariant", StyleValue::Str("tabular-nums small-caps"))
             .unwrap();
