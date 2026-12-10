@@ -670,7 +670,9 @@ record --template 'Time Profiler' --attach <pid>`).
 ## Checking a change: `nsh test --target macos`
 
 The development host takes the steps of `nsh/test` tests (`docs/dev/tooling.md`, "On a real platform"): `agent.rs`
-implements `nsh_testing::agent::Native` on the main queue (`exec_sync`). A view's bounds are its `NSView`'s frame in
+implements `nsh_testing::agent::Native` on the main queue (`exec_sync`). For `app.layout` inside a scroll view,
+`layout_bounds` includes the native scroll offset and leaves out layer transforms. Pointer targeting includes
+those transforms in `bounds`. A view's bounds are its `NSView`'s frame in
 window coordinates, turned into points from the content's top left; a press is a mouse move, down and up posted to the
 application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`), with the app
 made active first (WebKit takes left clicks only in the active app); a scroll is a trackpad gesture (began, changed
