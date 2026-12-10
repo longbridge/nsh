@@ -301,9 +301,7 @@ impl Host {
         };
         match Engine::start_with(
             config,
-            move || AndroidTextEngine {
-                density: density.clone(),
-            },
+            move || AndroidTextEngine::new(density.clone()),
             sink,
             setup,
         ) {

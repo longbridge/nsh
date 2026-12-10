@@ -1491,6 +1491,18 @@ impl TextOptions {
     }
 }
 
+/// One text of a [`TextEngine::prepare_batch`]: what
+/// [`TextEngine::prepare_with`] takes.
+#[derive(Clone, Copy)]
+pub struct PrepareRequest<'a> {
+    /// The text.
+    pub text: &'a AttributedText,
+    /// How its attachments align.
+    pub alignments: &'a AttachmentAlignments,
+    /// The block's options.
+    pub options: &'a TextOptions,
+}
+
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
 /// All methods run on the engine thread, so implementations must not touch
@@ -1526,6 +1538,25 @@ pub trait TextEngine {
     ) -> Self::Prepared {
         let _ = options;
         self.prepare_aligned(text, alignments)
+    }
+
+    /// Prepares several texts, in order ([`Self::prepare_with`] each): the
+    /// new texts of a layout, before it measures any, when the engine
+    /// [`prepares_in_batches`](Self::prepares_in_batches). An engine whose
+    /// preparation can run on several threads at once overrides it.
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        texts
+            .iter()
+            .map(|t| self.prepare_with(t.text, t.alignments, t.options))
+            .collect()
+    }
+
+    /// Whether a layout prepares the texts it has never laid out all at
+    /// once with [`Self::prepare_batch`] before measuring, rather than each
+    /// on its first measurement. Worth it where preparing (shaping) is the
+    /// bulk of a text's cost and can run in parallel.
+    fn prepares_in_batches(&self) -> bool {
+        false
     }
 
     /// Size of the prepared text with an optional maximum width.
@@ -1664,6 +1695,14 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         options: &TextOptions,
     ) -> Self::Prepared {
         (**self).prepare_with(text, alignments, options)
+    }
+
+    fn prepare_batch(&self, texts: &[PrepareRequest<'_>]) -> Vec<Self::Prepared> {
+        (**self).prepare_batch(texts)
+    }
+
+    fn prepares_in_batches(&self) -> bool {
+        (**self).prepares_in_batches()
     }
 
     fn breaks_lines_greedily(&self) -> bool {
