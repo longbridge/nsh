@@ -489,8 +489,15 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
     let state_open = open;
     let mark_open = open;
     let content_rv = rv.clone();
+    // The summary line and the content sit in views of this block's own
+    // (the marker's row, then the content), so their frames do not tell
+    // where the block's box starts: the card's padding and borders are
+    // noted here (`Geometry::insets`), or the caret, a selection's boxes
+    // and hit testing inside a padded card sit its padding off.
+    let inset_rv = rv.clone();
     view()
         .flex_col()
+        .on_layout(move |b: &Bounds<Points>| inset_rv.set_inset(id, b.origin))
         .child(
             view()
                 .flex_row()
