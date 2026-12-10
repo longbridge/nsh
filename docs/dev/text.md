@@ -32,8 +32,9 @@
   On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
   `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
   larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
-  larger font there as on any line (any font ascent exceeding `MaximumLineHeight`, yielding negative clamped
-  descent in CoreText, reports zero growth consistently rather than depending on a `+1 pt` frame-height margin). Even a uniform CJK run can be shorter than the ellipsis in its Latin UI
+  larger font there as on any line (if either the set or shown line's font ascent exceeds `MaximumLineHeight`,
+  yielding negative clamped descent in CoreText, zero growth is reported symmetrically rather than clamping
+  one side alone or depending on a `+1 pt` frame-height margin). Even a uniform CJK run can be shorter than the ellipsis in its Latin UI
   font. Measuring skips truncating only when both the rest of the text and the token's ascent, descent and
   leading fit the line set in its place. The token is typeset only if needed (or if its metrics require a fallback
   font or attachment delegate), and its construction is shared with final layout. A box too short for the text

@@ -113,6 +113,7 @@ pub fn styled_face(
     } else {
         font
     };
+    // Standard CSS weights on generic families keep the platform UI face; see `docs/dev/pitfalls.md`.
     if matches!(family, FamilyName::Named(_))
         || !matches!(
             style.font_weight,
@@ -651,10 +652,11 @@ unsafe fn collect_run_font_ptrs(
 /// Measuring and laying out a text both ask this, so the box a text
 /// measures holds the line it draws.
 ///
-/// Under a fixed `lineHeight` (`MaximumLineHeight`), any line whose font
-/// ascent exceeds `MaximumLineHeight` clamps descent negative in CoreText
-/// and reports `(0.0, 0.0)` consistently (never growing from an oversized
-/// font, even at the `+1 pt` boundary where `up == MaximumLineHeight + 1`).
+/// Under a fixed `lineHeight` (`MaximumLineHeight`), if either `set` or
+/// `shown` has a font ascent exceeding `MaximumLineHeight` (which clamps
+/// descent negative in CoreText), `truncated_line_growth` reports `(0.0, 0.0)`
+/// symmetrically rather than clamping one side alone (never growing from an
+/// oversized font, even at the `+1 pt` boundary where `up == MaximumLineHeight + 1`).
 ///
 /// # Safety
 ///
@@ -692,20 +694,32 @@ pub unsafe fn truncated_line_growth(
     }
     // Compared where a frame places each, under the text's paragraph
     // style: a fixed `lineHeight` keeps a larger font from growing a line
-    // (as on any other line), a taller attachment raises that bound.
-    // SAFETY: the caller's guarantees.
-    let (up, down) = if set_no_break {
+    // (as on any other line), a taller attachment raises that bound. If
+    // either side overflows `MaximumLineHeight`, return zero growth rather
+    // than clamping one side to `(0, 0)` independently.
+    let set_slot = if set_no_break {
         // SAFETY: valid framesetter and single-line range within `source`.
-        unsafe { frame_slot(framesetter, set_range) }
+        match unsafe { frame_slot(framesetter, set_range) } {
             // SAFETY: fallback if `set_range` wrapped across lines.
-            .unwrap_or_else(|| unsafe { line_slot(source, set) })
+            LineSlot::Wrapped => unsafe { line_slot(source, set) },
+            slot => slot,
+        }
     } else {
         // SAFETY: the caller's guarantees.
         unsafe { line_slot(source, set) }
     };
-    // SAFETY: as above.
-    let (shown_up, shown_down) = unsafe { line_slot(source, shown) };
-    let growth = ((shown_up - up).max(0.0), (shown_down - down).max(0.0));
+    let growth = match set_slot {
+        LineSlot::Fit(up, down) => {
+            // SAFETY: as above.
+            match unsafe { line_slot(source, shown) } {
+                LineSlot::Fit(shown_up, shown_down) => {
+                    ((shown_up - up).max(0.0), (shown_down - down).max(0.0))
+                }
+                LineSlot::Overflow | LineSlot::Wrapped => (0.0, 0.0),
+            }
+        }
+        LineSlot::Overflow | LineSlot::Wrapped => (0.0, 0.0),
+    };
     if cacheable
         && let Some(slot) = cache
         // SAFETY: valid lines.
@@ -884,18 +898,24 @@ unsafe fn line_has_hard_break(source: &CFAttributedString, line: &CTLine) -> boo
     false
 }
 
+enum LineSlot {
+    Fit(CGFloat, CGFloat),
+    Overflow,
+    Wrapped,
+}
+
 /// How far above and below its baseline a single-line frame sets `range` in
-/// `framesetter`. Returns `Some((0.0, 0.0))` when empty or when a fixed
+/// `framesetter`. Returns `LineSlot::Overflow` when empty or when a fixed
 /// `MaximumLineHeight` is exceeded by the line's font ascent (where CoreText
-/// clamps descent negative, `down = total - up < 0.0`, consistently preventing
-/// oversized fonts from growing a fixed `lineHeight` instead of depending on
-/// a `+1 pt` frame-padding boundary), and `None` when `range` produced more
-/// than one line.
+/// clamps descent negative, `down = total - up < 0.0`, so callers treat either
+/// side overflowing symmetrically as zero growth instead of depending on a
+/// `+1 pt` frame-padding boundary), and `LineSlot::Wrapped` when `range`
+/// produced more than one line.
 ///
 /// # Safety
 ///
 /// `framesetter` must be valid and `range` must lie within its string.
-unsafe fn frame_slot(framesetter: &CTFramesetter, range: CFRange) -> Option<(CGFloat, CGFloat)> {
+unsafe fn frame_slot(framesetter: &CTFramesetter, range: CFRange) -> LineSlot {
     let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SLOT_WIDTH, SLOT_HEIGHT));
     // SAFETY: valid framesetter, rect path, and range within the string.
     unsafe {
@@ -904,10 +924,10 @@ unsafe fn frame_slot(framesetter: &CTFramesetter, range: CFRange) -> Option<(CGF
         let lines = frame.lines();
         let count = lines.count();
         if count == 0 {
-            return Some((0.0, 0.0));
+            return LineSlot::Overflow;
         }
         if count > 1 {
-            return None;
+            return LineSlot::Wrapped;
         }
         let mut origin = CGPoint::new(0.0, 0.0);
         frame.line_origins(
@@ -923,7 +943,11 @@ unsafe fn frame_slot(framesetter: &CTFramesetter, range: CFRange) -> Option<(CGF
         let up = SLOT_HEIGHT - origin.y;
         let total = (up + descent).ceil();
         let down = total - up;
-        Some(if down < 0.0 { (0.0, 0.0) } else { (up, down) })
+        if down < 0.0 {
+            LineSlot::Overflow
+        } else {
+            LineSlot::Fit(up, down)
+        }
     }
 }
 
@@ -995,7 +1019,7 @@ unsafe fn can_use_resolved_runs(source: &CFAttributedString, line: &CTLine) -> b
 /// # Safety
 ///
 /// As [`truncated_line_growth`].
-unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> (CGFloat, CGFloat) {
+unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> LineSlot {
     let string = CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
     let token: *const CFString = ellipsis_key();
     // SAFETY: valid source and line.
@@ -1066,7 +1090,7 @@ unsafe fn line_slot(source: &CFAttributedString, line: &CTLine) -> (CGFloat, CGF
     // SAFETY: a valid attributed string and whole-string range.
     unsafe {
         let framesetter = CTFramesetter::with_attributed_string(attributed);
-        frame_slot(&framesetter, whole).unwrap_or((0.0, 0.0))
+        frame_slot(&framesetter, whole)
     }
 }
 
@@ -1707,12 +1731,12 @@ mod tests {
     }
 
     /// Naive reference `line_slot` using raw `source` substrings and
-    /// `suggest_frame_size_with_constraints` + `frame` (clamping overflowing
-    /// fixed `lineHeight` to `(0.0, 0.0)`).
+    /// `suggest_frame_size_with_constraints` + `frame` (`None` when a fixed
+    /// `lineHeight` overflows).
     unsafe fn reference_line_slot(
         source: &CFAttributedString,
         line: &CTLine,
-    ) -> (CGFloat, CGFloat) {
+    ) -> Option<(CGFloat, CGFloat)> {
         let string =
             CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
         let token: *const CFString = ellipsis_key();
@@ -1787,7 +1811,7 @@ mod tests {
             let path = CGPath::with_rect(rect, std::ptr::null());
             let frame = framesetter.frame(whole, &path, None);
             if frame.lines().count() == 0 {
-                return (0.0, 0.0);
+                return None;
             }
             let mut origin = CGPoint::new(0.0, 0.0);
             frame.line_origins(
@@ -1799,7 +1823,7 @@ mod tests {
             );
             let up = rect.size.height - origin.y;
             let down = size.height - up;
-            if down < 0.0 { (0.0, 0.0) } else { (up, down) }
+            (down >= 0.0).then_some((up, down))
         }
     }
 
@@ -1813,8 +1837,12 @@ mod tests {
             if !reaches_past(shown, set) {
                 return (0.0, 0.0);
             }
-            let (up, down) = reference_line_slot(source, set);
-            let (shown_up, shown_down) = reference_line_slot(source, shown);
+            let (Some((up, down)), Some((shown_up, shown_down))) = (
+                reference_line_slot(source, set),
+                reference_line_slot(source, shown),
+            ) else {
+                return (0.0, 0.0);
+            };
             ((shown_up - up).max(0.0), (shown_down - down).max(0.0))
         }
     }
@@ -2063,10 +2091,22 @@ mod tests {
             }
         }
 
-        // 3. Subtle counterexample: 14pt 450 CJK + 10pt small ellipsis in Start mode.
-        // No run resolves to `font_450`, so `can_use_resolved_runs` must reject
-        // the resolved-run fast path and match the reference elevation.
-        {
+        // 3. Subtle counterexample: tall primary font with CJK fallback + 10pt small ellipsis in Start mode.
+        // No run resolves to the tall source font (`Zapfino` across macOS versions, and `font_450` on
+        // macOS 26/27), so `can_use_resolved_runs` must reject the resolved-run fast path and match
+        // the reference elevation.
+        // SAFETY: valid font name and positive size.
+        let zapfino_14 = unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("Zapfino"),
+                14.0,
+                std::ptr::null(),
+            )
+        };
+        for (name, primary_font, require_rejected) in [
+            ("14pt 450 CJK + 10pt ellipsis Start", &font_450, false),
+            ("14pt Zapfino CJK + 10pt ellipsis Start", &zapfino_14, true),
+        ] {
             let attr =
                 CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
             let s = Some(&*attr);
@@ -2089,7 +2129,7 @@ mod tests {
                         length: body_len - 1,
                     },
                     Some(kCTFontAttributeName),
-                    Some(font_450.as_ref()),
+                    Some(primary_font.as_ref()),
                 );
                 CFMutableAttributedString::set_attribute(
                     s,
@@ -2116,10 +2156,12 @@ mod tests {
                 let shown = rest
                     .truncated_line(120.0, CTLineTruncationType::Start, Some(&token))
                     .unwrap();
-                assert!(!can_use_resolved_runs(source, &shown));
+                if require_rejected {
+                    assert!(!can_use_resolved_runs(source, &shown), "{name}");
+                }
                 let expected = reference_truncated_line_growth(source, &set, &shown);
                 let actual = truncated_line_growth(&framesetter, source, &set, &shown, None);
-                assert_eq!(actual, expected, "14pt 450 CJK + 10pt ellipsis Start");
+                assert_eq!(actual, expected, "{name}");
             }
         }
 
@@ -2250,30 +2292,64 @@ mod tests {
     fn truncation_growth_cache_hits_across_widths_with_matching_result() {
         use objc2_core_text::CTLineTruncationType;
 
-        let font_450 = system_font_size_weight(14.0, 450);
-        let sample = "测试中文截断测量性能测试中文截断测量性能测试中文截断测量性能";
-        let (attr, range) = set_in(sample, &font_450);
-        let source: &CFAttributedString = &attr;
-        // SAFETY: valid attributed string and line ranges.
+        let font_14 = system_font_size_weight(14.0, 400);
+        let font_28 = system_font_size_weight(28.0, 400);
+        let body = "alpha beta gamma delta epsilon zeta eta theta iota kappa ";
+        let suffix = ".";
+        let body_len = body.encode_utf16().count() as CFIndex;
+        let suffix_len = suffix.encode_utf16().count() as CFIndex;
+        let total_len = body_len + suffix_len;
+        let attr = CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+        let s = Some(&*attr);
+        // SAFETY: valid mutable attributed string, font attributes, and line ranges.
         unsafe {
+            CFMutableAttributedString::replace_string(
+                s,
+                CFRange {
+                    location: 0,
+                    length: 0,
+                },
+                Some(&CFString::from_str(&format!("{body}{suffix}"))),
+            );
+            CFMutableAttributedString::set_attribute(
+                s,
+                CFRange {
+                    location: 0,
+                    length: body_len,
+                },
+                Some(kCTFontAttributeName),
+                Some(font_14.as_ref()),
+            );
+            CFMutableAttributedString::set_attribute(
+                s,
+                CFRange {
+                    location: body_len,
+                    length: suffix_len,
+                },
+                Some(kCTFontAttributeName),
+                Some(font_28.as_ref()),
+            );
+            let source: &CFAttributedString = &attr;
             let framesetter = CTFramesetter::with_attributed_string(source);
             let typesetter = framesetter.typesetter();
-            let token = ellipsis_token(source, range.length - 1);
+            let token = ellipsis_token(source, total_len - 1);
 
             let len_110 = typesetter.suggest_line_break(0, 110.0);
+            assert!(len_110 < body_len);
             let set_110 = typesetter.line(CFRange {
                 location: 0,
                 length: len_110,
             });
             let rest = typesetter.line(CFRange {
                 location: 0,
-                length: range.length,
+                length: total_len,
             });
             let shown_110 = rest
                 .truncated_line(110.0, CTLineTruncationType::End, Some(&token))
                 .unwrap();
 
             let len_160 = typesetter.suggest_line_break(0, 160.0);
+            assert!(len_160 < body_len);
             assert_ne!(len_110, len_160);
             let set_160 = typesetter.line(CFRange {
                 location: 0,
@@ -2383,6 +2459,138 @@ mod tests {
                     let shown = rest.truncated_line(140.0, mode, Some(&token)).unwrap();
                     let growth = truncated_line_growth(&framesetter, source, &set, &shown, None);
                     assert_eq!(growth, (0.0, 0.0), "end_size={end_size} mode={mode:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_line_height_head_truncation_with_overflowing_start_does_not_grow() {
+        use std::ffi::c_void;
+
+        use objc2_core_text::{
+            CTLineTruncationType, CTRunDelegate, CTRunDelegateCallbacks,
+            kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName,
+            kCTRunDelegateCurrentVersion,
+        };
+
+        unsafe extern "C-unwind" fn get_ascent(_: NonNull<c_void>) -> CGFloat {
+            8.0
+        }
+        unsafe extern "C-unwind" fn get_descent(_: NonNull<c_void>) -> CGFloat {
+            11.0
+        }
+        unsafe extern "C-unwind" fn get_width(_: NonNull<c_void>) -> CGFloat {
+            10.0
+        }
+        static CALLBACKS: CTRunDelegateCallbacks = CTRunDelegateCallbacks {
+            version: kCTRunDelegateCurrentVersion as CFIndex,
+            dealloc: None,
+            getAscent: Some(get_ascent),
+            getDescent: Some(get_descent),
+            getWidth: Some(get_width),
+        };
+
+        // SAFETY: static callbacks, sentinel pointer never dereferenced.
+        let delegate =
+            unsafe { CTRunDelegate::new(NonNull::from(&CALLBACKS), std::ptr::dangling_mut()) }
+                .expect("CTRunDelegate");
+        let font_14 = system_font_size_weight(14.0, 400);
+        let pstyle = paragraph_style_with_height(20.0, 20.0);
+
+        for start_size in [30.0, 42.0] {
+            let font_big = system_font_size_weight(start_size, 400);
+            let attr =
+                CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+            let s = Some(&*attr);
+            let big = "BIG ";
+            let mid = "alpha beta gamma delta epsilon zeta eta ";
+            let attach = "\u{fffc}";
+            let tail = " end";
+            let big_len = big.encode_utf16().count() as CFIndex;
+            let mid_len = mid.encode_utf16().count() as CFIndex;
+            let attach_loc = big_len + mid_len;
+            let attach_len = attach.encode_utf16().count() as CFIndex;
+            let total_len = attach_loc + attach_len + tail.encode_utf16().count() as CFIndex;
+
+            // SAFETY: valid mutable attributed string and CoreText attributes.
+            unsafe {
+                CFMutableAttributedString::replace_string(
+                    s,
+                    CFRange {
+                        location: 0,
+                        length: 0,
+                    },
+                    Some(&CFString::from_str(&format!("{big}{mid}{attach}{tail}"))),
+                );
+                CFMutableAttributedString::set_attribute(
+                    s,
+                    CFRange {
+                        location: 0,
+                        length: big_len,
+                    },
+                    Some(kCTFontAttributeName),
+                    Some(font_big.as_ref()),
+                );
+                CFMutableAttributedString::set_attribute(
+                    s,
+                    CFRange {
+                        location: big_len,
+                        length: total_len - big_len,
+                    },
+                    Some(kCTFontAttributeName),
+                    Some(font_14.as_ref()),
+                );
+                CFMutableAttributedString::set_attribute(
+                    s,
+                    CFRange {
+                        location: attach_loc,
+                        length: attach_len,
+                    },
+                    Some(kCTRunDelegateAttributeName),
+                    Some(delegate.as_ref()),
+                );
+                CFMutableAttributedString::set_attribute(
+                    s,
+                    CFRange {
+                        location: 0,
+                        length: total_len,
+                    },
+                    Some(kCTParagraphStyleAttributeName),
+                    Some(pstyle.as_ref()),
+                );
+
+                let source: &CFAttributedString = &attr;
+                let framesetter = CTFramesetter::with_attributed_string(source);
+                let typesetter = framesetter.typesetter();
+                let first_len = typesetter.suggest_line_break(0, 140.0);
+                let set = typesetter.line(CFRange {
+                    location: 0,
+                    length: first_len,
+                });
+                let rest = typesetter.line(CFRange {
+                    location: 0,
+                    length: total_len,
+                });
+                let token = ellipsis_token(source, total_len - 1);
+                for mode in [CTLineTruncationType::Start, CTLineTruncationType::Middle] {
+                    let shown = rest.truncated_line(140.0, mode, Some(&token)).unwrap();
+                    if mode == CTLineTruncationType::Start {
+                        assert!(reaches_past(&shown, &set), "start_size={start_size}");
+                    }
+                    let growth = truncated_line_growth(&framesetter, source, &set, &shown, None);
+                    assert_eq!(growth, (0.0, 0.0), "start_size={start_size} mode={mode:?}");
+                    assert_eq!(
+                        growth,
+                        reference_truncated_line_growth(source, &set, &shown),
+                        "start_size={start_size} mode={mode:?}"
+                    );
+                    let mut cache = None;
+                    assert_eq!(
+                        truncated_line_growth(&framesetter, source, &set, &shown, Some(&mut cache)),
+                        (0.0, 0.0),
+                        "start_size={start_size} mode={mode:?} cached"
+                    );
                 }
             }
         }
