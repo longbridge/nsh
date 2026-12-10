@@ -3503,6 +3503,21 @@ impl Screen {
     /// is in, as a window of the app's own is a window of its own on a
     /// platform: the views around that root capture nothing. A view that
     /// was unmounted, or is disabled, captures nothing.
+    /// Whether the text input `id` lets the key of `stroke` go on to its
+    /// ancestors' raw key listeners and capture rules: a function key, or
+    /// Tab on a single-line input, outside a composition
+    /// ([`nsh_core::keyboard::input_passes_key`]).
+    pub(crate) fn input_passes_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+        let Some(input) = self.nodes.get(&id).and_then(|v| v.input.as_ref()) else {
+            return false;
+        };
+        nsh_core::keyboard::input_passes_key(
+            Some(stroke),
+            input.config.multiline,
+            input.composition.is_some(),
+        )
+    }
+
     pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
         let window = self.window_of(id);
         let mut current = Some(id);

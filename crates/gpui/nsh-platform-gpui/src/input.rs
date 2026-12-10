@@ -1428,7 +1428,8 @@ pub(crate) fn key_now_raw(
     // The window's shortcuts (full screen, the dev host's reload) work
     // wherever the focus is.
     let shortcut = surface.shortcuts.borrow().iter().any(|f| f(&event));
-    let editing = crate::text_input::focused(surface).is_some();
+    let field = crate::text_input::focused(surface);
+    let editing = field.is_some();
     let mut handled = shortcut
         || crate::system::key(surface, &event)
         || crate::keymap::key_stroke(
@@ -1440,10 +1441,13 @@ pub(crate) fn key_now_raw(
         );
     // The focused view hears the key as the source reported it, and a
     // capture rule over it runs no native default. A text field or a
-    // native component owns its keys: its ancestors hear none of them.
+    // native component owns its keys: its ancestors hear only those it
+    // does not use (a function key, Tab on a single-line field).
     if !handled
-        && !editing
         && let Some(raw) = &raw
+        && field
+            .as_ref()
+            .is_none_or(|view| crate::text_input::passes_key(surface, view, raw.stroke()))
     {
         handled = notify_raw(surface, raw);
     }

@@ -755,6 +755,16 @@ function setFieldSelection(field, start, end) {
  * layout types no ASCII there, the US layout's character of the same key
  * (shortcuts work on any layout, as menus' do).
  */
+/** Whether a focused `Input` field lets key `e` go on to its ancestors'
+ * raw key listeners and capture rules: a function key (F1 to F24), or Tab
+ * without Control, Option or Command on a single-line field. Never while an
+ * input method composes. */
+function fieldPassesKey(field, e) {
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) return true;
+  return e.key === "Tab" && field.tagName === "INPUT" && !e.ctrlKey && !e.altKey && !e.metaKey;
+}
+
 function keyCode(e) {
   // Some IME and webview key events carry no `key`; fall back to `code`.
   const k = typeof e.key === "string" ? e.key : "";
@@ -11408,13 +11418,17 @@ class Player {
    * its own keys. With nothing focused (the page's body, or the root),
    * the window's root hears the keys, as `document.body` does: the newest
    * modal's root while one is presented. A system dialog keeps its keys. */
-  keyFocusView() {
+  keyFocusView(e) {
     const focus = document.activeElement;
     if (!focus || focus === document.body || focus === this.root) {
       if (this.dialogs?.length) return null;
       return this.topModal() ?? this.root;
     }
     if (!this.root.contains(focus)) return null;
+    // An `Input`'s field lets the keys it does not use go on to its
+    // ancestors: a function key, or Tab on a single-line field
+    // (`nsh_core::keyboard::input_passes_key`).
+    if (focus.classList?.contains("nsh-field") && e && fieldPassesKey(focus, e)) return this.viewOf(focus);
     if (focus.isContentEditable || focus.closest?.(".nsh-field, [contenteditable], iframe, video")) return null;
     return this.viewOf(focus);
   }
@@ -11505,7 +11519,7 @@ class Player {
     // before the browser's defaults, as the native backends do. The core
     // answers from its own logical tree (an overlay's ancestors included).
     // Native fields, pages and videos keep their own keys.
-    const keyView = this.keyFocusView();
+    const keyView = this.keyFocusView(e);
     if (keyView && this.keyInterest(keyView) && this.rawKey(keyView, true, e, keyCode(e))) {
       e.preventDefault();
       e.stopPropagation();
@@ -11685,7 +11699,7 @@ class Player {
     // the focus now.
     let captured = false;
     if (this.wasm && !e.isComposing && e.keyCode !== 229 && this.takesKeys()) {
-      const keyView = this.keyFocusView();
+      const keyView = this.keyFocusView(e);
       if (keyView && this.keyInterest(keyView)) captured = this.rawKey(keyView, false, e, keyCode(e));
     }
     if (captured) {
