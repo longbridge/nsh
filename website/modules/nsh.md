@@ -1079,7 +1079,7 @@ The accent color the user chose in the system's settings, as `#RRGGBB` in the sh
 - Linux: the desktop's `accent-color` through the settings portal (GNOME 47 and later, KDE Plasma), the same in both appearances; `null` without a portal.
 - Android: the dynamic colors' primary (Android 12 and later); `null` before.
 - Web: the browser's `AccentColor` system color, `null` in browsers without it. A browser may give a color of its own instead of the user's.
-- iOS and the terminal have no accent setting: `null`.
+- iOS and the terminal have no accent setting: `null`. GPUI reports `null` too.
 
 An app that follows the system's accent keeps its own color for when there is none:
 

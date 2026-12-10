@@ -1059,7 +1059,7 @@ const accentColor: Accessor<string | null>;
 - Linux：通过设置门户读取桌面的 `accent-color`（GNOME 47 及以上、KDE Plasma），两种外观相同；没有门户时为 `null`。
 - Android：动态配色的主色（Android 12 及以上）；更早的版本为 `null`。
 - Web：浏览器的 `AccentColor` 系统颜色，不支持它的浏览器为 `null`。浏览器可能给出自己的颜色而不是用户的。
-- iOS 和终端没有强调色设置：`null`。
+- iOS 和终端没有强调色设置：`null`。GPUI 也为 `null`。
 
 跟随系统强调色的应用，在没有强调色时使用自己的颜色：
 
