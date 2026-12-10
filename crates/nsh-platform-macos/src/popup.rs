@@ -250,8 +250,8 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     crate::sight::moved();
 }
 
-/// Whether the focus is moving with an overlay's view into its panel: the
-/// view had it already, and reports no focus again.
+/// Whether AppKit is transferring an overlay's first responder into its
+/// panel. The logical keyboard focus stays on that view during the move.
 pub(crate) fn refocusing() -> bool {
     REFOCUSING.get()
 }
