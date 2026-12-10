@@ -84,6 +84,7 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         let dv = dv.clone();
         move || dv.rows_height()
     };
+    let spacer_dv = dv.clone();
     let rows = visible_rows(dv.clone());
     let split_dv = dv.clone();
     let unified_dv = dv.clone();
@@ -105,7 +106,7 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         // stretching in a row) sizes it as before.
         .child(view().w(px(0.0)).flex_shrink_0().h(move || {
             let inset = super::controller::clamp_inset(props.content_inset.get());
-            Length::from(inset.top + height() + inset.bottom)
+            Length::from(inset.top + spacer_dv.rows_height() + inset.bottom)
         }))
         .child(
             scroll()
